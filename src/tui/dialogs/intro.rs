@@ -450,7 +450,7 @@ impl IntroDialog {
         frame.render_widget(Clear, dialog_area);
 
         let total = Page::all().len();
-        let title = format!(" Welcome to Armada  ({}/{}) ", self.page_idx + 1, total);
+        let title = format!(" Welcome to Gato  ({}/{}) ", self.page_idx + 1, total);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -481,7 +481,7 @@ impl IntroDialog {
     fn render_welcome(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let lines = vec![
             Line::from(Span::styled(
-                "Armada runs many AI coding agents side by side in your terminal.",
+                "Gato runs many AI coding agents side by side in your terminal.",
                 Style::default().fg(theme.text),
             )),
             Line::from(""),

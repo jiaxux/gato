@@ -275,6 +275,26 @@ impl Theme {
     pub fn dormant(&self) -> Color {
         blend(self.fresh_idle, self.dimmed, 0.5)
     }
+
+    /// Subtle hairline border for internal separators (shelf divider, output
+    /// rule, footer dots) derived by pulling `border` softly toward
+    /// `background` so structural chrome never competes with session content.
+    pub fn chrome_border(&self) -> Color {
+        blend(self.border, self.background, 0.38)
+    }
+
+    /// Secondary text tone sitting between `text` and `dimmed` (on Kanagawa
+    /// Wave this lands near `oldWhite`, `#c8c093`) for paths, metadata values,
+    /// footer descriptions, and calm placeholder copy.
+    pub fn secondary_text(&self) -> Color {
+        blend(self.text, self.dimmed, 0.28)
+    }
+
+    /// Softened accent for unfocused chrome cues (inactive selection gutter,
+    /// subtle decorative rules) derived by blending `accent` toward `dimmed`.
+    pub fn accent_muted(&self) -> Color {
+        blend(self.accent, self.dimmed, 0.35)
+    }
 }
 
 /// Linear RGB blend of `a` and `b` at `t` (0.0 = all `a`, 1.0 = all `b`).
@@ -578,5 +598,17 @@ mod tests {
             cmp("waiting", w, "unread", u);
             cmp("unread", u, "idle", i);
         }
+    }
+
+    #[test]
+    fn derived_chrome_colors_stay_within_theme_ramp() {
+        let theme = load_theme("kanagawa-wave");
+        assert!(matches!(theme.chrome_border(), Color::Rgb(_, _, _)));
+        assert!(matches!(theme.secondary_text(), Color::Rgb(_, _, _)));
+        assert!(matches!(theme.accent_muted(), Color::Rgb(_, _, _)));
+        assert_ne!(theme.chrome_border(), theme.background);
+        assert_ne!(theme.chrome_border(), theme.border);
+        assert_ne!(theme.secondary_text(), theme.text);
+        assert_ne!(theme.secondary_text(), theme.dimmed);
     }
 }

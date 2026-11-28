@@ -163,6 +163,7 @@ fn build_frontend() {
     use std::process::Command;
 
     println!("cargo:rerun-if-changed=web/src");
+    println!("cargo:rerun-if-changed=web/public");
     println!("cargo:rerun-if-changed=web/index.html");
     println!("cargo:rerun-if-changed=web/package.json");
     println!("cargo:rerun-if-changed=web/package-lock.json");
@@ -183,6 +184,7 @@ fn build_frontend() {
     // var is read by the npm child process below; we only need to tell Cargo
     // to invalidate the build script's cache when it toggles.
     println!("cargo:rerun-if-env-changed=AOE_COVERAGE");
+    println!("cargo:rerun-if-env-changed=AOE_COVERAGE_INLINE_SOURCEMAP");
     if let Ok(dist_src) = std::env::var("AOE_WEB_DIST") {
         eprintln!("Using pre-built web frontend from AOE_WEB_DIST={dist_src}");
         let src = Path::new(&dist_src);
@@ -195,10 +197,21 @@ fn build_frontend() {
         return;
     }
 
-    // Always rebuild: the rerun-if-changed directives above ensure this
-    // function only runs when web source files actually changed.
-    // Previously this short-circuited when dist/ existed, which meant
-    // source changes were silently ignored.
+    // Because build.rs also watches `.git/logs/HEAD` and `Cargo.lock`, Cargo
+    // re-runs this script on every git commit or Rust dependency change even
+    // when nothing under `web/` changed. Compare the newest web input mtime
+    // (and coverage env flags) against `web/dist/index.html` so Rust-only
+    // rebuilds skip redundant `npm run build` work cleanly.
+    let build_flags = format!(
+        "cov={}|inline={}",
+        std::env::var("AOE_COVERAGE").unwrap_or_default(),
+        std::env::var("AOE_COVERAGE_INLINE_SOURCEMAP").unwrap_or_default()
+    );
+    let dist_index = Path::new("web/dist/index.html");
+    let flags_marker = Path::new("web/dist/.build-flags");
+    if web_dist_is_fresh(dist_index, flags_marker, &build_flags) {
+        return;
+    }
 
     eprintln!("Building web frontend...");
 
@@ -218,6 +231,60 @@ fn build_frontend() {
     if !status.success() {
         panic!("npm run build failed in web/. Run `cd web && npm run build` to debug.");
     }
+    let _ = std::fs::write(flags_marker, build_flags);
+}
+
+#[cfg(feature = "serve")]
+fn web_dist_is_fresh(
+    dist_index: &std::path::Path,
+    flags_marker: &std::path::Path,
+    flags: &str,
+) -> bool {
+    let Ok(dist_mtime) = dist_index.metadata().and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(saved_flags) = std::fs::read_to_string(flags_marker) else {
+        return false;
+    };
+    if saved_flags.trim() != flags {
+        return false;
+    }
+    let inputs = [
+        "web/src",
+        "web/public",
+        "web/index.html",
+        "web/package.json",
+        "web/package-lock.json",
+        "web/vite.config.ts",
+        "web/tsconfig.json",
+    ];
+    for input in inputs {
+        if any_file_newer_than(std::path::Path::new(input), dist_mtime) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(feature = "serve")]
+fn any_file_newer_than(path: &std::path::Path, reference: std::time::SystemTime) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if meta.is_file() {
+        return meta.modified().map(|t| t > reference).unwrap_or(false);
+    }
+    if meta.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            if any_file_newer_than(&entry.path(), reference) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Install web dependencies when node_modules is missing OR stale relative to

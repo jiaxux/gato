@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Build Armada (armada, with `aoe` compatibility symlink) from this checkout and install it.
+# Build Gato (gato, with `aoe` compatibility symlink) from this checkout and install it.
 #
-#   ./install.sh                         build and install to ~/.local/bin
+#   ./install.sh                         fast optimized local build (dev-release, ~15-30s incremental)
+#   ./install.sh --no-serve              TUI-only build (skips web dashboard & Node/npm)
+#   ./install.sh --release               Thin-LTO release build (smaller binary)
+#   ./install.sh --dist                  Fat-LTO distribution build (smallest binary, slowest)
 #   INSTALL_DIR=~/bin ./install.sh       install somewhere else
 #
 # Run it again after `git pull` to update. On macOS, missing tools (tmux,
@@ -11,6 +14,8 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 OS="$(uname -s)"
+PROFILE="dev-release"
+WITH_SERVE=1
 
 step() { printf '\n\033[1;34m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
 ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
@@ -18,27 +23,42 @@ warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-case "${1:-}" in
-  -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  "") ;;
-  *) die "unknown option: $1 (try ./install.sh --help)" ;;
-esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --release) PROFILE="release" ;;
+    --dist|--lto) PROFILE="dist" ;;
+    --no-serve|--tui-only) WITH_SERVE=0 ;;
+    *) die "unknown option: $1 (try ./install.sh --help)" ;;
+  esac
+  shift
+done
 
 # Mirrors get_app_dir_path() in src/session/mod.rs for release builds:
-# prefers existing Armada dirs, falls back seamlessly to existing legacy
-# Agent of Empires dirs, and defaults to Armada on fresh installs.
+# prefers existing Gato dirs, falls back seamlessly to existing Armada or
+# legacy Agent of Empires dirs, and defaults to Gato on fresh installs.
 app_dir() {
   local xdg_base="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local gato_xdg="$xdg_base/gato"
+  local gato_dot="$HOME/.gato"
   local armada_xdg="$xdg_base/armada"
   local armada_dot="$HOME/.armada"
   local legacy_xdg="$xdg_base/agent-of-empires"
   local legacy_dot="$HOME/.agent-of-empires"
   if [ "$OS" != Darwin ]; then
-    if [ -d "$armada_xdg" ] || [ ! -d "$legacy_xdg" ]; then
+    if [ -d "$gato_xdg" ]; then
+      echo "$gato_xdg"
+    elif [ -d "$armada_xdg" ]; then
       echo "$armada_xdg"
-    else
+    elif [ -d "$legacy_xdg" ]; then
       echo "$legacy_xdg"
+    else
+      echo "$gato_xdg"
     fi
+  elif [ -d "$gato_xdg" ]; then
+    echo "$gato_xdg"
+  elif [ -d "$gato_dot" ]; then
+    echo "$gato_dot"
   elif [ -d "$armada_xdg" ]; then
     echo "$armada_xdg"
   elif [ -d "$armada_dot" ]; then
@@ -48,9 +68,9 @@ app_dir() {
   elif [ -d "$legacy_dot" ]; then
     echo "$legacy_dot"
   elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
-    echo "$armada_xdg"
+    echo "$gato_xdg"
   else
-    echo "$armada_dot"
+    echo "$gato_dot"
   fi
 }
 
@@ -64,7 +84,9 @@ fi
 
 missing=""
 have tmux  || missing="$missing tmux"
-have npm   || missing="$missing node"
+if [ "$WITH_SERVE" = 1 ]; then
+  have npm || missing="$missing node"
+fi
 have cargo || missing="$missing rust"
 
 if [ -n "$missing" ]; then
@@ -77,12 +99,16 @@ if [ -n "$missing" ]; then
     die "Missing:$missing. Install them with your package manager (Rust from https://rustup.rs), then run ./install.sh again."
   fi
 fi
-# `have npm` only proves the file exists. A Homebrew node whose shared
-# libraries were upgraded underneath it (llhttp, icu4c) is present but
-# can't start, and `npm ci` would otherwise fail minutes into the Rust build.
-node_version="$(node --version 2>&1)" \
-  || die "node is installed but won't run: ${node_version}. Reinstall it (brew upgrade node, or your package manager), then run ./install.sh again."
-ok "$(tmux -V), node $node_version, $(cargo --version | cut -d' ' -f1-2)"
+if [ "$WITH_SERVE" = 1 ]; then
+  # `have npm` only proves the file exists. A Homebrew node whose shared
+  # libraries were upgraded underneath it (llhttp, icu4c) is present but
+  # can't start, and `npm ci` would otherwise fail minutes into the Rust build.
+  node_version="$(node --version 2>&1)" \
+    || die "node is installed but won't run: ${node_version}. Reinstall it (brew upgrade node, or your package manager), then run ./install.sh again."
+  ok "$(tmux -V), node $node_version, $(cargo --version | cut -d' ' -f1-2)"
+else
+  ok "$(tmux -V), $(cargo --version | cut -d' ' -f1-2) (TUI-only)"
+fi
 
 # aws-lc-sys (the TLS library behind reqwest and rustls) refuses GCC 9.x and
 # 10.1: they miscompile memcmp at -O3 (https://gcc.gnu.org/bugzilla/show_bug.cgi?id=95189).
@@ -139,24 +165,44 @@ if [ "$OS" != Darwin ] && have brew && [ -x /usr/bin/pkg-config ]; then
   ok "linking with the system binutils and pkg-config, not Homebrew's"
 fi
 
-step "Building armada (the first build takes about 8 minutes, later ones are faster)"
+# On Linux, automatically use mold or lld if installed for 3-5x faster linking.
+link_rustflags="${RUSTFLAGS:-}"
+if [ "$OS" != Darwin ] && [ -z "$link_rustflags" ]; then
+  if have mold; then
+    link_rustflags="-C link-arg=-fuse-ld=mold"
+    ok "using mold linker for faster links"
+  elif have lld || have ld.lld; then
+    link_rustflags="-C link-arg=-fuse-ld=lld"
+    ok "using lld linker for faster links"
+  fi
+fi
+
+cargo_args=(build --profile "$PROFILE" --locked --bin gato)
+if [ "$WITH_SERVE" = 1 ]; then
+  cargo_args+=(--features serve)
+fi
+step "Building gato (profile: $PROFILE; first build compiles deps, incremental rebuilds take ~15-30s)"
 cd "$REPO_DIR"
-PATH="$build_path" cargo build --release --locked --features serve --bin armada
+if [ -n "$link_rustflags" ]; then
+  PATH="$build_path" RUSTFLAGS="$link_rustflags" cargo "${cargo_args[@]}"
+else
+  PATH="$build_path" cargo "${cargo_args[@]}"
+fi
 
 step "Installing to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 [ -w "$INSTALL_DIR" ] || die "Can't write to $INSTALL_DIR. Pick another folder, e.g. INSTALL_DIR=~/bin ./install.sh"
-# Copy, then rename into place: a running armada/aoe keeps its old inode, and
-# macOS never sees a half-written binary. Keep `aoe` symlinked to `armada` for
+# Copy, then rename into place: a running gato/aoe keeps its old inode, and
+# macOS never sees a half-written binary. Keep `aoe` symlinked to `gato` for
 # muscle memory and script compatibility.
-tmp="$INSTALL_DIR/.armada.tmp.$$"
-cp target/release/armada "$tmp"
+tmp="$INSTALL_DIR/.gato.tmp.$$"
+cp "target/$PROFILE/gato" "$tmp"
 chmod 755 "$tmp"
-mv -f "$tmp" "$INSTALL_DIR/armada"
-ln -sf "armada" "$INSTALL_DIR/aoe"
-ok "$("$INSTALL_DIR/armada" --version) at $INSTALL_DIR/armada (symlinked as aoe)"
+mv -f "$tmp" "$INSTALL_DIR/gato"
+ln -sf "gato" "$INSTALL_DIR/aoe"
+ok "$("$INSTALL_DIR/gato" --version) at $INSTALL_DIR/gato (symlinked as aoe)"
 
-# The update banner and `armada update` download the stock upstream release,
+# The update banner and `gato update` download the stock upstream release,
 # which would replace this build. Updates come from `git pull` instead.
 step "Turning off upstream update checks"
 cfg="$(app_dir)/config.toml"
@@ -197,7 +243,7 @@ case ":$PATH:" in
       *) rc="" ;;
     esac
     if [ -n "$rc" ]; then
-      grep -qsF "$line" "$rc" || printf '\n# Added by armada install.sh\n%s\n' "$line" >> "$rc"
+      grep -qsF "$line" "$rc" || printf '\n# Added by gato install.sh\n%s\n' "$line" >> "$rc"
       ok "added $INSTALL_DIR to PATH in $rc"
       new_shell=1
     else
@@ -206,9 +252,9 @@ case ":$PATH:" in
     ;;
 esac
 
-other_armada="$(command -v armada 2>/dev/null || true)"
-if [ -n "$other_armada" ] && [ "$other_armada" != "$INSTALL_DIR/armada" ]; then
-  warn "another armada at $other_armada comes first on your PATH."
+other_gato="$(command -v gato 2>/dev/null || true)"
+if [ -n "$other_gato" ] && [ "$other_gato" != "$INSTALL_DIR/gato" ]; then
+  warn "another gato at $other_gato comes first on your PATH."
 fi
 other_aoe="$(command -v aoe 2>/dev/null || true)"
 if [ -n "$other_aoe" ] && [ "$other_aoe" != "$INSTALL_DIR/aoe" ]; then
@@ -216,7 +262,7 @@ if [ -n "$other_aoe" ] && [ "$other_aoe" != "$INSTALL_DIR/aoe" ]; then
 fi
 
 if [ -f "$(app_dir)/serve.pid" ]; then
-  warn "the web dashboard is still running the old version. Restart it: armada serve --stop, then start it again."
+  warn "the web dashboard is still running the old version. Restart it: gato serve --stop, then start it again."
 fi
 
 step "Done"
@@ -224,8 +270,8 @@ if [ "$new_shell" = 1 ]; then
   echo "Open a new terminal window first, so it picks up the new PATH."
 fi
 cat <<'EOF'
-  armada         open the terminal command center (also aliased as `aoe`)
-  armada serve   start the web dashboard
+  gato           open the terminal command center (also aliased as `aoe`)
+  gato serve     start the web dashboard
   ./install.sh   run again after `git pull` to update
 EOF
 if ! have pdftoppm || ! have ffmpeg; then

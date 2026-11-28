@@ -45,11 +45,11 @@ use super::worktree::WorktreeCommands;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]
-#[command(name = "armada")]
-#[command(about = "Armada — Terminal command center for parallel AI coding agents")]
+#[command(name = "gato")]
+#[command(about = "Gato — Terminal command center for parallel AI coding agents")]
 #[command(version = VERSION)]
 #[command(
-    long_about = "Armada (formerly Agent of Empires / aoe) is a terminal command center that uses \
+    long_about = "Gato (formerly Agent of Empires / aoe) is a terminal command center that uses \
     tmux to run, monitor, and preview parallel AI coding agents like Claude Code, Antigravity, \
     Codex, Gemini, and OpenCode.\n\n\
     Run without arguments to launch the TUI dashboard."

@@ -1204,15 +1204,6 @@ pub struct HomeView {
     // Diff view
     pub(super) diff_view: Option<DiffView>,
     pub(super) media_preview: Option<super::media_preview::MediaPreviewView>,
-    /// Cache key `(session_id, content_hash)` for media paths detected in the
-    /// currently previewed chat so we never re-scan or `stat()` unchanged output.
-    pub(super) chat_media_cache_key: Option<(String, u64)>,
-    /// Up to 6 most recently mentioned existing image/PDF/video files in the
-    /// currently previewed chat, shown in the 1-line clickable media bar.
-    pub(super) chat_media_paths: Vec<std::path::PathBuf>,
-    /// Clickable rects painted in the chat media bar (`Some(path)` = open file
-    /// in docked split, `None` = open full media browser).
-    pub(super) chat_media_chips: Vec<(Rect, Option<std::path::PathBuf>)>,
 
     // Resizable list column width (percentage-like units)
     pub(super) list_width: u16,
@@ -2666,9 +2657,6 @@ impl HomeView {
             settings_close_confirm: false,
             diff_view: None,
             media_preview: None,
-            chat_media_cache_key: None,
-            chat_media_paths: Vec::new(),
-            chat_media_chips: Vec::new(),
             list_width: user_config
                 .as_ref()
                 .and_then(|c| c.app_state.home_list_width)
@@ -5288,36 +5276,20 @@ impl HomeView {
             }
         }
 
-        // Clickable media bar chips and clickable media paths directly in the
-        // chat preview (works in both passive preview and live-send).
+        // Clickable media paths directly in the chat preview (works in both
+        // passive preview and live-send; Shift+click/drag still selects text).
         if matches!(
             mouse.kind,
             crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
         ) && !self.has_non_live_send_overlay()
-        {
-            let col = mouse.column;
-            let row = mouse.row;
-            if let Some(target) = self.chat_media_chips.iter().find_map(|(rect, target)| {
-                (col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom())
-                    .then(|| target.clone())
-            }) {
-                let _ = self.clear_preview_selection();
-                match target {
-                    Some(path) => self.open_docked_media_for_selected(Some(path)),
-                    None => self.open_media_preview_for_selected(),
-                }
-                return true;
-            }
-
-            if !mouse
+            && !mouse
                 .modifiers
                 .contains(crossterm::event::KeyModifiers::SHIFT)
-            {
-                if let Some(path) = self.media_path_at_preview_cell(col, row) {
-                    let _ = self.clear_preview_selection();
-                    self.open_docked_media_for_selected(Some(path));
-                    return true;
-                }
+        {
+            if let Some(path) = self.media_path_at_preview_cell(mouse.column, mouse.row) {
+                let _ = self.clear_preview_selection();
+                self.open_docked_media_for_selected(Some(path));
+                return true;
             }
         }
 

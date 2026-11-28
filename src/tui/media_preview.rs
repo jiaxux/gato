@@ -6,7 +6,7 @@
 //! workspace, pins any paths recently mentioned in the agent's pane output at
 //! the top, and renders PNG frames on a background thread with an in-memory
 //! LRU cache so scrolling, PDF page turning, and video scrubbing stay smooth
-//! without leaving `aoe` or copying files locally.
+//! without leaving `gato` or copying files locally.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -273,6 +273,7 @@ impl MediaPreviewView {
         };
     }
 
+    #[cfg(test)]
     pub(crate) fn selected_path(&self) -> Option<&Path> {
         self.selected_entry().map(|e| e.path.as_path())
     }
@@ -570,18 +571,32 @@ impl MediaPreviewView {
         self.render_media_pane(frame, area, theme);
     }
 
+    fn kind_color(kind: MediaKind, theme: &Theme) -> Color {
+        match kind {
+            MediaKind::Image => theme.branch,
+            MediaKind::Pdf => theme.help_key,
+            MediaKind::Video => theme.sandbox,
+        }
+    }
+
     fn render_file_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let title = format!(
-            " Media ({}) · {} ",
-            self.filtered_indices.len(),
-            self.session_title
-        );
+        let title = Line::from(vec![
+            Span::styled(" Media ", Style::default().fg(theme.title).bold()),
+            Span::styled(
+                format!("({})", self.filtered_indices.len()),
+                Style::default().fg(theme.dimmed),
+            ),
+            Span::styled(" · ", Style::default().fg(theme.border)),
+            Span::styled(
+                format!("{} ", self.session_title),
+                Style::default().fg(theme.text),
+            ),
+        ]);
         let block = Block::default()
             .borders(Borders::TOP | Borders::LEFT | Borders::BOTTOM)
-            .border_type(BorderType::Thick)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.accent))
-            .title(title)
-            .title_style(Style::default().fg(theme.accent).bold());
+            .title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -597,21 +612,31 @@ impl MediaPreviewView {
         self.list_area = list_rect;
 
         if self.filtered_indices.is_empty() {
-            let msg = if self.entries.is_empty() {
-                vec![
+            let pad_top = list_rect.height.saturating_sub(5) / 2;
+            let mut msg = vec![Line::from(""); pad_top as usize];
+            if self.entries.is_empty() {
+                msg.extend([
+                    Line::from(Span::styled(
+                        "No media in workspace",
+                        Style::default().fg(theme.text).bold(),
+                    )),
+                    Line::from(Span::styled(
+                        "Images, PDFs, and videos appear here.",
+                        Style::default().fg(theme.dimmed),
+                    )),
                     Line::from(""),
-                    Line::from("No images, PDFs, or videos")
-                        .style(Style::default().fg(theme.dimmed)),
-                    Line::from("found in this workspace.").style(Style::default().fg(theme.dimmed)),
-                    Line::from(""),
-                    Line::from("Press 'r' to rescan").style(Style::default().fg(theme.hint)),
-                ]
+                    Line::from(vec![
+                        Span::styled("Press ", Style::default().fg(theme.dimmed)),
+                        Span::styled("r", Style::default().fg(theme.help_key).bold()),
+                        Span::styled(" to rescan", Style::default().fg(theme.hint)),
+                    ]),
+                ]);
             } else {
-                vec![
-                    Line::from(""),
-                    Line::from("No matches").style(Style::default().fg(theme.dimmed)),
-                ]
-            };
+                msg.push(Line::from(Span::styled(
+                    "No matching media",
+                    Style::default().fg(theme.dimmed),
+                )));
+            }
             frame.render_widget(Paragraph::new(msg).alignment(Alignment::Center), list_rect);
         } else {
             let visible_h = list_rect.height as usize;
@@ -634,39 +659,67 @@ impl MediaPreviewView {
                 let abs = self.list_scroll_offset + rel;
                 let entry = &self.entries[entry_idx];
                 let is_sel = abs == self.selected;
-                let tag_color = match entry.kind {
-                    MediaKind::Image => theme.running,
-                    MediaKind::Pdf => theme.waiting,
-                    MediaKind::Video => theme.branch,
+                let tag_color = Self::kind_color(entry.kind, theme);
+                let row_bg = if is_sel {
+                    Some(theme.session_selection)
+                } else {
+                    None
                 };
-                let prefix = if entry.from_chat { "★ " } else { "  " };
-                let max_name = (list_rect.width as usize).saturating_sub(7);
+                let style_with_bg = |mut st: Style| {
+                    if let Some(bg) = row_bg {
+                        st = st.bg(bg);
+                    }
+                    st
+                };
+
+                let rail = if is_sel { "▎" } else { " " };
+                let star = if entry.from_chat { "★ " } else { "  " };
+                // Reserve: rail (1) + star (2) + badge (4) + right breathing room (1) = 8 cols.
+                let max_name = (list_rect.width as usize).saturating_sub(8);
                 let name = truncate_left(&entry.display_path, max_name);
+                let star_style = if entry.from_chat {
+                    let st = Style::default().fg(theme.help_key);
+                    if is_sel {
+                        st.bold()
+                    } else {
+                        st
+                    }
+                } else {
+                    Style::default().fg(theme.dimmed)
+                };
+                let badge_style = if is_sel {
+                    Style::default().fg(tag_color).bold()
+                } else {
+                    Style::default().fg(tag_color)
+                };
+                let name_style = if is_sel {
+                    Style::default().fg(theme.text).bold()
+                } else if entry.from_chat {
+                    Style::default().fg(theme.text)
+                } else {
+                    Style::default().fg(theme.hint)
+                };
+
                 let spans = vec![
                     Span::styled(
-                        prefix,
-                        Style::default().fg(if entry.from_chat {
-                            theme.waiting
+                        rail,
+                        style_with_bg(Style::default().fg(if is_sel {
+                            theme.accent
                         } else {
-                            theme.dimmed
-                        }),
+                            theme.border
+                        })),
                     ),
-                    Span::styled(
-                        format!("{} ", entry.kind.tag()),
-                        Style::default().fg(tag_color),
-                    ),
-                    Span::styled(
-                        name,
-                        Style::default().fg(if is_sel { theme.text } else { theme.dimmed }),
-                    ),
+                    Span::styled(star, style_with_bg(star_style)),
+                    Span::styled(format!("{} ", entry.kind.tag()), style_with_bg(badge_style)),
+                    Span::styled(name, style_with_bg(name_style)),
                 ];
                 let mut line = Line::from(spans);
-                if is_sel {
+                if let Some(bg) = row_bg {
                     let pad = (list_rect.width as usize).saturating_sub(line.width());
                     if pad > 0 {
-                        line.spans.push(Span::raw(" ".repeat(pad)));
+                        line.spans
+                            .push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
                     }
-                    line = line.style(Style::default().bg(theme.session_selection).bold());
                 }
                 lines.push(line);
             }
@@ -674,34 +727,47 @@ impl MediaPreviewView {
         }
 
         if let Some(frect) = filter_rect {
-            let cursor_suffix = if self.filter_active { "_" } else { "" };
-            let line = Line::from(vec![
-                Span::styled("/", Style::default().fg(theme.search).bold()),
+            let bar_bg = theme.selection;
+            let cursor_suffix = if self.filter_active { "▏" } else { "" };
+            let mut line = Line::from(vec![
+                Span::styled(" /", Style::default().fg(theme.search).bg(bar_bg).bold()),
                 Span::styled(
                     format!("{}{}", self.filter_query, cursor_suffix),
-                    Style::default().fg(theme.text),
+                    Style::default().fg(theme.text).bg(bar_bg),
                 ),
             ]);
+            let pad = (frect.width as usize).saturating_sub(line.width());
+            if pad > 0 {
+                line.spans
+                    .push(Span::styled(" ".repeat(pad), Style::default().bg(bar_bg)));
+            }
             frame.render_widget(Paragraph::new(line), frect);
         }
     }
 
     fn render_media_pane(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let pane_border_color = if self.is_docked() {
+            theme.accent
+        } else {
+            theme.border
+        };
+
         let Some(entry) = self.selected_entry().cloned() else {
             let block = Block::default()
                 .borders(Borders::ALL)
-                .border_type(BorderType::Thick)
-                .border_style(Style::default().fg(theme.border))
-                .title(" Preview ");
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(pane_border_color))
+                .title(Span::styled(" Preview ", Style::default().fg(theme.hint)));
             let inner = block.inner(area);
             frame.render_widget(block, area);
             self.preview_area = inner;
-            frame.render_widget(
-                Paragraph::new("Select an image, PDF, or video on the left.")
-                    .alignment(Alignment::Center)
-                    .style(Style::default().fg(theme.dimmed)),
-                inner,
-            );
+            let pad_top = inner.height / 2;
+            let mut lines = vec![Line::from(""); pad_top as usize];
+            lines.push(Line::from(Span::styled(
+                "Select an image, PDF, or video on the left.",
+                Style::default().fg(theme.dimmed),
+            )));
+            frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
             return;
         };
 
@@ -710,21 +776,14 @@ impl MediaPreviewView {
             .get(&entry.path)
             .copied()
             .unwrap_or_default();
-        let header_title = match entry.kind {
-            MediaKind::Image => format!(
-                " {} ({}) ",
-                entry.display_path,
-                format_bytes(entry.size_bytes)
-            ),
-            MediaKind::Pdf => {
-                let pages = meta
-                    .pdf_pages
-                    .map(|p| format!("Page {}/{}", self.pdf_page, p))
-                    .unwrap_or_else(|| format!("Page {}", self.pdf_page));
-                format!(" {} · {} ", entry.display_path, pages)
-            }
+        let detail_text = match entry.kind {
+            MediaKind::Image => format_bytes(entry.size_bytes),
+            MediaKind::Pdf => meta
+                .pdf_pages
+                .map(|p| format!("Page {}/{}", self.pdf_page, p))
+                .unwrap_or_else(|| format!("Page {}", self.pdf_page)),
             MediaKind::Video => {
-                let mode = if self.video_contact_sheet {
+                if self.video_contact_sheet {
                     "Contact Sheet 3x3".to_string()
                 } else if let Some(dur) = meta.video_duration_secs {
                     format!(
@@ -734,21 +793,35 @@ impl MediaPreviewView {
                     )
                 } else {
                     format_timestamp(self.video_pos_secs)
-                };
-                format!(" {} · {} ", entry.display_path, mode)
+                }
             }
         };
+        let detail_color = match entry.kind {
+            MediaKind::Image => theme.hint,
+            MediaKind::Pdf | MediaKind::Video => theme.help_key,
+        };
+        let header_title = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                entry.kind.tag(),
+                Style::default()
+                    .fg(Self::kind_color(entry.kind, theme))
+                    .bold(),
+            ),
+            Span::styled(" · ", Style::default().fg(theme.border)),
+            Span::styled(
+                entry.display_path.clone(),
+                Style::default().fg(theme.text).bold(),
+            ),
+            Span::styled(" · ", Style::default().fg(theme.border)),
+            Span::styled(format!("{detail_text} "), Style::default().fg(detail_color)),
+        ]);
 
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Thick)
-            .border_style(Style::default().fg(if self.is_docked() {
-                theme.accent
-            } else {
-                theme.border
-            }))
-            .title(header_title)
-            .title_style(Style::default().fg(theme.text).bold());
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(pane_border_color))
+            .title(header_title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         self.preview_area = inner;
@@ -780,13 +853,6 @@ impl MediaPreviewView {
             if self.kitty_enabled {
                 // Reserve the bottom line for dimensions / format metadata and
                 // draw the crisp PNG centered in the canvas above it.
-                let info_line = format!(
-                    "{} · {}x{} px · {}",
-                    entry.kind.tag(),
-                    rendered.width,
-                    rendered.height,
-                    format_bytes(entry.size_bytes)
-                );
                 let (canvas, info_rect) = if body_rect.height >= 2 {
                     let chunks = Layout::default()
                         .direction(Direction::Vertical)
@@ -797,9 +863,38 @@ impl MediaPreviewView {
                     (body_rect, None)
                 };
                 if let Some(irect) = info_rect {
+                    let bar_bg = theme.selection;
+                    let sep = Span::styled(" · ", Style::default().fg(theme.border).bg(bar_bg));
+                    let mut spans = vec![
+                        Span::styled(
+                            entry.kind.tag(),
+                            Style::default()
+                                .fg(Self::kind_color(entry.kind, theme))
+                                .bg(bar_bg)
+                                .bold(),
+                        ),
+                        sep.clone(),
+                        Span::styled(
+                            format!("{}×{} px", rendered.width, rendered.height),
+                            Style::default().fg(theme.text).bg(bar_bg),
+                        ),
+                        sep.clone(),
+                        Span::styled(
+                            format_bytes(entry.size_bytes),
+                            Style::default().fg(theme.hint).bg(bar_bg),
+                        ),
+                    ];
+                    if entry.from_chat {
+                        spans.push(sep);
+                        spans.push(Span::styled(
+                            "★ chat",
+                            Style::default().fg(theme.help_key).bg(bar_bg),
+                        ));
+                    }
                     frame.render_widget(
-                        Paragraph::new(Span::styled(info_line, Style::default().fg(theme.dimmed)))
-                            .alignment(Alignment::Center),
+                        Paragraph::new(Line::from(spans))
+                            .alignment(Alignment::Center)
+                            .style(Style::default().bg(bar_bg)),
                         irect,
                     );
                 }
@@ -817,24 +912,44 @@ impl MediaPreviewView {
                     });
                 }
             } else {
-                let fallback = vec![
-                    Line::from(""),
+                let pad_top = body_rect.height.saturating_sub(6) / 2;
+                let mut fallback = vec![Line::from(""); pad_top as usize];
+                fallback.extend([
                     Line::from(entry.display_path.clone())
                         .style(Style::default().fg(theme.text).bold()),
-                    Line::from(format!(
-                        "{} · {}x{} px · {}",
-                        entry.kind.tag(),
-                        rendered.width,
-                        rendered.height,
-                        format_bytes(entry.size_bytes)
-                    ))
-                    .style(Style::default().fg(theme.dimmed)),
+                    Line::from(vec![
+                        Span::styled(
+                            entry.kind.tag(),
+                            Style::default()
+                                .fg(Self::kind_color(entry.kind, theme))
+                                .bold(),
+                        ),
+                        Span::styled(" · ", Style::default().fg(theme.border)),
+                        Span::styled(
+                            format!("{}×{} px", rendered.width, rendered.height),
+                            Style::default().fg(theme.dimmed),
+                        ),
+                        Span::styled(" · ", Style::default().fg(theme.border)),
+                        Span::styled(
+                            format_bytes(entry.size_bytes),
+                            Style::default().fg(theme.dimmed),
+                        ),
+                    ]),
                     Line::from(""),
                     Line::from("Inline graphics require Ghostty, Kitty, or WezTerm.")
                         .style(Style::default().fg(theme.hint)),
-                    Line::from("Over SSH, set ARMADA_KITTY_ICONS=1 if auto-detection misses your terminal.")
-                        .style(Style::default().fg(theme.dimmed)),
-                ];
+                    Line::from(vec![
+                        Span::styled("Over SSH, set ", Style::default().fg(theme.dimmed)),
+                        Span::styled(
+                            "GATO_KITTY_ICONS=1",
+                            Style::default().fg(theme.help_key).bold(),
+                        ),
+                        Span::styled(
+                            " if auto-detection misses your terminal.",
+                            Style::default().fg(theme.dimmed),
+                        ),
+                    ]),
+                ]);
                 frame.render_widget(
                     Paragraph::new(fallback).alignment(Alignment::Center),
                     body_rect,
@@ -849,18 +964,22 @@ impl MediaPreviewView {
             };
             let pad_top = body_rect.height / 2;
             let mut lines = vec![Line::from(""); pad_top as usize];
-            lines.push(Line::from(status).style(Style::default().fg(theme.hint)));
+            lines.push(Line::from(vec![
+                Span::styled("◌ ", Style::default().fg(theme.accent)),
+                Span::styled(status, Style::default().fg(theme.hint)),
+            ]));
             frame.render_widget(
                 Paragraph::new(lines).alignment(Alignment::Center),
                 body_rect,
             );
         } else if let Some(err) = &self.last_error {
-            let lines = vec![
-                Line::from(""),
-                Line::from("Preview unavailable").style(Style::default().fg(theme.error).bold()),
+            let pad_top = body_rect.height.saturating_sub(4) / 2;
+            let mut lines = vec![Line::from(""); pad_top as usize];
+            lines.extend([
+                Line::from("✕ Preview unavailable").style(Style::default().fg(theme.error).bold()),
                 Line::from(""),
                 Line::from(err.clone()).style(Style::default().fg(theme.dimmed)),
-            ];
+            ]);
             frame.render_widget(
                 Paragraph::new(lines)
                     .alignment(Alignment::Center)
@@ -878,12 +997,18 @@ impl MediaPreviewView {
         let y = area.y;
         let max_x = area.right();
         let mut spans: Vec<Span<'static>> = Vec::new();
+        let bar_bg = theme.selection;
+        let spacer_style = Style::default().bg(bar_bg);
         let btn_style = Style::default().fg(theme.text).bg(theme.session_selection);
+        let layout_btn_style = Style::default().fg(theme.title).bg(theme.session_selection);
         let active_btn_style = Style::default()
             .fg(theme.background)
             .bg(theme.accent)
             .bold();
-        let close_style = Style::default().fg(theme.error).bg(theme.session_selection);
+        let close_style = Style::default()
+            .fg(theme.error)
+            .bg(theme.session_selection)
+            .bold();
 
         let push_btn = |x: &mut u16,
                         spans: &mut Vec<Span<'static>>,
@@ -898,7 +1023,7 @@ impl MediaPreviewView {
             spans.push(Span::styled(label, style));
             *x += w;
             if *x < max_x {
-                spans.push(Span::raw(" "));
+                spans.push(Span::styled(" ", spacer_style));
                 *x += 1;
             }
         };
@@ -943,39 +1068,78 @@ impl MediaPreviewView {
         if x + right_total <= max_x {
             let pad = max_x - x - right_total;
             if pad > 0 {
-                spans.push(Span::raw(" ".repeat(pad as usize)));
+                spans.push(Span::styled(" ".repeat(pad as usize), spacer_style));
                 x += pad;
             }
             push_btn(
                 &mut x,
                 &mut spans,
                 toggle_label,
-                btn_style,
+                layout_btn_style,
                 &mut self.buttons.toggle_layout,
             );
             if x + close_w <= max_x {
                 self.buttons.close = Rect::new(x, y, close_w, 1);
                 spans.push(Span::styled(close_label, close_style));
+                x += close_w;
             }
         }
+        if x < max_x {
+            spans.push(Span::styled(" ".repeat((max_x - x) as usize), spacer_style));
+        }
 
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(spacer_style), area);
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let controls = match self.selected_entry().map(|e| e.kind) {
-            Some(MediaKind::Pdf) => {
-                " j/k Files · h/l Page · H/L ±5 Pages · g/G First/Last · f Split · / Filter · r Refresh · o Open · Esc Close "
-            }
-            Some(MediaKind::Video) => {
-                " j/k Files · h/l Scrub · H/L Fine · c Contact Sheet · f Split · / Filter · r Refresh · o Open · Esc Close "
-            }
-            _ => " j/k Files · f Split · / Filter · r Refresh · o Open · Esc Close ",
+        let items: &[(&str, &str)] = match self.selected_entry().map(|e| e.kind) {
+            Some(MediaKind::Pdf) => &[
+                ("j/k", "Files"),
+                ("h/l", "Page"),
+                ("H/L", "±5 Pages"),
+                ("g/G", "First/Last"),
+                ("f", "Split"),
+                ("/", "Filter"),
+                ("r", "Refresh"),
+                ("o", "Open"),
+                ("Esc", "Close"),
+            ],
+            Some(MediaKind::Video) => &[
+                ("j/k", "Files"),
+                ("h/l", "Scrub"),
+                ("H/L", "Fine"),
+                ("c", "Contact Sheet"),
+                ("f", "Split"),
+                ("/", "Filter"),
+                ("r", "Refresh"),
+                ("o", "Open"),
+                ("Esc", "Close"),
+            ],
+            _ => &[
+                ("j/k", "Files"),
+                ("f", "Split"),
+                ("/", "Filter"),
+                ("r", "Refresh"),
+                ("o", "Open"),
+                ("Esc", "Close"),
+            ],
         };
-        frame.render_widget(
-            Paragraph::new(Span::styled(controls, Style::default().fg(theme.dimmed))),
-            area,
-        );
+        let mut spans = Vec::with_capacity(items.len() * 4 + 1);
+        spans.push(Span::raw(" "));
+        for (idx, (key, label)) in items.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(theme.border)));
+            }
+            spans.push(Span::styled(
+                *key,
+                Style::default().fg(theme.help_key).bold(),
+            ));
+            spans.push(Span::styled(
+                format!(" {label}"),
+                Style::default().fg(theme.dimmed),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn selected_entry(&self) -> Option<&MediaEntry> {
@@ -1962,5 +2126,63 @@ mod tests {
             view.handle_mouse(outside_click),
             MediaPreviewMouseResult::Consumed
         );
+    }
+
+    #[test]
+    fn media_preview_renders_rounded_borders_toolbar_and_gato_ssh_hint() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let img = root.join("plot.png");
+        std::fs::write(&img, b"fake").unwrap();
+
+        let mut view = MediaPreviewView::new(
+            "sess-1".to_string(),
+            root.to_path_buf(),
+            "kanagawa-test".to_string(),
+            "Saved `plot.png`".to_string(),
+            Some(img.clone()),
+            MediaPreviewLayout::Full,
+            false,
+            Arc::new(Notify::new()),
+        );
+        // Seed a cached frame so the non-Kitty fallback hint renders deterministically.
+        view.insert_cache(
+            RenderKey::Image(img),
+            RenderedFrame {
+                graphic_key: 1,
+                png_b64: Arc::from("iVBORw0KGgo="),
+                width: 800,
+                height: 600,
+                pdf_pages: None,
+                video_duration_secs: None,
+            },
+        );
+        view.loading_key = None;
+
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let backend = TestBackend::new(110, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| view.render(f, f.area(), &theme)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        // Sleek rounded borders (no Thick heavy corners).
+        assert!(rendered.contains('╭'));
+        assert!(rendered.contains('╰'));
+        assert!(!rendered.contains('┏'));
+        // Toolbar controls & chat star highlight.
+        assert!(rendered.contains("★"));
+        assert!(rendered.contains("◫ Split"));
+        assert!(rendered.contains("GATO_KITTY_ICONS=1"));
+        assert!(!rendered.contains("ARMADA_KITTY_ICONS=1"));
     }
 }

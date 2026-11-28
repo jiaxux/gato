@@ -134,7 +134,7 @@ export function TopBar({
               flush against the divider and read as clipped. The logo alone still
               links to the dashboard. Mobile keeps it, since the zone only takes
               the column width from md up. See #2288. */}
-          <span className={`font-mono text-xs leading-none truncate ${hideWordmark ? "md:hidden" : ""}`}>armada</span>
+          <span className={`font-mono text-xs leading-none truncate ${hideWordmark ? "md:hidden" : ""}`}>gato</span>
         </button>
       </div>
 

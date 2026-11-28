@@ -170,6 +170,15 @@ impl Preview {
 
         if let Some(info_area) = layout.info {
             // Minimal info for terminal view.
+            let (status_dot, status_label, status_style) = if terminal_running {
+                (
+                    "● ",
+                    "Running",
+                    Style::default().fg(theme.terminal_active).bold(),
+                )
+            } else {
+                ("○ ", "Not started", Style::default().fg(theme.dimmed))
+            };
             let mut info_lines = vec![
                 Line::from(vec![
                     Span::styled("Title:   ", Style::default().fg(theme.dimmed)),
@@ -179,30 +188,23 @@ impl Preview {
                     Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
                     Span::styled(
                         shorten_path(&instance.project_path),
-                        Style::default().fg(theme.text),
+                        Style::default().fg(theme.secondary_text()),
                     ),
                 ]),
                 Line::from(vec![
                     Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
-                    Span::styled(
-                        if terminal_running {
-                            "Running"
-                        } else {
-                            "Not started"
-                        },
-                        Style::default().fg(if terminal_running {
-                            theme.terminal_active
-                        } else {
-                            theme.dimmed
-                        }),
-                    ),
+                    Span::styled(status_dot, status_style),
+                    Span::styled(status_label, status_style),
                 ]),
             ];
             if let Some(sandbox) = &instance.sandbox_info {
                 if sandbox.enabled {
                     info_lines.push(Line::from(vec![
                         Span::styled("Sandbox: ", Style::default().fg(theme.dimmed)),
-                        Span::styled(&sandbox.container_name, Style::default().fg(theme.sandbox)),
+                        Span::styled(
+                            &sandbox.container_name,
+                            Style::default().fg(theme.sandbox).bold(),
+                        ),
                     ]));
                 }
             }
@@ -229,16 +231,16 @@ impl Preview {
         if let Some(banner) = layout.banner {
             let mut block = Block::default()
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(theme.border))
+                .border_style(Style::default().fg(theme.chrome_border()))
                 .title(" Terminal Output ")
-                .title_style(Style::default().fg(theme.dimmed));
+                .title_style(Style::default().fg(theme.hint));
             if let Some(indicator) =
                 format_scroll_indicator(line_count, visible_height, scroll_offset)
             {
                 block = block.title_top(
                     Line::from(indicator)
                         .right_aligned()
-                        .style(Style::default().fg(theme.dimmed)),
+                        .style(Style::default().fg(theme.help_key)),
                 );
             }
             frame.render_widget(block, banner_block_area(layout.output, banner));
@@ -246,10 +248,12 @@ impl Preview {
 
         let inner = layout.output;
         if !terminal_running {
-            let hint = Paragraph::new("Press Enter to start terminal")
-                .style(Style::default().fg(theme.dimmed))
-                .alignment(Alignment::Center);
-            frame.render_widget(hint, inner);
+            let line = Line::from(vec![
+                Span::styled("Press ", Style::default().fg(theme.dimmed)),
+                Span::styled("Enter", Style::default().fg(theme.help_key).bold()),
+                Span::styled(" to start terminal", Style::default().fg(theme.dimmed)),
+            ]);
+            render_centered_hint(frame, inner, line);
         } else if let Some(output_text) = parsed_output {
             render_scrolled_output(
                 frame,
@@ -261,10 +265,11 @@ impl Preview {
                 Style::default().fg(theme.text),
             );
         } else {
-            let hint = Paragraph::new("No output available")
-                .style(Style::default().fg(theme.dimmed))
-                .alignment(Alignment::Center);
-            frame.render_widget(hint, inner);
+            let line = Line::from(Span::styled(
+                "No output available",
+                Style::default().fg(theme.dimmed),
+            ));
+            render_centered_hint(frame, inner, line);
         }
     }
 
@@ -314,53 +319,62 @@ impl Preview {
             profile_tool_spans.push(Span::styled("Profile: ", Style::default().fg(theme.dimmed)));
             profile_tool_spans.push(Span::styled(
                 &instance.source_profile,
-                Style::default().fg(theme.accent),
+                Style::default().fg(theme.title).bold(),
             ));
-            profile_tool_spans.push(Span::raw("  "));
+            profile_tool_spans.push(Span::styled(
+                "  ·  ",
+                Style::default().fg(theme.chrome_border()),
+            ));
         }
         profile_tool_spans.push(Span::styled("Tool: ", Style::default().fg(theme.dimmed)));
         profile_tool_spans.push(Span::styled(
             &instance.tool,
-            Style::default().fg(theme.accent),
+            Style::default().fg(theme.accent).bold(),
         ));
         info_lines.push(Line::from(profile_tool_spans));
+
+        let (status_glyph, status_label, status_color, status_bold) = if instance.is_shown_dormant()
+        {
+            // A dormant (idle-reaped, resumable) structured worker reads
+            // "Dormant" in dim amber, distinct from a deliberate Stop or a
+            // live Idle. See #2250.
+            ("⠶ ", "Dormant".to_string(), theme.dormant(), false)
+        } else {
+            let (glyph, color, bold) = match instance.status {
+                crate::session::Status::Running => ("● ", theme.running, true),
+                crate::session::Status::Waiting => ("● ", theme.waiting, true),
+                crate::session::Status::Idle => (
+                    "○ ",
+                    theme.idle_color_at_age(instance.idle_age(), idle_decay_window),
+                    false,
+                ),
+                crate::session::Status::Unknown => ("○ ", theme.waiting, false),
+                crate::session::Status::Stopped => ("○ ", theme.dimmed, false),
+                crate::session::Status::Error => ("✕ ", theme.error, true),
+                crate::session::Status::Starting => ("◌ ", theme.dimmed, false),
+                crate::session::Status::Deleting => ("✕ ", theme.waiting, false),
+                crate::session::Status::Creating => ("◌ ", theme.accent, true),
+            };
+            (glyph, format!("{:?}", instance.status), color, bold)
+        };
+        let status_style = if status_bold {
+            Style::default().fg(status_color).bold()
+        } else {
+            Style::default().fg(status_color)
+        };
 
         info_lines.extend([
             Line::from(vec![
                 Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
                 Span::styled(
                     shorten_path(&instance.project_path),
-                    Style::default().fg(theme.text),
+                    Style::default().fg(theme.secondary_text()),
                 ),
             ]),
             Line::from(vec![
                 Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
-                {
-                    // A dormant (idle-reaped, resumable) structured worker
-                    // reads "Dormant" in dim amber, distinct from a deliberate
-                    // Stop or a live Idle. See #2250.
-                    let (label, color) = if instance.is_shown_dormant() {
-                        ("Dormant".to_string(), theme.dormant())
-                    } else {
-                        (
-                            format!("{:?}", instance.status),
-                            match instance.status {
-                                crate::session::Status::Running => theme.running,
-                                crate::session::Status::Waiting => theme.waiting,
-                                crate::session::Status::Idle => {
-                                    theme.idle_color_at_age(instance.idle_age(), idle_decay_window)
-                                }
-                                crate::session::Status::Unknown => theme.waiting,
-                                crate::session::Status::Stopped => theme.dimmed,
-                                crate::session::Status::Error => theme.error,
-                                crate::session::Status::Starting => theme.dimmed,
-                                crate::session::Status::Deleting => theme.waiting,
-                                crate::session::Status::Creating => theme.accent,
-                            },
-                        )
-                    };
-                    Span::styled(label, Style::default().fg(color))
-                },
+                Span::styled(status_glyph, status_style),
+                Span::styled(status_label, status_style),
             ]),
         ]);
 
@@ -369,7 +383,10 @@ impl Preview {
             if sandbox.enabled {
                 info_lines.push(Line::from(vec![
                     Span::styled("Sandbox: ", Style::default().fg(theme.dimmed)),
-                    Span::styled(&sandbox.container_name, Style::default().fg(theme.sandbox)),
+                    Span::styled(
+                        &sandbox.container_name,
+                        Style::default().fg(theme.sandbox).bold(),
+                    ),
                 ]));
             }
         }
@@ -378,19 +395,19 @@ impl Preview {
         if let Some(wt_info) = &instance.worktree_info {
             info_lines.push(Line::from(""));
             info_lines.push(Line::from(vec![
-                Span::styled("─", Style::default().fg(theme.border)),
-                Span::styled(" Worktree ", Style::default().fg(theme.dimmed)),
-                Span::styled("─", Style::default().fg(theme.border)),
+                Span::styled("──", Style::default().fg(theme.chrome_border())),
+                Span::styled(" Worktree ", Style::default().fg(theme.hint).bold()),
+                Span::styled("────────────", Style::default().fg(theme.chrome_border())),
             ]));
             info_lines.push(Line::from(vec![
                 Span::styled("Branch:  ", Style::default().fg(theme.dimmed)),
-                Span::styled(&wt_info.branch, Style::default().fg(theme.branch)),
+                Span::styled(&wt_info.branch, Style::default().fg(theme.branch).bold()),
             ]));
             info_lines.push(Line::from(vec![
                 Span::styled("Main:    ", Style::default().fg(theme.dimmed)),
                 Span::styled(
                     shorten_path(&wt_info.main_repo_path),
-                    Style::default().fg(theme.text),
+                    Style::default().fg(theme.secondary_text()),
                 ),
             ]));
             if let Some(base) = wt_info.base_branch.as_deref() {
@@ -431,16 +448,16 @@ impl Preview {
         if let Some(banner) = banner {
             let mut block = Block::default()
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(theme.border))
+                .border_style(Style::default().fg(theme.chrome_border()))
                 .title(" Output ")
-                .title_style(Style::default().fg(theme.dimmed));
+                .title_style(Style::default().fg(theme.hint));
             if let Some(indicator) =
                 format_scroll_indicator(line_count, visible_height, scroll_offset)
             {
                 block = block.title_top(
                     Line::from(indicator)
                         .right_aligned()
-                        .style(Style::default().fg(theme.dimmed)),
+                        .style(Style::default().fg(theme.help_key)),
                 );
             }
             frame.render_widget(block, banner_block_area(output, banner));
@@ -477,12 +494,29 @@ impl Preview {
                 Style::default().fg(theme.text),
             );
         } else {
-            let hint = Paragraph::new("No output available")
-                .style(Style::default().fg(theme.dimmed))
-                .alignment(Alignment::Center);
-            frame.render_widget(hint, inner);
+            let line = Line::from(Span::styled(
+                "No output available",
+                Style::default().fg(theme.dimmed),
+            ));
+            render_centered_hint(frame, inner, line);
         }
     }
+}
+
+/// Render a calm single-line placeholder gently centered inside an output pane
+/// so empty states float cleanly instead of pinning against the top separator.
+fn render_centered_hint(frame: &mut Frame, area: Rect, line: Line<'_>) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let top_pad = area.height.saturating_sub(1) / 3;
+    let target = Rect {
+        x: area.x,
+        y: area.y.saturating_add(top_pad),
+        width: area.width,
+        height: area.height.saturating_sub(top_pad),
+    };
+    frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), target);
 }
 
 /// The `Borders::TOP` block that draws the ` Output ` / ` Terminal Output `

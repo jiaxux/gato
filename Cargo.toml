@@ -6,9 +6,9 @@ name = "agent-of-empires"
 version = "1.15.0"
 edition = "2021"
 rust-version = "1.85"
-default-run = "armada"
-authors = ["Armada & Agent of Empires Contributors"]
-description = "Armada — Terminal command center for parallel AI coding agents"
+default-run = "gato"
+authors = ["Gato & Agent of Empires Contributors"]
+description = "Gato — Terminal command center for parallel AI coding agents"
 license = "MIT"
 repository = "https://github.com/jiaxux/agents-of-empire"
 keywords = ["tmux", "tui", "ai", "claude", "terminal"]
@@ -280,14 +280,19 @@ tower = { version = "0.5", features = ["util"] }
 agent-of-empires = { path = ".", default-features = false, features = ["test-support"] }
 
 [profile.release]
+lto = "thin"
+strip = true
+
+[profile.dist]
+inherits = "release"
 lto = true
 codegen-units = 1
-strip = true
 
 [profile.dev-release]
 inherits = "release"
 lto = false
 codegen-units = 16
+incremental = true
 # Land on the release namespace (app dir, tmux prefix, serve port) so a
 # fast-compiled dev-release binary shares state with installed release
 # builds. Use the default `dev` profile when you want the isolated
@@ -310,7 +315,7 @@ path = "tests/e2e/main.rs"
 required-features = ["e2e-tests"]
 
 [[bin]]
-name = "armada"
+name = "gato"
 path = "src/main.rs"
 
 [[bin]]

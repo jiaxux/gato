@@ -699,6 +699,12 @@ fn agent_badge_style(tool: &str, muted: bool, theme: &Theme) -> Style {
         "claude" => theme.waiting,
         "codex" => theme.running,
         "gemini" => theme.branch,
+        "opencode" | "aoe-agent" => theme.title,
+        "copilot" | "omp" => theme.group,
+        "cursor" | "droid" => theme.help_key,
+        "kimi" | "hermes" => theme.sandbox,
+        "qwen" => theme.accent,
+        "pi" | "kiro" | "amp" | "vibe" => theme.hint,
         _ => theme.dimmed,
     };
     Style::default().fg(color)
@@ -993,7 +999,6 @@ impl HomeView {
         if self.media_preview.as_ref().is_some_and(|m| m.is_full()) {
             self.divider_col = None;
             self.main_area_width = 0;
-            self.chat_media_chips.clear();
             if let Some(ref mut media) = self.media_preview {
                 media.render(frame, area, theme);
             }
@@ -1327,7 +1332,7 @@ impl HomeView {
         let profile = self.active_profile_display();
         let title = match &self.view_mode {
             ViewMode::Structured => {
-                compose_list_title("armada", profile, self.group_by, self.sort_order)
+                compose_list_title("gato", profile, self.group_by, self.sort_order)
             }
             ViewMode::Terminal => {
                 compose_list_title("Terminals", profile, self.group_by, self.sort_order)
@@ -1339,6 +1344,24 @@ impl HomeView {
                 self.sort_order,
             ),
         };
+        let show_kitty_brand =
+            self.kitty_icons_enabled && self.view_mode == ViewMode::Structured && area.width >= 14;
+        let block_title = if show_kitty_brand {
+            // Reserve 2 cells at `area.x + 2..area.x + 4` for the Kitty Gato
+            // crest (1 leading space at `area.x + 1`, 2 icon cells, then the
+            // leading space of `title` as a crisp 1-cell gap before `gato`).
+            format!("   {title}")
+        } else {
+            title
+        };
+        if show_kitty_brand {
+            self.agent_icon_slots
+                .push(crate::tui::agent_icons::AgentIconSlot::brand_header(
+                    area.x.saturating_add(2),
+                    area.y,
+                    list_focused,
+                ));
+        }
         let (border_color, title_color) = if list_focused {
             // The selected list uses one focus color for every edge of its box.
             // Session status stays in the row instead of recoloring the outline.
@@ -1367,16 +1390,23 @@ impl HomeView {
             .borders(borders)
             .border_type(BorderType::Thick)
             .border_style(Style::default().fg(border_color))
-            .title(title)
+            .title(block_title)
             .title_style(Style::default().fg(title_color).bold())
             .padding(Padding::horizontal(1));
         if borders.contains(Borders::BOTTOM) && !show_divider {
-            let sort_indicator = format!(" sort: {} ", self.sort_order.label());
+            let label_color = if list_focused {
+                theme.secondary_text()
+            } else {
+                theme.dimmed
+            };
             block = block.title_bottom(
-                Line::from(Span::styled(
-                    sort_indicator,
-                    Style::default().fg(theme.dimmed),
-                ))
+                Line::from(vec![
+                    Span::styled(" sort: ", Style::default().fg(theme.dimmed)),
+                    Span::styled(
+                        format!("{} ", self.sort_order.label()),
+                        Style::default().fg(label_color),
+                    ),
+                ])
                 .right_aligned(),
             );
         }
@@ -1419,14 +1449,33 @@ impl HomeView {
 
         if !self.has_instances() && !self.has_any_groups() {
             let empty_text = vec![
+                Line::from(Span::styled(
+                    "gato",
+                    Style::default().fg(theme.title).bold(),
+                )),
+                Line::from(Span::styled(
+                    "───────",
+                    Style::default().fg(theme.chrome_border()),
+                )),
                 Line::from(""),
-                Line::from("No sessions yet").style(Style::default().fg(theme.dimmed)),
+                Line::from(Span::styled(
+                    "No sessions yet",
+                    Style::default().fg(theme.secondary_text()),
+                )),
                 Line::from(""),
-                Line::from("Press 'n' to create one").style(Style::default().fg(theme.hint)),
-                Line::from("or 'aoe add .'").style(Style::default().fg(theme.hint)),
+                Line::from(vec![
+                    Span::styled("Press ", Style::default().fg(theme.dimmed)),
+                    Span::styled("n", Style::default().fg(theme.help_key).bold()),
+                    Span::styled(" to create one", Style::default().fg(theme.dimmed)),
+                ]),
+                Line::from(vec![
+                    Span::styled("or ", Style::default().fg(theme.dimmed)),
+                    Span::styled("gato add .", Style::default().fg(theme.hint)),
+                ]),
             ];
+            let target = centered_placeholder_area(inner, empty_text.len());
             let para = Paragraph::new(empty_text).alignment(Alignment::Center);
-            frame.render_widget(para, inner);
+            frame.render_widget(para, target);
             return;
         }
 
@@ -1487,10 +1536,11 @@ impl HomeView {
 
         let mut lines: Vec<Line> = Vec::new();
         let mut icon_slots: Vec<crate::tui::agent_icons::AgentIconSlot> = Vec::new();
+        let mut gutter_marks: Vec<(u16, bool)> = Vec::new();
         if scroll.has_more_above {
             lines.push(Line::from(Span::styled(
                 format!("  [{} more above]", scroll.scroll_offset),
-                Style::default().fg(theme.dimmed),
+                Style::default().fg(theme.dimmed).italic(),
             )));
         }
         for (i, item) in self.flat_items[..list_len]
@@ -1519,6 +1569,10 @@ impl HomeView {
                     theme.selection
                 };
                 line = line.style(Style::default().bg(bg));
+                let row_y = list_region.y.saturating_add(lines.len() as u16);
+                if row_y < list_region.bottom() {
+                    gutter_marks.push((row_y, is_selected));
+                }
             }
             if let Some(slot) = self.build_agent_icon_slot(
                 item,
@@ -1536,7 +1590,7 @@ impl HomeView {
             let remaining = list_len - scroll.scroll_offset - scroll.list_visible;
             lines.push(Line::from(Span::styled(
                 format!("  [{} more below]", remaining),
-                Style::default().fg(theme.dimmed),
+                Style::default().fg(theme.dimmed).italic(),
             )));
         }
         frame.render_widget(Paragraph::new(lines), list_region);
@@ -1545,7 +1599,7 @@ impl HomeView {
         if let Some(dy) = divider_y {
             let divider = Line::from(Span::styled(
                 "─".repeat(list_region.width as usize),
-                Style::default().fg(theme.border),
+                Style::default().fg(theme.chrome_border()),
             ));
             frame.render_widget(
                 Paragraph::new(divider),
@@ -1575,7 +1629,7 @@ impl HomeView {
             if sscroll.has_more_above {
                 slines.push(Line::from(Span::styled(
                     format!("  [{} more above]", sscroll.scroll_offset),
-                    Style::default().fg(theme.dimmed),
+                    Style::default().fg(theme.dimmed).italic(),
                 )));
             }
             for (i, item) in shelf_items
@@ -1602,6 +1656,10 @@ impl HomeView {
                         theme.selection
                     };
                     line = line.style(Style::default().bg(bg));
+                    let row_y = shelf_region.y.saturating_add(slines.len() as u16);
+                    if row_y < shelf_region.bottom() {
+                        gutter_marks.push((row_y, is_selected));
+                    }
                 }
                 if let Some(slot) = self.build_agent_icon_slot(
                     item,
@@ -1619,13 +1677,41 @@ impl HomeView {
                 let remaining = shelf_items.len() - sscroll.scroll_offset - sscroll.list_visible;
                 slines.push(Line::from(Span::styled(
                     format!("  [{} more below]", remaining),
-                    Style::default().fg(theme.dimmed),
+                    Style::default().fg(theme.dimmed).italic(),
                 )));
             }
             frame.render_widget(Paragraph::new(slines), shelf_region);
         }
 
-        self.agent_icon_slots = icon_slots;
+        // Paint a crisp 1-cell accent indicator in the left padding gutter
+        // (`inner.x - 1`, strictly between the outer border and the row text)
+        // for the selected / hovered row without shifting any column layout.
+        if inner.x > area.x + 1 && !gutter_marks.is_empty() {
+            let gutter_x = inner.x - 1;
+            let selected_gutter_fg = if list_focused {
+                theme.accent
+            } else {
+                theme.accent_muted()
+            };
+            let buf = frame.buffer_mut();
+            let buf_area = buf.area;
+            for (row_y, is_sel) in gutter_marks {
+                if buf_area.contains(Position::from((gutter_x, row_y))) {
+                    let cell = &mut buf[(gutter_x, row_y)];
+                    if is_sel {
+                        cell.set_symbol("▎")
+                            .set_fg(selected_gutter_fg)
+                            .set_bg(theme.background);
+                    } else {
+                        cell.set_symbol("▏")
+                            .set_fg(theme.border)
+                            .set_bg(theme.background);
+                    }
+                }
+            }
+        }
+
+        self.agent_icon_slots.extend(icon_slots);
 
         // Render the search bar while typing AND while a committed search is
         // live, so the query you searched for stays pinned at the bottom of the
@@ -1793,64 +1879,77 @@ impl HomeView {
 
         use std::borrow::Cow;
 
-        let (icon, text, style): (&str, Cow<str>, Style) = match item {
-            Item::Group {
-                path,
-                name,
-                collapsed,
-                session_count,
-                archived_at,
-                ..
-            } => {
-                let icon = if *collapsed {
-                    ICON_COLLAPSED
-                } else {
-                    ICON_EXPANDED
-                };
-                // Mark pinned project headers with a trailing pin glyph so an
-                // empty (sessionless) pinned project still reads as deliberate
-                // rather than stale. Project view only; the registry lookup is
-                // keyed by the header label.
-                let pinned = self.group_by == GroupByMode::Project
-                    && !crate::session::is_synthetic_project_header(path)
-                    && self.is_project_label_pinned(name);
-                // The top-level shelf section headers get a leading type glyph
-                // so they read as system shelves, not user groups. Project
-                // sub-folders nested under Archived keep the plain label.
-                let section_glyph = if crate::session::is_trash_section_path(path) {
-                    Some(ICON_TRASH_SECTION)
-                } else if crate::session::is_archived_section_path(path) {
-                    Some(ICON_ARCHIVED_SECTION)
-                } else if crate::session::is_inactive_section_path(path) {
-                    Some(ICON_INACTIVE_SECTION)
-                } else {
-                    None
-                };
-                let text = if let Some(glyph) = section_glyph {
-                    Cow::Owned(format!("{} {} ({})", glyph, name, session_count))
-                } else if pinned {
-                    Cow::Owned(format!("{} ({}) {}", name, session_count, ICON_PINNED))
-                } else {
-                    Cow::Owned(format!("{} ({})", name, session_count))
-                };
-                let mut style = Style::default().fg(theme.group).bold();
-                // Both the top-level Trash / Archived shelf headers and any
-                // project sub-folders nested under them (Project mode) now live
-                // below the sort divider in the pinned bottom shelf, so their
-                // physical placement already reads as "shelved". They no longer
-                // need the muted divider treatment to separate them from active
-                // groups; render them like regular folder headers (theme.group
-                // + bold) so they read as real, clickable folders. The leading
-                // section glyph still marks the top-level shelves as system
-                // shelves.
+        if let Item::Group {
+            path,
+            name,
+            collapsed,
+            session_count,
+            archived_at,
+            ..
+        } = item
+        {
+            let icon = if *collapsed {
+                ICON_COLLAPSED
+            } else {
+                ICON_EXPANDED
+            };
+            // Mark pinned project headers with a trailing pin glyph so an
+            // empty (sessionless) pinned project still reads as deliberate
+            // rather than stale. Project view only; the registry lookup is
+            // keyed by the header label.
+            let pinned = self.group_by == GroupByMode::Project
+                && !crate::session::is_synthetic_project_header(path)
+                && self.is_project_label_pinned(name);
+            // The top-level shelf section headers get a leading type glyph
+            // so they read as system shelves, not user groups. Project
+            // sub-folders nested under Archived keep the plain label.
+            let section_glyph = if crate::session::is_trash_section_path(path) {
+                Some(ICON_TRASH_SECTION)
+            } else if crate::session::is_archived_section_path(path) {
+                Some(ICON_ARCHIVED_SECTION)
+            } else if crate::session::is_inactive_section_path(path) {
+                Some(ICON_INACTIVE_SECTION)
+            } else {
+                None
+            };
+            let archived_mod = |s: Style| {
                 if archived_at.is_some() {
-                    // Archived user groups: italic + dim, still visible.
-                    style = style
-                        .add_modifier(ratatui::style::Modifier::ITALIC)
-                        .add_modifier(ratatui::style::Modifier::DIM);
+                    s.add_modifier(Modifier::ITALIC).add_modifier(Modifier::DIM)
+                } else {
+                    s
                 }
-                (icon, text, style)
+            };
+            let sel_mod = |s: Style| {
+                if is_selected {
+                    selected_row_style(s, theme)
+                } else {
+                    s
+                }
+            };
+            let mut chevron_style = sel_mod(archived_mod(Style::default().fg(theme.hint)));
+            let mut name_style = sel_mod(archived_mod(Style::default().fg(theme.group).bold()));
+            let count_style = sel_mod(archived_mod(Style::default().fg(theme.dimmed)));
+            let pin_style = sel_mod(archived_mod(Style::default().fg(theme.help_key)));
+            if is_match {
+                chevron_style = chevron_style.add_modifier(Modifier::BOLD);
+                name_style = name_style.add_modifier(Modifier::BOLD);
             }
+            let mut group_spans = Vec::with_capacity(6);
+            group_spans.push(Span::raw(indent));
+            group_spans.push(Span::styled(format!("{} ", icon), chevron_style));
+            if let Some(glyph) = section_glyph {
+                group_spans.push(Span::styled(format!("{} ", glyph), chevron_style));
+            }
+            group_spans.push(Span::styled(name.clone(), name_style));
+            group_spans.push(Span::styled(format!(" ({})", session_count), count_style));
+            if pinned && section_glyph.is_none() {
+                group_spans.push(Span::styled(format!(" {}", ICON_PINNED), pin_style));
+            }
+            return Line::from(group_spans);
+        }
+
+        let (icon, text, style): (&str, Cow<str>, Style) = match item {
+            Item::Group { .. } => unreachable!(),
             Item::Session { id, .. } => {
                 if let Some(inst) = self.get_instance(id) {
                     match self.view_mode {
@@ -2873,47 +2972,6 @@ impl HomeView {
         self.active_preview_cache().captured_lines
     }
 
-    /// Re-scan the currently visible chat text for existing image/PDF/video
-    /// paths only when the selected session or captured content actually
-    /// changed (O(1) hash check on unchanged frames so live-send stays fast).
-    fn refresh_chat_media_paths(&mut self) {
-        use std::hash::{Hash, Hasher};
-
-        let Some(session_id) = self.selected_session.clone() else {
-            self.chat_media_cache_key = None;
-            self.chat_media_paths.clear();
-            return;
-        };
-        let Some(project_path) = self
-            .get_instance(&session_id)
-            .map(|inst| inst.project_path.clone())
-        else {
-            self.chat_media_cache_key = None;
-            self.chat_media_paths.clear();
-            return;
-        };
-
-        let content_hash = {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            self.preview_cache.content.hash(&mut hasher);
-            hasher.finish()
-        };
-        if self
-            .chat_media_cache_key
-            .as_ref()
-            .is_some_and(|(id, h)| id == &session_id && *h == content_hash)
-        {
-            return;
-        }
-
-        let plain = self.preview_plain_text();
-        let root = std::path::Path::new(&project_path);
-        let mut paths = crate::tui::media_preview::extract_media_paths_from_text(&plain, root);
-        paths.truncate(6);
-        self.chat_media_cache_key = Some((session_id, content_hash));
-        self.chat_media_paths = paths;
-    }
-
     pub(super) fn preview_plain_text(&self) -> String {
         if let Some(parsed) = self.preview_cache.parsed_text.as_ref() {
             let mut out = String::new();
@@ -2929,85 +2987,7 @@ impl HomeView {
         }
     }
 
-    /// Render the compact 1-line clickable media bar at the bottom of the chat
-    /// preview pane whenever the agent's output mentions existing image, PDF,
-    /// or video files. Clicking any chip opens it right beside the chat.
-    fn render_chat_media_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        if area.width < 12 || area.height == 0 || self.chat_media_paths.is_empty() {
-            return;
-        }
-        let active_docked_path = self
-            .media_preview
-            .as_ref()
-            .filter(|m| m.is_docked())
-            .and_then(|m| m.selected_path())
-            .map(std::path::Path::to_path_buf);
-
-        let browse_label = " Browse ";
-        let browse_w = unicode_width::UnicodeWidthStr::width(browse_label) as u16;
-        let max_chips_x = area.right().saturating_sub(browse_w + 1);
-
-        let mut x = area.x;
-        let y = area.y;
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        let prefix = "📎 ";
-        let prefix_w = unicode_width::UnicodeWidthStr::width(prefix) as u16;
-        if x + prefix_w < max_chips_x {
-            spans.push(Span::styled(prefix, Style::default().fg(theme.accent)));
-            x += prefix_w;
-        }
-
-        for path in &self.chat_media_paths {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            let short = truncate_to_width(&name, 22);
-            let label = format!(" {short} ");
-            let w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
-            if x + w > max_chips_x {
-                break;
-            }
-            let is_active = active_docked_path.as_deref() == Some(path.as_path());
-            let style = if is_active {
-                Style::default()
-                    .fg(theme.background)
-                    .bg(theme.accent)
-                    .bold()
-            } else {
-                Style::default().fg(theme.text).bg(theme.session_selection)
-            };
-            self.chat_media_chips
-                .push((Rect::new(x, y, w, 1), Some(path.clone())));
-            spans.push(Span::styled(label, style));
-            x += w;
-            if x < max_chips_x {
-                spans.push(Span::raw(" "));
-                x += 1;
-            }
-        }
-
-        if x + browse_w <= area.right() {
-            let pad = area.right() - x - browse_w;
-            if pad > 0 {
-                spans.push(Span::raw(" ".repeat(pad as usize)));
-                x += pad;
-            }
-            self.chat_media_chips
-                .push((Rect::new(x, y, browse_w, 1), None));
-            spans.push(Span::styled(
-                browse_label,
-                Style::default()
-                    .fg(theme.dimmed)
-                    .bg(theme.session_selection),
-            ));
-        }
-
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: PaneLayout) {
-        self.chat_media_chips.clear();
         // Auto-close a docked media split when the user switches to a different
         // session so Session A's PDF never lingers beside Session B's chat.
         if self.media_preview.as_ref().is_some_and(|m| {
@@ -3162,9 +3142,12 @@ impl HomeView {
                 ViewMode::Terminal => " Terminal Preview ".to_string(),
                 ViewMode::Tool(name) => format!(" {} Preview ", name),
             };
-            block = block
-                .title(title)
-                .title_style(Style::default().fg(title_color));
+            let title_style = if self.live_send.is_some() {
+                Style::default().fg(title_color).bold()
+            } else {
+                Style::default().fg(title_color)
+            };
+            block = block.title(title).title_style(title_style);
 
             // Advertise the info-header toggle. The `i` key toggles
             // `show_preview_info`, which gates the info header in every
@@ -3173,10 +3156,10 @@ impl HomeView {
             // so the hint applies everywhere except the compact branch
             // above, where the outer title is already taken.
             let key = if self.strict_hotkeys { "I" } else { "i" };
-            let hint_text = if self.show_preview_info {
-                format!(" hide info with {key} ")
+            let hint_prefix = if self.show_preview_info {
+                " hide info with "
             } else {
-                format!(" show info with {key} ")
+                " show info with "
             };
             let hint_style = Style::default().fg(theme.dimmed).italic();
 
@@ -3206,9 +3189,13 @@ impl HomeView {
                 None
             };
 
-            let mut hint_spans = vec![Span::styled(hint_text, hint_style)];
+            let mut hint_spans = vec![
+                Span::styled(hint_prefix, hint_style),
+                Span::styled(key, Style::default().fg(theme.hint).bold()),
+                Span::styled(" ", hint_style),
+            ];
             if let Some(ind) = scroll_indicator {
-                hint_spans.push(Span::styled(ind, hint_style));
+                hint_spans.push(Span::styled(ind, Style::default().fg(theme.help_key)));
             }
             block = block.title_top(Line::from(hint_spans).right_aligned());
         }
@@ -3438,25 +3425,22 @@ impl HomeView {
                     // (or claims the full `inner` when the header is hidden /
                     // compact), so `output.height` is the exact visible body. No
                     // second banner subtraction here, no parallel split to drift.
-                    let pre_chat_inner = if !self.chat_media_paths.is_empty() && inner.height >= 5 {
-                        Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
-                    } else {
-                        inner
-                    };
-                    let pre_pane_area = self
+                    let pane_area = self
                         .selected_session
                         .as_ref()
                         .and_then(|id| self.get_instance(id))
                         .map(|inst| {
                             preview::PreviewLayout::compute(
-                                pre_chat_inner,
+                                inner,
                                 compact,
                                 self.show_preview_info,
                                 preview::agent_info_height(inst),
                             )
                             .output
                         })
-                        .unwrap_or(pre_chat_inner);
+                        .unwrap_or(inner);
+                    self.preview_pane_area = pane_area;
+                    self.preview_visible_rows = pane_area.height as usize;
                     // Refresh the raw `content` cache, then ensure the
                     // parsed `Text<'static>` cache reflects it. Doing
                     // the parse here (under `&mut self.preview_cache`)
@@ -3464,38 +3448,11 @@ impl HomeView {
                     // `parsed_text` and on `self.get_instance` can
                     // coexist in the actual render call.
                     let cap_start = Instant::now();
-                    self.refresh_preview_cache_if_needed(pre_pane_area.width, pre_pane_area.height);
+                    self.refresh_preview_cache_if_needed(pane_area.width, pane_area.height);
                     self.preview_timings.capture = cap_start.elapsed();
                     let parse_start = Instant::now();
                     self.preview_cache.ensure_parsed();
                     self.preview_timings.parse = parse_start.elapsed();
-                    self.refresh_chat_media_paths();
-
-                    let (chat_inner, media_bar_rect) =
-                        if !self.chat_media_paths.is_empty() && inner.height >= 5 {
-                            (
-                                Rect::new(inner.x, inner.y, inner.width, inner.height - 1),
-                                Some(Rect::new(inner.x, inner.bottom() - 1, inner.width, 1)),
-                            )
-                        } else {
-                            (inner, None)
-                        };
-                    let pane_area = self
-                        .selected_session
-                        .as_ref()
-                        .and_then(|id| self.get_instance(id))
-                        .map(|inst| {
-                            preview::PreviewLayout::compute(
-                                chat_inner,
-                                compact,
-                                self.show_preview_info,
-                                preview::agent_info_height(inst),
-                            )
-                            .output
-                        })
-                        .unwrap_or(chat_inner);
-                    self.preview_pane_area = pane_area;
-                    self.preview_visible_rows = pane_area.height as usize;
                     let total_lines = self
                         .preview_cache
                         .parsed_text
@@ -3503,11 +3460,11 @@ impl HomeView {
                         .map_or(0, |t| t.lines.len());
                     self.set_preview_text_view(pane_area, total_lines);
 
-                    if let Some(id) = &self.selected_session {
-                        if let Some(inst) = self.get_instance(id) {
+                    if let Some(id) = self.selected_session.clone() {
+                        if let Some(inst) = self.get_instance(&id) {
                             Preview::render_with_cache(
                                 frame,
-                                chat_inner,
+                                inner,
                                 inst,
                                 CachedPreview::from_text(self.preview_cache.parsed_text.as_ref()),
                                 self.preview_scroll_offset,
@@ -3518,13 +3475,12 @@ impl HomeView {
                             );
                         }
                     } else {
-                        let hint = Paragraph::new("Select a session to preview")
-                            .style(Style::default().fg(theme.dimmed))
-                            .alignment(Alignment::Center);
-                        frame.render_widget(hint, chat_inner);
-                    }
-                    if let Some(bar_rect) = media_bar_rect {
-                        self.render_chat_media_bar(frame, bar_rect, theme);
+                        self.render_empty_preview(
+                            frame,
+                            inner,
+                            "Select a session to preview",
+                            theme,
+                        );
                     }
                 }
             }
@@ -3635,10 +3591,12 @@ impl HomeView {
                         );
                     }
                 } else {
-                    let hint = Paragraph::new("Select a session to preview terminal")
-                        .style(Style::default().fg(theme.dimmed))
-                        .alignment(Alignment::Center);
-                    frame.render_widget(hint, inner);
+                    self.render_empty_preview(
+                        frame,
+                        inner,
+                        "Select a session to preview terminal",
+                        theme,
+                    );
                 }
             }
             ViewMode::Tool(ref tool_name) => {
@@ -3695,10 +3653,12 @@ impl HomeView {
                         );
                     }
                 } else {
-                    let hint = Paragraph::new("Select a session to preview tool")
-                        .style(Style::default().fg(theme.dimmed))
-                        .alignment(Alignment::Center);
-                    frame.render_widget(hint, inner);
+                    self.render_empty_preview(
+                        frame,
+                        inner,
+                        "Select a session to preview tool",
+                        theme,
+                    );
                 }
             }
         }
@@ -3827,6 +3787,70 @@ impl HomeView {
         }
     }
 
+    /// Centered Gato empty-state card rendered when no session is selected.
+    /// Places the crisp Kitty Gato hero crest above the wordmark when Kitty
+    /// Graphics is active, and falls back to clean Kanagawa typography otherwise.
+    fn render_empty_preview(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        subtitle: &'static str,
+        theme: &Theme,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let hero_cols = crate::tui::agent_icons::KITTY_BRAND_HERO_COLS;
+        let hero_rows = crate::tui::agent_icons::KITTY_BRAND_HERO_ROWS;
+        let show_hero = self.kitty_icons_enabled
+            && area.width >= hero_cols.saturating_add(4)
+            && area.height >= hero_rows.saturating_add(8);
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if show_hero {
+            for _ in 0..hero_rows {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            "g a t o",
+            Style::default().fg(theme.title).bold(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "────────────",
+            Style::default().fg(theme.chrome_border()),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            subtitle,
+            Style::default().fg(theme.secondary_text()),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("n", Style::default().fg(theme.help_key).bold()),
+            Span::styled(" new", Style::default().fg(theme.dimmed)),
+            Span::styled("  ·  ", Style::default().fg(theme.chrome_border())),
+            Span::styled("/", Style::default().fg(theme.help_key).bold()),
+            Span::styled(" search", Style::default().fg(theme.dimmed)),
+            Span::styled("  ·  ", Style::default().fg(theme.chrome_border())),
+            Span::styled("?", Style::default().fg(theme.help_key).bold()),
+            Span::styled(" help", Style::default().fg(theme.dimmed)),
+        ]));
+
+        let target = centered_placeholder_area(area, lines.len());
+        if show_hero {
+            let hero_x = area
+                .x
+                .saturating_add(area.width.saturating_sub(hero_cols) / 2);
+            self.agent_icon_slots
+                .push(crate::tui::agent_icons::AgentIconSlot::brand_hero(
+                    hero_x, target.y,
+                ));
+        }
+        frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), target);
+    }
+
     fn render_creating_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let selected_id = match &self.selected_session {
             Some(id) => id.clone(),
@@ -3857,13 +3881,16 @@ impl HomeView {
             ]),
             Line::from(vec![
                 Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
-                Span::styled(&inst.project_path, Style::default().fg(theme.text)),
+                Span::styled(
+                    &inst.project_path,
+                    Style::default().fg(theme.secondary_text()),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
                 Span::styled(
                     format!("{} Creating...", spinner),
-                    Style::default().fg(theme.accent),
+                    Style::default().fg(theme.accent).bold(),
                 ),
             ]),
             Line::from(""),
@@ -3873,9 +3900,9 @@ impl HomeView {
         // Hook output section
         let block = Block::default()
             .borders(Borders::TOP)
-            .border_style(Style::default().fg(theme.border))
+            .border_style(Style::default().fg(theme.chrome_border()))
             .title(" Hook Output ")
-            .title_style(Style::default().fg(theme.dimmed));
+            .title_style(Style::default().fg(theme.hint));
 
         let inner = block.inner(chunks[1]);
         frame.render_widget(block, chunks[1]);
@@ -3920,7 +3947,7 @@ impl HomeView {
             }
             lines.push(Line::from(vec![
                 Span::styled(" Press ", Style::default().fg(theme.dimmed)),
-                Span::styled("Ctrl+C", Style::default().fg(theme.hint)),
+                Span::styled("Ctrl+C", Style::default().fg(theme.help_key).bold()),
                 Span::styled(" to cancel", Style::default().fg(theme.dimmed)),
             ]));
 
@@ -3958,25 +3985,35 @@ impl HomeView {
             format!("\"{}\" is parked. Its agent was stopped.", title)
         };
         let mut lines = vec![
-            Line::from(""),
+            Line::from(vec![
+                Span::styled(
+                    format!("{} ", ICON_ARCHIVED_SECTION),
+                    Style::default().fg(theme.hint),
+                ),
+                Span::styled("Archived", Style::default().fg(theme.title).bold()),
+            ]),
             Line::from(Span::styled(
-                "Archived",
-                Style::default().fg(theme.text).bold(),
+                "──────────",
+                Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
-            Line::from(Span::styled(parked, Style::default().fg(theme.dimmed))),
+            Line::from(Span::styled(
+                parked,
+                Style::default().fg(theme.secondary_text()),
+            )),
         ];
         push_shelf_error_lines(&mut lines, inst, theme);
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("Press ", Style::default().fg(theme.dimmed)),
-            Span::styled(key, Style::default().fg(theme.hint).bold()),
+            Span::styled(key, Style::default().fg(theme.help_key).bold()),
             Span::styled(" to unarchive it.", Style::default().fg(theme.dimmed)),
         ]));
+        let target = centered_placeholder_area(area, lines.len());
         let para = Paragraph::new(lines)
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: false });
-        frame.render_widget(para, area);
+        frame.render_widget(para, target);
     }
 
     /// Shared "Deleting" takeover for the archived/trashed placeholders while
@@ -3995,18 +4032,25 @@ impl HomeView {
             format!("\"{}\" is being permanently deleted.", title)
         };
         let lines = vec![
-            Line::from(""),
             Line::from(Span::styled(
                 "Deleting",
-                Style::default().fg(theme.text).bold(),
+                Style::default().fg(theme.waiting).bold(),
+            )),
+            Line::from(Span::styled(
+                "──────────",
+                Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
-            Line::from(Span::styled(body, Style::default().fg(theme.dimmed))),
+            Line::from(Span::styled(
+                body,
+                Style::default().fg(theme.secondary_text()),
+            )),
         ];
+        let target = centered_placeholder_area(area, lines.len());
         let para = Paragraph::new(lines)
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: false });
-        frame.render_widget(para, area);
+        frame.render_widget(para, target);
     }
 
     /// Calm placeholder shown when the selected session is in the trash. Its
@@ -4041,37 +4085,47 @@ impl HomeView {
         let hint = if self.view_mode == ViewMode::Terminal {
             Line::from(vec![
                 Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                Span::styled(restore_key, Style::default().fg(theme.hint).bold()),
+                Span::styled(restore_key, Style::default().fg(theme.help_key).bold()),
                 Span::styled(" to restore.", Style::default().fg(theme.dimmed)),
             ])
         } else {
             Line::from(vec![
                 Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                Span::styled(restore_key, Style::default().fg(theme.hint).bold()),
+                Span::styled(restore_key, Style::default().fg(theme.help_key).bold()),
                 Span::styled(" to restore, or ", Style::default().fg(theme.dimmed)),
                 Span::styled(
                     if self.strict_hotkeys { "D" } else { "d" },
-                    Style::default().fg(theme.hint).bold(),
+                    Style::default().fg(theme.error).bold(),
                 ),
                 Span::styled(" to delete permanently.", Style::default().fg(theme.dimmed)),
             ])
         };
         let mut lines = vec![
-            Line::from(""),
+            Line::from(vec![
+                Span::styled(
+                    format!("{} ", ICON_TRASH_SECTION),
+                    Style::default().fg(theme.hint),
+                ),
+                Span::styled("Trash", Style::default().fg(theme.title).bold()),
+            ]),
             Line::from(Span::styled(
-                "Trash",
-                Style::default().fg(theme.text).bold(),
+                "──────────",
+                Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
-            Line::from(Span::styled(body, Style::default().fg(theme.dimmed))),
+            Line::from(Span::styled(
+                body,
+                Style::default().fg(theme.secondary_text()),
+            )),
         ];
         push_shelf_error_lines(&mut lines, inst, theme);
         lines.push(Line::from(""));
         lines.push(hint);
+        let target = centered_placeholder_area(area, lines.len());
         let para = Paragraph::new(lines)
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: false });
-        frame.render_widget(para, area);
+        frame.render_widget(para, target);
     }
 
     /// Calm placeholder shown when the selected session's pane is simply gone
@@ -4080,25 +4134,29 @@ impl HomeView {
     /// icon still signals the state in the sidebar.
     fn render_stopped_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let lines = vec![
-            Line::from(""),
             Line::from(Span::styled(
                 "Stopped",
-                Style::default().fg(theme.text).bold(),
+                Style::default().fg(theme.title).bold(),
+            )),
+            Line::from(Span::styled(
+                "──────────",
+                Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
             Line::from(Span::styled(
                 "This session isn't running.",
-                Style::default().fg(theme.dimmed),
+                Style::default().fg(theme.secondary_text()),
             )),
             Line::from(""),
             Line::from(vec![
                 Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                Span::styled("Enter", Style::default().fg(theme.hint).bold()),
+                Span::styled("Enter", Style::default().fg(theme.help_key).bold()),
                 Span::styled(" to start it.", Style::default().fg(theme.dimmed)),
             ]),
         ];
+        let target = centered_placeholder_area(area, lines.len());
         let para = Paragraph::new(lines).alignment(Alignment::Center);
-        frame.render_widget(para, area);
+        frame.render_widget(para, target);
     }
 
     /// Placeholder shown when the selected session renders as a structured
@@ -4126,25 +4184,34 @@ impl HomeView {
             }
         };
         let lines = vec![
-            Line::from(""),
             Line::from(Span::styled(
                 "Structured view",
-                Style::default().fg(theme.text).bold(),
+                Style::default().fg(theme.title).bold(),
+            )),
+            Line::from(Span::styled(
+                "──────────",
+                Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
-            Line::from(Span::styled(body, Style::default().fg(theme.dimmed))),
+            Line::from(Span::styled(
+                body,
+                Style::default().fg(theme.secondary_text()),
+            )),
             Line::from(""),
             Line::from(vec![
                 Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                Span::styled("Enter", Style::default().fg(theme.hint).bold()),
+                Span::styled("Enter", Style::default().fg(theme.help_key).bold()),
                 Span::styled(
                     " to open it (offers to start a local `aoe serve` daemon if none is running).",
                     Style::default().fg(theme.dimmed),
                 ),
             ]),
         ];
-        let para = Paragraph::new(lines).alignment(Alignment::Center);
-        frame.render_widget(para, area);
+        let target = centered_placeholder_area(area, lines.len());
+        let para = Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(para, target);
     }
 
     fn render_status_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -4173,12 +4240,20 @@ impl HomeView {
                 live_send_destination_label(&state.target, self.get_instance(&state.session_id));
             let chip = format!(" \u{25CF} {destination} ");
             // Keep the destination on the same background as the rest of the
-            // footer. Accent-colored text preserves its identity without a
-            // separate filled box.
+            // footer. A subtle live-green dot pairs with accent-colored text to
+            // signal an active relay without a loud filled box.
+            let chip_dot_style = Style::default()
+                .fg(theme.running)
+                .bg(theme.background)
+                .bold();
             let chip_style = Style::default()
                 .fg(theme.accent)
                 .bg(theme.background)
                 .bold();
+            let chip_spans = [
+                Span::styled(" \u{25CF} ", chip_dot_style),
+                Span::styled(format!("{destination} "), chip_style),
+            ];
 
             // Ctrl+C in live mode is forwarded to the agent (not a quit); the
             // footer flashes a reminder for a few seconds after each press so
@@ -4205,10 +4280,21 @@ impl HomeView {
                         .saturating_sub(unicode_width::UnicodeWidthStr::width(chip.as_str()));
                     let menu = truncate_to_width(&menu, menu_budget);
                     let spans = vec![
-                        Span::styled(chip, chip_style),
-                        Span::styled(menu, Style::default().fg(theme.accent).bold()),
+                        chip_spans[0].clone(),
+                        chip_spans[1].clone(),
+                        Span::styled(
+                            menu,
+                            Style::default()
+                                .fg(theme.help_key)
+                                .bg(theme.background)
+                                .bold(),
+                        ),
                     ];
-                    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+                    frame.render_widget(
+                        Paragraph::new(Line::from(spans))
+                            .style(Style::default().bg(theme.background)),
+                        area,
+                    );
                     return;
                 }
             }
@@ -4281,35 +4367,57 @@ impl HomeView {
             let title_budget = (area.width as usize).saturating_sub(fixed_width);
             let title = truncate_to_width(&raw_title, title_budget);
             let mut spans: Vec<Span<'static>> = vec![
-                Span::styled(chip, chip_style),
-                Span::raw(" "),
-                Span::styled(title, Style::default().fg(theme.text).bold()),
+                chip_spans[0].clone(),
+                chip_spans[1].clone(),
+                Span::styled(" ", Style::default().bg(theme.background)),
+                Span::styled(
+                    title,
+                    Style::default().fg(theme.text).bg(theme.background).bold(),
+                ),
             ];
             if !scroll.is_empty() {
                 spans.push(Span::styled(
                     scroll,
-                    Style::default().fg(theme.dimmed).italic(),
+                    Style::default()
+                        .fg(theme.help_key)
+                        .bg(theme.background)
+                        .italic(),
                 ));
             }
-            spans.push(Span::raw("  "));
+            spans.push(Span::styled("  ", Style::default().bg(theme.background)));
             if !flash.is_empty() {
                 spans.push(Span::styled(
                     flash,
-                    Style::default().fg(theme.running).bold(),
+                    Style::default()
+                        .fg(theme.running)
+                        .bg(theme.background)
+                        .bold(),
                 ));
             }
             spans.push(Span::styled(
                 chord,
-                Style::default().fg(theme.accent).bold(),
+                Style::default()
+                    .fg(theme.help_key)
+                    .bg(theme.background)
+                    .bold(),
             ));
-            spans.push(Span::styled(suffix, Style::default().fg(theme.dimmed)));
+            spans.push(Span::styled(
+                suffix,
+                Style::default().fg(theme.dimmed).bg(theme.background),
+            ));
             if !leader_hint.is_empty() {
                 spans.push(Span::styled(
                     leader_hint,
-                    Style::default().fg(theme.dimmed).italic(),
+                    Style::default()
+                        .fg(theme.dimmed)
+                        .bg(theme.background)
+                        .italic(),
                 ));
             }
-            frame.render_widget(Paragraph::new(Line::from(spans)), area);
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.background)),
+                area,
+            );
             return;
         }
 
@@ -4320,8 +4428,12 @@ impl HomeView {
             .fg(theme.accent)
             .bg(theme.background)
             .bold();
-        let desc_style = Style::default().fg(theme.dimmed).bg(theme.background);
-        let sep_style = Style::default().fg(theme.border).bg(theme.background);
+        let desc_style = Style::default()
+            .fg(theme.secondary_text())
+            .bg(theme.background);
+        let sep_style = Style::default()
+            .fg(theme.chrome_border())
+            .bg(theme.background);
         let strict = self.strict_hotkeys;
 
         // A committed search (Enter pressed, search box closed, matches kept)
@@ -4376,21 +4488,46 @@ impl HomeView {
                 let context = footer_session_context(inst);
                 let max_width = (area.width as usize / 3).clamp(10, 40);
                 if let Some(density) = footer_context_density(&context, max_width) {
+                    let state_color = match context.state {
+                        "Running" => theme.running,
+                        "Waiting" => theme.waiting,
+                        "Error" => theme.error,
+                        "Dormant" => theme.dormant(),
+                        "Creating" => theme.accent,
+                        _ => theme.secondary_text(),
+                    };
                     let mut spans = vec![
-                        Span::styled("◆ ", key_style),
-                        Span::styled(context.agent, desc_style.add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "◆ ",
+                            Style::default().fg(theme.title).bg(theme.background).bold(),
+                        ),
+                        Span::styled(
+                            context.agent,
+                            Style::default().fg(theme.text).bg(theme.background).bold(),
+                        ),
                     ];
                     if matches!(
                         density,
                         FooterContextDensity::AgentState | FooterContextDensity::Full
                     ) {
                         spans.push(Span::styled(" · ", sep_style));
-                        spans.push(Span::styled(context.state, desc_style));
+                        spans.push(Span::styled(
+                            context.state,
+                            Style::default().fg(state_color).bg(theme.background),
+                        ));
                     }
                     if density == FooterContextDensity::Full {
                         if let Some(detail) = context.detail {
+                            let detail_color = if detail.starts_with('@') {
+                                theme.hint
+                            } else {
+                                theme.branch
+                            };
                             spans.push(Span::styled(" · ", sep_style));
-                            spans.push(Span::styled(detail, desc_style));
+                            spans.push(Span::styled(
+                                detail,
+                                Style::default().fg(detail_color).bg(theme.background),
+                            ));
                         }
                     }
                     // Informational context yields before executable actions on
@@ -4751,7 +4888,9 @@ impl HomeView {
         status: Option<&str>,
         image_update: Option<&ImageUpdate>,
     ) {
-        let update_style = Style::default().fg(theme.waiting).bold();
+        let key_style = Style::default().fg(theme.help_key).bold();
+        let text_style = Style::default().fg(theme.text);
+        let muted_style = Style::default().fg(theme.secondary_text());
         // The Update key is `u` (`Ctrl+u` in strict mode); pull the label from
         // the binding registry so this hint can't drift from the dispatcher.
         let update_key =
@@ -4760,24 +4899,60 @@ impl HomeView {
         // sandbox-image update. Only one banner shows at a time, so its keys
         // ([u]/[Ctrl+x]) are unambiguous; a lower-priority banner surfaces once
         // the ones above it clear.
-        let text = if let Some(s) = status {
-            format!(" {s}  [Ctrl+x] dismiss")
+        let spans: Vec<Span<'static>> = if let Some(s) = status {
+            vec![
+                Span::styled(format!(" {s}  "), text_style.bold()),
+                Span::styled("[Ctrl+x]", key_style),
+                Span::styled(" dismiss", muted_style),
+            ]
         } else if let Some(info) = info {
             // Reassure users (issue #2220) that updating is safe: it never
             // tears down or interrupts running sessions. Kept after the keys so
             // the action hints stay visible first on narrow terminals.
-            format!(
-                " update available {} → {}  [{update_key}] update  [Ctrl+x] dismiss  ·  running sessions stay safe",
-                info.current_version, info.latest_version
-            )
+            vec![
+                Span::styled(" ✦ ", key_style),
+                Span::styled("update available ", muted_style),
+                Span::styled(
+                    format!("{} → {}  ", info.current_version, info.latest_version),
+                    text_style.bold(),
+                ),
+                Span::styled(format!("[{update_key}]"), key_style),
+                Span::styled(" update  ", muted_style),
+                Span::styled("[Ctrl+x]", key_style),
+                Span::styled(" dismiss  ", muted_style),
+                Span::styled("·", Style::default().fg(theme.chrome_border())),
+                Span::styled("  running sessions stay safe", muted_style),
+            ]
         } else if image_update.is_some() {
-            format!(" sandbox image update available  [{update_key}] pull  [Ctrl+x] dismiss")
+            vec![
+                Span::styled(" ✦ ", key_style),
+                Span::styled("sandbox image update available  ", text_style),
+                Span::styled(format!("[{update_key}]"), key_style),
+                Span::styled(" pull  ", muted_style),
+                Span::styled("[Ctrl+x]", key_style),
+                Span::styled(" dismiss", muted_style),
+            ]
         } else {
             return;
         };
-        let bar = Paragraph::new(Line::from(Span::styled(text, update_style)))
-            .style(Style::default().bg(theme.selection));
+        let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.selection));
         frame.render_widget(bar, area);
+    }
+}
+
+/// Offset a centered placeholder block softly down into the upper-middle third
+/// of `area` so empty/archived/stopped cards float calmly instead of crowding
+/// the top edge.
+fn centered_placeholder_area(area: Rect, line_count: usize) -> Rect {
+    if area.height == 0 {
+        return area;
+    }
+    let top_pad = area.height.saturating_sub(line_count as u16) / 3;
+    Rect {
+        x: area.x,
+        y: area.y.saturating_add(top_pad),
+        width: area.width,
+        height: area.height.saturating_sub(top_pad),
     }
 }
 

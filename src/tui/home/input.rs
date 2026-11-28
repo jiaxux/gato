@@ -3978,8 +3978,7 @@ impl HomeView {
         if self.media_preview.is_some() {
             self.media_preview = None;
         } else {
-            let first = self.chat_media_paths.first().cloned();
-            self.open_docked_media_for_selected(first);
+            self.open_docked_media_for_selected(None);
         }
     }
 
