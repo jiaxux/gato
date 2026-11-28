@@ -75,7 +75,16 @@ The key tmux shortcut to know: **`Ctrl+b d`** detaches from a session and return
 
 ### This version (jiaxux/agents-of-empire)
 
-This repo is a customized AoE 1.15.0 with Fleet Operations and approval autopilot. Install it with one script; it installs anything missing (tmux, Node.js, Rust) with Homebrew on macOS, builds `aoe` with the web dashboard, and puts it in `~/.local/bin`:
+This repo is a self-contained fork of AoE 1.15.0 with Fleet Operations, approval autopilot, and the following additions:
+
+- **Antigravity support**: lifecycle hooks, session resume, `/fork` with automatic native `/rename` sync, and VT live-preview flicker/cursor-drift fixes.
+- **Sidebar brand logos**: embedded 48×48 PNG logos for Antigravity, Claude, Codex/ChatGPT, Gemini, OpenCode, Copilot, Cursor, Kimi, and Qwen rendered before each chat name via the Kitty Graphics Protocol (automatic in Ghostty, Kitty, WezTerm, SSH, and tmux with passthrough; automatic 1-cell Unicode fallback elsewhere; override with `AOE_KITTY_ICONS=0|1`).
+- **Inactive buffer folder**: press `b` to park or unbuffer a chat into the `Inactive` folder without killing it; chats automatically return to the active list when they resume (`B` opens *New Session from Project*).
+- **Native chat rename bijection**: renaming or forking a session syncs the native chat title in Claude, Codex, and Antigravity.
+- **Kill and crash isolation**: dedicated `aoe` tmux socket (with automatic fallback to legacy default-socket sessions), exact-match tmux targets, and parent-verified live-pane PID-tree teardown so killing or crashing one session never kills other chats.
+- **SSH media / PDF / image previews**: if `yazi` is installed, `./install.sh` automatically registers `[tools.yazi]` (`Alt+f` or `;`) with `allow-passthrough on` for inline Ghostty/Kitty previews over SSH.
+
+Install it with one script; it installs anything missing (tmux, Node.js, Rust) with Homebrew on macOS, builds `aoe` with the web dashboard, configures `config.toml`, and installs to `~/.local/bin`:
 
 ```bash
 git clone git@github.com:jiaxux/agents-of-empire.git
@@ -83,9 +92,9 @@ cd agents-of-empire
 ./install.sh
 ```
 
-The first build takes about 8 minutes. To update later, run `git pull && ./install.sh`.
+The first build takes about 6-8 minutes. To update later, run `git pull && ./install.sh`.
 
-On Linux, install tmux, Node.js, and Rust yourself first. If your distro's default `cc` is GCC 9 (Ubuntu 20.04), also install `gcc-11` or `clang`; the TLS library refuses GCC 9, and the script switches to the newer compiler on its own.
+On Linux, install tmux, Node.js, and Rust yourself first (plus `yazi`, `poppler-utils`, and `ffmpegthumbnailer` if you want inline SSH media/PDF previews). If your distro's default `cc` is GCC 9 (Ubuntu 20.04), also install `gcc-11` or `clang`; the TLS library refuses GCC 9, and the script switches to the newer compiler on its own.
 
 Don't use `aoe update`: it downloads the stock upstream release and replaces this build. The install script turns off update checks for that reason. To remove AoE, run `aoe uninstall`.
 

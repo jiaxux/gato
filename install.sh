@@ -159,6 +159,17 @@ else
   ok "updated $cfg"
 fi
 
+# Wire up yazi as a persistent tool session (Alt+f / `;`) when installed, so
+# image/PDF/video previews work out of the box locally and over SSH.
+if have yazi; then
+  if ! grep -q '^\[tools\.yazi\][[:space:]]*$' "$cfg" 2>/dev/null; then
+    printf '\n[tools.yazi]\ncommand = "yazi"\nhotkey = "Alt+f"\n' >> "$cfg"
+    ok "added [tools.yazi] (Alt+f) to $cfg"
+  else
+    ok "kept existing [tools.yazi] in $cfg"
+  fi
+fi
+
 new_shell=0
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
@@ -193,7 +204,10 @@ if [ "$new_shell" = 1 ]; then
   echo "Open a new terminal window first, so it picks up the new PATH."
 fi
 cat <<'EOF'
-  aoe            open the terminal dashboard
+  aoe            open the terminal dashboard (real agent logos in Ghostty/Kitty/WezTerm)
   aoe serve      start the web dashboard
   ./install.sh   run again after `git pull` to update
 EOF
+if ! have yazi; then
+  echo "  Tip: install yazi (plus poppler/ffmpegthumbnailer) and re-run ./install.sh for inline SSH image/PDF/video previews (Alt+f)."
+fi
