@@ -919,6 +919,12 @@ fn assemble_seed_stream(body: &[u8], state: &PaneSeedState, rows: u16) -> Vec<u8
         out.extend_from_slice(b"\x1b[?1h");
     }
     out.extend_from_slice(&lf_to_crlf(strip_trailing_row_terminator(body)));
+    // Reset SGR after replaying the captured rows: bottom status bars (e.g.
+    // Antigravity's `\x1b[2m · Gemini ...` or `\x1b[90m───` dividers) often
+    // end with dim/gray attributes still active. Jumping the cursor back into
+    // the prompt without resetting leaves `vt100::Parser`'s pen stuck in gray,
+    // causing the first character typed after arm/resync/resize to render gray.
+    out.extend_from_slice(b"\x1b[0m");
     // 1-based CUP in visible-screen coordinates, mapped onto the grid height
     // so a capture that raced a resize still places the cursor on the row the
     // capture actually filled.
@@ -3569,6 +3575,39 @@ mod tests {
         // A different window size also misses the cache.
         let (wider, _) = ch.sample(3).expect("complete frame");
         assert!(wider.contains("two"), "window change must reassemble");
+    }
+
+    #[test]
+    fn seed_resets_sgr_after_trailing_dim_footer_so_first_typed_char_is_not_gray() {
+        // Reproduces typing after a seed/resync when the pane's bottom footer
+        // ends with SGR 2 (dim) or SGR 90 (gray) and no trailing reset.
+        let body = b"\x1b[94m>\x1b[39m \n\x1b[90m-----\n? for shortcuts\x1b[2m\x1b[39m status\n";
+        let state = PaneSeedState {
+            alt: false,
+            mouse: false,
+            mouse_sgr: false,
+            mouse_all: false,
+            cursor_x: 2,
+            cursor_y: 0,
+            cursor_visible: true,
+            app_cursor: false,
+            history_size: 0,
+            pane_height: 3,
+            pane_width: 40,
+        };
+        let stream = assemble_seed_stream(body, &state, 3);
+        let mut p = vt100::Parser::new(3, 40, 0);
+        p.process(&stream);
+        // Simulate typing the first character without an explicit SGR prefix.
+        p.process(b"h");
+        let cell = p.screen().cell(0, 2).expect("typed cell");
+        assert_eq!(cell.contents(), "h");
+        assert!(!cell.dim(), "first typed char must not inherit footer dim");
+        assert_eq!(
+            cell.fgcolor(),
+            vt100::Color::Default,
+            "first typed char must not inherit footer gray fg"
+        );
     }
 
     #[test]
