@@ -369,9 +369,11 @@ impl KittyIconRenderer {
         self.enabled
     }
 
-    /// Force re-placement on the next frame (e.g. after `clear_terminal` or resize).
+    /// Force re-upload and re-placement on the next frame (e.g. after
+    /// `clear_terminal` or resize).
     pub(crate) fn invalidate(&mut self) {
         self.last_slots.clear();
+        self.uploaded_ids.clear();
     }
 
     /// Reconcile on-screen Kitty placements against `slots`.
@@ -391,6 +393,19 @@ impl KittyIconRenderer {
             return Ok(());
         }
 
+        // Delete previous placements while keeping uploaded image data cached
+        // (`d=i`, lowercase i: delete placements only, do NOT free image data).
+        let mut cleared_ids = HashSet::new();
+        for prev in &self.last_slots {
+            if cleared_ids.insert(prev.icon_id) {
+                write_kitty_apc(
+                    writer,
+                    self.in_tmux,
+                    &format!("a=d,d=i,i={},q=2", prev.icon_id),
+                )?;
+            }
+        }
+
         // Upload any logo PNG not yet cached in the terminal.
         for slot in slots {
             if !self.uploaded_ids.contains(&slot.icon_id) {
@@ -399,19 +414,6 @@ impl KittyIconRenderer {
                     self.uploaded_ids.insert(slot.icon_id);
                     KITTY_ICONS_USED.store(true, Ordering::Relaxed);
                 }
-            }
-        }
-
-        // Delete previous placements while keeping uploaded image data cached
-        // (`d=I`, uppercase I).
-        let mut cleared_ids = HashSet::new();
-        for prev in &self.last_slots {
-            if cleared_ids.insert(prev.icon_id) {
-                write_kitty_apc(
-                    writer,
-                    self.in_tmux,
-                    &format!("a=d,d=I,i={},q=2", prev.icon_id),
-                )?;
             }
         }
 
@@ -439,13 +441,13 @@ impl KittyIconRenderer {
     }
 
     /// Delete all on-screen placements AND free cached icon images in the
-    /// terminal (used when suspending to `tmux attach` or exiting).
+    /// terminal (`d=I`, uppercase I; used when suspending to `tmux attach`).
     pub(crate) fn clear_all<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
         if !self.enabled {
             return Ok(());
         }
         for id in self.uploaded_ids.drain() {
-            write_kitty_apc(writer, self.in_tmux, &format!("a=d,d=i,i={},q=2", id))?;
+            write_kitty_apc(writer, self.in_tmux, &format!("a=d,d=I,i={},q=2", id))?;
         }
         self.last_slots.clear();
         Ok(())
@@ -461,7 +463,7 @@ pub(crate) fn cleanup_on_exit<W: Write>(writer: &mut W) {
     let in_tmux = KITTY_IN_TMUX.load(Ordering::Relaxed);
     for offset in 0..ICON_COUNT {
         let id = ICON_ID_BASE + offset;
-        let _ = write_kitty_apc(writer, in_tmux, &format!("a=d,d=i,i={},q=2", id));
+        let _ = write_kitty_apc(writer, in_tmux, &format!("a=d,d=I,i={},q=2", id));
     }
 }
 
@@ -631,7 +633,7 @@ mod tests {
         renderer.sync(&mut buf2, &slots).unwrap();
         assert!(buf2.is_empty());
 
-        // Highlight change deletes placements with uppercase d=I (preserving
+        // Highlight change deletes placements with lowercase d=i (preserving
         // uploaded images) and does not re-upload PNG data.
         let mut moved = slots.clone();
         moved[0].highlight = 0;
@@ -640,17 +642,17 @@ mod tests {
         renderer.sync(&mut buf3, &moved).unwrap();
         let third_out = String::from_utf8(buf3).unwrap();
         assert!(!third_out.contains("a=t,"));
-        assert!(third_out.contains(&format!("a=d,d=I,i={ICON_ANTIGRAVITY_ID},q=2")));
+        assert!(third_out.contains(&format!("a=d,d=i,i={ICON_ANTIGRAVITY_ID},q=2")));
         assert!(third_out.contains(&format!("a=p,i={ICON_CLAUDE_ID},p=2,c=2,r=1,C=1,q=2")));
     }
 
     #[test]
     fn tmux_mode_wraps_kitty_apc_in_dcs_passthrough() {
         let mut buf = Vec::new();
-        write_kitty_apc(&mut buf, true, "a=d,d=I,i=1,q=2").unwrap();
+        write_kitty_apc(&mut buf, true, "a=d,d=i,i=1,q=2").unwrap();
         assert_eq!(
             String::from_utf8(buf).unwrap(),
-            "\x1bPtmux;\x1b\x1b_Ga=d,d=I,i=1,q=2\x1b\x1b\\\x1b\\"
+            "\x1bPtmux;\x1b\x1b_Ga=d,d=i,i=1,q=2\x1b\x1b\\\x1b\\"
         );
     }
 }

@@ -876,6 +876,9 @@ impl App {
         // Otherwise the user would have to press a key first.
         self.sync_mouse_capture(terminal)?;
         self.draw(terminal)?;
+        // Initial clear + draw already happened above; don't force an
+        // immediate redundant clear_terminal on iteration 1 of the loop.
+        self.needs_redraw = false;
 
         // Refresh tmux session cache
         crate::tmux::refresh_session_cache();
