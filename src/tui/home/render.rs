@@ -5,7 +5,43 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::borrow::Cow;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+/// Cached host badge for the top command bar (`(is_ssh, label)`), computed at
+/// most once per process so rendering never performs per-frame syscalls or env
+/// scans.
+fn cached_host_badge() -> &'static (bool, String) {
+    static BADGE: OnceLock<(bool, String)> = OnceLock::new();
+    BADGE.get_or_init(|| {
+        let is_ssh = std::env::var_os("SSH_CONNECTION").is_some()
+            || std::env::var_os("SSH_CLIENT").is_some()
+            || std::env::var_os("SSH_TTY").is_some();
+        if !is_ssh {
+            return (false, "local".to_string());
+        }
+        let raw_host = std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty());
+        #[cfg(unix)]
+        let raw_host = raw_host.or_else(|| {
+            let mut buf = [0u8; 256];
+            let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+            if rc != 0 {
+                return None;
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        });
+        let label = match raw_host {
+            Some(host) => {
+                let short = host.split('.').next().unwrap_or(&host);
+                format!("ssh:{}", truncate_to_width(short, 14))
+            }
+            None => "ssh".to_string(),
+        };
+        (true, label)
+    })
+}
 
 use rattles::presets::prelude as spinners;
 
@@ -1014,31 +1050,40 @@ impl HomeView {
             return;
         }
 
-        // Layout: main area + status bar + optional update bar at bottom.
+        // Layout: optional 1-row top command bar (when terminal height >= 14) +
+        // main area + status bar + optional update bar at bottom.
         // The update bar surfaces both persistent update-available banners
         // (update_info) and transient toasts (update_status); we need a row
         // for it whenever either is present, otherwise toasts fired without
         // a pending update would never reach the screen.
+        let has_top_bar = area.height >= 14;
         let has_update_bar =
             update_info.is_some() || update_status.is_some() || image_update.is_some();
-        let constraints = if has_update_bar {
-            vec![
-                Constraint::Min(0),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ]
-        } else {
-            vec![Constraint::Min(0), Constraint::Length(1)]
-        };
+        let mut constraints = Vec::with_capacity(4);
+        if has_top_bar {
+            constraints.push(Constraint::Length(1));
+        }
+        constraints.push(Constraint::Min(0));
+        constraints.push(Constraint::Length(1));
+        if has_update_bar {
+            constraints.push(Constraint::Length(1));
+        }
         let main_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints(constraints)
             .split(area);
+        let mut chunk_idx = 0;
+        if has_top_bar {
+            self.render_top_command_bar(frame, main_chunks[chunk_idx], theme);
+            chunk_idx += 1;
+        }
+        let content_area = main_chunks[chunk_idx];
+        let status_bar_area = main_chunks[chunk_idx + 1];
+        let update_bar_area = has_update_bar.then(|| main_chunks[chunk_idx + 2]);
 
         // The diagnostics strip docks under the session-list column (see
         // `diagnostics_dock`) so it stays narrow and the preview keeps its full
         // height.
-        let content_area = main_chunks[0];
         let available_width = content_area.width;
         self.main_area_width = available_width;
         // Collapsed sidebar: the list shrinks to a narrow click-to-expand
@@ -1086,7 +1131,7 @@ impl HomeView {
             // list column to dock under; the strip spans the list's width above
             // the preview.
             let list_rect = self.diagnostics_dock(frame, chunks[0], theme);
-            self.render_list(frame, list_rect, theme, PaneLayout::Stacked);
+            self.render_list(frame, list_rect, theme, PaneLayout::Stacked, !has_top_bar);
             self.render_preview(frame, chunks[1], theme, PaneLayout::Stacked);
         } else {
             // Side-by-side: cap list width so the preview pane keeps its
@@ -1111,15 +1156,21 @@ impl HomeView {
 
             // Strip docks under the list column; the preview keeps full height.
             let list_rect = self.diagnostics_dock(frame, chunks[0], theme);
-            self.render_list(frame, list_rect, theme, PaneLayout::SideBySide);
+            self.render_list(
+                frame,
+                list_rect,
+                theme,
+                PaneLayout::SideBySide,
+                !has_top_bar,
+            );
             self.render_preview(frame, chunks[1], theme, PaneLayout::SideBySide);
         }
-        self.render_status_bar(frame, main_chunks[1], theme);
+        self.render_status_bar(frame, status_bar_area, theme);
 
-        if has_update_bar {
+        if let Some(update_area) = update_bar_area {
             self.render_update_bar(
                 frame,
-                main_chunks[2],
+                update_area,
                 theme,
                 update_info,
                 update_status,
@@ -1280,6 +1331,213 @@ impl HomeView {
         Block::default().borders(Borders::ALL).inner(panes[1])
     }
 
+    /// Sleek 1-row full-width top command ribbon rendered above the dual-tone
+    /// workspace panes when terminal height permits: Gato crest + wordmark +
+    /// profile pill on the left, active view-mode pills in the center, and live
+    /// fleet status counts + host badge on the right.
+    fn render_top_command_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let bar_bg = theme.sidebar_bg();
+        let pill_bg = theme.pill_bg();
+
+        // Fill the entire 1-row ribbon with the deep sidebar ink surface first.
+        frame.render_widget(Block::default().style(Style::default().bg(bar_bg)), area);
+
+        // --- Left: Kitty Gato crest + tracked `g a t o` wordmark + profile pill ---
+        let mut left_spans: Vec<Span<'static>> = Vec::with_capacity(6);
+        if self.kitty_icons_enabled && area.width >= 20 {
+            // 1-cell margin, 2-cell Kitty crest slot at `area.x + 1`, 1-cell gap.
+            left_spans.push(Span::styled("    ", Style::default().bg(bar_bg)));
+            self.agent_icon_slots
+                .push(crate::tui::agent_icons::AgentIconSlot::brand_header(
+                    area.x.saturating_add(1),
+                    area.y,
+                    true,
+                ));
+        } else {
+            left_spans.push(Span::styled(
+                " ✦ ",
+                Style::default().fg(theme.help_key).bg(bar_bg).bold(),
+            ));
+        }
+        left_spans.push(Span::styled(
+            "g a t o",
+            Style::default().fg(theme.title).bg(bar_bg).bold(),
+        ));
+        if let Some(profile) = self.active_profile_display() {
+            left_spans.push(Span::styled("  ", Style::default().bg(bar_bg)));
+            left_spans.push(Span::styled(
+                format!(" {} ", truncate_to_width(profile, 14)),
+                Style::default().fg(theme.accent).bg(pill_bg).bold(),
+            ));
+        }
+        let left_line = Line::from(left_spans);
+        let left_w = left_line.width() as u16;
+
+        // --- Right: live fleet status pills + cached host badge ---
+        let mut running = 0usize;
+        let mut waiting = 0usize;
+        let mut errors = 0usize;
+        let mut idle = 0usize;
+        for inst in self.instances() {
+            if inst.is_archived() || inst.is_trashed() {
+                continue;
+            }
+            match inst.status {
+                Status::Running => running += 1,
+                Status::Waiting => waiting += 1,
+                Status::Error => errors += 1,
+                Status::Idle | Status::Stopped | Status::Unknown => idle += 1,
+                Status::Starting | Status::Creating | Status::Deleting => {}
+            }
+        }
+        let mut right_spans: Vec<Span<'static>> = Vec::new();
+        if area.width >= 38 {
+            let mut push_count = |glyph: &'static str, count: usize, fg: Color, elevated: bool| {
+                if count == 0 {
+                    return;
+                }
+                if !right_spans.is_empty() {
+                    right_spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
+                }
+                let bg = if elevated { pill_bg } else { bar_bg };
+                let style = if elevated {
+                    Style::default().fg(fg).bg(bg).bold()
+                } else {
+                    Style::default().fg(fg).bg(bg)
+                };
+                right_spans.push(Span::styled(format!(" {glyph} {count} "), style));
+            };
+            push_count("●", running, theme.running, true);
+            push_count("◐", waiting, theme.waiting, true);
+            push_count("✕", errors, theme.error, true);
+            push_count("○", idle, theme.dimmed, false);
+        }
+        let (is_ssh, host_label) = cached_host_badge();
+        if !right_spans.is_empty() {
+            right_spans.push(Span::styled("  ", Style::default().bg(bar_bg)));
+        }
+        let host_style = if *is_ssh {
+            Style::default().fg(theme.branch).bg(pill_bg).bold()
+        } else {
+            Style::default().fg(theme.hint).bg(pill_bg)
+        };
+        right_spans.push(Span::styled(format!(" {host_label} "), host_style));
+        right_spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
+        let right_line = Line::from(right_spans);
+        let right_w = right_line.width() as u16;
+
+        // Paint left segment.
+        frame.render_widget(
+            Paragraph::new(left_line),
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: left_w.min(area.width),
+                height: 1,
+            },
+        );
+
+        // Paint right segment when it clears the left brand mark cleanly.
+        let right_start = area.x.saturating_add(area.width.saturating_sub(right_w));
+        let left_end = area.x.saturating_add(left_w);
+        if right_w > 0 && right_start >= left_end.saturating_add(2) {
+            frame.render_widget(
+                Paragraph::new(right_line),
+                Rect {
+                    x: right_start,
+                    y: area.y,
+                    width: right_w,
+                    height: 1,
+                },
+            );
+        }
+
+        // --- Center: sleek view-mode pills (Chat · Terminal · Tool) ---
+        if area.width >= 60 {
+            let active_chat = matches!(self.view_mode, ViewMode::Structured);
+            let active_term = matches!(self.view_mode, ViewMode::Terminal);
+            let active_tool = match &self.view_mode {
+                ViewMode::Tool(name) => Some(name.as_str()),
+                _ => None,
+            };
+            let sep = Span::styled(" · ", Style::default().fg(theme.chrome_border()).bg(bar_bg));
+            let mut center_spans = Vec::with_capacity(7);
+            if active_chat {
+                center_spans.push(Span::styled(
+                    " ● ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.session_selection)
+                        .bold(),
+                ));
+                center_spans.push(Span::styled(
+                    "Chat ",
+                    Style::default()
+                        .fg(theme.text)
+                        .bg(theme.session_selection)
+                        .bold(),
+                ));
+            } else {
+                center_spans.push(Span::styled(
+                    " Chat ",
+                    Style::default().fg(theme.dimmed).bg(bar_bg),
+                ));
+            }
+            center_spans.push(sep.clone());
+            if active_term {
+                center_spans.push(Span::styled(
+                    " ● Terminal ",
+                    Style::default()
+                        .fg(theme.terminal_border)
+                        .bg(pill_bg)
+                        .bold(),
+                ));
+            } else {
+                center_spans.push(Span::styled(
+                    " Terminal ",
+                    Style::default().fg(theme.dimmed).bg(bar_bg),
+                ));
+            }
+            if let Some(tool_name) = active_tool {
+                center_spans.push(sep);
+                center_spans.push(Span::styled(
+                    format!(" ● {} ", truncate_to_width(tool_name, 12)),
+                    Style::default()
+                        .fg(theme.terminal_border)
+                        .bg(pill_bg)
+                        .bold(),
+                ));
+            } else if !self.tool_configs.is_empty() {
+                center_spans.push(sep);
+                center_spans.push(Span::styled(
+                    " Tool ",
+                    Style::default().fg(theme.dimmed).bg(bar_bg),
+                ));
+            }
+            let center_line = Line::from(center_spans);
+            let center_w = center_line.width() as u16;
+            let ideal_x = area
+                .x
+                .saturating_add(area.width.saturating_sub(center_w) / 2);
+            let min_x = left_end.saturating_add(2);
+            let max_end = right_start.saturating_sub(2);
+            if ideal_x >= min_x && ideal_x.saturating_add(center_w) <= max_end {
+                frame.render_widget(
+                    Paragraph::new(center_line),
+                    Rect {
+                        x: ideal_x,
+                        y: area.y,
+                        width: center_w,
+                        height: 1,
+                    },
+                );
+            }
+        }
+    }
+
     /// Render the collapsed sidebar: a narrow bordered strip standing in
     /// for the full list. The whole strip is the click target (stored in
     /// `expand_strip_area`) and re-expands the sidebar. A `»` glyph hints
@@ -1291,13 +1549,15 @@ impl HomeView {
             ViewMode::Structured => theme.border,
             ViewMode::Terminal | ViewMode::Tool(_) => theme.terminal_border,
         };
+        let sidebar_bg = theme.sidebar_bg();
         // Drop the right border so the preview's left border is the single
         // shared seam, matching the expanded list and DESIGN.md's
         // "eliminate the double-border between list and preview" rule.
         let block = Block::default()
             .borders(Borders::TOP | Borders::LEFT | Borders::BOTTOM)
-            .border_type(BorderType::Thick)
-            .border_style(Style::default().fg(border_color));
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(sidebar_bg));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -1306,7 +1566,7 @@ impl HomeView {
         let mut lines = vec![
             Line::from(Span::styled(
                 "\u{00BB}",
-                Style::default().fg(theme.hint).bold(),
+                Style::default().fg(theme.hint).bg(sidebar_bg).bold(),
             )),
             Line::from(""),
         ];
@@ -1315,14 +1575,27 @@ impl HomeView {
         for ch in self.instances().len().to_string().chars() {
             lines.push(Line::from(Span::styled(
                 ch.to_string(),
-                Style::default().fg(theme.dimmed),
+                Style::default().fg(theme.dimmed).bg(sidebar_bg),
             )));
         }
-        frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .style(Style::default().bg(sidebar_bg)),
+            inner,
+        );
     }
 
-    fn render_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: PaneLayout) {
+    fn render_list(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        layout: PaneLayout,
+        show_header_crest: bool,
+    ) {
         self.list_area = area;
+        let sidebar_bg = theme.sidebar_bg();
         let list_focused = self.live_send.is_none();
         let normal_focus_color = match self.view_mode {
             ViewMode::Structured => theme.accent,
@@ -1344,8 +1617,10 @@ impl HomeView {
                 self.sort_order,
             ),
         };
-        let show_kitty_brand =
-            self.kitty_icons_enabled && self.view_mode == ViewMode::Structured && area.width >= 14;
+        let show_kitty_brand = show_header_crest
+            && self.kitty_icons_enabled
+            && self.view_mode == ViewMode::Structured
+            && area.width >= 14;
         let block_title = if show_kitty_brand {
             // Reserve 2 cells at `area.x + 2..area.x + 4` for the Kitty Gato
             // crest (1 leading space at `area.x + 1`, 2 icon cells, then the
@@ -1388,8 +1663,9 @@ impl HomeView {
         // BOTTOM border exists, so it yields in stacked mode (still reachable via `s`).
         let mut block = Block::default()
             .borders(borders)
-            .border_type(BorderType::Thick)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(sidebar_bg))
             .title(block_title)
             .title_style(Style::default().fg(title_color).bold())
             .padding(Padding::horizontal(1));
@@ -1701,11 +1977,9 @@ impl HomeView {
                     if is_sel {
                         cell.set_symbol("▎")
                             .set_fg(selected_gutter_fg)
-                            .set_bg(theme.background);
+                            .set_bg(sidebar_bg);
                     } else {
-                        cell.set_symbol("▏")
-                            .set_fg(theme.border)
-                            .set_bg(theme.background);
+                        cell.set_symbol("▏").set_fg(theme.border).set_bg(sidebar_bg);
                     }
                 }
             }
@@ -1934,7 +2208,7 @@ impl HomeView {
                 chevron_style = chevron_style.add_modifier(Modifier::BOLD);
                 name_style = name_style.add_modifier(Modifier::BOLD);
             }
-            let mut group_spans = Vec::with_capacity(6);
+            let mut group_spans = Vec::with_capacity(8);
             group_spans.push(Span::raw(indent));
             group_spans.push(Span::styled(format!("{} ", icon), chevron_style));
             if let Some(glyph) = section_glyph {
@@ -1944,6 +2218,14 @@ impl HomeView {
             group_spans.push(Span::styled(format!(" ({})", session_count), count_style));
             if pinned && section_glyph.is_none() {
                 group_spans.push(Span::styled(format!(" {}", ICON_PINNED), pin_style));
+            }
+            // Subtle dotted ink hairline filling the remaining header width
+            // (`┄` U+2504 never collides with `─` box-border seam tests).
+            let used_w: usize = group_spans.iter().map(|s| s.width()).sum();
+            let avail = (list_width as usize).saturating_sub(used_w.saturating_add(2));
+            if avail >= 3 && !is_selected {
+                let rule_style = archived_mod(Style::default().fg(theme.chrome_border()));
+                group_spans.push(Span::styled(format!(" {}", "┄".repeat(avail)), rule_style));
             }
             return Line::from(group_spans);
         }
@@ -3073,8 +3355,9 @@ impl HomeView {
         let preview_borders = layout.preview_borders();
         let mut block = Block::default()
             .borders(preview_borders)
-            .border_type(BorderType::Thick)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(theme.background))
             .padding(Padding::horizontal(1));
 
         // In compact mode, hoist session name + status icon into the
@@ -3228,9 +3511,11 @@ impl HomeView {
         // so a drag-select over them does nothing.
         self.preview_text_view = crate::tui::home::PreviewTextView::default();
         frame.render_widget(block, area);
-        // Recolor only the existing shared-seam cells when the list has focus.
-        // Editing the buffer is cheaper than rendering a second block and, in
-        // stacked mode, preserves the preview title embedded in the seam.
+        // Recolor only the existing shared-seam cells when the list has focus,
+        // and turn the two shared corners inward so the focused list forms a
+        // seamless closed rounded box. Editing the buffer is cheaper than
+        // rendering a second block and, in stacked mode, preserves the preview
+        // title embedded in the seam.
         if list_focused {
             let buf = frame.buffer_mut();
             match layout {
@@ -3238,12 +3523,32 @@ impl HomeView {
                     for y in area.y..area.bottom() {
                         buf[(area.x, y)].set_fg(list_focus_color);
                     }
+                    if area.height >= 2 {
+                        buf[(area.x, area.y)]
+                            .set_symbol("╮")
+                            .set_fg(list_focus_color);
+                        buf[(area.x, area.bottom() - 1)]
+                            .set_symbol("╯")
+                            .set_fg(list_focus_color);
+                    }
                 }
                 PaneLayout::Stacked => {
                     for x in area.x..area.right() {
                         let cell = &mut buf[(x, area.y)];
-                        if matches!(cell.symbol(), "━" | "┏" | "┓") {
+                        if matches!(cell.symbol(), "─" | "╭" | "╮") {
                             cell.set_fg(list_focus_color);
+                        }
+                    }
+                    if area.width >= 2 {
+                        if buf[(area.x, area.y)].symbol() == "╭" {
+                            buf[(area.x, area.y)]
+                                .set_symbol("╰")
+                                .set_fg(list_focus_color);
+                        }
+                        if buf[(area.right() - 1, area.y)].symbol() == "╮" {
+                            buf[(area.right() - 1, area.y)]
+                                .set_symbol("╯")
+                                .set_fg(list_focus_color);
                         }
                     }
                 }
@@ -3787,15 +4092,16 @@ impl HomeView {
         }
     }
 
-    /// Centered Gato empty-state card rendered when no session is selected.
-    /// Places the crisp Kitty Gato hero crest above the wordmark when Kitty
-    /// Graphics is active, and falls back to clean Kanagawa typography otherwise.
-    fn render_empty_preview(
+    /// Render a centered Kanagawa preview card, automatically placing the
+    /// high-res Kitty Graphics Kanagawa Great-Wave × Gato hero banner above
+    /// `card_lines` whenever Kitty Graphics is active and the pane has room.
+    fn render_hero_card(
         &mut self,
         frame: &mut Frame,
         area: Rect,
-        subtitle: &'static str,
+        card_lines: Vec<Line<'static>>,
         theme: &Theme,
+        wrap: bool,
     ) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -3803,40 +4109,19 @@ impl HomeView {
         let hero_cols = crate::tui::agent_icons::KITTY_BRAND_HERO_COLS;
         let hero_rows = crate::tui::agent_icons::KITTY_BRAND_HERO_ROWS;
         let show_hero = self.kitty_icons_enabled
-            && area.width >= hero_cols.saturating_add(4)
-            && area.height >= hero_rows.saturating_add(8);
+            && area.width >= hero_cols
+            && area.height >= hero_rows.saturating_add(card_lines.len() as u16 + 2);
 
-        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(
+            card_lines.len() + if show_hero { hero_rows as usize + 1 } else { 0 },
+        );
         if show_hero {
             for _ in 0..hero_rows {
                 lines.push(Line::from(""));
             }
             lines.push(Line::from(""));
         }
-        lines.push(Line::from(Span::styled(
-            "g a t o",
-            Style::default().fg(theme.title).bold(),
-        )));
-        lines.push(Line::from(Span::styled(
-            "────────────",
-            Style::default().fg(theme.chrome_border()),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            subtitle,
-            Style::default().fg(theme.secondary_text()),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("n", Style::default().fg(theme.help_key).bold()),
-            Span::styled(" new", Style::default().fg(theme.dimmed)),
-            Span::styled("  ·  ", Style::default().fg(theme.chrome_border())),
-            Span::styled("/", Style::default().fg(theme.help_key).bold()),
-            Span::styled(" search", Style::default().fg(theme.dimmed)),
-            Span::styled("  ·  ", Style::default().fg(theme.chrome_border())),
-            Span::styled("?", Style::default().fg(theme.help_key).bold()),
-            Span::styled(" help", Style::default().fg(theme.dimmed)),
-        ]));
+        lines.extend(card_lines);
 
         let target = centered_placeholder_area(area, lines.len());
         if show_hero {
@@ -3848,7 +4133,57 @@ impl HomeView {
                     hero_x, target.y,
                 ));
         }
-        frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), target);
+        let mut para = Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(theme.background));
+        if wrap {
+            para = para.wrap(Wrap { trim: false });
+        }
+        frame.render_widget(para, target);
+    }
+
+    /// Centered Gato empty-state card rendered when no session is selected.
+    /// Places the crisp Kitty Graphics Kanagawa Great-Wave × Gato hero banner
+    /// above the wordmark when Kitty is active, falling back to clean Kanagawa
+    /// typography otherwise.
+    fn render_empty_preview(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        subtitle: &'static str,
+        theme: &Theme,
+    ) {
+        let keycap = Style::default()
+            .fg(theme.help_key)
+            .bg(theme.keycap_bg())
+            .bold();
+        let card_lines = vec![
+            Line::from(Span::styled(
+                "g a t o",
+                Style::default().fg(theme.title).bold(),
+            )),
+            Line::from(Span::styled(
+                "┄┄┄┄┄┄┄┄┄┄┄┄┄┄",
+                Style::default().fg(theme.chrome_border()),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                subtitle,
+                Style::default().fg(theme.secondary_text()),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(" n ", keycap),
+                Span::styled(" new", Style::default().fg(theme.dimmed)),
+                Span::styled("  ·  ", Style::default().fg(theme.chrome_border())),
+                Span::styled(" / ", keycap),
+                Span::styled(" search", Style::default().fg(theme.dimmed)),
+                Span::styled("  ·  ", Style::default().fg(theme.chrome_border())),
+                Span::styled(" ? ", keycap),
+                Span::styled(" help", Style::default().fg(theme.dimmed)),
+            ]),
+        ];
+        self.render_hero_card(frame, area, card_lines, theme, false);
     }
 
     fn render_creating_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -3963,7 +4298,7 @@ impl HomeView {
     /// archived. Archiving kills the pane, so the normal capture path would
     /// render an empty body ("No output available"); this explains the state
     /// instead and points at `z` to bring the row back to the active list.
-    fn render_archived_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_archived_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let inst = self
             .selected_session
             .as_ref()
@@ -3993,7 +4328,7 @@ impl HomeView {
                 Span::styled("Archived", Style::default().fg(theme.title).bold()),
             ]),
             Line::from(Span::styled(
-                "──────────",
+                "┄┄┄┄┄┄┄┄┄┄",
                 Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
@@ -4006,14 +4341,16 @@ impl HomeView {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("Press ", Style::default().fg(theme.dimmed)),
-            Span::styled(key, Style::default().fg(theme.help_key).bold()),
+            Span::styled(
+                format!(" {key} "),
+                Style::default()
+                    .fg(theme.help_key)
+                    .bg(theme.keycap_bg())
+                    .bold(),
+            ),
             Span::styled(" to unarchive it.", Style::default().fg(theme.dimmed)),
         ]));
-        let target = centered_placeholder_area(area, lines.len());
-        let para = Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .wrap(Wrap { trim: false });
-        frame.render_widget(para, target);
+        self.render_hero_card(frame, area, lines, theme, true);
     }
 
     /// Shared "Deleting" takeover for the archived/trashed placeholders while
@@ -4037,7 +4374,7 @@ impl HomeView {
                 Style::default().fg(theme.waiting).bold(),
             )),
             Line::from(Span::styled(
-                "──────────",
+                "┄┄┄┄┄┄┄┄┄┄",
                 Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
@@ -4056,7 +4393,7 @@ impl HomeView {
     /// Calm placeholder shown when the selected session is in the trash. Its
     /// agent was stopped on trash but its transcript and workspace are kept;
     /// it can be restored or permanently purged from here.
-    fn render_trashed_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_trashed_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let inst = self
             .selected_session
             .as_ref()
@@ -4085,17 +4422,33 @@ impl HomeView {
         let hint = if self.view_mode == ViewMode::Terminal {
             Line::from(vec![
                 Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                Span::styled(restore_key, Style::default().fg(theme.help_key).bold()),
+                Span::styled(
+                    format!(" {restore_key} "),
+                    Style::default()
+                        .fg(theme.help_key)
+                        .bg(theme.keycap_bg())
+                        .bold(),
+                ),
                 Span::styled(" to restore.", Style::default().fg(theme.dimmed)),
             ])
         } else {
+            let del_key = if self.strict_hotkeys { "D" } else { "d" };
             Line::from(vec![
                 Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                Span::styled(restore_key, Style::default().fg(theme.help_key).bold()),
+                Span::styled(
+                    format!(" {restore_key} "),
+                    Style::default()
+                        .fg(theme.help_key)
+                        .bg(theme.keycap_bg())
+                        .bold(),
+                ),
                 Span::styled(" to restore, or ", Style::default().fg(theme.dimmed)),
                 Span::styled(
-                    if self.strict_hotkeys { "D" } else { "d" },
-                    Style::default().fg(theme.error).bold(),
+                    format!(" {del_key} "),
+                    Style::default()
+                        .fg(theme.error)
+                        .bg(theme.keycap_bg())
+                        .bold(),
                 ),
                 Span::styled(" to delete permanently.", Style::default().fg(theme.dimmed)),
             ])
@@ -4109,7 +4462,7 @@ impl HomeView {
                 Span::styled("Trash", Style::default().fg(theme.title).bold()),
             ]),
             Line::from(Span::styled(
-                "──────────",
+                "┄┄┄┄┄┄┄┄┄┄",
                 Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
@@ -4121,25 +4474,21 @@ impl HomeView {
         push_shelf_error_lines(&mut lines, inst, theme);
         lines.push(Line::from(""));
         lines.push(hint);
-        let target = centered_placeholder_area(area, lines.len());
-        let para = Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .wrap(Wrap { trim: false });
-        frame.render_widget(para, target);
+        self.render_hero_card(frame, area, lines, theme, true);
     }
 
     /// Calm placeholder shown when the selected session's pane is simply gone
     /// (the generic gone-error, no diagnostic detail). Replaces the red crash
     /// error with a "Stopped, enter to start" message; the row's real status
     /// icon still signals the state in the sidebar.
-    fn render_stopped_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_stopped_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let lines = vec![
             Line::from(Span::styled(
                 "Stopped",
                 Style::default().fg(theme.title).bold(),
             )),
             Line::from(Span::styled(
-                "──────────",
+                "┄┄┄┄┄┄┄┄┄┄",
                 Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
@@ -4150,13 +4499,17 @@ impl HomeView {
             Line::from(""),
             Line::from(vec![
                 Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                Span::styled("Enter", Style::default().fg(theme.help_key).bold()),
+                Span::styled(
+                    " Enter ",
+                    Style::default()
+                        .fg(theme.help_key)
+                        .bg(theme.keycap_bg())
+                        .bold(),
+                ),
                 Span::styled(" to start it.", Style::default().fg(theme.dimmed)),
             ]),
         ];
-        let target = centered_placeholder_area(area, lines.len());
-        let para = Paragraph::new(lines).alignment(Alignment::Center);
-        frame.render_widget(para, target);
+        self.render_hero_card(frame, area, lines, theme, false);
     }
 
     /// Placeholder shown when the selected session renders as a structured
@@ -4239,17 +4592,11 @@ impl HomeView {
             let destination =
                 live_send_destination_label(&state.target, self.get_instance(&state.session_id));
             let chip = format!(" \u{25CF} {destination} ");
-            // Keep the destination on the same background as the rest of the
-            // footer. A subtle live-green dot pairs with accent-colored text to
-            // signal an active relay without a loud filled box.
-            let chip_dot_style = Style::default()
-                .fg(theme.running)
-                .bg(theme.background)
-                .bold();
-            let chip_style = Style::default()
-                .fg(theme.accent)
-                .bg(theme.background)
-                .bold();
+            // Sleek elevated Kanagawa pill for the live-send destination so the
+            // active relay reads unmistakably without introducing neon contrast.
+            let pill_bg = theme.pill_bg();
+            let chip_dot_style = Style::default().fg(theme.running).bg(pill_bg).bold();
+            let chip_style = Style::default().fg(theme.accent).bg(pill_bg).bold();
             let chip_spans = [
                 Span::styled(" \u{25CF} ", chip_dot_style),
                 Span::styled(format!("{destination} "), chip_style),
@@ -4311,6 +4658,7 @@ impl HomeView {
             } else {
                 live_send::display_chord_list(&state.exit_chords)
             };
+            let chord_pill = format!(" {chord} ");
             let suffix = " to exit ";
             // Compact reminder that the leader opens the command menu, so
             // the user can discover the palette / sidebar toggle without
@@ -4360,7 +4708,7 @@ impl HomeView {
                 + 1 // single space after the chip
                 + 2 // double space before the chord
                 + unicode_width::UnicodeWidthStr::width(flash)
-                + unicode_width::UnicodeWidthStr::width(chord.as_str())
+                + unicode_width::UnicodeWidthStr::width(chord_pill.as_str())
                 + unicode_width::UnicodeWidthStr::width(suffix)
                 + unicode_width::UnicodeWidthStr::width(leader_hint.as_str())
                 + unicode_width::UnicodeWidthStr::width(scroll.as_str());
@@ -4378,10 +4726,7 @@ impl HomeView {
             if !scroll.is_empty() {
                 spans.push(Span::styled(
                     scroll,
-                    Style::default()
-                        .fg(theme.help_key)
-                        .bg(theme.background)
-                        .italic(),
+                    Style::default().fg(theme.help_key).bg(pill_bg).italic(),
                 ));
             }
             spans.push(Span::styled("  ", Style::default().bg(theme.background)));
@@ -4395,10 +4740,10 @@ impl HomeView {
                 ));
             }
             spans.push(Span::styled(
-                chord,
+                chord_pill,
                 Style::default()
                     .fg(theme.help_key)
-                    .bg(theme.background)
+                    .bg(theme.keycap_bg())
                     .bold(),
             ));
             spans.push(Span::styled(
@@ -4421,16 +4766,14 @@ impl HomeView {
             return;
         }
 
-        // Match the regular footer surface to live-send's calm pane background.
-        // Explicit span backgrounds prevent a renderer from reintroducing a
-        // differently tinted strip while composing the menu.
+        // Match the regular footer surface to live-send's calm pane background,
+        // with crisp tactile keycap chips (`theme.keycap_bg()`, distinct from
+        // `theme.selection`) for every shortcut trigger.
         let key_style = Style::default()
             .fg(theme.accent)
-            .bg(theme.background)
+            .bg(theme.keycap_bg())
             .bold();
-        let desc_style = Style::default()
-            .fg(theme.secondary_text())
-            .bg(theme.background);
+        let desc_style = Style::default().fg(theme.dimmed).bg(theme.background);
         let sep_style = Style::default()
             .fg(theme.chrome_border())
             .bg(theme.background);
@@ -4449,18 +4792,34 @@ impl HomeView {
         // Diff / Search / Mode / Group drop first. Groups render in the
         // declared order; a · separator is inserted between kept groups
         // at render time.
+        let padded_keycaps = area.width >= 132;
         let mk = |key: &'static str, desc: &'static str| -> Vec<Span<'static>> {
+            let cap = if padded_keycaps {
+                if key.ends_with(' ') {
+                    format!(" {key}")
+                } else {
+                    format!(" {key} ")
+                }
+            } else {
+                key.to_string()
+            };
             vec![
-                Span::styled(key, key_style),
-                Span::styled(" ", key_style),
+                Span::styled(cap, key_style),
+                Span::styled(" ", desc_style),
                 Span::styled(desc, desc_style),
             ]
         };
         // Key-only entry for keys universal enough that a description would be
         // noise (? for help, / for search). Saves footer width at iPhone-Mosh
         // sizes.
-        let mk_key =
-            |key: &'static str| -> Vec<Span<'static>> { vec![Span::styled(key, key_style)] };
+        let mk_key = |key: &'static str| -> Vec<Span<'static>> {
+            let cap = if padded_keycaps {
+                format!(" {key} ")
+            } else {
+                key.to_string()
+            };
+            vec![Span::styled(cap, key_style)]
+        };
 
         // Key a footer button synthesizes on click. The registry matches on
         // the bare keycode (Shift implied by an uppercase char, Ctrl by the
@@ -4488,46 +4847,32 @@ impl HomeView {
                 let context = footer_session_context(inst);
                 let max_width = (area.width as usize / 3).clamp(10, 40);
                 if let Some(density) = footer_context_density(&context, max_width) {
-                    let state_color = match context.state {
-                        "Running" => theme.running,
-                        "Waiting" => theme.waiting,
-                        "Error" => theme.error,
-                        "Dormant" => theme.dormant(),
-                        "Creating" => theme.accent,
-                        _ => theme.secondary_text(),
+                    let state_style = match context.state {
+                        "Running" => Style::default().fg(theme.running).bg(theme.background),
+                        "Waiting" => Style::default().fg(theme.waiting).bg(theme.background),
+                        "Error" => Style::default().fg(theme.error).bg(theme.background),
+                        "Dormant" => Style::default().fg(theme.dormant()).bg(theme.background),
+                        "Creating" => Style::default().fg(theme.accent).bg(theme.background),
+                        _ => desc_style,
                     };
                     let mut spans = vec![
                         Span::styled(
                             "◆ ",
                             Style::default().fg(theme.title).bg(theme.background).bold(),
                         ),
-                        Span::styled(
-                            context.agent,
-                            Style::default().fg(theme.text).bg(theme.background).bold(),
-                        ),
+                        Span::styled(context.agent, desc_style.add_modifier(Modifier::BOLD)),
                     ];
                     if matches!(
                         density,
                         FooterContextDensity::AgentState | FooterContextDensity::Full
                     ) {
                         spans.push(Span::styled(" · ", sep_style));
-                        spans.push(Span::styled(
-                            context.state,
-                            Style::default().fg(state_color).bg(theme.background),
-                        ));
+                        spans.push(Span::styled(context.state, state_style));
                     }
                     if density == FooterContextDensity::Full {
                         if let Some(detail) = context.detail {
-                            let detail_color = if detail.starts_with('@') {
-                                theme.hint
-                            } else {
-                                theme.branch
-                            };
                             spans.push(Span::styled(" · ", sep_style));
-                            spans.push(Span::styled(
-                                detail,
-                                Style::default().fg(detail_color).bg(theme.background),
-                            ));
+                            spans.push(Span::styled(detail, desc_style));
                         }
                     }
                     // Informational context yields before executable actions on
@@ -4779,7 +5124,7 @@ impl HomeView {
         let badge_bg = if self.tips_badge_hovered {
             theme.session_selection
         } else {
-            theme.background
+            theme.pill_bg()
         };
         let badge_line = (self.tips_unseen > 0).then(|| {
             Line::from(Span::styled(
@@ -4802,7 +5147,7 @@ impl HomeView {
         let mut used = 0usize;
         let mut count = 0usize;
         for i in order {
-            let sep = if count == 0 { 0 } else { 3 };
+            let sep = if count == 0 { 0 } else { 2 };
             if used + widths[i] + sep <= avail {
                 keep[i] = true;
                 used += widths[i] + sep;
@@ -4817,7 +5162,7 @@ impl HomeView {
             .bg(theme.accent)
             .bold();
 
-        let mut spans: Vec<Span> = vec![Span::raw(" ")];
+        let mut spans: Vec<Span> = vec![Span::styled(" ", Style::default().bg(theme.background))];
         let mut first = true;
         // Column of the next span; starts past the leading space margin. Used
         // to record each clickable button's hit rect as it's laid out.
@@ -4827,8 +5172,8 @@ impl HomeView {
                 continue;
             }
             if !first {
-                spans.push(Span::styled(" · ", sep_style));
-                col = col.saturating_add(3);
+                spans.push(Span::styled("  ", Style::default().bg(theme.background)));
+                col = col.saturating_add(2);
             }
             let width = widths[i] as u16;
             match key {

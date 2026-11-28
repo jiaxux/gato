@@ -1,39 +1,131 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <defs>
-    <linearGradient id="win-back" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#78350f"/>
-      <stop offset="100%" stop-color="#451a03"/>
+    <!-- Deep Kanagawa Sumi-Ink surface -->
+    <linearGradient id="ink-bg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#252532"/>
+      <stop offset="55%" stop-color="#1F1F28"/>
+      <stop offset="100%" stop-color="#16161D"/>
     </linearGradient>
-    <linearGradient id="win-mid" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#92400e"/>
-      <stop offset="100%" stop-color="#78350f"/>
+
+    <!-- Kanagawa crest frame gradient: crystalBlue -> oniViolet -> waveAqua -->
+    <linearGradient id="crest-ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7E9CD8"/>
+      <stop offset="52%" stop-color="#957FB8"/>
+      <stop offset="100%" stop-color="#7AA89F"/>
     </linearGradient>
-    <linearGradient id="win-front" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#d97706"/>
+
+    <!-- Subtle inner moon glow behind cat head -->
+    <radialGradient id="moon-glow" cx="50%" cy="44%" r="48%">
+      <stop offset="0%" stop-color="#E6C384" stop-opacity="0.16"/>
+      <stop offset="65%" stop-color="#7E9CD8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#16161D" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Warm carpYellow / fujiWhite cat silhouette gradient -->
+    <linearGradient id="cat-gold" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#EFE4C4"/>
+      <stop offset="45%" stop-color="#E6C384"/>
+      <stop offset="100%" stop-color="#CDA668"/>
     </linearGradient>
-    <linearGradient id="titlebar" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#fbbf24"/>
-      <stop offset="100%" stop-color="#f59e0b"/>
+
+    <!-- Inner ear dark ink + subtle sakuraPink warmth -->
+    <linearGradient id="ear-sakura" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1F1F28"/>
+      <stop offset="100%" stop-color="#6A455A"/>
     </linearGradient>
+
+    <!-- Wave-aqua terminal eye glow -->
+    <linearGradient id="eye-aqua" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7E9CD8"/>
+      <stop offset="100%" stop-color="#7AA89F"/>
+    </linearGradient>
+
+    <!-- Subtle wave swell along crest floor -->
+    <linearGradient id="wave-floor" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#223249"/>
+      <stop offset="55%" stop-color="#2D4F67"/>
+      <stop offset="100%" stop-color="#223249"/>
+    </linearGradient>
+
+    <clipPath id="crest-clip">
+      <rect x="8" y="8" width="112" height="112" rx="28"/>
+    </clipPath>
   </defs>
 
-  <!-- Back terminal window (darkest) -->
-  <rect x="10" y="38" width="76" height="60" rx="6" fill="url(#win-back)" opacity="0.6"/>
+  <!-- Rounded Sumi-Ink crest body -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#ink-bg)"/>
 
-  <!-- Middle terminal window -->
-  <rect x="20" y="28" width="76" height="60" rx="6" fill="url(#win-mid)" opacity="0.7"/>
+  <!-- Interior Kanagawa atmosphere & wave swells -->
+  <g clip-path="url(#crest-clip)">
+    <rect x="8" y="8" width="112" height="112" fill="url(#moon-glow)"/>
 
-  <!-- Front terminal window (brightest) -->
-  <g>
-    <rect x="32" y="18" width="82" height="66" rx="6" fill="url(#win-front)"/>
-    <rect x="32" y="18" width="82" height="18" rx="6" fill="url(#titlebar)"/>
-    <rect x="32" y="30" width="82" height="6" fill="url(#titlebar)"/>
-    <circle cx="46" cy="28" r="2.8" fill="#b45309" opacity="0.55"/>
-    <circle cx="55" cy="28" r="2.8" fill="#b45309" opacity="0.55"/>
-    <circle cx="64" cy="28" r="2.8" fill="#b45309" opacity="0.55"/>
-    <rect x="36" y="39" width="74" height="41" rx="3" fill="#b45309" opacity="0.22"/>
-    <text x="45" y="65" font-family="'Courier New', monospace" font-size="20" font-weight="bold" fill="#fef3c7" opacity="0.85">$</text>
-    <rect x="64" y="51" width="9" height="17" rx="2" fill="#fef3c7" opacity="0.75"/>
+    <!-- Layered minimalist Kanagawa waves framing the lower crest -->
+    <path d="M 6 93 Q 30 81 56 91 T 122 87 L 122 122 L 6 122 Z" fill="url(#wave-floor)" opacity="0.58"/>
+    <path d="M 6 102 Q 36 92 68 101 T 122 97 L 122 122 L 6 122 Z" fill="#16161D" opacity="0.72"/>
+    <path d="M 10 93 Q 32 82 56 91 T 118 88" fill="none" stroke="#7AA89F" stroke-width="1.35" stroke-linecap="round" opacity="0.55"/>
+
+    <!-- Subtle drifting sakura petal accent (top-right sky) -->
+    <path d="M 96 24 C 100 20 105 22 103 27 C 101 30 96 30 95 27 C 94.5 25.8 95 24.8 96 24 Z" fill="#D27E99" opacity="0.75"/>
+    <circle cx="88" cy="21" r="1.4" fill="#D27E99" opacity="0.45"/>
+
+    <!-- Minimalist horizontal cat whiskers -->
+    <g stroke="#DCD7BA" stroke-width="2.1" stroke-linecap="round" opacity="0.72">
+      <line x1="19" y1="68" x2="36" y2="71"/>
+      <line x1="21" y1="77" x2="37" y2="77"/>
+      <line x1="109" y1="68" x2="92" y2="71"/>
+      <line x1="107" y1="77" x2="91" y2="77"/>
+    </g>
+
+    <!-- Geometric minimalist Kanagawa cat silhouette -->
+    <path d="
+      M 37 54
+      L 34 31
+      C 33.7 28.2 36.7 26.8 39 28.6
+      L 53 40.5
+      Q 64 38.2 75 40.5
+      L 89 28.6
+      C 91.3 26.8 94.3 28.2 94 31
+      L 91 54
+      C 94.2 61.5 93.8 71.2 88.5 78.8
+      C 82.8 87 73.6 92.2 64 92.2
+      C 54.4 92.2 45.2 87 39.5 78.8
+      C 34.2 71.2 33.8 61.5 37 54
+      Z
+    " fill="url(#cat-gold)"/>
+
+    <!-- Subtle inner ear triangles with soft sakuraPink undertone -->
+    <path d="M 40.5 49 L 39.2 36.2 L 49.5 44.6 Z" fill="url(#ear-sakura)" stroke="#16161D" stroke-width="0.6" stroke-linejoin="round"/>
+    <path d="M 87.5 49 L 88.8 36.2 L 78.5 44.6 Z" fill="url(#ear-sakura)" stroke="#16161D" stroke-width="0.6" stroke-linejoin="round"/>
+
+    <!-- Poised almond cat eyes with glowing waveAqua/crystalBlue irises & feline slits -->
+    <g>
+      <!-- Left eye -->
+      <path d="M 42.5 64.5 Q 50 57.5 58 64.5 Q 50 71 42.5 64.5 Z" fill="#16161D"/>
+      <path d="M 44.5 64.5 Q 50 59.4 56 64.5 Q 50 69.2 44.5 64.5 Z" fill="url(#eye-aqua)"/>
+      <ellipse cx="50.3" cy="64.4" rx="1.9" ry="4.1" fill="#16161D"/>
+      <circle cx="48.2" cy="62.8" r="1.35" fill="#DCD7BA"/>
+
+      <!-- Right eye -->
+      <path d="M 70 64.5 Q 78 57.5 85.5 64.5 Q 78 71 70 64.5 Z" fill="#16161D"/>
+      <path d="M 72 64.5 Q 78 59.4 83.5 64.5 Q 78 69.2 72 64.5 Z" fill="url(#eye-aqua)"/>
+      <ellipse cx="77.7" cy="64.4" rx="1.9" ry="4.1" fill="#16161D"/>
+      <circle cx="75.6" cy="62.8" r="1.35" fill="#DCD7BA"/>
+    </g>
+
+    <!-- Minimal nose with soft sakuraPink highlight + serene cat mouth -->
+    <path d="M 60.2 73.5 L 67.8 73.5 L 64 78.2 Z" fill="#2A1F29" stroke="#16161D" stroke-width="0.8" stroke-linejoin="round"/>
+    <path d="M 61.8 74.2 L 66.2 74.2 L 64 76.7 Z" fill="#D27E99" opacity="0.55"/>
+    <path d="M 57.5 80.2 Q 61 83.4 64 79.6 Q 67 83.4 70.5 80.2" fill="none" stroke="#16161D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Subtle glowing waveAqua `>_` terminal spark centered in the dark ink wave band -->
+    <g stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="54,101 59.5,105 54,109" fill="none" stroke="#7AA89F" stroke-width="2.4"/>
+      <line x1="64" y1="109" x2="73.5" y2="109" stroke="#E6C384" stroke-width="2.4"/>
+    </g>
   </g>
+
+  <!-- Crisp Kanagawa outer crest ring -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="none" stroke="url(#crest-ring)" stroke-width="3.6"/>
+  <!-- Subtle inner rim highlight -->
+  <rect x="11" y="11" width="106" height="106" rx="25" fill="none" stroke="#DCD7BA" stroke-width="0.7" opacity="0.14"/>
 </svg>

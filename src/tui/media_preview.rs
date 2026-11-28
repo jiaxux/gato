@@ -580,22 +580,24 @@ impl MediaPreviewView {
     }
 
     fn render_file_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let list_bg = theme.sidebar_bg();
         let title = Line::from(vec![
             Span::styled(" Media ", Style::default().fg(theme.title).bold()),
             Span::styled(
                 format!("({})", self.filtered_indices.len()),
                 Style::default().fg(theme.dimmed),
             ),
-            Span::styled(" · ", Style::default().fg(theme.border)),
+            Span::styled(" · ", Style::default().fg(theme.chrome_border())),
             Span::styled(
                 format!("{} ", self.session_title),
-                Style::default().fg(theme.text),
+                Style::default().fg(theme.secondary_text()),
             ),
         ]);
         let block = Block::default()
             .borders(Borders::TOP | Borders::LEFT | Borders::BOTTOM)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.accent))
+            .style(Style::default().bg(list_bg))
             .title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -627,8 +629,14 @@ impl MediaPreviewView {
                     Line::from(""),
                     Line::from(vec![
                         Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                        Span::styled("r", Style::default().fg(theme.help_key).bold()),
-                        Span::styled(" to rescan", Style::default().fg(theme.hint)),
+                        Span::styled(
+                            " r ",
+                            Style::default()
+                                .fg(theme.help_key)
+                                .bg(theme.keycap_bg())
+                                .bold(),
+                        ),
+                        Span::styled(" to rescan", Style::default().fg(theme.secondary_text())),
                     ]),
                 ]);
             } else {
@@ -637,7 +645,12 @@ impl MediaPreviewView {
                     Style::default().fg(theme.dimmed),
                 )));
             }
-            frame.render_widget(Paragraph::new(msg).alignment(Alignment::Center), list_rect);
+            frame.render_widget(
+                Paragraph::new(msg)
+                    .alignment(Alignment::Center)
+                    .style(Style::default().bg(list_bg)),
+                list_rect,
+            );
         } else {
             let visible_h = list_rect.height as usize;
             if visible_h > 0 {
@@ -661,16 +674,11 @@ impl MediaPreviewView {
                 let is_sel = abs == self.selected;
                 let tag_color = Self::kind_color(entry.kind, theme);
                 let row_bg = if is_sel {
-                    Some(theme.session_selection)
+                    theme.session_selection
                 } else {
-                    None
+                    list_bg
                 };
-                let style_with_bg = |mut st: Style| {
-                    if let Some(bg) = row_bg {
-                        st = st.bg(bg);
-                    }
-                    st
-                };
+                let style_with_bg = |st: Style| st.bg(row_bg);
 
                 let rail = if is_sel { "▎" } else { " " };
                 let star = if entry.from_chat { "★ " } else { "  " };
@@ -697,7 +705,7 @@ impl MediaPreviewView {
                 } else if entry.from_chat {
                     Style::default().fg(theme.text)
                 } else {
-                    Style::default().fg(theme.hint)
+                    Style::default().fg(theme.secondary_text())
                 };
 
                 let spans = vec![
@@ -706,7 +714,7 @@ impl MediaPreviewView {
                         style_with_bg(Style::default().fg(if is_sel {
                             theme.accent
                         } else {
-                            theme.border
+                            theme.chrome_border()
                         })),
                     ),
                     Span::styled(star, style_with_bg(star_style)),
@@ -714,20 +722,21 @@ impl MediaPreviewView {
                     Span::styled(name, style_with_bg(name_style)),
                 ];
                 let mut line = Line::from(spans);
-                if let Some(bg) = row_bg {
-                    let pad = (list_rect.width as usize).saturating_sub(line.width());
-                    if pad > 0 {
-                        line.spans
-                            .push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
-                    }
+                let pad = (list_rect.width as usize).saturating_sub(line.width());
+                if pad > 0 {
+                    line.spans
+                        .push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
                 }
                 lines.push(line);
             }
-            frame.render_widget(Paragraph::new(lines), list_rect);
+            frame.render_widget(
+                Paragraph::new(lines).style(Style::default().bg(list_bg)),
+                list_rect,
+            );
         }
 
         if let Some(frect) = filter_rect {
-            let bar_bg = theme.selection;
+            let bar_bg = theme.keycap_bg();
             let cursor_suffix = if self.filter_active { "▏" } else { "" };
             let mut line = Line::from(vec![
                 Span::styled(" /", Style::default().fg(theme.search).bg(bar_bg).bold()),
@@ -863,14 +872,15 @@ impl MediaPreviewView {
                     (body_rect, None)
                 };
                 if let Some(irect) = info_rect {
-                    let bar_bg = theme.selection;
-                    let sep = Span::styled(" · ", Style::default().fg(theme.border).bg(bar_bg));
+                    let bar_bg = theme.pill_bg();
+                    let sep =
+                        Span::styled(" · ", Style::default().fg(theme.chrome_border()).bg(bar_bg));
                     let mut spans = vec![
                         Span::styled(
-                            entry.kind.tag(),
+                            format!(" {} ", entry.kind.tag()),
                             Style::default()
                                 .fg(Self::kind_color(entry.kind, theme))
-                                .bg(bar_bg)
+                                .bg(theme.keycap_bg())
                                 .bold(),
                         ),
                         sep.clone(),
@@ -881,14 +891,17 @@ impl MediaPreviewView {
                         sep.clone(),
                         Span::styled(
                             format_bytes(entry.size_bytes),
-                            Style::default().fg(theme.hint).bg(bar_bg),
+                            Style::default().fg(theme.secondary_text()).bg(bar_bg),
                         ),
                     ];
                     if entry.from_chat {
                         spans.push(sep);
                         spans.push(Span::styled(
-                            "★ chat",
-                            Style::default().fg(theme.help_key).bg(bar_bg),
+                            " ★ chat ",
+                            Style::default()
+                                .fg(theme.help_key)
+                                .bg(theme.keycap_bg())
+                                .bold(),
                         ));
                     }
                     frame.render_widget(
@@ -997,17 +1010,18 @@ impl MediaPreviewView {
         let y = area.y;
         let max_x = area.right();
         let mut spans: Vec<Span<'static>> = Vec::new();
-        let bar_bg = theme.selection;
+        let bar_bg = theme.sidebar_bg();
         let spacer_style = Style::default().bg(bar_bg);
-        let btn_style = Style::default().fg(theme.text).bg(theme.session_selection);
-        let layout_btn_style = Style::default().fg(theme.title).bg(theme.session_selection);
+        let btn_style = Style::default().fg(theme.text).bg(theme.keycap_bg());
+        let sheet_btn_style = Style::default().fg(theme.help_key).bg(theme.keycap_bg());
+        let layout_btn_style = Style::default().fg(theme.title).bg(theme.pill_bg()).bold();
         let active_btn_style = Style::default()
             .fg(theme.background)
             .bg(theme.accent)
             .bold();
         let close_style = Style::default()
             .fg(theme.error)
-            .bg(theme.session_selection)
+            .bg(theme.keycap_bg())
             .bold();
 
         let push_btn = |x: &mut u16,
@@ -1051,7 +1065,7 @@ impl MediaPreviewView {
             let st = if self.video_contact_sheet {
                 active_btn_style
             } else {
-                btn_style
+                sheet_btn_style
             };
             push_btn(&mut x, &mut spans, " 3x3 ", st, &mut self.buttons.sheet);
         }
@@ -1092,6 +1106,8 @@ impl MediaPreviewView {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let bar_bg = theme.sidebar_bg();
+        let cap_bg = theme.keycap_bg();
         let items: &[(&str, &str)] = match self.selected_entry().map(|e| e.kind) {
             Some(MediaKind::Pdf) => &[
                 ("j/k", "Files"),
@@ -1125,21 +1141,24 @@ impl MediaPreviewView {
             ],
         };
         let mut spans = Vec::with_capacity(items.len() * 4 + 1);
-        spans.push(Span::raw(" "));
+        spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
         for (idx, (key, label)) in items.iter().enumerate() {
             if idx > 0 {
-                spans.push(Span::styled(" · ", Style::default().fg(theme.border)));
+                spans.push(Span::styled("  ", Style::default().bg(bar_bg)));
             }
             spans.push(Span::styled(
-                *key,
-                Style::default().fg(theme.help_key).bold(),
+                format!(" {key} "),
+                Style::default().fg(theme.help_key).bg(cap_bg).bold(),
             ));
             spans.push(Span::styled(
                 format!(" {label}"),
-                Style::default().fg(theme.dimmed),
+                Style::default().fg(theme.secondary_text()).bg(bar_bg),
             ));
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(bar_bg)),
+            area,
+        );
     }
 
     fn selected_entry(&self) -> Option<&MediaEntry> {

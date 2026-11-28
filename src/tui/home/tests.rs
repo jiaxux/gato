@@ -20434,12 +20434,12 @@ mod stacked_single_seam {
     use ratatui::Terminal;
 
     /// Row indices whose glyphs are dominated by the horizontal box-drawing
-    /// char used by ratatui's `BorderType::Thick`. Includes both outer box
+    /// char used by ratatui's `BorderType::Rounded`. Includes both outer box
     /// borders and any internal horizontal dividers; the caller relies on
     /// adjacency to detect a doubled seam, not on the rows being borders
     /// exclusively.
     fn horizontal_dense_rows(buf: &ratatui::buffer::Buffer) -> Vec<u16> {
-        const HORIZONTAL: &str = "━";
+        const HORIZONTAL: &str = "─";
         let mut rows = Vec::new();
         for y in 0..buf.area.height {
             let mut count = 0u16;

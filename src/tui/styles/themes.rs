@@ -295,6 +295,39 @@ impl Theme {
     pub fn accent_muted(&self) -> Color {
         blend(self.accent, self.dimmed, 0.35)
     }
+
+    /// Deeper dual-tone ink surface for the sidebar and top command chrome,
+    /// subtly separated from the main chat canvas (`background`). Dark themes
+    /// step gently toward deep sumi ink (on Kanagawa Wave `#1f1f28` this lands
+    /// around `#1b1b23`, between `sumiInk2` and `sumiInk3`); light themes step
+    /// softly toward `selection` so dual-tone depth holds on every builtin.
+    pub fn sidebar_bg(&self) -> Color {
+        let dark = match self.background {
+            Color::Rgb(r, g, b) => {
+                0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) < 128.0
+            }
+            _ => true,
+        };
+        if dark {
+            blend(self.background, Color::Rgb(16, 16, 22), 0.28)
+        } else {
+            blend(self.background, self.selection, 0.25)
+        }
+    }
+
+    /// Elevated pill surface derived between `background` and `selection` (on
+    /// Kanagawa Wave `#212b3c`, distinct from both `background` and raw
+    /// `selection`) for top-bar view/host chips, metadata tags, and live pills.
+    pub fn pill_bg(&self) -> Color {
+        blend(self.background, self.selection, 0.62)
+    }
+
+    /// Tactile keycap fill derived by lifting `background` subtly toward
+    /// `border` (on Kanagawa Wave `#2c2c39`, right beside `sumiInk4 #2a2a37`)
+    /// so shortcut keycaps read crisply without clashing with `selection`.
+    pub fn keycap_bg(&self) -> Color {
+        blend(self.background, self.border, 0.24)
+    }
 }
 
 /// Linear RGB blend of `a` and `b` at `t` (0.0 = all `a`, 1.0 = all `b`).
@@ -606,9 +639,20 @@ mod tests {
         assert!(matches!(theme.chrome_border(), Color::Rgb(_, _, _)));
         assert!(matches!(theme.secondary_text(), Color::Rgb(_, _, _)));
         assert!(matches!(theme.accent_muted(), Color::Rgb(_, _, _)));
+        assert!(matches!(theme.sidebar_bg(), Color::Rgb(_, _, _)));
+        assert!(matches!(theme.pill_bg(), Color::Rgb(_, _, _)));
+        assert!(matches!(theme.keycap_bg(), Color::Rgb(_, _, _)));
         assert_ne!(theme.chrome_border(), theme.background);
         assert_ne!(theme.chrome_border(), theme.border);
         assert_ne!(theme.secondary_text(), theme.text);
         assert_ne!(theme.secondary_text(), theme.dimmed);
+        assert_ne!(theme.sidebar_bg(), theme.background);
+        assert_ne!(theme.pill_bg(), theme.selection);
+        assert_ne!(theme.keycap_bg(), theme.selection);
+
+        // Light themes also derive distinct dual-tone chrome cleanly.
+        let light = load_theme("catppuccin-latte");
+        assert_ne!(light.sidebar_bg(), light.background);
+        assert_ne!(light.keycap_bg(), light.selection);
     }
 }
