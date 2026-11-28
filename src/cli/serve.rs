@@ -1,7 +1,7 @@
 //! `aoe serve` command -- start a web dashboard for remote session access
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -35,8 +35,28 @@ impl AuthMode {
     }
 }
 
+#[derive(Subcommand, Debug, Clone)]
+pub enum ServeCommand {
+    /// Print a scannable QR code, link, and PNG path for the running `gato serve` dashboard
+    Qr(ServeQrArgs),
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct ServeQrArgs {
+    /// Print only the best phone-reachable URL (no QR code or decoration)
+    #[arg(long, conflicts_with = "png")]
+    pub url_only: bool,
+
+    /// Print only the path to `<app_dir>/serve-qr.png` (refreshing it if needed)
+    #[arg(long, conflicts_with = "url_only")]
+    pub png: bool,
+}
+
 #[derive(Args)]
 pub struct ServeArgs {
+    #[command(subcommand)]
+    pub command: Option<ServeCommand>,
+
     /// Port to listen on (default: 8080; debug builds default to 8081 so a
     /// `cargo run` instance does not collide with an installed release `aoe`).
     #[arg(long)]
@@ -466,6 +486,7 @@ impl ServeLaunch {
     /// is injected by the caller after recall.
     fn to_serve_args(&self, passphrase: Option<String>) -> ServeArgs {
         ServeArgs {
+            command: None,
             port: Some(self.port),
             host: self.host.clone(),
             auth: Some(self.auth_mode),
@@ -828,6 +849,7 @@ fn remove_stale_serve_state(pid_path: &std::path::Path) {
     let _ = std::fs::remove_file(pid_path);
     if let Ok(dir) = crate::session::get_app_dir() {
         let _ = std::fs::remove_file(dir.join("serve.url"));
+        let _ = std::fs::remove_file(dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME));
         let _ = std::fs::remove_file(dir.join("serve.mode"));
         let _ = std::fs::remove_file(dir.join("serve.passphrase"));
         let _ = std::fs::remove_file(dir.join("serve.launch"));
@@ -886,6 +908,10 @@ pub fn daemon_pid() -> Option<u32> {
 
 #[tracing::instrument(target = "cli.serve", skip_all, fields(profile = %profile))]
 pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
+    if let Some(ServeCommand::Qr(qr_args)) = args.command {
+        return run_qr(qr_args);
+    }
+
     if args.stop {
         return stop_daemon().await;
     }
@@ -1117,6 +1143,9 @@ pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
             let _ = tokio::fs::remove_file(&path).await;
             if let Ok(dir) = crate::session::get_app_dir() {
                 let _ = tokio::fs::remove_file(dir.join("serve.url")).await;
+                let _ =
+                    tokio::fs::remove_file(dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME))
+                        .await;
                 let _ = tokio::fs::remove_file(dir.join("serve.mode")).await;
                 let _ = tokio::fs::remove_file(dir.join("serve.passphrase")).await;
                 let _ = tokio::fs::remove_file(dir.join("serve.launch")).await;
@@ -1547,6 +1576,9 @@ pub(crate) async fn stop_daemon() -> Result<()> {
             let _ = tokio::fs::remove_file(&path).await;
             if let Ok(dir) = crate::session::get_app_dir() {
                 let _ = tokio::fs::remove_file(dir.join("serve.url")).await;
+                let _ =
+                    tokio::fs::remove_file(dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME))
+                        .await;
                 let _ = tokio::fs::remove_file(dir.join("serve.mode")).await;
                 let _ = tokio::fs::remove_file(dir.join("serve.passphrase")).await;
                 let _ = tokio::fs::remove_file(dir.join("serve.launch")).await;
@@ -1558,6 +1590,9 @@ pub(crate) async fn stop_daemon() -> Result<()> {
             tokio::fs::remove_file(&path).await?;
             if let Ok(dir) = crate::session::get_app_dir() {
                 let _ = tokio::fs::remove_file(dir.join("serve.url")).await;
+                let _ =
+                    tokio::fs::remove_file(dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME))
+                        .await;
                 let _ = tokio::fs::remove_file(dir.join("serve.mode")).await;
                 let _ = tokio::fs::remove_file(dir.join("serve.passphrase")).await;
                 let _ = tokio::fs::remove_file(dir.join("serve.launch")).await;
@@ -1627,6 +1662,158 @@ fn print_local_status() -> Result<()> {
     }
     if let Some(p) = log_path {
         println!("Log:    {}", p.display());
+    }
+    Ok(())
+}
+
+/// Phone-reachability preference order for `gato serve qr`:
+/// `Tailscale > Tunnel > LAN > Loopback`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PhoneUrlKind {
+    Tailscale,
+    Tunnel,
+    Lan,
+    Loopback,
+}
+
+impl PhoneUrlKind {
+    fn label(self) -> &'static str {
+        match self {
+            PhoneUrlKind::Tailscale => "tailscale",
+            PhoneUrlKind::Tunnel => "tunnel",
+            PhoneUrlKind::Lan => "lan",
+            PhoneUrlKind::Loopback => "localhost",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedServeUrl {
+    kind: PhoneUrlKind,
+    url: String,
+}
+
+/// Extract the bare host (lowercased, port and IPv6 brackets stripped) from a URL.
+fn extract_url_host(url: &str) -> &str {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    }
+}
+
+fn classify_serve_url(entry: &ServeUrl, mode: Option<&str>) -> PhoneUrlKind {
+    if let Some(label) = entry.label.as_deref() {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "tailscale" => return PhoneUrlKind::Tailscale,
+            "tunnel" => return PhoneUrlKind::Tunnel,
+            "lan" => return PhoneUrlKind::Lan,
+            "localhost" | "loopback" => return PhoneUrlKind::Loopback,
+            _ => {}
+        }
+    }
+
+    let host = extract_url_host(&entry.url).to_ascii_lowercase();
+    if host == "localhost" || host == "::1" || host == "127.0.0.1" {
+        return PhoneUrlKind::Loopback;
+    }
+    if host.ends_with(".ts.net") {
+        return PhoneUrlKind::Tailscale;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return match crate::server::classify_ip(ip) {
+            crate::server::IpKind::Tailscale => PhoneUrlKind::Tailscale,
+            crate::server::IpKind::Lan => PhoneUrlKind::Lan,
+            crate::server::IpKind::Loopback => PhoneUrlKind::Loopback,
+        };
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        if ip.is_loopback() {
+            return PhoneUrlKind::Loopback;
+        }
+        return PhoneUrlKind::Lan;
+    }
+    if entry.url.starts_with("https://") {
+        if mode == Some("tailscale") {
+            return PhoneUrlKind::Tailscale;
+        }
+        return PhoneUrlKind::Tunnel;
+    }
+    if mode == Some("tunnel") {
+        return PhoneUrlKind::Tunnel;
+    }
+    if mode == Some("tailscale") {
+        return PhoneUrlKind::Tailscale;
+    }
+    PhoneUrlKind::Lan
+}
+
+/// Select the best phone-reachable URL from `serve.url` entries in preference
+/// order: `Tailscale > Tunnel > LAN > Loopback`.
+fn select_best_phone_url(urls: &[ServeUrl], mode: Option<&str>) -> Option<SelectedServeUrl> {
+    urls.iter()
+        .enumerate()
+        .min_by_key(|(idx, entry)| (classify_serve_url(entry, mode), *idx))
+        .map(|(_, entry)| SelectedServeUrl {
+            kind: classify_serve_url(entry, mode),
+            url: entry.url.clone(),
+        })
+}
+
+fn run_qr(args: ServeQrArgs) -> Result<()> {
+    use std::io::IsTerminal;
+
+    let urls = read_serve_urls();
+    let status = daemon_status();
+    let not_running = matches!(status, DaemonStatus::Absent) || urls.is_empty();
+    if not_running {
+        println!(
+            "No running `gato serve` dashboard found.\n\
+             Start one with `gato serve --host 0.0.0.0` (Wi-Fi/Tailscale) or `gato serve --remote`,\n\
+             or press the Serve key in the Gato TUI."
+        );
+        return Ok(());
+    }
+
+    let mode = read_serve_mode_label();
+    let Some(selected) = select_best_phone_url(&urls, mode) else {
+        println!(
+            "No dashboard URL available in serve.url yet.\n\
+             Start `gato serve` (or press the Serve key in Gato) and retry."
+        );
+        return Ok(());
+    };
+
+    if args.url_only {
+        println!("{}", selected.url);
+        return Ok(());
+    }
+
+    let app_dir = crate::session::get_app_dir()?;
+    let png_path = app_dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME);
+    // Always refresh serve-qr.png for the selected URL so missing/stale files
+    // (e.g. after token rotation or switching bind mode) stay accurate and 0600.
+    crate::server::tunnel::write_qr_png_sync(&png_path, &selected.url)
+        .with_context(|| format!("writing {}", png_path.display()))?;
+
+    if args.png {
+        println!("{}", png_path.display());
+        return Ok(());
+    }
+
+    let use_ansi = std::io::stdout().is_terminal();
+    let qr = crate::server::tunnel::render_terminal_qr(&selected.url, use_ansi)?;
+    println!();
+    println!("{qr}");
+    println!();
+    println!("URL ({}): {}", selected.kind.label(), selected.url);
+    println!("`{}`", png_path.display());
+    if selected.kind == PhoneUrlKind::Loopback {
+        println!(
+            "Tip: run 'gato serve --host 0.0.0.0' or 'gato serve --remote' so your iPhone can connect over Wi-Fi/Tailscale."
+        );
     }
     Ok(())
 }
@@ -1715,6 +1902,120 @@ mod tests {
                 "{environment:?}"
             );
         }
+    }
+
+    #[test]
+    fn select_best_phone_url_prefers_tailscale_then_tunnel_then_lan_then_loopback() {
+        let lan = ServeUrl {
+            label: Some("lan".to_string()),
+            url: "http://192.168.1.20:8080/?token=abc".to_string(),
+        };
+        let localhost = ServeUrl {
+            label: Some("localhost".to_string()),
+            url: "http://localhost:8080/?token=abc".to_string(),
+        };
+        let tailscale_ip = ServeUrl {
+            label: None,
+            url: "http://100.88.12.34:8080/?token=abc".to_string(),
+        };
+        let tunnel = ServeUrl {
+            label: None,
+            url: "https://my-box.trycloudflare.com/?token=abc".to_string(),
+        };
+        let tailscale_funnel = ServeUrl {
+            label: None,
+            url: "https://mac.tail1234.ts.net/?token=abc".to_string(),
+        };
+
+        // Tailscale beats Tunnel, LAN, and Loopback regardless of ordering
+        let picked = select_best_phone_url(
+            &[
+                localhost.clone(),
+                lan.clone(),
+                tunnel.clone(),
+                tailscale_ip.clone(),
+            ],
+            Some("local"),
+        )
+        .unwrap();
+        assert_eq!(picked.kind, PhoneUrlKind::Tailscale);
+        assert_eq!(picked.url, tailscale_ip.url);
+
+        // Tailscale Funnel (.ts.net) beats Tunnel and Loopback
+        let picked = select_best_phone_url(
+            &[localhost.clone(), tailscale_funnel.clone()],
+            Some("tailscale"),
+        )
+        .unwrap();
+        assert_eq!(picked.kind, PhoneUrlKind::Tailscale);
+        assert_eq!(picked.url, tailscale_funnel.url);
+
+        // Tunnel beats LAN and Loopback
+        let picked = select_best_phone_url(
+            &[localhost.clone(), lan.clone(), tunnel.clone()],
+            Some("tunnel"),
+        )
+        .unwrap();
+        assert_eq!(picked.kind, PhoneUrlKind::Tunnel);
+        assert_eq!(picked.url, tunnel.url);
+
+        // LAN beats Loopback
+        let picked =
+            select_best_phone_url(&[localhost.clone(), lan.clone()], Some("local")).unwrap();
+        assert_eq!(picked.kind, PhoneUrlKind::Lan);
+        assert_eq!(picked.url, lan.url);
+
+        // Loopback fallback when only localhost exists
+        let picked = select_best_phone_url(&[localhost.clone()], Some("local")).unwrap();
+        assert_eq!(picked.kind, PhoneUrlKind::Loopback);
+        assert_eq!(picked.url, localhost.url);
+
+        assert_eq!(select_best_phone_url(&[], Some("local")), None);
+    }
+
+    #[test]
+    fn cli_parses_serve_qr_subcommand_and_flags() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["gato", "serve", "qr"]).expect("parse serve qr");
+        let Some(Commands::Serve(args)) = cli.command else {
+            panic!("expected Commands::Serve");
+        };
+        assert!(matches!(
+            args.command,
+            Some(ServeCommand::Qr(ServeQrArgs {
+                url_only: false,
+                png: false
+            }))
+        ));
+
+        let cli = Cli::try_parse_from(["gato", "serve", "qr", "--url-only"]).expect("url-only");
+        let Some(Commands::Serve(args)) = cli.command else {
+            panic!("expected Commands::Serve");
+        };
+        assert!(matches!(
+            args.command,
+            Some(ServeCommand::Qr(ServeQrArgs {
+                url_only: true,
+                png: false
+            }))
+        ));
+
+        let cli = Cli::try_parse_from(["gato", "serve", "qr", "--png"]).expect("png");
+        let Some(Commands::Serve(args)) = cli.command else {
+            panic!("expected Commands::Serve");
+        };
+        assert!(matches!(
+            args.command,
+            Some(ServeCommand::Qr(ServeQrArgs {
+                url_only: false,
+                png: true
+            }))
+        ));
+
+        // --url-only and --png conflict
+        assert!(Cli::try_parse_from(["gato", "serve", "qr", "--url-only", "--png"]).is_err());
     }
 
     #[test]

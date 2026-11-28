@@ -9,6 +9,7 @@ use clap_complete::Shell;
 #[cfg(feature = "serve")]
 use super::acp::AcpCommands;
 use super::add::AddArgs;
+use super::chat::ChatCommands;
 use super::cityhall::CityHallCommands;
 use super::extract_session_id::ExtractSessionIdArgs;
 use super::fleet::FleetArgs;
@@ -104,6 +105,12 @@ pub enum Commands {
 
     /// Send a message to a running agent session
     Send(SendArgs),
+
+    /// Agent-to-agent chat: discover peers, ask/reply, broadcast, inbox, history
+    Chat {
+        #[command(subcommand)]
+        command: ChatCommands,
+    },
 
     /// Show session status summary
     Status(StatusArgs),
@@ -272,6 +279,7 @@ pub const CLI_COMMAND_NAMES: &[&str] = &[
     "log_level",
     "remove",
     "send",
+    "chat",
     "status",
     "fleet",
     "killall",
@@ -319,6 +327,7 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
         Commands::LogLevel(_) => "log_level",
         Commands::Remove(_) => "remove",
         Commands::Send(_) => "send",
+        Commands::Chat { .. } => "chat",
         Commands::Status(_) => "status",
         Commands::Fleet(_) => "fleet",
         Commands::Killall(_) => "killall",
@@ -371,6 +380,7 @@ mod tests {
             (&["aoe", "agents"], "agents"),
             (&["aoe", "ls"], "list"), // alias collapses to canonical
             (&["aoe", "rm", "demo"], "remove"),
+            (&["aoe", "chat", "peers"], "chat"),
             (&["aoe", "session", "current"], "session"),
             (&["aoe", "telemetry", "status"], "telemetry"),
             (&["aoe", "update"], "update"),

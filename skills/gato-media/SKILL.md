@@ -30,3 +30,10 @@ Whenever you **create, render, compile, export, save, download, or inspect** any
      - Omitting the file extension or referencing a directory instead of the concrete file.
 5. **For multi-output runs** (e.g. LaTeX builds, evaluation sweeps, training plots, video renders), include a compact **Outputs** bullet list at the end of your message listing the newest generated media files so the user can click through each one effortlessly.
 6. **Verify the file exists** before printing its path — Gato only opens paths that exist on disk.
+
+## iPhone / Server QR & Link
+
+When the user asks for the iPhone link or QR code to a running `gato serve` dashboard:
+1. Run `gato serve qr` to fetch the active phone-reachable dashboard URL and refresh `serve-qr.png`.
+2. Include the returned URL (with its transport label) and print the returned `serve-qr.png` path in backticks on its own bullet line so the user can click it to open a razor-sharp Kitty Graphics QR preview.
+3. If no server is running, tell the user to run `gato serve --host 0.0.0.0` (or `gato serve --remote`) or open Remote Access in Gato.

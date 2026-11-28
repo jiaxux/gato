@@ -869,32 +869,201 @@ fn extract_tunnel_url(line: &str) -> Option<String> {
     None
 }
 
-/// Render a QR code to stderr for easy phone scanning.
-pub fn print_qr_code(url: &str) {
+/// Filename for the auto-generated owner-only QR PNG inside `<app_dir>`.
+pub const SERVE_QR_PNG_FILENAME: &str = "serve-qr.png";
+
+/// Standard ISO/IEC 18004 quiet zone width in modules around a QR symbol.
+const QR_QUIET_ZONE_MODULES: usize = 4;
+
+/// Target pixel dimension for `<app_dir>/serve-qr.png`. Integer module scaling
+/// keeps every module edge razor-sharp with zero resampling blur.
+const QR_PNG_TARGET_PX: usize = 320;
+
+/// Render a crisp, high-contrast terminal QR code using Unicode half-blocks
+/// (`Dense1x2`, 2 vertical modules per row) with a full 4-module quiet zone.
+///
+/// When `ansi_color` is true (interactive TTY), each line is wrapped in
+/// `\x1b[30;107m...\x1b[0m` (pure black foreground on bright-white background)
+/// so iPhone Camera recognizes it in <0.5s even on dark Kanagawa terminals.
+/// When `ansi_color` is false (non-TTY / agent tool capture), ANSI escapes are
+/// omitted and light/dark blocks are inverted so dark-mode viewers still see a
+/// solid bright quiet zone around dark modules.
+pub fn render_terminal_qr(url: &str, ansi_color: bool) -> anyhow::Result<String> {
+    use qrcode::render::unicode::Dense1x2;
     use qrcode::QrCode;
 
-    match QrCode::new(url.as_bytes()) {
-        Ok(code) => {
-            let string = code
-                .render::<char>()
-                .quiet_zone(true)
-                .module_dimensions(2, 1)
-                .build();
+    let code = QrCode::new(url.as_bytes()).map_err(|e| anyhow::anyhow!("QR encode failed: {e}"))?;
+    let raw = if ansi_color {
+        code.render::<Dense1x2>()
+            .dark_color(Dense1x2::Dark)
+            .light_color(Dense1x2::Light)
+            .quiet_zone(true)
+            .build()
+    } else {
+        code.render::<Dense1x2>()
+            .dark_color(Dense1x2::Light)
+            .light_color(Dense1x2::Dark)
+            .quiet_zone(true)
+            .build()
+    };
+
+    let mut out = String::with_capacity(raw.len() + 512);
+    for (i, line) in raw.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if ansi_color {
+            out.push_str("  \x1b[30;107m");
+            out.push_str(line);
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str("  ");
+            out.push_str(line);
+        }
+    }
+    Ok(out)
+}
+
+/// Render a QR code to stderr for easy phone scanning.
+pub fn print_qr_code(url: &str) {
+    use std::io::IsTerminal;
+
+    let use_ansi = std::io::stderr().is_terminal();
+    match render_terminal_qr(url, use_ansi) {
+        Ok(qr) => {
             eprintln!();
-            for line in string.lines() {
-                eprintln!("  {}", line);
-            }
-            eprintln!("  ^^ Scan this QR code to connect from your phone.");
-            eprintln!("     (Resize your terminal wider if it looks garbled.)");
+            eprintln!("{qr}");
             eprintln!();
-            eprintln!("  Or open: {}", url);
+            eprintln!("  ^^ Scan this QR code with your iPhone Camera to connect.");
+            eprintln!("  Or open: {url}");
             eprintln!();
         }
         Err(e) => {
-            eprintln!("Could not generate QR code: {}", e);
-            eprintln!("Open this URL: {}", url);
+            eprintln!("Could not generate QR code: {e}");
+            eprintln!("Open this URL: {url}");
         }
     }
+}
+
+/// Render a crisp ~320x320 pure black-on-white RGB PNG (with a 4-module white
+/// quiet zone) for `url` using only `qrcode` + `flate2` (no extra image crates).
+pub fn render_qr_png(url: &str) -> anyhow::Result<Vec<u8>> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use qrcode::{Color, QrCode};
+    use std::io::Write;
+
+    let code = QrCode::new(url.as_bytes()).map_err(|e| anyhow::anyhow!("QR encode failed: {e}"))?;
+    let qr_width = code.width();
+    let total_modules = qr_width + QR_QUIET_ZONE_MODULES * 2;
+    // Round to nearest integer module scale targeting ~320px, minimum 4px/module.
+    let scale = ((QR_PNG_TARGET_PX + total_modules / 2) / total_modules).max(4);
+    let dim = total_modules * scale;
+    let dim_u32 = u32::try_from(dim).map_err(|_| anyhow::anyhow!("QR PNG dimension overflow"))?;
+
+    // Build uncompressed RGB scanlines (filter byte 0 + width * 3 RGB bytes).
+    let row_stride = 1 + dim * 3;
+    let mut raw = vec![0xFFu8; row_stride * dim];
+    for py in 0..dim {
+        raw[py * row_stride] = 0; // PNG filter type 0 (None)
+    }
+
+    for my in 0..qr_width {
+        for mx in 0..qr_width {
+            if code[(mx, my)] != Color::Dark {
+                continue;
+            }
+            let x0 = (mx + QR_QUIET_ZONE_MODULES) * scale;
+            let y0 = (my + QR_QUIET_ZONE_MODULES) * scale;
+            for dy in 0..scale {
+                let row_start = (y0 + dy) * row_stride + 1 + x0 * 3;
+                raw[row_start..row_start + scale * 3].fill(0x00);
+            }
+        }
+    }
+
+    let mut zlib = ZlibEncoder::new(Vec::with_capacity(raw.len() / 16), Compression::default());
+    zlib.write_all(&raw)?;
+    let compressed = zlib.finish()?;
+
+    let mut png = Vec::with_capacity(64 + compressed.len());
+    // Standard 8-byte PNG signature
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    // IHDR: width, height, bit depth=8, color type=2 (RGB), compression=0, filter=0, interlace=0
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&dim_u32.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&dim_u32.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &compressed);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    let len = data.len() as u32;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = png_crc32(chunk_type, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Standard IEEE 802.3 CRC-32 used by PNG chunks (computed over type || data).
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Synchronously render and save `serve-qr.png` with owner-only (`0600`)
+/// permissions (the QR encodes the auth token URL).
+pub fn write_qr_png_sync(path: &std::path::Path, url: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let png = render_qr_png(url)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(&png)?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(&png)?;
+    }
+    Ok(())
+}
+
+/// Asynchronously render and save `serve-qr.png` with owner-only (`0600`)
+/// permissions.
+pub async fn write_qr_png(path: &std::path::Path, url: &str) -> anyhow::Result<()> {
+    let path = path.to_path_buf();
+    let url = url.to_string();
+    tokio::task::spawn_blocking(move || write_qr_png_sync(&path, &url))
+        .await
+        .map_err(|e| anyhow::anyhow!("QR PNG task panicked: {e}"))?
 }
 
 /// Check if cloudflared is installed and accessible on PATH.
@@ -1111,5 +1280,61 @@ mod tests {
         let result = check_cloudflared();
         // We just verify it returns a Result without panicking
         let _ = result;
+    }
+
+    #[test]
+    fn render_qr_png_produces_valid_png_with_expected_dimensions() {
+        let url = "https://mac.tailnet.ts.net/?token=0123456789abcdef0123456789abcdef";
+        let bytes = render_qr_png(url).expect("PNG render should succeed");
+        // Verify PNG magic signature
+        assert!(bytes.len() > 33, "PNG too short: {} bytes", bytes.len());
+        assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        // Verify IHDR chunk length (13), type ("IHDR"), and square ~320px dimensions
+        assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), 13);
+        assert_eq!(&bytes[12..16], b"IHDR");
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        assert_eq!(width, height, "QR PNG must be square");
+        assert!(
+            (260..=420).contains(&width),
+            "expected ~320px QR PNG dimension, got {width}"
+        );
+        // Bit depth 8, color type 2 (RGB)
+        assert_eq!(bytes[24], 8);
+        assert_eq!(bytes[25], 2);
+        // Verify IHDR CRC matches
+        let expected_crc = png_crc32(b"IHDR", &bytes[16..29]);
+        let stored_crc = u32::from_be_bytes(bytes[29..33].try_into().unwrap());
+        assert_eq!(stored_crc, expected_crc);
+        // Verify IEND trailer is present at end of file
+        assert_eq!(
+            &bytes[bytes.len() - 12..],
+            &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]
+        );
+    }
+
+    #[test]
+    fn write_qr_png_sync_uses_owner_only_permissions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SERVE_QR_PNG_FILENAME);
+        write_qr_png_sync(&path, "http://100.64.1.2:8080/?token=secret").expect("write png");
+        let bytes = std::fs::read(&path).expect("read png");
+        assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "serve-qr.png must be owner-only 0600");
+        }
+    }
+
+    #[test]
+    fn render_terminal_qr_high_contrast_ansi_and_plain() {
+        let ansi = render_terminal_qr("http://100.64.1.2:8080/", true).expect("ansi qr");
+        assert!(ansi.contains("\x1b[30;107m"));
+        assert!(ansi.contains("\x1b[0m"));
+        let plain = render_terminal_qr("http://100.64.1.2:8080/", false).expect("plain qr");
+        assert!(!plain.contains("\x1b["));
+        assert!(plain.lines().count() >= 14);
     }
 }

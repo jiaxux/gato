@@ -1092,6 +1092,14 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             let contents =
                 remote_serve_url_contents(&handle.url, local_port, auth_token.as_deref());
             write_secret_file(&app_dir.join("serve.url"), &contents).await;
+            if let Err(e) = tunnel::write_qr_png(
+                &app_dir.join(tunnel::SERVE_QR_PNG_FILENAME),
+                &tunnel_url_with_token,
+            )
+            .await
+            {
+                tracing::debug!(target: "http.middleware", "Failed to write serve-qr.png: {e}");
+            }
             // serve.mode lets the TUI reattach to a running daemon and
             // render the right transport label: "tunnel" for Cloudflare,
             // "tailscale" for Tailscale Funnel, "local" for local-only.
@@ -1106,7 +1114,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
 
         Some(handle)
     } else {
-        // Local mode: print URLs as before.
+        // Local mode: print URLs and a crisp QR code for the best phone-reachable URL.
         let make_url = |h: &str| {
             if let Some(ref token) = auth_token {
                 format!("http://{}:{}/?token={}", h, port, token)
@@ -1117,7 +1125,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
 
         // Collect labeled URLs in preference order (Tailscale > LAN > localhost).
         // When bound to 0.0.0.0 we're reachable on all three; on a specific
-        // host we just surface that one.
+        // host we classify it accurately so Tailscale/LAN IP binds still surface
+        // as phone-reachable.
         let labeled_urls: Vec<(IpKind, String)> = if host == "0.0.0.0" {
             let mut urls: Vec<(IpKind, String)> = discover_tagged_ips()
                 .into_iter()
@@ -1126,10 +1135,14 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             urls.push((IpKind::Loopback, make_url("localhost")));
             urls
         } else {
-            vec![(IpKind::Loopback, make_url(host))]
+            let kind = host
+                .parse::<std::net::Ipv4Addr>()
+                .map(classify_ip)
+                .unwrap_or(IpKind::Loopback);
+            vec![(kind, make_url(host))]
         };
 
-        println!("aoe web dashboard running at:");
+        println!("gato web dashboard running at:");
         for (_, u) in &labeled_urls {
             println!("  {}", u);
         }
@@ -1138,6 +1151,17 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             println!(
                 "Open any URL above in a browser. Share it to access from other devices on your network."
             );
+        }
+
+        if !is_daemon {
+            if let Some((primary_kind, primary_url)) = labeled_urls.first() {
+                tunnel::print_qr_code(primary_url);
+                if *primary_kind == IpKind::Loopback {
+                    eprintln!(
+                        "Tip: run 'gato serve --host 0.0.0.0' or 'gato serve --remote' so your iPhone can connect over Wi-Fi/Tailscale."
+                    );
+                }
+            }
         }
 
         if open_browser && !is_daemon {
@@ -1155,6 +1179,15 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             if let Some((_, primary)) = labeled_urls.first() {
                 contents.push_str(primary);
                 contents.push('\n');
+                if let Err(e) =
+                    tunnel::write_qr_png(&app_dir.join(tunnel::SERVE_QR_PNG_FILENAME), primary)
+                        .await
+                {
+                    tracing::debug!(
+                        target: "http.middleware",
+                        "Failed to write serve-qr.png: {e}"
+                    );
+                }
             }
             for (kind, url) in labeled_urls.iter().skip(1) {
                 contents.push_str(kind.label());
@@ -1543,6 +1576,18 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
                         let contents = remote_serve_url_contents(base_url, local_port, Some(token));
                         write_secret_file(&app_dir.join("serve.url"), &contents).await;
+                        let primary_url = format!("{base_url}/?token={token}");
+                        if let Err(e) = tunnel::write_qr_png(
+                            &app_dir.join(tunnel::SERVE_QR_PNG_FILENAME),
+                            &primary_url,
+                        )
+                        .await
+                        {
+                            tracing::debug!(
+                                target: "http.middleware",
+                                "Failed to refresh serve-qr.png after rotation: {e}"
+                            );
+                        }
                     }
                 }
 
@@ -1704,6 +1749,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
 
     if let Ok(app_dir) = crate::session::get_app_dir() {
         let _ = tokio::fs::remove_file(app_dir.join("serve.passphrase")).await;
+        let _ = tokio::fs::remove_file(app_dir.join(tunnel::SERVE_QR_PNG_FILENAME)).await;
     }
 
     Ok(())
@@ -2066,7 +2112,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/acp/agents", get(api::list_acp_agents))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
-        .route("/api/claude-sessions", get(api::list_claude_sessions));
+        .route("/api/claude-sessions", get(api::list_claude_sessions))
+        // Profile-scoped agent-to-agent chat bus.
+        .route("/api/chat/peers", get(api::list_chat_peers))
+        .route("/api/chat/messages", get(api::list_chat_messages))
+        .route("/api/chat/send", post(api::send_chat_message));
 
     app
         // Static assets (Vite build output: assets/, manifest.json, sw.js, icons)
@@ -2664,6 +2714,8 @@ const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PATCH", "/api/settings"),
     ("PATCH", "/api/log-level"),
     ("PUT", "/api/workspace-ordering"),
+    // Profile-scoped agent-to-agent chat (can inject into tmux panes / sibling sessions).
+    ("POST", "/api/chat/send"),
 ];
 
 /// Default-deny CityHall reachability boundary. A no-op outside CityHall mode

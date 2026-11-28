@@ -1,8 +1,8 @@
-//! Serve dialog: drives the `aoe serve --daemon` lifecycle (either Local
-//! network mode on 0.0.0.0, or Cloudflare Tunnel mode) and shows a QR +
-//! URL + (passphrase for Tunnel) + log tail so a phone can connect. The
-//! TUI is a controller here, not a host: it spawns the daemon, reads
-//! `$APP_DIR/serve.{pid,url,log,mode}` files, and runs `aoe serve --stop`
+//! Serve dialog: drives the `gato serve --daemon` lifecycle (either Local
+//! network mode on 0.0.0.0, or Tailscale Funnel / Cloudflare Tunnel mode) and
+//! shows a high-contrast QR + URL + (passphrase for Tunnel) so a phone can
+//! connect. The TUI is a controller here, not a host: it spawns the daemon,
+//! reads `$APP_DIR/serve.{pid,url,log,mode}` files, and runs `gato serve --stop`
 //! to tear down. The daemon survives across TUI quits, just like tmux
 //! sessions or the CLI-invoked daemon path.
 //!
@@ -285,6 +285,8 @@ pub struct ServeView {
     /// Destructive action awaiting a second keypress to confirm.
     /// Cleared on any other key or after a timeout rendered in the footer.
     pending_confirm: Option<(PendingConfirm, Instant)>,
+    /// Transient "Copied URL" feedback after pressing `c` in Active view.
+    copy_flash: Option<Instant>,
     /// Whether the help overlay is visible.
     show_help: bool,
 }
@@ -330,6 +332,7 @@ impl ServeView {
                     },
                     pending_passphrase: pending,
                     pending_confirm: None,
+                    copy_flash: None,
                     show_help: false,
                 }
             } else {
@@ -346,6 +349,7 @@ impl ServeView {
                     },
                     pending_passphrase: pending,
                     pending_confirm: None,
+                    copy_flash: None,
                     show_help: false,
                 }
             }
@@ -378,6 +382,7 @@ impl ServeView {
                 },
                 pending_passphrase: pending,
                 pending_confirm: None,
+                copy_flash: None,
                 show_help: false,
             }
         }
@@ -766,6 +771,15 @@ impl ServeView {
                     }
                     KeyCode::Tab if urls.len() > 1 => {
                         *url_index = (*url_index + 1) % urls.len();
+                        self.copy_flash = None;
+                        ServeAction::Continue
+                    }
+                    KeyCode::Char('c') | KeyCode::Char('C') => {
+                        if let Some(active_url) = urls.get(*url_index).or_else(|| urls.first()) {
+                            crate::tui::clipboard::copy_to_clipboard(&active_url.url);
+                            self.copy_flash = Some(Instant::now());
+                        }
+                        self.pending_confirm = None;
                         ServeAction::Continue
                     }
                     KeyCode::Char('?') => {
@@ -887,6 +901,7 @@ impl ServeView {
             flash: None,
         };
         self.pending_confirm = None;
+        self.copy_flash = None;
         self.show_help = false;
     }
 
@@ -1022,6 +1037,15 @@ impl ServeView {
                     self.pending_confirm = None;
                     return true;
                 }
+                let copy_expired = self
+                    .copy_flash
+                    .as_ref()
+                    .map(|t| t.elapsed() > Duration::from_secs(2))
+                    .unwrap_or(false);
+                if copy_expired {
+                    self.copy_flash = None;
+                    return true;
+                }
                 log_changed
             }
             _ => false,
@@ -1069,6 +1093,9 @@ impl ServeView {
                 opened_at,
                 ..
             } => {
+                let copied = self
+                    .copy_flash
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(2));
                 render_active(
                     frame,
                     area,
@@ -1079,6 +1106,7 @@ impl ServeView {
                     passphrase.as_deref(),
                     opened_at.elapsed(),
                     self.pending_confirm.as_ref().map(|(a, _)| *a),
+                    copied,
                 );
                 if self.show_help {
                     render_help_overlay(frame, area, theme, *mode);
@@ -1450,7 +1478,7 @@ fn render_mode_picker(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.accent))
         .title(Line::styled(
-            " Remote Access ",
+            " Gato Remote Access ",
             Style::default().fg(theme.accent).bold(),
         ));
     let inner = block.inner(area);
@@ -1990,6 +2018,7 @@ fn render_active(
     passphrase: Option<&str>,
     elapsed: Duration,
     pending_confirm: Option<PendingConfirm>,
+    copied: bool,
 ) {
     let Some(active_url) = urls.get(url_index).or_else(|| urls.first()) else {
         let msg = "Daemon started but no URL available yet.";
@@ -1999,14 +2028,16 @@ fn render_active(
     let url = &active_url.url;
     let kind_label = active_url.label.as_deref();
 
-    let qr_text = match QrCode::new(url.as_bytes()) {
-        Ok(code) => code
-            .render::<Dense1x2>()
-            .quiet_zone(true)
-            .dark_color(Dense1x2::Dark)
-            .light_color(Dense1x2::Light)
-            .build(),
-        Err(_) => String::from("(QR unavailable; use the URL below)"),
+    let (qr_text, qr_is_code) = match QrCode::new(url.as_bytes()) {
+        Ok(code) => (
+            code.render::<Dense1x2>()
+                .quiet_zone(true)
+                .dark_color(Dense1x2::Dark)
+                .light_color(Dense1x2::Light)
+                .build(),
+            true,
+        ),
+        Err(_) => (String::from("(QR unavailable; use the URL below)"), false),
     };
 
     let qr_lines: Vec<&str> = qr_text.lines().collect();
@@ -2048,7 +2079,7 @@ fn render_active(
     };
     let mut header_spans = vec![
         Span::styled(
-            format!(" Remote Access ({mode_label})"),
+            format!(" Gato Remote Access ({mode_label})"),
             Style::default().fg(title_color).bold(),
         ),
         Span::styled(
@@ -2084,6 +2115,10 @@ fn render_active(
     if show_passphrase {
         inner_height += 1;
     }
+    let show_cli_hint = content_area.height > inner_height;
+    if show_cli_hint {
+        inner_height += 1;
+    }
 
     let v_pad = content_area.height.saturating_sub(inner_height) / 2;
 
@@ -2100,6 +2135,9 @@ fn render_active(
     if show_passphrase {
         constraints.push(Constraint::Length(1));
     }
+    if show_cli_hint {
+        constraints.push(Constraint::Length(1));
+    }
     constraints.push(Constraint::Min(0)); // bottom padding
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -2111,10 +2149,16 @@ fn render_active(
     let mut idx: usize = 0;
     idx += 1; // top padding
 
-    // QR code
+    // QR code: explicit black modules on pure white quiet zone so iPhone Camera
+    // locks on immediately against dark Kanagawa terminal backgrounds.
+    let qr_style = if qr_is_code {
+        Style::default().fg(Color::Black).bg(Color::White)
+    } else {
+        Style::default().fg(theme.dimmed)
+    };
     let qr_widget: Vec<Line> = qr_lines
         .iter()
-        .map(|l| Line::from(Span::styled(*l, Style::default().fg(theme.text))))
+        .map(|l| Line::from(Span::styled(*l, qr_style)))
         .collect();
     frame.render_widget(
         Paragraph::new(qr_widget).alignment(Alignment::Center),
@@ -2188,6 +2232,22 @@ fn render_active(
             .alignment(Alignment::Center),
             chunks[idx],
         );
+        idx += 1;
+    }
+
+    if show_cli_hint {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("Tip: run ", Style::default().fg(theme.dimmed)),
+                Span::styled("gato serve qr", Style::default().fg(theme.text)),
+                Span::styled(
+                    " in any terminal or agent chat for QR + link",
+                    Style::default().fg(theme.dimmed),
+                ),
+            ]))
+            .alignment(Alignment::Center),
+            chunks[idx],
+        );
     }
 
     // ── Footer ────────────────────────────────────────────────────────
@@ -2212,6 +2272,11 @@ fn render_active(
                 warn_style,
             )),
         }
+    } else if copied {
+        Line::from(Span::styled(
+            "\u{2713} Copied URL to clipboard",
+            Style::default().fg(theme.running).bold(),
+        ))
     } else {
         let mut spans: Vec<Span> = Vec::new();
         if urls.len() > 1 {
@@ -2220,6 +2285,10 @@ fn render_active(
                 Span::styled(": URL  ", desc_style),
             ]);
         }
+        spans.extend([
+            Span::styled("C", key_style),
+            Span::styled(": copy  ", desc_style),
+        ]);
         if matches!(mode, ServeMode::Tunnel) {
             spans.extend([
                 Span::styled("G", key_style),
@@ -2250,7 +2319,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme, mode: Serve
     // Clamp to terminal width so narrow terminals still work.
     let dialog_width: u16 = 72.min(area.width.saturating_sub(4));
     let is_tunnel = matches!(mode, ServeMode::Tunnel);
-    let dialog_height: u16 = if is_tunnel { 20 } else { 14 };
+    let dialog_height: u16 = if is_tunnel { 23 } else { 17 };
     let dialog_height = dialog_height.min(area.height.saturating_sub(4));
     let x = area.x + (area.width.saturating_sub(dialog_width)) / 2;
     let y = area.y + (area.height.saturating_sub(dialog_height)) / 2;
@@ -2267,7 +2336,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme, mode: Serve
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border))
-        .title(" Remote Access Help ")
+        .title(" Gato Remote Access Help ")
         .title_style(
             Style::default()
                 .fg(theme.accent)
@@ -2281,6 +2350,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme, mode: Serve
         shortcuts.push(("G", "New random passphrase and restart server"));
     }
     shortcuts.extend([
+        ("C", "Copy active URL to clipboard"),
         ("R", "Restart server (clears all client sessions)"),
         ("S", "Stop server, return to mode picker"),
         ("Tab", "Cycle URLs (when multiple available)"),
@@ -2324,6 +2394,10 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme, mode: Serve
         ]);
     }
     lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Run `gato serve qr` in any terminal or agent chat for QR + link.",
+        Style::default().fg(theme.dimmed),
+    )));
     lines.push(Line::from(Span::styled(
         "  Press any key to close",
         Style::default().fg(theme.dimmed),
@@ -2979,6 +3053,7 @@ localhost\thttp://localhost:54321/?token=abc\n";
         // All possible shortcut descriptions (union of Tunnel + Local)
         let descriptions = [
             "New random passphrase and restart server",
+            "Copy active URL to clipboard",
             "Restart server (clears all client sessions)",
             "Stop server, return to mode picker",
             "Cycle URLs (when multiple available)",
@@ -3005,5 +3080,164 @@ localhost\thttp://localhost:54321/?token=abc\n";
                 inner_width,
             );
         }
+        assert!(
+            "  Run `gato serve qr` in any terminal or agent chat for QR + link.".len()
+                <= inner_width,
+            "CLI QR tip must fit within help overlay width"
+        );
+    }
+
+    #[test]
+    fn render_active_qr_uses_high_contrast_black_on_white_with_quiet_zone() {
+        use ratatui::backend::TestBackend;
+
+        let urls = vec![
+            ServeUrl {
+                label: Some("tailscale".to_string()),
+                url: "http://100.64.0.5:54321/?token=abc123".to_string(),
+            },
+            ServeUrl {
+                label: Some("lan".to_string()),
+                url: "http://192.168.1.20:54321/?token=abc123".to_string(),
+            },
+        ];
+        let theme = crate::tui::styles::load_theme("kanagawa");
+        let backend = TestBackend::new(120, 45);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|frame| {
+                render_active(
+                    frame,
+                    frame.area(),
+                    &theme,
+                    ServeMode::Local,
+                    &urls,
+                    0,
+                    None,
+                    Duration::from_secs(12),
+                    None,
+                    false,
+                );
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        let mut white_bg_rows: Vec<u16> = Vec::new();
+        for y in 0..buf.area.height {
+            let mut row_has_white_bg = false;
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                screen.push_str(cell.symbol());
+                if cell.bg == Color::White {
+                    row_has_white_bg = true;
+                    assert_eq!(
+                        cell.fg,
+                        Color::Black,
+                        "every QR cell at ({x}, {y}) must render black foreground on white background"
+                    );
+                }
+            }
+            if row_has_white_bg {
+                white_bg_rows.push(y);
+            }
+            screen.push('\n');
+        }
+
+        assert!(
+            screen.contains("Gato Remote Access (local)"),
+            "header should use Gato branding"
+        );
+        assert!(
+            screen.contains("gato serve qr"),
+            "active view should hint at `gato serve qr`"
+        );
+        assert!(
+            screen.contains("C: copy"),
+            "footer should advertise `C: copy`"
+        );
+        assert!(
+            screen.contains("Tab: URL"),
+            "footer should advertise `Tab: URL` when multiple URLs exist"
+        );
+        assert!(
+            white_bg_rows.len() >= 10,
+            "QR code should occupy a full block of white-backed rows, got {}",
+            white_bg_rows.len()
+        );
+        // Top and bottom quiet-zone rows must be pure white spaces (no black modules).
+        for quiet_y in [white_bg_rows[0], *white_bg_rows.last().unwrap()] {
+            let quiet_cells: Vec<_> = (0..buf.area.width)
+                .filter(|&x| buf[(x, quiet_y)].bg == Color::White)
+                .collect();
+            assert!(!quiet_cells.is_empty());
+            for x in quiet_cells {
+                assert_eq!(
+                    buf[(x, quiet_y)].symbol(),
+                    " ",
+                    "quiet zone row {quiet_y} col {x} must be pure white space"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_tab_cycles_urls_and_c_triggers_copy_flash() {
+        use crossterm::event::KeyModifiers;
+
+        let mut view = ServeView {
+            state: ServeViewState::Active {
+                mode: ServeMode::Local,
+                transport: None,
+                urls: vec![
+                    ServeUrl {
+                        label: Some("tailscale".to_string()),
+                        url: "http://100.64.0.5:54321/?token=abc".to_string(),
+                    },
+                    ServeUrl {
+                        label: Some("lan".to_string()),
+                        url: "http://192.168.1.20:54321/?token=abc".to_string(),
+                    },
+                    ServeUrl {
+                        label: Some("localhost".to_string()),
+                        url: "http://localhost:54321/?token=abc".to_string(),
+                    },
+                ],
+                url_index: 0,
+                passphrase: None,
+                opened_at: Instant::now(),
+                log_tail: Vec::new(),
+                log_offset: 0,
+            },
+            pending_passphrase: "test pass word list".to_string(),
+            pending_confirm: None,
+            copy_flash: None,
+            show_help: false,
+        };
+
+        // Tab cycles through Tailscale -> LAN -> localhost -> Tailscale.
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        view.handle_key(tab);
+        assert!(matches!(
+            view.state,
+            ServeViewState::Active { url_index: 1, .. }
+        ));
+        view.handle_key(tab);
+        assert!(matches!(
+            view.state,
+            ServeViewState::Active { url_index: 2, .. }
+        ));
+        view.handle_key(tab);
+        assert!(matches!(
+            view.state,
+            ServeViewState::Active { url_index: 0, .. }
+        ));
+
+        // Pressing `c` sets `copy_flash` (and Tab clears it on next cycle).
+        view.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(view.copy_flash.is_some());
+        view.handle_key(tab);
+        assert!(view.copy_flash.is_none());
     }
 }
