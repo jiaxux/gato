@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SLIDE_OPEN_DURATION: Duration = Duration::from_millis(160);
+const SLIDE_CLOSE_DURATION: Duration = Duration::from_millis(140);
 
 use base64::Engine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -193,6 +196,9 @@ pub(crate) struct MediaPreviewView {
     preview_area: Rect,
     buttons: ToolbarButtons,
     list_scroll_offset: usize,
+    /// Smooth slide-in / slide-out animation clock for the docked split panel.
+    slide_started: Instant,
+    slide_closing: bool,
 }
 
 impl MediaPreviewView {
@@ -241,6 +247,8 @@ impl MediaPreviewView {
             preview_area: Rect::default(),
             buttons: ToolbarButtons::default(),
             list_scroll_offset: 0,
+            slide_started: Instant::now(),
+            slide_closing: false,
         };
         if let Some(path) = initial_path {
             view.focus_path(&path);
@@ -263,14 +271,79 @@ impl MediaPreviewView {
     }
 
     pub(crate) fn set_layout(&mut self, layout: MediaPreviewLayout) {
+        if self.layout != layout && layout == MediaPreviewLayout::Docked {
+            self.slide_started = Instant::now();
+            self.slide_closing = false;
+        }
         self.layout = layout;
     }
 
     pub(crate) fn toggle_layout(&mut self) {
-        self.layout = match self.layout {
+        let next = match self.layout {
             MediaPreviewLayout::Docked => MediaPreviewLayout::Full,
             MediaPreviewLayout::Full => MediaPreviewLayout::Docked,
         };
+        self.set_layout(next);
+    }
+
+    /// Begin a smooth slide-out animation for a docked panel. Returns `true`
+    /// when the panel should be dropped immediately (e.g. Full mode or already
+    /// finished closing).
+    pub(crate) fn begin_close(&mut self) -> bool {
+        if !self.is_docked() {
+            return true;
+        }
+        if !self.slide_closing {
+            self.slide_closing = true;
+            self.slide_started = Instant::now();
+        }
+        false
+    }
+
+    /// Cancel an in-progress slide-out (e.g. user clicked another media link
+    /// before the previous panel finished closing).
+    pub(crate) fn cancel_close(&mut self) {
+        if self.slide_closing {
+            self.slide_closing = false;
+            self.slide_started = Instant::now();
+        }
+    }
+
+    /// Cubic ease-out progress in `0.0..=1.0` representing how open the docked
+    /// split currently is.
+    pub(crate) fn docked_slide_progress(&self) -> f32 {
+        if !self.is_docked() {
+            return 1.0;
+        }
+        let duration = if self.slide_closing {
+            SLIDE_CLOSE_DURATION
+        } else {
+            SLIDE_OPEN_DURATION
+        };
+        let raw =
+            (self.slide_started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - raw).powi(3);
+        if self.slide_closing {
+            1.0 - eased
+        } else {
+            eased
+        }
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        if !self.is_docked() {
+            return false;
+        }
+        let duration = if self.slide_closing {
+            SLIDE_CLOSE_DURATION
+        } else {
+            SLIDE_OPEN_DURATION
+        };
+        self.slide_started.elapsed() < duration
+    }
+
+    pub(crate) fn is_close_finished(&self) -> bool {
+        self.slide_closing && self.slide_started.elapsed() >= SLIDE_CLOSE_DURATION
     }
 
     #[cfg(test)]
@@ -761,11 +834,18 @@ impl MediaPreviewView {
             theme.border
         };
 
+        let card_bg = if self.is_docked() {
+            theme.sidebar_bg()
+        } else {
+            theme.background
+        };
+
         let Some(entry) = self.selected_entry().cloned() else {
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(pane_border_color))
+                .style(Style::default().bg(card_bg))
                 .title(Span::styled(" Preview ", Style::default().fg(theme.hint)));
             let inner = block.inner(area);
             frame.render_widget(block, area);
@@ -830,6 +910,7 @@ impl MediaPreviewView {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(pane_border_color))
+            .style(Style::default().bg(card_bg))
             .title(header_title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -911,7 +992,10 @@ impl MediaPreviewView {
                         irect,
                     );
                 }
-                if canvas.width >= 2 && canvas.height >= 1 {
+                if canvas.width >= 2
+                    && canvas.height >= 1
+                    && (!self.is_docked() || self.docked_slide_progress() >= 0.85)
+                {
                     let (cw, ch) = terminal_cell_pixel_aspect();
                     let (x, y, cols, rows) =
                         fit_image_rect(canvas, rendered.width, rendered.height, cw, ch);
@@ -1601,6 +1685,89 @@ pub(crate) fn extract_media_path_at_col(line: &str, col: usize, root: &Path) -> 
     None
 }
 
+/// Fast pre-check so lines with no media extensions skip tokenization and
+/// filesystem `stat()` checks completely when highlighting clickable links.
+fn line_might_contain_media(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b'.') {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".tif", ".tiff", ".pdf", ".mp4",
+        ".mov", ".mkv", ".webm", ".avi", ".m4v",
+    ];
+    EXTS.iter().any(|ext| lower.contains(ext))
+}
+
+/// Return display-column ranges `(start_col, end_col)` of every clickable media
+/// file path on `line` that exists on disk relative to `root`.
+pub(crate) fn extract_media_token_col_spans(line: &str, root: &Path) -> Vec<(usize, usize)> {
+    use unicode_width::UnicodeWidthChar;
+
+    if !line_might_contain_media(line) {
+        return Vec::new();
+    }
+
+    let mut spans = Vec::new();
+    let mut cur_col = 0usize;
+    let mut tok_start_byte: Option<usize> = None;
+    let mut tok_start_col = 0usize;
+
+    let trim_span = |raw: &str, start_col: usize, end_col: usize| -> (usize, usize) {
+        let mut s_col = start_col;
+        let mut e_col = end_col;
+        for ch in raw.chars() {
+            if matches!(
+                ch,
+                '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';' | ':' | '!' | '?' | '*'
+            ) {
+                s_col += ch.width().unwrap_or(0);
+            } else {
+                break;
+            }
+        }
+        for ch in raw.chars().rev() {
+            if matches!(
+                ch,
+                '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '!' | '?' | '*' | '.'
+            ) {
+                e_col = e_col.saturating_sub(ch.width().unwrap_or(0));
+            } else {
+                break;
+            }
+        }
+        if s_col < e_col {
+            (s_col, e_col)
+        } else {
+            (start_col, end_col)
+        }
+    };
+
+    for (byte_idx, ch) in line.char_indices() {
+        let w = ch.width().unwrap_or(0);
+        if ch.is_whitespace() {
+            if let Some(start_b) = tok_start_byte.take() {
+                let raw = &line[start_b..byte_idx];
+                if line_might_contain_media(raw) && resolve_media_token(raw, root).is_some() {
+                    spans.push(trim_span(raw, tok_start_col, cur_col));
+                }
+            }
+        } else if tok_start_byte.is_none() {
+            tok_start_byte = Some(byte_idx);
+            tok_start_col = cur_col;
+        }
+        cur_col += w;
+    }
+    if let Some(start_b) = tok_start_byte {
+        let raw = &line[start_b..];
+        if line_might_contain_media(raw) && resolve_media_token(raw, root).is_some() {
+            spans.push(trim_span(raw, tok_start_col, cur_col));
+        }
+    }
+    spans
+}
+
 fn build_entry(path: &Path, root: &Path, from_chat: bool) -> Option<MediaEntry> {
     let kind = MediaKind::from_path(path)?;
     let meta = std::fs::metadata(path).ok()?;
@@ -2203,5 +2370,45 @@ mod tests {
         assert!(rendered.contains("◫ Split"));
         assert!(rendered.contains("GATO_KITTY_ICONS=1"));
         assert!(!rendered.contains("ARMADA_KITTY_ICONS=1"));
+    }
+
+    #[test]
+    fn extract_media_token_col_spans_highlights_only_existing_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("figs")).unwrap();
+        std::fs::write(root.join("figs/loss.png"), b"png").unwrap();
+
+        let line = "  • `figs/loss.png` and missing.png done";
+        let spans = extract_media_token_col_spans(line, root);
+        assert_eq!(spans.len(), 1);
+        let (s, e) = spans[0];
+        let chars: Vec<char> = line.chars().collect();
+        let slice: String = chars[s..e].iter().collect();
+        assert_eq!(slice, "figs/loss.png");
+    }
+
+    #[test]
+    fn docked_slide_animation_opens_and_closes_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut view = MediaPreviewView::new(
+            "sess-anim".to_string(),
+            tmp.path().to_path_buf(),
+            "anim".to_string(),
+            String::new(),
+            None,
+            MediaPreviewLayout::Docked,
+            false,
+            Arc::new(Notify::new()),
+        );
+        assert!(view.is_animating());
+        assert!(!view.is_close_finished());
+        // Docked close begins slide-out rather than immediate drop.
+        assert!(!view.begin_close());
+        view.cancel_close();
+        assert!(!view.slide_closing);
+        // Full mode closes immediately.
+        view.set_layout(MediaPreviewLayout::Full);
+        assert!(view.begin_close());
     }
 }

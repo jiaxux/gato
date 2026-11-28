@@ -74,17 +74,16 @@ enum PaneLayout {
 }
 
 impl PaneLayout {
-    /// Border mask for the list block, per DESIGN.md's single-shared-separator
-    /// invariant. Stacked (and defensively Collapsed) drop BOTTOM because the
-    /// preview's TOP is the shared horizontal seam, but keep RIGHT since the
-    /// pane spans full width. SideBySide keeps BOTTOM and drops RIGHT because
-    /// the preview's LEFT is the shared vertical seam.
+    /// Border mask for the list block. SideBySide draws full rounded borders
+    /// (`Borders::ALL`) so the left sidebar and right preview float as two
+    /// distinct Kanagawa cards separated by a 1-column dark gutter. Stacked
+    /// drops BOTTOM so the preview's TOP stays a clean horizontal seam.
     fn list_borders(self) -> Borders {
         match self {
             PaneLayout::Stacked | PaneLayout::Collapsed => {
                 Borders::TOP | Borders::LEFT | Borders::RIGHT
             }
-            PaneLayout::SideBySide => Borders::TOP | Borders::LEFT | Borders::BOTTOM,
+            PaneLayout::SideBySide => Borders::ALL,
         }
     }
 
@@ -1084,30 +1083,36 @@ impl HomeView {
             self.render_list(frame, list_rect, theme, PaneLayout::Stacked);
             self.render_preview(frame, chunks[1], theme, PaneLayout::Stacked);
         } else {
-            // Side-by-side: cap list width so the preview pane keeps its
-            // usability floor (PREVIEW_MIN_WIDTH).
+            // Side-by-side: cap list width so the 1-col floating gutter and
+            // preview pane keep the usability floor (PREVIEW_MIN_WIDTH).
             let effective_list_width = self
                 .list_width
-                .min(available_width.saturating_sub(responsive::PREVIEW_MIN_WIDTH))
+                .min(
+                    available_width.saturating_sub(responsive::PREVIEW_MIN_WIDTH.saturating_add(1)),
+                )
                 .max(10);
             let chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
                     Constraint::Length(effective_list_width),
+                    Constraint::Length(1),
                     Constraint::Min(responsive::PREVIEW_MIN_WIDTH),
                 ])
                 .split(content_area);
 
-            // Layout chunks are contiguous, so chunks[1].x is the first
-            // column of the preview block, i.e. the visible left border
-            // that the user perceives as the divider. Hit-test uses the
-            // list's y-range (matches preview's y-range in side-by-side).
+            // Paint the 1-column floating gutter between the left sidebar card
+            // and the right preview card in the deep Kanagawa ink background,
+            // and keep that gutter column draggable as the resize divider.
+            frame.render_widget(
+                Block::default().style(Style::default().bg(theme.background)),
+                chunks[1],
+            );
             self.divider_col = Some(chunks[1].x);
 
             // Strip docks under the list column; the preview keeps full height.
             let list_rect = self.diagnostics_dock(frame, chunks[0], theme);
             self.render_list(frame, list_rect, theme, PaneLayout::SideBySide);
-            self.render_preview(frame, chunks[1], theme, PaneLayout::SideBySide);
+            self.render_preview(frame, chunks[2], theme, PaneLayout::SideBySide);
         }
 
         if let Some(update_area) = update_bar_area {
@@ -1347,13 +1352,12 @@ impl HomeView {
             ),
         };
         let (border_color, title_color) = if list_focused {
-            // The selected list uses one focus color for every edge of its box.
-            // Session status stays in the row instead of recoloring the outline.
+            // The selected floating card glows with the accent outline.
             (focus_color, focus_color)
         } else {
-            // The preview owns focus in live-send. Blend the other outline into
-            // the surface so there is exactly one visible focus box.
-            (theme.background, theme.dimmed)
+            // Keep the unfocused floating card subtly framed in chrome_border
+            // so both rounded cards stay crisp while live-send owns focus.
+            (theme.chrome_border(), theme.dimmed)
         };
         // The preview's LEFT border is the shared vertical seam in side-by-side,
         // so the list never draws RIGHT (no double line). Focus is communicated
@@ -1415,9 +1419,10 @@ impl HomeView {
         // Columns kept clear for the title that shares this top border row, so
         // the collapse affordance only draws when it won't collide with it.
         const COLLAPSE_LABEL_TITLE_RESERVE: u16 = 6;
-        if area.width > COLLAPSE_LABEL_WIDTH + COLLAPSE_LABEL_TITLE_RESERVE {
+        let right_corner_inset = u16::from(borders.contains(Borders::RIGHT));
+        if area.width > COLLAPSE_LABEL_WIDTH + COLLAPSE_LABEL_TITLE_RESERVE + right_corner_inset {
             let btn_rect = Rect {
-                x: area.right() - COLLAPSE_LABEL_WIDTH,
+                x: area.right() - right_corner_inset - COLLAPSE_LABEL_WIDTH,
                 y: area.y,
                 width: COLLAPSE_LABEL_WIDTH,
                 height: 1,
@@ -3003,28 +3008,52 @@ impl HomeView {
             return;
         }
 
-        // Side-by-side docked media preview: render the live chat on the left
-        // (55%) and the interactive Kitty media preview on the right (45%),
-        // falling back to a vertical split on narrow terminals.
+        // Side-by-side docked media preview with smooth cubic ease-out slide-in /
+        // slide-out motion and a 1-column floating gutter between the live chat
+        // card and the media card.
         let area = if self.media_preview.as_ref().is_some_and(|m| m.is_docked()) {
+            let progress = self
+                .media_preview
+                .as_ref()
+                .map_or(1.0, |m| m.docked_slide_progress());
             if area.width >= 68 {
-                let split = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-                    .split(area);
-                if let Some(ref mut media) = self.media_preview {
-                    media.render_docked(frame, split[1], theme);
+                let target_w = ((area.width as f32) * 0.45).round() as u16;
+                let animated_w = ((target_w as f32) * progress).round() as u16;
+                if animated_w >= 8 && area.width > animated_w + 21 {
+                    let split = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([
+                            Constraint::Min(20),
+                            Constraint::Length(1),
+                            Constraint::Length(animated_w),
+                        ])
+                        .split(area);
+                    frame.render_widget(
+                        Block::default().style(Style::default().bg(theme.background)),
+                        split[1],
+                    );
+                    if let Some(ref mut media) = self.media_preview {
+                        media.render_docked(frame, split[2], theme);
+                    }
+                    split[0]
+                } else {
+                    area
                 }
-                split[0]
             } else if area.height >= 16 {
-                let split = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                    .split(area);
-                if let Some(ref mut media) = self.media_preview {
-                    media.render_docked(frame, split[1], theme);
+                let target_h = ((area.height as f32) * 0.50).round() as u16;
+                let animated_h = ((target_h as f32) * progress).round() as u16;
+                if animated_h >= 6 && area.height > animated_h + 7 {
+                    let split = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(6), Constraint::Length(animated_h)])
+                        .split(area);
+                    if let Some(ref mut media) = self.media_preview {
+                        media.render_docked(frame, split[1], theme);
+                    }
+                    split[0]
+                } else {
+                    area
                 }
-                split[0]
             } else {
                 if let Some(ref mut media) = self.media_preview {
                     media.render_docked(frame, area, theme);
@@ -3043,15 +3072,15 @@ impl HomeView {
         };
         let list_focus_color = normal_list_focus_color;
         let (border_color, title_color) = if list_focused {
-            // Keep the preview content and title visible, but blend its outline
-            // into the surface while the list owns focus.
-            (theme.background, theme.dimmed)
+            // Keep the unfocused floating preview card framed in subtle
+            // chrome_border while the sidebar owns focus.
+            (theme.chrome_border(), theme.title)
         } else if self.live_send.is_some() {
-            // Live-send mode gives the preview the only visible focus box.
+            // Live-send mode lights up the floating preview card border.
             (preview_focus_color, preview_focus_color)
         } else {
             match self.view_mode {
-                ViewMode::Structured => (theme.dimmed, theme.title),
+                ViewMode::Structured => (theme.chrome_border(), theme.title),
                 ViewMode::Terminal | ViewMode::Tool(_) => {
                     (theme.terminal_border, theme.terminal_border)
                 }
@@ -3129,17 +3158,45 @@ impl HomeView {
         if let Some(line) = compact_title {
             block = block.title(line);
         } else {
-            let title = match &self.view_mode {
-                ViewMode::Structured => " Preview ".to_string(),
-                ViewMode::Terminal => " Terminal Preview ".to_string(),
-                ViewMode::Tool(name) => format!(" {} Preview ", name),
-            };
-            let title_style = if self.live_send.is_some() {
-                Style::default().fg(title_color).bold()
+            let selected_inst = self
+                .selected_session
+                .as_ref()
+                .and_then(|id| self.get_instance(id));
+            let title_line = if let Some(inst) = selected_inst {
+                let mode_tag = match &self.view_mode {
+                    ViewMode::Structured => {
+                        if self.live_send.is_some() {
+                            format!("{} · live", inst.tool)
+                        } else {
+                            inst.tool.clone()
+                        }
+                    }
+                    ViewMode::Terminal => "terminal".to_string(),
+                    ViewMode::Tool(name) => name.clone(),
+                };
+                let title_style = Style::default().fg(title_color).bold();
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(inst.title.clone(), title_style),
+                    Span::styled(" · ", Style::default().fg(theme.chrome_border())),
+                    Span::styled(
+                        format!("{mode_tag} "),
+                        Style::default().fg(if self.live_send.is_some() {
+                            theme.accent
+                        } else {
+                            theme.secondary_text()
+                        }),
+                    ),
+                ])
             } else {
-                Style::default().fg(title_color)
+                let title = match &self.view_mode {
+                    ViewMode::Structured => " gato · ready ".to_string(),
+                    ViewMode::Terminal => " Terminal ".to_string(),
+                    ViewMode::Tool(name) => format!(" {} ", name),
+                };
+                Line::from(Span::styled(title, Style::default().fg(title_color).bold()))
             };
-            block = block.title(title).title_style(title_style);
+            block = block.title(title_line);
 
             // Advertise the info-header toggle. The `i` key toggles
             // `show_preview_info`, which gates the info header in every
@@ -3220,48 +3277,28 @@ impl HomeView {
         // so a drag-select over them does nothing.
         self.preview_text_view = crate::tui::home::PreviewTextView::default();
         frame.render_widget(block, area);
-        // Recolor only the existing shared-seam cells when the list has focus,
-        // and turn the two shared corners inward so the focused list forms a
-        // seamless closed rounded box. Editing the buffer is cheaper than
-        // rendering a second block and, in stacked mode, preserves the preview
-        // title embedded in the seam.
-        if list_focused {
+        // In Stacked mode the list and preview still share a horizontal seam;
+        // recolor it when the list has focus. SideBySide now floats as two
+        // independent rounded cards separated by a 1-column dark gutter.
+        if list_focused && layout == PaneLayout::Stacked {
             let buf = frame.buffer_mut();
-            match layout {
-                PaneLayout::SideBySide => {
-                    for y in area.y..area.bottom() {
-                        buf[(area.x, y)].set_fg(list_focus_color);
-                    }
-                    if area.height >= 2 {
-                        buf[(area.x, area.y)]
-                            .set_symbol("╮")
-                            .set_fg(list_focus_color);
-                        buf[(area.x, area.bottom() - 1)]
-                            .set_symbol("╯")
-                            .set_fg(list_focus_color);
-                    }
+            for x in area.x..area.right() {
+                let cell = &mut buf[(x, area.y)];
+                if matches!(cell.symbol(), "─" | "╭" | "╮") {
+                    cell.set_fg(list_focus_color);
                 }
-                PaneLayout::Stacked => {
-                    for x in area.x..area.right() {
-                        let cell = &mut buf[(x, area.y)];
-                        if matches!(cell.symbol(), "─" | "╭" | "╮") {
-                            cell.set_fg(list_focus_color);
-                        }
-                    }
-                    if area.width >= 2 {
-                        if buf[(area.x, area.y)].symbol() == "╭" {
-                            buf[(area.x, area.y)]
-                                .set_symbol("╰")
-                                .set_fg(list_focus_color);
-                        }
-                        if buf[(area.right() - 1, area.y)].symbol() == "╮" {
-                            buf[(area.right() - 1, area.y)]
-                                .set_symbol("╯")
-                                .set_fg(list_focus_color);
-                        }
-                    }
+            }
+            if area.width >= 2 {
+                if buf[(area.x, area.y)].symbol() == "╭" {
+                    buf[(area.x, area.y)]
+                        .set_symbol("╰")
+                        .set_fg(list_focus_color);
                 }
-                PaneLayout::Collapsed => {}
+                if buf[(area.right() - 1, area.y)].symbol() == "╮" {
+                    buf[(area.right() - 1, area.y)]
+                        .set_symbol("╯")
+                        .set_fg(list_focus_color);
+                }
             }
         }
 
@@ -3690,12 +3727,80 @@ impl HomeView {
             frame.set_cursor_position(pos);
         }
 
+        // Highlight clickable media file paths (images, PDFs, videos) in the
+        // visible chat rows with Kanagawa blue + underline so users immediately
+        // see what can be clicked to open the docked Kitty split preview.
+        self.paint_clickable_media_links(frame, theme);
+
         // Selection highlight goes last so it sits on top of whatever
         // the active ViewMode painted into the inner area. The handlers
         // only populate `preview_selection` while a drag is live or a
         // finalized highlight is showing, so this branch is a no-op
         // otherwise.
         self.paint_preview_selection(frame, theme);
+    }
+
+    fn paint_clickable_media_links(&self, frame: &mut Frame, theme: &Theme) {
+        let view = self.preview_text_view;
+        if view.total_lines == 0 || view.pane.width == 0 || view.pane.height == 0 {
+            return;
+        }
+        let Some(inst) = self
+            .selected_session
+            .as_ref()
+            .and_then(|id| self.get_instance(id))
+        else {
+            return;
+        };
+        let root = std::path::Path::new(&inst.project_path);
+
+        #[cfg(feature = "serve")]
+        let structured_lines = self
+            .structured_preview
+            .as_ref()
+            .filter(|v| v.session_id() == inst.id)
+            .map(|v| v.selection_text(view.pane.width));
+        #[cfg(feature = "serve")]
+        let Some(lines) = (match structured_lines.as_ref() {
+            Some(text) => Some(text),
+            None => self.active_preview_cache().parsed_text.as_ref(),
+        }) else {
+            return;
+        };
+        #[cfg(not(feature = "serve"))]
+        let Some(lines) = self.active_preview_cache().parsed_text.as_ref() else {
+            return;
+        };
+
+        let buf = frame.buffer_mut();
+        let buf_area = buf.area;
+        let max_rows =
+            (view.pane.height as usize).min(lines.lines.len().saturating_sub(view.first_line));
+        for rel_row in 0..max_rows {
+            let line_idx = view.first_line + rel_row;
+            let Some(line) = lines.lines.get(line_idx) else {
+                break;
+            };
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let spans = crate::tui::media_preview::extract_media_token_col_spans(&plain, root);
+            if spans.is_empty() {
+                continue;
+            }
+            let screen_y = view.pane.y.saturating_add(rel_row as u16);
+            for (start_col, end_col) in spans {
+                let s = start_col.min(view.pane.width as usize);
+                let e = end_col.min(view.pane.width as usize);
+                for col_off in s..e {
+                    let screen_x = view.pane.x.saturating_add(col_off as u16);
+                    if !buf_area.contains(Position::from((screen_x, screen_y))) {
+                        continue;
+                    }
+                    let cell = &mut buf[(screen_x, screen_y)];
+                    cell.set_fg(theme.accent);
+                    cell.modifier.insert(Modifier::UNDERLINED);
+                }
+            }
+        }
     }
 
     /// Where to paint the live-send cursor this frame, or `None` to paint no
@@ -3868,11 +3973,11 @@ impl HomeView {
             .bold();
         let card_lines = vec![
             Line::from(Span::styled(
-                "g a t o",
+                "Gato — Wizard Rico's Command Center",
                 Style::default().fg(theme.title).bold(),
             )),
             Line::from(Span::styled(
-                "┄┄┄┄┄┄┄┄┄┄┄┄┄┄",
+                "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄",
                 Style::default().fg(theme.chrome_border()),
             )),
             Line::from(""),
@@ -3883,13 +3988,16 @@ impl HomeView {
             Line::from(""),
             Line::from(vec![
                 Span::styled(" n ", keycap),
-                Span::styled(" new", Style::default().fg(theme.dimmed)),
-                Span::styled("  ·  ", Style::default().fg(theme.chrome_border())),
-                Span::styled(" / ", keycap),
-                Span::styled(" search", Style::default().fg(theme.dimmed)),
-                Span::styled("  ·  ", Style::default().fg(theme.chrome_border())),
+                Span::styled(" New Agent", Style::default().fg(theme.dimmed)),
+                Span::styled("   ", Style::default()),
+                Span::styled(" b ", keycap),
+                Span::styled(" Park", Style::default().fg(theme.dimmed)),
+                Span::styled("   ", Style::default()),
+                Span::styled(" M ", keycap),
+                Span::styled(" Media", Style::default().fg(theme.dimmed)),
+                Span::styled("   ", Style::default()),
                 Span::styled(" ? ", keycap),
-                Span::styled(" help", Style::default().fg(theme.dimmed)),
+                Span::styled(" Help", Style::default().fg(theme.dimmed)),
             ]),
         ];
         self.render_hero_card(frame, area, card_lines, theme, false);
@@ -5823,8 +5931,8 @@ mod tests {
     }
 
     #[test]
-    fn side_by_side_list_drops_right_border() {
-        assert!(!PaneLayout::SideBySide
+    fn side_by_side_list_keeps_right_border() {
+        assert!(PaneLayout::SideBySide
             .list_borders()
             .contains(Borders::RIGHT));
     }

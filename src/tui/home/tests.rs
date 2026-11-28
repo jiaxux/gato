@@ -20530,10 +20530,12 @@ mod stacked_single_seam {
         let buf = render_home(&mut env, 120, 40);
         let list = env.view.list_area;
         let preview = env.view.preview_outer_area;
-        let seam_x = env
+        let gutter_x = env
             .view
             .divider_col
-            .expect("side-by-side layout has a shared vertical seam");
+            .expect("side-by-side layout has a 1-col floating gutter divider");
+        assert_eq!(gutter_x, list.right());
+        assert_eq!(preview.x, gutter_x + 1);
         let middle_y = list.y + list.height / 2;
 
         let samples = [
@@ -20544,7 +20546,7 @@ mod stacked_single_seam {
                 list.y + list.height - 1,
                 "bottom edge",
             ),
-            (seam_x, middle_y, "shared right edge"),
+            (list.right() - 1, middle_y, "right edge"),
         ];
         for (x, y, edge) in samples {
             assert_eq!(
@@ -20555,7 +20557,7 @@ mod stacked_single_seam {
         }
 
         for (x, y, edge) in [
-            (preview.x + preview.width / 2, preview.y, "top edge"),
+            (preview.x, preview.y + preview.height / 2, "left edge"),
             (
                 preview.x + preview.width - 1,
                 preview.y + preview.height / 2,
@@ -20569,8 +20571,8 @@ mod stacked_single_seam {
         ] {
             assert_eq!(
                 buf[(x, y)].fg,
-                theme.background,
-                "unfocused preview {edge} should blend into the background"
+                theme.chrome_border(),
+                "unfocused preview {edge} should use the subtle chrome border"
             );
         }
 
@@ -20583,10 +20585,6 @@ mod stacked_single_seam {
             .mutate_instance(&session_id, |inst| inst.status = Status::Waiting);
         let buf = render_home(&mut env, 120, 40);
         let list = env.view.list_area;
-        let seam_x = env
-            .view
-            .divider_col
-            .expect("side-by-side layout has a shared vertical seam");
         let middle_y = list.y + list.height / 2;
         for (x, y, edge) in [
             (list.x, middle_y, "left edge"),
@@ -20596,7 +20594,7 @@ mod stacked_single_seam {
                 list.y + list.height - 1,
                 "bottom edge",
             ),
-            (seam_x, middle_y, "shared right edge"),
+            (list.right() - 1, middle_y, "right edge"),
         ] {
             assert_eq!(
                 buf[(x, y)].fg,
@@ -20620,7 +20618,7 @@ mod stacked_single_seam {
 
         for (x, y, edge) in [
             (list.x, list_middle_y, "left edge"),
-            (list.x + list.width / 2, list.y, "top edge"),
+            (list.right() - 1, list_middle_y, "right edge"),
             (
                 list.x + list.width / 2,
                 list.y + list.height - 1,
@@ -20629,8 +20627,8 @@ mod stacked_single_seam {
         ] {
             assert_eq!(
                 buf[(x, y)].fg,
-                theme.background,
-                "unfocused list {edge} should blend into the background"
+                theme.chrome_border(),
+                "unfocused list {edge} should use the subtle chrome border"
             );
         }
 

@@ -1069,8 +1069,10 @@ impl App {
             let embedded_mounted = false;
 
             // Select exactly one periodic ticker. Live pane changes have their
-            // own notification, so only a selection drag needs the fast wake.
-            let fast_refresh_active = self.home.is_preview_select_dragging();
+            // own notification, so only a selection drag or docked media slide
+            // animation needs the fast wake.
+            let fast_refresh_active =
+                self.home.is_preview_select_dragging() || self.home.is_media_animating();
 
             // All event sources are polled cooperatively via tokio::select!.
             // This ensures signal futures actually get scheduled (fixing #608
@@ -2282,7 +2284,7 @@ impl App {
                 }
             }
 
-            if self.home.poll_media_preview() {
+            if self.home.poll_media_preview() || self.home.tick_media_animation() {
                 refresh_needed = true;
                 needs_full_refresh = true;
             }

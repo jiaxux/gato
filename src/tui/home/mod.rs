@@ -5254,6 +5254,23 @@ impl HomeView {
             .is_some_and(super::media_preview::MediaPreviewView::poll)
     }
 
+    pub(in crate::tui) fn is_media_animating(&self) -> bool {
+        self.media_preview
+            .as_ref()
+            .is_some_and(|m| m.is_animating() || m.is_close_finished())
+    }
+
+    pub(in crate::tui) fn tick_media_animation(&mut self) -> bool {
+        let Some(media) = self.media_preview.as_ref() else {
+            return false;
+        };
+        if media.is_close_finished() {
+            self.media_preview = None;
+            return true;
+        }
+        media.is_animating()
+    }
+
     pub(in crate::tui) fn media_preview_graphic(
         &self,
     ) -> Option<&crate::tui::agent_icons::MediaGraphic> {
@@ -5272,7 +5289,9 @@ impl HomeView {
         if let Some(ref mut media) = self.media_preview {
             match media.handle_mouse(mouse) {
                 super::media_preview::MediaPreviewMouseResult::Close => {
-                    self.media_preview = None;
+                    if media.begin_close() {
+                        self.media_preview = None;
+                    }
                     return true;
                 }
                 super::media_preview::MediaPreviewMouseResult::Consumed => {

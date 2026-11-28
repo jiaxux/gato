@@ -2949,7 +2949,9 @@ impl HomeView {
                 return None;
             }
             KeyCode::Esc if self.media_preview.is_some() => {
-                self.media_preview = None;
+                if self.media_preview.as_mut().is_some_and(|m| m.begin_close()) {
+                    self.media_preview = None;
+                }
                 return None;
             }
             _ => {}
@@ -3947,6 +3949,7 @@ impl HomeView {
         };
         if let Some(ref mut media) = self.media_preview {
             if media.session_id() == id {
+                media.cancel_close();
                 media.set_layout(crate::tui::media_preview::MediaPreviewLayout::Docked);
                 if let Some(path) = initial_path {
                     media.focus_path(&path);
@@ -3975,8 +3978,10 @@ impl HomeView {
     /// Toggle the side-by-side docked media preview from inside live-send
     /// (`Ctrl+B` then `m`).
     fn toggle_docked_media_for_selected(&mut self) {
-        if self.media_preview.is_some() {
-            self.media_preview = None;
+        if let Some(ref mut media) = self.media_preview {
+            if media.begin_close() {
+                self.media_preview = None;
+            }
         } else {
             self.open_docked_media_for_selected(None);
         }

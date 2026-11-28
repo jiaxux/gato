@@ -23,13 +23,13 @@ pub(crate) const KITTY_ICON_COLS: usize = 2;
 
 /// Cell dimensions (`c=28, r=6`) for the high-res Kanagawa × Gato hero banner.
 #[allow(dead_code)]
-pub(crate) const KITTY_BRAND_HERO_COLS: u16 = 28;
+pub(crate) const KITTY_BRAND_HERO_COLS: u16 = 44;
 #[allow(dead_code)]
-pub(crate) const KITTY_BRAND_HERO_ROWS: u16 = 6;
+pub(crate) const KITTY_BRAND_HERO_ROWS: u16 = 10;
 
 /// Dedicated Kitty image ID for the 48x48 Gato crest (`c=2, r=1` header).
 pub(crate) const ICON_GATO_ID: u32 = 0x00A0_E00A;
-/// Dedicated Kitty image ID for the 384x168 Kanagawa Great-Wave × Wizard Rico hero banner (`c=28, r=6`).
+/// Dedicated Kitty image ID for the 384x168 Kanagawa Great-Wave × Wizard Rico hero banner (`c=44, r=10`).
 #[allow(dead_code)]
 pub(crate) const ICON_GATO_HERO_ID: u32 = 0x00A0_E00B;
 
@@ -1351,7 +1351,7 @@ mod tests {
         assert!(out.contains(&format!("a=t,f=100,i={ICON_GATO_ID}")));
         assert!(out.contains(&format!("a=t,f=100,i={ICON_GATO_HERO_ID}")));
         assert!(out.contains(&format!("a=p,i={ICON_GATO_ID},p=1,c=2,r=1,C=1,q=2")));
-        assert!(out.contains(&format!("a=p,i={ICON_GATO_HERO_ID},p=2,c=28,r=6,C=1,q=2")));
+        assert!(out.contains(&format!("a=p,i={ICON_GATO_HERO_ID},p=2,c=44,r=10,C=1,q=2")));
 
         // Steady-state frame emits zero Kitty bytes.
         let mut steady = Vec::new();
