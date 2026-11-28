@@ -196,8 +196,23 @@ sudo apt install poppler-utils ffmpeg
 ```bash
 gato                    # Open the Kanagawa command center
 gato add --cmd claude   # Spin up a new Claude Code session
-gato serve              # Start the optional Web Dashboard
+gato serve              # Start the local Web Dashboard
 ```
+
+### Control from iPhone over Tailscale (Installable PWA)
+
+Gato ships with a mobile-ready **Progressive Web App** (full-screen iOS Home Screen app with the Wizard Rico icon, live terminal control, approvals, diffs, and push notifications) that works over **Tailscale**:
+
+```bash
+# Option 1 — Private tailnet only (recommended: stays inside your Tailscale network)
+gato serve --host 0.0.0.0 --auth passphrase --passphrase "your-secret" --daemon
+# Then on your iPhone (with Tailscale connected), open http://<your-mac-tailscale-ip>:8080
+
+# Option 2 — Automatic HTTPS via Tailscale Funnel (stable https://<host>.ts.net URL)
+gato serve --remote --passphrase "your-secret" --daemon
+```
+
+On iPhone Safari, tap **Share → Add to Home Screen** — Gato installs as a standalone app with live agent control and notifications from anywhere.
 
 ---
 
