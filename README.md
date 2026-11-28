@@ -1,48 +1,50 @@
-<p align="center">
-  <img src="assets/logo.png" alt="Gato — Wizard Rico" width="160">
+<div align="center">
+
+<a href="#1-command-a-fleet-of-agents">
+  <img src="assets/logo.png" alt="Gato — Wizard Rico" width="172">
+</a>
+
+<h1>Gato</h1>
+
+<h3><em>Wizard Rico's Kanagawa Command Center for Parallel AI Coding Agents</em></h3>
+
+<p>
+  Orchestrate <strong>Antigravity</strong>, <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Gemini</strong> &amp; friends side by side in one calm 60fps terminal —<br>
+  with native <strong>Kitty Graphics</strong>, clickable <strong>SSH Image / PDF / Video</strong> splits, <strong>Lua 5.4</strong> hot-reload, and a <strong>120Hz iPhone PWA</strong>.
 </p>
 
-<h1 align="center">Gato</h1>
-
-<p align="center">
-  <strong>Wizard Rico's command center for your fleet of AI coding agents — in one calm Kanagawa terminal, locally or over SSH.</strong>
+<p>
+  <a href="#quick-install"><strong>⚡ Quick Install</strong></a> &nbsp;·&nbsp;
+  <a href="#1-command-a-fleet-of-agents"><strong>🎬 Live Demos</strong></a> &nbsp;·&nbsp;
+  <a href="#2-click-any-image-pdf-or-video--even-over-ssh"><strong>🖼️ SSH Media</strong></a> &nbsp;·&nbsp;
+  <a href="#4-configure-everything-in-lua-neovim-style"><strong>🌙 Lua Config</strong></a> &nbsp;·&nbsp;
+  <a href="#5-control-your-fleet-from-iphone-over-tailscale"><strong>📱 iPhone PWA</strong></a> &nbsp;·&nbsp;
+  <a href="#keybindings--mouse"><strong>⌨️ Keybindings</strong></a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/jiaxux/gato/stargazers"><img src="https://img.shields.io/github/stars/jiaxux/gato?style=flat-square&labelColor=1F1F28&color=E6C384&logo=github&logoColor=DCD7BA" alt="GitHub Stars"></a>
-  <a href="https://github.com/jiaxux/gato/commits/main"><img src="https://img.shields.io/github/last-commit/jiaxux/gato?style=flat-square&labelColor=1F1F28&color=7AA89F" alt="Last Commit"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E6C384?style=flat-square&labelColor=1F1F28" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Rust-native%20TUI-E6C384?style=flat-square&labelColor=1F1F28&logo=rust&logoColor=E6C384" alt="Rust">
-  <img src="https://img.shields.io/badge/Lua%205.4-init.lua-7E9CD8?style=flat-square&labelColor=1F1F28&logo=lua&logoColor=7E9CD8" alt="Lua 5.4">
+<br>
+
+<p>
+  <a href="https://github.com/jiaxux/gato/stargazers"><img src="https://img.shields.io/github/stars/jiaxux/gato?style=for-the-badge&labelColor=16161D&color=E6C384&logo=github&logoColor=DCD7BA" alt="GitHub Stars"></a>
+  <a href="https://github.com/jiaxux/gato/commits/main"><img src="https://img.shields.io/github/last-commit/jiaxux/gato?style=for-the-badge&labelColor=16161D&color=7AA89F&logo=git&logoColor=7AA89F" alt="Last Commit"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-98BB6C?style=for-the-badge&labelColor=16161D&logo=opensourceinitiative&logoColor=98BB6C" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Rust-Native%20TUI-FFA066?style=for-the-badge&labelColor=16161D&logo=rust&logoColor=FFA066" alt="Rust Native TUI">
+  <img src="https://img.shields.io/badge/Lua%205.4-init.lua-7E9CD8?style=for-the-badge&labelColor=16161D&logo=lua&logoColor=7E9CD8" alt="Lua 5.4 init.lua">
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Kitty%20Graphics-Ghostty%20%2F%20Kitty%20%2F%20WezTerm-957FB8?style=flat-square&labelColor=1F1F28" alt="Kitty Graphics — Ghostty / Kitty / WezTerm">
-  <img src="https://img.shields.io/badge/Kanagawa%20Wave-TUI-D27E99?style=flat-square&labelColor=1F1F28" alt="Kanagawa Wave">
-  <img src="https://img.shields.io/badge/SSH%20Ready-PDF%20%2F%20Image%20%2F%20Video-7AA89F?style=flat-square&labelColor=1F1F28" alt="SSH Ready">
-  <img src="https://img.shields.io/badge/Platform-macOS%20%26%20Linux-98BB6C?style=flat-square&labelColor=1F1F28" alt="macOS & Linux">
-  <img src="https://img.shields.io/badge/Mobile%20PWA-Tailscale%20%2F%20iPhone-FFA066?style=flat-square&labelColor=1F1F28" alt="iPhone PWA over Tailscale">
-  <img src="https://img.shields.io/badge/Multiplexer-tmux-7AA89F?style=flat-square&labelColor=1F1F28&logo=tmux&logoColor=7AA89F" alt="tmux">
-</p>
+<br>
 
-<p align="center">
-  <sub><strong>Supported Agents:</strong></sub><br>
-  <img src="https://img.shields.io/badge/Antigravity-7E9CD8?style=flat-square" alt="Antigravity">
-  <img src="https://img.shields.io/badge/Claude%20Code-FFA066?style=flat-square" alt="Claude Code">
-  <img src="https://img.shields.io/badge/Codex-7AA89F?style=flat-square" alt="Codex">
-  <img src="https://img.shields.io/badge/Gemini-957FB8?style=flat-square" alt="Gemini">
-  <img src="https://img.shields.io/badge/OpenCode-98BB6C?style=flat-square" alt="OpenCode">
-  <img src="https://img.shields.io/badge/Cursor-E6C384?style=flat-square" alt="Cursor">
-  <img src="https://img.shields.io/badge/Copilot-7E9CD8?style=flat-square" alt="Copilot">
-  <img src="https://img.shields.io/badge/Kimi-D27E99?style=flat-square" alt="Kimi">
-  <img src="https://img.shields.io/badge/Qwen-957FB8?style=flat-square" alt="Qwen">
-</p>
+<a href="#1-command-a-fleet-of-agents">
+  <img src="assets/readme-fleet.png" alt="Gato — Core Capabilities and Supported AI Agent Fleet (Antigravity, Claude Code, Codex, Gemini, OpenCode, Cursor, Copilot, Kimi, Qwen)" width="880">
+</a>
+
+</div>
 
 ---
 
 Running one AI coding agent in a terminal tab is easy. Running **five** across branches, git worktrees, and a remote GPU box over SSH? That's how tabs multiply like gremlins at midnight.
 
-**Gato** (`gato`) puts **Wizard Rico** at the helm: a razor-sharp, full-height **Kanagawa Wave** terminal command center that launches, monitors, and orchestrates parallel AI agents side by side — complete with real **Kitty Graphics** brand logos, clickable inline **Image / PDF / Video** previews right over SSH, and **Neovim-style `init.lua`** configuration.
+**Gato** (`gato`) puts **Wizard Rico** at the helm: a razor-sharp, full-height **Kanagawa Wave** terminal command center that launches, monitors, and orchestrates parallel AI agents side by side — complete with real **Kitty Graphics** brand logos, clickable inline **Image / PDF / Video** previews right over SSH, **Neovim-style `init.lua`** configuration, and a 120Hz **iPhone PWA** over Tailscale.
 
 ---
 
