@@ -5959,11 +5959,24 @@ impl HomeView {
     /// Creating), which means the TUI needs periodic redraws for spinner animation.
     pub fn has_animated_sessions(&self) -> bool {
         use crate::session::Status;
+        let unread_enabled = crate::session::unread_enabled();
         self.instances.values().any(|inst| {
             matches!(
                 inst.status,
-                Status::Running | Status::Waiting | Status::Starting | Status::Creating
-            )
+                Status::Running
+                    | Status::Waiting
+                    | Status::Starting
+                    | Status::Creating
+                    | Status::Error
+            ) || (unread_enabled
+                && inst.is_unread()
+                && !inst.is_archived()
+                && !inst.is_snoozed()
+                && matches!(inst.status, Status::Idle | Status::Unknown))
+                || (inst.status == Status::Idle
+                    && inst
+                        .idle_age()
+                        .is_some_and(|age| age < self.idle_decay_window))
         })
     }
 

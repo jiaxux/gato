@@ -521,6 +521,97 @@ fn spinner_idle_fresh(
         .current_frame()
 }
 
+/// Smooth RGB linear interpolation for Kanagawa status pulse modulation.
+/// Non-RGB terminal palette colors pass through unchanged so 16/256-color
+/// terminals never lose contrast.
+fn lerp_rgb(a: Color, b: Color, t: f32) -> Color {
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let t = t.clamp(0.0, 1.0);
+            let mix = |x: u8, y: u8| -> u8 {
+                (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
+        }
+        _ => a,
+    }
+}
+
+/// Phase-offset animation tick (in ms) derived from wall-clock time plus the
+/// session's stable phase offset so parallel sessions wave independently.
+fn fancy_anim_ms(anchor: &DateTime<Utc>) -> u128 {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let phase = (anchor.timestamp_subsec_millis() as u128) * 7
+        + (anchor.timestamp().unsigned_abs() as u128) * 131;
+    now_ms.wrapping_add(phase)
+}
+
+/// Smooth sine wave in `0.0..=1.0` with period `period_ms`.
+fn fancy_pulse(anchor: &DateTime<Utc>, period_ms: u128) -> f32 {
+    let phase = (fancy_anim_ms(anchor) % period_ms) as f32 / period_ms as f32;
+    0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
+}
+
+/// Fancy 3-cell wide animated status indicator for 2-line sidebar cards.
+/// Every frame is strictly 3 display columns wide so right edges stay aligned.
+fn fancy_running_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    const FRAMES: [&str; 8] = ["▁▃▅", "▂▅▇", "▄▇▅", "▆▅▃", "▅▃▂", "▃▂▄", "▂▄▆", "▄▆▅"];
+    let idx = ((fancy_anim_ms(created_at) / 120) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 1600);
+    let col = lerp_rgb(theme.running, theme.branch, t * 0.55);
+    (FRAMES[idx], Style::default().fg(col).bold())
+}
+
+fn fancy_waiting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    const FRAMES: [&str; 6] = [" · ", " ◉ ", "‹◉›", "«◉»", "‹◉›", " ◉ "];
+    let idx = ((fancy_anim_ms(created_at) / 220) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 1320);
+    let col = lerp_rgb(theme.waiting, theme.title, t * 0.65);
+    (FRAMES[idx], Style::default().fg(col).bold())
+}
+
+fn fancy_starting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    const FRAMES: [&str; 8] = ["·  ", "·· ", "···", " ··", "  ·", " · ", "·  ", "   "];
+    let idx = ((fancy_anim_ms(created_at) / 120) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 1200);
+    let col = lerp_rgb(theme.accent, theme.branch, t * 0.5);
+    (FRAMES[idx], Style::default().fg(col))
+}
+
+fn fancy_unread_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    const FRAMES: [&str; 4] = [" ● ", " ◉ ", " ✦ ", " ◉ "];
+    let idx = ((fancy_anim_ms(created_at) / 360) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 1440);
+    let col = lerp_rgb(theme.unread, theme.text, t * 0.35);
+    (FRAMES[idx], Style::default().fg(col).bold())
+}
+
+fn fancy_idle_fresh_indicator(
+    created_at: &DateTime<Utc>,
+    idle_entered_at: Option<DateTime<Utc>>,
+    idle_age: Option<Duration>,
+    idle_decay_window: Duration,
+    theme: &Theme,
+) -> (&'static str, Style) {
+    const FRAMES: [&str; 4] = [" ✦ ", " ✧ ", " · ", " ✧ "];
+    let anchor = idle_entered_at.unwrap_or(*created_at);
+    let idx = ((fancy_anim_ms(&anchor) / 300) as usize) % FRAMES.len();
+    let base = theme.idle_color_at_age(idle_age, idle_decay_window);
+    (FRAMES[idx], Style::default().fg(base))
+}
+
+fn fancy_error_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    const FRAMES: [&str; 4] = [" ✕ ", " ✖ ", " ! ", " ✖ "];
+    let idx = ((fancy_anim_ms(created_at) / 240) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 960);
+    let col = lerp_rgb(theme.error, theme.waiting, t * 0.35);
+    (FRAMES[idx], Style::default().fg(col).bold())
+}
+
 /// Pick the structured view row icon for a session instance. Centralizes the
 /// archive/snooze override that kills the live spinner for sunk rows so the
 /// list reads as parked instead of "still alive." Exposed at crate visibility
@@ -2599,7 +2690,7 @@ impl HomeView {
         let attention_urgent = in_attention && inst.is_urgent();
         let is_fav = show_favorite && crate::session::is_live_favorite(inst);
 
-        let (status_glyph, mut status_style) = match &self.view_mode {
+        let (status_glyph, status_glyph_style, mut title_base_style) = match &self.view_mode {
             ViewMode::Structured => {
                 let idle_age = inst.idle_age();
                 let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
@@ -2610,50 +2701,84 @@ impl HomeView {
                     && !inst.is_snoozed()
                     && matches!(inst.status, Status::Idle | Status::Unknown);
 
-                let (mut glyph, mut style) = if is_shown_dormant && !unread {
-                    (ICON_DORMANT, Style::default().fg(theme.dormant()))
+                let (mut glyph, mut g_style, mut t_style) = if is_shown_dormant && !unread {
+                    let s = Style::default().fg(theme.dormant());
+                    (" ◌ ", s, s)
                 } else if unread {
-                    (ICON_UNREAD, Style::default().fg(theme.unread).bold())
+                    let (g, gs) = fancy_unread_indicator(&inst.created_at, theme);
+                    (g, gs, Style::default().fg(theme.unread).bold())
                 } else {
-                    let g = match inst.status {
-                        Status::Running => spinner_running(&inst.created_at),
-                        Status::Waiting => spinner_waiting(&inst.created_at),
-                        Status::Idle if is_fresh_idle => {
-                            spinner_idle_fresh(&inst.created_at, inst.idle_entered_at)
+                    match inst.status {
+                        Status::Running => {
+                            let (g, gs) = fancy_running_indicator(&inst.created_at, theme);
+                            (g, gs, Style::default().fg(theme.running))
                         }
-                        Status::Idle => ICON_IDLE,
-                        Status::Unknown => ICON_UNKNOWN,
-                        Status::Stopped => ICON_STOPPED,
-                        Status::Error => ICON_ERROR,
-                        Status::Starting | Status::Creating => spinner_starting(&inst.created_at),
-                        Status::Deleting => ICON_DELETING,
-                    };
-                    let c = match inst.status {
-                        Status::Running => theme.running,
-                        Status::Waiting => theme.waiting,
-                        Status::Idle => theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                        Status::Unknown => theme.waiting,
-                        Status::Stopped | Status::Starting => theme.dimmed,
-                        Status::Error => theme.error,
-                        Status::Deleting => theme.waiting,
-                        Status::Creating => theme.accent,
-                    };
-                    (g, Style::default().fg(c))
+                        Status::Waiting => {
+                            let (g, gs) = fancy_waiting_indicator(&inst.created_at, theme);
+                            (g, gs, Style::default().fg(theme.waiting))
+                        }
+                        Status::Idle if is_fresh_idle => {
+                            let (g, gs) = fancy_idle_fresh_indicator(
+                                &inst.created_at,
+                                inst.idle_entered_at,
+                                idle_age,
+                                self.idle_decay_window,
+                                theme,
+                            );
+                            let ts = Style::default()
+                                .fg(theme.idle_color_at_age(idle_age, self.idle_decay_window));
+                            (g, gs, ts)
+                        }
+                        Status::Idle => {
+                            let ts = Style::default()
+                                .fg(theme.idle_color_at_age(idle_age, self.idle_decay_window));
+                            (" ○ ", ts, ts)
+                        }
+                        Status::Unknown => {
+                            let ts = Style::default().fg(theme.waiting);
+                            (" · ", ts, ts)
+                        }
+                        Status::Stopped => {
+                            let ts = Style::default().fg(theme.dimmed);
+                            (" · ", ts, ts)
+                        }
+                        Status::Error => {
+                            let (g, gs) = fancy_error_indicator(&inst.created_at, theme);
+                            (g, gs, Style::default().fg(theme.error))
+                        }
+                        Status::Starting | Status::Creating => {
+                            let (g, gs) = fancy_starting_indicator(&inst.created_at, theme);
+                            let tc = if inst.status == Status::Creating {
+                                theme.accent
+                            } else {
+                                theme.dimmed
+                            };
+                            (g, gs, Style::default().fg(tc))
+                        }
+                        Status::Deleting => {
+                            let ts = Style::default().fg(theme.waiting);
+                            (" ⋯ ", ts, ts)
+                        }
+                    }
                 };
                 if archived_or_trashed && !matches!(inst.status, Status::Error | Status::Deleting) {
-                    glyph = agent_row_icon(inst);
-                    style = Style::default().fg(theme.dimmed);
+                    glyph = " · ";
+                    g_style = Style::default().fg(theme.dimmed);
+                    t_style = g_style;
                 } else if attention_snoozed {
-                    glyph = agent_row_icon(inst);
-                    style = Style::default()
+                    glyph = " z ";
+                    g_style = Style::default()
                         .fg(theme.dimmed)
                         .add_modifier(Modifier::ITALIC | Modifier::DIM);
+                    t_style = g_style;
                 } else if attention_urgent {
-                    style = Style::default()
+                    glyph = " ! ";
+                    g_style = Style::default()
                         .fg(theme.error)
                         .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
+                    t_style = g_style;
                 }
-                (glyph, style)
+                (glyph, g_style, t_style)
             }
             ViewMode::Terminal => {
                 let terminal_mode = if inst.is_sandboxed() {
@@ -2671,40 +2796,50 @@ impl HomeView {
                         .map(|s| s.exists())
                         .unwrap_or(false),
                 };
-                let (mut glyph, color) = if terminal_running {
-                    (spinner_running(&inst.created_at), theme.terminal_active)
+                let (mut glyph, mut g_style, mut t_style) = if terminal_running {
+                    let (g, _) = fancy_running_indicator(&inst.created_at, theme);
+                    let s = Style::default().fg(theme.terminal_active);
+                    (g, s.bold(), s)
                 } else {
-                    (ICON_IDLE, theme.dimmed)
+                    let s = Style::default().fg(theme.dimmed);
+                    (" ○ ", s, s)
                 };
-                let mut style = Style::default().fg(color);
                 if archived_or_trashed {
-                    glyph = ICON_STOPPED;
-                    style = Style::default().fg(theme.dimmed);
+                    glyph = " · ";
+                    g_style = Style::default().fg(theme.dimmed);
+                    t_style = g_style;
                 } else if attention_snoozed {
-                    glyph = ICON_STOPPED;
-                    style = Style::default()
+                    glyph = " z ";
+                    g_style = Style::default()
                         .fg(theme.dimmed)
                         .add_modifier(Modifier::ITALIC | Modifier::DIM);
+                    t_style = g_style;
                 } else if attention_urgent {
-                    style = Style::default()
+                    glyph = " ! ";
+                    g_style = Style::default()
                         .fg(theme.error)
                         .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
+                    t_style = g_style;
                 }
-                (glyph, style)
+                (glyph, g_style, t_style)
             }
             ViewMode::Tool(tool_name) => {
                 let tool_session = crate::tmux::ToolSession::new(&inst.id, &inst.title, tool_name);
                 let tool_running = tool_session.exists() && !tool_session.is_pane_dead();
-                let (glyph, color) = if tool_running {
-                    (spinner_running(&inst.created_at), theme.terminal_active)
+                if tool_running {
+                    let (g, _) = fancy_running_indicator(&inst.created_at, theme);
+                    let s = Style::default().fg(theme.terminal_active);
+                    (g, s.bold(), s)
                 } else {
-                    (ICON_IDLE, theme.dimmed)
-                };
-                (glyph, Style::default().fg(color))
+                    let s = Style::default().fg(theme.dimmed);
+                    (" ○ ", s, s)
+                }
             }
         };
+        let mut status_style = status_glyph_style;
         if is_match {
             status_style = status_style.add_modifier(Modifier::BOLD);
+            title_base_style = title_base_style.add_modifier(Modifier::BOLD);
         }
 
         // --- Row 1: [indent][logo] [title] ... [status] ---
@@ -2766,7 +2901,7 @@ impl HomeView {
         // dialogue status color (running green, waiting amber, unread bold,
         // error red, idle decay, dimmed stopped/archived) so status is
         // unmistakable at a glance on both selected and unselected cards.
-        let mut title_style = status_style;
+        let mut title_style = title_base_style;
         if is_fav && !archived_or_trashed && !attention_snoozed && !attention_urgent {
             title_style = title_style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
         }
