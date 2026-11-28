@@ -556,37 +556,38 @@ fn fancy_pulse(anchor: &DateTime<Utc>, period_ms: u128) -> f32 {
     0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
 }
 
-/// Fancy 3-cell wide animated status indicator for 2-line sidebar cards.
-/// Every frame is strictly 3 display columns wide so right edges stay aligned.
+/// Refined 1-cell animated status indicators for 2-line sidebar cards.
+/// Calm, compact glyphs with gentle Kanagawa color shimmer — unmistakable
+/// without ever pulling focus away from your code.
 fn fancy_running_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 8] = ["▁▃▅", "▂▅▇", "▄▇▅", "▆▅▃", "▅▃▂", "▃▂▄", "▂▄▆", "▄▆▅"];
-    let idx = ((fancy_anim_ms(created_at) / 120) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 1600);
-    let col = lerp_rgb(theme.running, theme.branch, t * 0.55);
-    (FRAMES[idx], Style::default().fg(col).bold())
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let idx = ((fancy_anim_ms(created_at) / 150) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 2000);
+    let col = lerp_rgb(theme.running, theme.branch, t * 0.45);
+    (FRAMES[idx], Style::default().fg(col))
 }
 
 fn fancy_waiting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 6] = [" · ", " ◉ ", "‹◉›", "«◉»", "‹◉›", " ◉ "];
-    let idx = ((fancy_anim_ms(created_at) / 220) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 1320);
-    let col = lerp_rgb(theme.waiting, theme.title, t * 0.65);
+    const FRAMES: [&str; 4] = ["◉", "◎", "◉", "●"];
+    let idx = ((fancy_anim_ms(created_at) / 360) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 1600);
+    let col = lerp_rgb(theme.waiting, theme.title, t * 0.5);
     (FRAMES[idx], Style::default().fg(col).bold())
 }
 
 fn fancy_starting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 8] = ["·  ", "·· ", "···", " ··", "  ·", " · ", "·  ", "   "];
-    let idx = ((fancy_anim_ms(created_at) / 120) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 1200);
-    let col = lerp_rgb(theme.accent, theme.branch, t * 0.5);
+    const FRAMES: [&str; 8] = ["⠁", "⠂", "⠄", "⡀", "⢀", "⠠", "⠐", "⠈"];
+    let idx = ((fancy_anim_ms(created_at) / 160) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 1600);
+    let col = lerp_rgb(theme.accent, theme.branch, t * 0.4);
     (FRAMES[idx], Style::default().fg(col))
 }
 
 fn fancy_unread_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 4] = [" ● ", " ◉ ", " ✦ ", " ◉ "];
-    let idx = ((fancy_anim_ms(created_at) / 360) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 1440);
-    let col = lerp_rgb(theme.unread, theme.text, t * 0.35);
+    const FRAMES: [&str; 2] = ["●", "◉"];
+    let idx = ((fancy_anim_ms(created_at) / 500) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 2000);
+    let col = lerp_rgb(theme.unread, theme.text, t * 0.25);
     (FRAMES[idx], Style::default().fg(col).bold())
 }
 
@@ -597,18 +598,18 @@ fn fancy_idle_fresh_indicator(
     idle_decay_window: Duration,
     theme: &Theme,
 ) -> (&'static str, Style) {
-    const FRAMES: [&str; 4] = [" ✦ ", " ✧ ", " · ", " ✧ "];
+    const FRAMES: [&str; 2] = ["✧", "·"];
     let anchor = idle_entered_at.unwrap_or(*created_at);
-    let idx = ((fancy_anim_ms(&anchor) / 300) as usize) % FRAMES.len();
+    let idx = ((fancy_anim_ms(&anchor) / 420) as usize) % FRAMES.len();
     let base = theme.idle_color_at_age(idle_age, idle_decay_window);
     (FRAMES[idx], Style::default().fg(base))
 }
 
 fn fancy_error_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 4] = [" ✕ ", " ✖ ", " ! ", " ✖ "];
-    let idx = ((fancy_anim_ms(created_at) / 240) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 960);
-    let col = lerp_rgb(theme.error, theme.waiting, t * 0.35);
+    const FRAMES: [&str; 2] = ["✕", "!"];
+    let idx = ((fancy_anim_ms(created_at) / 420) as usize) % FRAMES.len();
+    let t = fancy_pulse(created_at, 1400);
+    let col = lerp_rgb(theme.error, theme.waiting, t * 0.25);
     (FRAMES[idx], Style::default().fg(col).bold())
 }
 
@@ -1631,7 +1632,6 @@ impl HomeView {
 
         let inner = block.inner(area);
         self.list_inner_area = inner;
-        self.list_row_to_item.clear();
         // Zeroed by default; the shelf branch below sets it when a shelf is
         // drawn, so the early-return paths (collapsed strip, empty list) leave
         // no stale rect that could resolve a click to an undrawn shelf row.
@@ -1670,6 +1670,7 @@ impl HomeView {
         }
 
         if !self.has_instances() && !self.has_any_groups() {
+            self.list_row_to_item.clear();
             let empty_text = vec![
                 Line::from(Span::styled(
                     "gato",
@@ -1737,8 +1738,6 @@ impl HomeView {
         self.list_inner_area = list_region;
         self.shelf_inner_area = shelf_region;
 
-        let hover_idx = self.hovered_index();
-
         // --- Workspace list (every row before the shelf) ---
         // Sessions render as spacious 2-line cards (title + flush-right status
         // on row 1, muted branch + age directly underneath on row 2); group
@@ -1755,8 +1754,31 @@ impl HomeView {
             list_visible_height,
         );
 
+        // Populate the visual-row-to-item map BEFORE computing `hover_idx` so
+        // hovering either line of a 2-line session card resolves to that exact
+        // card on the very same frame (never falling back to 1-line math).
+        let max_body_rows = list_visible_height.saturating_sub(usize::from(has_more_below));
+        let mut row_map: Vec<Option<usize>> = Vec::with_capacity(list_visible_height);
+        if has_more_above {
+            row_map.push(None);
+        }
+        for (i, item) in self.flat_items[scroll_start..scroll_end].iter().enumerate() {
+            let abs_idx = scroll_start + i;
+            let h = sidebar_item_height(item);
+            for _ in 0..h {
+                if row_map.len() < max_body_rows {
+                    row_map.push(Some(abs_idx));
+                }
+            }
+        }
+        if has_more_below {
+            row_map.push(None);
+        }
+        self.list_row_to_item = row_map;
+
+        let hover_idx = self.hovered_index();
+
         let mut lines: Vec<Line> = Vec::new();
-        let mut row_map: Vec<Option<usize>> = Vec::new();
         let mut icon_slots: Vec<crate::tui::agent_icons::AgentIconSlot> = Vec::new();
         let mut gutter_marks: Vec<(u16, bool)> = Vec::new();
         if has_more_above {
@@ -1764,9 +1786,7 @@ impl HomeView {
                 format!("  [{} more above]", scroll_start),
                 Style::default().fg(theme.dimmed).italic(),
             )));
-            row_map.push(None);
         }
-        let max_body_rows = list_visible_height.saturating_sub(usize::from(has_more_below));
         let sidebar_sliding = self.is_sidebar_sliding();
         for (i, item) in self.flat_items[scroll_start..scroll_end].iter().enumerate() {
             let abs_idx = scroll_start + i;
@@ -1807,7 +1827,6 @@ impl HomeView {
                     }
                 }
                 lines.push(primary);
-                row_map.push(Some(abs_idx));
             }
             if let Some(mut sub) = secondary {
                 if lines.len() < max_body_rows {
@@ -1828,7 +1847,6 @@ impl HomeView {
                         }
                     }
                     lines.push(sub);
-                    row_map.push(Some(abs_idx));
                 }
             }
         }
@@ -1838,9 +1856,7 @@ impl HomeView {
                 format!("  [{} more below]", remaining),
                 Style::default().fg(theme.dimmed).italic(),
             )));
-            row_map.push(None);
         }
-        self.list_row_to_item = row_map;
         frame.render_widget(Paragraph::new(lines), list_region);
 
         // --- Divider between the workspace list and pinned shelf ---
@@ -2703,7 +2719,7 @@ impl HomeView {
 
                 let (mut glyph, mut g_style, mut t_style) = if is_shown_dormant && !unread {
                     let s = Style::default().fg(theme.dormant());
-                    (" ◌ ", s, s)
+                    ("◌", s, s)
                 } else if unread {
                     let (g, gs) = fancy_unread_indicator(&inst.created_at, theme);
                     (g, gs, Style::default().fg(theme.unread).bold())
@@ -2732,15 +2748,15 @@ impl HomeView {
                         Status::Idle => {
                             let ts = Style::default()
                                 .fg(theme.idle_color_at_age(idle_age, self.idle_decay_window));
-                            (" ○ ", ts, ts)
+                            ("○", ts, ts)
                         }
                         Status::Unknown => {
                             let ts = Style::default().fg(theme.waiting);
-                            (" · ", ts, ts)
+                            ("·", ts, ts)
                         }
                         Status::Stopped => {
                             let ts = Style::default().fg(theme.dimmed);
-                            (" · ", ts, ts)
+                            ("·", ts, ts)
                         }
                         Status::Error => {
                             let (g, gs) = fancy_error_indicator(&inst.created_at, theme);
@@ -2757,22 +2773,22 @@ impl HomeView {
                         }
                         Status::Deleting => {
                             let ts = Style::default().fg(theme.waiting);
-                            (" ⋯ ", ts, ts)
+                            ("…", ts, ts)
                         }
                     }
                 };
                 if archived_or_trashed && !matches!(inst.status, Status::Error | Status::Deleting) {
-                    glyph = " · ";
+                    glyph = "·";
                     g_style = Style::default().fg(theme.dimmed);
                     t_style = g_style;
                 } else if attention_snoozed {
-                    glyph = " z ";
+                    glyph = "z";
                     g_style = Style::default()
                         .fg(theme.dimmed)
                         .add_modifier(Modifier::ITALIC | Modifier::DIM);
                     t_style = g_style;
                 } else if attention_urgent {
-                    glyph = " ! ";
+                    glyph = "!";
                     g_style = Style::default()
                         .fg(theme.error)
                         .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
@@ -2799,23 +2815,23 @@ impl HomeView {
                 let (mut glyph, mut g_style, mut t_style) = if terminal_running {
                     let (g, _) = fancy_running_indicator(&inst.created_at, theme);
                     let s = Style::default().fg(theme.terminal_active);
-                    (g, s.bold(), s)
+                    (g, s, s)
                 } else {
                     let s = Style::default().fg(theme.dimmed);
-                    (" ○ ", s, s)
+                    ("○", s, s)
                 };
                 if archived_or_trashed {
-                    glyph = " · ";
+                    glyph = "·";
                     g_style = Style::default().fg(theme.dimmed);
                     t_style = g_style;
                 } else if attention_snoozed {
-                    glyph = " z ";
+                    glyph = "z";
                     g_style = Style::default()
                         .fg(theme.dimmed)
                         .add_modifier(Modifier::ITALIC | Modifier::DIM);
                     t_style = g_style;
                 } else if attention_urgent {
-                    glyph = " ! ";
+                    glyph = "!";
                     g_style = Style::default()
                         .fg(theme.error)
                         .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
@@ -2829,10 +2845,10 @@ impl HomeView {
                 if tool_running {
                     let (g, _) = fancy_running_indicator(&inst.created_at, theme);
                     let s = Style::default().fg(theme.terminal_active);
-                    (g, s.bold(), s)
+                    (g, s, s)
                 } else {
                     let s = Style::default().fg(theme.dimmed);
-                    (" ○ ", s, s)
+                    ("○", s, s)
                 }
             }
         };
