@@ -54,6 +54,8 @@ pub enum ActionId {
     SetWorktreeName,
     AddProject,
     Diff,
+    /// Open the inline image/PDF/video previewer for the selected session.
+    MediaPreview,
     Serve,
     Settings,
     Profiles,
@@ -1103,6 +1105,24 @@ pub static BINDINGS: &[Binding] = &[
             serve_only: false,
         }),
     },
+    Binding {
+        id: ActionId::MediaPreview,
+        non_strict: &[k('M'), ctrl('v')],
+        strict: &[ctrl('v')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Views,
+            desc: "Media preview (images/PDF/video)",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Media preview (images / PDF / video)",
+            keywords: &[
+                "media", "image", "pdf", "video", "figure", "plot", "gallery", "preview",
+            ],
+            group: PaletteGroup::Views,
+            serve_only: false,
+        }),
+    },
 ];
 
 /// Stable palette/test id for an action (matches the legacy `builtin_commands`
@@ -1125,6 +1145,7 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::SetWorktreeName => "set-worktree-name",
         ActionId::AddProject => "add-project",
         ActionId::Diff => "diff",
+        ActionId::MediaPreview => "media_preview",
         ActionId::Serve => "serve",
         ActionId::Settings => "settings",
         ActionId::Profiles => "profiles",

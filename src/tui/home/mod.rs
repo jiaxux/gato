@@ -1203,6 +1203,7 @@ pub struct HomeView {
 
     // Diff view
     pub(super) diff_view: Option<DiffView>,
+    pub(super) media_preview: Option<super::media_preview::MediaPreviewView>,
 
     // Resizable list column width (percentage-like units)
     pub(super) list_width: u16,
@@ -2655,6 +2656,7 @@ impl HomeView {
             settings_view: None,
             settings_close_confirm: false,
             diff_view: None,
+            media_preview: None,
             list_width: user_config
                 .as_ref()
                 .and_then(|c| c.app_state.home_list_width)
@@ -5240,6 +5242,31 @@ impl HomeView {
         &self.agent_icon_slots
     }
 
+    pub(in crate::tui) fn poll_media_preview(&mut self) -> bool {
+        self.media_preview
+            .as_mut()
+            .is_some_and(super::media_preview::MediaPreviewView::poll)
+    }
+
+    pub(in crate::tui) fn media_preview_graphic(
+        &self,
+    ) -> Option<&crate::tui::agent_icons::MediaGraphic> {
+        self.media_preview
+            .as_ref()
+            .and_then(super::media_preview::MediaPreviewView::current_graphic)
+    }
+
+    pub(in crate::tui) fn handle_media_preview_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+    ) -> bool {
+        let Some(ref mut media) = self.media_preview else {
+            return false;
+        };
+        media.handle_mouse(mouse);
+        true
+    }
+
     pub(in crate::tui) fn has_non_live_send_overlay(&self) -> bool {
         #[cfg(feature = "serve")]
         let serve_open = self.serve_view.is_some();
@@ -5286,6 +5313,7 @@ impl HomeView {
             || serve_open
             || self.settings_view.is_some()
             || self.diff_view.is_some()
+            || self.media_preview.is_some()
     }
 
     /// True when live-send owns the keyboard: live mode is active and no
@@ -5359,6 +5387,7 @@ impl HomeView {
             || serve_open
             || self.settings_view.is_some()
             || self.diff_view.is_some()
+            || self.media_preview.is_some()
     }
 
     /// Whether the paste-burst detector should fire for incoming key events.

@@ -1,0 +1,1518 @@
+//! Full-pane inline media previewer (images, PDFs, and videos) powered by the
+//! Kitty Graphics Protocol.
+//!
+//! Designed for both local macOS sessions and remote Linux workstations over
+//! SSH in Ghostty/Kitty/WezTerm: discovers media files in the active session's
+//! workspace, pins any paths recently mentioned in the agent's pane output at
+//! the top, and renders PNG frames on a background thread with an in-memory
+//! LRU cache so scrolling, PDF page turning, and video scrubbing stay smooth
+//! without leaving `aoe` or copying files locally.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::prelude::*;
+use ratatui::widgets::*;
+use tokio::sync::Notify;
+
+use super::agent_icons::{terminal_cell_pixel_aspect, MediaGraphic};
+use super::styles::Theme;
+
+const MAX_WALK_DEPTH: usize = 6;
+const MAX_MEDIA_FILES: usize = 500;
+const MAX_WALK_ENTRIES: usize = 10_000;
+const MAX_CACHE_ENTRIES: usize = 12;
+const DIRECT_PNG_MAX_BYTES: usize = 1_500_000;
+const DIRECT_PNG_MAX_WIDTH: u32 = 1600;
+const DIRECT_PNG_MAX_HEIGHT: u32 = 1200;
+
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+    ".next",
+    "dist",
+    "build",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".cargo",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaKind {
+    Image,
+    Pdf,
+    Video,
+}
+
+impl MediaKind {
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tif" | "tiff" => {
+                Some(Self::Image)
+            }
+            "pdf" => Some(Self::Pdf),
+            "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Image => "IMG",
+            Self::Pdf => "PDF",
+            Self::Video => "VID",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MediaEntry {
+    pub path: PathBuf,
+    pub display_path: String,
+    pub kind: MediaKind,
+    pub size_bytes: u64,
+    pub modified_secs: u64,
+    pub from_chat: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaPreviewAction {
+    Continue,
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RenderKey {
+    Image(PathBuf),
+    Pdf { path: PathBuf, page: u32 },
+    VideoFrame { path: PathBuf, secs_tenths: u32 },
+    VideoSheet(PathBuf),
+}
+
+#[derive(Clone)]
+struct RenderedFrame {
+    graphic_key: u64,
+    png_b64: Arc<str>,
+    width: u32,
+    height: u32,
+    pdf_pages: Option<u32>,
+    video_duration_secs: Option<f64>,
+}
+
+struct RenderResult {
+    generation: u64,
+    key: RenderKey,
+    outcome: Result<RenderedFrame, String>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct FileMeta {
+    pdf_pages: Option<u32>,
+    video_duration_secs: Option<f64>,
+}
+
+pub(crate) struct MediaPreviewView {
+    workspace_root: PathBuf,
+    session_title: String,
+    chat_snapshot: String,
+    kitty_enabled: bool,
+    entries: Vec<MediaEntry>,
+    filtered_indices: Vec<usize>,
+    selected: usize,
+    filter_active: bool,
+    filter_query: String,
+    /// Current 1-based page for PDF viewing.
+    pdf_page: u32,
+    /// Current scrub position (seconds) for video viewing.
+    video_pos_secs: f64,
+    /// When true, renders a 3x3 contact sheet for videos instead of a single frame.
+    video_contact_sheet: bool,
+    /// Cached per-file metadata (PDF page count, video duration).
+    meta_by_path: HashMap<PathBuf, FileMeta>,
+    /// Small FIFO/LRU cache of rendered PNG frames.
+    cache: HashMap<RenderKey, RenderedFrame>,
+    cache_order: VecDeque<RenderKey>,
+    /// Active key currently being rendered in the background (if any).
+    loading_key: Option<RenderKey>,
+    /// Last render error for the currently selected item.
+    last_error: Option<String>,
+    /// Monotonic generation to discard stale worker responses.
+    generation: Arc<AtomicU64>,
+    next_graphic_key: u64,
+    result_tx: mpsc::Sender<RenderResult>,
+    result_rx: mpsc::Receiver<RenderResult>,
+    wake: Arc<Notify>,
+    /// Latest graphic placement computed during `render()` for `KittyIconRenderer`.
+    current_graphic: Option<MediaGraphic>,
+    /// Hit-test areas captured during `render()` for mouse interaction.
+    list_area: Rect,
+    preview_area: Rect,
+    list_scroll_offset: usize,
+}
+
+impl MediaPreviewView {
+    pub(crate) fn new(
+        workspace_root: PathBuf,
+        session_title: String,
+        chat_snapshot: String,
+        kitty_enabled: bool,
+        wake: Arc<Notify>,
+    ) -> Self {
+        let entries = discover_media_files(&workspace_root, &chat_snapshot);
+        let filtered_indices: Vec<usize> = (0..entries.len()).collect();
+        let (result_tx, result_rx) = mpsc::channel();
+        let mut view = Self {
+            workspace_root,
+            session_title,
+            chat_snapshot,
+            kitty_enabled,
+            entries,
+            filtered_indices,
+            selected: 0,
+            filter_active: false,
+            filter_query: String::new(),
+            pdf_page: 1,
+            video_pos_secs: 0.0,
+            video_contact_sheet: false,
+            meta_by_path: HashMap::new(),
+            cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            loading_key: None,
+            last_error: None,
+            generation: Arc::new(AtomicU64::new(1)),
+            next_graphic_key: 1,
+            result_tx,
+            result_rx,
+            wake,
+            current_graphic: None,
+            list_area: Rect::default(),
+            preview_area: Rect::default(),
+            list_scroll_offset: 0,
+        };
+        view.ensure_current_rendered();
+        view
+    }
+
+    pub(crate) fn current_graphic(&self) -> Option<&MediaGraphic> {
+        self.current_graphic.as_ref()
+    }
+
+    /// Drain completed background render jobs. Returns true when state changed
+    /// so the caller knows a repaint is needed.
+    pub(crate) fn poll(&mut self) -> bool {
+        let mut changed = false;
+        let current_gen = self.generation.load(Ordering::Relaxed);
+        while let Ok(res) = self.result_rx.try_recv() {
+            if res.generation != current_gen {
+                continue;
+            }
+            if self.loading_key.as_ref() == Some(&res.key) {
+                self.loading_key = None;
+            }
+            match res.outcome {
+                Ok(mut frame) => {
+                    self.next_graphic_key = self.next_graphic_key.wrapping_add(1).max(1);
+                    frame.graphic_key = self.next_graphic_key;
+                    if let Some(path) = res.key.path() {
+                        let meta = self.meta_by_path.entry(path.to_path_buf()).or_default();
+                        if let Some(pages) = frame.pdf_pages {
+                            meta.pdf_pages = Some(pages);
+                            self.pdf_page = self.pdf_page.clamp(1, pages.max(1));
+                        }
+                        if let Some(dur) = frame.video_duration_secs {
+                            meta.video_duration_secs = Some(dur);
+                        }
+                    }
+                    self.insert_cache(res.key, frame);
+                    self.last_error = None;
+                }
+                Err(err) => {
+                    self.last_error = Some(err);
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> MediaPreviewAction {
+        if self.filter_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter_active = false;
+                    self.filter_query.clear();
+                    self.apply_filter();
+                }
+                KeyCode::Enter => {
+                    self.filter_active = false;
+                }
+                KeyCode::Backspace => {
+                    self.filter_query.pop();
+                    self.apply_filter();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter_query.push(c);
+                    self.apply_filter();
+                }
+                _ => {}
+            }
+            return MediaPreviewAction::Continue;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => MediaPreviewAction::Close,
+            KeyCode::Char('/') => {
+                self.filter_active = true;
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.step_selection(1);
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.step_selection(-1);
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => {
+                self.step_media(1, false);
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => {
+                self.step_media(-1, false);
+                MediaPreviewAction::Continue
+            }
+            KeyCode::PageDown | KeyCode::Char('L') => {
+                self.step_media(1, true);
+                MediaPreviewAction::Continue
+            }
+            KeyCode::PageUp | KeyCode::Char('H') => {
+                self.step_media(-1, true);
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.jump_media_edge(false);
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.jump_media_edge(true);
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Char('c') => {
+                if self
+                    .selected_entry()
+                    .is_some_and(|e| e.kind == MediaKind::Video)
+                {
+                    self.video_contact_sheet = !self.video_contact_sheet;
+                    self.ensure_current_rendered();
+                }
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Char('r') => {
+                self.refresh();
+                MediaPreviewAction::Continue
+            }
+            KeyCode::Char('o') => {
+                if let Some(entry) = self.selected_entry() {
+                    open_externally(&entry.path);
+                }
+                MediaPreviewAction::Continue
+            }
+            _ => MediaPreviewAction::Continue,
+        }
+    }
+
+    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let col = mouse.column;
+        let row = mouse.row;
+        let in_list = rect_contains(self.list_area, col, row);
+        let in_preview = rect_contains(self.preview_area, col, row);
+
+        match mouse.kind {
+            MouseEventKind::Down(crossterm::event::MouseButton::Left) if in_list => {
+                let rel_row = row.saturating_sub(self.list_area.y) as usize;
+                let idx = self.list_scroll_offset + rel_row;
+                if idx < self.filtered_indices.len() && idx != self.selected {
+                    self.selected = idx;
+                    self.reset_item_cursor();
+                    self.ensure_current_rendered();
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if in_preview {
+                    self.step_media(1, false);
+                } else {
+                    self.step_selection(1);
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if in_preview {
+                    self.step_media(-1, false);
+                } else {
+                    self.step_selection(-1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.current_graphic = None;
+
+        let outer = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(5), Constraint::Length(1)])
+            .split(area);
+        let body = outer[0];
+        let footer_area = outer[1];
+
+        let list_w = ((body.width as usize * 32) / 100).clamp(24, 48) as u16;
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(list_w), Constraint::Min(20)])
+            .split(body);
+
+        self.render_file_list(frame, panes[0], theme);
+        self.render_media_pane(frame, panes[1], theme);
+        self.render_footer(frame, footer_area, theme);
+    }
+
+    fn render_file_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let title = format!(
+            " Media ({}) · {} ",
+            self.filtered_indices.len(),
+            self.session_title
+        );
+        let block = Block::default()
+            .borders(Borders::TOP | Borders::LEFT | Borders::BOTTOM)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(theme.accent))
+            .title(title)
+            .title_style(Style::default().fg(theme.accent).bold());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let (list_rect, filter_rect) = if self.filter_active || !self.filter_query.is_empty() {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(inner);
+            (chunks[0], Some(chunks[1]))
+        } else {
+            (inner, None)
+        };
+        self.list_area = list_rect;
+
+        if self.filtered_indices.is_empty() {
+            let msg = if self.entries.is_empty() {
+                vec![
+                    Line::from(""),
+                    Line::from("No images, PDFs, or videos")
+                        .style(Style::default().fg(theme.dimmed)),
+                    Line::from("found in this workspace.").style(Style::default().fg(theme.dimmed)),
+                    Line::from(""),
+                    Line::from("Press 'r' to rescan").style(Style::default().fg(theme.hint)),
+                ]
+            } else {
+                vec![
+                    Line::from(""),
+                    Line::from("No matches").style(Style::default().fg(theme.dimmed)),
+                ]
+            };
+            frame.render_widget(Paragraph::new(msg).alignment(Alignment::Center), list_rect);
+        } else {
+            let visible_h = list_rect.height as usize;
+            if visible_h > 0 {
+                if self.selected < self.list_scroll_offset {
+                    self.list_scroll_offset = self.selected;
+                } else if self.selected >= self.list_scroll_offset + visible_h {
+                    self.list_scroll_offset = self.selected + 1 - visible_h;
+                }
+            }
+
+            let mut lines = Vec::with_capacity(visible_h);
+            for (rel, &entry_idx) in self
+                .filtered_indices
+                .iter()
+                .skip(self.list_scroll_offset)
+                .take(visible_h)
+                .enumerate()
+            {
+                let abs = self.list_scroll_offset + rel;
+                let entry = &self.entries[entry_idx];
+                let is_sel = abs == self.selected;
+                let tag_color = match entry.kind {
+                    MediaKind::Image => theme.running,
+                    MediaKind::Pdf => theme.waiting,
+                    MediaKind::Video => theme.branch,
+                };
+                let prefix = if entry.from_chat { "★ " } else { "  " };
+                let max_name = (list_rect.width as usize).saturating_sub(7);
+                let name = truncate_left(&entry.display_path, max_name);
+                let spans = vec![
+                    Span::styled(
+                        prefix,
+                        Style::default().fg(if entry.from_chat {
+                            theme.waiting
+                        } else {
+                            theme.dimmed
+                        }),
+                    ),
+                    Span::styled(
+                        format!("{} ", entry.kind.tag()),
+                        Style::default().fg(tag_color),
+                    ),
+                    Span::styled(
+                        name,
+                        Style::default().fg(if is_sel { theme.text } else { theme.dimmed }),
+                    ),
+                ];
+                let mut line = Line::from(spans);
+                if is_sel {
+                    let pad = (list_rect.width as usize).saturating_sub(line.width());
+                    if pad > 0 {
+                        line.spans.push(Span::raw(" ".repeat(pad)));
+                    }
+                    line = line.style(Style::default().bg(theme.session_selection).bold());
+                }
+                lines.push(line);
+            }
+            frame.render_widget(Paragraph::new(lines), list_rect);
+        }
+
+        if let Some(frect) = filter_rect {
+            let cursor_suffix = if self.filter_active { "_" } else { "" };
+            let line = Line::from(vec![
+                Span::styled("/", Style::default().fg(theme.search).bold()),
+                Span::styled(
+                    format!("{}{}", self.filter_query, cursor_suffix),
+                    Style::default().fg(theme.text),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(line), frect);
+        }
+    }
+
+    fn render_media_pane(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Thick)
+                .border_style(Style::default().fg(theme.border))
+                .title(" Preview ");
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            self.preview_area = inner;
+            frame.render_widget(
+                Paragraph::new("Select an image, PDF, or video on the left.")
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(theme.dimmed)),
+                inner,
+            );
+            return;
+        };
+
+        let meta = self
+            .meta_by_path
+            .get(&entry.path)
+            .copied()
+            .unwrap_or_default();
+        let header_title = match entry.kind {
+            MediaKind::Image => format!(
+                " {} ({}) ",
+                entry.display_path,
+                format_bytes(entry.size_bytes)
+            ),
+            MediaKind::Pdf => {
+                let pages = meta
+                    .pdf_pages
+                    .map(|p| format!("Page {}/{}", self.pdf_page, p))
+                    .unwrap_or_else(|| format!("Page {}", self.pdf_page));
+                format!(" {} · {} ", entry.display_path, pages)
+            }
+            MediaKind::Video => {
+                let mode = if self.video_contact_sheet {
+                    "Contact Sheet 3x3".to_string()
+                } else if let Some(dur) = meta.video_duration_secs {
+                    format!(
+                        "{} / {}",
+                        format_timestamp(self.video_pos_secs),
+                        format_timestamp(dur)
+                    )
+                } else {
+                    format_timestamp(self.video_pos_secs)
+                };
+                format!(" {} · {} ", entry.display_path, mode)
+            }
+        };
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(theme.border))
+            .title(header_title)
+            .title_style(Style::default().fg(theme.text).bold());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        self.preview_area = inner;
+
+        if inner.width < 4 || inner.height < 2 {
+            return;
+        }
+
+        let Some(key) = self.current_render_key() else {
+            return;
+        };
+
+        if let Some(rendered) = self.cache.get(&key) {
+            if self.kitty_enabled {
+                // Reserve the top line for dimensions / format metadata and draw
+                // the crisp PNG centered in the remaining canvas.
+                let info_line = format!(
+                    "{} · {}x{} px · {}",
+                    entry.kind.tag(),
+                    rendered.width,
+                    rendered.height,
+                    format_bytes(entry.size_bytes)
+                );
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Min(1)])
+                    .split(inner);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(info_line, Style::default().fg(theme.dimmed)))
+                        .alignment(Alignment::Center),
+                    chunks[0],
+                );
+                let canvas = chunks[1];
+                if canvas.width >= 2 && canvas.height >= 1 {
+                    let (cw, ch) = terminal_cell_pixel_aspect();
+                    let (x, y, cols, rows) =
+                        fit_image_rect(canvas, rendered.width, rendered.height, cw, ch);
+                    self.current_graphic = Some(MediaGraphic {
+                        key: rendered.graphic_key,
+                        x,
+                        y,
+                        cols,
+                        rows,
+                        png_b64: Arc::clone(&rendered.png_b64),
+                    });
+                }
+            } else {
+                let fallback = vec![
+                    Line::from(""),
+                    Line::from(entry.display_path.clone())
+                        .style(Style::default().fg(theme.text).bold()),
+                    Line::from(format!(
+                        "{} · {}x{} px · {}",
+                        entry.kind.tag(),
+                        rendered.width,
+                        rendered.height,
+                        format_bytes(entry.size_bytes)
+                    ))
+                    .style(Style::default().fg(theme.dimmed)),
+                    Line::from(""),
+                    Line::from("Inline graphics require Ghostty, Kitty, or WezTerm.")
+                        .style(Style::default().fg(theme.hint)),
+                    Line::from("Over SSH, set AOE_KITTY_ICONS=1 if TERM is not xterm-ghostty.")
+                        .style(Style::default().fg(theme.dimmed)),
+                ];
+                frame.render_widget(Paragraph::new(fallback).alignment(Alignment::Center), inner);
+            }
+        } else if self.loading_key.as_ref() == Some(&key) {
+            let status = match &key {
+                RenderKey::Image(_) => "Loading image...",
+                RenderKey::Pdf { .. } => "Rendering PDF page...",
+                RenderKey::VideoFrame { .. } => "Extracting video frame...",
+                RenderKey::VideoSheet(_) => "Generating 3x3 contact sheet...",
+            };
+            let pad_top = inner.height / 2;
+            let mut lines = vec![Line::from(""); pad_top as usize];
+            lines.push(Line::from(status).style(Style::default().fg(theme.hint)));
+            frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+        } else if let Some(err) = &self.last_error {
+            let lines = vec![
+                Line::from(""),
+                Line::from("Preview unavailable").style(Style::default().fg(theme.error).bold()),
+                Line::from(""),
+                Line::from(err.clone()).style(Style::default().fg(theme.dimmed)),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: true }),
+                inner,
+            );
+        }
+    }
+
+    fn render_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let controls = match self.selected_entry().map(|e| e.kind) {
+            Some(MediaKind::Pdf) => {
+                " j/k Files · h/l Page · H/L ±5 Pages · g/G First/Last · / Filter · r Refresh · o Open · Esc Close "
+            }
+            Some(MediaKind::Video) => {
+                " j/k Files · h/l Scrub · H/L Fine · c Contact Sheet · / Filter · r Refresh · o Open · Esc Close "
+            }
+            _ => " j/k Files · / Filter · r Refresh · o Open · Esc Close ",
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(controls, Style::default().fg(theme.dimmed))),
+            area,
+        );
+    }
+
+    fn selected_entry(&self) -> Option<&MediaEntry> {
+        let idx = *self.filtered_indices.get(self.selected)?;
+        self.entries.get(idx)
+    }
+
+    fn current_render_key(&self) -> Option<RenderKey> {
+        let entry = self.selected_entry()?;
+        Some(match entry.kind {
+            MediaKind::Image => RenderKey::Image(entry.path.clone()),
+            MediaKind::Pdf => RenderKey::Pdf {
+                path: entry.path.clone(),
+                page: self.pdf_page.max(1),
+            },
+            MediaKind::Video => {
+                if self.video_contact_sheet {
+                    RenderKey::VideoSheet(entry.path.clone())
+                } else {
+                    RenderKey::VideoFrame {
+                        path: entry.path.clone(),
+                        secs_tenths: (self.video_pos_secs.max(0.0) * 10.0).round() as u32,
+                    }
+                }
+            }
+        })
+    }
+
+    fn step_selection(&mut self, delta: isize) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        let len = self.filtered_indices.len() as isize;
+        let next = (self.selected as isize + delta).clamp(0, len - 1) as usize;
+        if next != self.selected {
+            self.selected = next;
+            self.reset_item_cursor();
+            self.ensure_current_rendered();
+        }
+    }
+
+    fn step_media(&mut self, dir: i32, alt_step: bool) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let meta = self
+            .meta_by_path
+            .get(&entry.path)
+            .copied()
+            .unwrap_or_default();
+        match entry.kind {
+            MediaKind::Image => self.step_selection(dir as isize),
+            MediaKind::Pdf => {
+                let step = if alt_step { 5 } else { 1 };
+                let max_page = meta.pdf_pages.unwrap_or(u32::MAX);
+                let next = if dir < 0 {
+                    self.pdf_page.saturating_sub(step).max(1)
+                } else {
+                    self.pdf_page.saturating_add(step).min(max_page)
+                };
+                if next != self.pdf_page {
+                    self.pdf_page = next;
+                    self.ensure_current_rendered();
+                }
+            }
+            MediaKind::Video => {
+                if self.video_contact_sheet {
+                    self.video_contact_sheet = false;
+                }
+                let dur = meta.video_duration_secs.unwrap_or(600.0);
+                let step = if alt_step {
+                    1.0
+                } else if dur > 100.0 {
+                    (dur / 20.0).round().max(5.0)
+                } else {
+                    5.0
+                };
+                let next =
+                    (self.video_pos_secs + f64::from(dir) * step).clamp(0.0, (dur - 0.1).max(0.0));
+                if (next - self.video_pos_secs).abs() > 0.01 {
+                    self.video_pos_secs = next;
+                    self.ensure_current_rendered();
+                }
+            }
+        }
+    }
+
+    fn jump_media_edge(&mut self, to_end: bool) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let meta = self
+            .meta_by_path
+            .get(&entry.path)
+            .copied()
+            .unwrap_or_default();
+        match entry.kind {
+            MediaKind::Image => {
+                if !self.filtered_indices.is_empty() {
+                    self.selected = if to_end {
+                        self.filtered_indices.len() - 1
+                    } else {
+                        0
+                    };
+                    self.reset_item_cursor();
+                    self.ensure_current_rendered();
+                }
+            }
+            MediaKind::Pdf => {
+                let target = if to_end {
+                    meta.pdf_pages.unwrap_or(self.pdf_page).max(1)
+                } else {
+                    1
+                };
+                if target != self.pdf_page {
+                    self.pdf_page = target;
+                    self.ensure_current_rendered();
+                }
+            }
+            MediaKind::Video => {
+                self.video_contact_sheet = false;
+                let target = if to_end {
+                    meta.video_duration_secs
+                        .map(|d| (d - 0.5).max(0.0))
+                        .unwrap_or(self.video_pos_secs)
+                } else {
+                    0.0
+                };
+                if (target - self.video_pos_secs).abs() > 0.01 {
+                    self.video_pos_secs = target;
+                    self.ensure_current_rendered();
+                }
+            }
+        }
+    }
+
+    fn reset_item_cursor(&mut self) {
+        self.pdf_page = 1;
+        self.video_pos_secs = 0.0;
+        self.video_contact_sheet = false;
+        self.last_error = None;
+    }
+
+    fn apply_filter(&mut self) {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        let prev_path = self.selected_entry().map(|e| e.path.clone());
+        self.filtered_indices = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                q.is_empty()
+                    || e.display_path.to_ascii_lowercase().contains(&q)
+                    || e.kind.tag().to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.selected = prev_path
+            .and_then(|p| {
+                self.filtered_indices
+                    .iter()
+                    .position(|&idx| self.entries[idx].path == p)
+            })
+            .unwrap_or(0);
+        self.list_scroll_offset = 0;
+        self.ensure_current_rendered();
+    }
+
+    fn refresh(&mut self) {
+        let prev_path = self.selected_entry().map(|e| e.path.clone());
+        self.entries = discover_media_files(&self.workspace_root, &self.chat_snapshot);
+        self.cache.clear();
+        self.cache_order.clear();
+        self.meta_by_path.clear();
+        self.last_error = None;
+        self.apply_filter();
+        if let Some(p) = prev_path {
+            if let Some(pos) = self
+                .filtered_indices
+                .iter()
+                .position(|&idx| self.entries[idx].path == p)
+            {
+                self.selected = pos;
+            }
+        }
+        self.ensure_current_rendered();
+    }
+
+    fn ensure_current_rendered(&mut self) {
+        let Some(key) = self.current_render_key() else {
+            self.loading_key = None;
+            return;
+        };
+        if self.cache.contains_key(&key) {
+            self.loading_key = None;
+            self.last_error = None;
+            return;
+        }
+        if self.loading_key.as_ref() == Some(&key) {
+            return;
+        }
+        let gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.loading_key = Some(key.clone());
+        self.last_error = None;
+
+        let tx = self.result_tx.clone();
+        let wake = Arc::clone(&self.wake);
+        let known_meta = key
+            .path()
+            .and_then(|p| self.meta_by_path.get(p).copied())
+            .unwrap_or_default();
+
+        std::thread::spawn(move || {
+            let outcome = render_key_to_frame(&key, known_meta);
+            let _ = tx.send(RenderResult {
+                generation: gen,
+                key,
+                outcome,
+            });
+            wake.notify_one();
+        });
+    }
+
+    fn insert_cache(&mut self, key: RenderKey, frame: RenderedFrame) {
+        if !self.cache.contains_key(&key) {
+            if self.cache_order.len() >= MAX_CACHE_ENTRIES {
+                if let Some(oldest) = self.cache_order.pop_front() {
+                    self.cache.remove(&oldest);
+                }
+            }
+            self.cache_order.push_back(key.clone());
+        }
+        self.cache.insert(key, frame);
+    }
+}
+
+impl RenderKey {
+    fn path(&self) -> Option<&Path> {
+        Some(match self {
+            Self::Image(p)
+            | Self::Pdf { path: p, .. }
+            | Self::VideoFrame { path: p, .. }
+            | Self::VideoSheet(p) => p,
+        })
+    }
+}
+
+/// Discover media files in `root`, pinning any existing files mentioned in
+/// `chat_text` at the top (most recently mentioned first), followed by all
+/// workspace media files sorted newest-modified first.
+pub(crate) fn discover_media_files(root: &Path, chat_text: &str) -> Vec<MediaEntry> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::new();
+
+    // 1. Paths mentioned in the agent's recent output (most recent first).
+    for path in extract_media_paths_from_text(chat_text, root) {
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(canon) {
+            continue;
+        }
+        if let Some(entry) = build_entry(&path, root, true) {
+            out.push(entry);
+        }
+    }
+
+    // 2. Bounded BFS walk of workspace root for images/PDFs/videos.
+    let mut workspace_entries = Vec::new();
+    let mut queue = VecDeque::new();
+    if root.is_dir() {
+        queue.push_back((root.to_path_buf(), 0usize));
+    }
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if workspace_entries.len() >= MAX_MEDIA_FILES || visited >= MAX_WALK_ENTRIES {
+            break;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in read_dir.flatten() {
+            visited += 1;
+            if visited >= MAX_WALK_ENTRIES || workspace_entries.len() >= MAX_MEDIA_FILES {
+                break;
+            }
+            let path = item.path();
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < MAX_WALK_DEPTH {
+                    let name = item.file_name();
+                    let name_s = name.to_string_lossy();
+                    if !SKIP_DIRS.contains(&name_s.as_ref()) {
+                        queue.push_back((path, depth + 1));
+                    }
+                }
+            } else if ft.is_file() && MediaKind::from_path(&path).is_some() {
+                let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen.insert(canon) {
+                    if let Some(entry) = build_entry(&path, root, false) {
+                        workspace_entries.push(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    // Newest-modified workspace files first so newly generated plots/PDFs sit at top.
+    workspace_entries.sort_by(|a, b| {
+        b.modified_secs
+            .cmp(&a.modified_secs)
+            .then_with(|| a.display_path.cmp(&b.display_path))
+    });
+    out.extend(workspace_entries);
+    out
+}
+
+/// Extract existing media file paths referenced in terminal output, returning
+/// them in reverse order (most recently mentioned first).
+pub(crate) fn extract_media_paths_from_text(text: &str, root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for token in text.split_whitespace().rev() {
+        let cleaned = token
+            .trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\''
+                        | '`'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                )
+            })
+            .trim_end_matches('.');
+        if cleaned.is_empty() || cleaned.contains("://") {
+            continue;
+        }
+        let candidate = Path::new(cleaned);
+        if MediaKind::from_path(candidate).is_none() {
+            continue;
+        }
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            root.join(candidate)
+        };
+        if resolved.is_file() {
+            found.push(resolved);
+        }
+    }
+    found
+}
+
+fn build_entry(path: &Path, root: &Path, from_chat: bool) -> Option<MediaEntry> {
+    let kind = MediaKind::from_path(path)?;
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let display_path = path
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+    Some(MediaEntry {
+        path: path.to_path_buf(),
+        display_path,
+        kind,
+        size_bytes: meta.len(),
+        modified_secs,
+        from_chat,
+    })
+}
+
+fn render_key_to_frame(key: &RenderKey, known_meta: FileMeta) -> Result<RenderedFrame, String> {
+    let (png_bytes, pdf_pages, video_duration_secs) = match key {
+        RenderKey::Image(path) => (render_image_png(path)?, None, None),
+        RenderKey::Pdf { path, page } => {
+            let pages = known_meta.pdf_pages.or_else(|| probe_pdf_pages(path));
+            let clamped = pages
+                .map(|max| (*page).clamp(1, max.max(1)))
+                .unwrap_or(*page);
+            let bytes = render_pdf_page_png(path, clamped)?;
+            (bytes, pages, None)
+        }
+        RenderKey::VideoFrame { path, secs_tenths } => {
+            let dur = known_meta
+                .video_duration_secs
+                .or_else(|| probe_video_duration(path));
+            let ts = f64::from(*secs_tenths) / 10.0;
+            let bytes = render_video_frame_png(path, ts)?;
+            (bytes, None, dur)
+        }
+        RenderKey::VideoSheet(path) => {
+            let dur = known_meta
+                .video_duration_secs
+                .or_else(|| probe_video_duration(path));
+            let bytes = render_video_contact_sheet_png(path, dur.unwrap_or(10.0))?;
+            (bytes, None, dur)
+        }
+    };
+
+    let (width, height) = parse_png_dimensions(&png_bytes)
+        .ok_or_else(|| "Rendered output was not a valid PNG image".to_string())?;
+    let png_b64: Arc<str> = Arc::from(base64::engine::general_purpose::STANDARD.encode(&png_bytes));
+    Ok(RenderedFrame {
+        graphic_key: 0,
+        png_b64,
+        width,
+        height,
+        pdf_pages,
+        video_duration_secs,
+    })
+}
+
+fn render_image_png(path: &Path) -> Result<Vec<u8>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "png" {
+        let bytes = std::fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
+        if let Some((w, h)) = parse_png_dimensions(&bytes) {
+            if bytes.len() <= DIRECT_PNG_MAX_BYTES
+                && w <= DIRECT_PNG_MAX_WIDTH
+                && h <= DIRECT_PNG_MAX_HEIGHT
+            {
+                return Ok(bytes);
+            }
+        }
+        // Downsample large PNGs for fast SSH upload; fall back to original bytes.
+        if let Ok(resized) = convert_raster_to_png(path) {
+            return Ok(resized);
+        }
+        return Ok(bytes);
+    }
+
+    if ext == "svg" {
+        if let Ok(out) = Command::new("rsvg-convert")
+            .args(["-w", "1200", "--keep-aspect-ratio"])
+            .arg(path)
+            .output()
+        {
+            if out.status.success() && parse_png_dimensions(&out.stdout).is_some() {
+                return Ok(out.stdout);
+            }
+        }
+        if let Ok(out) = Command::new("magick")
+            .args(["-background", "none"])
+            .arg(path)
+            .args(["-resize", "1200x1000>", "png:-"])
+            .output()
+        {
+            if out.status.success() && parse_png_dimensions(&out.stdout).is_some() {
+                return Ok(out.stdout);
+            }
+        }
+        return Err(
+            "SVG rendering requires `rsvg-convert` (librsvg) or `magick` (ImageMagick)."
+                .to_string(),
+        );
+    }
+
+    convert_raster_to_png(path)
+}
+
+fn convert_raster_to_png(path: &Path) -> Result<Vec<u8>, String> {
+    if let Ok(out) = Command::new("magick")
+        .arg(format!("{}[0]", path.display()))
+        .args(["-resize", "1400x1000>", "png:-"])
+        .output()
+    {
+        if out.status.success() && parse_png_dimensions(&out.stdout).is_some() {
+            return Ok(out.stdout);
+        }
+    }
+
+    if let Ok(out) = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=min(1400\\,iw):min(1000\\,ih):force_original_aspect_ratio=decrease",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .output()
+    {
+        if out.status.success() && parse_png_dimensions(&out.stdout).is_some() {
+            return Ok(out.stdout);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = unique_temp_path("aoe-img", "png");
+        let ok = Command::new("sips")
+            .args(["-s", "format", "png", "-Z", "1400"])
+            .arg(path)
+            .arg("--out")
+            .arg(&tmp)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let bytes = if ok { std::fs::read(&tmp).ok() } else { None };
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(b) = bytes.filter(|b| parse_png_dimensions(b).is_some()) {
+            return Ok(b);
+        }
+    }
+
+    Err(
+        "Image conversion requires `magick` (ImageMagick) or `ffmpeg` (or `sips` on macOS)."
+            .to_string(),
+    )
+}
+
+fn probe_pdf_pages(path: &Path) -> Option<u32> {
+    let out = Command::new("pdfinfo").arg(path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pages:") {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                return Some(n.max(1));
+            }
+        }
+    }
+    None
+}
+
+fn render_pdf_page_png(path: &Path, page: u32) -> Result<Vec<u8>, String> {
+    let prefix = unique_temp_path("aoe-pdf", "page");
+    let png_path = PathBuf::from(format!("{}.png", prefix.display()));
+    let page_str = page.to_string();
+    let out = Command::new("pdftoppm")
+        .args([
+            "-png",
+            "-r",
+            "150",
+            "-f",
+            &page_str,
+            "-l",
+            &page_str,
+            "-singlefile",
+        ])
+        .arg(path)
+        .arg(&prefix)
+        .output();
+    let res = match out {
+        Ok(o) if o.status.success() => {
+            std::fs::read(&png_path).map_err(|e| format!("Failed to read rendered PDF page: {e}"))
+        }
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                format!("pdftoppm exited with status {}", o.status)
+            } else {
+                stderr
+            })
+        }
+        Err(_) => Err(
+            "PDF rendering requires `pdftoppm` (brew install poppler / sudo apt install poppler-utils)."
+                .to_string(),
+        ),
+    };
+    let _ = std::fs::remove_file(&png_path);
+    res
+}
+
+fn probe_video_duration(path: &Path) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+fn render_video_frame_png(path: &Path, timestamp_secs: f64) -> Result<Vec<u8>, String> {
+    let ts = format!("{:.2}", timestamp_secs.max(0.0));
+    let out = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-ss", &ts, "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=min(1280\\,iw):min(800\\,ih):force_original_aspect_ratio=decrease",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() && parse_png_dimensions(&o.stdout).is_some() => Ok(o.stdout),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                "ffmpeg did not produce a video frame at this timestamp.".to_string()
+            } else {
+                stderr
+            })
+        }
+        Err(_) => Err(
+            "Video preview requires `ffmpeg` (brew install ffmpeg / sudo apt install ffmpeg)."
+                .to_string(),
+        ),
+    }
+}
+
+/// Build a 3x3 contact sheet using 9 fast-seek inputs so even long videos
+/// render in under a second over SSH.
+fn render_video_contact_sheet_png(path: &Path, duration_secs: f64) -> Result<Vec<u8>, String> {
+    let dur = duration_secs.max(1.0);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error"]);
+    for i in 0..9 {
+        let frac = (f64::from(i) + 0.5) / 9.0;
+        let ts = format!("{:.2}", (dur * frac).min((dur - 0.1).max(0.0)));
+        cmd.args(["-ss", &ts, "-i"]).arg(path);
+    }
+    let filter = "\
+[0:v]scale=384:-2,setsar=1[v0];\
+[1:v]scale=384:-2,setsar=1[v1];\
+[2:v]scale=384:-2,setsar=1[v2];\
+[3:v]scale=384:-2,setsar=1[v3];\
+[4:v]scale=384:-2,setsar=1[v4];\
+[5:v]scale=384:-2,setsar=1[v5];\
+[6:v]scale=384:-2,setsar=1[v6];\
+[7:v]scale=384:-2,setsar=1[v7];\
+[8:v]scale=384:-2,setsar=1[v8];\
+[v0][v1][v2]hstack=inputs=3[r0];\
+[v3][v4][v5]hstack=inputs=3[r1];\
+[v6][v7][v8]hstack=inputs=3[r2];\
+[r0][r1][r2]vstack=inputs=3[out]";
+    let out = cmd
+        .args([
+            "-filter_complex",
+            filter,
+            "-map",
+            "[out]",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() && parse_png_dimensions(&o.stdout).is_some() => Ok(o.stdout),
+        Ok(_) => render_video_frame_png(path, dur * 0.1),
+        Err(_) => Err(
+            "Video contact sheets require `ffmpeg` (brew install ffmpeg / sudo apt install ffmpeg)."
+                .to_string(),
+        ),
+    }
+}
+
+/// Parse `(width, height)` from a PNG's 24-byte header + IHDR chunk.
+pub(crate) fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 24 || bytes[0..8] != SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// Compute a centered `(x, y, cols, rows)` placement inside `pane` that preserves
+/// the exact image aspect ratio given terminal cell pixel size `(cell_w, cell_h)`.
+pub(crate) fn fit_image_rect(
+    pane: Rect,
+    img_w: u32,
+    img_h: u32,
+    cell_w_px: f64,
+    cell_h_px: f64,
+) -> (u16, u16, u16, u16) {
+    if pane.width == 0 || pane.height == 0 || img_w == 0 || img_h == 0 {
+        return (pane.x, pane.y, pane.width.max(1), pane.height.max(1));
+    }
+    let max_w_px = f64::from(pane.width) * cell_w_px;
+    let max_h_px = f64::from(pane.height) * cell_h_px;
+    let scale = (max_w_px / f64::from(img_w)).min(max_h_px / f64::from(img_h));
+    let cols = ((f64::from(img_w) * scale) / cell_w_px)
+        .round()
+        .clamp(1.0, f64::from(pane.width)) as u16;
+    let rows = ((f64::from(img_h) * scale) / cell_h_px)
+        .round()
+        .clamp(1.0, f64::from(pane.height)) as u16;
+    let x = pane.x + (pane.width.saturating_sub(cols)) / 2;
+    let y = pane.y + (pane.height.saturating_sub(rows)) / 2;
+    (x, y, cols, rows)
+}
+
+fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("{prefix}-{}-{ts}-{n}.{ext}", std::process::id()))
+}
+
+fn open_externally(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(path).spawn();
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
+}
+
+fn truncate_left(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let skip = count.saturating_sub(max_chars.saturating_sub(1));
+    format!("…{}", s.chars().skip(skip).collect::<String>())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn format_timestamp(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_png_dimensions_reads_valid_ihdr_and_rejects_garbage() {
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&png), Some((640, 480)));
+        assert_eq!(parse_png_dimensions(b"not a png"), None);
+    }
+
+    #[test]
+    fn fit_image_rect_preserves_aspect_ratio_and_centers() {
+        let pane = Rect::new(40, 2, 80, 24);
+        // 1:1 square image in 10x20 px cells -> 24 rows = 480px tall -> 48 cols wide.
+        let (x, y, cols, rows) = fit_image_rect(pane, 1000, 1000, 10.0, 20.0);
+        assert_eq!((cols, rows), (48, 24));
+        assert_eq!((x, y), (40 + 16, 2));
+
+        // Wide 2:1 image -> fills full 80 cols (800px wide) -> 400px tall = 20 rows.
+        let (x2, y2, cols2, rows2) = fit_image_rect(pane, 1600, 800, 10.0, 20.0);
+        assert_eq!((cols2, rows2), (80, 20));
+        assert_eq!((x2, y2), (40, 4));
+    }
+
+    #[test]
+    fn discover_media_files_pins_chat_mentions_first_and_skips_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("figs")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("figs/loss.png"), b"fake").unwrap();
+        std::fs::write(root.join("paper.pdf"), b"fake").unwrap();
+        std::fs::write(root.join("demo.mp4"), b"fake").unwrap();
+        std::fs::write(root.join(".git/ignored.png"), b"fake").unwrap();
+        std::fs::write(root.join("notes.txt"), b"fake").unwrap();
+
+        let chat = "Saved training plot to `figs/loss.png` and compiled paper.pdf.";
+        let entries = discover_media_files(root, chat);
+        assert_eq!(entries.len(), 3);
+        // Most recently mentioned in chat (`paper.pdf`) comes first, then `figs/loss.png`.
+        assert_eq!(entries[0].display_path, "paper.pdf");
+        assert!(entries[0].from_chat);
+        assert_eq!(entries[1].display_path, "figs/loss.png");
+        assert!(entries[1].from_chat);
+        assert_eq!(entries[2].display_path, "demo.mp4");
+        assert!(!entries[2].from_chat);
+    }
+}

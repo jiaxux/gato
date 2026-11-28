@@ -9,14 +9,53 @@
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Dedicated high Kitty image ID range so sidebar icons never collide with
 /// other graphics clients (e.g. yazi previews).
 const ICON_ID_BASE: u32 = 0x00A0_E001;
 const ICON_COUNT: u32 = 9;
+/// Dedicated Kitty image ID for full-pane inline media previews.
+const MEDIA_IMAGE_ID: u32 = 0x00A0_E100;
 
 /// Number of terminal columns reserved for a square brand icon (`c=2, r=1`).
 pub(crate) const KITTY_ICON_COLS: usize = 2;
+
+/// One rendered PNG frame to display in the full-pane media previewer.
+#[derive(Clone)]
+pub(crate) struct MediaGraphic {
+    /// Identity key incremented whenever the rendered content changes.
+    pub key: u64,
+    /// 0-based screen column of the centered image box.
+    pub x: u16,
+    /// 0-based screen row of the centered image box.
+    pub y: u16,
+    /// Display width in terminal columns.
+    pub cols: u16,
+    /// Display height in terminal rows.
+    pub rows: u16,
+    /// Base64-encoded PNG bytes (shared via `Arc` so cloning per frame is O(1)).
+    pub png_b64: Arc<str>,
+}
+
+/// Query the terminal's cell pixel dimensions `(cell_w_px, cell_h_px)` via
+/// `TIOCGWINSZ` so images fit with exact aspect ratio without stretching.
+/// Falls back to `(10.0, 20.0)` when pixel dimensions are unavailable.
+pub(crate) fn terminal_cell_pixel_aspect() -> (f64, f64) {
+    #[cfg(unix)]
+    {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+            let cw = f64::from(ws.ws_xpixel) / f64::from(ws.ws_col);
+            let ch = f64::from(ws.ws_ypixel) / f64::from(ws.ws_row);
+            if cw > 1.0 && ch > 1.0 {
+                return (cw, ch);
+            }
+        }
+    }
+    (10.0, 20.0)
+}
 
 /// Tracks whether this process ever transmitted Kitty sidebar icons so
 /// `TerminalGuard::drop` only emits cleanup sequences when needed.
@@ -336,6 +375,8 @@ pub(crate) struct KittyIconRenderer {
     in_tmux: bool,
     uploaded_ids: HashSet<u32>,
     last_slots: Vec<AgentIconSlot>,
+    media_uploaded: bool,
+    last_media_sig: Option<(u64, u16, u16, u16, u16)>,
 }
 
 impl KittyIconRenderer {
@@ -345,6 +386,8 @@ impl KittyIconRenderer {
             in_tmux: false,
             uploaded_ids: HashSet::new(),
             last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
         }
     }
 
@@ -362,6 +405,8 @@ impl KittyIconRenderer {
             in_tmux,
             uploaded_ids: HashSet::new(),
             last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
         }
     }
 
@@ -374,6 +419,8 @@ impl KittyIconRenderer {
     pub(crate) fn invalidate(&mut self) {
         self.last_slots.clear();
         self.uploaded_ids.clear();
+        self.last_media_sig = None;
+        self.media_uploaded = false;
     }
 
     /// Reconcile on-screen Kitty placements against `slots`.
@@ -440,6 +487,63 @@ impl KittyIconRenderer {
         Ok(())
     }
 
+    /// Reconcile the full-pane media preview image (`MEDIA_IMAGE_ID`).
+    ///
+    /// Emits nothing when the image key and target box are unchanged. Passing
+    /// `None` deletes any active preview image cleanly.
+    pub(crate) fn sync_media<W: Write>(
+        &mut self,
+        writer: &mut W,
+        media: Option<&MediaGraphic>,
+    ) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let Some(frame) = media else {
+            if self.media_uploaded {
+                write_kitty_apc(
+                    writer,
+                    self.in_tmux,
+                    &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+                )?;
+                self.media_uploaded = false;
+                self.last_media_sig = None;
+            }
+            return Ok(());
+        };
+
+        let sig = (frame.key, frame.x, frame.y, frame.cols, frame.rows);
+        if self.last_media_sig == Some(sig) {
+            return Ok(());
+        }
+
+        if self.media_uploaded {
+            write_kitty_apc(
+                writer,
+                self.in_tmux,
+                &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+            )?;
+        }
+        write_upload(writer, self.in_tmux, MEDIA_IMAGE_ID, &frame.png_b64)?;
+        KITTY_ICONS_USED.store(true, Ordering::Relaxed);
+
+        writer.write_all(b"\x1b7")?;
+        write!(writer, "\x1b[{};{}H", frame.y + 1, frame.x + 1)?;
+        write_kitty_apc(
+            writer,
+            self.in_tmux,
+            &format!(
+                "a=p,i={MEDIA_IMAGE_ID},p=1,c={},r={},C=1,q=2",
+                frame.cols, frame.rows
+            ),
+        )?;
+        writer.write_all(b"\x1b8")?;
+
+        self.media_uploaded = true;
+        self.last_media_sig = Some(sig);
+        Ok(())
+    }
+
     /// Delete all on-screen placements AND free cached icon images in the
     /// terminal (`d=I`, uppercase I; used when suspending to `tmux attach`).
     pub(crate) fn clear_all<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
@@ -449,13 +553,22 @@ impl KittyIconRenderer {
         for id in self.uploaded_ids.drain() {
             write_kitty_apc(writer, self.in_tmux, &format!("a=d,d=I,i={},q=2", id))?;
         }
+        if self.media_uploaded {
+            write_kitty_apc(
+                writer,
+                self.in_tmux,
+                &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+            )?;
+            self.media_uploaded = false;
+            self.last_media_sig = None;
+        }
         self.last_slots.clear();
         Ok(())
     }
 }
 
 /// Best-effort cleanup called from `TerminalGuard::drop` so exiting aoe never
-/// leaves orphaned sidebar logos behind.
+/// leaves orphaned sidebar logos or media previews behind.
 pub(crate) fn cleanup_on_exit<W: Write>(writer: &mut W) {
     if !KITTY_ICONS_USED.swap(false, Ordering::Relaxed) {
         return;
@@ -465,6 +578,7 @@ pub(crate) fn cleanup_on_exit<W: Write>(writer: &mut W) {
         let id = ICON_ID_BASE + offset;
         let _ = write_kitty_apc(writer, in_tmux, &format!("a=d,d=I,i={},q=2", id));
     }
+    let _ = write_kitty_apc(writer, in_tmux, &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"));
 }
 
 fn detect_kitty_graphics_support(in_tmux: bool) -> bool {
@@ -604,6 +718,8 @@ mod tests {
             in_tmux: false,
             uploaded_ids: HashSet::new(),
             last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
         };
         let slots = vec![
             AgentIconSlot {
@@ -654,5 +770,42 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "\x1bPtmux;\x1b\x1b_Ga=d,d=i,i=1,q=2\x1b\x1b\\\x1b\\"
         );
+    }
+
+    #[test]
+    fn sync_media_uploads_places_dedups_and_clears() {
+        let mut renderer = KittyIconRenderer {
+            enabled: true,
+            in_tmux: false,
+            uploaded_ids: HashSet::new(),
+            last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
+        };
+        let frame = MediaGraphic {
+            key: 1,
+            x: 36,
+            y: 3,
+            cols: 40,
+            rows: 20,
+            png_b64: Arc::from(ICON_CLAUDE_PNG_B64),
+        };
+        let mut buf = Vec::new();
+        renderer.sync_media(&mut buf, Some(&frame)).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains(&format!("a=t,f=100,i={MEDIA_IMAGE_ID}")));
+        assert!(out.contains(&format!("a=p,i={MEDIA_IMAGE_ID},p=1,c=40,r=20,C=1,q=2")));
+
+        // Identical frame emits zero bytes.
+        let mut buf2 = Vec::new();
+        renderer.sync_media(&mut buf2, Some(&frame)).unwrap();
+        assert!(buf2.is_empty());
+
+        // Clearing deletes the image with uppercase d=I.
+        let mut buf3 = Vec::new();
+        renderer.sync_media(&mut buf3, None).unwrap();
+        assert!(String::from_utf8(buf3)
+            .unwrap()
+            .contains(&format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2")));
     }
 }

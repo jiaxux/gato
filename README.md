@@ -82,7 +82,8 @@ This repo is a self-contained fork of AoE 1.15.0 with Fleet Operations, approval
 - **Inactive buffer folder**: press `b` to park or unbuffer a chat into the `Inactive` folder without killing it; chats automatically return to the active list when they resume (`B` opens *New Session from Project*).
 - **Native chat rename bijection**: renaming or forking a session syncs the native chat title in Claude, Codex, and Antigravity.
 - **Kill and crash isolation**: dedicated `aoe` tmux socket (with automatic fallback to legacy default-socket sessions), exact-match tmux targets, and parent-verified live-pane PID-tree teardown so killing or crashing one session never kills other chats.
-- **SSH media / PDF / image previews**: if `yazi` is installed, `./install.sh` automatically registers `[tools.yazi]` (`Alt+f` or `;`) with `allow-passthrough on` for inline Ghostty/Kitty previews over SSH.
+- **Inline Media / PDF / Video Previewer (`M` / `Ctrl+V`)**: browse or jump straight to images, PDFs, and videos in a session's workspace (auto-pinning media paths recently mentioned in the chat at the top) and render them in full resolution inside `aoe` via Kitty Graphics (with PDF page turning via `pdftoppm` and video frame scrubbing / 3x3 contact sheets via `ffmpeg`, over SSH without `scp`).
+- **SSH file manager (`yazi`)**: if `yazi` is installed, `./install.sh` automatically registers `[tools.yazi]` (`Alt+f` or `;`) with `allow-passthrough on`.
 
 Install it with one script; it installs anything missing (tmux, Node.js, Rust) with Homebrew on macOS, builds `aoe` with the web dashboard, configures `config.toml`, and installs to `~/.local/bin`:
 

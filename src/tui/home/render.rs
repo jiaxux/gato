@@ -988,6 +988,14 @@ impl HomeView {
             return;
         }
 
+        // Inline media previewer takes over the whole screen
+        if let Some(ref mut media) = self.media_preview {
+            self.divider_col = None;
+            self.main_area_width = 0;
+            media.render(frame, area, theme);
+            return;
+        }
+
         // Serve view takes over the whole screen
         #[cfg(feature = "serve")]
         if let Some(ref serve) = self.serve_view {

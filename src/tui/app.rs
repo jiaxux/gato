@@ -709,6 +709,8 @@ impl App {
             terminal.draw(|f| self.render(f))?;
             self.icon_renderer
                 .sync(terminal.backend_mut(), self.home.agent_icon_slots())?;
+            self.icon_renderer
+                .sync_media(terminal.backend_mut(), self.home.media_preview_graphic())?;
             Ok(())
         })();
         let end_result = crossterm::execute!(
@@ -1333,6 +1335,12 @@ impl App {
                         Some(Ok(Event::Mouse(mouse))) => {
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 refresh_tui_activity(&mut last_tui_activity_write);
+                            }
+                            if self.home.handle_media_preview_mouse(mouse) {
+                                if !matches!(mouse.kind, MouseEventKind::Moved) && !self.needs_redraw {
+                                    self.draw(terminal)?;
+                                }
+                                continue;
                             }
                             // Structured preview mouse routing is deliberately
                             // thin: the transcript is ordinary preview content,
@@ -2258,6 +2266,11 @@ impl App {
                     refresh_needed = true;
                     needs_full_refresh = true;
                 }
+            }
+
+            if self.home.poll_media_preview() {
+                refresh_needed = true;
+                needs_full_refresh = true;
             }
 
             // Pane content and cursor changes repaint through the capture-worker

@@ -21,6 +21,7 @@ pub(crate) mod fleet_state;
 pub(crate) mod home;
 mod host_title;
 pub(crate) mod markdown;
+pub(crate) mod media_preview;
 mod memory_poller;
 mod metrics_poller;
 #[cfg(feature = "serve")]

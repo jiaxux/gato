@@ -1883,6 +1883,17 @@ impl HomeView {
             }
         }
 
+        // Handle inline media previewer (full-screen takeover)
+        if let Some(ref mut media) = self.media_preview {
+            match media.handle_key(key) {
+                crate::tui::media_preview::MediaPreviewAction::Continue => return None,
+                crate::tui::media_preview::MediaPreviewAction::Close => {
+                    self.media_preview = None;
+                    return None;
+                }
+            }
+        }
+
         // Handle serve view (full-screen takeover)
         #[cfg(feature = "serve")]
         if let Some(ref mut serve) = self.serve_view {
@@ -3159,6 +3170,7 @@ impl HomeView {
             ActionId::SetWorktreeName => self.open_worktree_name_for_selected(),
             ActionId::AddProject => self.open_add_project_for_selected(),
             ActionId::Diff => self.open_diff_for_selected(),
+            ActionId::MediaPreview => self.open_media_preview_for_selected(),
             ActionId::Serve => self.open_serve(),
             ActionId::Settings => self.open_settings(),
             ActionId::Profiles => self.show_profile_picker(),
@@ -3878,6 +3890,31 @@ impl HomeView {
                 ));
             }
         }
+    }
+
+    /// Open the inline image/PDF/video previewer for the selected session's
+    /// workspace, pinning any media paths recently visible in the chat output.
+    fn open_media_preview_for_selected(&mut self) {
+        let Some(id) = self.selected_session.clone() else {
+            self.info_dialog = Some(InfoDialog::new(
+                "No Session Selected",
+                "Select a session to preview media files from its workspace.",
+            ));
+            return;
+        };
+        let Some(inst) = self.get_instance(&id) else {
+            return;
+        };
+        let workspace_root = std::path::PathBuf::from(&inst.project_path);
+        let title = inst.title.clone();
+        let chat_snapshot = self.preview_cache.content.clone();
+        self.media_preview = Some(crate::tui::media_preview::MediaPreviewView::new(
+            workspace_root,
+            title,
+            chat_snapshot,
+            self.kitty_icons_enabled,
+            self.preview_wake.clone(),
+        ));
     }
 
     /// "Auto-name now": run the agent one-shot title generator for the
