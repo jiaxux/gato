@@ -5309,7 +5309,7 @@ impl HomeView {
     }
 
     pub(in crate::tui) fn is_media_animating(&self) -> bool {
-        self.is_sidebar_sliding()
+        self.sidebar_anim.is_some()
             || self
                 .media_preview
                 .as_ref()

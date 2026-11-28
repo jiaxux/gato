@@ -21447,11 +21447,17 @@ mod cards_and_animation_tests {
             mid_w
         );
 
-        // Past duration: tick_media_animation returns true once for final
-        // settled draw, clears sidebar_anim, and then goes completely idle.
+        // Past duration: is_media_animating stays true while sidebar_anim is
+        // still pending settle (so app.rs does not drop to 120ms idle before
+        // the final frame paints Kitty icons), then tick_media_animation
+        // returns true once, clears sidebar_anim, and both flip false.
         if let Some(ref mut anim) = env.view.sidebar_anim {
             anim.started_at = Instant::now() - Duration::from_millis(200);
         }
+        assert!(
+            env.view.is_media_animating(),
+            "is_media_animating must remain true until tick_media_animation settles the final frame"
+        );
         assert!(env.view.tick_media_animation());
         assert!(!env.view.is_media_animating());
         assert!(!env.view.tick_media_animation());

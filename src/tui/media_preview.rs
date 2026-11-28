@@ -224,6 +224,11 @@ pub(crate) struct MediaPreviewView {
     /// Starting progress (`0.0..=1.0`) for the current slide segment so
     /// mid-animation reversals (`begin_close` / `cancel_close`) never jump.
     slide_from: f32,
+    /// Whether the final settled frame (`progress >= 1.0`) of the current
+    /// docked slide-open has been painted. Keeps `is_animating()` true past
+    /// `SLIDE_OPEN_DURATION` until `render_docked()` renders the settled frame
+    /// and places the Kitty graphic.
+    slide_open_settled: bool,
 }
 
 impl MediaPreviewView {
@@ -275,6 +280,7 @@ impl MediaPreviewView {
             slide_started: Instant::now(),
             slide_closing: false,
             slide_from: 0.0,
+            slide_open_settled: layout != MediaPreviewLayout::Docked,
         };
         if let Some(path) = initial_path {
             view.focus_path(&path);
@@ -297,10 +303,15 @@ impl MediaPreviewView {
     }
 
     pub(crate) fn set_layout(&mut self, layout: MediaPreviewLayout) {
-        if self.layout != layout && layout == MediaPreviewLayout::Docked {
-            self.slide_started = Instant::now();
-            self.slide_closing = false;
-            self.slide_from = 0.0;
+        if self.layout != layout {
+            if layout == MediaPreviewLayout::Docked {
+                self.slide_started = Instant::now();
+                self.slide_closing = false;
+                self.slide_from = 0.0;
+                self.slide_open_settled = false;
+            } else {
+                self.slide_open_settled = true;
+            }
         }
         self.layout = layout;
     }
@@ -338,6 +349,7 @@ impl MediaPreviewView {
             self.slide_from = self.docked_slide_progress();
             self.slide_closing = false;
             self.slide_started = Instant::now();
+            self.slide_open_settled = false;
         }
     }
 
@@ -369,12 +381,11 @@ impl MediaPreviewView {
         if !self.is_docked() {
             return false;
         }
-        let duration = if self.slide_closing {
-            SLIDE_CLOSE_DURATION
+        if self.slide_closing {
+            self.slide_started.elapsed() < SLIDE_CLOSE_DURATION
         } else {
-            SLIDE_OPEN_DURATION
-        };
-        self.slide_started.elapsed() < duration
+            !self.slide_open_settled || self.slide_started.elapsed() < SLIDE_OPEN_DURATION
+        }
     }
 
     pub(crate) fn is_close_finished(&self) -> bool {
@@ -690,6 +701,9 @@ impl MediaPreviewView {
         self.buttons = ToolbarButtons::default();
 
         self.render_media_pane(frame, area, theme);
+        if !self.slide_closing && self.docked_slide_progress() >= 1.0 {
+            self.slide_open_settled = true;
+        }
     }
 
     fn kind_color(kind: MediaKind, theme: &Theme) -> Color {
@@ -2630,9 +2644,14 @@ mod tests {
             },
         );
         view.loading_key = None;
-        // Fast-forward past open duration so the docked split has settled.
+        // Fast-forward past open duration: `is_animating()` must STAY true
+        // until `render_docked()` paints the final settled frame (`progress == 1.0`)
+        // and places the Kitty graphic, then immediately flip false.
         view.slide_started = Instant::now() - SLIDE_OPEN_DURATION - Duration::from_millis(20);
-        assert!(!view.is_animating());
+        assert!(
+            view.is_animating(),
+            "is_animating must remain true past SLIDE_OPEN_DURATION until settled frame renders"
+        );
 
         let theme = crate::tui::styles::load_theme("kanagawa-wave");
         let backend = TestBackend::new(80, 24);
@@ -2640,6 +2659,10 @@ mod tests {
         terminal
             .draw(|f| view.render_docked(f, Rect::new(20, 0, 60, 24), &theme))
             .unwrap();
+        assert!(
+            !view.is_animating(),
+            "is_animating must flip false once render_docked paints the settled frame"
+        );
         assert!(
             view.current_graphic().is_some(),
             "settled docked split should expose current_graphic"

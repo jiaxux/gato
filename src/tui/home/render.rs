@@ -2599,7 +2599,7 @@ impl HomeView {
         let attention_urgent = in_attention && inst.is_urgent();
         let is_fav = show_favorite && crate::session::is_live_favorite(inst);
 
-        let (status_glyph, mut status_style, unread_resting) = match &self.view_mode {
+        let (status_glyph, mut status_style) = match &self.view_mode {
             ViewMode::Structured => {
                 let idle_age = inst.idle_age();
                 let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
@@ -2653,7 +2653,7 @@ impl HomeView {
                         .fg(theme.error)
                         .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
                 }
-                (glyph, style, unread)
+                (glyph, style)
             }
             ViewMode::Terminal => {
                 let terminal_mode = if inst.is_sandboxed() {
@@ -2690,7 +2690,7 @@ impl HomeView {
                         .fg(theme.error)
                         .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
                 }
-                (glyph, style, false)
+                (glyph, style)
             }
             ViewMode::Tool(tool_name) => {
                 let tool_session = crate::tmux::ToolSession::new(&inst.id, &inst.title, tool_name);
@@ -2700,7 +2700,7 @@ impl HomeView {
                 } else {
                     (ICON_IDLE, theme.dimmed)
                 };
-                (glyph, Style::default().fg(color), false)
+                (glyph, Style::default().fg(color))
             }
         };
         if is_match {
@@ -2762,44 +2762,16 @@ impl HomeView {
             String::new()
         };
 
-        let mut title_style = if archived_or_trashed {
-            Style::default().fg(theme.dimmed)
-        } else if attention_snoozed {
-            Style::default()
-                .fg(theme.dimmed)
-                .add_modifier(Modifier::ITALIC | Modifier::DIM)
-        } else if attention_urgent {
-            Style::default()
-                .fg(theme.error)
-                .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK)
-        } else if inst.status == Status::Error {
-            Style::default().fg(theme.error)
-        } else if matches!(inst.status, Status::Running | Status::Waiting) || unread_resting {
-            let s = Style::default().fg(theme.text);
-            if unread_resting {
-                s.add_modifier(Modifier::BOLD)
-            } else {
-                s
-            }
-        } else {
-            Style::default().fg(theme.secondary_text())
-        };
+        // Mirror `render_item_line`: color the session title directly with the
+        // dialogue status color (running green, waiting amber, unread bold,
+        // error red, idle decay, dimmed stopped/archived) so status is
+        // unmistakable at a glance on both selected and unselected cards.
+        let mut title_style = status_style;
         if is_fav && !archived_or_trashed && !attention_snoozed && !attention_urgent {
             title_style = title_style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
         }
         if is_selected {
-            title_style = selected_row_style(
-                if archived_or_trashed
-                    || attention_snoozed
-                    || attention_urgent
-                    || inst.status == Status::Error
-                {
-                    title_style
-                } else {
-                    title_style.fg(theme.text)
-                },
-                theme,
-            );
+            title_style = selected_row_style(title_style, theme);
         }
         if is_match {
             title_style = title_style.add_modifier(Modifier::BOLD);
@@ -2846,9 +2818,9 @@ impl HomeView {
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
                 if folder.is_empty() || folder == inst.title {
-                    inst.tool.clone()
+                    String::new()
                 } else {
-                    format!("{folder} · {}", inst.tool)
+                    folder.to_string()
                 }
             });
 
@@ -3725,31 +3697,33 @@ impl HomeView {
                 .as_ref()
                 .and_then(|id| self.get_instance(id));
             let title_line = if let Some(inst) = selected_inst {
-                let mode_tag = match &self.view_mode {
-                    ViewMode::Structured => {
-                        if self.live_send.is_some() {
-                            format!("{} · live", inst.tool)
-                        } else {
-                            inst.tool.clone()
-                        }
-                    }
-                    ViewMode::Terminal => "terminal".to_string(),
-                    ViewMode::Tool(name) => name.clone(),
+                let mode_tag: Option<String> = match &self.view_mode {
+                    ViewMode::Structured => self.live_send.as_ref().map(|_| "live".to_string()),
+                    ViewMode::Terminal => Some("terminal".to_string()),
+                    ViewMode::Tool(name) => Some(name.clone()),
                 };
                 let title_style = Style::default().fg(title_color).bold();
-                Line::from(vec![
+                let mut spans = vec![
                     Span::raw(" "),
                     Span::styled(inst.title.clone(), title_style),
-                    Span::styled(" · ", Style::default().fg(theme.chrome_border())),
-                    Span::styled(
-                        format!("{mode_tag} "),
+                ];
+                if let Some(tag) = mode_tag {
+                    spans.push(Span::styled(
+                        " · ",
+                        Style::default().fg(theme.chrome_border()),
+                    ));
+                    spans.push(Span::styled(
+                        format!("{tag} "),
                         Style::default().fg(if self.live_send.is_some() {
                             theme.accent
                         } else {
                             theme.secondary_text()
                         }),
-                    ),
-                ])
+                    ));
+                } else {
+                    spans.push(Span::raw(" "));
+                }
+                Line::from(spans)
             } else {
                 let title = match &self.view_mode {
                     ViewMode::Structured => " gato · ready ".to_string(),
