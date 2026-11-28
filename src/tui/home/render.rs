@@ -1356,6 +1356,34 @@ const LAST_ACTIVITY_RIGHT_MARGIN: usize = 1;
 
 const SELECTED_ROW_CONTRAST_RATIO: f32 = 3.0;
 
+/// Returns `true` when any cell covered by `slot`'s Kitty graphics placement
+/// falls inside the rendered `ContextMenuDialog` rect. Used to keep
+/// non-occluded sidebar icons visible while a small right-click popup is open
+/// without letting occluded PNGs bleed over the menu.
+fn slot_intersects_context_menu(
+    slot: &crate::tui::agent_icons::AgentIconSlot,
+    menu: &crate::tui::dialogs::ContextMenuDialog,
+) -> bool {
+    let (cols, rows) = if slot.icon_id == crate::tui::agent_icons::ICON_GATO_HERO_ID {
+        (
+            crate::tui::agent_icons::KITTY_BRAND_HERO_COLS,
+            crate::tui::agent_icons::KITTY_BRAND_HERO_ROWS,
+        )
+    } else {
+        (crate::tui::agent_icons::KITTY_ICON_COLS as u16, 1)
+    };
+    for dy in 0..rows {
+        let y = slot.y.saturating_add(dy);
+        for dx in 0..cols {
+            let x = slot.x.saturating_add(dx);
+            if !menu.click_is_outside(x, y) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn selected_row_style(style: Style, theme: &Theme) -> Style {
     let Some(fg) = style.fg else {
         return style.fg(theme.text).bold();
@@ -1709,10 +1737,6 @@ impl HomeView {
             memory_target_dialog,
             dialogue_target_dialog,
             dialogue_goal_dialog,
-            // context_menu renders last so its small popup sits on top of
-            // any underlying dialog (e.g. an info dialog opened by a
-            // gated rename/delete attempt).
-            context_menu,
         );
         // The fleet view renders the last published snapshot; it never
         // rebuilds an index or touches git from here.
@@ -1727,8 +1751,18 @@ impl HomeView {
             modal_open = true;
             dialog.render(frame, area, theme, dialogue);
         }
+        // context_menu renders last so its small popup sits on top of any
+        // underlying dialog (e.g. an info dialog opened by a gated
+        // rename/delete attempt), without setting `modal_open = true` so
+        // non-occluded Kitty sidebar icons stay visible while the menu is open.
+        if let Some(menu) = &mut self.context_menu {
+            menu.render(frame, area, theme);
+        }
         if modal_open {
             self.agent_icon_slots.clear();
+        } else if let Some(menu) = &self.context_menu {
+            self.agent_icon_slots
+                .retain(|slot| !slot_intersects_context_menu(slot, menu));
         }
     }
 
@@ -2379,27 +2413,40 @@ impl HomeView {
         is_selected: bool,
         is_hovered: bool,
     ) -> Option<crate::tui::agent_icons::AgentIconSlot> {
-        if !self.kitty_icons_enabled || self.view_mode != ViewMode::Structured {
+        if !self.kitty_icons_enabled || line.spans.is_empty() {
             return None;
         }
-        let Item::Session { id, .. } = item else {
-            return None;
-        };
-        let inst = self.get_instance(id)?;
-        let icon_id = crate::tui::agent_icons::icon_id_for_tool(&inst.tool)?;
-        if line.spans.is_empty() {
-            return None;
-        }
-        // In 2-line session cards, span[0] is the indent and span[1] is the
-        // 3-cell logo placeholder (`"   "`), while compact shelf rows put the
-        // status glyph in span[1] and the placeholder in span[2]. Match the
-        // placeholder span directly so both layouts place the logo cleanly.
-        let prefix_cols = if line.spans.get(1).is_some_and(|s| s.content == "   ") {
-            line.spans[0].width() as u16
-        } else if line.spans.get(2).is_some_and(|s| s.content == "   ") {
-            (line.spans[0].width() + line.spans[1].width()) as u16
-        } else {
-            return None;
+        let (icon_id, prefix_cols) = match item {
+            Item::Session { id, .. } => {
+                if self.view_mode != ViewMode::Structured {
+                    return None;
+                }
+                let inst = self.get_instance(id)?;
+                let icon_id = crate::tui::agent_icons::icon_id_for_tool(&inst.tool)?;
+                // In 2-line session cards, span[0] is the indent and span[1] is the
+                // 3-cell logo placeholder (`"   "`), while compact shelf rows put the
+                // status glyph in span[1] and the placeholder in span[2]. Match the
+                // placeholder span directly so both layouts place the logo cleanly.
+                let cols = if line.spans.get(1).is_some_and(|s| s.content == "   ") {
+                    line.spans[0].width() as u16
+                } else if line.spans.get(2).is_some_and(|s| s.content == "   ") {
+                    (line.spans[0].width() + line.spans[1].width()) as u16
+                } else {
+                    return None;
+                };
+                (icon_id, cols)
+            }
+            Item::Group { path, .. } => {
+                let icon_id = crate::tui::agent_icons::icon_id_for_section_path(path)?;
+                // Section headers put indent in span[0], chevron in span[1], `" "` in
+                // span[2], and the 3-cell Kitty icon placeholder (`"   "`) in span[3].
+                if !line.spans.get(3).is_some_and(|s| s.content == "   ") {
+                    return None;
+                }
+                let cols =
+                    (line.spans[0].width() + line.spans[1].width() + line.spans[2].width()) as u16;
+                (icon_id, cols)
+            }
         };
         let x = region.x.saturating_add(prefix_cols);
         let y = region.y.saturating_add(row_offset as u16);
@@ -2547,7 +2594,11 @@ impl HomeView {
             group_spans.push(Span::raw(indent));
             group_spans.push(Span::styled(icon, chevron_style));
             group_spans.push(Span::raw(" "));
-            if let Some(glyph) = section_glyph {
+            if self.kitty_icons_enabled
+                && crate::tui::agent_icons::icon_id_for_section_path(path).is_some()
+            {
+                group_spans.push(Span::raw("   "));
+            } else if let Some(glyph) = section_glyph {
                 group_spans.push(Span::styled(glyph, chevron_style));
                 group_spans.push(Span::raw(" "));
             }

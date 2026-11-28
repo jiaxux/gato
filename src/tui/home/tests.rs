@@ -22124,4 +22124,169 @@ mod cards_and_animation_tests {
             );
         }
     }
+
+    #[test]
+    #[serial]
+    fn section_headers_emit_kitty_slots_when_enabled_and_fallback_when_disabled() {
+        use crate::tui::agent_icons::{ICON_ARCHIVE_ID, ICON_INACTIVE_ID, ICON_TRASH_ID};
+
+        let mut env = create_test_env_with_sessions(4);
+        let id_inactive = env.view.instance_at(1).id.clone();
+        let id_archived = env.view.instance_at(2).id.clone();
+        let id_trashed = env.view.instance_at(3).id.clone();
+
+        env.view.mutate_instance(&id_inactive, |inst| inst.buffer());
+        env.view
+            .mutate_instance(&id_archived, |inst| inst.archive());
+        env.view.mutate_instance(&id_trashed, |inst| inst.trash());
+        env.view.flat_items = env.view.build_flat_items();
+
+        // With Kitty enabled: Inactive (main list) + Archived & Trash (pinned
+        // bottom shelf) emit their dedicated Kitty PNG AgentIconSlot IDs at
+        // the exact `"   "` placeholder column (x = inner.x + 2, right after
+        // the chevron + space) and omit the plain Unicode fallback glyphs.
+        env.view.set_kitty_icons_enabled(true);
+        let buf_kitty = render_buf(&mut env.view, 120, 40);
+        let inner_x = env.view.list_inner_area.x;
+        let slots = env.view.agent_icon_slots();
+
+        for (label, expected_id) in [
+            ("Inactive", ICON_INACTIVE_ID),
+            ("Archived", ICON_ARCHIVE_ID),
+            ("Trash", ICON_TRASH_ID),
+        ] {
+            let slot = slots
+                .iter()
+                .find(|s| s.icon_id == expected_id)
+                .unwrap_or_else(|| {
+                    panic!("{label} header should emit Kitty slot {expected_id:#x}, got {slots:?}")
+                });
+            assert_eq!(
+                slot.x,
+                inner_x + 2,
+                "{label} Kitty icon should sit right after `<chevron> `"
+            );
+            // The 3 placeholder cells at slot.x..slot.x+3 must be blank spaces.
+            for dx in 0..3u16 {
+                assert_eq!(
+                    buf_kitty[(slot.x + dx, slot.y)].symbol(),
+                    " ",
+                    "{label} Kitty placeholder cell +{dx} must be blank"
+                );
+            }
+        }
+
+        // While sidebar is sliding, section Kitty icons are suppressed too.
+        env.view.toggle_sidebar_collapsed();
+        let _ = render_buf(&mut env.view, 120, 40);
+        assert!(
+            env.view.agent_icon_slots().is_empty(),
+            "section Kitty icons must be skipped while sidebar is sliding"
+        );
+        env.view.sidebar_anim = None;
+        env.view.sidebar_collapsed = false;
+
+        // With Kitty disabled: zero slots emitted and Unicode fallback glyphs
+        // render cleanly on the section header rows.
+        env.view.set_kitty_icons_enabled(false);
+        let buf_fallback = render_buf(&mut env.view, 120, 40);
+        assert!(env.view.agent_icon_slots().is_empty());
+        let mut screen = String::new();
+        for y in 0..buf_fallback.area.height {
+            for x in 0..buf_fallback.area.width {
+                screen.push_str(buf_fallback[(x, y)].symbol());
+            }
+        }
+        assert!(
+            screen.contains(super::super::ICON_INACTIVE_SECTION),
+            "Inactive Unicode fallback glyph must render when Kitty is disabled"
+        );
+        assert!(
+            screen.contains(super::super::ICON_ARCHIVED_SECTION),
+            "Archived Unicode fallback glyph must render when Kitty is disabled"
+        );
+        assert!(
+            screen.contains(super::super::ICON_TRASH_SECTION),
+            "Trash Unicode fallback glyph must render when Kitty is disabled"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn context_menu_preserves_non_overlapping_kitty_icons_and_drops_occluded_ones() {
+        use crate::tui::agent_icons::KITTY_ICON_COLS;
+
+        let mut env = create_test_env_with_sessions(10);
+        env.view.set_kitty_icons_enabled(true);
+        let _ = render_buf(&mut env.view, 120, 40);
+
+        let inner = env.view.list_inner_area;
+        let baseline = env.view.agent_icon_slots().to_vec();
+        assert_eq!(
+            baseline.len(),
+            10,
+            "10 visible sessions should emit 10 Kitty logo slots"
+        );
+
+        // 1) Right-click on session 0's title (to the right of the icon column):
+        // the popup sits at x = inner.x + 8 so none of the sidebar icons at
+        // x = inner.x..inner.x + 2 intersect it — every icon stays visible.
+        env.view.handle_right_click(inner.x + 8, inner.y);
+        assert!(env.view.context_menu.is_some());
+        let _ = render_buf(&mut env.view, 120, 40);
+        assert_eq!(
+            env.view.agent_icon_slots().len(),
+            baseline.len(),
+            "right-clicking a session title must not wipe non-overlapping Kitty icons"
+        );
+
+        // 2) Right-click directly on session 0's icon column (inner.x, inner.y):
+        // icons covered by the popup are excluded so they cannot bleed over the
+        // menu, while icons below the popup remain visible.
+        env.view.context_menu = None;
+        env.view.handle_right_click(inner.x, inner.y);
+        assert!(env.view.context_menu.is_some());
+        let _ = render_buf(&mut env.view, 120, 40);
+        let menu_rect = env
+            .view
+            .context_menu
+            .as_ref()
+            .expect("context_menu open")
+            .last_area_for_test();
+        let retained = env.view.agent_icon_slots().to_vec();
+        assert!(
+            !retained.is_empty(),
+            "icons outside the context menu rect must stay visible"
+        );
+        assert!(
+            retained.len() < baseline.len(),
+            "icons occluded by the context menu rect must be excluded"
+        );
+        for slot in &baseline {
+            let slot_rect = ratatui::layout::Rect {
+                x: slot.x,
+                y: slot.y,
+                width: KITTY_ICON_COLS as u16,
+                height: 1,
+            };
+            let expected_kept = !slot_rect.intersects(menu_rect);
+            let is_kept = retained
+                .iter()
+                .any(|s| s.x == slot.x && s.y == slot.y && s.icon_id == slot.icon_id);
+            assert_eq!(
+                is_kept, expected_kept,
+                "slot ({}, {}) retention mismatch against menu rect {:?}",
+                slot.x, slot.y, menu_rect
+            );
+        }
+
+        // 3) Full modal dialogs still clear all Kitty icon slots.
+        env.view.context_menu = None;
+        env.view.show_help = true;
+        let _ = render_buf(&mut env.view, 120, 40);
+        assert!(
+            env.view.agent_icon_slots().is_empty(),
+            "full modal dialogs must still clear all Kitty icon slots"
+        );
+    }
 }

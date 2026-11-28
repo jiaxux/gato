@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// Dedicated high Kitty image ID range so sidebar icons never collide with
 /// other graphics clients (e.g. yazi previews).
 const ICON_ID_BASE: u32 = 0x00A0_E001;
-const ICON_COUNT: u32 = 11;
+const ICON_COUNT: u32 = 14;
 /// Dedicated Kitty image ID for full-pane inline media previews.
 const MEDIA_IMAGE_ID: u32 = 0x00A0_E100;
 
@@ -33,6 +33,12 @@ pub(crate) const ICON_GATO_ID: u32 = 0x00A0_E00A;
 /// Dedicated Kitty image ID for the 384x168 Kanagawa Great-Wave × Wizard Rico hero banner (`c=44, r=10`).
 #[allow(dead_code)]
 pub(crate) const ICON_GATO_HERO_ID: u32 = 0x00A0_E00B;
+/// Dedicated Kitty image ID for the 48x48 Kanagawa Archive box section icon (`c=2, r=1`).
+pub(crate) const ICON_ARCHIVE_ID: u32 = 0x00A0_E00C;
+/// Dedicated Kitty image ID for the 48x48 Kanagawa Trash bin section icon (`c=2, r=1`).
+pub(crate) const ICON_TRASH_ID: u32 = 0x00A0_E00D;
+/// Dedicated Kitty image ID for the 48x48 Kanagawa Inactive crescent-moon section icon (`c=2, r=1`).
+pub(crate) const ICON_INACTIVE_ID: u32 = 0x00A0_E00E;
 
 /// Environment variables checked in priority order to force Kitty graphics on/off.
 const KITTY_ICONS_ENV_KEYS: [&str; 3] =
@@ -760,6 +766,130 @@ bk/wX7kvjM0WqsNmEYUf//J+fyaFetsG0OSGy8lsZ9oddpQCdTqdDrtP5r9SvzaMzY7FP/sAUEAI3/Pl
 W6GV/G7ksBydK19cB70zQpjksAfCrKz3ShJsG19933eD38uw8ofB6aBi8B8EdBlwC4yPT/AZGOsht6cJeHAAAAAElF\
 TkSuQmCC";
 
+/// Pre-encoded 48x48 transparent Kanagawa Archive box icon (`c=2, r=1`).
+const ICON_ARCHIVE_PNG_B64: &str = "\
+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";
+
+/// Pre-encoded 48x48 transparent Kanagawa Trash bin icon (`c=2, r=1`).
+const ICON_TRASH_PNG_B64: &str = "\
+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";
+
+/// Pre-encoded 48x48 transparent Kanagawa Inactive crescent-moon badge (`c=2, r=1`).
+const ICON_INACTIVE_PNG_B64: &str = "\
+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\
+/7j+UNf/AIGrAncOIcwPAAAAAElFTkSuQmCC";
+
 /// Return the Kitty image ID for the compact Gato brand crest (`c=2, r=1`).
 #[allow(dead_code)]
 pub(crate) fn icon_id_for_brand() -> u32 {
@@ -788,6 +918,21 @@ pub(crate) fn icon_id_for_tool(tool: &str) -> Option<u32> {
     }
 }
 
+/// Return the Kitty image ID for a synthetic sidebar section header
+/// (`Archived`, `Trash`, or `Inactive`) if we ship an embedded PNG icon for it.
+#[allow(dead_code)]
+pub(crate) fn icon_id_for_section_path(path: &str) -> Option<u32> {
+    if crate::session::is_archived_section_path(path) {
+        Some(ICON_ARCHIVE_ID)
+    } else if crate::session::is_trash_section_path(path) {
+        Some(ICON_TRASH_ID)
+    } else if crate::session::is_inactive_section_path(path) {
+        Some(ICON_INACTIVE_ID)
+    } else {
+        None
+    }
+}
+
 fn slot_cell_size(icon_id: u32) -> (u16, u16) {
     if icon_id == ICON_GATO_HERO_ID {
         (KITTY_BRAND_HERO_COLS, KITTY_BRAND_HERO_ROWS)
@@ -809,6 +954,9 @@ fn png_b64_for_id(id: u32) -> Option<&'static str> {
         ICON_QWEN_ID => Some(ICON_QWEN_PNG_B64),
         ICON_GATO_ID => Some(ICON_GATO_PNG_B64),
         ICON_GATO_HERO_ID => Some(ICON_GATO_HERO_PNG_B64),
+        ICON_ARCHIVE_ID => Some(ICON_ARCHIVE_PNG_B64),
+        ICON_TRASH_ID => Some(ICON_TRASH_PNG_B64),
+        ICON_INACTIVE_ID => Some(ICON_INACTIVE_PNG_B64),
         _ => None,
     }
 }
@@ -1622,6 +1770,34 @@ mod tests {
                 Some(expected_dims)
             );
         }
+
+        for (path, expected_id) in [
+            (crate::session::ARCHIVED_SECTION_PATH, ICON_ARCHIVE_ID),
+            (crate::session::TRASH_SECTION_PATH, ICON_TRASH_ID),
+            (crate::session::INACTIVE_SECTION_PATH, ICON_INACTIVE_ID),
+        ] {
+            let id = icon_id_for_section_path(path).expect("section path should have icon id");
+            assert_eq!(id, expected_id);
+            assert!(
+                id >= ICON_ID_BASE && id < ICON_ID_BASE + ICON_COUNT,
+                "section icon id must fall within cleanup_on_exit ICON_COUNT range"
+            );
+            let b64 = png_b64_for_id(id).expect("section icon id should have PNG data");
+            assert!(
+                b64.starts_with("iVBORw0KGgo"),
+                "section icon must be valid PNG base64"
+            );
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("section icon base64 should decode");
+            assert_eq!(
+                crate::tui::media_preview::parse_png_dimensions(&bytes),
+                Some((48, 48)),
+                "section icon must be 48x48"
+            );
+            assert_eq!(slot_cell_size(id), (KITTY_ICON_COLS as u16, 1));
+        }
+        assert_eq!(icon_id_for_section_path("work/backend"), None);
     }
 
     fn test_renderer() -> KittyIconRenderer {
