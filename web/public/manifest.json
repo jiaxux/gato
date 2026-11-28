@@ -1,7 +1,7 @@
 {
-  "name": "Agent of Empires",
-  "short_name": "AoE",
-  "description": "AI agent session manager",
+  "name": "Armada",
+  "short_name": "Armada",
+  "description": "Command center for parallel AI coding agents",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0f172a",

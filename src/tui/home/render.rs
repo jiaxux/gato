@@ -988,11 +988,15 @@ impl HomeView {
             return;
         }
 
-        // Inline media previewer takes over the whole screen
-        if let Some(ref mut media) = self.media_preview {
+        // Inline media previewer takes over the whole screen only in Full mode;
+        // Docked mode renders side-by-side beside the live chat in render_preview.
+        if self.media_preview.as_ref().is_some_and(|m| m.is_full()) {
             self.divider_col = None;
             self.main_area_width = 0;
-            media.render(frame, area, theme);
+            self.chat_media_chips.clear();
+            if let Some(ref mut media) = self.media_preview {
+                media.render(frame, area, theme);
+            }
             return;
         }
 
@@ -1323,7 +1327,7 @@ impl HomeView {
         let profile = self.active_profile_display();
         let title = match &self.view_mode {
             ViewMode::Structured => {
-                compose_list_title("aoe", profile, self.group_by, self.sort_order)
+                compose_list_title("armada", profile, self.group_by, self.sort_order)
             }
             ViewMode::Terminal => {
                 compose_list_title("Terminals", profile, self.group_by, self.sort_order)
@@ -2869,7 +2873,149 @@ impl HomeView {
         self.active_preview_cache().captured_lines
     }
 
+    /// Re-scan the currently visible chat text for existing image/PDF/video
+    /// paths only when the selected session or captured content actually
+    /// changed (O(1) hash check on unchanged frames so live-send stays fast).
+    fn refresh_chat_media_paths(&mut self) {
+        use std::hash::{Hash, Hasher};
+
+        let Some(session_id) = self.selected_session.clone() else {
+            self.chat_media_cache_key = None;
+            self.chat_media_paths.clear();
+            return;
+        };
+        let Some(project_path) = self
+            .get_instance(&session_id)
+            .map(|inst| inst.project_path.clone())
+        else {
+            self.chat_media_cache_key = None;
+            self.chat_media_paths.clear();
+            return;
+        };
+
+        let content_hash = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            self.preview_cache.content.hash(&mut hasher);
+            hasher.finish()
+        };
+        if self
+            .chat_media_cache_key
+            .as_ref()
+            .is_some_and(|(id, h)| id == &session_id && *h == content_hash)
+        {
+            return;
+        }
+
+        let plain = self.preview_plain_text();
+        let root = std::path::Path::new(&project_path);
+        let mut paths = crate::tui::media_preview::extract_media_paths_from_text(&plain, root);
+        paths.truncate(6);
+        self.chat_media_cache_key = Some((session_id, content_hash));
+        self.chat_media_paths = paths;
+    }
+
+    pub(super) fn preview_plain_text(&self) -> String {
+        if let Some(parsed) = self.preview_cache.parsed_text.as_ref() {
+            let mut out = String::new();
+            for line in &parsed.lines {
+                for span in &line.spans {
+                    out.push_str(span.content.as_ref());
+                }
+                out.push('\n');
+            }
+            out
+        } else {
+            self.preview_cache.content.clone()
+        }
+    }
+
+    /// Render the compact 1-line clickable media bar at the bottom of the chat
+    /// preview pane whenever the agent's output mentions existing image, PDF,
+    /// or video files. Clicking any chip opens it right beside the chat.
+    fn render_chat_media_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        if area.width < 12 || area.height == 0 || self.chat_media_paths.is_empty() {
+            return;
+        }
+        let active_docked_path = self
+            .media_preview
+            .as_ref()
+            .filter(|m| m.is_docked())
+            .and_then(|m| m.selected_path())
+            .map(std::path::Path::to_path_buf);
+
+        let browse_label = " Browse ";
+        let browse_w = unicode_width::UnicodeWidthStr::width(browse_label) as u16;
+        let max_chips_x = area.right().saturating_sub(browse_w + 1);
+
+        let mut x = area.x;
+        let y = area.y;
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let prefix = "📎 ";
+        let prefix_w = unicode_width::UnicodeWidthStr::width(prefix) as u16;
+        if x + prefix_w < max_chips_x {
+            spans.push(Span::styled(prefix, Style::default().fg(theme.accent)));
+            x += prefix_w;
+        }
+
+        for path in &self.chat_media_paths {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let short = truncate_to_width(&name, 22);
+            let label = format!(" {short} ");
+            let w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+            if x + w > max_chips_x {
+                break;
+            }
+            let is_active = active_docked_path.as_deref() == Some(path.as_path());
+            let style = if is_active {
+                Style::default()
+                    .fg(theme.background)
+                    .bg(theme.accent)
+                    .bold()
+            } else {
+                Style::default().fg(theme.text).bg(theme.session_selection)
+            };
+            self.chat_media_chips
+                .push((Rect::new(x, y, w, 1), Some(path.clone())));
+            spans.push(Span::styled(label, style));
+            x += w;
+            if x < max_chips_x {
+                spans.push(Span::raw(" "));
+                x += 1;
+            }
+        }
+
+        if x + browse_w <= area.right() {
+            let pad = area.right() - x - browse_w;
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad as usize)));
+                x += pad;
+            }
+            self.chat_media_chips
+                .push((Rect::new(x, y, browse_w, 1), None));
+            spans.push(Span::styled(
+                browse_label,
+                Style::default()
+                    .fg(theme.dimmed)
+                    .bg(theme.session_selection),
+            ));
+        }
+
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: PaneLayout) {
+        self.chat_media_chips.clear();
+        // Auto-close a docked media split when the user switches to a different
+        // session so Session A's PDF never lingers beside Session B's chat.
+        if self.media_preview.as_ref().is_some_and(|m| {
+            m.is_docked() && self.selected_session.as_deref() != Some(m.session_id())
+        }) {
+            self.media_preview = None;
+        }
+
         if self.system_health_open {
             self.preview_outer_area = area;
             self.preview_area = area;
@@ -2885,6 +3031,38 @@ impl HomeView {
             );
             return;
         }
+
+        // Side-by-side docked media preview: render the live chat on the left
+        // (55%) and the interactive Kitty media preview on the right (45%),
+        // falling back to a vertical split on narrow terminals.
+        let area = if self.media_preview.as_ref().is_some_and(|m| m.is_docked()) {
+            if area.width >= 68 {
+                let split = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                    .split(area);
+                if let Some(ref mut media) = self.media_preview {
+                    media.render_docked(frame, split[1], theme);
+                }
+                split[0]
+            } else if area.height >= 16 {
+                let split = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .split(area);
+                if let Some(ref mut media) = self.media_preview {
+                    media.render_docked(frame, split[1], theme);
+                }
+                split[0]
+            } else {
+                if let Some(ref mut media) = self.media_preview {
+                    media.render_docked(frame, area, theme);
+                }
+                return;
+            }
+        } else {
+            area
+        };
         let compact = area.width < responsive::STACKED_BREAKPOINT;
         let list_focused = layout != PaneLayout::Collapsed && self.live_send.is_none();
         let preview_focus_color = theme.accent;
@@ -3260,22 +3438,25 @@ impl HomeView {
                     // (or claims the full `inner` when the header is hidden /
                     // compact), so `output.height` is the exact visible body. No
                     // second banner subtraction here, no parallel split to drift.
-                    let pane_area = self
+                    let pre_chat_inner = if !self.chat_media_paths.is_empty() && inner.height >= 5 {
+                        Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
+                    } else {
+                        inner
+                    };
+                    let pre_pane_area = self
                         .selected_session
                         .as_ref()
                         .and_then(|id| self.get_instance(id))
                         .map(|inst| {
                             preview::PreviewLayout::compute(
-                                inner,
+                                pre_chat_inner,
                                 compact,
                                 self.show_preview_info,
                                 preview::agent_info_height(inst),
                             )
                             .output
                         })
-                        .unwrap_or(inner);
-                    self.preview_pane_area = pane_area;
-                    self.preview_visible_rows = pane_area.height as usize;
+                        .unwrap_or(pre_chat_inner);
                     // Refresh the raw `content` cache, then ensure the
                     // parsed `Text<'static>` cache reflects it. Doing
                     // the parse here (under `&mut self.preview_cache`)
@@ -3283,11 +3464,38 @@ impl HomeView {
                     // `parsed_text` and on `self.get_instance` can
                     // coexist in the actual render call.
                     let cap_start = Instant::now();
-                    self.refresh_preview_cache_if_needed(pane_area.width, pane_area.height);
+                    self.refresh_preview_cache_if_needed(pre_pane_area.width, pre_pane_area.height);
                     self.preview_timings.capture = cap_start.elapsed();
                     let parse_start = Instant::now();
                     self.preview_cache.ensure_parsed();
                     self.preview_timings.parse = parse_start.elapsed();
+                    self.refresh_chat_media_paths();
+
+                    let (chat_inner, media_bar_rect) =
+                        if !self.chat_media_paths.is_empty() && inner.height >= 5 {
+                            (
+                                Rect::new(inner.x, inner.y, inner.width, inner.height - 1),
+                                Some(Rect::new(inner.x, inner.bottom() - 1, inner.width, 1)),
+                            )
+                        } else {
+                            (inner, None)
+                        };
+                    let pane_area = self
+                        .selected_session
+                        .as_ref()
+                        .and_then(|id| self.get_instance(id))
+                        .map(|inst| {
+                            preview::PreviewLayout::compute(
+                                chat_inner,
+                                compact,
+                                self.show_preview_info,
+                                preview::agent_info_height(inst),
+                            )
+                            .output
+                        })
+                        .unwrap_or(chat_inner);
+                    self.preview_pane_area = pane_area;
+                    self.preview_visible_rows = pane_area.height as usize;
                     let total_lines = self
                         .preview_cache
                         .parsed_text
@@ -3299,7 +3507,7 @@ impl HomeView {
                         if let Some(inst) = self.get_instance(id) {
                             Preview::render_with_cache(
                                 frame,
-                                inner,
+                                chat_inner,
                                 inst,
                                 CachedPreview::from_text(self.preview_cache.parsed_text.as_ref()),
                                 self.preview_scroll_offset,
@@ -3313,7 +3521,10 @@ impl HomeView {
                         let hint = Paragraph::new("Select a session to preview")
                             .style(Style::default().fg(theme.dimmed))
                             .alignment(Alignment::Center);
-                        frame.render_widget(hint, inner);
+                        frame.render_widget(hint, chat_inner);
+                    }
+                    if let Some(bar_rect) = media_bar_rect {
+                        self.render_chat_media_bar(frame, bar_rect, theme);
                     }
                 }
             }

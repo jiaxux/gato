@@ -45,12 +45,13 @@ use super::worktree::WorktreeCommands;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]
-#[command(name = "aoe")]
-#[command(about = "Terminal session manager for AI coding agents")]
+#[command(name = "armada")]
+#[command(about = "Armada — Terminal command center for parallel AI coding agents")]
 #[command(version = VERSION)]
 #[command(
-    long_about = "Agent of Empires (aoe) is a terminal session manager that uses tmux to help \
-    you manage and monitor AI coding agents like Claude Code and OpenCode.\n\n\
+    long_about = "Armada (formerly Agent of Empires / aoe) is a terminal command center that uses \
+    tmux to run, monitor, and preview parallel AI coding agents like Claude Code, Antigravity, \
+    Codex, Gemini, and OpenCode.\n\n\
     Run without arguments to launch the TUI dashboard."
 )]
 pub struct Cli {

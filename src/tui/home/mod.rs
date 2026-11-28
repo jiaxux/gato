@@ -218,7 +218,7 @@ impl PreviewTextView {
 
     /// Absolute parsed-text index of the line painted on screen row
     /// `row`, clamped into the pane and the scrollback.
-    fn abs_line_at_row(self, row: u16) -> usize {
+    pub(super) fn abs_line_at_row(self, row: u16) -> usize {
         let pane = self.pane;
         let max_y = pane.bottom().saturating_sub(1);
         let cy = row.clamp(pane.y, max_y);
@@ -1204,6 +1204,15 @@ pub struct HomeView {
     // Diff view
     pub(super) diff_view: Option<DiffView>,
     pub(super) media_preview: Option<super::media_preview::MediaPreviewView>,
+    /// Cache key `(session_id, content_hash)` for media paths detected in the
+    /// currently previewed chat so we never re-scan or `stat()` unchanged output.
+    pub(super) chat_media_cache_key: Option<(String, u64)>,
+    /// Up to 6 most recently mentioned existing image/PDF/video files in the
+    /// currently previewed chat, shown in the 1-line clickable media bar.
+    pub(super) chat_media_paths: Vec<std::path::PathBuf>,
+    /// Clickable rects painted in the chat media bar (`Some(path)` = open file
+    /// in docked split, `None` = open full media browser).
+    pub(super) chat_media_chips: Vec<(Rect, Option<std::path::PathBuf>)>,
 
     // Resizable list column width (percentage-like units)
     pub(super) list_width: u16,
@@ -2657,6 +2666,9 @@ impl HomeView {
             settings_close_confirm: false,
             diff_view: None,
             media_preview: None,
+            chat_media_cache_key: None,
+            chat_media_paths: Vec::new(),
+            chat_media_chips: Vec::new(),
             list_width: user_config
                 .as_ref()
                 .and_then(|c| c.app_state.home_list_width)
@@ -5251,20 +5263,104 @@ impl HomeView {
     pub(in crate::tui) fn media_preview_graphic(
         &self,
     ) -> Option<&crate::tui::agent_icons::MediaGraphic> {
-        self.media_preview
-            .as_ref()
-            .and_then(super::media_preview::MediaPreviewView::current_graphic)
+        let media = self.media_preview.as_ref()?;
+        // Never float a docked Kitty graphic on top of a modal dialog.
+        if media.is_docked() && self.has_non_live_send_overlay() {
+            return None;
+        }
+        media.current_graphic()
     }
 
     pub(in crate::tui) fn handle_media_preview_mouse(
         &mut self,
         mouse: crossterm::event::MouseEvent,
     ) -> bool {
-        let Some(ref mut media) = self.media_preview else {
-            return false;
+        if let Some(ref mut media) = self.media_preview {
+            match media.handle_mouse(mouse) {
+                super::media_preview::MediaPreviewMouseResult::Close => {
+                    self.media_preview = None;
+                    return true;
+                }
+                super::media_preview::MediaPreviewMouseResult::Consumed => {
+                    return true;
+                }
+                super::media_preview::MediaPreviewMouseResult::Ignored => {}
+            }
+        }
+
+        // Clickable media bar chips and clickable media paths directly in the
+        // chat preview (works in both passive preview and live-send).
+        if matches!(
+            mouse.kind,
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+        ) && !self.has_non_live_send_overlay()
+        {
+            let col = mouse.column;
+            let row = mouse.row;
+            if let Some(target) = self.chat_media_chips.iter().find_map(|(rect, target)| {
+                (col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom())
+                    .then(|| target.clone())
+            }) {
+                let _ = self.clear_preview_selection();
+                match target {
+                    Some(path) => self.open_docked_media_for_selected(Some(path)),
+                    None => self.open_media_preview_for_selected(),
+                }
+                return true;
+            }
+
+            if !mouse
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::SHIFT)
+            {
+                if let Some(path) = self.media_path_at_preview_cell(col, row) {
+                    let _ = self.clear_preview_selection();
+                    self.open_docked_media_for_selected(Some(path));
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Resolve a clicked `(col, row)` inside the chat preview pane to an
+    /// existing image/PDF/video path if the user clicked on a media file path
+    /// mentioned in the chat output.
+    pub(super) fn media_path_at_preview_cell(
+        &self,
+        col: u16,
+        row: u16,
+    ) -> Option<std::path::PathBuf> {
+        let view = self.preview_text_view;
+        if !view.contains(col, row) {
+            return None;
+        }
+        let inst = self
+            .selected_session
+            .as_ref()
+            .and_then(|id| self.get_instance(id))?;
+        let root = std::path::Path::new(&inst.project_path);
+        let line_idx = view.abs_line_at_row(row);
+        let col_off = col.saturating_sub(view.pane.x) as usize;
+
+        #[cfg(feature = "serve")]
+        let structured_lines = self
+            .structured_preview
+            .as_ref()
+            .filter(|v| v.session_id() == inst.id)
+            .map(|v| v.selection_text(view.pane.width));
+        #[cfg(feature = "serve")]
+        let lines = match structured_lines.as_ref() {
+            Some(text) => text,
+            None => self.active_preview_cache().parsed_text.as_ref()?,
         };
-        media.handle_mouse(mouse);
-        true
+        #[cfg(not(feature = "serve"))]
+        let lines = self.active_preview_cache().parsed_text.as_ref()?;
+
+        let line = lines.lines.get(line_idx)?;
+        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        super::media_preview::extract_media_path_at_col(&plain, col_off, root)
     }
 
     pub(in crate::tui) fn has_non_live_send_overlay(&self) -> bool {
@@ -5313,7 +5409,7 @@ impl HomeView {
             || serve_open
             || self.settings_view.is_some()
             || self.diff_view.is_some()
-            || self.media_preview.is_some()
+            || self.media_preview.as_ref().is_some_and(|m| m.is_full())
     }
 
     /// True when live-send owns the keyboard: live mode is active and no
@@ -5387,7 +5483,7 @@ impl HomeView {
             || serve_open
             || self.settings_view.is_some()
             || self.diff_view.is_some()
-            || self.media_preview.is_some()
+            || self.media_preview.as_ref().is_some_and(|m| m.is_full())
     }
 
     /// Whether the paste-burst detector should fire for incoming key events.

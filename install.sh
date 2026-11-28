@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Agent of Empires (aoe) from this checkout and install it.
+# Build Armada (armada, with `aoe` compatibility symlink) from this checkout and install it.
 #
 #   ./install.sh                         build and install to ~/.local/bin
 #   INSTALL_DIR=~/bin ./install.sh       install somewhere else
@@ -24,19 +24,33 @@ case "${1:-}" in
   *) die "unknown option: $1 (try ./install.sh --help)" ;;
 esac
 
-# Mirrors get_app_dir_path() in src/session/mod.rs for release builds.
+# Mirrors get_app_dir_path() in src/session/mod.rs for release builds:
+# prefers existing Armada dirs, falls back seamlessly to existing legacy
+# Agent of Empires dirs, and defaults to Armada on fresh installs.
 app_dir() {
-  local xdg="${XDG_CONFIG_HOME:-$HOME/.config}/agent-of-empires"
+  local xdg_base="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local armada_xdg="$xdg_base/armada"
+  local armada_dot="$HOME/.armada"
+  local legacy_xdg="$xdg_base/agent-of-empires"
+  local legacy_dot="$HOME/.agent-of-empires"
   if [ "$OS" != Darwin ]; then
-    echo "$xdg"
-  elif [ -d "$xdg" ]; then
-    echo "$xdg"
-  elif [ -d "$HOME/.agent-of-empires" ]; then
-    echo "$HOME/.agent-of-empires"
+    if [ -d "$armada_xdg" ] || [ ! -d "$legacy_xdg" ]; then
+      echo "$armada_xdg"
+    else
+      echo "$legacy_xdg"
+    fi
+  elif [ -d "$armada_xdg" ]; then
+    echo "$armada_xdg"
+  elif [ -d "$armada_dot" ]; then
+    echo "$armada_dot"
+  elif [ -d "$legacy_xdg" ]; then
+    echo "$legacy_xdg"
+  elif [ -d "$legacy_dot" ]; then
+    echo "$legacy_dot"
   elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
-    echo "$xdg"
+    echo "$armada_xdg"
   else
-    echo "$HOME/.agent-of-empires"
+    echo "$armada_dot"
   fi
 }
 
@@ -125,22 +139,24 @@ if [ "$OS" != Darwin ] && have brew && [ -x /usr/bin/pkg-config ]; then
   ok "linking with the system binutils and pkg-config, not Homebrew's"
 fi
 
-step "Building aoe (the first build takes about 8 minutes, later ones are faster)"
+step "Building armada (the first build takes about 8 minutes, later ones are faster)"
 cd "$REPO_DIR"
-PATH="$build_path" cargo build --release --locked --features serve
+PATH="$build_path" cargo build --release --locked --features serve --bin armada
 
 step "Installing to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 [ -w "$INSTALL_DIR" ] || die "Can't write to $INSTALL_DIR. Pick another folder, e.g. INSTALL_DIR=~/bin ./install.sh"
-# Copy, then rename into place: a running aoe keeps its old file, and macOS
-# never sees a half-written binary.
-tmp="$INSTALL_DIR/.aoe.tmp.$$"
-cp target/release/aoe "$tmp"
+# Copy, then rename into place: a running armada/aoe keeps its old inode, and
+# macOS never sees a half-written binary. Keep `aoe` symlinked to `armada` for
+# muscle memory and script compatibility.
+tmp="$INSTALL_DIR/.armada.tmp.$$"
+cp target/release/armada "$tmp"
 chmod 755 "$tmp"
-mv -f "$tmp" "$INSTALL_DIR/aoe"
-ok "$("$INSTALL_DIR/aoe" --version) at $INSTALL_DIR/aoe"
+mv -f "$tmp" "$INSTALL_DIR/armada"
+ln -sf "armada" "$INSTALL_DIR/aoe"
+ok "$("$INSTALL_DIR/armada" --version) at $INSTALL_DIR/armada (symlinked as aoe)"
 
-# The update banner and `aoe update` download the stock upstream release,
+# The update banner and `armada update` download the stock upstream release,
 # which would replace this build. Updates come from `git pull` instead.
 step "Turning off upstream update checks"
 cfg="$(app_dir)/config.toml"
@@ -160,7 +176,7 @@ else
 fi
 
 # Wire up yazi as a persistent tool session (Alt+f / `;`) when installed, so
-# image/PDF/video previews work out of the box locally and over SSH.
+# file browsing with Kitty Graphics previews works out of the box locally and over SSH.
 if have yazi; then
   if ! grep -q '^\[tools\.yazi\][[:space:]]*$' "$cfg" 2>/dev/null; then
     printf '\n[tools.yazi]\ncommand = "yazi"\nhotkey = "Alt+f"\n' >> "$cfg"
@@ -181,7 +197,7 @@ case ":$PATH:" in
       *) rc="" ;;
     esac
     if [ -n "$rc" ]; then
-      grep -qsF "$line" "$rc" || printf '\n# Added by agent-of-empires install.sh\n%s\n' "$line" >> "$rc"
+      grep -qsF "$line" "$rc" || printf '\n# Added by armada install.sh\n%s\n' "$line" >> "$rc"
       ok "added $INSTALL_DIR to PATH in $rc"
       new_shell=1
     else
@@ -190,13 +206,17 @@ case ":$PATH:" in
     ;;
 esac
 
-other="$(command -v aoe 2>/dev/null || true)"
-if [ -n "$other" ] && [ "$other" != "$INSTALL_DIR/aoe" ]; then
-  warn "another aoe at $other comes first on your PATH. Remove it (brew uninstall aoe, or rm \"$other\") so this build is the one that runs."
+other_armada="$(command -v armada 2>/dev/null || true)"
+if [ -n "$other_armada" ] && [ "$other_armada" != "$INSTALL_DIR/armada" ]; then
+  warn "another armada at $other_armada comes first on your PATH."
+fi
+other_aoe="$(command -v aoe 2>/dev/null || true)"
+if [ -n "$other_aoe" ] && [ "$other_aoe" != "$INSTALL_DIR/aoe" ]; then
+  warn "another aoe at $other_aoe comes first on your PATH. Remove it (brew uninstall aoe, or rm \"$other_aoe\") so this build is the one that runs."
 fi
 
 if [ -f "$(app_dir)/serve.pid" ]; then
-  warn "the web dashboard is still running the old version. Restart it: aoe serve --stop, then start it again."
+  warn "the web dashboard is still running the old version. Restart it: armada serve --stop, then start it again."
 fi
 
 step "Done"
@@ -204,10 +224,17 @@ if [ "$new_shell" = 1 ]; then
   echo "Open a new terminal window first, so it picks up the new PATH."
 fi
 cat <<'EOF'
-  aoe            open the terminal dashboard (real agent logos in Ghostty/Kitty/WezTerm)
-  aoe serve      start the web dashboard
+  armada         open the terminal command center (also aliased as `aoe`)
+  armada serve   start the web dashboard
   ./install.sh   run again after `git pull` to update
 EOF
+if ! have pdftoppm || ! have ffmpeg; then
+  if [ "$OS" = Darwin ]; then
+    echo "  Tip: install poppler and ffmpeg (brew install poppler ffmpeg) for inline PDF & video previews."
+  else
+    echo "  Tip: install poppler-utils and ffmpeg (sudo apt install poppler-utils ffmpeg) for inline SSH PDF & video previews."
+  fi
+fi
 if ! have yazi; then
-  echo "  Tip: install yazi (plus poppler/ffmpegthumbnailer) and re-run ./install.sh for inline SSH image/PDF/video previews (Alt+f)."
+  echo "  Tip: install yazi and re-run ./install.sh to enable the Alt+f file manager."
 fi

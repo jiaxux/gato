@@ -160,15 +160,31 @@ use std::time::Duration;
 /// a `-dev` suffix so a `cargo run` instance shares no state with an installed
 /// release binary.
 pub const APP_DIR_NAME_XDG: &str = if cfg!(debug_assertions) {
-    "agent-of-empires-dev"
+    "armada-dev"
 } else {
-    "agent-of-empires"
+    "armada"
 };
 
 /// Home-dotfile app dir name (under `$HOME`). The default on macOS and the
 /// only location on Windows. Debug builds use a `-dev` suffix; see
 /// `APP_DIR_NAME_XDG`.
 pub const APP_DIR_NAME_OTHER: &str = if cfg!(debug_assertions) {
+    ".armada-dev"
+} else {
+    ".armada"
+};
+
+/// Legacy Agent of Empires XDG dir name, kept as a read/write fallback so
+/// existing installs and live tmux sessions upgrade to Armada with zero
+/// migration friction.
+pub const LEGACY_APP_DIR_NAME_XDG: &str = if cfg!(debug_assertions) {
+    "agent-of-empires-dev"
+} else {
+    "agent-of-empires"
+};
+
+/// Legacy Agent of Empires home-dotfile dir name.
+pub const LEGACY_APP_DIR_NAME_OTHER: &str = if cfg!(debug_assertions) {
     ".agent-of-empires-dev"
 } else {
     ".agent-of-empires"
@@ -263,24 +279,60 @@ pub fn app_dir_exists() -> bool {
 
 fn get_app_dir_path() -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
-    let dir = xdg_config_base()?.join(APP_DIR_NAME_XDG);
+    let dir = {
+        let base = xdg_config_base()?;
+        let primary = base.join(APP_DIR_NAME_XDG);
+        let legacy = base.join(LEGACY_APP_DIR_NAME_XDG);
+        if primary.exists() || !legacy.exists() {
+            primary
+        } else {
+            legacy
+        }
+    };
 
     #[cfg(target_os = "macos")]
-    let dir = macos_app_dir(APP_DIR_NAME_XDG, APP_DIR_NAME_OTHER)
-        .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?;
+    let dir = {
+        let xdg_base = xdg_config_base()?;
+        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?;
+        let armada_xdg = xdg_base.join(APP_DIR_NAME_XDG);
+        let armada_dot = home.join(APP_DIR_NAME_OTHER);
+        let legacy_xdg = xdg_base.join(LEGACY_APP_DIR_NAME_XDG);
+        let legacy_dot = home.join(LEGACY_APP_DIR_NAME_OTHER);
+        if armada_xdg.exists() {
+            armada_xdg
+        } else if armada_dot.exists() {
+            armada_dot
+        } else if legacy_xdg.exists() {
+            legacy_xdg
+        } else if legacy_dot.exists() {
+            legacy_dot
+        } else if xdg_config_home_set() {
+            armada_xdg
+        } else {
+            armada_dot
+        }
+    };
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let dir = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?
-        .join(APP_DIR_NAME_OTHER);
+    let dir = {
+        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?;
+        let primary = home.join(APP_DIR_NAME_OTHER);
+        let legacy = home.join(LEGACY_APP_DIR_NAME_OTHER);
+        if primary.exists() || !legacy.exists() {
+            primary
+        } else {
+            legacy
+        }
+    };
 
     Ok(dir)
 }
 
 /// Detect the first-launch case where a debug build is being run on a
-/// machine that has populated release-build state in `~/.agent-of-empires`
-/// but no dev-build state yet. Returns the (release_dir, dev_dir) pair so
-/// callers can surface the paths in a one-time warning.
+/// machine that has populated release-build state in `~/.armada` or
+/// `~/.agent-of-empires` but no dev-build state yet. Returns the
+/// `(release_dir, dev_dir)` pair so callers can surface the paths in a
+/// one-time warning.
 ///
 /// Self-extinguishing by design: once `get_app_dir` creates the dev dir on
 /// any subsequent call, this returns `None` and the warning stops. No flag
@@ -296,18 +348,39 @@ pub fn debug_namespace_drift() -> Option<(PathBuf, PathBuf)> {
     }
 
     #[cfg(target_os = "linux")]
-    let release_dir = xdg_config_base().ok()?.join("agent-of-empires");
+    let release_dir = {
+        let base = xdg_config_base().ok()?;
+        let primary = base.join("armada");
+        let legacy = base.join("agent-of-empires");
+        if primary.exists() || !legacy.exists() {
+            primary
+        } else {
+            legacy
+        }
+    };
     #[cfg(target_os = "macos")]
-    let release_dir = macos_app_dir("agent-of-empires", ".agent-of-empires")?;
+    let release_dir = {
+        let armada = macos_app_dir("armada", ".armada")?;
+        let legacy = macos_app_dir("agent-of-empires", ".agent-of-empires")?;
+        if armada.exists() || !legacy.exists() {
+            armada
+        } else {
+            legacy
+        }
+    };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let release_dir = dirs::home_dir()?.join(".agent-of-empires");
+    let release_dir = {
+        let home = dirs::home_dir()?;
+        let primary = home.join(".armada");
+        let legacy = home.join(".agent-of-empires");
+        if primary.exists() || !legacy.exists() {
+            primary
+        } else {
+            legacy
+        }
+    };
 
-    #[cfg(target_os = "linux")]
-    let dev_dir = xdg_config_base().ok()?.join(APP_DIR_NAME_XDG);
-    #[cfg(target_os = "macos")]
-    let dev_dir = macos_app_dir(APP_DIR_NAME_XDG, APP_DIR_NAME_OTHER)?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let dev_dir = dirs::home_dir()?.join(APP_DIR_NAME_OTHER);
+    let dev_dir = get_app_dir_path().ok()?;
 
     let release_populated = fs::read_dir(&release_dir)
         .map(|mut entries| entries.next().is_some())

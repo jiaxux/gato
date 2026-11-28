@@ -6,10 +6,11 @@ name = "agent-of-empires"
 version = "1.15.0"
 edition = "2021"
 rust-version = "1.85"
-authors = ["Agent of Empires Contributors"]
-description = "Terminal session manager for AI coding agents"
+default-run = "armada"
+authors = ["Armada & Agent of Empires Contributors"]
+description = "Armada — Terminal command center for parallel AI coding agents"
 license = "MIT"
-repository = "https://github.com/agent-of-empires/agent-of-empires"
+repository = "https://github.com/jiaxux/agents-of-empire"
 keywords = ["tmux", "tui", "ai", "claude", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -309,5 +310,9 @@ path = "tests/e2e/main.rs"
 required-features = ["e2e-tests"]
 
 [[bin]]
-name = "aoe"
+name = "armada"
 path = "src/main.rs"
+
+[[bin]]
+name = "aoe"
+path = "src/bin/aoe.rs"

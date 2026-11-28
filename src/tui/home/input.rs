@@ -1883,13 +1883,16 @@ impl HomeView {
             }
         }
 
-        // Handle inline media previewer (full-screen takeover)
-        if let Some(ref mut media) = self.media_preview {
-            match media.handle_key(key) {
-                crate::tui::media_preview::MediaPreviewAction::Continue => return None,
-                crate::tui::media_preview::MediaPreviewAction::Close => {
-                    self.media_preview = None;
-                    return None;
+        // Handle inline media previewer (only intercepts keys in Full mode;
+        // Docked mode keeps keyboard focus on the sidebar or live-send chat).
+        if self.media_preview.as_ref().is_some_and(|m| m.is_full()) {
+            if let Some(ref mut media) = self.media_preview {
+                match media.handle_key(key) {
+                    crate::tui::media_preview::MediaPreviewAction::Continue => return None,
+                    crate::tui::media_preview::MediaPreviewAction::Close => {
+                        self.media_preview = None;
+                        return None;
+                    }
                 }
             }
         }
@@ -2945,6 +2948,10 @@ impl HomeView {
                 self.set_preview_view_mode(ViewMode::Structured);
                 return None;
             }
+            KeyCode::Esc if self.media_preview.is_some() => {
+                self.media_preview = None;
+                return None;
+            }
             _ => {}
         }
 
@@ -3892,9 +3899,11 @@ impl HomeView {
         }
     }
 
-    /// Open the inline image/PDF/video previewer for the selected session's
-    /// workspace, pinning any media paths recently visible in the chat output.
-    fn open_media_preview_for_selected(&mut self) {
+    /// Open the inline image/PDF/video previewer in Full mode for the selected
+    /// session's workspace, pinning any media paths recently visible in the
+    /// chat output. If a docked preview is already open for this session,
+    /// promote it directly to Full mode to preserve its cache and current page.
+    pub(super) fn open_media_preview_for_selected(&mut self) {
         let Some(id) = self.selected_session.clone() else {
             self.info_dialog = Some(InfoDialog::new(
                 "No Session Selected",
@@ -3902,19 +3911,76 @@ impl HomeView {
             ));
             return;
         };
+        if let Some(ref mut media) = self.media_preview {
+            if media.session_id() == id {
+                media.set_layout(crate::tui::media_preview::MediaPreviewLayout::Full);
+                return;
+            }
+        }
         let Some(inst) = self.get_instance(&id) else {
             return;
         };
         let workspace_root = std::path::PathBuf::from(&inst.project_path);
         let title = inst.title.clone();
-        let chat_snapshot = self.preview_cache.content.clone();
+        let chat_snapshot = self.preview_plain_text();
         self.media_preview = Some(crate::tui::media_preview::MediaPreviewView::new(
+            id,
             workspace_root,
             title,
             chat_snapshot,
+            None,
+            crate::tui::media_preview::MediaPreviewLayout::Full,
             self.kitty_icons_enabled,
             self.preview_wake.clone(),
         ));
+    }
+
+    /// Open (or refocus) a side-by-side Docked media preview right beside the
+    /// live chat pane for `initial_path` (or the latest media file in the
+    /// session if `None`).
+    pub(super) fn open_docked_media_for_selected(
+        &mut self,
+        initial_path: Option<std::path::PathBuf>,
+    ) {
+        let Some(id) = self.selected_session.clone() else {
+            return;
+        };
+        if let Some(ref mut media) = self.media_preview {
+            if media.session_id() == id {
+                media.set_layout(crate::tui::media_preview::MediaPreviewLayout::Docked);
+                if let Some(path) = initial_path {
+                    media.focus_path(&path);
+                }
+                return;
+            }
+        }
+        let Some(inst) = self.get_instance(&id) else {
+            return;
+        };
+        let workspace_root = std::path::PathBuf::from(&inst.project_path);
+        let title = inst.title.clone();
+        let chat_snapshot = self.preview_plain_text();
+        self.media_preview = Some(crate::tui::media_preview::MediaPreviewView::new(
+            id,
+            workspace_root,
+            title,
+            chat_snapshot,
+            initial_path,
+            crate::tui::media_preview::MediaPreviewLayout::Docked,
+            self.kitty_icons_enabled,
+            self.preview_wake.clone(),
+        ));
+    }
+
+    /// Toggle the side-by-side docked media preview from inside live-send
+    /// (`Ctrl+B` then `m`).
+    fn toggle_docked_media_for_selected(&mut self) {
+        if self.media_preview.is_some() {
+            self.media_preview = None;
+        } else {
+            let first = self.chat_media_paths.first().cloned();
+            self.open_docked_media_for_selected(first);
+        }
     }
 
     /// "Auto-name now": run the agent one-shot title generator for the
@@ -6635,6 +6701,9 @@ impl HomeView {
             match key.code {
                 KeyCode::Char('k') | KeyCode::Char('K') if plain => self.open_command_palette(),
                 KeyCode::Char('b') | KeyCode::Char('B') if plain => self.toggle_sidebar_collapsed(),
+                KeyCode::Char('m') | KeyCode::Char('M') if plain => {
+                    self.toggle_docked_media_for_selected()
+                }
                 KeyCode::Char('q') | KeyCode::Char('Q') if plain => {
                     self.exit_live_send_and_restore_sizing(&state)
                 }

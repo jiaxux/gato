@@ -19,19 +19,14 @@ interface LinkRow {
 
 const LINKS: LinkRow[] = [
   {
-    label: "Website",
-    href: "https://agent-of-empires.com",
-    display: "agent-of-empires.com",
-  },
-  {
     label: "GitHub",
-    href: "https://github.com/agent-of-empires/agent-of-empires",
-    display: "github.com/agent-of-empires/agent-of-empires",
+    href: "https://github.com/jiaxux/agents-of-empire",
+    display: "github.com/jiaxux/agents-of-empire",
   },
   {
-    label: "Twitter",
-    href: "https://x.com/agentofempires",
-    display: "@agentofempires",
+    label: "Upstream",
+    href: "https://github.com/agent-of-empires/agent-of-empires",
+    display: "agent-of-empires (MIT)",
   },
 ];
 
@@ -84,7 +79,7 @@ export function AboutModal({ onClose, sessionId }: Props) {
           <div className="flex items-center gap-2 min-w-0">
             <img src="/icon-192.png" alt="" width="24" height="24" className="rounded-sm shrink-0" />
             <h2 id="about-modal-title" className="text-sm font-semibold text-text-bright truncate">
-              Agent of Empires
+              Armada
             </h2>
             {version && (
               <span className="font-mono text-[11px] text-text-muted shrink-0" aria-label={`Version ${version}`}>
@@ -104,7 +99,7 @@ export function AboutModal({ onClose, sessionId }: Props) {
 
         <div className="p-5 space-y-4">
           <p className="text-sm text-text-secondary">
-            Terminal session manager for parallel AI coding agents. Open source, cross-platform, sandboxed.
+            Command center for parallel AI coding agents — with inline SSH media previews, real agent logos, and Fleet Operations.
           </p>
 
           {sessionId && (

@@ -94,6 +94,34 @@ pub(crate) enum MediaPreviewAction {
     Close,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaPreviewLayout {
+    /// Docked side-by-side beside the live chat preview so the user can keep
+    /// reading and typing in live-send while inspecting media.
+    Docked,
+    /// Full-screen overlay with left file list and full-pane media canvas.
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaPreviewMouseResult {
+    /// Mouse event fell outside the docked media panel; pass to normal routing.
+    Ignored,
+    /// Event was handled by the media previewer.
+    Consumed,
+    /// User clicked the close button.
+    Close,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ToolbarButtons {
+    prev: Rect,
+    next: Rect,
+    sheet: Rect,
+    toggle_layout: Rect,
+    close: Rect,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RenderKey {
     Image(PathBuf),
@@ -125,9 +153,11 @@ struct FileMeta {
 }
 
 pub(crate) struct MediaPreviewView {
+    session_id: String,
     workspace_root: PathBuf,
     session_title: String,
     chat_snapshot: String,
+    layout: MediaPreviewLayout,
     kitty_enabled: bool,
     entries: Vec<MediaEntry>,
     filtered_indices: Vec<usize>,
@@ -158,16 +188,22 @@ pub(crate) struct MediaPreviewView {
     /// Latest graphic placement computed during `render()` for `KittyIconRenderer`.
     current_graphic: Option<MediaGraphic>,
     /// Hit-test areas captured during `render()` for mouse interaction.
+    outer_area: Rect,
     list_area: Rect,
     preview_area: Rect,
+    buttons: ToolbarButtons,
     list_scroll_offset: usize,
 }
 
 impl MediaPreviewView {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        session_id: String,
         workspace_root: PathBuf,
         session_title: String,
         chat_snapshot: String,
+        initial_path: Option<PathBuf>,
+        layout: MediaPreviewLayout,
         kitty_enabled: bool,
         wake: Arc<Notify>,
     ) -> Self {
@@ -175,9 +211,11 @@ impl MediaPreviewView {
         let filtered_indices: Vec<usize> = (0..entries.len()).collect();
         let (result_tx, result_rx) = mpsc::channel();
         let mut view = Self {
+            session_id,
             workspace_root,
             session_title,
             chat_snapshot,
+            layout,
             kitty_enabled,
             entries,
             filtered_indices,
@@ -198,12 +236,93 @@ impl MediaPreviewView {
             result_rx,
             wake,
             current_graphic: None,
+            outer_area: Rect::default(),
             list_area: Rect::default(),
             preview_area: Rect::default(),
+            buttons: ToolbarButtons::default(),
             list_scroll_offset: 0,
         };
-        view.ensure_current_rendered();
+        if let Some(path) = initial_path {
+            view.focus_path(&path);
+        } else {
+            view.ensure_current_rendered();
+        }
         view
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub(crate) fn is_docked(&self) -> bool {
+        self.layout == MediaPreviewLayout::Docked
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.layout == MediaPreviewLayout::Full
+    }
+
+    pub(crate) fn set_layout(&mut self, layout: MediaPreviewLayout) {
+        self.layout = layout;
+    }
+
+    pub(crate) fn toggle_layout(&mut self) {
+        self.layout = match self.layout {
+            MediaPreviewLayout::Docked => MediaPreviewLayout::Full,
+            MediaPreviewLayout::Full => MediaPreviewLayout::Docked,
+        };
+    }
+
+    pub(crate) fn selected_path(&self) -> Option<&Path> {
+        self.selected_entry().map(|e| e.path.as_path())
+    }
+
+    /// Select `path` in the entry list (prepending it if it wasn't discovered
+    /// during the workspace walk, e.g. an absolute path outside the repo) and
+    /// kick off rendering immediately.
+    pub(crate) fn focus_path(&mut self, path: &Path) {
+        let target_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(pos) = self.filtered_indices.iter().position(|&idx| {
+            let p = &self.entries[idx].path;
+            p == path
+                || std::fs::canonicalize(p)
+                    .map(|c| c == target_canon)
+                    .unwrap_or(false)
+        }) {
+            if pos != self.selected {
+                self.selected = pos;
+                self.reset_item_cursor();
+            }
+            self.ensure_current_rendered();
+            return;
+        }
+
+        // Clear any active filter if the file exists in entries but was hidden.
+        if let Some(entry_idx) = self.entries.iter().position(|e| {
+            e.path == path
+                || std::fs::canonicalize(&e.path)
+                    .map(|c| c == target_canon)
+                    .unwrap_or(false)
+        }) {
+            self.filter_active = false;
+            self.filter_query.clear();
+            self.filtered_indices = (0..self.entries.len()).collect();
+            self.selected = entry_idx;
+            self.reset_item_cursor();
+            self.ensure_current_rendered();
+            return;
+        }
+
+        // Otherwise build a fresh entry and pin it at the top.
+        if let Some(entry) = build_entry(path, &self.workspace_root, true) {
+            self.entries.insert(0, entry);
+            self.filter_active = false;
+            self.filter_query.clear();
+            self.filtered_indices = (0..self.entries.len()).collect();
+            self.selected = 0;
+            self.reset_item_cursor();
+            self.ensure_current_rendered();
+        }
     }
 
     pub(crate) fn current_graphic(&self) -> Option<&MediaGraphic> {
@@ -320,6 +439,10 @@ impl MediaPreviewView {
                 }
                 MediaPreviewAction::Continue
             }
+            KeyCode::Char('f') => {
+                self.toggle_layout();
+                MediaPreviewAction::Continue
+            }
             KeyCode::Char('r') => {
                 self.refresh();
                 MediaPreviewAction::Continue
@@ -334,42 +457,87 @@ impl MediaPreviewView {
         }
     }
 
-    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) {
+    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) -> MediaPreviewMouseResult {
         let col = mouse.column;
         let row = mouse.row;
-        let in_list = rect_contains(self.list_area, col, row);
-        let in_preview = rect_contains(self.preview_area, col, row);
+        let in_outer = rect_contains(self.outer_area, col, row);
+
+        // When docked beside the live chat, let any mouse event outside our
+        // split panel pass straight through to the chat / sidebar.
+        if self.is_docked() && !in_outer {
+            return MediaPreviewMouseResult::Ignored;
+        }
+
+        let in_list = self.is_full() && rect_contains(self.list_area, col, row);
+        let in_preview = rect_contains(self.preview_area, col, row) || self.is_docked();
 
         match mouse.kind {
-            MouseEventKind::Down(crossterm::event::MouseButton::Left) if in_list => {
-                let rel_row = row.saturating_sub(self.list_area.y) as usize;
-                let idx = self.list_scroll_offset + rel_row;
-                if idx < self.filtered_indices.len() && idx != self.selected {
-                    self.selected = idx;
-                    self.reset_item_cursor();
-                    self.ensure_current_rendered();
+            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                if rect_contains(self.buttons.close, col, row) {
+                    return MediaPreviewMouseResult::Close;
                 }
+                if rect_contains(self.buttons.toggle_layout, col, row) {
+                    self.toggle_layout();
+                    return MediaPreviewMouseResult::Consumed;
+                }
+                if rect_contains(self.buttons.prev, col, row) {
+                    self.step_media(-1, false);
+                    return MediaPreviewMouseResult::Consumed;
+                }
+                if rect_contains(self.buttons.next, col, row) {
+                    self.step_media(1, false);
+                    return MediaPreviewMouseResult::Consumed;
+                }
+                if rect_contains(self.buttons.sheet, col, row)
+                    && self
+                        .selected_entry()
+                        .is_some_and(|e| e.kind == MediaKind::Video)
+                {
+                    self.video_contact_sheet = !self.video_contact_sheet;
+                    self.ensure_current_rendered();
+                    return MediaPreviewMouseResult::Consumed;
+                }
+                if in_list {
+                    let rel_row = row.saturating_sub(self.list_area.y) as usize;
+                    let idx = self.list_scroll_offset + rel_row;
+                    if idx < self.filtered_indices.len() && idx != self.selected {
+                        self.selected = idx;
+                        self.reset_item_cursor();
+                        self.ensure_current_rendered();
+                    }
+                }
+                MediaPreviewMouseResult::Consumed
             }
             MouseEventKind::ScrollDown => {
                 if in_preview {
                     self.step_media(1, false);
-                } else {
+                } else if in_list {
                     self.step_selection(1);
                 }
+                MediaPreviewMouseResult::Consumed
             }
             MouseEventKind::ScrollUp => {
                 if in_preview {
                     self.step_media(-1, false);
-                } else {
+                } else if in_list {
                     self.step_selection(-1);
                 }
+                MediaPreviewMouseResult::Consumed
             }
-            _ => {}
+            _ => {
+                if self.is_full() {
+                    MediaPreviewMouseResult::Consumed
+                } else {
+                    MediaPreviewMouseResult::Ignored
+                }
+            }
         }
     }
 
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.current_graphic = None;
+        self.outer_area = area;
+        self.buttons = ToolbarButtons::default();
 
         let outer = Layout::default()
             .direction(Direction::Vertical)
@@ -387,6 +555,19 @@ impl MediaPreviewView {
         self.render_file_list(frame, panes[0], theme);
         self.render_media_pane(frame, panes[1], theme);
         self.render_footer(frame, footer_area, theme);
+    }
+
+    /// Render the compact side-by-side docked preview panel next to the live
+    /// chat. Keeps clickable toolbar buttons (`◀`, `▶`, `3x3`, `⤢ Full`, `×`)
+    /// so the user can turn PDF pages, scrub videos, or expand full-screen with
+    /// the mouse without ever leaving live-send.
+    pub(crate) fn render_docked(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.current_graphic = None;
+        self.outer_area = area;
+        self.list_area = Rect::default();
+        self.buttons = ToolbarButtons::default();
+
+        self.render_media_pane(frame, area, theme);
     }
 
     fn render_file_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -561,7 +742,11 @@ impl MediaPreviewView {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Thick)
-            .border_style(Style::default().fg(theme.border))
+            .border_style(Style::default().fg(if self.is_docked() {
+                theme.accent
+            } else {
+                theme.border
+            }))
             .title(header_title)
             .title_style(Style::default().fg(theme.text).bold());
         let inner = block.inner(area);
@@ -572,14 +757,29 @@ impl MediaPreviewView {
             return;
         }
 
+        // Top 1-line interactive toolbar with clickable controls (works in both
+        // docked split mode while live-send owns the keyboard and full mode).
+        let (toolbar_rect, body_rect) = if inner.height >= 3 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(inner);
+            (Some(chunks[0]), chunks[1])
+        } else {
+            (None, inner)
+        };
+        if let Some(trect) = toolbar_rect {
+            self.render_toolbar(frame, trect, &entry, theme);
+        }
+
         let Some(key) = self.current_render_key() else {
             return;
         };
 
         if let Some(rendered) = self.cache.get(&key) {
             if self.kitty_enabled {
-                // Reserve the top line for dimensions / format metadata and draw
-                // the crisp PNG centered in the remaining canvas.
+                // Reserve the bottom line for dimensions / format metadata and
+                // draw the crisp PNG centered in the canvas above it.
                 let info_line = format!(
                     "{} · {}x{} px · {}",
                     entry.kind.tag(),
@@ -587,16 +787,22 @@ impl MediaPreviewView {
                     rendered.height,
                     format_bytes(entry.size_bytes)
                 );
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(1), Constraint::Min(1)])
-                    .split(inner);
-                frame.render_widget(
-                    Paragraph::new(Span::styled(info_line, Style::default().fg(theme.dimmed)))
-                        .alignment(Alignment::Center),
-                    chunks[0],
-                );
-                let canvas = chunks[1];
+                let (canvas, info_rect) = if body_rect.height >= 2 {
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(1), Constraint::Length(1)])
+                        .split(body_rect);
+                    (chunks[0], Some(chunks[1]))
+                } else {
+                    (body_rect, None)
+                };
+                if let Some(irect) = info_rect {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(info_line, Style::default().fg(theme.dimmed)))
+                            .alignment(Alignment::Center),
+                        irect,
+                    );
+                }
                 if canvas.width >= 2 && canvas.height >= 1 {
                     let (cw, ch) = terminal_cell_pixel_aspect();
                     let (x, y, cols, rows) =
@@ -626,10 +832,13 @@ impl MediaPreviewView {
                     Line::from(""),
                     Line::from("Inline graphics require Ghostty, Kitty, or WezTerm.")
                         .style(Style::default().fg(theme.hint)),
-                    Line::from("Over SSH, set AOE_KITTY_ICONS=1 if TERM is not xterm-ghostty.")
+                    Line::from("Over SSH, set ARMADA_KITTY_ICONS=1 if auto-detection misses your terminal.")
                         .style(Style::default().fg(theme.dimmed)),
                 ];
-                frame.render_widget(Paragraph::new(fallback).alignment(Alignment::Center), inner);
+                frame.render_widget(
+                    Paragraph::new(fallback).alignment(Alignment::Center),
+                    body_rect,
+                );
             }
         } else if self.loading_key.as_ref() == Some(&key) {
             let status = match &key {
@@ -638,10 +847,13 @@ impl MediaPreviewView {
                 RenderKey::VideoFrame { .. } => "Extracting video frame...",
                 RenderKey::VideoSheet(_) => "Generating 3x3 contact sheet...",
             };
-            let pad_top = inner.height / 2;
+            let pad_top = body_rect.height / 2;
             let mut lines = vec![Line::from(""); pad_top as usize];
             lines.push(Line::from(status).style(Style::default().fg(theme.hint)));
-            frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+            frame.render_widget(
+                Paragraph::new(lines).alignment(Alignment::Center),
+                body_rect,
+            );
         } else if let Some(err) = &self.last_error {
             let lines = vec![
                 Line::from(""),
@@ -653,20 +865,112 @@ impl MediaPreviewView {
                 Paragraph::new(lines)
                     .alignment(Alignment::Center)
                     .wrap(Wrap { trim: true }),
-                inner,
+                body_rect,
             );
         }
+    }
+
+    fn render_toolbar(&mut self, frame: &mut Frame, area: Rect, entry: &MediaEntry, theme: &Theme) {
+        if area.width < 10 || area.height == 0 {
+            return;
+        }
+        let mut x = area.x;
+        let y = area.y;
+        let max_x = area.right();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let btn_style = Style::default().fg(theme.text).bg(theme.session_selection);
+        let active_btn_style = Style::default()
+            .fg(theme.background)
+            .bg(theme.accent)
+            .bold();
+        let close_style = Style::default().fg(theme.error).bg(theme.session_selection);
+
+        let push_btn = |x: &mut u16,
+                        spans: &mut Vec<Span<'static>>,
+                        label: &'static str,
+                        style: Style,
+                        target: &mut Rect| {
+            let w = unicode_width::UnicodeWidthStr::width(label) as u16;
+            if *x + w > max_x {
+                return;
+            }
+            *target = Rect::new(*x, y, w, 1);
+            spans.push(Span::styled(label, style));
+            *x += w;
+            if *x < max_x {
+                spans.push(Span::raw(" "));
+                *x += 1;
+            }
+        };
+
+        let (prev_label, next_label) = match entry.kind {
+            MediaKind::Pdf => (" ◀ Pg ", " Pg ▶ "),
+            MediaKind::Video => (" ◀ -5s ", " +5s ▶ "),
+            MediaKind::Image => (" ◀ Prev ", " Next ▶ "),
+        };
+        push_btn(
+            &mut x,
+            &mut spans,
+            prev_label,
+            btn_style,
+            &mut self.buttons.prev,
+        );
+        push_btn(
+            &mut x,
+            &mut spans,
+            next_label,
+            btn_style,
+            &mut self.buttons.next,
+        );
+        if entry.kind == MediaKind::Video {
+            let st = if self.video_contact_sheet {
+                active_btn_style
+            } else {
+                btn_style
+            };
+            push_btn(&mut x, &mut spans, " 3x3 ", st, &mut self.buttons.sheet);
+        }
+
+        let toggle_label = if self.is_docked() {
+            " ⤢ Full "
+        } else {
+            " ◫ Split "
+        };
+        let close_label = " × ";
+        let toggle_w = unicode_width::UnicodeWidthStr::width(toggle_label) as u16;
+        let close_w = unicode_width::UnicodeWidthStr::width(close_label) as u16;
+        let right_total = toggle_w + 1 + close_w;
+        if x + right_total <= max_x {
+            let pad = max_x - x - right_total;
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad as usize)));
+                x += pad;
+            }
+            push_btn(
+                &mut x,
+                &mut spans,
+                toggle_label,
+                btn_style,
+                &mut self.buttons.toggle_layout,
+            );
+            if x + close_w <= max_x {
+                self.buttons.close = Rect::new(x, y, close_w, 1);
+                spans.push(Span::styled(close_label, close_style));
+            }
+        }
+
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let controls = match self.selected_entry().map(|e| e.kind) {
             Some(MediaKind::Pdf) => {
-                " j/k Files · h/l Page · H/L ±5 Pages · g/G First/Last · / Filter · r Refresh · o Open · Esc Close "
+                " j/k Files · h/l Page · H/L ±5 Pages · g/G First/Last · f Split · / Filter · r Refresh · o Open · Esc Close "
             }
             Some(MediaKind::Video) => {
-                " j/k Files · h/l Scrub · H/L Fine · c Contact Sheet · / Filter · r Refresh · o Open · Esc Close "
+                " j/k Files · h/l Scrub · H/L Fine · c Contact Sheet · f Split · / Filter · r Refresh · o Open · Esc Close "
             }
-            _ => " j/k Files · / Filter · r Refresh · o Open · Esc Close ",
+            _ => " j/k Files · f Split · / Filter · r Refresh · o Open · Esc Close ",
         };
         frame.render_widget(
             Paragraph::new(Span::styled(controls, Style::default().fg(theme.dimmed))),
@@ -989,50 +1293,129 @@ pub(crate) fn discover_media_files(root: &Path, chat_text: &str) -> Vec<MediaEnt
     out
 }
 
+/// Resolve a single candidate token (which may be a relative/absolute path,
+/// `~/...`, `file:///...`, or markdown `[label](target)`) to an existing media
+/// file on disk.
+fn resolve_media_token(token: &str, root: &Path) -> Option<PathBuf> {
+    // Handle markdown links like `[plot](figures/plot.png)` or `[paper](file:///.../main.pdf)`
+    if let (Some(open), Some(close)) = (token.find("]("), token.rfind(')')) {
+        if open + 2 < close {
+            if let Some(p) = resolve_media_token(&token[open + 2..close], root) {
+                return Some(p);
+            }
+        }
+    }
+
+    let mut cleaned = token
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '*'
+            )
+        })
+        .trim_end_matches('.');
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    // Strip `file://` prefix and optional `#fragment` / `?query`.
+    if let Some(rest) = cleaned.strip_prefix("file://") {
+        cleaned = rest;
+    } else if cleaned.contains("://") {
+        return None;
+    }
+    if let Some((base, _)) = cleaned.split_once('#') {
+        cleaned = base;
+    }
+    if let Some((base, _)) = cleaned.split_once('?') {
+        cleaned = base;
+    }
+    cleaned = cleaned.trim_end_matches('.');
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let expanded = if let Some(rest) = cleaned.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))?
+    } else {
+        PathBuf::from(cleaned)
+    };
+
+    MediaKind::from_path(&expanded)?;
+    let resolved = if expanded.is_absolute() {
+        expanded
+    } else {
+        root.join(expanded)
+    };
+    if resolved.is_file() {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
 /// Extract existing media file paths referenced in terminal output, returning
-/// them in reverse order (most recently mentioned first).
+/// them in reverse order (most recently mentioned first), deduplicated.
 pub(crate) fn extract_media_paths_from_text(text: &str, root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for token in text.split_whitespace().rev() {
-        let cleaned = token
-            .trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '"' | '\''
-                        | '`'
-                        | '('
-                        | ')'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                        | '<'
-                        | '>'
-                        | ','
-                        | ';'
-                        | ':'
-                        | '!'
-                        | '?'
-                )
-            })
-            .trim_end_matches('.');
-        if cleaned.is_empty() || cleaned.contains("://") {
-            continue;
-        }
-        let candidate = Path::new(cleaned);
-        if MediaKind::from_path(candidate).is_none() {
-            continue;
-        }
-        let resolved = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            root.join(candidate)
-        };
-        if resolved.is_file() {
-            found.push(resolved);
+        if let Some(resolved) = resolve_media_token(token, root) {
+            let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+            if seen.insert(canon) {
+                found.push(resolved);
+            }
         }
     }
     found
+}
+
+/// If the character cell at display column `col` on `line` falls inside a
+/// media file path (relative, absolute, `~/...`, `file://...`, or markdown
+/// link), return the resolved existing file path.
+pub(crate) fn extract_media_path_at_col(line: &str, col: usize, root: &Path) -> Option<PathBuf> {
+    use unicode_width::UnicodeWidthChar;
+
+    // Walk whitespace-separated tokens tracking exact display column spans.
+    let mut cur_col = 0usize;
+    let mut tok_start_byte: Option<usize> = None;
+    let mut tok_start_col = 0usize;
+
+    for (byte_idx, ch) in line.char_indices() {
+        let w = ch.width().unwrap_or(0);
+        if ch.is_whitespace() {
+            if let Some(start_b) = tok_start_byte.take() {
+                if col >= tok_start_col && col < cur_col {
+                    return resolve_media_token(&line[start_b..byte_idx], root);
+                }
+            }
+        } else if tok_start_byte.is_none() {
+            tok_start_byte = Some(byte_idx);
+            tok_start_col = cur_col;
+        }
+        cur_col += w;
+    }
+    if let Some(start_b) = tok_start_byte {
+        if col >= tok_start_col && col < cur_col {
+            return resolve_media_token(&line[start_b..], root);
+        }
+    }
+    None
 }
 
 fn build_entry(path: &Path, root: &Path, from_chat: bool) -> Option<MediaEntry> {
@@ -1514,5 +1897,70 @@ mod tests {
         assert!(entries[1].from_chat);
         assert_eq!(entries[2].display_path, "demo.mp4");
         assert!(!entries[2].from_chat);
+    }
+
+    #[test]
+    fn extract_media_path_at_col_handles_relative_file_url_and_markdown_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("figs")).unwrap();
+        let plot = root.join("figs/loss.png");
+        let pdf = root.join("paper.pdf");
+        std::fs::write(&plot, b"fake").unwrap();
+        std::fs::write(&pdf, b"fake").unwrap();
+
+        let line = format!(
+            "Look at `figs/loss.png` or [paper](file://{}) now",
+            pdf.display()
+        );
+        // Click on `figs/loss.png` (starts at col 8)
+        assert_eq!(extract_media_path_at_col(&line, 12, root), Some(plot));
+        // Click on `[paper](file://...)`
+        let md_col = line.find("[paper]").unwrap() + 2;
+        assert_eq!(extract_media_path_at_col(&line, md_col, root), Some(pdf));
+        // Click on plain text ("Look") returns None
+        assert_eq!(extract_media_path_at_col(&line, 1, root), None);
+    }
+
+    #[test]
+    fn docked_mouse_ignores_clicks_outside_panel_and_toggles_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pdf = root.join("paper.pdf");
+        std::fs::write(&pdf, b"fake").unwrap();
+
+        let mut view = MediaPreviewView::new(
+            "sess-1".to_string(),
+            root.to_path_buf(),
+            "test".to_string(),
+            String::new(),
+            Some(pdf.clone()),
+            MediaPreviewLayout::Docked,
+            false,
+            Arc::new(Notify::new()),
+        );
+        assert!(view.is_docked());
+        assert_eq!(view.selected_path(), Some(pdf.as_path()));
+
+        // Simulate docked area on the right half (x=60..120, y=0..30).
+        view.outer_area = Rect::new(60, 0, 60, 30);
+        let outside_click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            view.handle_mouse(outside_click),
+            MediaPreviewMouseResult::Ignored
+        );
+
+        view.toggle_layout();
+        assert!(view.is_full());
+        // In Full mode, clicks anywhere are consumed.
+        assert_eq!(
+            view.handle_mouse(outside_click),
+            MediaPreviewMouseResult::Consumed
+        );
     }
 }

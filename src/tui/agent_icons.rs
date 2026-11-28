@@ -585,13 +585,15 @@ fn detect_kitty_graphics_support(in_tmux: bool) -> bool {
     if !io::stdout().is_terminal() {
         return false;
     }
-    if let Ok(val) = std::env::var("AOE_KITTY_ICONS") {
-        let v = val.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "0" | "false" | "off" | "no") {
-            return false;
-        }
-        if matches!(v.as_str(), "1" | "true" | "on" | "yes") {
-            return !in_tmux || ensure_tmux_passthrough();
+    for env_key in ["ARMADA_KITTY_ICONS", "AOE_KITTY_ICONS"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let v = val.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "0" | "false" | "off" | "no") {
+                return false;
+            }
+            if matches!(v.as_str(), "1" | "true" | "on" | "yes") {
+                return !in_tmux || ensure_tmux_passthrough();
+            }
         }
     }
 
@@ -601,26 +603,159 @@ fn detect_kitty_graphics_support(in_tmux: bool) -> bool {
     let term_program = std::env::var("TERM_PROGRAM")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let supported = std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+    let lc_terminal = std::env::var("LC_TERMINAL")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let env_supported = std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
         || std::env::var_os("GHOSTTY_BIN_DIR").is_some()
         || std::env::var_os("KITTY_WINDOW_ID").is_some()
         || std::env::var_os("KITTY_PID").is_some()
         || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
         || std::env::var_os("WEZTERM_PANE").is_some()
-        || matches!(
-            term_program.as_str(),
-            "ghostty" | "kitty" | "wezterm" | "konsole"
-        )
-        || term.contains("ghostty")
-        || term.contains("kitty");
+        || is_known_kitty_term(&term_program)
+        || is_known_kitty_term(&lc_terminal)
+        || is_known_kitty_term(&term);
 
-    if !supported {
-        return false;
+    if env_supported {
+        return !in_tmux || ensure_tmux_passthrough();
     }
-    if in_tmux {
+
+    // Over SSH into remote tmux, SSH does not forward TERM_PROGRAM / GHOSTTY_*
+    // and tmux sets TERM=tmux-256color, but tmux 3.3+ records the outer client
+    // terminal name & XTVERSION string in `client_termname` / `client_termtype`.
+    if in_tmux && tmux_client_is_kitty_capable() {
         return ensure_tmux_passthrough();
     }
-    true
+
+    // Final fallback for SSH sessions using TERM=xterm-256color (with or
+    // without tmux): send a fast non-blocking Kitty Graphics `a=q` + DA1
+    // capability probe to the outer terminal.
+    #[cfg(all(unix, not(test)))]
+    {
+        if io::stdin().is_terminal() {
+            if in_tmux && !ensure_tmux_passthrough() {
+                return false;
+            }
+            if probe_kitty_graphics_tty(in_tmux) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_known_kitty_term(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("ghostty")
+        || lower.contains("kitty")
+        || lower.contains("wezterm")
+        || lower.contains("konsole")
+}
+
+fn tmux_client_is_kitty_capable() -> bool {
+    std::process::Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "#{client_termname}\t#{client_termtype}",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| is_known_kitty_term(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false)
+}
+
+fn probe_response_supports_kitty(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf);
+    text.contains("\x1b_Gi=31;OK")
+}
+
+#[cfg(all(unix, not(test)))]
+fn probe_kitty_graphics_tty(in_tmux: bool) -> bool {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    let was_raw = crossterm::terminal::is_raw_mode_enabled().unwrap_or(false);
+    if !was_raw && crossterm::terminal::enable_raw_mode().is_err() {
+        return false;
+    }
+
+    let result = (|| -> bool {
+        let mut stdout = io::stdout();
+        // Query 1x1 pixel support without storing/displaying anything (`a=q`),
+        // followed by Primary Device Attributes (`CSI c`) as a fast terminator
+        // so non-Kitty terminals finish in a few milliseconds instead of
+        // waiting for the full timeout.
+        if write_kitty_apc(&mut stdout, in_tmux, "i=31,s=1,v=1,a=q,t=d,f=24;AAAA").is_err() {
+            return false;
+        }
+        if stdout.write_all(b"\x1b[c").is_err() || stdout.flush().is_err() {
+            return false;
+        }
+
+        let stdin = io::stdin();
+        let mut handle = stdin.lock();
+        let mut buf = Vec::with_capacity(128);
+        let deadline = Instant::now() + Duration::from_millis(180);
+
+        while Instant::now() < deadline {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(180) as u16;
+            let mut pfd = [nix::poll::PollFd::new(
+                stdin.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            match nix::poll::poll(&mut pfd, rem_ms) {
+                Ok(n) if n > 0 => {
+                    let mut tmp = [0u8; 64];
+                    match handle.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => {
+                            buf.extend_from_slice(&tmp[..k]);
+                            if probe_response_supports_kitty(&buf) {
+                                // Drain any trailing DA1 bytes briefly so they
+                                // don't leak into the TUI's first key read.
+                                let drain_until = Instant::now() + Duration::from_millis(25);
+                                while Instant::now() < drain_until && !buf.ends_with(b"c") {
+                                    let mut dpfd = [nix::poll::PollFd::new(
+                                        stdin.as_fd(),
+                                        nix::poll::PollFlags::POLLIN,
+                                    )];
+                                    if matches!(nix::poll::poll(&mut dpfd, 10u16), Ok(m) if m > 0) {
+                                        if let Ok(d) = handle.read(&mut tmp) {
+                                            if d == 0 {
+                                                break;
+                                            }
+                                            buf.extend_from_slice(&tmp[..d]);
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                return true;
+                            }
+                            // Stop early once the DA1 reply (`CSI ? ... c`) arrives.
+                            if buf.windows(2).any(|w| w == b"\x1b[") && buf.ends_with(b"c") {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        probe_response_supports_kitty(&buf)
+    })();
+
+    if !was_raw {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+    result
 }
 
 fn ensure_tmux_passthrough() -> bool {
@@ -807,5 +942,17 @@ mod tests {
         assert!(String::from_utf8(buf3)
             .unwrap()
             .contains(&format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2")));
+    }
+
+    #[test]
+    fn ssh_kitty_detection_helpers_recognize_ghostty_tmux_and_probe() {
+        assert!(is_known_kitty_term("xterm-ghostty"));
+        assert!(is_known_kitty_term("tmux-256color\tghostty 1.4.0"));
+        assert!(is_known_kitty_term("WezTerm 20260101"));
+        assert!(!is_known_kitty_term("xterm-256color"));
+        assert!(probe_response_supports_kitty(
+            b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c"
+        ));
+        assert!(!probe_response_supports_kitty(b"\x1b[?62;22c"));
     }
 }

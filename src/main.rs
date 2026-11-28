@@ -1,4 +1,4 @@
-//! Agent of Empires - Terminal session manager for AI coding agents
+// Armada - Terminal command center for parallel AI coding agents
 
 use agent_of_empires::cli::{self, Cli, Commands};
 use agent_of_empires::logging::{self, LogConfig, ProcessContext, SubscriberTarget};

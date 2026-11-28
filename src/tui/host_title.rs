@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Title restored when the TUI exits, and used when nothing is selected
 /// or the user has opted out.
-pub const FALLBACK_TITLE: &str = "aoe";
+pub const FALLBACK_TITLE: &str = "armada";
 
 /// Set when this process has written OSC 0, so TerminalGuard can restore
 /// [`FALLBACK_TITLE`] on exit without touching tabs we never named.
@@ -90,28 +90,28 @@ mod tests {
 
     #[test]
     fn formats_session_title_with_aoe_prefix() {
-        assert_eq!(format_tab_title(Some("fix auth")), "aoe: fix auth");
+        assert_eq!(format_tab_title(Some("fix auth")), "armada: fix auth");
     }
 
     #[test]
     fn empty_or_missing_title_is_bare_aoe() {
-        assert_eq!(format_tab_title(None), "aoe");
-        assert_eq!(format_tab_title(Some("")), "aoe");
-        assert_eq!(format_tab_title(Some("   ")), "aoe");
+        assert_eq!(format_tab_title(None), "armada");
+        assert_eq!(format_tab_title(Some("")), "armada");
+        assert_eq!(format_tab_title(Some("   ")), "armada");
     }
 
     #[test]
     fn strips_control_bytes_from_titles() {
         assert_eq!(sanitize_title("fix\x1b]0;pwn\x07 auth"), "fix]0;pwn auth");
-        assert_eq!(format_tab_title(Some("ok\nline")), "aoe: okline");
+        assert_eq!(format_tab_title(Some("ok\nline")), "armada: okline");
     }
 
     #[test]
     fn tracker_skips_unchanged_titles() {
         let mut t = HostTitleTracker::default();
-        assert_eq!(t.sync(true, Some("one")), Some("aoe: one".to_string()));
+        assert_eq!(t.sync(true, Some("one")), Some("armada: one".to_string()));
         assert_eq!(t.sync(true, Some("one")), None);
-        assert_eq!(t.sync(true, Some("two")), Some("aoe: two".to_string()));
+        assert_eq!(t.sync(true, Some("two")), Some("armada: two".to_string()));
     }
 
     #[test]
@@ -124,23 +124,23 @@ mod tests {
     #[test]
     fn tracker_restores_fallback_once_when_toggled_off() {
         let mut t = HostTitleTracker::default();
-        assert_eq!(t.sync(true, Some("one")), Some("aoe: one".to_string()));
-        assert_eq!(t.sync(false, Some("one")), Some("aoe".to_string()));
+        assert_eq!(t.sync(true, Some("one")), Some("armada: one".to_string()));
+        assert_eq!(t.sync(false, Some("one")), Some("armada".to_string()));
         assert_eq!(t.sync(false, Some("one")), None);
     }
 
     #[test]
     fn invalidate_forces_a_rewrite() {
         let mut t = HostTitleTracker::default();
-        assert_eq!(t.sync(true, Some("one")), Some("aoe: one".to_string()));
+        assert_eq!(t.sync(true, Some("one")), Some("armada: one".to_string()));
         t.invalidate();
-        assert_eq!(t.sync(true, Some("one")), Some("aoe: one".to_string()));
+        assert_eq!(t.sync(true, Some("one")), Some("armada: one".to_string()));
     }
 
     #[test]
     fn group_or_no_selection_uses_fallback_while_enabled() {
         let mut t = HostTitleTracker::default();
-        assert_eq!(t.sync(true, None), Some("aoe".to_string()));
+        assert_eq!(t.sync(true, None), Some("armada".to_string()));
         assert_eq!(t.sync(true, None), None);
     }
 
