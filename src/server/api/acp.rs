@@ -2730,64 +2730,65 @@ pub async fn acp_replay(
     // load; absent it stays on the forward `since` contract WS catch-up
     // and existing clients rely on.
     let backward = q.before.is_some();
-    let page = match q.before {
-        Some(before) => state
-            .acp_event_store
-            .replay_page_before(&id, before, Some(limit)),
-        None => state.acp_event_store.replay_page(&id, q.since, Some(limit)),
-    };
-    let highest_seq = page.highest_seq;
-    let lowest_seq = page.lowest_seq;
-    let next_cursor = page.last_scanned_seq;
-    let has_more = page.has_more;
-    // `view=rows` folds THIS page through `TranscriptModel` and returns the
-    // built rows instead of raw frames, keeping the pagination metadata
-    // identical so the client's recent-first / older-page cursor logic is
-    // unchanged. Per-page folding cannot see earlier context, so a page whose
-    // `tool_start` sits in an older page relies on `TranscriptModel`'s
-    // synth-on-missing-start (already implemented; the intended behavior).
     let want_rows = q.view.as_deref() == Some("rows");
-    let (frames, rows) = if want_rows {
-        let mut model = crate::acp::transcript::TranscriptModel::new();
-        for (seq, event) in &page.events {
-            model.apply_event(*seq, event);
+    let since = q.since;
+    let before = q.before;
+    let store = Arc::clone(&state.acp_event_store);
+    let session_id = id.clone();
+
+    // Offload SQLite page scan and transcript fold to the blocking pool so
+    // large reconnect replays never stall live WebSocket tasks on the Tokio
+    // runtime workers.
+    let replay = tokio::task::spawn_blocking(move || {
+        let page = match before {
+            Some(before) => store.replay_page_before(&session_id, before, Some(limit)),
+            None => store.replay_page(&session_id, since, Some(limit)),
+        };
+        let highest_seq = page.highest_seq;
+        let lowest_seq = page.lowest_seq;
+        let next_cursor = page.last_scanned_seq;
+        let has_more = page.has_more;
+        let (frames, rows) = if want_rows {
+            let mut model = crate::acp::transcript::TranscriptModel::new();
+            for (seq, event) in &page.events {
+                model.apply_event(*seq, event);
+            }
+            (Vec::new(), Some(model.rows().to_vec()))
+        } else {
+            let frames: Vec<crate::server::AcpBroadcastFrame> = page
+                .events
+                .into_iter()
+                .map(|(seq, event)| crate::server::AcpBroadcastFrame {
+                    session_id: session_id.clone(),
+                    seq,
+                    event: Arc::new(event),
+                })
+                .collect();
+            (frames, None)
+        };
+        let lost = match (backward, lowest_seq) {
+            (false, Some(lo)) => since < lo.saturating_sub(1),
+            _ => false,
+        };
+        ReplayResponse {
+            frames,
+            lost,
+            highest_seq,
+            lowest_seq,
+            next_cursor,
+            has_more,
+            rows,
         }
-        (Vec::new(), Some(model.rows().to_vec()))
-    } else {
-        let frames: Vec<crate::server::AcpBroadcastFrame> = page
-            .events
-            .into_iter()
-            .map(|(seq, event)| crate::server::AcpBroadcastFrame {
-                session_id: id.clone(),
-                seq,
-                event: Arc::new(event),
-            })
-            .collect();
-        (frames, None)
-    };
-    // `lost = true` when the client's `since` cursor predates the oldest
-    // seq still on disk. The retention cap can evict older events, so a
-    // client that returns after a long absence may legitimately need a
-    // full reload. With no events on disk yet, nothing is lost. Computed
-    // per request so a mid-loop prune is caught on whatever page first
-    // sees the gap, not only the first.
-    // Backward paging walks down only within what's stored, so the
-    // truncation signal doesn't apply; the client stops when `has_more`
-    // clears. `lost` stays a forward-replay concern.
-    let lost = match (backward, lowest_seq) {
-        (false, Some(lo)) => q.since < lo.saturating_sub(1),
-        _ => false,
-    };
-    Json(ReplayResponse {
-        frames,
-        lost,
-        highest_seq,
-        lowest_seq,
-        next_cursor,
-        has_more,
-        rows,
     })
-    .into_response()
+    .await;
+
+    match replay {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => {
+            tracing::error!(target: "http.api.acp", session = %id, "acp_replay blocking task failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Replay failed").into_response()
+        }
+    }
 }
 
 /// List existing Claude Code sessions on disk, newest first, for the import

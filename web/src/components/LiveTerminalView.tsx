@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
@@ -6,6 +6,10 @@ import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { KeyboardFab } from "./KeyboardFab";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
+
+const WebMediaPreviewModal = lazy(() =>
+  import("./WebMediaPreviewModal").then((m) => ({ default: m.WebMediaPreviewModal })),
+);
 import { ensureSession, ensureTerminal, pasteImage } from "../lib/api";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
@@ -95,11 +99,13 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
 
+  const [previewMediaPath, setPreviewMediaPath] = useState<string | null>(null);
   const [trackedSessionId, setTrackedSessionId] = useState(session.id);
   if (session.id !== trackedSessionId) {
     setTrackedSessionId(session.id);
     setEnsureState("pending");
     setEnsureError(null);
+    setPreviewMediaPath(null);
   }
   const lastEnsuredSessionIdRef = useRef<string | null>(null);
 
@@ -312,9 +318,20 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
           onInputFocusChange={setInputFocused}
           bottomAlign={surface === "agent"}
           keyboardOpen={keyboardOpen}
+          onOpenMedia={setPreviewMediaPath}
         />
         {coarse && live.state.connected && <KeyboardFab keyboardOpen={inputFocused} onToggle={toggleKeyboard} />}
       </div>
+
+      {previewMediaPath && (
+        <Suspense fallback={null}>
+          <WebMediaPreviewModal
+            sessionId={session.id}
+            mediaPath={previewMediaPath}
+            onClose={() => setPreviewMediaPath(null)}
+          />
+        </Suspense>
+      )}
 
       {coarse && live.state.connected && (
         <MobileTerminalToolbar

@@ -13,7 +13,7 @@ export function KeyboardFab({ keyboardOpen, onToggle }: Props) {
       // which would blur the terminal input BEFORE onClick runs and turn
       // every "close keyboard" tap into a re-open. onClick still fires.
       onMouseDown={(e) => e.preventDefault()}
-      className="absolute right-3 bottom-3 z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95"
+      className="absolute right-[max(0.75rem,env(safe-area-inset-right))] bottom-3 z-10 w-11 h-11 rounded-full bg-surface-800/95 border border-surface-700/40 text-text-secondary flex items-center justify-center shadow-lg select-none touch-manipulation [-webkit-tap-highlight-color:transparent] transition-transform duration-100 active:scale-95 active:bg-surface-700/90"
     >
       {keyboardOpen ? (
         <svg

@@ -556,39 +556,37 @@ fn fancy_pulse(anchor: &DateTime<Utc>, period_ms: u128) -> f32 {
     0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
 }
 
-/// Refined 1-cell animated status indicators for 2-line sidebar cards.
-/// Calm, compact glyphs with gentle Kanagawa color shimmer — unmistakable
-/// without ever pulling focus away from your code.
+/// Bold, full-diameter 1-cell circle/spinner/ring status indicators for 2-line
+/// sidebar cards. Preserves the original circular motif with fuller strokes and
+/// `Modifier::BOLD` so status colors read clearly at a glance.
 fn fancy_running_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let idx = ((fancy_anim_ms(created_at) / 150) as usize) % FRAMES.len();
+    const FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
+    let idx = ((fancy_anim_ms(created_at) / 180) as usize) % FRAMES.len();
     let t = fancy_pulse(created_at, 2000);
     let col = lerp_rgb(theme.running, theme.branch, t * 0.45);
-    (FRAMES[idx], Style::default().fg(col))
+    (FRAMES[idx], Style::default().fg(col).bold())
 }
 
 fn fancy_waiting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 4] = ["◉", "◎", "◉", "●"];
-    let idx = ((fancy_anim_ms(created_at) / 360) as usize) % FRAMES.len();
+    const FRAMES: [&str; 2] = ["◉", "◎"];
+    let idx = ((fancy_anim_ms(created_at) / 420) as usize) % FRAMES.len();
     let t = fancy_pulse(created_at, 1600);
     let col = lerp_rgb(theme.waiting, theme.title, t * 0.5);
     (FRAMES[idx], Style::default().fg(col).bold())
 }
 
 fn fancy_starting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 8] = ["⠁", "⠂", "⠄", "⡀", "⢀", "⠠", "⠐", "⠈"];
-    let idx = ((fancy_anim_ms(created_at) / 160) as usize) % FRAMES.len();
+    const FRAMES: [&str; 4] = ["◔", "◑", "◕", "○"];
+    let idx = ((fancy_anim_ms(created_at) / 180) as usize) % FRAMES.len();
     let t = fancy_pulse(created_at, 1600);
     let col = lerp_rgb(theme.accent, theme.branch, t * 0.4);
-    (FRAMES[idx], Style::default().fg(col))
+    (FRAMES[idx], Style::default().fg(col).bold())
 }
 
 fn fancy_unread_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 2] = ["●", "◉"];
-    let idx = ((fancy_anim_ms(created_at) / 500) as usize) % FRAMES.len();
     let t = fancy_pulse(created_at, 2000);
     let col = lerp_rgb(theme.unread, theme.text, t * 0.25);
-    (FRAMES[idx], Style::default().fg(col).bold())
+    (ICON_UNREAD, Style::default().fg(col).bold())
 }
 
 fn fancy_idle_fresh_indicator(
@@ -598,11 +596,11 @@ fn fancy_idle_fresh_indicator(
     idle_decay_window: Duration,
     theme: &Theme,
 ) -> (&'static str, Style) {
-    const FRAMES: [&str; 2] = ["✧", "·"];
+    const FRAMES: [&str; 2] = ["◉", "○"];
     let anchor = idle_entered_at.unwrap_or(*created_at);
-    let idx = ((fancy_anim_ms(&anchor) / 420) as usize) % FRAMES.len();
+    let idx = ((fancy_anim_ms(&anchor) / 480) as usize) % FRAMES.len();
     let base = theme.idle_color_at_age(idle_age, idle_decay_window);
-    (FRAMES[idx], Style::default().fg(base))
+    (FRAMES[idx], Style::default().fg(base).bold())
 }
 
 fn fancy_error_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
@@ -2494,7 +2492,7 @@ impl HomeView {
         // "waiting" even though the status was fine (#3038 follow-up). Bold both
         // the status spinner and the title instead, so neither ever lies about
         // status and the match still stands out.
-        let mut icon_style = style;
+        let mut icon_style = style.add_modifier(Modifier::BOLD);
         let mut text_style = if is_selected {
             selected_row_style(style, theme)
         } else {
@@ -2719,7 +2717,7 @@ impl HomeView {
 
                 let (mut glyph, mut g_style, mut t_style) = if is_shown_dormant && !unread {
                     let s = Style::default().fg(theme.dormant());
-                    ("◌", s, s)
+                    (ICON_DORMANT, s.bold(), s)
                 } else if unread {
                     let (g, gs) = fancy_unread_indicator(&inst.created_at, theme);
                     (g, gs, Style::default().fg(theme.unread).bold())
@@ -2748,15 +2746,15 @@ impl HomeView {
                         Status::Idle => {
                             let ts = Style::default()
                                 .fg(theme.idle_color_at_age(idle_age, self.idle_decay_window));
-                            ("○", ts, ts)
+                            (ICON_IDLE, ts.bold(), ts)
                         }
                         Status::Unknown => {
                             let ts = Style::default().fg(theme.waiting);
-                            ("·", ts, ts)
+                            (ICON_UNKNOWN, ts.bold(), ts)
                         }
                         Status::Stopped => {
                             let ts = Style::default().fg(theme.dimmed);
-                            ("·", ts, ts)
+                            (ICON_STOPPED, ts.bold(), ts)
                         }
                         Status::Error => {
                             let (g, gs) = fancy_error_indicator(&inst.created_at, theme);
@@ -2773,14 +2771,14 @@ impl HomeView {
                         }
                         Status::Deleting => {
                             let ts = Style::default().fg(theme.waiting);
-                            ("…", ts, ts)
+                            (ICON_DELETING, ts.bold(), ts)
                         }
                     }
                 };
                 if archived_or_trashed && !matches!(inst.status, Status::Error | Status::Deleting) {
-                    glyph = "·";
-                    g_style = Style::default().fg(theme.dimmed);
-                    t_style = g_style;
+                    glyph = ICON_STOPPED;
+                    g_style = Style::default().fg(theme.dimmed).bold();
+                    t_style = Style::default().fg(theme.dimmed);
                 } else if attention_snoozed {
                     glyph = "z";
                     g_style = Style::default()
@@ -2815,15 +2813,15 @@ impl HomeView {
                 let (mut glyph, mut g_style, mut t_style) = if terminal_running {
                     let (g, _) = fancy_running_indicator(&inst.created_at, theme);
                     let s = Style::default().fg(theme.terminal_active);
-                    (g, s, s)
+                    (g, s.bold(), s)
                 } else {
                     let s = Style::default().fg(theme.dimmed);
-                    ("○", s, s)
+                    (ICON_IDLE, s.bold(), s)
                 };
                 if archived_or_trashed {
-                    glyph = "·";
-                    g_style = Style::default().fg(theme.dimmed);
-                    t_style = g_style;
+                    glyph = ICON_STOPPED;
+                    g_style = Style::default().fg(theme.dimmed).bold();
+                    t_style = Style::default().fg(theme.dimmed);
                 } else if attention_snoozed {
                     glyph = "z";
                     g_style = Style::default()
@@ -2845,10 +2843,10 @@ impl HomeView {
                 if tool_running {
                     let (g, _) = fancy_running_indicator(&inst.created_at, theme);
                     let s = Style::default().fg(theme.terminal_active);
-                    (g, s, s)
+                    (g, s.bold(), s)
                 } else {
                     let s = Style::default().fg(theme.dimmed);
-                    ("○", s, s)
+                    (ICON_IDLE, s.bold(), s)
                 }
             }
         };
@@ -3096,12 +3094,142 @@ impl HomeView {
         if !targets_this_pane || width == 0 || height == 0 {
             return;
         }
+        // Never flood the live pane with intermediate SIGWINCH reflows while
+        // the docked media split or sidebar glide is sliding; fire one clean
+        // resize the instant the animation settles.
+        if self.is_media_animating() {
+            self.anim_settle_resize_pending = true;
+            return;
+        }
         let next = (width, height);
         if self.live_send_last_resize != Some(next) {
             if let Some(worker) = &self.live_send_worker {
                 worker.resize(width, height);
             }
             self.live_send_last_resize = Some(next);
+            self.preview_wake.notify_one();
+        }
+    }
+
+    /// Enqueue a passive (non-live) `tmux resize-window` off the UI render
+    /// thread so opening/closing the docked media split or collapsing the
+    /// sidebar never stalls frame pacing with synchronous tmux forks.
+    fn dispatch_passive_resize_async(&mut self, tmux_name: String, width: u16, height: u16) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let worker = self.passive_resize_worker.get_or_insert_with(|| {
+            live_send::PassiveResizeWorker::spawn(self.preview_wake.clone())
+        });
+        let capture_wake = self
+            .preview_capture_worker
+            .as_ref()
+            .map(live_send::LiveCaptureWorker::waker);
+        worker.request(tmux_name, width, height, capture_wake);
+    }
+
+    /// Pre-fire ONE off-thread resize to the exact final settled chat geometry
+    /// at the start of a docked media split or sidebar slide animation so tmux
+    /// and the agent reflow in parallel with the ~150ms glide instead of
+    /// waiting until after the animation finishes.
+    fn prefire_settled_preview_resize(&mut self, outer_area: Rect) {
+        if !self.is_media_animating() || !matches!(self.view_mode, ViewMode::Structured) {
+            return;
+        }
+        let Some(id) = self.selected_session.clone() else {
+            return;
+        };
+        let Some(inst) = self.get_instance(&id) else {
+            return;
+        };
+        if inst.is_archived() || inst.is_trashed() || inst.is_structured() {
+            return;
+        }
+        let tmux_name = crate::tmux::Session::resolve_name(&inst.id, &inst.title);
+        let info_h = preview::agent_info_height(inst);
+
+        // Compute the final outer width once any active sidebar glide finishes.
+        let mut settled_outer = outer_area;
+        if let Some(anim) = self.sidebar_anim {
+            let avail = self.main_area_width;
+            if avail > 0 {
+                let final_w = if anim.to_collapsed {
+                    avail.saturating_sub(responsive::COLLAPSED_STRIP_WIDTH.min(avail))
+                } else {
+                    let list_w = self
+                        .list_width
+                        .min(avail.saturating_sub(responsive::PREVIEW_MIN_WIDTH.saturating_add(1)))
+                        .max(10);
+                    avail.saturating_sub(list_w.saturating_add(1))
+                };
+                settled_outer.width = final_w;
+            }
+        }
+
+        // Apply the final docked media split geometry (opening -> 55% chat,
+        // closing -> 100% chat).
+        let chat_outer = if self
+            .media_preview
+            .as_ref()
+            .is_some_and(|m| m.is_docked() && !m.is_closing())
+        {
+            if settled_outer.width >= 68 {
+                let target_w = ((settled_outer.width as f32) * 0.45).round() as u16;
+                let chat_w = settled_outer
+                    .width
+                    .saturating_sub(target_w.saturating_add(1));
+                Rect {
+                    width: chat_w.max(20),
+                    ..settled_outer
+                }
+            } else if settled_outer.height >= 16 {
+                let target_h = ((settled_outer.height as f32) * 0.50).round() as u16;
+                let chat_h = settled_outer.height.saturating_sub(target_h);
+                Rect {
+                    height: chat_h.max(6),
+                    ..settled_outer
+                }
+            } else {
+                return;
+            }
+        } else {
+            settled_outer
+        };
+
+        // Mirror Block::ALL + Padding::horizontal(1) + PreviewLayout::compute.
+        let inner = Rect {
+            x: 0,
+            y: 0,
+            width: chat_outer.width.saturating_sub(4),
+            height: chat_outer.height.saturating_sub(2),
+        };
+        let compact = chat_outer.width < responsive::STACKED_BREAKPOINT;
+        let output =
+            preview::PreviewLayout::compute(inner, compact, self.show_preview_info, info_h).output;
+        if output.width == 0 || output.height == 0 {
+            return;
+        }
+
+        let in_live_agent = self
+            .live_send
+            .as_ref()
+            .is_some_and(|s| s.target == live_send::LiveSendTarget::Agent);
+        if in_live_agent {
+            let next = (output.width, output.height);
+            if self.live_send_last_resize != Some(next) {
+                if let Some(worker) = &self.live_send_worker {
+                    worker.resize(output.width, output.height);
+                }
+                self.live_send_last_resize = Some(next);
+            }
+        } else if self.live_send.is_none() {
+            let want = (id, output.width, output.height);
+            if self.anim_prefired_resize.as_ref() != Some(&want)
+                && self.preview_pane_synced.as_ref() != Some(&want)
+            {
+                self.dispatch_passive_resize_async(tmux_name, output.width, output.height);
+                self.anim_prefired_resize = Some(want);
+            }
         }
     }
 
@@ -3152,19 +3280,26 @@ impl HomeView {
             .as_ref()
             .is_some_and(|worker| worker.vt_active());
 
+        let animating = self.is_media_animating();
         let cache = select(self);
         let idle_elapsed = cache.last_refresh.elapsed().as_millis();
+        // While a layout slide animation (docked media split or sidebar glide)
+        // is in flight, hold the cached snapshot instead of running synchronous
+        // `tmux capture-pane` forks on every intermediate width. Once settled,
+        // the first frame immediately sees `cache.dimensions != (width, height)`
+        // and refreshes cleanly at the final geometry.
         let needs_refresh = force
             || cache.session_id.as_ref() != Some(&id)
-            || cache.dimensions != (width, height)
-            || capture_window_stale(
-                frozen,
-                cache.captured_lines,
-                height,
-                visible_rows,
-                scroll_offset,
-            )
-            || idle_poll_due(frozen, idle_elapsed, worker_covers_idle, worker_is_vt);
+            || (!animating
+                && (cache.dimensions != (width, height)
+                    || capture_window_stale(
+                        frozen,
+                        cache.captured_lines,
+                        height,
+                        visible_rows,
+                        scroll_offset,
+                    )
+                    || idle_poll_due(frozen, idle_elapsed, worker_covers_idle, worker_is_vt)));
         if !needs_refresh {
             return;
         }
@@ -3309,7 +3444,16 @@ impl HomeView {
         let Some(content) = worker.take_latest() else {
             return false;
         };
-        let captured_lines = select(self).store_capture(content, id, (width, height));
+        let animating = self.is_media_animating();
+        let cache = select(self);
+        // Preserve the real tmux dimensions while sliding so intermediate
+        // animation widths don't mask the post-settle dimension check.
+        let store_dims = if animating && cache.session_id.as_deref() == Some(id.as_str()) {
+            cache.dimensions
+        } else {
+            (width, height)
+        };
+        let captured_lines = cache.store_capture(content, id, store_dims);
         // `set_capture_lines` is async, so this frame may carry a capture
         // produced under a smaller line budget (the user just scrolled back
         // or the pane grew). If it doesn't cover the requested window, fall
@@ -3377,61 +3521,53 @@ impl HomeView {
         // doesn't SIGWINCH-storm the agent; the dedup is invalidated on attach
         // and on live enter/exit, where the real window size changes under us.
         // Live-send owns its own resize through the worker above, so skip there.
-        if !in_live && width > 0 && height > 0 {
+        let animating = self.is_media_animating();
+        let post_anim_settle = if animating {
+            self.anim_settle_resize_pending = true;
+            self.preview_pane_pending = None;
+            false
+        } else {
+            std::mem::take(&mut self.anim_settle_resize_pending)
+        };
+        if !animating && !in_live && width > 0 && height > 0 {
             if let Some(id) = self.selected_session.clone() {
                 let want = (id, width, height);
-                match passive_resize_step(
-                    &want,
-                    self.preview_pane_synced.as_ref(),
-                    self.preview_pane_pending.as_ref(),
-                ) {
-                    PassiveResizeStep::InSync => self.preview_pane_pending = None,
-                    PassiveResizeStep::Arm => {
-                        self.preview_pane_pending = Some(want);
-                        // Nudge the event loop so the confirming refresh isn't
-                        // left to the next natural wake: outside live-send an
-                        // idle home view can go up to the disk-heartbeat
-                        // interval (~5s) between draws, and the debounce would
-                        // hold a real resize hostage for that long. On the
-                        // nudged frame a genuine change Fires immediately,
-                        // while a one-frame toast transient lands back InSync,
-                        // still without touching tmux.
-                        self.preview_wake.notify_one();
+                // If we already pre-fired this exact resize off-thread at the
+                // start of the slide animation, record it synced without
+                // firing a duplicate tmux resize.
+                if self.anim_prefired_resize.as_ref() == Some(&want) {
+                    self.preview_pane_synced = Some(want);
+                    self.preview_pane_pending = None;
+                    self.anim_prefired_resize = None;
+                } else {
+                    self.anim_prefired_resize = None;
+                    // Right after a slide animation settles, skip the extra
+                    // 1-frame debounce so the dialogue pane snaps to its final
+                    // geometry immediately (still a no-op if already `InSync`).
+                    if post_anim_settle && self.preview_pane_synced.as_ref() != Some(&want) {
+                        self.preview_pane_pending = Some(want.clone());
                     }
-                    PassiveResizeStep::Fire => {
-                        // Only record the dedup once the pane actually exists and was
-                        // resized. If a Stopped session we're viewing is started later
-                        // without an attach in this instance to clear the dedup (e.g.
-                        // a peer or the web structured view launches it), marking it synced now
-                        // would pin the preview to the pre-start size and keep clipping
-                        // until the next geometry change. Leaving it unset (and the
-                        // pending slot armed) retries on the next refresh; `exists()`
-                        // is cache-backed, so the retry is cheap.
-                        if let Some(session) = self
-                            .get_instance(&want.0)
-                            .and_then(|inst| inst.tmux_session().ok())
-                            .filter(|s| s.exists())
-                        {
-                            // Defer to anything actually driving this session's
-                            // size: a real tmux client (this TUI's own
-                            // `switch-client` attach registers no size owner, so
-                            // without the `is_attached` check the passive resize
-                            // shrank the window the user just attached to back to
-                            // the preview dimensions, #3071), or an active size
-                            // owner (a phone/desktop live client, or this TUI's
-                            // own live-send below). The detached preview is a
-                            // passive display, so it only sizes a session nobody
-                            // else is driving and never claims the lock itself;
-                            // leaving the dedup unset retries once the client
-                            // detaches or the owner disconnects.
-                            //
-                            // `is_attached` is checked first: it is one tmux call
-                            // against `has_active_size_owner`'s two, and being
-                            // attached is the sticky state here (the skip leaves
-                            // the pending slot armed, so this block re-runs every
-                            // poll for as long as the user stays attached).
-                            if !session.is_attached() && !session.has_active_size_owner() {
-                                session.resize_window(width, height);
+                    match passive_resize_step(
+                        &want,
+                        self.preview_pane_synced.as_ref(),
+                        self.preview_pane_pending.as_ref(),
+                    ) {
+                        PassiveResizeStep::InSync => self.preview_pane_pending = None,
+                        PassiveResizeStep::Arm => {
+                            self.preview_pane_pending = Some(want);
+                            self.preview_wake.notify_one();
+                        }
+                        PassiveResizeStep::Fire => {
+                            if let Some(session) = self
+                                .get_instance(&want.0)
+                                .and_then(|inst| inst.tmux_session().ok())
+                                .filter(|s| s.exists())
+                            {
+                                self.dispatch_passive_resize_async(
+                                    session.name().to_string(),
+                                    width,
+                                    height,
+                                );
                                 self.preview_pane_synced = Some(want);
                                 self.preview_pane_pending = None;
                             }
@@ -3692,6 +3828,11 @@ impl HomeView {
             );
             return;
         }
+
+        // Pre-fire ONE off-thread resize to the exact final settled chat width
+        // at the start of any docked media split or sidebar glide so tmux and
+        // the agent reflow in parallel with the slide animation.
+        self.prefire_settled_preview_resize(area);
 
         // Side-by-side docked media preview with smooth cubic ease-out slide-in /
         // slide-out motion and a 1-column floating gutter between the live chat
@@ -6801,5 +6942,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn status_indicators_are_single_cell_bold_and_circle_motif() {
+        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+        let now = Utc::now();
+        let indicators = [
+            ("running", fancy_running_indicator(&now, &theme)),
+            ("waiting", fancy_waiting_indicator(&now, &theme)),
+            ("starting", fancy_starting_indicator(&now, &theme)),
+            ("unread", fancy_unread_indicator(&now, &theme)),
+            (
+                "idle_fresh",
+                fancy_idle_fresh_indicator(
+                    &now,
+                    Some(now),
+                    Some(Duration::from_secs(5)),
+                    Duration::from_secs(60),
+                    &theme,
+                ),
+            ),
+            ("error", fancy_error_indicator(&now, &theme)),
+        ];
+        for (label, (glyph, style)) in indicators {
+            assert_eq!(
+                unicode_width::UnicodeWidthStr::width(glyph),
+                1,
+                "{label} glyph {glyph:?} must be 1 cell wide"
+            );
+            assert!(
+                style.add_modifier.contains(Modifier::BOLD),
+                "{label} indicator must render bold for high visibility"
+            );
+        }
+        for (label, glyph) in [
+            ("ICON_IDLE", ICON_IDLE),
+            ("ICON_UNREAD", ICON_UNREAD),
+            ("ICON_STOPPED", ICON_STOPPED),
+            ("ICON_UNKNOWN", ICON_UNKNOWN),
+            ("ICON_DORMANT", ICON_DORMANT),
+            ("ICON_ERROR", ICON_ERROR),
+            ("ICON_DELETING", ICON_DELETING),
+        ] {
+            assert_eq!(
+                unicode_width::UnicodeWidthStr::width(glyph),
+                1,
+                "{label} glyph {glyph:?} must be 1 cell wide"
+            );
+        }
+        assert_eq!(fancy_unread_indicator(&now, &theme).0, ICON_UNREAD);
     }
 }

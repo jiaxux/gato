@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import { DockGroups, type DockGroupView } from "./DockGroups";
@@ -34,10 +34,20 @@ interface Props {
  *  row. Hidden by the parent when it has no open panes. Holds one or more
  *  stacked groups. Desktop only; mobile uses the single full-viewport view
  *  picker. */
-export function BottomDock({ groups, descriptorFor, renderBody, onActivate, onClose, onMove, onNewTerminal }: Props) {
+export const BottomDock = memo(function BottomDock({
+  groups,
+  descriptorFor,
+  renderBody,
+  onActivate,
+  onClose,
+  onMove,
+  onNewTerminal,
+}: Props) {
   const [height, setHeight] = useState(loadHeight);
   const ref = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
+  const pendingHeightRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -47,21 +57,39 @@ export function BottomDock({ groups, descriptorFor, renderBody, onActivate, onCl
   }, []);
 
   useEffect(() => {
+    const flushHeight = () => {
+      rafRef.current = null;
+      const next = pendingHeightRef.current;
+      if (next !== null) {
+        pendingHeightRef.current = null;
+        setHeight(next);
+      }
+    };
     const onMouseMove = (e: MouseEvent) => {
       if (!dragging.current || !ref.current) return;
       const floor = ref.current.getBoundingClientRect().bottom;
       const next = floor - e.clientY;
       if (next < MIN_HEIGHT || e.clientY < MIN_TOP_PX) return;
-      setHeight(next);
+      pendingHeightRef.current = next;
+      if (rafRef.current === null) {
+        rafRef.current = requestAnimationFrame(flushHeight);
+      }
     };
     const settle = () => {
       if (!dragging.current) return;
       dragging.current = false;
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      const pending = pendingHeightRef.current;
+      pendingHeightRef.current = null;
       setHeight((h) => {
-        safeSetItem(HEIGHT_KEY, String(h));
-        return h;
+        const finalHeight = pending ?? h;
+        safeSetItem(HEIGHT_KEY, String(finalHeight));
+        return finalHeight;
       });
       window.dispatchEvent(new Event("resize"));
     };
@@ -70,6 +98,10 @@ export function BottomDock({ groups, descriptorFor, renderBody, onActivate, onCl
     return () => {
       document.removeEventListener("mousemove", onMouseMove);
       document.removeEventListener("mouseup", settle);
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       if (dragging.current) {
         dragging.current = false;
         document.body.style.cursor = "";
@@ -79,7 +111,11 @@ export function BottomDock({ groups, descriptorFor, renderBody, onActivate, onCl
   }, []);
 
   return (
-    <div ref={ref} className="hidden md:flex flex-col shrink-0 border-t border-surface-700/60" style={{ height }}>
+    <div
+      ref={ref}
+      className="hidden md:flex flex-col shrink-0 border-t border-surface-700/60 pb-[env(safe-area-inset-bottom)]"
+      style={{ height }}
+    >
       <div
         data-testid="bottom-dock-resize"
         onMouseDown={handleMouseDown}
@@ -97,4 +133,4 @@ export function BottomDock({ groups, descriptorFor, renderBody, onActivate, onCl
       />
     </div>
   );
-}
+});

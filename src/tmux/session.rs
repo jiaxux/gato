@@ -1471,6 +1471,8 @@ impl Session {
                 &window_rows.to_string(),
             ])
             .output();
+        #[cfg(unix)]
+        crate::tmux::vt::notify_resized(&self.name, cols, rows);
     }
 
     /// Read the live vertical chrome (status-bar rows) for `pane_target` from

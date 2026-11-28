@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, memo, Suspense, useMemo } from "react";
 
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane } from "./PairedTerminal";
@@ -48,8 +48,9 @@ interface Props {
 }
 
 function layerClass(active: boolean): string {
-  const base = "absolute inset-0 flex flex-col min-h-0 overflow-hidden";
-  return active ? base : `${base} invisible pointer-events-none`;
+  const base =
+    "absolute inset-0 flex flex-col min-h-0 overflow-hidden transition-opacity duration-150 ease-out motion-reduce:transition-none";
+  return active ? `${base} opacity-100` : `${base} opacity-0 invisible pointer-events-none`;
 }
 
 /** The single full-viewport pane shown below the `md` breakpoint (#1452).
@@ -57,7 +58,7 @@ function layerClass(active: boolean): string {
  *  terminal and the paired shell (once first opened) stay mounted but
  *  hidden via `visibility` so their PTY, scrollback, and focus survive
  *  view switches; `display:none` would collapse xterm geometry to zero. */
-export function MobileMainPane({
+export const MobileMainPane = memo(function MobileMainPane({
   view,
   pluginPanes,
   onBackToAgent,
@@ -91,19 +92,21 @@ export function MobileMainPane({
   const activePluginPane = isPluginPaneId(view) ? (pluginPanes.find((p) => p.id === view) ?? null) : null;
   const viewLabel =
     view === "diff" ? "Diff" : view === "paired" ? "Paired terminal" : (activePluginPane?.title ?? "Plugin");
+  const terminalSessions = useMemo(() => sessions.filter((session) => session.view !== "structured"), [sessions]);
 
   return (
-    <div className="flex-1 flex flex-col min-h-0">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0">
       {view !== "agent" && (
-        <div className="flex items-center gap-2 h-9 px-2 border-b border-surface-700/60 bg-surface-900 shrink-0">
+        <div className="flex items-center gap-2 min-h-11 px-2 border-b border-surface-700/60 bg-surface-900 shrink-0">
           <button
+            type="button"
             onClick={onBackToAgent}
             data-testid="mobile-back-to-agent"
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-xs text-text-secondary hover:text-text-primary hover:bg-surface-800 cursor-pointer transition-colors"
+            className="inline-flex items-center gap-1.5 min-h-11 min-w-11 px-3 py-2 rounded-lg text-sm font-medium text-text-secondary hover:text-text-primary hover:bg-surface-800 active:bg-surface-800/90 active:scale-[0.98] cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-100"
           >
             <span aria-hidden>&larr;</span> Agent
           </button>
-          <span className="text-xs text-text-dim">{viewLabel}</span>
+          <span className="text-sm font-medium text-text-dim truncate">{viewLabel}</span>
         </div>
       )}
       <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden">
@@ -138,7 +141,7 @@ export function MobileMainPane({
             >
               <TerminalSessionStack
                 activeSessionId={activeSessionId!}
-                sessions={sessions.filter((session) => session.view !== "structured")}
+                sessions={terminalSessions}
                 persistent={webSettings.persistentTerminals}
                 maxPersistentTerminals={webSettings.maxPersistentTerminals}
               />
@@ -167,7 +170,7 @@ export function MobileMainPane({
           // Reserve the bottom home-indicator inset here (the App root no longer
           // does; see index.css .safe-area-inset) so the last diff row clears it.
           <div
-            className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
+            className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900 animate-fade-in overscroll-y-contain"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
             {selectedFilePath && activeSessionId ? (
@@ -215,7 +218,7 @@ export function MobileMainPane({
           // paired wrappers); the App root no longer does. Collapses to 0 with
           // the keyboard open and on desktop.
           <div
-            className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
+            className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900 animate-fade-in overscroll-y-contain"
             data-testid="mobile-plugin-layer"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
@@ -250,4 +253,4 @@ export function MobileMainPane({
       )}
     </div>
   );
-}
+});

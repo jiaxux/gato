@@ -121,3 +121,37 @@ describe("MobileTerminalToolbar Ctrl latch", () => {
     expect(ctrl.getAttribute("aria-pressed")).toBe("false");
   });
 });
+
+describe("MobileTerminalToolbar font-size & touch targets", () => {
+  afterEach(() => {
+    window.localStorage?.removeItem("aoe-web-settings");
+  });
+
+  it("gives every toolbar button >= 44px Apple HIG hit area and touch-manipulation", () => {
+    renderToolbar();
+    const buttons = screen.getAllByRole("button");
+    expect(buttons.length).toBeGreaterThanOrEqual(9);
+    for (const btn of buttons) {
+      expect(btn.className).toContain("min-w-[44px]");
+      expect(btn.className).toContain("h-11");
+      expect(btn.className).toContain("touch-manipulation");
+    }
+  });
+
+  it("adjusts and persists mobileFontSize in one tap starting from 13px default", () => {
+    window.localStorage?.removeItem("aoe-web-settings");
+    renderToolbar();
+
+    const inc = screen.getByRole("button", { name: "Increase font size" });
+    const dec = screen.getByRole("button", { name: "Decrease font size" });
+
+    fireEvent.click(inc);
+    expect(JSON.parse(window.localStorage.getItem("aoe-web-settings")!).mobileFontSize).toBe(14);
+
+    fireEvent.click(dec);
+    expect(JSON.parse(window.localStorage.getItem("aoe-web-settings")!).mobileFontSize).toBe(13);
+
+    fireEvent.click(dec);
+    expect(JSON.parse(window.localStorage.getItem("aoe-web-settings")!).mobileFontSize).toBe(12);
+  });
+});

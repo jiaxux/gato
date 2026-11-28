@@ -14,7 +14,7 @@
 // AcpRuntime.tsx. We never let assistant-ui own the chat state; it
 // only renders what we feed it and surfaces user actions back.
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MessagePrimitive, ThreadPrimitive, useAuiState } from "@assistant-ui/react";
 import {
   AlertTriangle,
@@ -182,8 +182,10 @@ export function StructuredView(props: Props) {
   // Tool-card density is a client-side view preference (localStorage),
   // not reducer state and not a daemon config field. See #1767.
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
+  const fileRefContextValue = useMemo(() => ({ onOpenFileRef, fileRefSession }), [onOpenFileRef, fileRefSession]);
+  const handleToggleClearedTurns = useCallback(() => setShowClearedTurns((v) => !v), []);
   return (
-    <AcpFileRefContext.Provider value={{ onOpenFileRef, fileRefSession }}>
+    <AcpFileRefContext.Provider value={fileRefContextValue}>
       <AcpSessionContext.Provider value={sessionId}>
         <AgentProfileProvider toolKey={tool} clearAliases={clearAliases}>
           <ToolDisplayModeProvider density={toolDensity}>
@@ -195,15 +197,13 @@ export function StructuredView(props: Props) {
               showClearedTurns={showClearedTurns}
             >
               {(ctx) => (
-                <BackgroundAgentsContext.Provider
-                  value={{ agents: ctx.state.backgroundAgents, openPane: onOpenAgentsPane }}
-                >
+                <BackgroundAgentsBridge agents={ctx.state.backgroundAgents} openPane={onOpenAgentsPane}>
                   <AcpChrome
                     sessionId={sessionId}
                     acpWorkerState={acpWorkerState}
                     acpAgent={acpAgent}
                     showClearedTurns={showClearedTurns}
-                    onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
+                    onToggleClearedTurns={handleToggleClearedTurns}
                     toolDensity={toolDensity}
                     onToggleToolDensity={toggleToolDensity}
                     archivedAt={archivedAt}
@@ -213,7 +213,7 @@ export function StructuredView(props: Props) {
                     isSandboxed={isSandboxed}
                     {...ctx}
                   />
-                </BackgroundAgentsContext.Provider>
+                </BackgroundAgentsBridge>
               )}
             </AcpRuntime>
           </ToolDisplayModeProvider>
@@ -221,6 +221,19 @@ export function StructuredView(props: Props) {
       </AcpSessionContext.Provider>
     </AcpFileRefContext.Provider>
   );
+}
+
+function BackgroundAgentsBridge({
+  agents,
+  openPane,
+  children,
+}: {
+  agents: AcpState["backgroundAgents"];
+  openPane?: () => void;
+  children: React.ReactNode;
+}) {
+  const value = useMemo(() => ({ agents, openPane }), [agents, openPane]);
+  return <BackgroundAgentsContext.Provider value={value}>{children}</BackgroundAgentsContext.Provider>;
 }
 
 /** Inline style for the structured-view root, which is a fixed-height flex
@@ -270,15 +283,16 @@ function structuredViewFontStyle(
 export function StructuredViewRoot({ children }: { children: React.ReactNode }) {
   const { keyboardHeight } = useMobileKeyboard();
   const { settings } = useWebSettings();
+  const style = useMemo(
+    () =>
+      structuredViewFontStyle(keyboardHeight, settings.structuredMobileFontSize, settings.structuredDesktopFontSize),
+    [keyboardHeight, settings.structuredMobileFontSize, settings.structuredDesktopFontSize],
+  );
   return (
     <div
       data-testid="structured-view-root"
       className="acp-conversation-scope flex h-full flex-col bg-surface-900 text-text-primary"
-      style={structuredViewFontStyle(
-        keyboardHeight,
-        settings.structuredMobileFontSize,
-        settings.structuredDesktopFontSize,
-      )}
+      style={style}
     >
       {children}
     </div>
@@ -348,7 +362,7 @@ function AcpChrome({
   // reducer always appends the divider as the last row at clear time,
   // so the count is `lastClearIndex` (rows before it are the cleared
   // history). See #1101.
-  const clearedSummary = (() => {
+  const clearedSummary = useMemo(() => {
     let lastClearIndex = -1;
     for (let i = state.activity.length - 1; i >= 0; i -= 1) {
       if (state.activity[i]!.kind === "session_cleared") {
@@ -358,7 +372,7 @@ function AcpChrome({
     }
     if (lastClearIndex < 0) return null;
     return { hiddenCount: lastClearIndex };
-  })();
+  }, [state.activity]);
   // Composer prefill keyed for re-fires; set by the
   // ContextPrimerBanner on click. Local rather than on AcpState
   // because it's a one-shot UI action, not part of the event log.
@@ -404,6 +418,10 @@ function AcpChrome({
   const belowViewportRef = useRef<HTMLDivElement | null>(null);
   const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const wasAtBottomRef = useRef<boolean>(true);
+  // True while the user's finger is physically on the transcript viewport.
+  // Keeps streaming ResizeObserver / chrome-transition re-pins from yanking
+  // scrollTop away while the user is dragging up to read earlier messages.
+  const userTouchingRef = useRef<boolean>(false);
   // Timestamp (ms) of the last sample that saw us pinned to the bottom. Used by
   // the keyboard-transition re-pin below: opening the soft keyboard resizes the
   // viewport and iOS fires an interim scroll that flips `wasAtBottomRef` to
@@ -531,6 +549,18 @@ function AcpChrome({
       gestureActive = true;
       scheduleGestureClear();
     };
+    const onTouchStart = () => {
+      userTouchingRef.current = true;
+      // Arm gesture tracking from the very first touch frame so an immediate
+      // upward drag is recognized as user intent on the first scroll event,
+      // even before touchmove fires on iOS WebKit.
+      gestureActive = true;
+      if (gestureClearTimer) window.clearTimeout(gestureClearTimer);
+    };
+    const onTouchEnd = () => {
+      userTouchingRef.current = false;
+      scheduleGestureClear();
+    };
     const sample = (force = false) => {
       if (force || !isCoarse || gestureActive) {
         const pinned = isPinnedToBottom(vp.scrollTop, vp.clientHeight, vp.scrollHeight);
@@ -552,7 +582,7 @@ function AcpChrome({
         }
         // Momentum after a flick keeps firing `scroll` with no fresh touchmove;
         // keep the gesture alive so those frames still count as the user's.
-        if (gestureActive) scheduleGestureClear();
+        if (gestureActive && !userTouchingRef.current) scheduleGestureClear();
       }
       // Decision (overflow gate, arm, cooldown) lives in a pure helper so
       // it's unit-tested away from the DOM. See historyScroll.ts / #2236.
@@ -572,7 +602,10 @@ function AcpChrome({
     sample(true);
     vp.addEventListener("scroll", onScroll, { passive: true });
     vp.addEventListener("wheel", markGesture, { passive: true });
+    vp.addEventListener("touchstart", onTouchStart, { passive: true });
     vp.addEventListener("touchmove", markGesture, { passive: true });
+    vp.addEventListener("touchend", onTouchEnd, { passive: true });
+    vp.addEventListener("touchcancel", onTouchEnd, { passive: true });
     // The soft keyboard slides the visual viewport over ~300ms and fires
     // `visualViewport` "resize" on every frame of that animation. Pinning to
     // the bottom synchronously in that handler makes the transcript track the
@@ -581,7 +614,7 @@ function AcpChrome({
     // when we are stuck to the bottom; a scrolled-up reader is left alone.
     const vv = typeof window !== "undefined" ? window.visualViewport : null;
     const onVvResize = () => {
-      if (wasAtBottomRef.current) vp.scrollTop = vp.scrollHeight;
+      if (wasAtBottomRef.current && !userTouchingRef.current) vp.scrollTop = vp.scrollHeight;
     };
     vv?.addEventListener("resize", onVvResize);
 
@@ -648,7 +681,7 @@ function AcpChrome({
         pendingScrollAnchorRef.current = null;
         return;
       }
-      if (wasAtBottomRef.current) {
+      if (wasAtBottomRef.current && !userTouchingRef.current) {
         vp.scrollTop = vp.scrollHeight;
       }
     });
@@ -659,11 +692,15 @@ function AcpChrome({
       contentRo.disconnect();
       vp.removeEventListener("scroll", onScroll);
       vp.removeEventListener("wheel", markGesture);
+      vp.removeEventListener("touchstart", onTouchStart);
       vp.removeEventListener("touchmove", markGesture);
+      vp.removeEventListener("touchend", onTouchEnd);
+      vp.removeEventListener("touchcancel", onTouchEnd);
       vv?.removeEventListener("resize", onVvResize);
       window.removeEventListener("pagehide", saveScroll);
       document.removeEventListener("visibilitychange", onVisibility);
       saveScroll();
+      userTouchingRef.current = false;
       if (gestureClearTimer) window.clearTimeout(gestureClearTimer);
     };
   }, [requestEarlierHistory, isCoarse, sessionId]);
@@ -701,6 +738,7 @@ function AcpChrome({
     let raf = 0;
     const start = performance.now();
     const pin = () => {
+      if (userTouchingRef.current || !wasAtBottomRef.current) return;
       vp.scrollTop = vp.scrollHeight;
       if (performance.now() - start < 500) raf = requestAnimationFrame(pin);
     };
@@ -802,12 +840,15 @@ function AcpChrome({
             the bottom of the scroll area, just above the composer. */}
         <div className="relative flex min-h-0 flex-1 flex-col">
           <ThreadPrimitive.Viewport
-            autoScroll
+            autoScroll={atBottom}
             ref={viewportRef}
             data-testid="acp-viewport"
-            className="flex-1 overflow-x-hidden overflow-y-auto"
+            className="acp-viewport-scroll flex-1 overflow-x-hidden overflow-y-auto"
           >
-            <div ref={messagesContentRef} className="mx-auto max-w-3xl xl:max-w-4xl 2xl:max-w-5xl px-4 py-6">
+            <div
+              ref={messagesContentRef}
+              className="mx-auto max-w-3xl xl:max-w-4xl 2xl:max-w-5xl min-w-0 px-3.5 sm:px-4 py-4 sm:py-6"
+            >
               <ThreadPrimitive.Empty>
                 <EmptyState onPick={sendPrompt} />
               </ThreadPrimitive.Empty>
@@ -833,19 +874,14 @@ function AcpChrome({
                     onClick={requestEarlierHistory}
                     disabled={loadingEarlierHistory}
                     data-testid="acp-load-earlier"
-                    className="h-8 rounded-md border border-surface-700 bg-surface-800 px-3 text-xs text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer disabled:cursor-default disabled:opacity-60"
+                    className="min-h-11 md:min-h-8 h-11 md:h-8 rounded-lg md:rounded-md border border-surface-700 bg-surface-800 px-4 md:px-3 text-sm md:text-xs text-text-secondary hover:bg-surface-700 hover:text-text-primary touch-manipulation transition-colors cursor-pointer disabled:cursor-default disabled:opacity-60"
                   >
                     {loadingEarlierHistory ? "Loading…" : "Load earlier messages"}
                   </button>
                 </div>
               )}
 
-              <ThreadPrimitive.Messages
-                components={{
-                  UserMessage,
-                  AssistantMessage,
-                }}
-              />
+              <ThreadPrimitive.Messages components={MESSAGE_COMPONENTS} />
 
               <ThreadPrimitive.If running>
                 {/* The turn is "running" while an elicitation or approval card is
@@ -895,7 +931,7 @@ function AcpChrome({
               // Centered, not bottom-right: the composer's collapse handle lives
               // at the bottom-right corner (edge="top", right-3) and the two
               // overlapped there.
-              className="absolute bottom-3 left-1/2 z-10 inline-flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-surface-700 bg-surface-800/95 text-text-secondary shadow-lg backdrop-blur transition-colors hover:text-text-primary active:scale-95"
+              className="absolute bottom-3 left-1/2 z-10 inline-flex h-11 w-11 -translate-x-1/2 items-center justify-center rounded-full border border-surface-700 bg-surface-800/95 text-text-secondary shadow-lg animate-slide-up touch-manipulation transition-[color,background-color,transform] duration-150 hover:text-text-primary active:scale-95 active:bg-surface-700/90"
             >
               <ChevronDown className="h-5 w-5" />
             </button>
@@ -911,7 +947,11 @@ function AcpChrome({
             and composer, which would only stash input into a queue that never
             drains, are not rendered. Archived / snoozed sessions are resumable,
             so they keep their composer. See #2529. */}
-        <div ref={belowViewportRef}>
+        <div
+          ref={belowViewportRef}
+          className="bg-surface-900"
+          style={keyboardOpen ? undefined : { paddingBottom: "env(safe-area-inset-bottom)" }}
+        >
           {!trashedAt && (
             <>
               <QueuedPromptsStrip
@@ -1008,24 +1048,7 @@ function AcpChrome({
 
 /* ── User & Assistant message templates ──────────────────────────── */
 
-function UserMessage() {
-  return (
-    <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
-      <MessagePrimitive.Parts
-        components={{
-          Text: UserText,
-        }}
-      />
-    </MessagePrimitive.Root>
-  );
-}
-
-/** Text-part renderer for user messages. Renders the structured
- *  `DiffCommentsUserCard` for diff-comments prompts: from the typed
- *  event payload carried on the message metadata (see #1123) for new
- *  prompts, or from the decoded base64 sentinel for legacy persisted
- *  prompts. Falls back to the classic chat bubble otherwise. */
-function UserText({ text }: { text: string }) {
+const UserText = memo(function UserText({ text }: { text: string }) {
   const typedPayload = useAuiState(
     (s) => (s.message.metadata?.custom as { diffComments?: unknown } | undefined)?.diffComments,
   );
@@ -1055,30 +1078,25 @@ function UserText({ text }: { text: string }) {
   // shift+enter shows as a visible line break while typing, so the sent
   // bubble must preserve that layout instead of collapsing it. See #1472.
   return (
-    <div className="max-w-[80%] min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm">
+    <div className="max-w-[88%] md:max-w-[80%] min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3.5 py-2 md:px-3 md:py-1.5 text-sm">
       <Markdown text={text} smooth={false} breaks />
     </div>
   );
-}
+});
 
-function AssistantMessage() {
+const USER_PART_COMPONENTS = {
+  Text: UserText,
+};
+
+const UserMessage = memo(function UserMessage() {
   return (
-    <MessagePrimitive.Root className="group mt-4 mr-auto w-full">
-      <div className="text-sm text-text-primary leading-relaxed">
-        <MessagePrimitive.Parts
-          components={{
-            Text: AssistantText,
-            tools: {
-              Override: AssistantToolCall,
-            },
-          }}
-        />
-      </div>
+    <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
+      <MessagePrimitive.Parts components={USER_PART_COMPONENTS} />
     </MessagePrimitive.Root>
   );
-}
+});
 
-function AssistantText({ text }: { text: string }) {
+const AssistantText = memo(function AssistantText({ text }: { text: string }) {
   // Smooth-reveal only the live streaming tail: an assistant message
   // whose runtime status is `running` is the one the agent is
   // actively chunking text into. Historical messages (loaded from
@@ -1089,7 +1107,7 @@ function AssistantText({ text }: { text: string }) {
   const isRunning = useAuiState((s) => s.message.status?.type === "running");
   if (!text) return null;
   return <Markdown text={text} smooth={isRunning} />;
-}
+});
 
 // assistant-ui's tool-call props are typed as JSON-only; in our app the
 // `result` payload is set in AcpRuntime to `{ content: string }`,
@@ -1120,12 +1138,48 @@ function toolCallTimestamp(id: string): string {
   return t;
 }
 
-function AssistantToolCall(props: ToolCallProps) {
+const AssistantToolCall = memo(function AssistantToolCall(props: ToolCallProps) {
   // Synthetic group-of-tool-calls part. AcpRuntime's build pass
   // folds runs of ≥3 consecutive tool-call parts (between agent text)
   // into one collapsible block (#1057). The children payload carries
   // the original per-tool parts verbatim so the group card can render
   // each one with its normal per-kind card on expand.
+  const { tool, result } = useMemo(() => {
+    if (
+      props.toolName === TOOL_GROUP_NAME ||
+      props.toolName === TODO_GROUP_NAME ||
+      props.toolName === SUBAGENT_TASK_NAME
+    ) {
+      return { tool: null, result: undefined };
+    }
+    const fallbackAt = toolCallTimestamp(props.toolCallId);
+    const startedAt = pickStartedAt(props.args, props.argsText) ?? fallbackAt;
+    const endedAt = pickEndedAt(props.result) ?? fallbackAt;
+    const builtTool: ToolCall = {
+      id: props.toolCallId,
+      name: prettifyToolName(props.toolName, props.args),
+      kind: props.toolName,
+      args_preview: props.argsText ?? safeStringify(props.args ?? null),
+      started_at: startedAt,
+      memory_recall: pickMemoryRecall(props.args, props.argsText),
+    };
+    const resultContent =
+      props.result && typeof props.result === "object" && "content" in (props.result as Record<string, unknown>)
+        ? String((props.result as { content?: unknown }).content ?? "")
+        : "";
+    const builtResult =
+      props.result !== undefined
+        ? {
+            id: `done-${props.toolCallId}`,
+            kind: resultRowKind(props.isError, pickStopped(props.result)),
+            text: resultContent,
+            toolCallId: props.toolCallId,
+            at: endedAt,
+          }
+        : undefined;
+    return { tool: builtTool, result: builtResult };
+  }, [props.toolCallId, props.toolName, props.args, props.argsText, props.result, props.isError]);
+
   if (props.toolName === TOOL_GROUP_NAME) {
     return <AssistantToolGroup argsText={props.argsText} />;
   }
@@ -1139,40 +1193,31 @@ function AssistantToolCall(props: ToolCallProps) {
     return <AssistantSubagentTask argsText={props.argsText} />;
   }
 
-  // Reconstruct the ToolCall shape our existing ToolCards.tsx
-  // renderer expects. assistant-ui carries `toolName` (we set this to
-  // ACP's lowercased ToolKind in AcpRuntime) plus argsText (the
-  // truncated JSON preview from the agent). The real `started_at` and
-  // completion `endedAt` are smuggled through argsText/result by
-  // AcpRuntime's AssistantBuilder so the duration label (#1060)
-  // reflects actual tool runtime instead of "time between renders".
-  const fallbackAt = toolCallTimestamp(props.toolCallId);
-  const startedAt = pickStartedAt(props.args, props.argsText) ?? fallbackAt;
-  const endedAt = pickEndedAt(props.result) ?? fallbackAt;
-  const tool: ToolCall = {
-    id: props.toolCallId,
-    name: prettifyToolName(props.toolName, props.args),
-    kind: props.toolName,
-    args_preview: props.argsText ?? safeStringify(props.args ?? null),
-    started_at: startedAt,
-    memory_recall: pickMemoryRecall(props.args, props.argsText),
-  };
-  const resultContent =
-    props.result && typeof props.result === "object" && "content" in (props.result as Record<string, unknown>)
-      ? String((props.result as { content?: unknown }).content ?? "")
-      : "";
-  const result =
-    props.result !== undefined
-      ? {
-          id: `done-${props.toolCallId}`,
-          kind: resultRowKind(props.isError, pickStopped(props.result)),
-          text: resultContent,
-          toolCallId: props.toolCallId,
-          at: endedAt,
-        }
-      : undefined;
+  if (!tool) return null;
   return <ToolCard tool={tool} result={result} />;
-}
+});
+
+const ASSISTANT_PART_COMPONENTS = {
+  Text: AssistantText,
+  tools: {
+    Override: AssistantToolCall,
+  },
+};
+
+const AssistantMessage = memo(function AssistantMessage() {
+  return (
+    <MessagePrimitive.Root className="group mt-4 mr-auto w-full min-w-0">
+      <div className="min-w-0 text-sm text-text-primary leading-relaxed">
+        <MessagePrimitive.Parts components={ASSISTANT_PART_COMPONENTS} />
+      </div>
+    </MessagePrimitive.Root>
+  );
+});
+
+const MESSAGE_COMPONENTS = {
+  UserMessage,
+  AssistantMessage,
+};
 
 /** Read the real `_aoe_started_at` ISO timestamp out of the
  *  tool-call args. Returns null when neither the parsed `args` object
@@ -1293,15 +1338,15 @@ function groupChildToItem(c: GroupChild): {
   return { tool, result, kind: c.toolName };
 }
 
-function AssistantToolGroup({ argsText }: { argsText?: string }) {
-  const items = parseGroupChildren(argsText).map(groupChildToItem);
+const AssistantToolGroup = memo(function AssistantToolGroup({ argsText }: { argsText?: string }) {
+  const items = useMemo(() => parseGroupChildren(argsText).map(groupChildToItem), [argsText]);
   return <ToolGroupCard items={items} />;
-}
+});
 
-function AssistantTodoGroup({ argsText }: { argsText?: string }) {
-  const items = parseGroupChildren(argsText).map(groupChildToItem);
+const AssistantTodoGroup = memo(function AssistantTodoGroup({ argsText }: { argsText?: string }) {
+  const items = useMemo(() => parseGroupChildren(argsText).map(groupChildToItem), [argsText]);
   return <TodoGroupCard items={items} />;
-}
+});
 
 interface SubagentPayload {
   parent: GroupChild;
@@ -1315,63 +1360,39 @@ interface SubagentPayload {
 /** Reconstructs the parent Task tool plus its sub-agent children from
  *  the synthetic `_aoe_subagent_task` part AcpRuntime emits, then
  *  hands them to SubagentCard. See #1041 layer B. */
-function AssistantSubagentTask({ argsText }: { argsText?: string }) {
-  let payload: SubagentPayload | null = null;
-  if (argsText) {
-    try {
-      const parsed = JSON.parse(argsText);
-      if (parsed && typeof parsed === "object" && parsed.parent && Array.isArray(parsed.children)) {
-        payload = parsed as SubagentPayload;
+const AssistantSubagentTask = memo(function AssistantSubagentTask({ argsText }: { argsText?: string }) {
+  const parsed = useMemo(() => {
+    let payload: SubagentPayload | null = null;
+    if (argsText) {
+      try {
+        const raw = JSON.parse(argsText);
+        if (raw && typeof raw === "object" && raw.parent && Array.isArray(raw.children)) {
+          payload = raw as SubagentPayload;
+        }
+      } catch {
+        // Malformed; render nothing rather than crashing.
       }
-    } catch {
-      // Malformed; render nothing rather than crashing.
     }
-  }
-  if (!payload) return null;
+    if (!payload) return null;
 
-  const reconstruct = (c: GroupChild) => {
-    const fallbackAt = toolCallTimestamp(c.toolCallId);
-    let parsedArgs: Record<string, unknown> = {};
-    try {
-      const p = JSON.parse(c.argsText);
-      if (p && typeof p === "object" && !Array.isArray(p)) {
-        parsedArgs = p as Record<string, unknown>;
-      }
-    } catch {
-      // ignore
-    }
-    const startedAt = pickStartedAt(parsedArgs, c.argsText) ?? fallbackAt;
-    const endedAt = pickEndedAt(c.result) ?? fallbackAt;
-    const tool: ToolCall = {
-      id: c.toolCallId,
-      name: prettifyToolName(c.toolName, parsedArgs),
-      kind: c.toolName,
-      args_preview: c.argsText,
-      started_at: startedAt,
-      memory_recall: pickMemoryRecall(parsedArgs, c.argsText),
+    const reconstruct = (c: GroupChild) => {
+      const { tool, result } = groupChildToItem(c);
+      return { tool, result };
     };
-    const result =
-      c.result !== undefined
-        ? {
-            id: `done-${c.toolCallId}`,
-            kind: resultRowKind(c.isError, c.result.stopped === true),
-            text: c.result.content,
-            toolCallId: c.toolCallId,
-            at: endedAt,
-          }
-        : undefined;
-    return { tool, result };
-  };
 
-  const parent = reconstruct(payload.parent);
-  // An async launch has no inline children; it links to its live entry in
-  // the Background agents panel by the launching tool-call id.
-  if (payload.async) {
-    return <AsyncSubagentCard tool={parent.tool} />;
+    const parent = reconstruct(payload.parent);
+    if (payload.async) {
+      return { async: true as const, parent };
+    }
+    return { async: false as const, parent, children: payload.children.map(reconstruct) };
+  }, [argsText]);
+
+  if (!parsed) return null;
+  if (parsed.async) {
+    return <AsyncSubagentCard tool={parsed.parent.tool} />;
   }
-  const children = payload.children.map(reconstruct);
-  return <SubagentCard tool={parent.tool} result={parent.result} children={children} />;
-}
+  return <SubagentCard tool={parsed.parent.tool} result={parsed.parent.result} children={parsed.children} />;
+});
 
 function prettifyToolName(kind: string, args?: Record<string, unknown>): string {
   // Pick a human-readable label for the tool card header. Prefer the
@@ -1398,7 +1419,7 @@ function safeStringify(v: unknown): string {
 
 /* ── Empty state ─────────────────────────────────────────────────── */
 
-function EmptyState({ onPick }: { onPick: (text: string) => Promise<void> }) {
+const EmptyState = memo(function EmptyState({ onPick }: { onPick: (text: string) => Promise<void> }) {
   return (
     <div className="mt-12 flex flex-col items-center gap-4 text-center">
       <div className="text-sm text-text-muted">Ask the agent anything about this workspace.</div>
@@ -1408,7 +1429,7 @@ function EmptyState({ onPick }: { onPick: (text: string) => Promise<void> }) {
             key={p}
             type="button"
             onClick={() => void onPick(p)}
-            className="rounded-full border border-surface-700 bg-surface-800/60 px-3 py-1 text-xs text-text-secondary hover:border-brand-600/60 hover:bg-surface-800 hover:text-text-primary"
+            className="min-h-11 md:min-h-0 rounded-full border border-surface-700 bg-surface-800/60 px-3.5 py-2 md:px-3 md:py-1 text-sm md:text-xs text-text-secondary hover:border-brand-600/60 hover:bg-surface-800 hover:text-text-primary touch-manipulation active:scale-[0.98] transition-[background-color,border-color,transform] duration-100"
           >
             {p}
           </button>
@@ -1416,11 +1437,11 @@ function EmptyState({ onPick }: { onPick: (text: string) => Promise<void> }) {
       </div>
     </div>
   );
-}
+});
 
 /* ── Cleared turns disclosure ────────────────────────────────────── */
 
-function ClearedTurnsBanner({
+const ClearedTurnsBanner = memo(function ClearedTurnsBanner({
   hiddenCount,
   expanded,
   onToggle,
@@ -1433,7 +1454,7 @@ function ClearedTurnsBanner({
     <button
       type="button"
       onClick={onToggle}
-      className="mb-4 w-full flex items-center gap-2 px-3 py-2 rounded-md border border-surface-700 bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-text-primary cursor-pointer text-sm"
+      className="mb-4 w-full min-h-11 md:min-h-0 flex items-center gap-2 px-3 py-2.5 md:py-2 rounded-md border border-surface-700 bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-text-primary cursor-pointer touch-manipulation text-sm"
       aria-expanded={expanded}
     >
       <ChevronDown
@@ -1448,7 +1469,7 @@ function ClearedTurnsBanner({
       </span>
     </button>
   );
-}
+});
 
 /** Render a "Xm Ys" / "Ys" elapsed-time string for the
  *  WorkingSpinner's "waiting on model" badge. Seconds-only under one
@@ -1623,7 +1644,7 @@ interface PlanStripProps {
   plan: Plan | null;
 }
 
-function PlanStrip({ plan }: PlanStripProps) {
+const PlanStrip = memo(function PlanStrip({ plan }: PlanStripProps) {
   const [expanded, setExpanded] = useState(false);
   // Hide entirely when there are no steps to show. The mode picker
   // now lives in the composer footer, so the strip only earns its
@@ -1646,10 +1667,10 @@ function PlanStrip({ plan }: PlanStripProps) {
   const allDone = completed === totalSteps;
 
   return (
-    <div className="border-b border-surface-800 bg-surface-900/95 backdrop-blur">
+    <div className="border-b border-surface-800 bg-surface-900">
       <button
         type="button"
-        className="flex w-full items-center gap-3 px-4 py-2 text-left text-sm hover:bg-surface-800/40"
+        className="flex w-full min-h-11 md:min-h-0 items-center gap-3 px-4 py-2.5 md:py-2 text-left text-sm hover:bg-surface-800/40 touch-manipulation"
         onClick={() => setExpanded((v) => !v)}
       >
         <ListChecks className="h-3.5 w-3.5 shrink-0 text-text-dim" />
@@ -1691,7 +1712,7 @@ function PlanStrip({ plan }: PlanStripProps) {
       )}
     </div>
   );
-}
+});
 
 function StepGlyph({ status }: { status: Plan["steps"][number]["status"] }) {
   switch (status) {
@@ -2702,7 +2723,7 @@ export function QueuedPromptsStrip({
   );
 }
 
-function QueuedPromptRow({
+const QueuedPromptRow = memo(function QueuedPromptRow({
   prompt,
   onRemove,
   onEdit,
@@ -2844,7 +2865,7 @@ function QueuedPromptRow({
       </button>
     </li>
   );
-}
+});
 
 function QueuedPromptEditor({
   initial,
@@ -2874,7 +2895,7 @@ function QueuedPromptEditor({
         }}
         rows={Math.min(6, Math.max(1, draft.split("\n").length))}
         className={[
-          "min-w-0 flex-1 resize-none bg-transparent text-xs leading-5",
+          "min-w-0 flex-1 resize-none bg-transparent text-base md:text-xs leading-6 md:leading-5",
           "text-text-primary outline-none placeholder:text-text-dim",
         ].join(" ")}
       />

@@ -247,6 +247,77 @@ static OSC52_REGISTRY: LazyLock<Mutex<HashMap<String, Weak<Osc52Channel>>>> =
 static OSC52_ARM_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Minimum interval between repeated "pipe owned by another process" log lines
+/// for the same pane target. The first contention logs at `info`; subsequent
+/// 3-second re-arm probes stay silent until ownership is acquired and later
+/// contended again, or this reminder window elapses (logged at `debug`).
+const VT_CONTENTION_LOG_COOLDOWN: Duration = Duration::from_secs(300);
+const VT_CONTENTION_LOG_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentionLogDecision {
+    FirstInfo,
+    PeriodicDebug,
+    Suppress,
+}
+
+#[derive(Default)]
+struct ContentionLogGate {
+    entries: HashMap<String, Instant>,
+}
+
+impl ContentionLogGate {
+    fn record(&mut self, target: &str, now: Instant) -> ContentionLogDecision {
+        if let Some(last) = self.entries.get_mut(target) {
+            if now.saturating_duration_since(*last) >= VT_CONTENTION_LOG_COOLDOWN {
+                *last = now;
+                ContentionLogDecision::PeriodicDebug
+            } else {
+                ContentionLogDecision::Suppress
+            }
+        } else {
+            if self.entries.len() >= VT_CONTENTION_LOG_MAX_ENTRIES {
+                self.entries.retain(|_, ts| {
+                    now.saturating_duration_since(*ts) < VT_CONTENTION_LOG_COOLDOWN
+                });
+                if self.entries.len() >= VT_CONTENTION_LOG_MAX_ENTRIES {
+                    if let Some(oldest_key) = self
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, ts)| **ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.entries.remove(&oldest_key);
+                    }
+                }
+            }
+            self.entries.insert(target.to_string(), now);
+            ContentionLogDecision::FirstInfo
+        }
+    }
+
+    fn clear(&mut self, target: &str) {
+        self.entries.remove(target);
+    }
+}
+
+static VT_CONTENTION_LOG: LazyLock<Mutex<ContentionLogGate>> =
+    LazyLock::new(|| Mutex::new(ContentionLogGate::default()));
+
+fn record_vt_contention_log(target: &str) -> ContentionLogDecision {
+    VT_CONTENTION_LOG
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .record(target, Instant::now())
+}
+
+fn clear_vt_contention_log(target: &str) {
+    VT_CONTENTION_LOG
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear(target);
+}
+
 static SOCK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic base for chunk-arrival timestamps. The reader stamps each chunk's
@@ -328,6 +399,18 @@ pub(crate) fn try_send_input(session: &str, bytes: &[u8]) -> bool {
     lookup(session)
         .map(|c| c.write_input(bytes))
         .unwrap_or(false)
+}
+
+/// Immediately notify any live VT channel for `session` that tmux just resized
+/// its pane to `(cols, rows)` so the parser reseeds and wakes the capture
+/// worker right away instead of waiting up to 1s for `reconcile_grid`.
+pub(crate) fn notify_resized(session: &str, cols: u16, rows: u16) {
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    if let Some(ch) = lookup(session) {
+        ch.apply_known_resize(cols, rows);
+    }
 }
 
 /// Single-quote a path for the `/bin/sh -c` line `tmux pipe-pane` runs.
@@ -914,29 +997,41 @@ fn cursor_from_screen(screen: &vt100::Screen, rows: u16, cols: u16) -> PaneCurso
     }
 }
 
-/// Append the SGR parameters for one `vt100::Color` (foreground when `bg` is
-/// false, background when true) to `params`.
-fn push_color_params(params: &mut Vec<String>, color: vt100::Color, bg: bool) {
-    match color {
-        vt100::Color::Default => {}
-        vt100::Color::Idx(n) if n < 8 => {
-            params.push((u16::from(n) + if bg { 40 } else { 30 }).to_string());
+/// Snapshot of a `vt100::Cell`'s visual SGR attributes. Stored by value so
+/// [`row_to_ansi_upto`] compares consecutive cells without allocating a single
+/// `String` or `Vec` on the common run-length path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CellStyle {
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    inverse: bool,
+    fg: vt100::Color,
+    bg: vt100::Color,
+}
+
+impl CellStyle {
+    fn from_cell(cell: &vt100::Cell) -> Self {
+        Self {
+            bold: cell.bold(),
+            dim: cell.dim(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
         }
-        vt100::Color::Idx(n) if n < 16 => {
-            params.push((u16::from(n - 8) + if bg { 100 } else { 90 }).to_string());
-        }
-        vt100::Color::Idx(n) => {
-            params.push(if bg { "48".into() } else { "38".into() });
-            params.push("5".into());
-            params.push(n.to_string());
-        }
-        vt100::Color::Rgb(r, g, b) => {
-            params.push(if bg { "48".into() } else { "38".into() });
-            params.push("2".into());
-            params.push(r.to_string());
-            params.push(g.to_string());
-            params.push(b.to_string());
-        }
+    }
+
+    fn has_style(self) -> bool {
+        self.bold
+            || self.dim
+            || self.italic
+            || self.underline
+            || self.inverse
+            || !matches!(self.fg, vt100::Color::Default)
+            || !matches!(self.bg, vt100::Color::Default)
     }
 }
 
@@ -945,44 +1040,76 @@ fn push_color_params(params: &mut Vec<String>, color: vt100::Color, bg: bool) {
 /// is still visible: a background fill that runs to the edge of a row (a status
 /// bar, a selection) has no glyph yet must be drawn.
 fn cell_has_style(cell: &vt100::Cell) -> bool {
-    cell.bold()
-        || cell.dim()
-        || cell.italic()
-        || cell.underline()
-        || cell.inverse()
-        || !matches!(cell.fgcolor(), vt100::Color::Default)
-        || !matches!(cell.bgcolor(), vt100::Color::Default)
+    CellStyle::from_cell(cell).has_style()
 }
 
-/// The SGR escape that reproduces a cell's attributes, or an empty string for a
-/// default (unstyled) cell.
-fn cell_sgr(cell: &vt100::Cell) -> String {
-    if !cell_has_style(cell) {
-        return String::new();
+/// Append the SGR parameters for one `vt100::Color` (foreground when `bg` is
+/// false, background when true) directly into `out`, separating from earlier
+/// parameters when `*wrote_any` is true.
+fn write_color_params(out: &mut String, wrote_any: &mut bool, color: vt100::Color, bg: bool) {
+    use std::fmt::Write as _;
+    let sep = |out: &mut String, wrote_any: &mut bool| {
+        if *wrote_any {
+            out.push(';');
+        } else {
+            *wrote_any = true;
+        }
+    };
+    match color {
+        vt100::Color::Default => {}
+        vt100::Color::Idx(n) if n < 8 => {
+            sep(out, wrote_any);
+            let _ = write!(out, "{}", u16::from(n) + if bg { 40 } else { 30 });
+        }
+        vt100::Color::Idx(n) if n < 16 => {
+            sep(out, wrote_any);
+            let _ = write!(out, "{}", u16::from(n - 8) + if bg { 100 } else { 90 });
+        }
+        vt100::Color::Idx(n) => {
+            sep(out, wrote_any);
+            let _ = write!(out, "{};5;{}", if bg { 48 } else { 38 }, n);
+        }
+        vt100::Color::Rgb(r, g, b) => {
+            sep(out, wrote_any);
+            let _ = write!(out, "{};2;{};{};{}", if bg { 48 } else { 38 }, r, g, b);
+        }
     }
-    let mut params: Vec<String> = Vec::new();
-    if cell.bold() {
-        params.push("1".into());
+}
+
+/// Write the SGR escape that reproduces `style` directly into `out` (nothing
+/// for a default/unstyled cell), with zero intermediate heap allocations.
+fn write_cell_sgr(out: &mut String, style: CellStyle) {
+    if !style.has_style() {
+        return;
     }
-    if cell.dim() {
-        params.push("2".into());
+    out.push_str("\x1b[");
+    let mut wrote_any = false;
+    let mut push_code = |code: &str| {
+        if wrote_any {
+            out.push(';');
+        } else {
+            wrote_any = true;
+        }
+        out.push_str(code);
+    };
+    if style.bold {
+        push_code("1");
     }
-    if cell.italic() {
-        params.push("3".into());
+    if style.dim {
+        push_code("2");
     }
-    if cell.underline() {
-        params.push("4".into());
+    if style.italic {
+        push_code("3");
     }
-    if cell.inverse() {
-        params.push("7".into());
+    if style.underline {
+        push_code("4");
     }
-    push_color_params(&mut params, cell.fgcolor(), false);
-    push_color_params(&mut params, cell.bgcolor(), true);
-    if params.is_empty() {
-        String::new()
-    } else {
-        format!("\x1b[{}m", params.join(";"))
+    if style.inverse {
+        push_code("7");
     }
+    write_color_params(out, &mut wrote_any, style.fg, false);
+    write_color_params(out, &mut wrote_any, style.bg, true);
+    out.push('m');
 }
 
 /// Serialise one visible grid row to ANSI by walking its cells directly:
@@ -1028,8 +1155,8 @@ fn row_last_col(screen: &vt100::Screen, row: u16, cols: u16) -> u16 {
 /// pane compositor can ask for a row rendered to its pane's full width rather
 /// than to the trim point.
 fn row_to_ansi_upto(screen: &vt100::Screen, row: u16, last: u16) -> String {
-    let mut out = String::new();
-    let mut cur_sgr: Option<String> = None;
+    let mut out = String::with_capacity(usize::from(last));
+    let mut cur_style: Option<CellStyle> = None;
     let mut col = 0u16;
     while col < last {
         let Some(cell) = screen.cell(row, col) else {
@@ -1043,13 +1170,13 @@ fn row_to_ansi_upto(screen: &vt100::Screen, row: u16, last: u16) -> String {
             col += 1;
             continue;
         }
-        let sgr = cell_sgr(cell);
-        if cur_sgr.as_deref() != Some(sgr.as_str()) {
+        let style = CellStyle::from_cell(cell);
+        if cur_style != Some(style) {
             // Reset first so a previous cell's attributes never bleed into this
             // one, then apply this cell's own (possibly empty) escape.
             out.push_str("\x1b[0m");
-            out.push_str(&sgr);
-            cur_sgr = Some(sgr);
+            write_cell_sgr(&mut out, style);
+            cur_style = Some(style);
         }
         if cell.has_contents() {
             out.push_str(cell.contents());
@@ -1942,28 +2069,52 @@ impl VtChannel {
             return None;
         }
         let target = format!("{name}:^.0");
-        // Arming only needs the geometry; the cursor rides along because the
-        // probe is shared with `reconcile_grid` and costs one fork either way.
-        let (cols, rows, _, _) = pane_size_cursor(&target)?;
         // `pipe-pane` is exclusive per pane: arming replaces (and thereby
         // kills) any other process's forwarder. Two aoe processes viewing the
         // same pane (a second TUI, the serve daemon's web live view) used to
         // fight over it on their re-arm throttles, flipping each other back
         // to the capture fallback every few seconds. Claim the cross-process
-        // VT-owner lock first and defer if another live owner holds it; the
-        // caller's capture fallback is fully functional, and the arm throttle
-        // re-checks the lock so ownership transfers once the holder releases
-        // (or its heartbeat goes stale: crash, kill -9).
+        // VT-owner lock BEFORE probing geometry so contended retries avoid an
+        // unnecessary `display-message` fork; a missing session exits quietly
+        // without logging false contention.
         let session = crate::tmux::Session::from_name(name);
-        let owner = vt_owner_id();
-        if !session.claim_vt_owner(&owner, crate::tmux::session::VT_OWNER_TTL) {
-            tracing::info!(
-                %target,
-                pid = std::process::id(),
-                "vt: pipe owned by another process; using capture fallback"
-            );
+        if !session.exists() {
             return None;
         }
+        let owner = vt_owner_id();
+        if !session.claim_vt_owner(&owner, crate::tmux::session::VT_OWNER_TTL) {
+            match record_vt_contention_log(&target) {
+                ContentionLogDecision::FirstInfo => {
+                    tracing::info!(
+                        %target,
+                        pid = std::process::id(),
+                        "vt: pipe owned by another process; using capture fallback"
+                    );
+                }
+                ContentionLogDecision::PeriodicDebug => {
+                    tracing::debug!(
+                        %target,
+                        pid = std::process::id(),
+                        "vt: pipe still owned by another process; staying on capture fallback"
+                    );
+                }
+                ContentionLogDecision::Suppress => {}
+            }
+            return None;
+        }
+        // Arming only needs the geometry; the cursor rides along because the
+        // probe is shared with `reconcile_grid` and costs one fork either way.
+        // Release the owner lock on any setup failure so another process never
+        // has to wait out `VT_OWNER_TTL`, and resolve `current_exe` + bind the
+        // socket before spawning `run_reader` so no thread or temp dir can leak.
+        let Some((cols, rows, _, _)) = pane_size_cursor(&target) else {
+            session.release_vt_owner(&owner);
+            return None;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            session.release_vt_owner(&owner);
+            return None;
+        };
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)));
         let stop = Arc::new(AtomicBool::new(false));
         let seeded = Arc::new(AtomicBool::new(false));
@@ -1980,14 +2131,21 @@ impl VtChannel {
         // macOS `sun_path` limit.
         let n = SOCK_COUNTER.fetch_add(1, Ordering::Relaxed);
         let sock_dir = std::env::temp_dir().join(format!("aoe-vt-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sock_dir);
-        std::fs::create_dir_all(&sock_dir).ok()?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).ok()?;
-        }
-        let sock_path = sock_dir.join("s.sock");
-        let listener = UnixListener::bind(&sock_path).ok()?;
+        let setup_socket = || -> Option<(PathBuf, UnixListener)> {
+            let _ = std::fs::remove_dir_all(&sock_dir);
+            std::fs::create_dir_all(&sock_dir).ok()?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+            }
+            let sock_path = sock_dir.join("s.sock");
+            Some((sock_path.clone(), UnixListener::bind(&sock_path).ok()?))
+        };
+        let Some((sock_path, listener)) = setup_socket() else {
+            let _ = std::fs::remove_dir_all(&sock_dir);
+            session.release_vt_owner(&owner);
+            return None;
+        };
 
         let wakeup: Arc<Mutex<Option<ChangeWakeup>>> = Arc::new(Mutex::new(None));
         let chunk_seq = Arc::new(AtomicU64::new(0));
@@ -2016,7 +2174,6 @@ impl VtChannel {
             std::thread::spawn(move || run_reader(listener, ctx))
         };
 
-        let exe = std::env::current_exe().ok()?;
         let pipe_cmd = format!(
             "{} __vt-pipe {}",
             sh_quote(&exe.to_string_lossy()),
@@ -2073,6 +2230,7 @@ impl VtChannel {
             rows,
         );
         seeded.store(true, Ordering::Relaxed);
+        clear_vt_contention_log(&target);
         tracing::info!(
             %target,
             cols,
@@ -2190,6 +2348,34 @@ impl VtChannel {
                 self.reseed(c, r, true);
             }
         }
+    }
+
+    /// Apply a resize just issued by `Session::resize_window` immediately so
+    /// incoming agent SIGWINCH redraw bytes land on a correctly-sized `vt100`
+    /// grid and `LiveCaptureWorker` wakes without waiting up to 1s for
+    /// `reconcile_grid`'s periodic poll.
+    pub(crate) fn apply_known_resize(&self, cols: u16, rows: u16) {
+        if !self.is_alive() || cols == 0 || rows == 0 {
+            return;
+        }
+        let prev_c = self.cols.swap(cols, Ordering::Relaxed);
+        let prev_r = self.rows.swap(rows, Ordering::Relaxed);
+        if prev_c == cols && prev_r == rows {
+            return;
+        }
+        if let Ok(mut guard) = self.last_size_check.lock() {
+            *guard = Instant::now();
+        }
+        if let Ok(mut cache) = self.sample_cache.lock() {
+            *cache = None;
+        }
+        if !self.reseed(cols, rows, false) {
+            if let Ok(mut parser) = self.parser.lock() {
+                parser.screen_mut().set_size(rows, cols);
+            }
+            self.grid_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        notify_change_wakeup(&self.wakeup);
     }
 
     /// Forget any armed cursor drift. A poisoned lock leaves the old value in
@@ -2610,6 +2796,15 @@ impl Osc52Channel {
         osc52_clipboard_after(&self.clipboard, &self.clipboard_seq, seen)
     }
 
+    /// Whether the owner-heartbeat interval has elapsed so async callers can
+    /// avoid spawning a blocking task on every capture frame.
+    #[cfg(feature = "serve")]
+    pub(crate) fn needs_owner_heartbeat(&self) -> bool {
+        self.last_owner_hb
+            .lock()
+            .is_ok_and(|last| last.elapsed() >= Duration::from_millis(1500))
+    }
+
     /// Keep the exclusive pipe owner lease alive while the terminal snapshot
     /// worker still observes this pane.
     pub(crate) fn refresh_owner_heartbeat(&self) {
@@ -2700,6 +2895,77 @@ impl Drop for Osc52Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contention_log_gate_deduplicates_within_cooldown_and_resets_on_clear() {
+        let mut gate = ContentionLogGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.record("s1:^.0", t0), ContentionLogDecision::FirstInfo);
+        // Repeated 3-second retries stay silent within the cooldown window.
+        assert_eq!(
+            gate.record("s1:^.0", t0 + Duration::from_secs(3)),
+            ContentionLogDecision::Suppress
+        );
+        assert_eq!(
+            gate.record("s1:^.0", t0 + Duration::from_secs(60)),
+            ContentionLogDecision::Suppress
+        );
+        // Independent target still gets its own first-transition info log.
+        assert_eq!(
+            gate.record("s2:^.0", t0 + Duration::from_secs(3)),
+            ContentionLogDecision::FirstInfo
+        );
+        // After cooldown elapses, emit a single periodic debug reminder, then suppress again.
+        let t_cool = t0 + VT_CONTENTION_LOG_COOLDOWN;
+        assert_eq!(
+            gate.record("s1:^.0", t_cool),
+            ContentionLogDecision::PeriodicDebug
+        );
+        assert_eq!(
+            gate.record("s1:^.0", t_cool + Duration::from_secs(3)),
+            ContentionLogDecision::Suppress
+        );
+        // Clearing after a successful arm resets the target so a new contention logs at info.
+        gate.clear("s1:^.0");
+        assert_eq!(
+            gate.record("s1:^.0", t_cool + Duration::from_secs(6)),
+            ContentionLogDecision::FirstInfo
+        );
+    }
+
+    #[test]
+    fn contention_log_gate_bounds_entry_count() {
+        let mut gate = ContentionLogGate::default();
+        let t0 = Instant::now();
+        for i in 0..(VT_CONTENTION_LOG_MAX_ENTRIES + 32) {
+            let target = format!("sess-{i}:^.0");
+            assert_eq!(
+                gate.record(&target, t0 + Duration::from_millis(i as u64)),
+                ContentionLogDecision::FirstInfo
+            );
+        }
+        assert!(gate.entries.len() <= VT_CONTENTION_LOG_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn row_to_ansi_emits_exact_sgr_for_all_attributes_and_colors() {
+        let mut p = vt100::Parser::new(2, 40, 0);
+        // Default, standard 8-color fg/bg, bright 8-color, 256-color, truecolor RGB, and flags.
+        p.process(
+            b"A\x1b[1;3;31;44mBB\x1b[0;92;103mC\x1b[0;38;5;208;48;5;236mD\x1b[0;2;4;7;38;2;12;34;56;48;2;78;90;12mE",
+        );
+        let row = row_to_ansi(p.screen(), 0, 40);
+        assert_eq!(
+            row,
+            concat!(
+                "\x1b[0mA",
+                "\x1b[0m\x1b[1;3;31;44mBB",
+                "\x1b[0m\x1b[92;103mC",
+                "\x1b[0m\x1b[38;5;208;48;5;236mD",
+                "\x1b[0m\x1b[2;4;7;38;2;12;34;56;48;2;78;90;12mE",
+            )
+        );
+    }
 
     #[test]
     fn synchronized_update_scanner_keeps_ordinary_output_immediate() {
@@ -3303,6 +3569,26 @@ mod tests {
         // A different window size also misses the cache.
         let (wider, _) = ch.sample(3).expect("complete frame");
         assert!(wider.contains("two"), "window change must reassemble");
+    }
+
+    #[test]
+    fn apply_known_resize_updates_parser_size_and_clears_sample_cache_immediately() {
+        let name = format!("aoe_test_vt_known_resize_{}", std::process::id());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (ch, alive) = dummy_channel(&name, dir.path());
+        alive.store(true, Ordering::Relaxed);
+
+        ch.parser.lock().unwrap().process(b"hello world");
+        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
+        let _ = ch.sample(4).expect("initial sample populates cache");
+        assert!(ch.sample_cache.lock().unwrap().is_some());
+
+        ch.apply_known_resize(64, 18);
+        assert_eq!(ch.cols.load(Ordering::Relaxed), 64);
+        assert_eq!(ch.rows.load(Ordering::Relaxed), 18);
+        assert!(ch.sample_cache.lock().unwrap().is_none());
+        let (rows, cols) = ch.parser.lock().unwrap().screen().size();
+        assert_eq!((cols, rows), (64, 18));
     }
 
     #[test]

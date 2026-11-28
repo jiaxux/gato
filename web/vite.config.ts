@@ -66,6 +66,35 @@ export default defineConfig(({ mode, command }) => {
       outDir: "dist",
       emptyOutDir: true,
       chunkSizeWarningLimit: 1500,
+      // Split stable vendor dependencies into long-lived content-hashed chunks
+      // (served with `Cache-Control: public, max-age=31536000, immutable`) so
+      // repeat iPhone PWA opens across deploys only fetch the smaller app entry
+      // chunk instead of re-downloading React, Router, DnD, or Markdown
+      // libraries. Keep @assistant-ui inside the lazy StructuredView chunk so
+      // it never leaks into initial mobile paint preloads.
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: "vendor-react",
+                test: /node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/,
+                priority: 40,
+              },
+              {
+                name: "vendor-ui",
+                test: /node_modules[\\/](@dnd-kit|cmdk|react-joyride|clsx)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: "vendor-markdown",
+                test: /node_modules[\\/](marked|dompurify)[\\/]/,
+                priority: 25,
+              },
+            ],
+          },
+        },
+      },
       // Coverage builds keep production minification/chunking (so Playwright
       // exercises the real shipped bundle) but emit sourcemaps so monocart can
       // remap raw Chromium V8 byte ranges back to web/src, matching vitest's

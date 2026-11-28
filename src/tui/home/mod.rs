@@ -548,8 +548,8 @@ pub(super) fn get_indent(depth: usize) -> &'static str {
     INDENTS.get(depth).copied().unwrap_or(INDENTS[9])
 }
 
-pub(super) const ICON_IDLE: &str = "⠒";
-/// Unread rows swap the muted idle braille dot for a solid filled circle so
+pub(super) const ICON_IDLE: &str = "○";
+/// Unread rows swap the muted idle ring for a solid filled circle so
 /// the marker reads at a glance (and matches the web sidebar's unread dot).
 /// Paired with bold + `theme.unread` in the row formatter.
 pub(super) const ICON_UNREAD: &str = "●";
@@ -559,13 +559,13 @@ pub(super) const ICON_UNREAD: &str = "●";
 /// does. See `tick_unread_dwell`.
 pub(super) const UNREAD_DWELL: std::time::Duration = std::time::Duration::from_secs(2);
 pub(super) const ICON_ERROR: &str = "✕";
-pub(super) const ICON_UNKNOWN: &str = "⠤";
-pub(super) const ICON_STOPPED: &str = "⠒";
+pub(super) const ICON_UNKNOWN: &str = "◎";
+pub(super) const ICON_STOPPED: &str = "○";
 /// A structured-view session parked by the idle reaper (resumable). A distinct
-/// double-bar braille glyph so dormancy reads by shape as well as by its dim
-/// amber color, staying legible against the single-bar idle/stopped dot in
-/// monochrome terminals and for colorblind users. See #2250.
-pub(super) const ICON_DORMANT: &str = "⠶";
+/// dotted circle glyph so dormancy reads by shape as well as by its dim amber
+/// color, staying legible against the solid/open circle in monochrome
+/// terminals and for colorblind users. See #2250.
+pub(super) const ICON_DORMANT: &str = "◌";
 pub(super) const ICON_DELETING: &str = "✕";
 pub(super) const ICON_COLLAPSED: &str = "▶";
 pub(super) const ICON_EXPANDED: &str = "▼";
@@ -847,6 +847,11 @@ pub struct HomeView {
     pub(super) sidebar_collapsed: bool,
     /// Active cubic ease-out width glide when toggling `sidebar_collapsed`.
     pub(super) sidebar_anim: Option<SidebarAnimation>,
+    /// Armed while a layout slide animation (docked media split or sidebar
+    /// glide) is in flight or just settled so the first settled frame fires
+    /// one immediate clean resize + capture wake without intermediate SIGWINCH
+    /// reflows or extra passive-debounce delay.
+    pub(super) anim_settle_resize_pending: bool,
     /// Whether the outer terminal supports Kitty Graphics Protocol brand logos
     /// for sidebar rows. Disabled in tests and unsupported terminals so rows
     /// fall back to 1-cell Unicode icons.
@@ -861,6 +866,12 @@ pub struct HomeView {
     /// under us and the next render must re-assert the preview geometry. See
     /// `refresh_preview_cache_if_needed`.
     pub(super) preview_pane_synced: Option<(String, u16, u16)>,
+    /// `(session_id, cols, rows)` already pre-fired off-thread at the start of
+    /// a docked media or sidebar slide animation so tmux + the agent reflow in
+    /// parallel with the 150ms glide instead of waiting until after it settles.
+    pub(super) anim_prefired_resize: Option<(String, u16, u16)>,
+    /// Background coalescing worker for non-live preview `tmux resize-window`.
+    pub(super) passive_resize_worker: Option<live_send::PassiveResizeWorker>,
     /// `(session_id, cols, rows)` the NON-live preview sync wants but has only
     /// seen for one refresh so far. The sync fires a resize only once the same
     /// geometry is wanted on two consecutive refreshes: the `EnterLiveSend` /
@@ -2570,6 +2581,7 @@ impl HomeView {
                 .and_then(|c| c.app_state.home_sidebar_collapsed)
                 .unwrap_or(false),
             sidebar_anim: None,
+            anim_settle_resize_pending: false,
             kitty_icons_enabled: false,
             agent_icon_slots: Vec::new(),
             collapse_button_area: Rect::default(),
@@ -2577,6 +2589,8 @@ impl HomeView {
             footer_buttons: Vec::new(),
             footer_hover: None,
             preview_pane_synced: None,
+            anim_prefired_resize: None,
+            passive_resize_worker: None,
             preview_pane_pending: None,
             pending_paste: None,
             #[cfg(feature = "serve")]
@@ -5322,11 +5336,13 @@ impl HomeView {
             dirty = true;
             if anim.started_at.elapsed() >= SIDEBAR_ANIM_DURATION {
                 self.sidebar_anim = None;
+                self.anim_settle_resize_pending = true;
             }
         }
         if let Some(media) = self.media_preview.as_ref() {
             if media.is_close_finished() {
                 self.media_preview = None;
+                self.anim_settle_resize_pending = true;
                 dirty = true;
             } else if media.is_animating() {
                 dirty = true;
@@ -5780,6 +5796,7 @@ impl HomeView {
     /// leaving live mode hands the resize off and back).
     pub(super) fn clear_preview_pane_sync(&mut self) {
         self.preview_pane_synced = None;
+        self.anim_prefired_resize = None;
     }
 
     /// Expand the synthetic Archived section if it is collapsed, persisting

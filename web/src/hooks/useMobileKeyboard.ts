@@ -86,8 +86,9 @@ export function useMobileKeyboard() {
     let lastOpen = false;
     let lastPadding = 0;
 
-    const safeBottom =
+    const readSafeBottom = () =>
       parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--safe-area-bottom")) || 0;
+    let safeBottom = readSafeBottom();
 
     const measure = () => {
       const currentVvH = vv.height;
@@ -99,7 +100,9 @@ export function useMobileKeyboard() {
       const totalOcclusion = fullHeightRef.current - currentVvH;
       const open = totalOcclusion > 100;
 
-      const padding = open ? Math.max(0, window.innerHeight - currentVvH - safeBottom) : 0;
+      // Round to whole CSS pixels so 3x Retina fractional viewport heights
+      // never trigger redundant layout/state jitter mid-animation.
+      const padding = open ? Math.round(Math.max(0, window.innerHeight - currentVvH - safeBottom)) : 0;
 
       if (open !== lastOpen || padding !== lastPadding) {
         lastOpen = open;
@@ -111,12 +114,17 @@ export function useMobileKeyboard() {
       return totalOcclusion;
     };
 
-    const MAX_POLL_FRAMES = 20;
-    const STABLE_THRESHOLD = 3;
+    // Budget polling for both 60Hz and 120Hz ProMotion: 45 frames covers the
+    // full ~300ms iOS keyboard slide at 120Hz (375ms), while MAX_POLL_MS keeps
+    // 60Hz displays from polling beyond 450ms.
+    const MAX_POLL_FRAMES = 45;
+    const MAX_POLL_MS = 450;
+    const STABLE_THRESHOLD = 4;
     const startPolling = () => {
       cancelAnimationFrame(rafRef.current);
       stableCountRef.current = 0;
       let frameCount = 0;
+      const startedAt = performance.now();
       const poll = () => {
         frameCount++;
         const occlusion = measure();
@@ -126,7 +134,11 @@ export function useMobileKeyboard() {
           stableCountRef.current = 0;
         }
         lastOcclusionRef.current = occlusion;
-        if (stableCountRef.current < STABLE_THRESHOLD && frameCount < MAX_POLL_FRAMES) {
+        if (
+          stableCountRef.current < STABLE_THRESHOLD &&
+          frameCount < MAX_POLL_FRAMES &&
+          performance.now() - startedAt < MAX_POLL_MS
+        ) {
           rafRef.current = requestAnimationFrame(poll);
         }
       };
@@ -138,7 +150,7 @@ export function useMobileKeyboard() {
       startPolling();
     };
 
-    const handleFocusIn = (e: FocusEvent) => {
+    const handleFocusChange = (e: FocusEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
         startPolling();
@@ -150,6 +162,7 @@ export function useMobileKeyboard() {
       fullHeightRef.current = 0;
       if (orientTimer) clearTimeout(orientTimer);
       orientTimer = setTimeout(() => {
+        safeBottom = readSafeBottom();
         fullHeightRef.current = Math.max(window.innerHeight, vv.height);
         measure();
       }, 500);
@@ -157,16 +170,18 @@ export function useMobileKeyboard() {
 
     measure();
     vv.addEventListener("resize", handleViewportChange);
-    vv.addEventListener("scroll", handleViewportChange);
-    document.addEventListener("focusin", handleFocusIn);
+    vv.addEventListener("scroll", handleViewportChange, { passive: true });
+    document.addEventListener("focusin", handleFocusChange);
+    document.addEventListener("focusout", handleFocusChange);
     window.addEventListener("orientationchange", handleOrientationChange);
-    window.addEventListener("scroll", handleViewportChange);
+    window.addEventListener("scroll", handleViewportChange, { passive: true });
     return () => {
       cancelAnimationFrame(rafRef.current);
       if (orientTimer) clearTimeout(orientTimer);
       vv.removeEventListener("resize", handleViewportChange);
       vv.removeEventListener("scroll", handleViewportChange);
-      document.removeEventListener("focusin", handleFocusIn);
+      document.removeEventListener("focusin", handleFocusChange);
+      document.removeEventListener("focusout", handleFocusChange);
       window.removeEventListener("orientationchange", handleOrientationChange);
       window.removeEventListener("scroll", handleViewportChange);
     };

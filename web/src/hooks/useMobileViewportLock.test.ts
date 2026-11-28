@@ -33,4 +33,29 @@ describe("useMobileViewportLock", () => {
     act(() => window.dispatchEvent(new Event("scroll")));
     expect(window.scrollTo).not.toHaveBeenCalled();
   });
+
+  it("snaps visualViewport scroll shifts back to origin and cleans up listeners", () => {
+    const listeners = new Set<() => void>();
+    const vv = {
+      addEventListener: (_type: string, cb: () => void) => listeners.add(cb),
+      removeEventListener: (_type: string, cb: () => void) => listeners.delete(cb),
+    };
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: vv });
+    Object.defineProperty(window, "scrollY", { configurable: true, value: 48 });
+
+    try {
+      const { unmount } = renderHook(() => useMobileViewportLock());
+      vi.mocked(window.scrollTo).mockClear();
+
+      act(() => listeners.forEach((cb) => cb()));
+      expect(window.scrollTo).toHaveBeenCalledWith(0, 0);
+
+      expect(listeners.size).toBe(1);
+      unmount();
+      expect(listeners.size).toBe(0);
+    } finally {
+      // @ts-expect-error cleanup
+      delete window.visualViewport;
+    }
+  });
 });

@@ -633,6 +633,91 @@ impl LiveSendWorker {
     }
 }
 
+/// Coalescing off-thread dispatcher for passive (non-live) preview resizes.
+/// Moves tmux `is_attached` / `has_active_size_owner` / `resize-window` forks
+/// (~40–80ms total on macOS) completely off the UI render thread so opening or
+/// closing the docked PDF/image split or collapsing the sidebar never stalls
+/// frame pacing. Only the latest requested geometry runs.
+struct PassiveResizeState {
+    pending: Option<(String, u16, u16, Option<LiveCaptureWake>)>,
+    stop: bool,
+}
+
+pub(in crate::tui) struct PassiveResizeWorker {
+    state: std::sync::Arc<(std::sync::Mutex<PassiveResizeState>, std::sync::Condvar)>,
+}
+
+impl PassiveResizeWorker {
+    pub(super) fn spawn(preview_wake: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(PassiveResizeState {
+                pending: None,
+                stop: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let thread_state = std::sync::Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("gato-passive-resize".to_string())
+            .spawn(move || loop {
+                let req = {
+                    let (lock, cvar) = &*thread_state;
+                    let Ok(mut guard) = lock.lock() else {
+                        break;
+                    };
+                    while guard.pending.is_none() && !guard.stop {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.stop {
+                        break;
+                    }
+                    guard.pending.take()
+                };
+                if let Some((tmux_name, cols, rows, capture_wake)) = req {
+                    let session = crate::tmux::Session::from_name(&tmux_name);
+                    if session.exists()
+                        && !session.is_attached()
+                        && !session.has_active_size_owner()
+                    {
+                        session.resize_window(cols, rows);
+                        if let Some(cw) = capture_wake {
+                            cw.wake();
+                        }
+                        preview_wake.notify_one();
+                    }
+                }
+            });
+        Self { state }
+    }
+
+    pub(super) fn request(
+        &self,
+        tmux_name: String,
+        cols: u16,
+        rows: u16,
+        capture_wake: Option<LiveCaptureWake>,
+    ) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some((tmux_name, cols, rows, capture_wake));
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for PassiveResizeWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stop = true;
+            cvar.notify_one();
+        }
+    }
+}
+
 /// How often the off-thread capture worker forks `tmux capture-pane`.
 /// It free-runs at roughly this cadence (a fork is ~3-13ms on macOS, so
 /// the real cycle is interval + fork time), keeping the preview fresh on

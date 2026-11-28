@@ -77,4 +77,21 @@ describe("MobileRightPanelPicker", () => {
     fireEvent.keyDown(window, { key: "Enter" });
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("dismisses when swiped down past the threshold and springs back on short drags", () => {
+    const { onClose } = setup();
+    const sheet = screen.getByTestId("mobile-right-panel-picker");
+
+    // Short drag stays open
+    fireEvent.touchStart(sheet, { touches: [{ clientY: 400 }] });
+    fireEvent.touchMove(sheet, { touches: [{ clientY: 430 }] });
+    fireEvent.touchEnd(sheet);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Drag past 56px closes the sheet
+    fireEvent.touchStart(sheet, { touches: [{ clientY: 400 }] });
+    fireEvent.touchMove(sheet, { touches: [{ clientY: 480 }] });
+    fireEvent.touchEnd(sheet);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

@@ -236,6 +236,70 @@ describe("useDiffFiles polling", () => {
 
     unmount();
   });
+
+  it("pauses polling when hidden and immediately resyncs on visibilitychange and pageshow", async () => {
+    vi.useFakeTimers();
+    mockGetFiles.mockResolvedValue(resp());
+    const { unmount } = renderHook(() => useDiffFiles("s1", true));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(mockGetFiles).toHaveBeenCalledTimes(1);
+
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
+      Object.defineProperty(document, "hidden", { configurable: true, value: state === "hidden" });
+    };
+
+    try {
+      act(() => {
+        setVisibility("hidden");
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(mockGetFiles).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        setVisibility("visible");
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(mockGetFiles).toHaveBeenCalledTimes(2);
+
+      act(() => {
+        window.dispatchEvent(new Event("pageshow"));
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(mockGetFiles).toHaveBeenCalledTimes(3);
+    } finally {
+      setVisibility("visible");
+      unmount();
+    }
+  });
+
+  it("preserves unchanged files array reference when only warning changes", async () => {
+    mockGetFiles.mockResolvedValueOnce(resp({ files: [file({ path: "keep.ts" })], warning: null }));
+    const { result } = renderHook(() => useDiffFiles("s1", true));
+    await waitFor(() => expect(result.current.revision).toBe(1));
+    const initialFiles = result.current.files;
+    const initialBases = result.current.perRepoBases;
+
+    mockGetFiles.mockResolvedValueOnce(resp({ files: [file({ path: "keep.ts" })], warning: "no merge base" }));
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.revision).toBe(2);
+    expect(result.current.warning).toBe("no merge base");
+    expect(result.current.files).toBe(initialFiles);
+    expect(result.current.perRepoBases).toBe(initialBases);
+  });
 });
 
 describe("useDiffFiles session change", () => {

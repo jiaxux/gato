@@ -23,9 +23,12 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
   const [warning, setWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
-  const lastFingerprintRef = useRef("");
+  const lastFilesFpRef = useRef<string | null>(null);
+  const lastBasesFpRef = useRef<string | null>(null);
+  const lastWarningRef = useRef<string | null | undefined>(undefined);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const requestIdRef = useRef(0);
+  const inFlightRef = useRef(false);
   // Session the `diff_panel` usage signal last fired for, so opening the panel
   // reports once per session rather than on every 10s poll tick or re-render.
   const diffPanelSeenForRef = useRef<string | null>(null);
@@ -33,42 +36,64 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
   // taking it as a dep (which would tear down and re-run the fetch effects).
   const enabledRef = useRef(enabled);
 
-  const fetchFiles = useCallback(async () => {
-    if (!sessionId) return;
-    const reqId = ++requestIdRef.current;
-    const capturedSessionId = sessionId;
-    const resp = await getSessionDiffFiles(capturedSessionId);
-    // Drop stale responses: another fetch started, or session changed mid-flight
-    if (reqId !== requestIdRef.current || capturedSessionId !== sessionId) return;
-    if (resp) {
-      // The bases and the warning are part of the fingerprint, not just the
-      // file list: changing a repo's diff base can leave the file list
-      // identical (two empty diffs, most obviously), and keying on files alone
-      // meant the refetch after a base change never applied the new base, so
-      // the picker kept showing the old one. See #3329.
-      const fingerprint = JSON.stringify({
-        files: resp.files,
-        per_repo_bases: resp.per_repo_bases,
-        warning: resp.warning ?? null,
-      });
-      if (fingerprint !== lastFingerprintRef.current) {
-        lastFingerprintRef.current = fingerprint;
-        setFiles(resp.files);
-        setPerRepoBases(resp.per_repo_bases);
-        setWarning(resp.warning ?? null);
-        setRevision((r) => r + 1);
+  const runFetchFiles = useCallback(
+    async (force: boolean) => {
+      if (!sessionId) return;
+      if (!force && inFlightRef.current) return;
+      const reqId = ++requestIdRef.current;
+      const capturedSessionId = sessionId;
+      inFlightRef.current = true;
+      try {
+        const resp = await getSessionDiffFiles(capturedSessionId);
+        // Drop stale responses: another fetch started, or session changed mid-flight
+        if (reqId !== requestIdRef.current || capturedSessionId !== sessionId) return;
+        if (resp) {
+          // Track files, per_repo_bases, and warning fingerprints independently
+          // so unchanged slices keep their exact array/object references while
+          // ANY change still bumps revision (see #3329).
+          const filesFp = JSON.stringify(resp.files);
+          const basesFp = JSON.stringify(resp.per_repo_bases);
+          const nextWarning = resp.warning ?? null;
+          let changed = false;
+
+          if (filesFp !== lastFilesFpRef.current) {
+            lastFilesFpRef.current = filesFp;
+            setFiles(resp.files);
+            changed = true;
+          }
+          if (basesFp !== lastBasesFpRef.current) {
+            lastBasesFpRef.current = basesFp;
+            setPerRepoBases(resp.per_repo_bases);
+            changed = true;
+          }
+          if (nextWarning !== lastWarningRef.current) {
+            lastWarningRef.current = nextWarning;
+            setWarning(nextWarning);
+            changed = true;
+          }
+          if (changed) {
+            setRevision((r) => r + 1);
+          }
+          // The diff list loaded successfully: report diff_panel once per session.
+          // Gated on enabledRef so a background fetch fired on session change while
+          // the panel is closed does not count, and on the per-session ref so the
+          // 10s poll does not re-fire it.
+          if (enabledRef.current && diffPanelSeenForRef.current !== capturedSessionId) {
+            diffPanelSeenForRef.current = capturedSessionId;
+            reportTelemetrySeen("diff_panel");
+          }
+        }
+        setLoading(false);
+      } finally {
+        if (reqId === requestIdRef.current) {
+          inFlightRef.current = false;
+        }
       }
-      // The diff list loaded successfully: report diff_panel once per session.
-      // Gated on enabledRef so a background fetch fired on session change while
-      // the panel is closed does not count, and on the per-session ref so the
-      // 10s poll does not re-fire it.
-      if (enabledRef.current && diffPanelSeenForRef.current !== capturedSessionId) {
-        diffPanelSeenForRef.current = capturedSessionId;
-        reportTelemetrySeen("diff_panel");
-      }
-    }
-    setLoading(false);
-  }, [sessionId]);
+    },
+    [sessionId],
+  );
+
+  const fetchFiles = useCallback(() => runFetchFiles(true), [runFetchFiles]);
 
   // Keep enabledRef in sync with the latest panel state.
   useEffect(() => {
@@ -91,27 +116,81 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
   // Fetch on session change; invalidate any in-flight requests.
   useEffect(() => {
     requestIdRef.current += 1;
-    lastFingerprintRef.current = "";
+    inFlightRef.current = false;
+    lastFilesFpRef.current = null;
+    lastBasesFpRef.current = null;
+    lastWarningRef.current = undefined;
     if (!sessionId) return;
     const timer = setTimeout(() => {
-      void fetchFiles();
+      void runFetchFiles(true);
     }, 0);
     return () => clearTimeout(timer);
-  }, [sessionId, fetchFiles]);
+  }, [sessionId, runFetchFiles]);
 
-  // Poll when enabled
+  // Poll when enabled and foregrounded; pause timer completely while hidden
+  // and immediately resync on iOS PWA wake (visibilitychange/pageshow/online).
   useEffect(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
-    if (enabled && sessionId) {
-      intervalRef.current = setInterval(() => void fetchFiles(), POLL_INTERVAL);
-    }
-    return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
+    const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+
+    const stopPolling = () => {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
     };
-  }, [enabled, sessionId, fetchFiles]);
+
+    const startPolling = () => {
+      if (intervalRef.current || !enabled || !sessionId || isHidden()) return;
+      intervalRef.current = setInterval(() => {
+        if (isHidden()) {
+          stopPolling();
+          return;
+        }
+        void runFetchFiles(false);
+      }, POLL_INTERVAL);
+    };
+
+    stopPolling();
+    if (!enabled || !sessionId) {
+      return;
+    }
+
+    startPolling();
+
+    const onVisChange = () => {
+      if (isHidden()) {
+        stopPolling();
+      } else {
+        startPolling();
+        void runFetchFiles(false);
+      }
+    };
+
+    const onWake = () => {
+      if (isHidden()) return;
+      startPolling();
+      void runFetchFiles(false);
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisChange);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pageshow", onWake);
+      window.addEventListener("online", onWake);
+    }
+
+    return () => {
+      stopPolling();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pageshow", onWake);
+        window.removeEventListener("online", onWake);
+      }
+    };
+  }, [enabled, sessionId, runFetchFiles]);
 
   return {
     files,

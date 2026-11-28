@@ -110,6 +110,89 @@ export interface UrlPart {
   url: string | null;
 }
 
+export interface TerminalLinkPart {
+  text: string;
+  /** HTTP(S) URL when this part is an external link, else null. */
+  url: string | null;
+  /** Media file path (image/PDF/video) when this part is a clickable local/remote media preview, else null. */
+  mediaPath: string | null;
+}
+
+const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|tiff?|pdf|mp4|mov|mkv|webm|avi|m4v)(?:[#?]\S*)?$/i;
+const LEADING_WRAP_RE = /^["'`(\[{<,;:!?*（【《「]+/;
+const TRAILING_WRAP_RE = /["'`)\]}>,;:!?*.，。；：、）】》」]+$/;
+
+function extractMediaPathFromToken(raw: string): { leading: string; core: string; trailing: string; path: string } | null {
+  if (!raw.includes(".")) return null;
+  const leadMatch = raw.match(LEADING_WRAP_RE);
+  const leading = leadMatch ? leadMatch[0] : "";
+  const afterLead = raw.slice(leading.length);
+  const trailMatch = afterLead.match(TRAILING_WRAP_RE);
+  const trailing = trailMatch ? trailMatch[0] : "";
+  const core = trailing ? afterLead.slice(0, -trailing.length) : afterLead;
+  if (!core) return null;
+
+  let cleaned = core;
+  if (cleaned.startsWith("file://localhost/")) {
+    cleaned = cleaned.slice("file://localhost".length);
+  } else if (cleaned.startsWith("file://")) {
+    cleaned = cleaned.slice("file://".length);
+  } else if (cleaned.includes("://")) {
+    return null;
+  }
+  if (!MEDIA_EXT_RE.test(cleaned)) return null;
+  // Require at least one filename character before the extension dot.
+  const noQuery = cleaned.split("#")[0]!.split("?")[0]!;
+  const base = noQuery.slice(noQuery.lastIndexOf("/") + 1);
+  if (base.startsWith(".") || base.length < 5) return null;
+  return { leading, core, trailing, path: noQuery };
+}
+
+/** Split one line of plain text into external HTTP(S) links, clickable media
+ *  file paths (images/PDFs/videos), and plain text segments. Fast-paths when
+ *  no dot or scheme is present so 99% of terminal spans allocate nothing. */
+export function splitUrlsAndMedia(text: string): TerminalLinkPart[] {
+  if (!text.includes("://") && !text.includes(".")) {
+    return [{ text, url: null, mediaPath: null }];
+  }
+  const urlParts = splitUrls(text);
+  const out: TerminalLinkPart[] = [];
+  const pushPlain = (s: string) => {
+    if (!s) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.url === null && prev.mediaPath === null) {
+      prev.text += s;
+    } else {
+      out.push({ text: s, url: null, mediaPath: null });
+    }
+  };
+
+  for (const part of urlParts) {
+    if (part.url) {
+      out.push({ text: part.text, url: part.url, mediaPath: null });
+      continue;
+    }
+    if (!part.text.includes(".")) {
+      pushPlain(part.text);
+      continue;
+    }
+    // Split on whitespace and CJK separators while preserving exact delimiters.
+    const tokens = part.text.split(/(\s+|[，。；：、（）【】《》「」])/);
+    for (const tok of tokens) {
+      if (!tok) continue;
+      const media = extractMediaPathFromToken(tok);
+      if (media) {
+        if (media.leading) pushPlain(media.leading);
+        out.push({ text: media.core, url: null, mediaPath: media.path });
+        if (media.trailing) pushPlain(media.trailing);
+      } else {
+        pushPlain(tok);
+      }
+    }
+  }
+  return out.length > 0 ? out : [{ text, url: null, mediaPath: null }];
+}
+
 /** Split one line of plain text into link and non-link parts. Returns a
  *  single non-link part when there are no URLs. */
 export function splitUrls(text: string): UrlPart[] {

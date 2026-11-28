@@ -669,100 +669,31 @@ pub async fn list_sessions(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<ListSessionsQuery>,
 ) -> Json<SessionsEnvelope> {
-    let instances = state.instances.read().await;
-    let claude_fullscreen = crate::claude_settings::read_tui_fullscreen();
+    // Snapshot the filtered instances and release the RwLock read guard
+    // immediately so blocking SQLite/config/disk I/O below never holds the
+    // instances lock or starves writers.
+    let scoped_instances: Vec<Instance> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            // CityHall only ever creates structured sessions; a plain/terminal
+            // session (from the TUI, `aoe add`, or another client on the same
+            // daemon) must not be visible or actionable to a locked-down client, so
+            // it never appears in the list. The lifecycle routes apply the matching
+            // structured-target gate. See #7.
+            .filter(|inst| !state.cityhall_mode || inst.is_structured())
+            .filter(|inst| crate::session::SessionScope::matches(query.state, inst))
+            .cloned()
+            .collect()
+    };
+
     // Snapshot the supervisor's worker lifecycle map once per request
     // rather than locking it per row. See #1088.
     #[cfg(feature = "serve")]
     let worker_states = state.acp_supervisor.worker_states_snapshot().await;
-    // Filtered once up front; every positional zip with `instances` below
-    // (ACP capability overlay, smart-rename overlay) must walk this same
-    // filtered view so indices stay aligned with `sessions`.
-    let scoped_instances: Vec<&Instance> = instances
-        .iter()
-        // CityHall only ever creates structured sessions; a plain/terminal
-        // session (from the TUI, `aoe add`, or another client on the same
-        // daemon) must not be visible or actionable to a locked-down client, so
-        // it never appears in the list. The lifecycle routes apply the matching
-        // structured-target gate. See #7.
-        .filter(|inst| !state.cityhall_mode || inst.is_structured())
-        .filter(|inst| crate::session::SessionScope::matches(query.state, inst))
-        .collect();
-    let mut sessions: Vec<SessionResponse> = scoped_instances
-        .iter()
-        .copied()
-        .map(|inst| {
-            let plan_summary = if inst.is_structured() {
-                state
-                    .acp_event_store
-                    .latest_plan(&inst.id)
-                    .map(plan_summary_from_plan)
-            } else {
-                None
-            };
-            // Archived sessions are sunk and not live; their wakeup/monitor
-            // badge is meaningless, so skip the per-poll SQLite lookups for
-            // them. Unarchiving restores the queries. latest_plan stays
-            // ungated: a collapsed archived row may still show a plan summary.
-            let structured_live = inst.is_structured() && !inst.is_archived() && !inst.is_trashed();
-            let (next_wakeup_at, next_wakeup_reason) = if structured_live {
-                match state.acp_event_store.latest_pending_wakeup(&inst.id) {
-                    Some((at, reason)) => (Some(at.to_rfc3339()), reason),
-                    None => (None, None),
-                }
-            } else {
-                (None, None)
-            };
-            let active_monitor = if structured_live {
-                state.acp_event_store.latest_active_monitor(&inst.id)
-            } else {
-                None
-            };
-            #[cfg(feature = "serve")]
-            let acp_worker_state = worker_states
-                .get(&inst.id)
-                .copied()
-                .unwrap_or(crate::acp::supervisor::AcpWorkerState::Absent);
-            SessionResponse::from_instance_with_plan(
-                inst,
-                claude_fullscreen,
-                plan_summary,
-                #[cfg(feature = "serve")]
-                acp_worker_state,
-                next_wakeup_at,
-                next_wakeup_reason,
-                active_monitor,
-            )
-        })
-        .collect();
 
-    // Shared per-request cache of the resolved `SessionConfig` keyed by
-    // (profile, project_path). Both the ACP-capability overlay (serve-only)
-    // and the smart-rename indicator overlay below fetch through this one
-    // cache, halving the disk reads the 3s sidebar poll does when the same
-    // pair appears in more than one row. See #2603.
-    let mut session_cfg_cache: HashMap<(String, String), SessionConfig> = HashMap::new();
-
-    // Overlay custom-agent ACP capability (built-ins were resolved in the
-    // constructor). Distinct `(profile, project_path)` pairs each resolve
-    // once via the shared cache above.
-    #[cfg(feature = "serve")]
-    {
-        for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter().copied()) {
-            if resp.acp_capable {
-                continue;
-            }
-            let cfg = resolve_session_cfg(
-                &mut session_cfg_cache,
-                &inst.source_profile,
-                &inst.project_path,
-            );
-            resp.acp_capable = custom_agent_acp_capable(cfg, &inst.tool);
-        }
-    }
-
-    // Resolve per-profile cleanup defaults with a TTL cache on AppState
-    let cache = {
+    // Resolve per-profile cleanup defaults with a TTL cache on AppState.
+    let cached_defaults = {
         let guard = state.cleanup_defaults_cache.read().await;
         if guard.stale() {
             None
@@ -771,105 +702,184 @@ pub async fn list_sessions(
         }
     };
 
-    let defaults_map = if let Some(cached) = cache {
-        cached
-    } else {
-        use std::collections::HashMap;
-        let mut fresh: HashMap<String, CleanupDefaults> = HashMap::new();
-        for session in &sessions {
-            fresh.entry(session.profile.clone()).or_insert_with(|| {
-                let cfg = crate::session::profile_config::resolve_config_or_warn(&session.profile);
-                CleanupDefaults {
-                    delete_worktree: cfg.worktree.auto_cleanup,
-                    delete_branch: cfg.worktree.should_delete_branch_on_cleanup(),
-                    delete_sandbox: cfg.sandbox.auto_cleanup,
-                    delete_to_trash: cfg.session.delete_to_trash,
+    // Snapshot existing remote owners before offloading synchronous work.
+    let cached_remote_owners = state.remote_owner_cache.read().await.clone();
+
+    let inflight: std::collections::HashSet<String> = state
+        .smart_rename_inflight
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let attempted: std::collections::HashSet<String> = state
+        .smart_rename_attempted
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let event_store = Arc::clone(&state.acp_event_store);
+    let read_only = state.read_only;
+
+    // Offload synchronous SQLite lookups, disk config reads, git remote-owner
+    // discovery, and workspace-ordering file I/O to the blocking thread pool so
+    // frequent 3s mobile polls never stall async WebSocket tasks.
+    let blocking_result = tokio::task::spawn_blocking(move || {
+        let claude_fullscreen = crate::claude_settings::read_tui_fullscreen();
+        let mut sessions: Vec<SessionResponse> = scoped_instances
+            .iter()
+            .map(|inst| {
+                let plan_summary = if inst.is_structured() {
+                    event_store
+                        .latest_plan(&inst.id)
+                        .map(plan_summary_from_plan)
+                } else {
+                    None
+                };
+                // Archived sessions are sunk and not live; their wakeup/monitor
+                // badge is meaningless, so skip the per-poll SQLite lookups for
+                // them. Unarchiving restores the queries. latest_plan stays
+                // ungated: a collapsed archived row may still show a plan summary.
+                let structured_live =
+                    inst.is_structured() && !inst.is_archived() && !inst.is_trashed();
+                let (next_wakeup_at, next_wakeup_reason) = if structured_live {
+                    match event_store.latest_pending_wakeup(&inst.id) {
+                        Some((at, reason)) => (Some(at.to_rfc3339()), reason),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                let active_monitor = if structured_live {
+                    event_store.latest_active_monitor(&inst.id)
+                } else {
+                    None
+                };
+                #[cfg(feature = "serve")]
+                let acp_worker_state = worker_states
+                    .get(&inst.id)
+                    .copied()
+                    .unwrap_or(crate::acp::supervisor::AcpWorkerState::Absent);
+                SessionResponse::from_instance_with_plan(
+                    inst,
+                    claude_fullscreen,
+                    plan_summary,
+                    #[cfg(feature = "serve")]
+                    acp_worker_state,
+                    next_wakeup_at,
+                    next_wakeup_reason,
+                    active_monitor,
+                )
+            })
+            .collect();
+
+        // Shared per-request cache of the resolved `SessionConfig` keyed by
+        // (profile, project_path). Both the ACP-capability overlay (serve-only)
+        // and the smart-rename indicator overlay below fetch through this one
+        // cache, halving the disk reads the 3s sidebar poll does when the same
+        // pair appears in more than one row. See #2603.
+        let mut session_cfg_cache: HashMap<(String, String), SessionConfig> = HashMap::new();
+
+        // Overlay custom-agent ACP capability (built-ins were resolved in the
+        // constructor). Distinct `(profile, project_path)` pairs each resolve
+        // once via the shared cache above.
+        #[cfg(feature = "serve")]
+        {
+            for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter()) {
+                if resp.acp_capable {
+                    continue;
                 }
-            });
+                let cfg = resolve_session_cfg(
+                    &mut session_cfg_cache,
+                    &inst.source_profile,
+                    &inst.project_path,
+                );
+                resp.acp_capable = custom_agent_acp_capable(cfg, &inst.tool);
+            }
         }
-        *state.cleanup_defaults_cache.write().await = crate::server::CleanupDefaultsCache {
-            refreshed_at: std::time::Instant::now(),
-            entries: fresh.clone(),
+
+        let (defaults_map, refreshed_defaults) = if let Some(cached) = cached_defaults {
+            (cached, None)
+        } else {
+            let mut fresh: HashMap<String, CleanupDefaults> = HashMap::new();
+            for session in &sessions {
+                fresh.entry(session.profile.clone()).or_insert_with(|| {
+                    let cfg =
+                        crate::session::profile_config::resolve_config_or_warn(&session.profile);
+                    CleanupDefaults {
+                        delete_worktree: cfg.worktree.auto_cleanup,
+                        delete_branch: cfg.worktree.should_delete_branch_on_cleanup(),
+                        delete_sandbox: cfg.sandbox.auto_cleanup,
+                        delete_to_trash: cfg.session.delete_to_trash,
+                    }
+                });
+            }
+            (fresh.clone(), Some(fresh))
         };
-        fresh
-    };
 
-    // Overlay the per-profile tie setting (#1927) so the sidebar can collapse
-    // the standalone workdir action for tied worktree sessions. Resolved once
-    // per distinct profile, not per session.
-    {
-        use std::collections::HashMap;
-        let mut tie_cache: HashMap<String, bool> = HashMap::new();
-        for session in &mut sessions {
-            if !session.has_managed_worktree {
-                continue;
-            }
-            let tied = *tie_cache.entry(session.profile.clone()).or_insert_with(|| {
-                crate::session::profile_config::resolve_config_or_warn(&session.profile)
-                    .session
-                    .tie_workdir_to_name
-            });
-            session.tie_workdir_to_name = tied;
-        }
-    }
-
-    // Overlay the smart-rename indicator. `Running` comes from the live
-    // in-flight set; `Pending` from the shared eligibility predicate, so the
-    // indicator cannot drift from the runtime gate. Config is projected from
-    // the shared `session_cfg_cache` above so a repo-local override resolves
-    // once per unique `(profile, project_path)` across both overlays.
-    {
-        use crate::session::smart_rename::{
-            check_eligible_resolved, resolve_smart_rename_config, SmartRenameState,
-        };
-        use std::collections::HashSet;
-        let inflight: HashSet<String> = state
-            .smart_rename_inflight
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let attempted: HashSet<String> = state
-            .smart_rename_attempted
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter().copied()) {
-            resp.default_name = crate::session::civilizations::is_default_civ_name(&inst.title);
-            if inflight.contains(&inst.id) {
-                resp.smart_rename = SmartRenameState::Running;
-                continue;
-            }
-            // A session whose one-shot already ran (and failed, since the name
-            // is still default) will not retry, so it is not pending either.
-            if attempted.contains(&inst.id) {
-                continue;
-            }
-            let session_cfg = resolve_session_cfg(
-                &mut session_cfg_cache,
-                &inst.source_profile,
-                &inst.project_path,
-            );
-            let cfg = resolve_smart_rename_config(session_cfg);
-            let eligible = check_eligible_resolved(
-                inst.is_structured(),
-                cfg.setting_on,
-                &inst.title,
-                &inst.tool,
-                cfg.rename_agent,
-                inst.is_sandboxed(),
-                &inst.command,
-                cfg.overrides,
-            )
-            .is_ok();
-            if eligible {
-                resp.smart_rename = SmartRenameState::Pending;
+        // Overlay the per-profile tie setting (#1927) so the sidebar can collapse
+        // the standalone workdir action for tied worktree sessions. Resolved once
+        // per distinct profile, not per session.
+        {
+            let mut tie_cache: HashMap<String, bool> = HashMap::new();
+            for session in &mut sessions {
+                if !session.has_managed_worktree {
+                    continue;
+                }
+                let tied = *tie_cache.entry(session.profile.clone()).or_insert_with(|| {
+                    crate::session::profile_config::resolve_config_or_warn(&session.profile)
+                        .session
+                        .tie_workdir_to_name
+                });
+                session.tie_workdir_to_name = tied;
             }
         }
-    }
 
-    // Resolve remote owners with a permanent cache on AppState
-    {
-        let cache = state.remote_owner_cache.read().await;
+        // Overlay the smart-rename indicator. `Running` comes from the live
+        // in-flight set; `Pending` from the shared eligibility predicate, so the
+        // indicator cannot drift from the runtime gate. Config is projected from
+        // the shared `session_cfg_cache` above so a repo-local override resolves
+        // once per unique `(profile, project_path)` across both overlays.
+        {
+            use crate::session::smart_rename::{
+                check_eligible_resolved, resolve_smart_rename_config, SmartRenameState,
+            };
+            for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter()) {
+                resp.default_name = crate::session::civilizations::is_default_civ_name(&inst.title);
+                if inflight.contains(&inst.id) {
+                    resp.smart_rename = SmartRenameState::Running;
+                    continue;
+                }
+                // A session whose one-shot already ran (and failed, since the name
+                // is still default) will not retry, so it is not pending either.
+                if attempted.contains(&inst.id) {
+                    continue;
+                }
+                let session_cfg = resolve_session_cfg(
+                    &mut session_cfg_cache,
+                    &inst.source_profile,
+                    &inst.project_path,
+                );
+                let cfg = resolve_smart_rename_config(session_cfg);
+                let eligible = check_eligible_resolved(
+                    inst.is_structured(),
+                    cfg.setting_on,
+                    &inst.title,
+                    &inst.tool,
+                    cfg.rename_agent,
+                    inst.is_sandboxed(),
+                    &inst.command,
+                    cfg.overrides,
+                )
+                .is_ok();
+                if eligible {
+                    resp.smart_rename = SmartRenameState::Pending;
+                }
+            }
+        }
+
+        // Apply cached cleanup defaults and remote owners, collecting any
+        // uncached repo paths to resolve synchronously off the async executor.
+        let mut uncached_paths: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for session in &mut sessions {
             if let Some(defaults) = defaults_map.get(&session.profile) {
                 session.cleanup_defaults = defaults.clone();
@@ -878,58 +888,82 @@ pub async fn list_sessions(
                 .main_repo_path
                 .as_deref()
                 .unwrap_or(&session.project_path);
-            if let Some(resolved) = cache.get(repo_path) {
+            if let Some(resolved) = cached_remote_owners.get(repo_path) {
                 session.remote_owner = resolved.as_ref().map(|(owner, _)| owner.clone());
                 session.remote_owner_key = resolved.as_ref().map(|(_, key)| key.clone());
+            } else {
+                uncached_paths.insert(repo_path.to_string());
             }
         }
-    }
 
-    // Fill any uncached repo paths
-    let uncached: Vec<String> = sessions
-        .iter()
-        .filter(|s| s.remote_owner.is_none())
-        .map(|s| {
-            s.main_repo_path
-                .clone()
-                .unwrap_or_else(|| s.project_path.clone())
-        })
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-
-    if !uncached.is_empty() {
-        let mut cache = state.remote_owner_cache.write().await;
-        for path in &uncached {
-            if !cache.contains_key(path.as_str()) {
-                let resolved = crate::git::get_remote_owner_with_key(std::path::Path::new(path));
-                cache.insert(path.clone(), resolved);
+        let mut new_remote_owners: Vec<(String, Option<(String, String)>)> = Vec::new();
+        if !uncached_paths.is_empty() {
+            let mut resolved_map: HashMap<String, Option<(String, String)>> =
+                HashMap::with_capacity(uncached_paths.len());
+            for path in uncached_paths {
+                let resolved = crate::git::get_remote_owner_with_key(std::path::Path::new(&path));
+                resolved_map.insert(path.clone(), resolved.clone());
+                new_remote_owners.push((path, resolved));
             }
-        }
-        for session in &mut sessions {
-            let repo_path = session
-                .main_repo_path
-                .as_deref()
-                .unwrap_or(&session.project_path);
-            if session.remote_owner.is_none() {
-                if let Some(resolved) = cache.get(repo_path) {
-                    session.remote_owner = resolved.as_ref().map(|(owner, _)| owner.clone());
-                    session.remote_owner_key = resolved.as_ref().map(|(_, key)| key.clone());
+            for session in &mut sessions {
+                if session.remote_owner.is_none() {
+                    let repo_path = session
+                        .main_repo_path
+                        .as_deref()
+                        .unwrap_or(&session.project_path);
+                    if let Some(resolved) = resolved_map.get(repo_path) {
+                        session.remote_owner = resolved.as_ref().map(|(owner, _)| owner.clone());
+                        session.remote_owner_key = resolved.as_ref().map(|(_, key)| key.clone());
+                    }
                 }
             }
         }
+
+        let workspace_ordering =
+            merge_workspace_ordering(&sessions, read_only).unwrap_or_else(|e| {
+                tracing::error!(
+                    target: "http.api.sessions",
+                    "Failed to merge workspace ordering: {e}"
+                );
+                Vec::new()
+            });
+
+        (
+            SessionsEnvelope {
+                sessions,
+                workspace_ordering,
+            },
+            refreshed_defaults,
+            new_remote_owners,
+        )
+    })
+    .await;
+
+    let (envelope, refreshed_defaults, new_remote_owners) = match blocking_result {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::error!(target: "http.api.sessions", "list_sessions blocking task failed: {e}");
+            return Json(SessionsEnvelope {
+                sessions: Vec::new(),
+                workspace_ordering: Vec::new(),
+            });
+        }
+    };
+
+    if let Some(fresh) = refreshed_defaults {
+        *state.cleanup_defaults_cache.write().await = crate::server::CleanupDefaultsCache {
+            refreshed_at: std::time::Instant::now(),
+            entries: fresh,
+        };
+    }
+    if !new_remote_owners.is_empty() {
+        let mut cache = state.remote_owner_cache.write().await;
+        for (path, resolved) in new_remote_owners {
+            cache.entry(path).or_insert(resolved);
+        }
     }
 
-    let workspace_ordering =
-        merge_workspace_ordering(&sessions, state.read_only).unwrap_or_else(|e| {
-            tracing::error!(target: "http.api.sessions", "Failed to merge workspace ordering: {e}");
-            Vec::new()
-        });
-
-    Json(SessionsEnvelope {
-        sessions,
-        workspace_ordering,
-    })
+    Json(envelope)
 }
 
 // Workspace id derivation. Mirrors the client logic in `useWorkspaces.ts`:
@@ -7447,6 +7481,301 @@ pub async fn session_file(
     }
 }
 
+const MAX_MEDIA_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+const MAX_MEDIA_FULL_BYTES: u64 = 50 * 1024 * 1024;
+
+fn media_mime_type(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "pdf" => Some("application/pdf"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "avi" => Some("video/x-msvideo"),
+        _ => None,
+    }
+}
+
+fn resolve_session_media_path(
+    roots: &[std::path::PathBuf],
+    home: Option<&std::path::Path>,
+    raw: &str,
+) -> Result<(std::path::PathBuf, &'static str), (StatusCode, &'static str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "Invalid media path"));
+    }
+    let stripped = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    let cleaned = stripped
+        .split('#')
+        .next()
+        .unwrap_or(stripped)
+        .split('?')
+        .next()
+        .unwrap_or(stripped);
+    if cleaned.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Invalid media path"));
+    }
+
+    let expanded = if let Some(rest) = cleaned.strip_prefix("~/") {
+        let h = home.ok_or((StatusCode::BAD_REQUEST, "Cannot expand home directory"))?;
+        h.join(rest)
+    } else if cleaned == "~" {
+        return Err((StatusCode::BAD_REQUEST, "Invalid media path"));
+    } else {
+        std::path::PathBuf::from(cleaned)
+    };
+
+    let candidates: Vec<std::path::PathBuf> = if expanded.is_absolute() {
+        vec![expanded]
+    } else {
+        roots.iter().map(|r| r.join(&expanded)).collect()
+    };
+
+    let canonical = candidates
+        .into_iter()
+        .find_map(|c| c.canonicalize().ok())
+        .ok_or((StatusCode::NOT_FOUND, "Media file not found"))?;
+
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|_| (StatusCode::NOT_FOUND, "Media file not found"))?;
+    if !meta.is_file() {
+        return Err((StatusCode::BAD_REQUEST, "Target is not a regular file"));
+    }
+
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported media type"))?;
+    let mime = media_mime_type(ext)
+        .ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported media type"))?;
+
+    let canonical_home = home.and_then(|h| h.canonicalize().ok());
+    let allowed = roots.iter().any(|r| canonical.starts_with(r))
+        || canonical_home
+            .as_ref()
+            .is_some_and(|h| canonical.starts_with(h));
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Media path outside allowed workspace or home directory",
+        ));
+    }
+
+    Ok((canonical, mime))
+}
+
+fn parse_byte_range(header: &str, total_len: u64) -> Result<(u64, u64), ()> {
+    if total_len == 0 {
+        return Err(());
+    }
+    let spec = header.trim().strip_prefix("bytes=").ok_or(())?.trim();
+    // Only single-range requests are supported (what browsers & iOS Safari send).
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
+    let (start, end) = if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let s = total_len.saturating_sub(suffix);
+        (s, total_len - 1)
+    } else {
+        let start: u64 = start_s.parse().map_err(|_| ())?;
+        if start >= total_len {
+            return Err(());
+        }
+        let end = if end_s.is_empty() {
+            (start.saturating_add(MAX_MEDIA_RANGE_CHUNK - 1)).min(total_len - 1)
+        } else {
+            let parsed_end: u64 = end_s.parse().map_err(|_| ())?;
+            if parsed_end < start {
+                return Err(());
+            }
+            parsed_end.min(total_len - 1)
+        };
+        (start, end)
+    };
+    let capped_end = end.min(start.saturating_add(MAX_MEDIA_RANGE_CHUNK - 1));
+    Ok((start, capped_end))
+}
+
+/// Stream an image, PDF, or video referenced in a session terminal for inline
+/// preview in the web & iPhone dashboard. Supports HTTP `Range` (`206 Partial
+/// Content`) so iOS Safari plays `<video>` inline smoothly.
+pub async fn session_media(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<SessionFileQuery>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let ctx = match resolve_diff_repos(&state, &id).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let project_paths: Vec<std::path::PathBuf> = ctx
+        .repos
+        .iter()
+        .map(|r| std::path::PathBuf::from(&r.path))
+        .collect();
+    let requested = query.path.clone();
+    let range_header = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    enum MediaServeResult {
+        Full {
+            bytes: Vec<u8>,
+            mime: &'static str,
+        },
+        Partial {
+            bytes: Vec<u8>,
+            mime: &'static str,
+            start: u64,
+            end: u64,
+            total: u64,
+        },
+        RangeNotSatisfiable {
+            total: u64,
+        },
+    }
+
+    let result = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let roots: Vec<std::path::PathBuf> = project_paths
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect();
+        let home = dirs::home_dir();
+        let (canonical, mime) = resolve_session_media_path(&roots, home.as_deref(), &requested)?;
+
+        let mut file = std::fs::File::open(&canonical)
+            .map_err(|_| (StatusCode::NOT_FOUND, "Media file not found"))?;
+        let total = file
+            .metadata()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not stat media file",
+                )
+            })?
+            .len();
+
+        if let Some(range) = range_header {
+            let Ok((start, end)) = parse_byte_range(&range, total) else {
+                return Ok(MediaServeResult::RangeNotSatisfiable { total });
+            };
+            let len = end - start + 1;
+            file.seek(SeekFrom::Start(start))
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Seek failed"))?;
+            let mut buf = Vec::with_capacity(len as usize);
+            file.take(len)
+                .read_to_end(&mut buf)
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Read failed"))?;
+            return Ok(MediaServeResult::Partial {
+                bytes: buf,
+                mime,
+                start,
+                end,
+                total,
+            });
+        }
+
+        if total > MAX_MEDIA_FULL_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Media file exceeds direct preview size limit",
+            ));
+        }
+        let mut buf = Vec::with_capacity(total as usize);
+        file.read_to_end(&mut buf)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Read failed"))?;
+        Ok::<_, (StatusCode, &'static str)>(MediaServeResult::Full { bytes: buf, mime })
+    })
+    .await;
+
+    match result {
+        Ok(Ok(MediaServeResult::Full { bytes, mime })) => {
+            let mut builder = axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, mime)
+                .header(axum::http::header::ACCEPT_RANGES, "bytes")
+                .header(axum::http::header::CONTENT_LENGTH, bytes.len())
+                .header(axum::http::header::CACHE_CONTROL, "private, max-age=60");
+            if mime == "image/svg+xml" {
+                builder = builder.header(axum::http::header::CONTENT_SECURITY_POLICY, "sandbox");
+            }
+            builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Ok(MediaServeResult::Partial {
+            bytes,
+            mime,
+            start,
+            end,
+            total,
+        })) => {
+            let mut builder = axum::response::Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(axum::http::header::CONTENT_TYPE, mime)
+                .header(axum::http::header::ACCEPT_RANGES, "bytes")
+                .header(
+                    axum::http::header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
+                .header(axum::http::header::CONTENT_LENGTH, bytes.len())
+                .header(axum::http::header::CACHE_CONTROL, "private, max-age=60");
+            if mime == "image/svg+xml" {
+                builder = builder.header(axum::http::header::CONTENT_SECURITY_POLICY, "sandbox");
+            }
+            builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Ok(MediaServeResult::RangeNotSatisfiable { total })) => {
+            axum::response::Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(
+                    axum::http::header::CONTENT_RANGE,
+                    format!("bytes */{total}"),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response())
+        }
+        Ok(Err((status, msg))) => (
+            status,
+            Json(serde_json::json!({"error": "media_read", "message": msg})),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(target: "http.api.sessions", "session_media panicked: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "internal", "message": "Internal server error"})),
+            )
+                .into_response()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct VolumeIgnoresPreviewQuery {
     pub path: String,
@@ -11839,5 +12168,61 @@ mod paste_image_tests {
             pane,
             format!("/workspace/{dir_name}/{PASTE_IMAGE_DIR}/aoe-paste-x.png")
         );
+    }
+}
+
+#[cfg(test)]
+mod session_media_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parse_byte_range_handles_standard_safari_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-1", 100), Ok((0, 1)));
+        assert_eq!(parse_byte_range("bytes=0-", 100), Ok((0, 99)));
+        assert_eq!(parse_byte_range("bytes=50-500", 100), Ok((50, 99)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Ok((90, 99)));
+        assert_eq!(
+            parse_byte_range("bytes=0-", MAX_MEDIA_RANGE_CHUNK * 3),
+            Ok((0, MAX_MEDIA_RANGE_CHUNK - 1))
+        );
+        assert!(parse_byte_range("bytes=100-200", 100).is_err());
+        assert!(parse_byte_range("bytes=10-5", 100).is_err());
+        assert!(parse_byte_range("bytes=0-1, 2-3", 100).is_err());
+    }
+
+    #[test]
+    fn resolve_session_media_path_confines_and_checks_extensions() {
+        let ws = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+
+        let img = ws.path().join("chart.png");
+        std::fs::write(&img, b"png").unwrap();
+        let pdf = home.path().join("paper.pdf");
+        std::fs::write(&pdf, b"pdf").unwrap();
+        let secret = ws.path().join("secret.txt");
+        std::fs::write(&secret, b"txt").unwrap();
+        let escaped = outside.path().join("leak.png");
+        std::fs::write(&escaped, b"png").unwrap();
+
+        let roots = vec![ws.path().canonicalize().unwrap()];
+        let (p, mime) = resolve_session_media_path(&roots, Some(home.path()), "chart.png").unwrap();
+        assert_eq!(p, img.canonicalize().unwrap());
+        assert_eq!(mime, "image/png");
+
+        let (p2, mime2) =
+            resolve_session_media_path(&roots, Some(home.path()), "~/paper.pdf#page=2").unwrap();
+        assert_eq!(p2, pdf.canonicalize().unwrap());
+        assert_eq!(mime2, "application/pdf");
+
+        let err_ext =
+            resolve_session_media_path(&roots, Some(home.path()), "secret.txt").unwrap_err();
+        assert_eq!(err_ext.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let err_outside =
+            resolve_session_media_path(&roots, Some(home.path()), escaped.to_str().unwrap())
+                .unwrap_err();
+        assert_eq!(err_outside.0, StatusCode::FORBIDDEN);
     }
 }

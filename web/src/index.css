@@ -180,11 +180,16 @@ html {
   overflow: hidden;
   overscroll-behavior: none;
   overscroll-behavior-x: none;
+  background: var(--color-surface-900);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   /* Claim horizontal edge drags for the app. On iOS this prevents a swipe
      from beginning the browser-history gesture while an overlay sidebar is
      handling the same touch. Terminal forward mode opts into `none` on its
      own scroller, so its custom vertical gesture remains unaffected. */
   touch-action: pan-y pinch-zoom;
+  /* Crisp 120Hz ProMotion iOS spring easing for drawers, sheets, and panels. */
+  --ease-ios-spring: cubic-bezier(0.22, 1, 0.36, 1);
   /* safe-area insets are handled by the App root, not html, to avoid
      making the document taller than the viewport (which lets iOS scroll
      the page when the keyboard opens, breaking keyboard-height math). */
@@ -240,7 +245,7 @@ body {
 }
 @media (pointer: coarse) and (max-width: 767.98px) {
   .acp-conversation-scope {
-    --acp-conversation-font-size: var(--acp-conversation-font-size-mobile, 0.875rem);
+    --acp-conversation-font-size: var(--acp-conversation-font-size-mobile, 0.9375rem);
   }
 }
 /* Only the conversation renderer (Markdown.tsx) opts in. The other
@@ -251,6 +256,41 @@ body {
   /* Fallback matches the previous fixed `text-sm` for transcript markdown
      rendered outside the structured-view root (e.g. the skills manager). */
   font-size: var(--acp-conversation-font-size, 0.875rem);
+}
+@media (pointer: coarse) and (max-width: 767.98px) {
+  /* iPhone readability: keep chat prose comfortably legible (~15px floor at
+     default settings, still scaling up when the user picks larger sizes) and
+     isolate wide code blocks & tables so nothing pushes the viewport past
+     402pt. */
+  .acp-markdown-body {
+    font-size: max(var(--acp-conversation-font-size, 0.9375rem), 0.9375rem);
+    line-height: 1.6;
+  }
+  .acp-markdown {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .acp-markdown pre {
+    max-width: 100%;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    touch-action: pan-x pan-y;
+    contain: layout style;
+  }
+  .acp-markdown pre,
+  .acp-markdown pre code {
+    font-size: 0.8125rem;
+    line-height: 1.45;
+  }
+  .acp-markdown .acp-table-wrap {
+    max-width: 100%;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+}
+.acp-viewport-scroll {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 .acp-markdown p {
   margin: 0.5rem 0;
@@ -453,7 +493,8 @@ body {
   background: var(--color-text-dim);
 }
 
-/* Dialog/panel entrance animation */
+/* Dialog/panel entrance animation — GPU-composited translate3d + opacity
+   with crisp 120Hz iOS spring curve. */
 @keyframes fade-in {
   from {
     opacity: 0;
@@ -465,32 +506,45 @@ body {
 @keyframes slide-up {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translate3d(0, 8px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes sheet-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 100%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
   }
 }
 @keyframes slide-in-right {
   from {
     opacity: 0;
-    transform: translateX(16px);
+    transform: translate3d(16px, 0, 0);
   }
   to {
     opacity: 1;
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 .animate-fade-in {
-  animation: fade-in 0.15s ease-out;
+  animation: fade-in 180ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
 .animate-slide-up {
-  animation: slide-up 0.2s ease-out;
+  animation: slide-up 220ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.animate-sheet-up {
+  animation: sheet-up 280ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
 .animate-slide-in-right {
-  animation: slide-in-right 0.2s ease-out;
+  animation: slide-in-right 220ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
 /* Reduced-motion users get the settled end state (elements default to opacity 1
    / no transform) with no entrance movement or fade. Matches the per-animation
@@ -498,6 +552,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in,
   .animate-slide-up,
+  .animate-sheet-up,
   .animate-slide-in-right {
     animation: none;
   }
@@ -646,4 +701,131 @@ select:focus-visible,
      hugs the bottom with no reservation. iOS reports the bottom inset as 0
      while the keyboard is open, so the keyboard-lift math is unaffected. */
   padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+
+/* Mobile Safari responsiveness: eliminate 300ms double-tap delay & gray tap
+   flash on interactive controls so taps feel native-app crisp on iPhone,
+   prevent iOS focus auto-zoom on form fields, and align the mobile sidebar
+   drawer cleanly with Dynamic Island + Home Indicator safe areas. */
+@media (max-width: 767.98px) {
+  .app-workspace-shell > .fixed.z-30 {
+    top: var(--aoe-mobile-header-offset, calc(3rem + env(safe-area-inset-top, 0px)));
+    transition: opacity 220ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  .app-workspace-shell > .fixed.z-40 {
+    top: var(--aoe-mobile-header-offset, calc(3rem + env(safe-area-inset-top, 0px)));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    backface-visibility: hidden;
+    transition:
+      transform 280ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+      translate 280ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  .app-workspace-shell > .fixed.z-40.left-0 {
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+  .app-workspace-shell > .fixed.z-40.right-0 {
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+}
+@media (prefers-reduced-motion: reduce) and (max-width: 767.98px) {
+  .app-workspace-shell > .fixed.z-30,
+  .app-workspace-shell > .fixed.z-40 {
+    transition: none;
+  }
+}
+
+@media (pointer: coarse) {
+  button,
+  a,
+  [role="button"],
+  summary,
+  label {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* Subtle Kanagawa press feedback on touch targets without triggering layout. */
+  button:active:not(:disabled),
+  [role="button"]:active {
+    opacity: 0.84;
+  }
+  /* Guarantee >= 16px on every text input / textarea / select so iOS Safari
+     never auto-zooms the viewport on focus. */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select {
+    font-size: max(1rem, 16px);
+  }
+}
+@media (pointer: coarse) and (max-width: 767.98px) {
+  /* Ensure primary header controls meet the 44pt Apple HIG tap-target minimum. */
+  header button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* Status indicator visibility (#24/#25): preserve the exact original status
+   icon/dot shapes while making them slightly larger, bolder, and easier to
+   read at a glance on iPhone / high-DPI mobile screens. */
+.font-mono.leading-none:is(
+    .text-status-running,
+    .text-status-waiting,
+    .text-status-fresh-idle,
+    .text-status-unread,
+    .text-status-error,
+    .text-status-starting,
+    .text-status-idle,
+    .text-status-stopped,
+    .text-status-dormant
+  ) {
+  font-size: 1rem;
+  font-weight: 700;
+}
+.font-mono.leading-none:is(.text-status-running, .text-status-waiting, .text-status-fresh-idle, .text-status-unread) {
+  text-shadow: 0 0 8px color-mix(in srgb, currentColor 42%, transparent);
+}
+@media (pointer: coarse), (max-width: 767.98px) {
+  .font-mono.leading-none:is(
+      .text-status-running,
+      .text-status-waiting,
+      .text-status-fresh-idle,
+      .text-status-unread,
+      .text-status-error,
+      .text-status-starting,
+      .text-status-idle,
+      .text-status-stopped,
+      .text-status-dormant
+    ) {
+    font-size: 1.125rem;
+    font-weight: 700;
+  }
+  .rounded-full:is(
+    .bg-status-running,
+    .bg-status-waiting,
+    .bg-status-fresh-idle,
+    .bg-status-unread,
+    .bg-status-error,
+    .bg-status-starting,
+    .bg-status-idle,
+    .bg-status-stopped,
+    .bg-status-dormant
+  ),
+  [data-testid="sidebar-session-color-dot"] {
+    width: 0.6875rem;
+    height: 0.6875rem;
+  }
+  .rounded-full.bg-status-running {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-running) 28%, transparent);
+  }
+  .rounded-full.bg-status-waiting {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-waiting) 28%, transparent);
+  }
+  .rounded-full.bg-status-fresh-idle {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-fresh-idle) 28%, transparent);
+  }
+  .rounded-full.bg-status-unread {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-unread) 28%, transparent);
+  }
 }

@@ -574,12 +574,15 @@ fn fold_connect_history(
 ) -> Vec<(u64, Event)> {
     let mut to_forward = Vec::new();
     for (seq, event) in entries {
-        let _ = folds.reduced.apply_event(event.clone());
         folds.last_applied_seq = seq;
         if seq <= since {
+            // Avoid cloning events that will not be forwarded to the client:
+            // on reconnect most of the history sits at or below `since`.
+            let _ = folds.reduced.apply_event(event);
             continue;
         }
         folds.transcript.apply_event(seq, &event);
+        let _ = folds.reduced.apply_event(event.clone());
         to_forward.push((seq, event));
     }
     to_forward
@@ -610,12 +613,59 @@ struct ColdFieldCache {
     hashes: std::collections::HashMap<&'static str, u64>,
 }
 
+/// Hash a `serde_json::Value` directly in-place without allocating an
+/// intermediate JSON string. Used by [`ColdFieldCache::strip_unchanged`] on
+/// every live event so 30 KB+ cold fields (`available_commands`, `recent_diffs`)
+/// don't allocate and copy on every streaming chunk.
+fn hash_json_value<H: std::hash::Hasher>(value: &serde_json::Value, state: &mut H) {
+    use std::hash::Hash;
+    match value {
+        serde_json::Value::Null => 0u8.hash(state),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(state);
+            b.hash(state);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(state);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(state);
+                i.hash(state);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(state);
+                u.hash(state);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(state);
+                f.to_bits().hash(state);
+            }
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(state);
+            s.hash(state);
+        }
+        serde_json::Value::Array(arr) => {
+            4u8.hash(state);
+            arr.len().hash(state);
+            for item in arr {
+                hash_json_value(item, state);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(state);
+            map.len().hash(state);
+            for (k, v) in map {
+                k.hash(state);
+                hash_json_value(v, state);
+            }
+        }
+    }
+}
+
 impl ColdFieldCache {
     /// Strip the cold fields whose value this connection already has, and
     /// return their names so the client knows to keep what it holds rather
     /// than read the absence as "now empty".
     fn strip_unchanged(&mut self, state: &mut serde_json::Value) -> Vec<&'static str> {
-        use std::hash::{Hash, Hasher};
+        use std::hash::Hasher;
         let Some(obj) = state.as_object_mut() else {
             return Vec::new();
         };
@@ -625,7 +675,7 @@ impl ColdFieldCache {
                 continue;
             };
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            value.to_string().hash(&mut hasher);
+            hash_json_value(value, &mut hasher);
             let digest = hasher.finish();
             if self.hashes.get(field) == Some(&digest) {
                 obj.remove(field);

@@ -376,6 +376,59 @@ function cacheGet(sessionId: string): AcpState | undefined {
   return undefined;
 }
 
+// Trailing debounce for localStorage serialization during rapid streaming:
+// serializing a full transcript synchronously on every token chunk causes
+// main-thread jank and thermal/battery drain on mobile Safari. Pending writes
+// are flushed immediately on visibilitychange -> hidden, pagehide, and unmount.
+const PERSIST_DEBOUNCE_MS = 500;
+const pendingPersists = new Map<string, { timer: ReturnType<typeof setTimeout>; state: AcpState }>();
+
+function cancelPendingPersist(sessionId?: string): void {
+  if (sessionId === undefined) {
+    for (const entry of pendingPersists.values()) {
+      clearTimeout(entry.timer);
+    }
+    pendingPersists.clear();
+    return;
+  }
+  const entry = pendingPersists.get(sessionId);
+  if (entry) {
+    clearTimeout(entry.timer);
+    pendingPersists.delete(sessionId);
+  }
+}
+
+function flushPendingPersist(sessionId?: string): void {
+  if (sessionId === undefined) {
+    const entries = Array.from(pendingPersists.entries());
+    pendingPersists.clear();
+    for (const [sid, entry] of entries) {
+      clearTimeout(entry.timer);
+      persistState(sid, entry.state);
+    }
+    return;
+  }
+  const entry = pendingPersists.get(sessionId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  pendingPersists.delete(sessionId);
+  persistState(sessionId, entry.state);
+}
+
+function schedulePersistState(sessionId: string, state: AcpState): void {
+  const existing = pendingPersists.get(sessionId);
+  if (existing) {
+    clearTimeout(existing.timer);
+  }
+  const timer = setTimeout(() => {
+    const pending = pendingPersists.get(sessionId);
+    if (!pending) return;
+    pendingPersists.delete(sessionId);
+    persistState(sessionId, pending.state);
+  }, PERSIST_DEBOUNCE_MS);
+  pendingPersists.set(sessionId, { timer, state });
+}
+
 function cacheSet(sessionId: string, value: AcpState): void {
   stateCache.delete(sessionId);
   stateCache.set(sessionId, value);
@@ -384,7 +437,12 @@ function cacheSet(sessionId: string, value: AcpState): void {
     if (oldest === undefined) break;
     stateCache.delete(oldest);
   }
-  persistState(sessionId, value);
+  // Keep lightweight sidebar badges (queue count, rate limit) and sibling
+  // subscribers updated synchronously, while debouncing the heavy
+  // JSON.stringify + localStorage.setItem write.
+  setQueueCount(sessionId, value.queuedPrompts.length);
+  setRateLimit(sessionId, value.rateLimit);
+  schedulePersistState(sessionId, value);
   notifyStateListeners(sessionId);
 }
 
@@ -482,6 +540,7 @@ type ReplayPageResponse = {
 };
 
 export function clearAcpCache(sessionId?: string): void {
+  cancelPendingPersist(sessionId);
   if (sessionId === undefined) {
     stateCache.clear();
     dropAllPersistedState();
@@ -925,6 +984,12 @@ export const ACP_MAX_RETRIES_EXPORT = ACP_MAX_RETRIES;
  *  redial resumes from `?since=<lastSeq>` and dedupes. */
 const ACP_WS_WATCHDOG_INTERVAL_MS = 15000;
 export const ACP_WS_STALE_MS = 75000;
+/** Tighter staleness threshold applied once on wake from background
+ *  (visibilitychange -> visible / pageshow). The server emits a heartbeat
+ *  every 30s; if an iOS PWA returns from background and no message arrived
+ *  in > 35s, treat the socket as suspended/zombie and redial immediately
+ *  instead of waiting another ~40s for the foreground watchdog. */
+export const ACP_WS_WAKE_STALE_MS = 35000;
 
 /** A real UUID v4 for the optimistic prompt id (#3173). `crypto.randomUUID`
  *  is restricted to secure contexts (HTTPS or localhost); `aoe serve
@@ -1108,24 +1173,40 @@ export function useAcpSession(
   // Timestamp (ms) of the most recent message received on the current
   // socket (any frame, including the server heartbeat). The liveness
   // watchdog and the visibility/online triggers compare it against
-  // ACP_WS_STALE_MS to spot a zombie socket. See #2287.
+  // ACP_WS_STALE_MS / ACP_WS_WAKE_STALE_MS to spot a zombie socket. See #2287.
   const lastServerMsgRef = useRef<number>(0);
+  // Tracks whether the document transitioned through `hidden` so returning to
+  // foreground uses the tighter wake staleness threshold, and whether a
+  // bfcache `pageshow` (`event.persisted`) requires an unconditional redial.
+  const wasHiddenRef = useRef<boolean>(false);
+  const forceReconnectOnWakeRef = useRef<boolean>(false);
 
   // Stable callback ref for visibility/online/pageshow triggers so the
   // reactive effects below can reconnect without depending on sessionId
   // (satisfies react-you-might-not-need-an-effect/no-event-handler).
-  const tryAutoReconnectRef = useRef<() => void>(() => {});
-  tryAutoReconnectRef.current = () => {
+  const tryAutoReconnectRef = useRef<(opts?: { onWake?: boolean }) => void>(() => {});
+  tryAutoReconnectRef.current = (opts) => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      return;
+    }
+    const force = forceReconnectOnWakeRef.current;
+    forceReconnectOnWakeRef.current = false;
+    const staleThreshold = opts?.onWake && wasHiddenRef.current ? ACP_WS_WAKE_STALE_MS : ACP_WS_STALE_MS;
+    if (opts?.onWake) {
+      wasHiddenRef.current = false;
+    }
     const ws = wsRef.current;
     const ready = ws?.readyState;
-    if (ready === WebSocket.CONNECTING) return;
-    // A socket that reports OPEN but has gone quiet past the stale
-    // window is a half-open zombie (proxy RST the browser never saw).
-    // Fall through and re-dial; connect() closes it and bumps the dial
-    // generation, so we don't rely on the dead socket ever firing
-    // onclose. A genuinely fresh OPEN socket bails here. See #2287.
-    if (ready === WebSocket.OPEN && Date.now() - lastServerMsgRef.current < ACP_WS_STALE_MS) {
-      return;
+    if (!force) {
+      if (ready === WebSocket.CONNECTING) return;
+      // A socket that reports OPEN but has gone quiet past the stale
+      // window is a half-open zombie (proxy RST or iOS background suspend
+      // the browser never saw). Fall through and re-dial; connect() closes
+      // it and bumps the dial generation, so we don't rely on the dead
+      // socket ever firing onclose. A genuinely fresh OPEN socket bails here.
+      if (ready === WebSocket.OPEN && Date.now() - lastServerMsgRef.current < staleThreshold) {
+        return;
+      }
     }
     retryCountRef.current = 0;
     setRetryCount(0);
@@ -1136,35 +1217,66 @@ export function useAcpSession(
 
   // Liveness watchdog: a foreground-visible idle tab fires neither
   // visibilitychange nor online, so a zombie socket would otherwise sit
-  // forever. Poll while the socket reports OPEN and let
-  // tryAutoReconnect re-dial only when it's also stale. Gated on OPEN so
-  // it never resurrects an intentionally-closed or retry-exhausted
-  // socket; backoff owns those. See #2287.
+  // forever. Poll while a session is active, foregrounded, and OPEN, and let
+  // tryAutoReconnect re-dial only when it's also stale. Gated on OPEN so it
+  // never resurrects an intentionally-closed or retry-exhausted socket;
+  // backoff owns those. Skips ticks while hidden for mobile battery hygiene.
   useEffect(() => {
+    if (!sessionId) return;
     const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         tryAutoReconnectRef.current();
       }
     }, ACP_WS_WATCHDOG_INTERVAL_MS);
     return () => clearInterval(id);
-  }, []);
+  }, [sessionId]);
 
   // Subscribe to visibility+pageshow and online via useSyncExternalStore
   // so no effect directly subscribes to an external store, satisfying
   // react-you-might-not-need-an-effect/no-external-store-subscription.
   const visCounterRef = useRef(0);
-  const subscribeVisibility = useCallback((cb: () => void) => {
-    const handler = () => {
-      visCounterRef.current += 1;
-      cb();
-    };
-    document.addEventListener("visibilitychange", handler);
-    window.addEventListener("pageshow", handler);
-    return () => {
-      document.removeEventListener("visibilitychange", handler);
-      window.removeEventListener("pageshow", handler);
-    };
-  }, []);
+  const subscribeVisibility = useCallback(
+    (cb: () => void) => {
+      const onVisChange = () => {
+        if (document.visibilityState === "hidden") {
+          wasHiddenRef.current = true;
+          // Flush any debounced localStorage snapshot before iOS suspends
+          // or evicts the PWA, and pause retry/countdown timers so the
+          // backgrounded app does not wake the CPU or exhaust retries.
+          flushPendingPersist();
+          clearRetryTimers();
+          return;
+        }
+        visCounterRef.current += 1;
+        cb();
+      };
+      const onPageShow = (ev: PageTransitionEvent) => {
+        if (ev.persisted) {
+          forceReconnectOnWakeRef.current = true;
+        }
+        if (document.visibilityState === "hidden") return;
+        visCounterRef.current += 1;
+        cb();
+      };
+      const onPageHide = () => {
+        wasHiddenRef.current = true;
+        flushPendingPersist();
+        clearRetryTimers();
+      };
+      document.addEventListener("visibilitychange", onVisChange);
+      window.addEventListener("pageshow", onPageShow);
+      window.addEventListener("pagehide", onPageHide);
+      return () => {
+        document.removeEventListener("visibilitychange", onVisChange);
+        window.removeEventListener("pageshow", onPageShow);
+        window.removeEventListener("pagehide", onPageHide);
+      };
+    },
+    [clearRetryTimers],
+  );
   const getVisibilitySnapshot = useCallback(() => visCounterRef.current, []);
   const visCounter = useSyncExternalStore(subscribeVisibility, getVisibilitySnapshot, () => 0);
 
@@ -1190,7 +1302,7 @@ export function useAcpSession(
       isFirstVis.current = false;
       return;
     }
-    tryAutoReconnectRef.current();
+    tryAutoReconnectRef.current({ onWake: true });
   }, [visCounter]);
 
   // React to online transitions: reconnect when the OS rejoins the
@@ -1198,7 +1310,7 @@ export function useAcpSession(
   const prevOnlineRef = useRef(isOnline);
   useEffect(() => {
     if (!prevOnlineRef.current && isOnline) {
-      tryAutoReconnectRef.current();
+      tryAutoReconnectRef.current({ onWake: true });
     }
     prevOnlineRef.current = isOnline;
   }, [isOnline]);
@@ -1448,6 +1560,17 @@ export function useAcpSession(
 
     const scheduleReconnect = () => {
       if (cancelled) return;
+      // Pause backoff retries while the page is backgrounded (e.g. iPhone
+      // screen locked): burning attempts and ticking a 1s countdown while
+      // suspended wastes battery and exhausts the retry budget before the
+      // user returns. `visibilitychange` -> visible / `pageshow` dials
+      // immediately on wake.
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        clearRetryTimers();
+        setReconnectingRef.current(false);
+        setRetryCountdownRef.current(0);
+        return;
+      }
       if (retryCountRef.current >= ACP_MAX_RETRIES) {
         setReconnectingRef.current(false);
         setRetryCountRef.current(retryCountRef.current);
@@ -1668,6 +1791,9 @@ export function useAcpSession(
 
     return () => {
       cancelled = true;
+      // Flush any pending debounced snapshot for this session before tearing
+      // down so switching tabs or unmounting never drops recent state.
+      flushPendingPersist(sessionId);
       // Bump the generation so any in-flight IIFE / pending WS handlers
       // from this effect's lifetime see themselves as stale.
       dialGenRef.current += 1;

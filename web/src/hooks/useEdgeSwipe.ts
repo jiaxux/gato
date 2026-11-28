@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 interface EdgeSwipeOptions {
   edge: "left" | "right";
@@ -23,6 +23,33 @@ const ANYWHERE_THRESHOLD_PX = 90;
 const VERTICAL_CANCEL_PX = 16;
 const MOBILE_BREAKPOINT = 768;
 
+/** Return true when a touch starting at `target` should belong to a nested
+ *  horizontal scroll container (wide code block, markdown table) or a range
+ *  slider rather than opening a full-width swipe drawer. Only blocks when the
+ *  container can still scroll in the swipe direction, matching native iOS
+ *  scroll-view + drawer gesture handoff. */
+function isInsideHorizontalScroller(target: EventTarget | null, edge: "left" | "right"): boolean {
+  let el: HTMLElement | null = target instanceof HTMLElement ? target : null;
+  while (el && el !== document.body && el !== document.documentElement) {
+    if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "range") {
+      return true;
+    }
+    if (el.scrollWidth > el.clientWidth + 1) {
+      const overflowX = window.getComputedStyle(el).overflowX;
+      if (overflowX === "auto" || overflowX === "scroll") {
+        // Swiping right (edge === "left") scrolls content left; yield if not
+        // already at scrollLeft === 0. Swiping left (edge === "right") yields
+        // if there is still content to the right.
+        if (edge === "left" ? el.scrollLeft > 0 : el.scrollLeft + el.clientWidth < el.scrollWidth - 1) {
+          return true;
+        }
+      }
+    }
+    el = el.parentElement;
+  }
+  return false;
+}
+
 /**
  * Detect a one-finger swipe that moves horizontally past a threshold. By
  * default the gesture must start in the left/right edge zone (used to open the
@@ -30,6 +57,11 @@ const MOBILE_BREAKPOINT = 768;
  * a full-width swipe-right opens the sidebar). Mobile-only (below 768px).
  */
 export function useEdgeSwipe({ edge, enabled, onSwipe, blurOnSwipe = false, anywhere = false }: EdgeSwipeOptions) {
+  const onSwipeRef = useRef(onSwipe);
+  useEffect(() => {
+    onSwipeRef.current = onSwipe;
+  }, [onSwipe]);
+
   useEffect(() => {
     if (!enabled) return;
 
@@ -45,6 +77,7 @@ export function useEdgeSwipe({ edge, enabled, onSwipe, blurOnSwipe = false, anyw
       const inEdge = edge === "left" ? t.clientX <= EDGE_PX : t.clientX >= window.innerWidth - EDGE_PX;
       if (!anywhere && !inEdge) return;
       if (anywhere && edge === "left" && t.clientX <= SYSTEM_BACK_GUARD_PX) return;
+      if (anywhere && isInsideHorizontalScroller(e.target, edge)) return;
       tracking = true;
       startX = t.clientX;
       startY = t.clientY;
@@ -52,6 +85,10 @@ export function useEdgeSwipe({ edge, enabled, onSwipe, blurOnSwipe = false, anyw
 
     const onTouchMove = (e: TouchEvent) => {
       if (!tracking) return;
+      if (e.touches.length !== 1) {
+        tracking = false;
+        return;
+      }
       const t = e.touches[0];
       if (!t) return;
       const dx = edge === "left" ? t.clientX - startX : startX - t.clientX;
@@ -61,7 +98,7 @@ export function useEdgeSwipe({ edge, enabled, onSwipe, blurOnSwipe = false, anyw
         if (blurOnSwipe && document.activeElement instanceof HTMLElement) {
           document.activeElement.blur();
         }
-        onSwipe();
+        onSwipeRef.current();
       } else if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > VERTICAL_CANCEL_PX) {
         tracking = false;
       }
@@ -81,5 +118,5 @@ export function useEdgeSwipe({ edge, enabled, onSwipe, blurOnSwipe = false, anyw
       window.removeEventListener("touchend", onTouchEnd);
       window.removeEventListener("touchcancel", onTouchEnd);
     };
-  }, [edge, enabled, onSwipe, blurOnSwipe, anywhere]);
+  }, [edge, enabled, blurOnSwipe, anywhere]);
 }

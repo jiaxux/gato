@@ -1,7 +1,28 @@
 import { useCallback, useState } from "react";
 import type { RefObject } from "react";
 import { useLongPressDrag, type DragAxis } from "../hooks/useLongPressDrag";
+import { useWebSettings } from "../hooks/useWebSettings";
 import { toastBus } from "../lib/toastBus";
+
+const MIN_TOOLBAR_FONT_SIZE = 8;
+const MAX_TOOLBAR_FONT_SIZE = 28;
+const DEFAULT_MOBILE_FONT_SIZE = 13;
+const LEGACY_MOBILE_FONT_SIZE = 8;
+const WEB_SETTINGS_STORAGE_KEY = "aoe-web-settings";
+
+function resolveEffectiveMobileFontSize(configured: number): number {
+  if (configured !== LEGACY_MOBILE_FONT_SIZE) return configured;
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(WEB_SETTINGS_STORAGE_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof parsed.mobileFontSize === "number") return configured;
+    }
+  } catch {
+    // Storage unavailable or malformed: fall back to the mobile default.
+  }
+  return DEFAULT_MOBILE_FONT_SIZE;
+}
 
 const CLIPBOARD_TEXT_TYPES = ["text/plain", "text/uri-list", "text/html"] as const;
 
@@ -55,8 +76,10 @@ const ARROW_LEFT = "\x1b[D";
 const ARROW_RIGHT = "\x1b[C";
 
 export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCtrlToggle, inputElRef }: Props) {
+  const { settings, update } = useWebSettings();
   const [upAxis, setUpAxis] = useState<DragAxis>("vertical");
   const [downAxis, setDownAxis] = useState<DragAxis>("vertical");
+  const currentFontSize = resolveEffectiveMobileFontSize(settings.mobileFontSize);
 
   const haptic = useCallback(() => {
     navigator.vibrate?.(10);
@@ -65,7 +88,7 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
   const refocusTerminal = useCallback(() => {
     // Only re-focus if the input already had focus (keyboard open);
     // a toolbar tap must not summon the keyboard on its own.
-    if (keyboardOpen) inputElRef.current?.focus();
+    if (keyboardOpen) inputElRef.current?.focus({ preventScroll: true });
   }, [inputElRef, keyboardOpen]);
 
   const send = useCallback(
@@ -75,6 +98,17 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
       refocusTerminal();
     },
     [sendData, refocusTerminal, haptic],
+  );
+
+  const adjustFontSize = useCallback(
+    (delta: number) => {
+      const next = Math.max(MIN_TOOLBAR_FONT_SIZE, Math.min(MAX_TOOLBAR_FONT_SIZE, currentFontSize + delta));
+      if (next === currentFontSize) return;
+      haptic();
+      update({ mobileFontSize: next });
+      refocusTerminal();
+    },
+    [currentFontSize, haptic, update, refocusTerminal],
   );
 
   const upHandlers = useLongPressDrag({
@@ -89,9 +123,10 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
   });
 
   const btnBase =
-    "flex-1 flex items-center justify-center h-11 rounded-md transition-colors duration-75 text-text-secondary select-none touch-manipulation relative active:bg-surface-700/50 active:scale-95";
+    "shrink-0 flex-1 min-w-[44px] h-11 flex items-center justify-center rounded-md transition-[colors,transform] duration-75 text-text-secondary select-none touch-manipulation [-webkit-tap-highlight-color:transparent] relative active:bg-surface-700/60 active:scale-95 disabled:opacity-35 disabled:active:scale-100";
 
-  const strip = "shrink-0 flex items-center gap-1 px-2 py-1.5 bg-surface-850 border-t border-surface-700/20";
+  const strip =
+    "shrink-0 flex items-center gap-1 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] py-1.5 bg-surface-850 border-t border-surface-700/20 overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden";
 
   const arrowHint = (axis: DragAxis) =>
     axis !== "vertical" ? (
@@ -270,6 +305,27 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
           <rect x="9" y="2" width="6" height="4" rx="1" />
           <path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2" />
         </svg>
+      </button>
+      <span aria-hidden="true" className="w-px h-5 bg-surface-700/40 shrink-0 mx-0.5" />
+      <button
+        type="button"
+        aria-label="Decrease font size"
+        title={`Decrease font size (${currentFontSize}px)`}
+        disabled={currentFontSize <= MIN_TOOLBAR_FONT_SIZE}
+        className={btnBase}
+        onClick={() => adjustFontSize(-1)}
+      >
+        <span className="font-mono text-xs">A{"\u2212"}</span>
+      </button>
+      <button
+        type="button"
+        aria-label="Increase font size"
+        title={`Increase font size (${currentFontSize}px)`}
+        disabled={currentFontSize >= MAX_TOOLBAR_FONT_SIZE}
+        className={btnBase}
+        onClick={() => adjustFontSize(1)}
+      >
+        <span className="font-mono text-xs">A+</span>
       </button>
     </div>
   );

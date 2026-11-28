@@ -16,7 +16,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SLIDE_OPEN_DURATION: Duration = Duration::from_millis(170);
-const SLIDE_CLOSE_DURATION: Duration = Duration::from_millis(140);
+const SLIDE_CLOSE_DURATION: Duration = Duration::from_millis(95);
 /// Docked slide progress threshold at which the Kitty graphic is placed.
 /// Waiting until the split has nearly settled avoids repeated Kitty uploads/
 /// placements across intermediate narrow slide frames while keeping the final
@@ -390,6 +390,10 @@ impl MediaPreviewView {
 
     pub(crate) fn is_close_finished(&self) -> bool {
         self.slide_closing && self.slide_started.elapsed() >= SLIDE_CLOSE_DURATION
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.slide_closing
     }
 
     #[cfg(test)]
@@ -2752,6 +2756,13 @@ mod tests {
             last_close = p;
         }
         assert_eq!(view.docked_slide_progress_at(SLIDE_CLOSE_DURATION), 0.0);
+        assert!(
+            SLIDE_CLOSE_DURATION <= Duration::from_millis(100),
+            "slide close must stay snappy (<= 100ms)"
+        );
+        view.slide_started = Instant::now() - SLIDE_CLOSE_DURATION;
+        assert!(view.is_close_finished());
+        assert!(!view.is_animating());
     }
 
     #[test]

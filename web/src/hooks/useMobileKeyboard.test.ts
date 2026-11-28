@@ -217,7 +217,46 @@ describe("useMobileKeyboard", () => {
     expect(vp.listenerCount("resize")).toBe(0);
     expect(vp.listenerCount("scroll")).toBe(0);
     expect(docRemove).toHaveBeenCalledWith("focusin", expect.any(Function));
+    expect(docRemove).toHaveBeenCalledWith("focusout", expect.any(Function));
     expect(winRemove).toHaveBeenCalledWith("orientationchange", expect.any(Function));
     expect(winRemove).toHaveBeenCalledWith("scroll", expect.any(Function));
+  });
+
+  it("rounds fractional Retina viewport heights to whole CSS pixels", () => {
+    stubMatchMedia(true);
+    const vp = stubVisualViewport(874);
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 874, writable: true });
+
+    const { result } = renderHook(() => useMobileKeyboard());
+    act(() => {
+      vp.setHeight(538.333333);
+      vp.fire("resize");
+      drainRaf();
+    });
+
+    expect(result.current.keyboardOpen).toBe(true);
+    expect(result.current.keyboardHeight).toBe(336);
+  });
+
+  it("tracks a 120Hz ProMotion keyboard slide across more than 20 frames", () => {
+    stubMatchMedia(true);
+    const vp = stubVisualViewport(874);
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 874, writable: true });
+
+    const { result } = renderHook(() => useMobileKeyboard());
+    act(() => {
+      vp.setHeight(850);
+      vp.fire("resize");
+      // Animate steadily for 28 frames (~233ms at 120Hz) down to 540px.
+      for (let i = 1; i <= 28; i++) {
+        vp.setHeight(850 - i * 11);
+        const next = rafQueue.shift();
+        next?.(performance.now());
+      }
+      drainRaf(10);
+    });
+
+    expect(result.current.keyboardOpen).toBe(true);
+    expect(result.current.keyboardHeight).toBe(874 - (850 - 28 * 11));
   });
 });

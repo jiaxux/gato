@@ -145,4 +145,86 @@ describe("useLiveTerminal forwardWheel", () => {
     expect(first).not.toHaveBeenCalled();
     expect(second).toHaveBeenCalledWith("updated callback");
   });
+
+  it("coalesces bursty frames to at most one commit per animation frame (latest-frame-wins)", () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    try {
+      const { result, unmount } = renderHook(() => useLiveTerminal("s", "live-ws"));
+      const ws = FakeWS.last!;
+
+      const pushFrame = (content: string) => {
+        ws.onmessage?.({
+          data: JSON.stringify({
+            type: "frame",
+            content,
+            rows: 24,
+            history: 0,
+            cursor: null,
+            altScreen: false,
+            mouse: false,
+            mouseSgr: false,
+          }),
+        });
+      };
+
+      // Leading edge commits immediately (0ms latency for interactive echo).
+      act(() => pushFrame("frame-1\n"));
+      expect(result.current.state.frame?.content).toBe("frame-1\n");
+
+      // Burst inside the same animation frame is held until the next refresh.
+      act(() => {
+        pushFrame("frame-2\n");
+        pushFrame("frame-3\n");
+        pushFrame("frame-4\n");
+      });
+      expect(result.current.state.frame?.content).toBe("frame-1\n");
+
+      // Next display refresh commits only the freshest frame ("frame-4").
+      act(() => {
+        const next = rafQueue.shift();
+        next?.(performance.now());
+      });
+      expect(result.current.state.frame?.content).toBe("frame-4\n");
+
+      // Unmount cancels any pending rAF gate cleanly.
+      unmount();
+      expect(cancelSpy).toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("caps reading-mode scrollback window at 2000 lines on coarse-pointer mobile devices", () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockReturnValue({ matches: true }) as unknown as typeof window.matchMedia;
+    try {
+      const { result } = renderHook(() => useLiveTerminal("s", "live-ws"));
+      const ws = FakeWS.last!;
+      act(() => {
+        ws.onmessage?.({
+          data: JSON.stringify({
+            type: "frame",
+            content: "hello\n",
+            rows: 40,
+            history: 3500,
+            cursor: null,
+            altScreen: false,
+            mouse: false,
+            mouseSgr: false,
+          }),
+        });
+      });
+      ws.sent.length = 0;
+      act(() => result.current.enterReading(40));
+      expect(ws.sent).toContain(JSON.stringify({ type: "window", lines: 2000 }));
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
 });

@@ -21547,4 +21547,125 @@ mod cards_and_animation_tests {
             "media link cache should hit across width changes while content is unchanged"
         );
     }
+
+    #[test]
+    #[serial]
+    fn no_live_resize_or_cache_invalidation_while_animating_then_one_resize_on_settle() {
+        use super::super::live_send::{LiveSendState, LiveSendTarget};
+        use crate::tui::media_preview::{MediaPreviewLayout, MediaPreviewView};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.select_session_by_id(&id);
+        env.view.live_send = Some(LiveSendState {
+            session_id: id.clone(),
+            title: "session0".to_string(),
+            tmux_name: "aoe_test_anim_resize".to_string(),
+            target: LiveSendTarget::Agent,
+            exit_chords: Vec::new(),
+            leader: None,
+        });
+        env.view.live_send_last_resize = Some((50, 38));
+        env.view.preview_cache.store_capture(
+            "initial dialogue\n".to_string(),
+            id.clone(),
+            (50, 38),
+        );
+        let gen_before = env.view.preview_cache.generation;
+
+        // Docked media preview actively sliding open/closed: intermediate
+        // widths must NOT trigger live-pane resizes or cache invalidations.
+        let tmp = TempDir::new().unwrap();
+        let mut media = MediaPreviewView::new(
+            id.clone(),
+            tmp.path().to_path_buf(),
+            "session0".to_string(),
+            String::new(),
+            None,
+            MediaPreviewLayout::Docked,
+            false,
+            Arc::new(Notify::new()),
+        );
+        assert!(!media.begin_close(), "docked close starts slide-out");
+        env.view.media_preview = Some(media);
+        assert!(env.view.is_media_animating());
+
+        for mid_w in [60u16, 72, 85, 94] {
+            env.view.refresh_preview_cache_if_needed(mid_w, 38);
+            assert_eq!(
+                env.view.live_send_last_resize,
+                Some((50, 38)),
+                "intermediate width {mid_w} must not resize live pane during animation"
+            );
+            assert_eq!(
+                env.view.preview_cache.generation, gen_before,
+                "intermediate width {mid_w} must not invalidate preview cache during animation"
+            );
+            assert_eq!(env.view.preview_cache.dimensions, (50, 38));
+        }
+
+        // Animation settles (docked media closed): the very next refresh
+        // immediately fires ONE clean resize to the final settled geometry.
+        env.view.media_preview = None;
+        assert!(!env.view.is_media_animating());
+        env.view.refresh_preview_cache_if_needed(104, 38);
+        assert_eq!(
+            env.view.live_send_last_resize,
+            Some((104, 38)),
+            "settled frame must immediately fire one clean resize to final width"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn no_passive_resize_or_cache_churn_while_sidebar_sliding_then_refreshes_on_settle() {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.select_session_by_id(&id);
+        env.view.preview_pane_synced = Some((id.clone(), 80, 38));
+        env.view
+            .preview_cache
+            .store_capture("cached chat\n".to_string(), id.clone(), (80, 38));
+        let gen_before = env.view.preview_cache.generation;
+
+        // Start sidebar collapse glide (is_media_animating() == true).
+        env.view.toggle_sidebar_collapsed();
+        assert!(env.view.is_media_animating());
+
+        for mid_w in [86u16, 94, 102] {
+            env.view.refresh_preview_cache_if_needed(mid_w, 38);
+            assert_eq!(
+                env.view.preview_pane_pending, None,
+                "must not arm passive resize on intermediate width {mid_w}"
+            );
+            assert_eq!(
+                env.view.preview_cache.generation, gen_before,
+                "must not refetch preview cache on intermediate width {mid_w}"
+            );
+            assert_eq!(env.view.preview_cache.dimensions, (80, 38));
+        }
+        assert!(env.view.anim_settle_resize_pending);
+
+        // Settle the sidebar animation and refresh at final width 114:
+        // cache refreshes once to final dimensions and pending settle clears.
+        if let Some(ref mut anim) = env.view.sidebar_anim {
+            anim.started_at = Instant::now() - Duration::from_millis(200);
+        }
+        assert!(env.view.tick_media_animation());
+        assert!(!env.view.is_media_animating());
+        env.view.refresh_preview_cache_if_needed(114, 38);
+        assert!(!env.view.anim_settle_resize_pending);
+        assert_eq!(
+            env.view.preview_cache.dimensions,
+            (114, 38),
+            "settled frame must refresh preview cache to final dimensions"
+        );
+        assert_eq!(
+            env.view.preview_cache.generation,
+            gen_before + 1,
+            "cache should refresh exactly once after settling"
+        );
+    }
 }

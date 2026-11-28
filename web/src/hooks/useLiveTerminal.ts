@@ -21,6 +21,18 @@ const CLOSE_CODE_PTY_DEAD = 4001;
 /** Keep a short burst typed while a newly selected session's socket opens.
  * The cap prevents an offline tab from retaining unbounded paste data. */
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
+/** Cap reading-mode scrollback window on touch/mobile devices to keep WebKit
+ *  memory pressure and per-frame decode latency low at 120Hz ProMotion. */
+const MAX_READING_WINDOW_DESKTOP = 4000;
+const MAX_READING_WINDOW_MOBILE = 2000;
+
+const textEncoder = new TextEncoder();
+
+function maxReadingWindow(): number {
+  return typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches
+    ? MAX_READING_WINDOW_MOBILE
+    : MAX_READING_WINDOW_DESKTOP;
+}
 
 export interface LiveCursor {
   x: number;
@@ -173,6 +185,51 @@ export function useLiveTerminal(
     setState(() => INITIAL_STATE);
 
     let disposed = false;
+    // Coalesce bursty WebSocket frames to at most one React reconciliation per
+    // display refresh (120Hz ProMotion / 60Hz) using leading + trailing rAF
+    // gating: an isolated frame (first paint or interactive keystroke echo)
+    // commits immediately with 0ms latency, while sustained bursts coalesce
+    // onto the next animation frame (latest-frame-wins).
+    let pendingFrame: LiveFrame | null = null;
+    let frameGateRaf: number | null = null;
+    const cancelPendingFrame = () => {
+      if (frameGateRaf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(frameGateRaf);
+      }
+      frameGateRaf = null;
+      pendingFrame = null;
+    };
+    const commitFrame = (incoming: LiveFrame) => {
+      setState((prev) => ({
+        ...prev,
+        retryCount: retryCountRef.current,
+        retryCountdown: 0,
+        frame: incoming,
+      }));
+    };
+    const onAnimationTick = () => {
+      frameGateRaf = null;
+      const latest = pendingFrame;
+      pendingFrame = null;
+      if (!disposed && latest) {
+        commitFrame(latest);
+        if (typeof requestAnimationFrame === "function") {
+          frameGateRaf = requestAnimationFrame(onAnimationTick);
+        }
+      }
+    };
+    const scheduleFrame = (incoming: LiveFrame) => {
+      if (typeof requestAnimationFrame !== "function") {
+        commitFrame(incoming);
+        return;
+      }
+      if (frameGateRaf === null) {
+        commitFrame(incoming);
+        frameGateRaf = requestAnimationFrame(onAnimationTick);
+      } else {
+        pendingFrame = incoming;
+      }
+    };
     // Inflater for the compressed frame stream, one per live connection
     // (its deflate dictionary is connection-scoped on the server side).
     let inflater: FrameInflater | null = null;
@@ -183,6 +240,7 @@ export function useLiveTerminal(
 
     function connect() {
       if (disposed) return;
+      cancelPendingFrame();
       disposeInflater();
       ownerKnownRef.current = false;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -308,19 +366,12 @@ export function useLiveTerminal(
         // re-render as blank spacer under the reader. Deduped, so it is
         // one control message per growth step at idle cadence.
         if (readingRef.current) {
-          const full = Math.min(4000, incoming.rows + incoming.history);
+          const full = Math.min(maxReadingWindow(), incoming.rows + incoming.history);
           if (full > (desiredRef.current.window ?? 0)) setWindowInternal(full);
         }
-        // Always render the freshest frame. While reading scrollback the
-        // window is wider, but the component's spacer model keeps the
-        // user's position stable as the agent streams (above-viewport
-        // pixels are invariant), so no freeze is needed.
-        setState((prev) => ({
-          ...prev,
-          retryCount: retryCountRef.current,
-          retryCountdown: 0,
-          frame: incoming,
-        }));
+        // Always render the freshest frame, coalesced to at most one React
+        // commit per display refresh so mobile browsers stay 60/120fps smooth.
+        scheduleFrame(incoming);
       };
 
       ws.onmessage = (event: MessageEvent) => {
@@ -339,6 +390,7 @@ export function useLiveTerminal(
 
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
+        cancelPendingFrame();
         disposeInflater();
         ownerKnownRef.current = false;
         setState((prev) => ({ ...prev, connected: false, isOwner: false, ownerKnown: false }));
@@ -399,6 +451,7 @@ export function useLiveTerminal(
 
     return () => {
       disposed = true;
+      cancelPendingFrame();
       disposeInflater();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", tryAutoReconnect);
@@ -421,14 +474,14 @@ export function useLiveTerminal(
     const ws = wsRef.current;
     const canSend = ownerKnownRef.current && storeRef.current!.snapshot.isOwner;
     if (canSend && ws?.readyState === WebSocket.OPEN) {
-      ws.send(new TextEncoder().encode(data));
+      ws.send(textEncoder.encode(data));
       return;
     }
     // A confirmed non-owner must not leave keystrokes queued for a later
     // takeover. Only the short, unresolved initial handshake (or a socket
     // reconnect while we were the owner) may retain input.
     if (ownerKnownRef.current && !storeRef.current!.snapshot.isOwner) return;
-    const bytes = new TextEncoder().encode(data);
+    const bytes = textEncoder.encode(data);
     const pending = pendingInputRef.current;
     const used = pending.reduce((total, item) => total + item.byteLength, 0);
     if (bytes.byteLength <= MAX_PENDING_INPUT_BYTES - used) {
@@ -504,7 +557,7 @@ export function useLiveTerminal(
       if (readingRef.current) return;
       readingRef.current = true;
       const latest = storeRef.current!.snapshot.frame;
-      const full = Math.min(4000, Math.max(rows, latest ? latest.rows + latest.history : rows));
+      const full = Math.min(maxReadingWindow(), Math.max(rows, latest ? latest.rows + latest.history : rows));
       setWindowInternal(full);
       setState((prev) => ({ ...prev, reading: true }));
     },

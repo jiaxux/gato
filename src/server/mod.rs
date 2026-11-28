@@ -1676,6 +1676,13 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         });
     };
 
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|tcp_stream| {
+        if let Err(e) = tcp_stream.set_nodelay(true) {
+            tracing::trace!(target: "http.middleware", "failed to set TCP_NODELAY: {e}");
+        }
+    });
+
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1761,6 +1768,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/diff/file", get(api::session_diff_file))
         .route("/api/sessions/{id}/file", get(api::session_file))
+        .route("/api/sessions/{id}/media", get(api::session_media))
         .route(
             "/api/sessions/{id}/artifacts/{*path}",
             get(api::serve_session_artifact),
@@ -2081,6 +2089,7 @@ fn build_router(state: Arc<AppState>) -> Router {
             state.clone(),
             access_policy,
         ))
+        .layer(axum::middleware::from_fn(gzip_response))
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn(http_request_span))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
@@ -2729,7 +2738,9 @@ async fn cityhall_gate(
 const CSP: &str = "default-src 'self'; \
     script-src 'self' 'wasm-unsafe-eval'; \
     style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com; \
+    img-src 'self' data: blob: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com; \
+    media-src 'self' blob:; \
+    frame-src 'self' blob:; \
     font-src 'self'; \
     connect-src 'self' ws: wss:; \
     frame-ancestors 'none'; \
@@ -2747,7 +2758,9 @@ async fn security_headers(
     headers.insert("x-frame-options", "DENY".parse().unwrap());
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
     headers.insert("referrer-policy", "no-referrer".parse().unwrap());
-    headers.insert("content-security-policy", CSP.parse().unwrap());
+    if !headers.contains_key("content-security-policy") {
+        headers.insert("content-security-policy", CSP.parse().unwrap());
+    }
     response
 }
 
@@ -2866,16 +2879,37 @@ fn serve_embedded_file(
                     StatusCode::NOT_MODIFIED,
                     [
                         (header::ETAG, etag),
+                        (header::VARY, "Accept-Encoding".to_string()),
                         (header::CACHE_CONTROL, cache_control_for(path).to_string()),
                     ],
                 )
                     .into_response();
             }
             let mime = mime_guess::from_path(path).first_or_octet_stream();
+            if accepts_gzip(request_headers)
+                && file.data.len() >= GZIP_MIN_BYTES
+                && is_compressible_mime(mime.as_ref())
+            {
+                if let Some(gz) = cached_gzip_asset(path, file.data.as_ref()) {
+                    return (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                            (header::CONTENT_ENCODING, "gzip".to_string()),
+                            (header::VARY, "Accept-Encoding".to_string()),
+                            (header::ETAG, etag),
+                            (header::CACHE_CONTROL, cache_control_for(path).to_string()),
+                        ],
+                        gz,
+                    )
+                        .into_response();
+                }
+            }
             (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                    (header::VARY, "Accept-Encoding".to_string()),
                     (header::ETAG, etag),
                     (header::CACHE_CONTROL, cache_control_for(path).to_string()),
                 ],
@@ -2885,6 +2919,175 @@ fn serve_embedded_file(
         }
         None => (StatusCode::NOT_FOUND, "Not found").into_response(),
     }
+}
+
+/// Minimum uncompressed payload size (bytes) worth gzip-compressing. Below 1 KB
+/// the gzip framing overhead and CPU cost rarely beat sending raw bytes.
+const GZIP_MIN_BYTES: usize = 1024;
+
+/// Upper bound on dynamic HTTP response bodies buffered for gzip compression.
+/// Protects memory against unexpectedly huge single responses.
+const GZIP_MAX_DYNAMIC_BYTES: usize = 16 * 1024 * 1024;
+
+/// True when the request's `Accept-Encoding` header permits `gzip` (and does
+/// not explicitly forbid it with `q=0`).
+fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    for part in raw.split(',') {
+        let mut segments = part.split(';');
+        let Some(coding) = segments.next().map(str::trim) else {
+            continue;
+        };
+        if !coding.eq_ignore_ascii_case("gzip") {
+            continue;
+        }
+        let mut forbidden = false;
+        for param in segments {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case("q") {
+                if let Ok(q) = v.trim().parse::<f32>() {
+                    if q <= 0.0 {
+                        forbidden = true;
+                    }
+                }
+            }
+        }
+        if !forbidden {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_compressible_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or(mime).trim();
+    essence.starts_with("text/")
+        || essence.contains("javascript")
+        || essence.contains("json")
+        || essence.contains("svg")
+        || essence.contains("xml")
+        || essence == "application/wasm"
+}
+
+/// Middleware that gzip-compresses buffered API/text responses (e.g. JSON from
+/// `/api/sessions`, `/api/sessions/{id}/acp/replay`, `/api/sessions/{id}/diff/*`)
+/// when the client advertises `Accept-Encoding: gzip`.
+///
+/// Embedded static assets are already served from [`cached_gzip_asset`] with
+/// `Content-Encoding: gzip`, so this middleware skips any response that already
+/// carries a `Content-Encoding` header. Streaming/unknown-length bodies and
+/// non-200 responses (including 101 WebSocket upgrades and 304 Not Modified)
+/// pass straight through untouched.
+async fn gzip_response(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::body::{Body, HttpBody};
+    use axum::http::{header, HeaderValue, StatusCode};
+    use std::io::Write;
+
+    let want_gzip = accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    if !want_gzip || response.status() != StatusCode::OK {
+        return response;
+    }
+    if response.headers().contains_key(header::CONTENT_ENCODING) {
+        return response;
+    }
+    let compressible = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_compressible_mime);
+    if !compressible {
+        return response;
+    }
+    // Only compress buffered bodies whose exact size is known up front so
+    // streaming responses are never buffered in memory.
+    let exact_len = response.body().size_hint().exact();
+    let Some(raw_len) = exact_len else {
+        return response;
+    };
+    if raw_len < GZIP_MIN_BYTES as u64 || raw_len > GZIP_MAX_DYNAMIC_BYTES as u64 {
+        return response;
+    }
+
+    let (mut parts, body) = response.into_parts();
+    let Ok(raw) = axum::body::to_bytes(body, GZIP_MAX_DYNAMIC_BYTES).await else {
+        return axum::response::Response::from_parts(parts, Body::empty());
+    };
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 4 + 64),
+        flate2::Compression::fast(),
+    );
+    if encoder.write_all(&raw).is_ok() {
+        if let Ok(compressed) = encoder.finish() {
+            if compressed.len() < raw.len() {
+                parts
+                    .headers
+                    .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                parts.headers.remove(header::CONTENT_LENGTH);
+                if let Ok(len_val) = HeaderValue::from_str(&compressed.len().to_string()) {
+                    parts.headers.insert(header::CONTENT_LENGTH, len_val);
+                }
+                ensure_vary_accept_encoding(&mut parts.headers);
+                return axum::response::Response::from_parts(parts, Body::from(compressed));
+            }
+        }
+    }
+    ensure_vary_accept_encoding(&mut parts.headers);
+    axum::response::Response::from_parts(parts, Body::from(raw))
+}
+
+fn ensure_vary_accept_encoding(headers: &mut axum::http::HeaderMap) {
+    use axum::http::{header, HeaderValue};
+    let already_present = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+    if !already_present {
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
+fn cached_gzip_asset(path: &str, raw: &[u8]) -> Option<axum::body::Bytes> {
+    use std::io::Write;
+    use std::sync::{OnceLock, RwLock};
+
+    static CACHE: OnceLock<RwLock<std::collections::HashMap<String, axum::body::Bytes>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(hit) = guard.get(path) {
+            // `Bytes::clone` is an O(1) Arc refcount bump — zero copy on repeat hits.
+            return Some(hit.clone());
+        }
+    }
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 3),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    if compressed.len() >= raw.len() {
+        return None;
+    }
+    let bytes = axum::body::Bytes::from(compressed);
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(path.to_string(), bytes.clone());
+    }
+    Some(bytes)
 }
 
 /// Cache policy for embedded dashboard files. Vite content-hashes
@@ -8282,6 +8485,133 @@ mod tests {
         assert_eq!(cache_control_for("assets/logo.svg"), "no-cache");
         assert_eq!(cache_control_for("assets/readme"), "no-cache");
         assert_eq!(cache_control_for("assets/short-a1.js"), "no-cache");
+    }
+
+    #[test]
+    fn accepts_gzip_parses_header_and_respects_q_zero() {
+        use axum::http::{header, HeaderMap, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        assert!(!accepts_gzip(&headers));
+
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, br"),
+        );
+        assert!(accepts_gzip(&headers));
+
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, deflate, gzip;q=0.8"),
+        );
+        assert!(accepts_gzip(&headers));
+
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip;q=0"),
+        );
+        assert!(!accepts_gzip(&headers));
+
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip; q=0.0"),
+        );
+        assert!(!accepts_gzip(&headers));
+
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        assert!(!accepts_gzip(&headers));
+    }
+
+    #[tokio::test]
+    async fn gzip_response_middleware_compresses_large_json_only_when_accepted() {
+        use axum::http::{header, Request, StatusCode};
+        use axum::routing::get;
+        use std::io::Read;
+        use tower::ServiceExt;
+
+        let big_payload = serde_json::json!({
+            "items": (0..100).map(|i| format!("session-item-{i}-padding-for-compression")).collect::<Vec<_>>()
+        });
+        let big_for_route = big_payload.clone();
+        let app = axum::Router::new()
+            .route(
+                "/big",
+                get(move || {
+                    let payload = big_for_route.clone();
+                    async move { axum::Json(payload) }
+                }),
+            )
+            .route(
+                "/small",
+                get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .layer(axum::middleware::from_fn(gzip_response));
+
+        // With Accept-Encoding: gzip -> compressed response, roundtrips cleanly.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/big")
+                    .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        let compressed = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let raw_expected = serde_json::to_vec(&big_payload).unwrap();
+        assert!(
+            compressed.len() < raw_expected.len() / 2,
+            "expected strong JSON gzip ratio: {} vs {}",
+            compressed.len(),
+            raw_expected.len()
+        );
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_ref());
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, raw_expected);
+
+        // Without Accept-Encoding -> uncompressed.
+        let resp_plain = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/big")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp_plain.headers().get(header::CONTENT_ENCODING).is_none());
+
+        // Small JSON (< 1 KB) -> left uncompressed even when gzip is accepted.
+        let resp_small = app
+            .oneshot(
+                Request::builder()
+                    .uri("/small")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp_small.headers().get(header::CONTENT_ENCODING).is_none());
     }
 
     #[test]

@@ -1,7 +1,14 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode, RefObject } from "react";
 import type { AnsiSegment, AnsiStyle } from "../lib/ansi";
-import { LineParseCache, findCursorCharIndex, splitUrls, textWidth, wrapLine } from "../lib/liveTermLines";
+import {
+  LineParseCache,
+  findCursorCharIndex,
+  splitUrls,
+  splitUrlsAndMedia,
+  textWidth,
+  wrapLine,
+} from "../lib/liveTermLines";
 import { wheelNotches } from "../lib/liveMouse";
 import { registerMobileKeyboardProxyReceiver, type MobileKeyboardProxyInput } from "../lib/mobileKeyboardProxy";
 import { writeClipboard } from "../lib/clipboard";
@@ -53,7 +60,26 @@ import { useSelectionHold } from "../hooks/useSelectionHold";
 
 const MIN_FONT_SIZE = 6;
 const MAX_FONT_SIZE = 28;
+const DEFAULT_MOBILE_FONT_SIZE = 13;
+const LEGACY_MOBILE_FONT_SIZE = 8;
+const WEB_SETTINGS_STORAGE_KEY = "aoe-web-settings";
+const MOBILE_MONO_FONT_STACK =
+  '"SF Mono", ui-monospace, "JetBrains Mono", "Geist Mono", "SFMono-Regular", Menlo, monospace';
 const LINE_RATIO = 1.2;
+
+function resolveEffectiveMobileFontSize(configured: number): number {
+  if (configured !== LEGACY_MOBILE_FONT_SIZE) return configured;
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(WEB_SETTINGS_STORAGE_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof parsed.mobileFontSize === "number") return configured;
+    }
+  } catch {
+    // Storage unavailable or malformed: fall back to the crisp mobile default.
+  }
+  return DEFAULT_MOBILE_FONT_SIZE;
+}
 /** Resize debounce: one tmux resize per settled layout. */
 const RESIZE_DEBOUNCE_MS = 150;
 /** How long the meaningful-row scroll anchor must stay lower before it
@@ -158,6 +184,8 @@ export interface MobileLiveTerminalProps {
    *  Gates the sizing latch so a pane that first measures with the keyboard
    *  up never ships keyboard-shrunk rows to tmux. Always false on desktop. */
   keyboardOpen: boolean;
+  /** Open a clicked image/PDF/video path inline in the media preview modal. */
+  onOpenMedia?: (path: string) => void;
 }
 
 // Backslash-escape whitespace and backslashes in a pasted image path, matching
@@ -167,7 +195,10 @@ function escapePastePath(p: string): string {
   return p.replace(/[\\ \t]/g, (c) => `\\${c}`);
 }
 
+const segStyleCache = new WeakMap<AnsiStyle, CSSProperties | undefined>();
+
 function segStyle(style: AnsiStyle): CSSProperties | undefined {
+  if (segStyleCache.has(style)) return segStyleCache.get(style);
   const css: CSSProperties = {};
   let fg = style.fg;
   let bg = style.bg;
@@ -180,7 +211,9 @@ function segStyle(style: AnsiStyle): CSSProperties | undefined {
   if (style.dim) css.opacity = 0.6;
   if (style.italic) css.fontStyle = "italic";
   if (style.underline) css.textDecoration = "underline";
-  return Object.keys(css).length ? css : undefined;
+  const result = Object.keys(css).length ? css : undefined;
+  segStyleCache.set(style, result);
+  return result;
 }
 
 // Diagnostic overlay for cursor-alignment field reports: open the dashboard
@@ -308,40 +341,76 @@ function specialKeySequence(e: TerminalKeyLike): string | null {
   }
 }
 
-// Wrap http(s) URLs in a segment's text as clickable anchors, so agent output
-// (PR links, localhost dev servers, docs) opens in one tap instead of a
-// manual select-copy-paste (#2685). Plain text returns as-is.
-function linkify(text: string): ReactNode {
-  const parts = splitUrls(text);
-  if (parts.length === 1 && parts[0]!.url == null) return text;
-  return parts.map((p, i) =>
-    p.url ? (
-      <a key={i} href={p.url} target="_blank" rel="noopener noreferrer" className="underline cursor-pointer">
-        {p.text}
-      </a>
-    ) : (
-      p.text
-    ),
-  );
+// Wrap http(s) URLs and media file paths (images/PDFs/videos) in a segment's
+// text as clickable links, so agent output opens in one tap (#2685). Plain text
+// returns as-is with a fast path that skips scanning on spans without a URL or dot.
+function linkify(text: string, onOpenMedia?: (path: string) => void): ReactNode {
+  if (!text.includes("://") && (!onOpenMedia || !text.includes("."))) return text;
+  const parts = onOpenMedia
+    ? splitUrlsAndMedia(text)
+    : splitUrls(text).map((p) => ({ text: p.text, url: p.url, mediaPath: null }));
+  if (parts.length === 1 && parts[0]!.url == null && parts[0]!.mediaPath == null) return text;
+  return parts.map((p, i) => {
+    if (p.url) {
+      return (
+        <a key={i} href={p.url} target="_blank" rel="noopener noreferrer" className="underline cursor-pointer">
+          {p.text}
+        </a>
+      );
+    }
+    if (p.mediaPath && onOpenMedia) {
+      const target = p.mediaPath;
+      return (
+        <span
+          key={i}
+          role="button"
+          tabIndex={0}
+          data-media-link={target}
+          title={`Preview ${target}`}
+          className="underline decoration-[#7e9cd8] text-[#7e9cd8] hover:text-[#98b4ee] cursor-pointer touch-manipulation"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            onOpenMedia(target);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.stopPropagation();
+              e.preventDefault();
+              onOpenMedia(target);
+            }
+          }}
+        >
+          {p.text}
+        </span>
+      );
+    }
+    return p.text;
+  });
 }
+
+const ROW_CONTAIN_STYLE: CSSProperties = { contain: "layout style" };
 
 export const Row = memo(function Row({
   segs,
   cursorCol,
   focused = false,
+  onOpenMedia,
 }: {
   segs: AnsiSegment[];
   cursorCol: number | null;
   focused?: boolean;
+  onOpenMedia?: (path: string) => void;
 }) {
   const cursorStyle = focused ? CURSOR_CELL_STYLE_FOCUSED : CURSOR_CELL_STYLE_BLURRED;
   if (cursorCol == null) {
-    if (segs.length === 0) return <div> </div>; // keep empty rows at full height
+    if (segs.length === 0) return <div style={ROW_CONTAIN_STYLE}> </div>; // keep empty rows at full height
     return (
-      <div>
+      <div style={ROW_CONTAIN_STYLE}>
         {segs.map((seg, i) => (
           <span key={i} style={segStyle(seg.style)}>
-            {linkify(seg.text)}
+            {linkify(seg.text, onOpenMedia)}
           </span>
         ))}
       </div>
@@ -411,7 +480,7 @@ export const Row = memo(function Row({
       </span>,
     );
   }
-  return <div>{out}</div>;
+  return <div style={ROW_CONTAIN_STYLE}>{out}</div>;
 });
 
 export function MobileLiveTerminal({
@@ -435,6 +504,7 @@ export function MobileLiveTerminal({
   onInputFocusChange,
   bottomAlign,
   keyboardOpen,
+  onOpenMedia,
 }: MobileLiveTerminalProps) {
   const { settings, update } = useWebSettings();
   // The live view now renders on desktop too, so it honors the right font-size
@@ -443,13 +513,21 @@ export function MobileLiveTerminal({
   // pane came up tiny and ignored the dashboard's font-size control.
   const coarse = useIsCoarsePointer();
   const fontKey = coarse ? "mobileFontSize" : "desktopFontSize";
-  const configuredFontSize = settings[fontKey];
+  const configuredFontSize = coarse
+    ? resolveEffectiveMobileFontSize(settings.mobileFontSize)
+    : settings.desktopFontSize;
   // A user-chosen terminal font, falling back to the bundled `--font-mono` so a
   // missing/mistyped family degrades gracefully instead of blanking the grid.
+  // On touch/iOS devices with no custom override, prefer Apple's native Retina
+  // `SF Mono` / `ui-monospace` stack with `JetBrains Mono` / `Geist Mono` fallbacks.
   // Strip quotes so a stray `"` can't produce a malformed (and silently
   // ignored) font-family value.
   const termFontFamily = (settings.terminalFontFamily ?? "").trim().replace(/"/g, "");
-  const fontFamily = termFontFamily ? `"${termFontFamily}", var(--font-mono)` : undefined;
+  const fontFamily = termFontFamily
+    ? `"${termFontFamily}", var(--font-mono)`
+    : coarse
+      ? MOBILE_MONO_FONT_STACK
+      : undefined;
   // Drives the cursor cell's filled-vs-hollow style; separate from the
   // `onInputFocusChange` bubble-up, which only drives the parent's chrome
   // ring (see LiveTerminalView).
@@ -928,7 +1006,7 @@ export function MobileLiveTerminal({
     if (document.activeElement === inputRef.current) return;
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed) return;
-    inputRef.current?.focus();
+    inputRef.current?.focus({ preventScroll: true });
   }, [inputRef]);
 
   // Map a viewport point to the app's 1-based pane cell. The grid can be
@@ -1107,7 +1185,7 @@ export function MobileLiveTerminal({
       e.preventDefault();
       // Keep the hidden input focused so the physical keyboard still types
       // even though we suppressed the click's default focus.
-      inputRef.current?.focus();
+      inputRef.current?.focus({ preventScroll: true });
       const { col, row } = pointerCell(e.clientX, e.clientY);
       forwardButton(base, false, false, mouseSgrRef.current, col, row);
       forwardBtnRef.current = base;
@@ -1157,8 +1235,27 @@ export function MobileLiveTerminal({
   );
 
   // --- pinch zoom (two-finger) ---------------------------------------------
-  const pinchRef = useRef<{ startDist: number; startSize: number; changed: boolean } | null>(null);
+  const pinchRef = useRef<{ startDist: number; startSize: number; currentSize: number; changed: boolean } | null>(null);
   const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pinchHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [pinchHudSize, setPinchHudSize] = useState<number | null>(null);
+  // Populated by the ResizeObserver sizing effect so pinch-zoom end can flush
+  // a single settled tmux resize without flooding SIGWINCH mid-gesture.
+  const scheduleGridComputeRef = useRef<(() => void) | null>(null);
+  // Native non-passive touchmove guard for 2-finger pinch gestures: React's
+  // delegated touch listeners are passive, so e.preventDefault() inside
+  // onTouchMove cannot stop iOS Safari from pinching the page simultaneously.
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const stopPinchPageZoom = (event: TouchEvent) => {
+      if (event.touches?.length === 2 && pinchRef.current && event.cancelable) {
+        event.preventDefault();
+      }
+    };
+    el.addEventListener("touchmove", stopPinchPageZoom, { passive: false });
+    return () => el.removeEventListener("touchmove", stopPinchPageZoom);
+  }, []);
   // Finger Y at the start of a single-finger capture-mode drag, used to tell a
   // real scroll from a tap before the native scroll has moved far.
   const touchScrollStartYRef = useRef<number | null>(null);
@@ -1177,6 +1274,7 @@ export function MobileLiveTerminal({
             e.touches[0]!.clientY - e.touches[1]!.clientY,
           ),
           startSize: fontSize,
+          currentSize: fontSize,
           changed: false,
         };
         touchForwardYRef.current = null;
@@ -1207,14 +1305,19 @@ export function MobileLiveTerminal({
   const onTouchMove = useCallback(
     (e: React.TouchEvent) => {
       if (e.touches.length === 2 && pinchRef.current) {
-        e.preventDefault();
         const [a, b] = [e.touches[0]!, e.touches[1]!];
         const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
         const { startDist, startSize } = pinchRef.current;
         if (startDist > 0) {
           const next = Math.round(Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, startSize * (dist / startDist))));
           if (next !== startSize) pinchRef.current.changed = true;
+          pinchRef.current.currentSize = next;
           setFontSize(next);
+          if (pinchRef.current.changed) {
+            if (pinchHudTimerRef.current) clearTimeout(pinchHudTimerRef.current);
+            pinchHudTimerRef.current = null;
+            setPinchHudSize(next);
+          }
         }
         return;
       }
@@ -1257,6 +1360,23 @@ export function MobileLiveTerminal({
     },
     [enqueueTouchWheelDelta, enterReading, forwardModeRef],
   );
+  const finishPinch = useCallback(() => {
+    const pinch = pinchRef.current;
+    if (!pinch) return;
+    pinchRef.current = null;
+    if (pinchHudTimerRef.current) clearTimeout(pinchHudTimerRef.current);
+    pinchHudTimerRef.current = setTimeout(() => {
+      pinchHudTimerRef.current = null;
+      setPinchHudSize(null);
+    }, 700);
+    if (!pinch.changed) return;
+    const finalSize = pinch.currentSize;
+    scheduleGridComputeRef.current?.();
+    if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+    persistTimerRef.current = setTimeout(() => {
+      update({ [fontKey]: finalSize });
+    }, 400);
+  }, [fontKey, update]);
   const onTouchEnd = useCallback(
     (e: React.TouchEvent) => {
       if (e.touches.length === 0) {
@@ -1310,16 +1430,10 @@ export function MobileLiveTerminal({
         }
       }
       if (e.touches.length < 2 && pinchRef.current) {
-        const changed = pinchRef.current.changed;
-        pinchRef.current = null;
-        if (!changed) return;
-        if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
-        persistTimerRef.current = setTimeout(() => {
-          update({ [fontKey]: fontSize });
-        }, 400);
+        finishPinch();
       }
     },
-    [fontKey, fontSize, update, returnToLive, atBottom, startMomentum, enqueueTouchWheelDelta, forwardModeRef],
+    [finishPinch, returnToLive, atBottom, startMomentum, enqueueTouchWheelDelta, forwardModeRef],
   );
   // touchcancel is NOT touchend: iOS fires it when it promotes the drag to
   // native scrolling, with the finger usually STILL down. Treat it as "stop
@@ -1339,19 +1453,13 @@ export function MobileLiveTerminal({
     // A pinch that changed the font size still persists, exactly like a clean
     // end; only the scroll-settle (re-attach to live) is skipped on cancel.
     if (pinchRef.current) {
-      const changed = pinchRef.current.changed;
-      pinchRef.current = null;
-      if (changed) {
-        if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
-        persistTimerRef.current = setTimeout(() => {
-          update({ [fontKey]: fontSize });
-        }, 400);
-      }
+      finishPinch();
     }
-  }, [fontKey, fontSize, update]);
+  }, [finishPinch]);
   useEffect(
     () => () => {
       if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+      if (pinchHudTimerRef.current) clearTimeout(pinchHudTimerRef.current);
     },
     [],
   );
@@ -1388,6 +1496,13 @@ export function MobileLiveTerminal({
         if (cols >= 20) setRenderCols(cols);
         return;
       }
+      // Defer tmux SIGWINCH resizes while a 2-finger pinch-zoom gesture is in
+      // progress so scaling font size never floods tmux with intermediate sizes;
+      // keep local renderCols fresh so lines wrap smoothly during the gesture.
+      if (pinchRef.current != null) {
+        if (cols >= 20) setRenderCols(cols);
+        return;
+      }
       if (widthChanged) {
         latch.width = width;
         latch.maxHeight = height;
@@ -1405,19 +1520,25 @@ export function MobileLiveTerminal({
         setWindow(rows * LIVE_WINDOW_SCREENS);
       }
     };
-    const ro = new ResizeObserver(() => {
-      // Keep the live edge pinned through layout changes (keyboard
-      // open/close, toolbar mount) immediately, then settle the grid.
-      pinIfWasAtBottom();
+    const scheduleCompute = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(compute, RESIZE_DEBOUNCE_MS);
+    };
+    scheduleGridComputeRef.current = scheduleCompute;
+    const ro = new ResizeObserver(() => {
+      // Keep the live edge pinned and the virtualization window synced through
+      // layout changes (keyboard open/close, toolbar mount), then settle the grid.
+      pinIfWasAtBottom();
+      scheduleViewSync();
+      scheduleCompute();
     });
     ro.observe(el);
     return () => {
+      scheduleGridComputeRef.current = null;
       ro.disconnect();
       if (timer) clearTimeout(timer);
     };
-  }, [active, charW, lineH, sendResize, setWindow, pinIfWasAtBottom, keyboardOpen]);
+  }, [active, charW, lineH, sendResize, setWindow, pinIfWasAtBottom, scheduleViewSync, keyboardOpen]);
 
   // Opening the soft keyboard is an intent to type, not to continue reading
   // scrollback. Return to the live prompt before the keyboard reduces the
@@ -1789,6 +1910,10 @@ export function MobileLiveTerminal({
           // fuzz. Inherited by the row spans below.
           fontVariantLigatures: "none",
           fontFeatureSettings: '"liga" 0, "calt" 0',
+          // Keep Retina OLED monospace glyphs crisp and prevent iOS Safari
+          // landscape text auto-inflation from drifting grid metrics.
+          WebkitFontSmoothing: "antialiased",
+          WebkitTextSizeAdjust: "100%",
           overscrollBehavior: "contain",
           // Forward mode has no native scrolling (overflow hidden): a drag
           // becomes forwarded wheel notches in onTouchMove. Suppressing the
@@ -1851,6 +1976,7 @@ export function MobileLiveTerminal({
                   segs={visual.rows[i]!}
                   cursorCol={i === cursorRow ? live.col : null}
                   focused={i === cursorRow && focused}
+                  onOpenMedia={onOpenMedia}
                 />,
               );
             }
@@ -1877,12 +2003,22 @@ export function MobileLiveTerminal({
         </div>
       )}
 
+      {pinchHudSize != null && (
+        <div
+          aria-live="polite"
+          data-font-size-hud
+          className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 rounded-full bg-surface-900/90 border border-surface-700/50 px-3 py-1 font-mono text-xs text-text-primary shadow-lg"
+        >
+          {pinchHudSize}px
+        </div>
+      )}
+
       {(reading || selectionHeld) && (
         <button
           type="button"
           onClick={jumpToLatest}
           aria-label="Back to live"
-          className="absolute right-3 bottom-16 z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]"
+          className="absolute right-[max(0.75rem,env(safe-area-inset-right))] bottom-[4.25rem] z-10 w-11 h-11 rounded-full bg-surface-800/95 border border-surface-700/40 text-text-secondary flex items-center justify-center shadow-lg select-none touch-manipulation [-webkit-tap-highlight-color:transparent] transition-transform duration-100 active:scale-95 active:bg-surface-700/90 motion-safe:animate-[fadeIn_200ms_ease-out]"
         >
           <svg
             width="16"

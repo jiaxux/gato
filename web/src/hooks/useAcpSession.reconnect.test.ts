@@ -9,7 +9,13 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ACP_MAX_RETRIES_EXPORT, ACP_WS_STALE_MS, acpRetryDelayMs, useAcpSession } from "./useAcpSession";
+import {
+  ACP_MAX_RETRIES_EXPORT,
+  ACP_WS_STALE_MS,
+  ACP_WS_WAKE_STALE_MS,
+  acpRetryDelayMs,
+  useAcpSession,
+} from "./useAcpSession";
 
 describe("acpRetryDelayMs", () => {
   it("returns 1s for the first attempt", () => {
@@ -330,5 +336,99 @@ describe("useAcpSession liveness watchdog (#2287)", () => {
     });
     await flushAsync();
     expect(sockets).toHaveLength(1);
+  });
+});
+
+describe("useAcpSession mobile background & iOS wake hygiene", () => {
+  function setVisibility(state: DocumentVisibilityState): void {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
+    Object.defineProperty(document, "hidden", { configurable: true, value: state === "hidden" });
+  }
+
+  afterEach(() => {
+    setVisibility("visible");
+  });
+
+  it("pauses reconnect retries while hidden and redials immediately on return to visible", async () => {
+    const { result, unmount } = renderHook(() => useAcpSession("sess-mobile-bg"));
+    await flushAsync();
+    expect(sockets).toHaveLength(1);
+    const first = sockets[0]!;
+
+    // Background the PWA and drop the socket (as iOS does on screen lock).
+    act(() => {
+      setVisibility("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      first.readyState = FakeWebSocket.CLOSED;
+      first.onclose?.({ code: 1006, reason: "", wasClean: false } as CloseEvent);
+    });
+
+    // While hidden, no backoff retries should fire or burn attempts.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await flushAsync();
+    expect(sockets).toHaveLength(1);
+    expect(result.current.retryCount).toBe(0);
+
+    // Return to foreground: immediate clean reconnect.
+    act(() => {
+      setVisibility("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushAsync();
+    expect(sockets).toHaveLength(2);
+    unmount();
+  });
+
+  it("redials a quiet OPEN socket immediately on wake past ACP_WS_WAKE_STALE_MS", async () => {
+    const { unmount } = renderHook(() => useAcpSession("sess-mobile-wake-stale"));
+    await flushAsync();
+    expect(sockets).toHaveLength(1);
+    const first = sockets[0]!;
+    act(() => {
+      first.readyState = FakeWebSocket.OPEN;
+      first.onopen?.({} as Event);
+    });
+
+    // Lock phone for 40s (past ACP_WS_WAKE_STALE_MS=35s, under foreground 75s).
+    act(() => {
+      setVisibility("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACP_WS_WAKE_STALE_MS + 5000);
+    });
+    // Watchdog did not dial while hidden.
+    expect(sockets).toHaveLength(1);
+
+    // Unlock phone: immediate redial instead of waiting another 35s.
+    act(() => {
+      setVisibility("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushAsync();
+    expect(sockets).toHaveLength(2);
+    unmount();
+  });
+
+  it("forces reconnect on bfcache pageshow (event.persisted = true)", async () => {
+    const { unmount } = renderHook(() => useAcpSession("sess-mobile-bfcache"));
+    await flushAsync();
+    expect(sockets).toHaveLength(1);
+    const first = sockets[0]!;
+    act(() => {
+      first.readyState = FakeWebSocket.OPEN;
+      first.onopen?.({} as Event);
+    });
+
+    const ev = new Event("pageshow") as PageTransitionEvent;
+    Object.defineProperty(ev, "persisted", { value: true });
+    act(() => {
+      window.dispatchEvent(ev);
+    });
+    await flushAsync();
+    expect(sockets).toHaveLength(2);
+    unmount();
   });
 });

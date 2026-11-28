@@ -206,4 +206,65 @@ describe("useEdgeSwipe guards", () => {
     dispatchTouch("touchmove", [{ clientX: 200, clientY: 100 }]);
     expect(onSwipe).not.toHaveBeenCalled();
   });
+
+  it("cancels tracking when a second finger joins mid-swipe", () => {
+    const onSwipe = vi.fn();
+    renderHook(() => useEdgeSwipe({ edge: "left", enabled: true, onSwipe }));
+
+    dispatchTouch("touchstart", [{ clientX: 5, clientY: 100 }]);
+    dispatchTouch("touchmove", [
+      { clientX: 40, clientY: 100 },
+      { clientX: 45, clientY: 120 },
+    ]);
+    dispatchTouch("touchmove", [{ clientX: 200, clientY: 100 }]);
+    expect(onSwipe).not.toHaveBeenCalled();
+  });
+
+  it("yields to a horizontally scrolled container in anywhere mode until scrollLeft reaches 0", () => {
+    const onSwipe = vi.fn();
+    renderHook(() => useEdgeSwipe({ edge: "left", enabled: true, onSwipe, anywhere: true }));
+
+    const pre = document.createElement("pre");
+    pre.style.overflowX = "auto";
+    Object.defineProperty(pre, "scrollWidth", { value: 800, configurable: true });
+    Object.defineProperty(pre, "clientWidth", { value: 360, configurable: true });
+    Object.defineProperty(pre, "scrollLeft", { value: 120, configurable: true, writable: true });
+    const code = document.createElement("code");
+    pre.appendChild(code);
+    document.body.appendChild(pre);
+
+    const startScrolled = new Event("touchstart", { bubbles: true }) as unknown as {
+      touches: Array<{ clientX: number; clientY: number }>;
+    } & Event;
+    startScrolled.touches = [{ clientX: 120, clientY: 100 }];
+    code.dispatchEvent(startScrolled);
+    dispatchTouch("touchmove", [{ clientX: 260, clientY: 100 }]);
+    expect(onSwipe).not.toHaveBeenCalled();
+
+    // Once scrolled all the way back to the left edge, swiping right opens the drawer.
+    Object.defineProperty(pre, "scrollLeft", { value: 0, configurable: true, writable: true });
+    const startAtZero = new Event("touchstart", { bubbles: true }) as unknown as {
+      touches: Array<{ clientX: number; clientY: number }>;
+    } & Event;
+    startAtZero.touches = [{ clientX: 120, clientY: 100 }];
+    code.dispatchEvent(startAtZero);
+    dispatchTouch("touchmove", [{ clientX: 260, clientY: 100 }]);
+    expect(onSwipe).toHaveBeenCalledTimes(1);
+
+    pre.remove();
+  });
+
+  it("invokes the latest onSwipe callback without re-binding listeners", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const { rerender } = renderHook(({ cb }) => useEdgeSwipe({ edge: "left", enabled: true, onSwipe: cb }), {
+      initialProps: { cb: first },
+    });
+
+    dispatchTouch("touchstart", [{ clientX: 5, clientY: 100 }]);
+    rerender({ cb: second });
+    dispatchTouch("touchmove", [{ clientX: 80, clientY: 100 }]);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledTimes(1);
+  });
 });

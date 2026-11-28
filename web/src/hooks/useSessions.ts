@@ -23,27 +23,73 @@ export function useSessions() {
   const [loaded, setLoaded] = useState(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastLocalOrderingAtRef = useRef<number>(0);
+  const sessionCacheRef = useRef<Map<string, { fp: string; item: SessionResponse }>>(new Map());
+  const prevSessionsRef = useRef<SessionResponse[]>([]);
+  const lastOrderingFpRef = useRef<string>("");
+  const requestIdRef = useRef<number>(0);
+  const pollInFlightRef = useRef<boolean>(false);
 
-  const injectSession = useCallback((session: SessionResponse) => {
-    setSessions((prev) => {
-      if (prev.some((s) => s.id === session.id)) return prev;
-      return [session, ...prev];
-    });
+  const invalidateSessionCache = useCallback(() => {
+    sessionCacheRef.current.clear();
+    prevSessionsRef.current = [];
   }, []);
+
+  const injectSession = useCallback(
+    (session: SessionResponse) => {
+      invalidateSessionCache();
+      setSessions((prev) => {
+        if (prev.some((s) => s.id === session.id)) return prev;
+        return [session, ...prev];
+      });
+    },
+    [invalidateSessionCache],
+  );
 
   const markLocalOrderingUpdate = useCallback(() => {
     lastLocalOrderingAtRef.current = Date.now();
+    lastOrderingFpRef.current = "";
   }, []);
 
   const applyResult = useCallback((data: SessionsEnvelope | null) => {
     if (data !== null) {
-      setSessions(data.sessions);
+      // Structural sharing per session row: unchanged rows preserve their
+      // exact object reference (preventing memoized sidebar rows from
+      // re-rendering), and if the whole list is unchanged the array reference
+      // itself is preserved so downstream memos/effects bail out completely.
+      const prevCache = sessionCacheRef.current;
+      const prevList = prevSessionsRef.current;
+      const nextCache = new Map<string, { fp: string; item: SessionResponse }>();
+      const reconciled: SessionResponse[] = new Array(data.sessions.length);
+      let anyChanged = data.sessions.length !== prevList.length;
+
+      for (let i = 0; i < data.sessions.length; i++) {
+        const incoming = data.sessions[i]!;
+        const fp = JSON.stringify(incoming);
+        const cached = prevCache.get(incoming.id);
+        const item = cached && cached.fp === fp ? cached.item : incoming;
+        reconciled[i] = item;
+        nextCache.set(incoming.id, { fp, item });
+        if (!anyChanged && prevList[i] !== item) {
+          anyChanged = true;
+        }
+      }
+
+      sessionCacheRef.current = nextCache;
+      if (anyChanged) {
+        prevSessionsRef.current = reconciled;
+        setSessions(reconciled);
+      }
+
       // Drop the server's ordering while a recent local drag is still
       // settling. Without this guard, a poll that fires between our
       // optimistic setState and the PUT landing can read the file in
       // its pre-drag state and revert the row to its old slot.
       if (Date.now() - lastLocalOrderingAtRef.current > LOCAL_ORDERING_WINDOW_MS) {
-        setWorkspaceOrdering(data.workspace_ordering);
+        const orderingFp = JSON.stringify(data.workspace_ordering);
+        if (orderingFp !== lastOrderingFpRef.current) {
+          lastOrderingFpRef.current = orderingFp;
+          setWorkspaceOrdering(data.workspace_ordering);
+        }
       }
       setError(false);
       setServerDown(false);
@@ -54,29 +100,123 @@ export function useSessions() {
     setLoaded(true);
   }, []);
 
+  const runFetch = useCallback(
+    async (force: boolean) => {
+      if (!force && pollInFlightRef.current) return;
+      const reqId = ++requestIdRef.current;
+      pollInFlightRef.current = true;
+      try {
+        const data = await fetchSessions();
+        if (reqId !== requestIdRef.current) return;
+        applyResult(data);
+      } finally {
+        if (reqId === requestIdRef.current) {
+          pollInFlightRef.current = false;
+        }
+      }
+    },
+    [applyResult],
+  );
+
   const refresh = useCallback(async () => {
-    applyResult(await fetchSessions());
-  }, [applyResult]);
+    await runFetch(true);
+  }, [runFetch]);
 
   useEffect(() => {
-    void fetchSessions().then(applyResult);
-    intervalRef.current = setInterval(() => void fetchSessions().then(applyResult), POLL_INTERVAL);
-    return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-    };
-  }, [applyResult]);
+    const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
 
-  const setSessionStatus = useCallback((id: string, status: SessionResponse["status"]) => {
-    setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, status } : s)));
-  }, []);
+    const stopPolling = () => {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+    };
+
+    const startPolling = () => {
+      if (intervalRef.current || isHidden()) return;
+      intervalRef.current = setInterval(() => {
+        if (isHidden()) {
+          stopPolling();
+          return;
+        }
+        void runFetch(false);
+      }, POLL_INTERVAL);
+    };
+
+    void runFetch(true);
+    startPolling();
+
+    const onVisChange = () => {
+      if (isHidden()) {
+        // Fully stop the timer while backgrounded (screen locked / app switched)
+        // so the iOS PWA wakes zero times in the background.
+        stopPolling();
+      } else {
+        startPolling();
+        void runFetch(false);
+      }
+    };
+
+    const onWake = () => {
+      if (isHidden()) return;
+      startPolling();
+      void runFetch(false);
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisChange);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pageshow", onWake);
+      window.addEventListener("online", onWake);
+    }
+
+    return () => {
+      // Invalidate any in-flight request so unmounted cleanup doesn't apply.
+      requestIdRef.current += 1;
+      pollInFlightRef.current = false;
+      stopPolling();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pageshow", onWake);
+        window.removeEventListener("online", onWake);
+      }
+    };
+  }, [runFetch]);
+
+  const setSessionStatus = useCallback(
+    (id: string, status: SessionResponse["status"]) => {
+      invalidateSessionCache();
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.id === id);
+        if (idx === -1 || prev[idx]!.status === status) return prev;
+        const next = prev.slice();
+        next[idx] = { ...prev[idx]!, status };
+        return next;
+      });
+    },
+    [invalidateSessionCache],
+  );
 
   // Replace a single session with a fresh server snapshot (e.g. the response
   // from a trash/restore/archive PATCH) so the UI re-buckets immediately
   // instead of waiting for the next poll. No-op if the id isn't present.
   // See #2489.
-  const applySession = useCallback((session: SessionResponse) => {
-    setSessions((prev) => prev.map((s) => (s.id === session.id ? session : s)));
-  }, []);
+  const applySession = useCallback(
+    (session: SessionResponse) => {
+      invalidateSessionCache();
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.id === session.id);
+        if (idx === -1) return prev;
+        const next = prev.slice();
+        next[idx] = session;
+        return next;
+      });
+    },
+    [invalidateSessionCache],
+  );
 
   return {
     sessions,

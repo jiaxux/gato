@@ -147,11 +147,11 @@ gato.setup({
 Step away from your desk without losing touch with your agents. `gato serve --remote` turns your Mac or Linux workstation into a private, mobile-first **PWA** with automatic **Tailscale Funnel** detection (stable `https://<machine>.ts.net` URL) or Cloudflare Tunnel fallback:
 
 ```bash
-# Auto-detects Tailscale (stable .ts.net HTTPS URL) + prints QR code
-gato serve --remote --daemon
+# Auto-detects Tailscale (stable .ts.net HTTPS URL), prints QR code, and stays running
+gato serve --remote --passphrase "your-secret" --daemon
 
-# Optional: lock with a passphrase + keep running across restarts
-gato serve --remote --auth passphrase --passphrase "your-secret" --daemon
+# Or supply the passphrase via environment variable instead of CLI history
+AOE_SERVE_PASSPHRASE="your-secret" gato serve --remote --daemon
 ```
 
 - **Install like a native iPhone app**: open the `.ts.net` URL in Safari on iOS and tap **Share → Add to Home Screen** — launches full-screen with Wizard Rico's app icon, Kanban/fleet view, live terminal + chat input, diffs, and Web Push notifications when an agent finishes or waits for approval.
@@ -205,7 +205,7 @@ Gato ships with a mobile-ready **Progressive Web App** (full-screen iOS Home Scr
 
 ```bash
 # Option 1 — Private tailnet only (recommended: stays inside your Tailscale network)
-gato serve --host 0.0.0.0 --auth passphrase --passphrase "your-secret" --daemon
+gato serve --host 0.0.0.0 --passphrase "your-secret" --daemon
 # Then on your iPhone (with Tailscale connected), open http://<your-mac-tailscale-ip>:8080
 
 # Option 2 — Automatic HTTPS via Tailscale Funnel (stable https://<host>.ts.net URL)

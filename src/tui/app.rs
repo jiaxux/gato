@@ -395,6 +395,26 @@ fn paste_burst_probe_needed(
     wants_paste_burst && (mosh_active || (!has_dialog && !embedded_composer_active))
 }
 
+/// One-shot follow-up wake after a pane/split animation settles so the
+/// post-settle `tmux resize-pane` reflow renders immediately instead of
+/// waiting up to `MAINTENANCE_REFRESH_INTERVAL` (120ms). Cancelled early if
+/// `preview_wake` delivers the reflowed capture sooner.
+const POST_SETTLE_WAKE_DELAY: Duration = Duration::from_millis(25);
+
+/// Whether an active 60fps animation is due for a catch-up frame before
+/// re-entering `tokio::select!`. Prevents continuous mouse-move/key streams
+/// (which `continue` past the tick block) from starving slide-out/glide frames.
+fn animation_catchup_due(
+    is_animating: bool,
+    last_frame_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    is_animating
+        && last_frame_at
+            .map(|t| now.saturating_duration_since(t) >= ANIMATION_REFRESH_INTERVAL)
+            .unwrap_or(false)
+}
+
 /// Which periodic wake timer the main loop should arm for the current frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefreshTicker {
@@ -1003,6 +1023,8 @@ impl App {
         let mut animation_interval = tokio::time::interval(ANIMATION_REFRESH_INTERVAL);
         animation_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut was_animating = false;
+        let mut last_animation_frame_at: Option<std::time::Instant> = None;
+        let mut post_settle_wake_at: Option<std::time::Instant> = None;
         let mut fast_refresh_interval = tokio::time::interval(PREVIEW_DRAG_REFRESH_INTERVAL);
         fast_refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut maintenance_interval = tokio::time::interval(MAINTENANCE_REFRESH_INTERVAL);
@@ -1091,11 +1113,43 @@ impl App {
                 self.needs_redraw = false;
             }
 
+            // Keep 60fps animations advancing even under continuous mouse-move
+            // or key-repeat streams (whose event arms `continue` past the tick
+            // block below, which would otherwise stall a closing media split
+            // while the cursor sweeps back to the chat pane).
+            let animating_top = self.home.is_media_animating() || self.home.is_sidebar_sliding();
+            if animation_catchup_due(
+                animating_top,
+                last_animation_frame_at,
+                std::time::Instant::now(),
+            ) {
+                let media_polled = self.home.poll_media_preview();
+                let anim_ticked = self.home.tick_media_animation();
+                if media_polled || anim_ticked {
+                    self.draw(terminal)?;
+                    let now = std::time::Instant::now();
+                    animation_interval.reset();
+                    let still_animating =
+                        self.home.is_media_animating() || self.home.is_sidebar_sliding();
+                    if still_animating {
+                        last_animation_frame_at = Some(now);
+                        last_refresh_at = Some(now);
+                    } else {
+                        // Animation just settled: bypass cooldown and schedule
+                        // a quick follow-up wake for the post-resize pane reflow.
+                        last_animation_frame_at = None;
+                        last_refresh_at = None;
+                        post_settle_wake_at = Some(now + POST_SETTLE_WAKE_DELAY);
+                    }
+                }
+            }
+
             // Compute the post-key wake deadline once per iteration so
             // the select! arm doesn't have to dance with the Option.
             // `None` here becomes `pending` inside the arm.
             let post_key_deadline = last_live_key_at.map(|t| t + POST_KEY_WAKE_DELAY);
             let mut woke_via_post_key = false;
+            let mut woke_via_post_settle = false;
             // The capture worker notifies this when it has fresh, changed
             // pane content; the arm below wakes the loop so the new preview
             // paints without busy-polling. Cloned per iteration so the
@@ -1126,6 +1180,9 @@ impl App {
                 // does not fire a redundant 0ms frame right after the event
                 // handler already painted frame 0.
                 animation_interval.reset();
+                last_animation_frame_at = Some(std::time::Instant::now());
+            } else if !animation_active {
+                last_animation_frame_at = None;
             }
             was_animating = animation_active;
             let preview_drag_active = refresh_ticker == RefreshTicker::PreviewDrag;
@@ -1928,10 +1985,22 @@ impl App {
                     // cursor, or a clipboard event. An idle pane never fires
                     // this, so the home view stays quiet when nothing changes.
                     woke_via_preview = true;
-                    // A real changed frame supersedes the speculative 15ms
-                    // post-key wake. Cancelling it avoids rebuilding the same
-                    // frame twice when echo arrives quickly.
+                    // A real changed frame supersedes both the speculative 15ms
+                    // post-key wake and any post-settle reflow wake.
                     last_live_key_at = None;
+                    post_settle_wake_at = None;
+                }
+                _ = async {
+                    match post_settle_wake_at {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    // Targeted follow-up wake right after a split/sidebar
+                    // animation settles so the newly-resized pane reflows
+                    // without waiting for the 120ms maintenance tick.
+                    woke_via_post_settle = true;
+                    post_settle_wake_at = None;
                 }
                 _ = async {
                     match post_key_deadline {
@@ -2350,10 +2419,12 @@ impl App {
 
             // Evaluate both unconditionally so a background media render completing
             // on the same tick never short-circuits animation settle/drop logic.
+            let was_animating_before_tick =
+                self.home.is_media_animating() || self.home.is_sidebar_sliding();
             let media_polled = self.home.poll_media_preview();
             let animation_ticked = self.home.tick_media_animation();
             let sidebar_sliding = self.home.is_sidebar_sliding();
-            if media_polled || animation_ticked || sidebar_sliding {
+            if media_polled || animation_ticked || sidebar_sliding || woke_via_post_settle {
                 refresh_needed = true;
                 needs_full_refresh = true;
             }
@@ -2406,7 +2477,23 @@ impl App {
                 // when `refresh_needed`, so this is just collapsing
                 // the conditional branch.
                 self.draw(terminal)?;
-                last_refresh_at = Some(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                let still_animating =
+                    self.home.is_media_animating() || self.home.is_sidebar_sliding();
+                if was_animating_before_tick && !still_animating {
+                    // Animation just settled (e.g. docked split closed and
+                    // fired its single final `tmux resize-pane`). Clear the
+                    // cooldown so follow-up draws are never throttled and arm
+                    // a short post-settle wake for the reflowed capture.
+                    last_refresh_at = None;
+                    last_animation_frame_at = None;
+                    post_settle_wake_at = Some(now + POST_SETTLE_WAKE_DELAY);
+                } else {
+                    last_refresh_at = Some(now);
+                    if still_animating {
+                        last_animation_frame_at = Some(now);
+                    }
+                }
             }
 
             if self.should_quit {
@@ -5482,6 +5569,31 @@ mod tests {
             false,
             Some(Duration::from_millis(1)),
             cooldown,
+        ));
+    }
+
+    #[test]
+    fn animation_catchup_due_only_when_animating_and_frame_budget_elapsed() {
+        let t0 = std::time::Instant::now();
+        assert!(!animation_catchup_due(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(!animation_catchup_due(
+            true,
+            None,
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(!animation_catchup_due(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(8)
+        ));
+        assert!(animation_catchup_due(
+            true,
+            Some(t0),
+            t0 + ANIMATION_REFRESH_INTERVAL
         ));
     }
 }
