@@ -1,0 +1,1519 @@
+//! Kitty Graphics Protocol renderer for real brand logos and the Gato crest.
+//!
+//! Embeds 48x48 transparent PNG logos (pre-encoded as base64) for supported
+//! agents plus a Kanagawa-styled Gato cat crest so Ghostty, Kitty, WezTerm,
+//! and SSH/tmux sessions with passthrough render crisp inline artwork.
+//! Unsupported terminals, headless tests, and agents without a bundled PNG
+//! fall back cleanly to Unicode glyphs.
+
+use std::collections::HashSet;
+use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Dedicated high Kitty image ID range so sidebar icons never collide with
+/// other graphics clients (e.g. yazi previews).
+const ICON_ID_BASE: u32 = 0x00A0_E001;
+const ICON_COUNT: u32 = 11;
+/// Dedicated Kitty image ID for full-pane inline media previews.
+const MEDIA_IMAGE_ID: u32 = 0x00A0_E100;
+
+/// Number of terminal columns reserved for a square brand icon (`c=2, r=1`).
+pub(crate) const KITTY_ICON_COLS: usize = 2;
+
+/// Cell dimensions (`c=28, r=6`) for the high-res Kanagawa × Gato hero banner.
+#[allow(dead_code)]
+pub(crate) const KITTY_BRAND_HERO_COLS: u16 = 28;
+#[allow(dead_code)]
+pub(crate) const KITTY_BRAND_HERO_ROWS: u16 = 6;
+
+/// Dedicated Kitty image ID for the 48x48 Gato crest (`c=2, r=1` header).
+pub(crate) const ICON_GATO_ID: u32 = 0x00A0_E00A;
+/// Dedicated Kitty image ID for the 384x168 Kanagawa Great-Wave × Wizard Rico hero banner (`c=28, r=6`).
+#[allow(dead_code)]
+pub(crate) const ICON_GATO_HERO_ID: u32 = 0x00A0_E00B;
+
+/// Environment variables checked in priority order to force Kitty graphics on/off.
+const KITTY_ICONS_ENV_KEYS: [&str; 3] =
+    ["GATO_KITTY_ICONS", "ARMADA_KITTY_ICONS", "AOE_KITTY_ICONS"];
+
+/// One rendered PNG frame to display in the full-pane media previewer.
+#[derive(Clone)]
+pub(crate) struct MediaGraphic {
+    /// Identity key incremented whenever the rendered content changes.
+    pub key: u64,
+    /// 0-based screen column of the centered image box.
+    pub x: u16,
+    /// 0-based screen row of the centered image box.
+    pub y: u16,
+    /// Display width in terminal columns.
+    pub cols: u16,
+    /// Display height in terminal rows.
+    pub rows: u16,
+    /// Base64-encoded PNG bytes (shared via `Arc` so cloning per frame is O(1)).
+    pub png_b64: Arc<str>,
+}
+
+/// Query the terminal's cell pixel dimensions `(cell_w_px, cell_h_px)` via
+/// `TIOCGWINSZ` so images fit with exact aspect ratio without stretching.
+/// Falls back to `(10.0, 20.0)` when pixel dimensions are unavailable.
+pub(crate) fn terminal_cell_pixel_aspect() -> (f64, f64) {
+    #[cfg(unix)]
+    {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+            let cw = f64::from(ws.ws_xpixel) / f64::from(ws.ws_col);
+            let ch = f64::from(ws.ws_ypixel) / f64::from(ws.ws_row);
+            if cw > 1.0 && ch > 1.0 {
+                return (cw, ch);
+            }
+        }
+    }
+    (10.0, 20.0)
+}
+
+/// Tracks whether this process ever transmitted Kitty sidebar icons so
+/// `TerminalGuard::drop` only emits cleanup sequences when needed.
+static KITTY_ICONS_USED: AtomicBool = AtomicBool::new(false);
+static KITTY_IN_TMUX: AtomicBool = AtomicBool::new(false);
+
+/// One visible sidebar row or brand header requesting a Kitty logo at `(x, y)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AgentIconSlot {
+    /// 0-based screen column of the logo slot.
+    pub x: u16,
+    /// 0-based screen row of the logo slot.
+    pub y: u16,
+    /// Stable Kitty image ID for the logo.
+    pub icon_id: u32,
+    /// Row/header highlight state (0 = normal, 1 = hovered/focused, 2 = selected)
+    /// so changing background color forces a fresh placement over repainted cells.
+    pub highlight: u8,
+}
+
+impl AgentIconSlot {
+    /// Build a `2x1` (`c=2, r=1`) Gato cat crest slot for the sidebar header.
+    #[allow(dead_code)]
+    pub(crate) fn brand_header(x: u16, y: u16, focused: bool) -> Self {
+        Self {
+            x,
+            y,
+            icon_id: ICON_GATO_ID,
+            highlight: u8::from(focused),
+        }
+    }
+
+    /// Build a `28x6` (`c=28, r=6`) Kanagawa Great-Wave × Wizard Rico hero banner slot for empty-state panes.
+    #[allow(dead_code)]
+    pub(crate) fn brand_hero(x: u16, y: u16) -> Self {
+        Self {
+            x,
+            y,
+            icon_id: ICON_GATO_HERO_ID,
+            highlight: 0,
+        }
+    }
+}
+
+const ICON_ANTIGRAVITY_ID: u32 = 0x00A0E001;
+const ICON_ANTIGRAVITY_PNG_B64: &str = "\
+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";
+
+const ICON_CLAUDE_ID: u32 = 0x00A0E002;
+const ICON_CLAUDE_PNG_B64: &str = "\
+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\
+SUVORK5CYII=";
+
+const ICON_CODEX_ID: u32 = 0x00A0E003;
+const ICON_CODEX_PNG_B64: &str = "\
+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\
+F+B2hGRfp5OMAAAAAElFTkSuQmCC";
+
+const ICON_GEMINI_ID: u32 = 0x00A0E004;
+const ICON_GEMINI_PNG_B64: &str = "\
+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";
+
+const ICON_OPENCODE_ID: u32 = 0x00A0E005;
+const ICON_OPENCODE_PNG_B64: &str = "\
+iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAABsklEQVR42u2ZMW5UMRCGv7GNIayQEBJ1uAVFOAAdou\
+UAXIEz0HAADoCUNIguBwhFbhFqJBSBNkve2v4pstukIO9p38tmYf7anvE3M7Y1Nrhcrp2W9R0oKQDpltZVzKx5BlaR\
+j2ZWJT3nG++6c0op02QiJUp+TGKf92Z2uvb91zkDIJ99PeH19x+Q4kR1U+HpEzjY5xA47RPgIZG8nC8oTXQXv1ueJg\
+Ohmy/IwGXvOUPKrTVSrbTW6iQlVGtorZGGHC5h1zfxKJE0CxgGqEfwrsYIIbW7AmDFLAxbjVqQNve/kYEY73WPZuSX\
+b3kDfFnZKz18Fgivjj+Go19zulqXeasZADoz6yQtzUw33CtLM5OkbgzHY23itZ0+N0Qc0/fOn0IO4AAO4AAO4AAO4A\
+AO4AC7D7BuJ2ufx4drc7bfEwNZUgaSpBtbytWYvHWAWpf5/CccfYifhjb1UgutVTYFGSUDkhJqDH1WuTMlJLWRlvMf\
+nkJDMqAQKDFSpDgJeIyUEAirOhsd4P5sj3SxID18ME3iSiXN9q58jQmwjsbZwQs+38oHB5xd8/3vyj/5XC7XdvUH3n\
+iqqH1o5O8AAAAASUVORK5CYII=";
+
+const ICON_COPILOT_ID: u32 = 0x00A0E006;
+const ICON_COPILOT_PNG_B64: &str = "\
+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";
+
+const ICON_CURSOR_ID: u32 = 0x00A0E007;
+const ICON_CURSOR_PNG_B64: &str = "\
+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\
+gg==";
+
+const ICON_KIMI_ID: u32 = 0x00A0E008;
+const ICON_KIMI_PNG_B64: &str = "\
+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\
+AAAASUVORK5CYII=";
+
+const ICON_QWEN_ID: u32 = 0x00A0E009;
+const ICON_QWEN_PNG_B64: &str = "\
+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";
+
+/// Pre-encoded 48x48 transparent Kanagawa Gato cat crest (`c=2, r=1` header).
+const ICON_GATO_PNG_B64: &str = "\
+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\
+9tb9vbBv8Hj1moP/hjrN0AAAAASUVORK5CYII=";
+
+/// Pre-encoded 384x168 transparent Kanagawa Great-Wave × Wizard Rico hero banner (`c=28, r=6`).
+const ICON_GATO_HERO_PNG_B64: &str = "\
+iVBORw0KGgoAAAANSUhEUgAAAYAAAACoCAMAAADekcliAAADAFBMVEWcmJwbHyiVdpJfX1wbHh6XnaheYVyUZ2dxX2\
+RuZlp0jpxQNCQbGyOikG+no9Bid5uHam+bnaKNam6VcY+gjWshKTKw1d+Enc2ajXd7m53n07MSFll2a4yWTi1xi5fd\
+3O7MqKH3APeTncZXTjycdpEvNkUwO0dqVjxDOjDf3N7Tl6DjzqI8SVsA+wBMNEhhkJa2gD9DPTRDMSxWVjS7z8KOdX\
+LLt/JhZ4SPqJ2q0NCLV4vBqXvmsqnT0wBwc4ZjPkqXinDKzsA2NkEAZmY7R1AAkpJmWD5qat9xgnFzj8CBPiiAAIC3\
+t9PAYzfApnnCsuP29qQAAADhu3YoN0wcIi7l2rrWpVYTGCclJi3+/v9yZ1XpxoTv58jbt3UAAADpw3uNqqOvl2zLqW\
+90aFdQRDhUVVETFB2quapKSUvLybI1NDTV1Lo2RVK2xLKPeFRoW0scLEKKppyThWyYs6kGCRhydnFKOS0BAQRLV22l\
+ajZSZm7TuYfLmVL//wCZZDWxhk9th4hvVjqQl467o3VqaWbDeYqvqJHU2MPk3cKudjtnSDFSaIeHakeFeWdmV3RzZ1\
+V3lZNKO091aVijjGUjLUI2SmRTSmWFeGhadZLt4bxbdHcFBQwGDCK1dYX+AABmXEyEeGRQSERqh6s8U2zhrVxsSVa6\
+k1pxZleLi4P689SFeWUeMEbCvKlRRzureUWThnKNWzSWhWiHdlh8cmKlbHvCjUuVZnJke4qZglxSSkTMgpI8UVd9cm\
+JzZIhSSUWThnNmW0sjHSYwKieWaXhkV0xxZVRFLS4HCRM5NDFkWk05NS9lWk8AAP+JWmhcUkhIOzjksF42MSsRFymE\
+eGcaGRr10pE1JRoxKCpvXYImGhhVVErGtJZ8cV4A///FrILcwpBsh4mVhKuplGza4cunraR6lsUTFBngrmF6dGX9+/\
+25qI18cF6zsJ2im4qplXLgvoJ0gXuHdlh2Z4qjlHpcVUl5dWfDm2KmdYV2lbL7//xPRjgyNDAuKypORTpuWXGXhGRd\
+PhNgAAABAHRSTlNjpJraMZMv3V6iq/BX313tZy2W4afKWP5U8l4hsv9jVlcEnZ9mqNDvay6P/9AEUS3/kT0s/zlPN+\
+QyLawlEU7/MP9yGb8VWhg//f8WLv/PPxwA/v7+/v7+/gL3/v7+Lf7++v3T/v3+/v7+/v7+/v36/v76/v79/kv+//3+\
+/gL+/vz+/vv9/f7+/v/+/f78/LD9/pH3/v39kP7/+2n//QLNzU79//7+/3D+/rH//k7/jf+qzc/3//T+/Iv+/q/5a2\
+2u/pGvUlX+kVORcWsB+5JQ/pKPclD//kn8/lJu8gH8/9CW1v7//mr/jipp0f//rf/9ttJ0cXT/rv9SkTRqbtLOHxJ+\
+6QAANbdJREFUeNrtfQdg2+a1ruRtx3b2atok3eP2tnfv++59ew8QkACCIEWCAAmC4CZIipTFIZrayxqW5aVYtuNtJ5\
+6N7dhObKfZaXZy04wmHWmaJk2TNG3T5p0f4CYoKYkH1frYojhF4Hz/2ef8qMMu0UWlukssuATAxyO9+ssEFP7RPUA/\
+QnezL664BMCF4H74w0euutP9gzaLpa0NbizLfuD+xVW/CZtmIwazCQCFteHf9X801GY0IGrKEdyPGS3+ZaueNF2SgP\
+O5+MNfvNPCKozXlZMCA4DQ/4BpVonBbJKAB35hMRo0eF8Mg8HQ5u8PF0zFJQDO1eo3PfJR2zTcR2QEDHSWOx+AD224\
+BMC50/2mk0dg8etmQkaEQZsCwSUAzhGZHjkSmyH786qo7c4nZ4UeqpsF2ufDO40fj/2qJrIotuASAJ96+fdbDE1G3c\
+clBIH/N7UvBDUPwAP+j7v6CxAYWKvpkgR8Out70mLQfWIyghA8cAmAT6H+w3fGPoH2KRECyxcvAfCJ+b/UPWP1UxWm\
+JqO1pkOCWpaAr81Q/YCm0RmqQQAvfhSe2hTrP9FLf/gA/MZiMM6M/RZOpI3VIAA15A7XbnKodgH4Its0Q1eHJ704Qb\
+mrQjA1AiuwX96BaMeOa+64A/7vQDfX/Bzd/vwXdecduRoFQI/9Zmb8N8RoksARkZQ7VgUCI0Kguh34AWiwMjJaDBY2\
+ZjH84I9UAvTYn7fNwP1BbiZF4jkixSOGKhAgBKYCoBwwOmh82mMJsn+kAOiR/TXOSPkX2K9CUC1sMyybAoCnygXAAI\
+u/LfaSZapP/QEDsAJ7cmha/iPl7wHlX0peMoQSFxofNtxZ9fsm6I0brQVS7t9pvRP+0xOzDwBTVfoYf8M9vf/ZFKMp\
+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\
+TkSuQmCC";
+
+/// Return the Kitty image ID for the compact Gato brand crest (`c=2, r=1`).
+#[allow(dead_code)]
+pub(crate) fn icon_id_for_brand() -> u32 {
+    ICON_GATO_ID
+}
+
+/// Return the Kitty image ID for the Kanagawa Great-Wave × Wizard Rico hero banner (`c=28, r=6`).
+#[allow(dead_code)]
+pub(crate) fn icon_id_for_brand_hero() -> u32 {
+    ICON_GATO_HERO_ID
+}
+
+/// Return the Kitty image ID for a tool if we ship an embedded PNG logo for it.
+pub(crate) fn icon_id_for_tool(tool: &str) -> Option<u32> {
+    match tool.trim() {
+        "antigravity" => Some(ICON_ANTIGRAVITY_ID),
+        "claude" => Some(ICON_CLAUDE_ID),
+        "codex" => Some(ICON_CODEX_ID),
+        "gemini" => Some(ICON_GEMINI_ID),
+        "opencode" => Some(ICON_OPENCODE_ID),
+        "copilot" => Some(ICON_COPILOT_ID),
+        "cursor" => Some(ICON_CURSOR_ID),
+        "kimi" => Some(ICON_KIMI_ID),
+        "qwen" => Some(ICON_QWEN_ID),
+        _ => None,
+    }
+}
+
+fn slot_cell_size(icon_id: u32) -> (u16, u16) {
+    if icon_id == ICON_GATO_HERO_ID {
+        (KITTY_BRAND_HERO_COLS, KITTY_BRAND_HERO_ROWS)
+    } else {
+        (KITTY_ICON_COLS as u16, 1)
+    }
+}
+
+fn png_b64_for_id(id: u32) -> Option<&'static str> {
+    match id {
+        ICON_ANTIGRAVITY_ID => Some(ICON_ANTIGRAVITY_PNG_B64),
+        ICON_CLAUDE_ID => Some(ICON_CLAUDE_PNG_B64),
+        ICON_CODEX_ID => Some(ICON_CODEX_PNG_B64),
+        ICON_GEMINI_ID => Some(ICON_GEMINI_PNG_B64),
+        ICON_OPENCODE_ID => Some(ICON_OPENCODE_PNG_B64),
+        ICON_COPILOT_ID => Some(ICON_COPILOT_PNG_B64),
+        ICON_CURSOR_ID => Some(ICON_CURSOR_PNG_B64),
+        ICON_KIMI_ID => Some(ICON_KIMI_PNG_B64),
+        ICON_QWEN_ID => Some(ICON_QWEN_PNG_B64),
+        ICON_GATO_ID => Some(ICON_GATO_PNG_B64),
+        ICON_GATO_HERO_ID => Some(ICON_GATO_HERO_PNG_B64),
+        _ => None,
+    }
+}
+
+/// Stateful Kitty Graphics Protocol driver for sidebar brand logos.
+///
+/// Uploads each PNG at most once per terminal session and diffs placements on
+/// every frame so steady-state typing in live-send emits zero graphics bytes.
+pub(crate) struct KittyIconRenderer {
+    enabled: bool,
+    in_tmux: bool,
+    uploaded_ids: HashSet<u32>,
+    last_slots: Vec<AgentIconSlot>,
+    media_uploaded: bool,
+    last_media_sig: Option<(u64, u16, u16, u16, u16)>,
+}
+
+impl KittyIconRenderer {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            enabled: false,
+            in_tmux: false,
+            uploaded_ids: HashSet::new(),
+            last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
+        }
+    }
+
+    pub(crate) fn detect() -> Self {
+        if cfg!(test) {
+            return Self::disabled();
+        }
+        let in_tmux = std::env::var_os("TMUX").is_some();
+        let enabled = detect_kitty_graphics_support(in_tmux);
+        if enabled {
+            KITTY_IN_TMUX.store(in_tmux, Ordering::Relaxed);
+        }
+        Self {
+            enabled,
+            in_tmux,
+            uploaded_ids: HashSet::new(),
+            last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Force re-upload and re-placement on the next frame (e.g. after
+    /// `clear_terminal` or resize).
+    pub(crate) fn invalidate(&mut self) {
+        self.last_slots.clear();
+        self.uploaded_ids.clear();
+        self.last_media_sig = None;
+        self.media_uploaded = false;
+    }
+
+    /// Reconcile on-screen Kitty placements against `slots`.
+    ///
+    /// Must be called inside the frame synchronized-update bracket right after
+    /// `terminal.draw(...)`. Emits nothing when `slots` is identical to the
+    /// previous frame.
+    pub(crate) fn sync<W: Write>(
+        &mut self,
+        writer: &mut W,
+        slots: &[AgentIconSlot],
+    ) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.last_slots == slots {
+            return Ok(());
+        }
+
+        // Delete previous placements while keeping uploaded image data cached
+        // (`d=i`, lowercase i: delete placements only, do NOT free image data).
+        let mut cleared_ids = HashSet::new();
+        for prev in &self.last_slots {
+            if cleared_ids.insert(prev.icon_id) {
+                write_kitty_apc(
+                    writer,
+                    self.in_tmux,
+                    &format!("a=d,d=i,i={},q=2", prev.icon_id),
+                )?;
+            }
+        }
+
+        // Upload any logo PNG not yet cached in the terminal.
+        for slot in slots {
+            if !self.uploaded_ids.contains(&slot.icon_id) {
+                if let Some(b64) = png_b64_for_id(slot.icon_id) {
+                    write_upload(writer, self.in_tmux, slot.icon_id, b64)?;
+                    self.uploaded_ids.insert(slot.icon_id);
+                    KITTY_ICONS_USED.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        if !slots.is_empty() {
+            // Save cursor (`DECSC`) so placements do not disturb live-send caret.
+            writer.write_all(b"\x1b7")?;
+            for (idx, slot) in slots.iter().enumerate() {
+                let placement_id = idx + 1;
+                let (cols, rows) = slot_cell_size(slot.icon_id);
+                write!(writer, "\x1b[{};{}H", slot.y + 1, slot.x + 1)?;
+                write_kitty_apc(
+                    writer,
+                    self.in_tmux,
+                    &format!(
+                        "a=p,i={},p={},c={},r={},C=1,q=2",
+                        slot.icon_id, placement_id, cols, rows
+                    ),
+                )?;
+            }
+            writer.write_all(b"\x1b8")?;
+        }
+
+        self.last_slots.clear();
+        self.last_slots.extend_from_slice(slots);
+        Ok(())
+    }
+
+    /// Reconcile the full-pane media preview image (`MEDIA_IMAGE_ID`).
+    ///
+    /// Emits nothing when the image key and target box are unchanged. Passing
+    /// `None` deletes any active preview image cleanly.
+    pub(crate) fn sync_media<W: Write>(
+        &mut self,
+        writer: &mut W,
+        media: Option<&MediaGraphic>,
+    ) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let Some(frame) = media else {
+            if self.media_uploaded {
+                write_kitty_apc(
+                    writer,
+                    self.in_tmux,
+                    &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+                )?;
+                self.media_uploaded = false;
+                self.last_media_sig = None;
+            }
+            return Ok(());
+        };
+
+        let sig = (frame.key, frame.x, frame.y, frame.cols, frame.rows);
+        if self.last_media_sig == Some(sig) {
+            return Ok(());
+        }
+
+        if self.media_uploaded {
+            write_kitty_apc(
+                writer,
+                self.in_tmux,
+                &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+            )?;
+        }
+        write_upload(writer, self.in_tmux, MEDIA_IMAGE_ID, &frame.png_b64)?;
+        KITTY_ICONS_USED.store(true, Ordering::Relaxed);
+
+        writer.write_all(b"\x1b7")?;
+        write!(writer, "\x1b[{};{}H", frame.y + 1, frame.x + 1)?;
+        write_kitty_apc(
+            writer,
+            self.in_tmux,
+            &format!(
+                "a=p,i={MEDIA_IMAGE_ID},p=1,c={},r={},C=1,q=2",
+                frame.cols, frame.rows
+            ),
+        )?;
+        writer.write_all(b"\x1b8")?;
+
+        self.media_uploaded = true;
+        self.last_media_sig = Some(sig);
+        Ok(())
+    }
+
+    /// Delete all on-screen placements AND free cached icon images in the
+    /// terminal (`d=I`, uppercase I; used when suspending to `tmux attach`).
+    pub(crate) fn clear_all<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for id in self.uploaded_ids.drain() {
+            write_kitty_apc(writer, self.in_tmux, &format!("a=d,d=I,i={},q=2", id))?;
+        }
+        if self.media_uploaded {
+            write_kitty_apc(
+                writer,
+                self.in_tmux,
+                &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+            )?;
+            self.media_uploaded = false;
+            self.last_media_sig = None;
+        }
+        self.last_slots.clear();
+        Ok(())
+    }
+}
+
+/// Best-effort cleanup called from `TerminalGuard::drop` so exiting gato never
+/// leaves orphaned sidebar logos or media previews behind.
+pub(crate) fn cleanup_on_exit<W: Write>(writer: &mut W) {
+    if !KITTY_ICONS_USED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let in_tmux = KITTY_IN_TMUX.load(Ordering::Relaxed);
+    for offset in 0..ICON_COUNT {
+        let id = ICON_ID_BASE + offset;
+        let _ = write_kitty_apc(writer, in_tmux, &format!("a=d,d=I,i={},q=2", id));
+    }
+    let _ = write_kitty_apc(writer, in_tmux, &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"));
+}
+
+fn parse_kitty_icons_override<F>(mut get_var: F) -> Option<bool>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for env_key in KITTY_ICONS_ENV_KEYS {
+        if let Some(val) = get_var(env_key) {
+            let v = val.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "0" | "false" | "off" | "no") {
+                return Some(false);
+            }
+            if matches!(v.as_str(), "1" | "true" | "on" | "yes") {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
+fn detect_kitty_graphics_support(in_tmux: bool) -> bool {
+    if !io::stdout().is_terminal() {
+        return false;
+    }
+    if let Some(enabled) = parse_kitty_icons_override(|k| std::env::var(k).ok()) {
+        return enabled && (!in_tmux || ensure_tmux_passthrough());
+    }
+
+    let term = std::env::var("TERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let term_program = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let lc_terminal = std::env::var("LC_TERMINAL")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let env_supported = std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("GHOSTTY_BIN_DIR").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("KITTY_PID").is_some()
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("WEZTERM_PANE").is_some()
+        || is_known_kitty_term(&term_program)
+        || is_known_kitty_term(&lc_terminal)
+        || is_known_kitty_term(&term);
+
+    if env_supported {
+        return !in_tmux || ensure_tmux_passthrough();
+    }
+
+    // Over SSH into remote tmux, SSH does not forward TERM_PROGRAM / GHOSTTY_*
+    // and tmux sets TERM=tmux-256color, but tmux 3.3+ records the outer client
+    // terminal name & XTVERSION string in `client_termname` / `client_termtype`.
+    if in_tmux && tmux_client_is_kitty_capable() {
+        return ensure_tmux_passthrough();
+    }
+
+    // Final fallback for SSH sessions using TERM=xterm-256color (with or
+    // without tmux): send a fast non-blocking Kitty Graphics `a=q` + DA1
+    // capability probe to the outer terminal.
+    #[cfg(all(unix, not(test)))]
+    {
+        if io::stdin().is_terminal() {
+            if in_tmux && !ensure_tmux_passthrough() {
+                return false;
+            }
+            if probe_kitty_graphics_tty(in_tmux) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_known_kitty_term(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("ghostty")
+        || lower.contains("kitty")
+        || lower.contains("wezterm")
+        || lower.contains("konsole")
+}
+
+fn tmux_client_is_kitty_capable() -> bool {
+    std::process::Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "#{client_termname}\t#{client_termtype}",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| is_known_kitty_term(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false)
+}
+
+fn probe_response_supports_kitty(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf);
+    text.contains("\x1b_Gi=31;OK")
+}
+
+#[cfg(all(unix, not(test)))]
+fn probe_kitty_graphics_tty(in_tmux: bool) -> bool {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    let was_raw = crossterm::terminal::is_raw_mode_enabled().unwrap_or(false);
+    if !was_raw && crossterm::terminal::enable_raw_mode().is_err() {
+        return false;
+    }
+
+    let result = (|| -> bool {
+        let mut stdout = io::stdout();
+        // Query 1x1 pixel support without storing/displaying anything (`a=q`),
+        // followed by Primary Device Attributes (`CSI c`) as a fast terminator
+        // so non-Kitty terminals finish in a few milliseconds instead of
+        // waiting for the full timeout.
+        if write_kitty_apc(&mut stdout, in_tmux, "i=31,s=1,v=1,a=q,t=d,f=24;AAAA").is_err() {
+            return false;
+        }
+        if stdout.write_all(b"\x1b[c").is_err() || stdout.flush().is_err() {
+            return false;
+        }
+
+        let stdin = io::stdin();
+        let mut handle = stdin.lock();
+        let mut buf = Vec::with_capacity(128);
+        let deadline = Instant::now() + Duration::from_millis(180);
+
+        while Instant::now() < deadline {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(180) as u16;
+            let mut pfd = [nix::poll::PollFd::new(
+                stdin.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            match nix::poll::poll(&mut pfd, rem_ms) {
+                Ok(n) if n > 0 => {
+                    let mut tmp = [0u8; 64];
+                    match handle.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => {
+                            buf.extend_from_slice(&tmp[..k]);
+                            if probe_response_supports_kitty(&buf) {
+                                // Drain any trailing DA1 bytes briefly so they
+                                // don't leak into the TUI's first key read.
+                                let drain_until = Instant::now() + Duration::from_millis(25);
+                                while Instant::now() < drain_until && !buf.ends_with(b"c") {
+                                    let mut dpfd = [nix::poll::PollFd::new(
+                                        stdin.as_fd(),
+                                        nix::poll::PollFlags::POLLIN,
+                                    )];
+                                    if matches!(nix::poll::poll(&mut dpfd, 10u16), Ok(m) if m > 0) {
+                                        if let Ok(d) = handle.read(&mut tmp) {
+                                            if d == 0 {
+                                                break;
+                                            }
+                                            buf.extend_from_slice(&tmp[..d]);
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                return true;
+                            }
+                            // Stop early once the DA1 reply (`CSI ? ... c`) arrives.
+                            if buf.windows(2).any(|w| w == b"\x1b[") && buf.ends_with(b"c") {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        probe_response_supports_kitty(&buf)
+    })();
+
+    if !was_raw {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+    result
+}
+
+fn ensure_tmux_passthrough() -> bool {
+    let check = |flag: &str| {
+        std::process::Command::new("tmux")
+            .args(["show-options", flag, "allow-passthrough"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                let val = s.trim();
+                val == "on" || val == "all" || val.ends_with(" on") || val.ends_with(" all")
+            })
+            .unwrap_or(false)
+    };
+    if check("-wv") || check("-gv") {
+        return true;
+    }
+    // Enable passthrough only on the window hosting gato (does not alter global
+    // tmux defaults) and verify tmux accepted it.
+    let _ = std::process::Command::new("tmux")
+        .args(["set-option", "-q", "-w", "allow-passthrough", "on"])
+        .status();
+    check("-wv") || check("-gv")
+}
+
+fn write_kitty_apc<W: Write>(writer: &mut W, in_tmux: bool, body: &str) -> io::Result<()> {
+    if in_tmux {
+        write!(writer, "\x1bPtmux;\x1b\x1b_G{body}\x1b\x1b\\\x1b\\")
+    } else {
+        write!(writer, "\x1b_G{body}\x1b\\")
+    }
+}
+
+fn write_upload<W: Write>(writer: &mut W, in_tmux: bool, id: u32, b64: &str) -> io::Result<()> {
+    const CHUNK: usize = 4096;
+    let bytes = b64.as_bytes();
+    if bytes.len() <= CHUNK {
+        return write_kitty_apc(writer, in_tmux, &format!("a=t,f=100,i={id},q=2;{b64}"));
+    }
+    let mut offset = 0;
+    let mut first = true;
+    while offset < bytes.len() {
+        let end = (offset + CHUNK).min(bytes.len());
+        let more = if end < bytes.len() { 1 } else { 0 };
+        let chunk = &b64[offset..end];
+        if first {
+            write_kitty_apc(
+                writer,
+                in_tmux,
+                &format!("a=t,f=100,i={id},m={more},q=2;{chunk}"),
+            )?;
+            first = false;
+        } else {
+            write_kitty_apc(writer, in_tmux, &format!("m={more},q=2;{chunk}"))?;
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    fn bundled_logos_have_valid_png_base64_headers() {
+        for tool in [
+            "antigravity",
+            "claude",
+            "codex",
+            "gemini",
+            "opencode",
+            "copilot",
+            "cursor",
+            "kimi",
+            "qwen",
+        ] {
+            let id = icon_id_for_tool(tool).expect("tool should have icon id");
+            let b64 = png_b64_for_id(id).expect("icon id should have PNG data");
+            // Standard PNG header `\x89PNG\r\n\x1a\n` encodes to `iVBORw0KGgo`.
+            assert!(
+                b64.starts_with("iVBORw0KGgo"),
+                "{tool} logo must be valid PNG base64"
+            );
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("tool logo base64 should decode");
+            assert_eq!(
+                crate::tui::media_preview::parse_png_dimensions(&bytes),
+                Some((48, 48)),
+                "{tool} logo must be 48x48"
+            );
+        }
+        assert_eq!(icon_id_for_tool("unknown-custom"), None);
+
+        for (brand_id, expected_dims) in [
+            (icon_id_for_brand(), (48, 48)),
+            (icon_id_for_brand_hero(), (384, 168)),
+        ] {
+            let b64 = png_b64_for_id(brand_id).expect("Gato crest id should have PNG data");
+            assert!(
+                b64.starts_with("iVBORw0KGgo"),
+                "Gato crest logo must be valid PNG base64"
+            );
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("Gato crest base64 should decode");
+            assert_eq!(
+                crate::tui::media_preview::parse_png_dimensions(&bytes),
+                Some(expected_dims)
+            );
+        }
+    }
+
+    #[test]
+    fn gato_crest_placements_upload_once_and_skip_unchanged_frames() {
+        let mut renderer = KittyIconRenderer {
+            enabled: true,
+            in_tmux: false,
+            uploaded_ids: HashSet::new(),
+            last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
+        };
+        let slots = vec![
+            AgentIconSlot::brand_header(2, 0, true),
+            AgentIconSlot::brand_hero(48, 8),
+        ];
+
+        let mut first = Vec::new();
+        renderer.sync(&mut first, &slots).unwrap();
+        let out = String::from_utf8(first).unwrap();
+        assert!(out.contains(&format!("a=t,f=100,i={ICON_GATO_ID}")));
+        assert!(out.contains(&format!("a=t,f=100,i={ICON_GATO_HERO_ID}")));
+        assert!(out.contains(&format!("a=p,i={ICON_GATO_ID},p=1,c=2,r=1,C=1,q=2")));
+        assert!(out.contains(&format!("a=p,i={ICON_GATO_HERO_ID},p=2,c=28,r=6,C=1,q=2")));
+
+        // Steady-state frame emits zero Kitty bytes.
+        let mut steady = Vec::new();
+        renderer.sync(&mut steady, &slots).unwrap();
+        assert!(steady.is_empty());
+
+        // Focus transition re-places cached header crest without re-uploading PNG data.
+        let unfocused = vec![
+            AgentIconSlot::brand_header(2, 0, false),
+            AgentIconSlot::brand_hero(48, 8),
+        ];
+        let mut next = Vec::new();
+        renderer.sync(&mut next, &unfocused).unwrap();
+        let next_out = String::from_utf8(next).unwrap();
+        assert!(!next_out.contains("a=t,"));
+        assert!(next_out.contains(&format!("a=d,d=i,i={ICON_GATO_ID},q=2")));
+        assert!(next_out.contains(&format!("a=p,i={ICON_GATO_ID},p=1,c=2,r=1,C=1,q=2")));
+    }
+
+    #[test]
+    fn kitty_icons_env_override_prioritizes_gato_then_armada_then_aoe() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            parse_kitty_icons_override(|k| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| (*v).to_string())
+            })
+        };
+
+        assert_eq!(
+            lookup(&[("GATO_KITTY_ICONS", "1"), ("ARMADA_KITTY_ICONS", "0")]),
+            Some(true)
+        );
+        assert_eq!(
+            lookup(&[
+                ("GATO_KITTY_ICONS", "off"),
+                ("ARMADA_KITTY_ICONS", "1"),
+                ("AOE_KITTY_ICONS", "1"),
+            ]),
+            Some(false)
+        );
+        assert_eq!(
+            lookup(&[("ARMADA_KITTY_ICONS", "true"), ("AOE_KITTY_ICONS", "0")]),
+            Some(true)
+        );
+        assert_eq!(lookup(&[("AOE_KITTY_ICONS", "yes")]), Some(true));
+        assert_eq!(lookup(&[("AOE_KITTY_ICONS", "no")]), Some(false));
+        assert_eq!(
+            lookup(&[("GATO_KITTY_ICONS", "auto"), ("AOE_KITTY_ICONS", "1")]),
+            Some(true)
+        );
+        assert_eq!(lookup(&[]), None);
+    }
+
+    #[test]
+    fn sync_uploads_once_and_skips_unchanged_frames() {
+        let mut renderer = KittyIconRenderer {
+            enabled: true,
+            in_tmux: false,
+            uploaded_ids: HashSet::new(),
+            last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
+        };
+        let slots = vec![
+            AgentIconSlot {
+                x: 4,
+                y: 2,
+                icon_id: ICON_ANTIGRAVITY_ID,
+                highlight: 2,
+            },
+            AgentIconSlot {
+                x: 4,
+                y: 3,
+                icon_id: ICON_CLAUDE_ID,
+                highlight: 0,
+            },
+        ];
+
+        let mut buf = Vec::new();
+        renderer.sync(&mut buf, &slots).unwrap();
+        let first_out = String::from_utf8(buf).unwrap();
+        assert!(first_out.contains(&format!("a=t,f=100,i={ICON_ANTIGRAVITY_ID}")));
+        assert!(first_out.contains(&format!("a=t,f=100,i={ICON_CLAUDE_ID}")));
+        assert!(first_out.contains(&format!("a=p,i={ICON_ANTIGRAVITY_ID},p=1,c=2,r=1,C=1,q=2")));
+        assert!(first_out.contains(&format!("a=p,i={ICON_CLAUDE_ID},p=2,c=2,r=1,C=1,q=2")));
+
+        // Identical frame emits zero bytes (live-send steady state).
+        let mut buf2 = Vec::new();
+        renderer.sync(&mut buf2, &slots).unwrap();
+        assert!(buf2.is_empty());
+
+        // Highlight change deletes placements with lowercase d=i (preserving
+        // uploaded images) and does not re-upload PNG data.
+        let mut moved = slots.clone();
+        moved[0].highlight = 0;
+        moved[1].highlight = 2;
+        let mut buf3 = Vec::new();
+        renderer.sync(&mut buf3, &moved).unwrap();
+        let third_out = String::from_utf8(buf3).unwrap();
+        assert!(!third_out.contains("a=t,"));
+        assert!(third_out.contains(&format!("a=d,d=i,i={ICON_ANTIGRAVITY_ID},q=2")));
+        assert!(third_out.contains(&format!("a=p,i={ICON_CLAUDE_ID},p=2,c=2,r=1,C=1,q=2")));
+    }
+
+    #[test]
+    fn tmux_mode_wraps_kitty_apc_in_dcs_passthrough() {
+        let mut buf = Vec::new();
+        write_kitty_apc(&mut buf, true, "a=d,d=i,i=1,q=2").unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "\x1bPtmux;\x1b\x1b_Ga=d,d=i,i=1,q=2\x1b\x1b\\\x1b\\"
+        );
+    }
+
+    #[test]
+    fn sync_media_uploads_places_dedups_and_clears() {
+        let mut renderer = KittyIconRenderer {
+            enabled: true,
+            in_tmux: false,
+            uploaded_ids: HashSet::new(),
+            last_slots: Vec::new(),
+            media_uploaded: false,
+            last_media_sig: None,
+        };
+        let frame = MediaGraphic {
+            key: 1,
+            x: 36,
+            y: 3,
+            cols: 40,
+            rows: 20,
+            png_b64: Arc::from(ICON_CLAUDE_PNG_B64),
+        };
+        let mut buf = Vec::new();
+        renderer.sync_media(&mut buf, Some(&frame)).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains(&format!("a=t,f=100,i={MEDIA_IMAGE_ID}")));
+        assert!(out.contains(&format!("a=p,i={MEDIA_IMAGE_ID},p=1,c=40,r=20,C=1,q=2")));
+
+        // Identical frame emits zero bytes.
+        let mut buf2 = Vec::new();
+        renderer.sync_media(&mut buf2, Some(&frame)).unwrap();
+        assert!(buf2.is_empty());
+
+        // Clearing deletes the image with uppercase d=I.
+        let mut buf3 = Vec::new();
+        renderer.sync_media(&mut buf3, None).unwrap();
+        assert!(String::from_utf8(buf3)
+            .unwrap()
+            .contains(&format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2")));
+    }
+
+    #[test]
+    fn ssh_kitty_detection_helpers_recognize_ghostty_tmux_and_probe() {
+        assert!(is_known_kitty_term("xterm-ghostty"));
+        assert!(is_known_kitty_term("tmux-256color\tghostty 1.4.0"));
+        assert!(is_known_kitty_term("WezTerm 20260101"));
+        assert!(!is_known_kitty_term("xterm-256color"));
+        assert!(probe_response_supports_kitty(
+            b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c"
+        ));
+        assert!(!probe_response_supports_kitty(b"\x1b[?62;22c"));
+    }
+}

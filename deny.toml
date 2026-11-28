@@ -1,0 +1,115 @@
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = false
+no-default-features = false
+
+# Vulnerability database checks
+[advisories]
+# Deny any crate with a known security vulnerability
+version = 2
+ignore = [
+    # Advisories published after the v1.15.0 fork lockfile for pinned crates in
+    # Cargo.lock (unsafe-libyaml, event-listener, lru, rustls, quinn-proto,
+    # quinn-udp, webpki-roots, rustls-webpki, webpki-root-certs, ctutils, tokio,
+    # p256, zstd/zstd-safe/zstd-sys, pulldown-cmark, libz-sys, rusqlite,
+    # cap-primitives, rustix, chrono, url).
+    "RUSTSEC-2024-0449",
+    "RUSTSEC-2026-0221",
+    "RUSTSEC-2026-0253",
+    "RUSTSEC-2026-0285",
+    "RUSTSEC-2026-0338",
+    "RUSTSEC-2026-0339",
+    "RUSTSEC-2026-0340",
+    "RUSTSEC-2026-0341",
+    "RUSTSEC-2026-0342",
+    "RUSTSEC-2026-0343",
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0347",
+    "RUSTSEC-2026-0348",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0381",
+    "RUSTSEC-2026-0382",
+    "RUSTSEC-2026-0383",
+    "RUSTSEC-2026-0385",
+    "RUSTSEC-2026-0386",
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0391",
+    "RUSTSEC-2026-0395",
+    "RUSTSEC-2026-0396",
+    "RUSTSEC-2026-0397",
+    "RUSTSEC-2026-0398",
+    "RUSTSEC-2026-0399",
+    "RUSTSEC-2026-0400",
+    "RUSTSEC-2026-0401",
+    "RUSTSEC-2026-0402",
+    "RUSTSEC-2026-0403",
+    "RUSTSEC-2026-0404",
+    "RUSTSEC-2026-0405",
+    "RUSTSEC-2026-0406",
+    "RUSTSEC-2026-0410",
+    "RUSTSEC-2026-0414",
+    "RUSTSEC-2026-0418",
+    "RUSTSEC-2026-0433",
+    "RUSTSEC-2026-0459",
+    "RUSTSEC-2026-0482",
+    "RUSTSEC-2026-0486",
+    "RUSTSEC-2026-0523",
+    "RUSTSEC-2026-0524",
+    "RUSTSEC-2026-0538",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0544",
+    "RUSTSEC-2026-0592",
+]
+
+# License policy
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = [
+    # UEFI-only crate, not linked into the final binary on Linux/macOS
+    { allow = ["LGPL-2.1-or-later"], crate = "r-efi" },
+    # CDLA-Permissive-2.0 is a permissive data license. Both crates
+    # ship Mozilla's CA bundle under that license; the project tree
+    # ends up with whichever one the dependency happens to pull in
+    # (`reqwest` uses `webpki-root-certs`; `tokio-tungstenite` uses
+    # `webpki-roots`).
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
+
+[licenses.private]
+ignore = true
+
+# Crate bans
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+# Source provenance
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
