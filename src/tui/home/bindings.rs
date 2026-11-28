@@ -21,6 +21,9 @@
 //! `Ctrl+D`=diff (strict). `p`=projects / `Shift+P`=profiles likewise become
 //! `Shift+P`=projects / `Ctrl+P`=profiles.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{OnceLock, RwLock};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::ViewMode;
@@ -219,11 +222,125 @@ fn context_holds(context: Context, ctx: &Ctx) -> bool {
     }
 }
 
-/// Resolve a key event to an action, honoring strict mode and context guards.
+/// Process-wide user keybinding overrides populated from `Config.keybindings`
+/// (e.g. `keys = { media_preview = "Ctrl+M" }` in `init.lua` or `[keybindings]`
+/// in `config.toml`).
+static KEYBINDING_OVERRIDES: OnceLock<RwLock<HashMap<ActionId, Chord>>> = OnceLock::new();
+
+fn keybinding_overrides() -> &'static RwLock<HashMap<ActionId, Chord>> {
+    KEYBINDING_OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Replace the active user keybinding override table from config.
+/// Unknown action names or unparseable chord strings log a warning and are
+/// skipped so a typo in `init.lua` never breaks dispatch.
+pub fn set_keybinding_overrides(overrides: &BTreeMap<String, String>) {
+    let mut parsed = HashMap::new();
+    for (name, chord_str) in overrides {
+        let Some(action) = action_id_from_name(name) else {
+            tracing::warn!(
+                target: "tui.bindings",
+                action = %name,
+                "Ignoring unknown keybinding override action"
+            );
+            continue;
+        };
+        let Some(chord) = parse_chord(chord_str) else {
+            tracing::warn!(
+                target: "tui.bindings",
+                action = %name,
+                chord = %chord_str,
+                "Ignoring invalid keybinding override chord"
+            );
+            continue;
+        };
+        parsed.insert(action, chord);
+    }
+    let mut guard = keybinding_overrides()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = parsed;
+}
+
+/// Map a user-facing action name (snake_case or kebab-case, e.g.
+/// `"media_preview"`, `"media-preview"`, `"new_session"`, `"diff"`) to its
+/// [`ActionId`].
+pub fn action_id_from_name(name: &str) -> Option<ActionId> {
+    let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "quit" => Some(ActionId::Quit),
+        "help" => Some(ActionId::Help),
+        "tool_picker" => Some(ActionId::ToolPicker),
+        "search" | "search_start" => Some(ActionId::SearchStart),
+        "search_next" => Some(ActionId::SearchNext),
+        "new_session" => Some(ActionId::NewSession),
+        "new_from_selection" => Some(ActionId::NewFromSelection),
+        "new_from_project" => Some(ActionId::NewFromProject),
+        "attach_terminal" => Some(ActionId::AttachTerminal),
+        "toggle_view" => Some(ActionId::ToggleView),
+        "send_message" => Some(ActionId::SendMessage),
+        "session_memory" => Some(ActionId::SessionMemory),
+        "fleet_ops" => Some(ActionId::FleetOps),
+        "agent_dialogue" => Some(ActionId::AgentDialogue),
+        "respond_to_permission" => Some(ActionId::RespondToPermission),
+        "stop" => Some(ActionId::Stop),
+        "delete" => Some(ActionId::Delete),
+        "rename" => Some(ActionId::Rename),
+        "set_worktree_name" => Some(ActionId::SetWorktreeName),
+        "add_project" => Some(ActionId::AddProject),
+        "diff" => Some(ActionId::Diff),
+        "media_preview" => Some(ActionId::MediaPreview),
+        "serve" => Some(ActionId::Serve),
+        "settings" => Some(ActionId::Settings),
+        "profiles" => Some(ActionId::Profiles),
+        "projects" => Some(ActionId::Projects),
+        "restart" => Some(ActionId::Restart),
+        "update" => Some(ActionId::Update),
+        "archive" | "toggle_archive" => Some(ActionId::ToggleArchive),
+        "buffer" | "toggle_buffer" => Some(ActionId::ToggleBuffer),
+        "favorite" | "toggle_favorite" => Some(ActionId::ToggleFavorite),
+        "snooze" | "toggle_snooze" => Some(ActionId::ToggleSnooze),
+        "toggle_unread" | "unread" => Some(ActionId::ToggleUnread),
+        "toggle_container" => Some(ActionId::ToggleContainer),
+        "toggle_preview_info" => Some(ActionId::TogglePreviewInfo),
+        "toggle_diagnostics" => Some(ActionId::ToggleDiagnostics),
+        "open_system_health" | "system_health" => Some(ActionId::OpenSystemHealth),
+        "pick_sort" | "sort_picker" | "sort" => Some(ActionId::SortPicker),
+        "pick_group_by" | "group_by" => Some(ActionId::GroupBy),
+        "next_waiting" => Some(ActionId::NextWaiting),
+        "plugins" => Some(ActionId::Plugins),
+        "skills" => Some(ActionId::Skills),
+        "toggle_project_pin" => Some(ActionId::ToggleProjectPin),
+        "tips" => Some(ActionId::Tips),
+        "fork" => Some(ActionId::Fork),
+        "auto_name" => Some(ActionId::AutoName),
+        _ => None,
+    }
+}
+
+/// Resolve a key event to an action, honoring user keybinding overrides,
+/// strict mode, and context guards.
 /// Returns the first matching binding in table order; context-guarded entries
 /// are listed before the unguarded entries that share their chord.
 pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
+    let overrides = keybinding_overrides()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !overrides.is_empty() {
+        // Check overridden bindings first in table order so context guards and
+        // user customizations take priority over default bindings.
+        for b in BINDINGS {
+            if let Some(custom) = overrides.get(&b.id) {
+                if context_holds(b.context, ctx) && chord_matches(custom, key) {
+                    return Some(b.id);
+                }
+            }
+        }
+    }
     for b in BINDINGS {
+        if overrides.contains_key(&b.id) {
+            continue;
+        }
         let chords = if strict { b.strict } else { b.non_strict };
         if context_holds(b.context, ctx) && chords.iter().any(|c| chord_matches(c, key)) {
             return Some(b.id);
@@ -369,6 +486,14 @@ pub fn core_shadows(chord: &Chord) -> bool {
 /// `"D"`, `"Ctrl+D"`, `"F5"`. Returns `""` if the action has no binding in the
 /// requested mode (e.g. `NextWaiting` in strict).
 pub fn label(id: ActionId, strict: bool) -> String {
+    if let Some(custom) = keybinding_overrides()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .copied()
+    {
+        return format_chord(&custom);
+    }
     let Some(b) = BINDINGS.iter().find(|b| b.id == id) else {
         return String::new();
     };
@@ -1586,6 +1711,30 @@ mod tests {
         assert_eq!(label(ActionId::SessionMemory, true), "Y");
         // NextWaiting has no strict binding.
         assert_eq!(label(ActionId::NextWaiting, true), "");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn custom_keybinding_overrides_rebind_actions_and_labels() {
+        let c = ctx();
+        let mut overrides = BTreeMap::new();
+        overrides.insert("media_preview".to_string(), "Ctrl+M".to_string());
+        overrides.insert("diff".to_string(), "Ctrl+J".to_string());
+        set_keybinding_overrides(&overrides);
+
+        assert_eq!(
+            resolve(&ctrl_key('m'), false, &c),
+            Some(ActionId::MediaPreview)
+        );
+        assert_eq!(resolve(&ctrl_key('j'), false, &c), Some(ActionId::Diff));
+        // Old default chord for Diff ('D') no longer fires Diff while overridden.
+        assert_ne!(resolve(&key('D'), false, &c), Some(ActionId::Diff));
+        assert_eq!(label(ActionId::MediaPreview, false), "Ctrl+M");
+        assert_eq!(label(ActionId::Diff, false), "Ctrl+J");
+
+        // Clean up global override state for subsequent tests.
+        set_keybinding_overrides(&BTreeMap::new());
+        assert_eq!(resolve(&key('D'), false, &c), Some(ActionId::Diff));
     }
 
     /// The `?` overlay renders one row per help-listed binding and never

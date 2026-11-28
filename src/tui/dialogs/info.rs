@@ -62,7 +62,7 @@ impl InfoDialog {
     /// sidebar's right border, which makes the modal visually blend into
     /// the layout. 96 shifts the coincidence point off the common
     /// laptop-fullscreen width and gives long path lines (e.g.
-    /// `~/.config/agent-of-empires-dev`) more breathing room.
+    /// `~/.config/gato-dev`) more breathing room.
     pub fn sized_to_fit(title: &str, message: &str) -> Self {
         const WIDTH: u16 = 96;
         const MAX_HEIGHT: u16 = 35;

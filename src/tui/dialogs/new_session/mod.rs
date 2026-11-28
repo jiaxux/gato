@@ -60,7 +60,7 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
     },
     FieldHelp {
         name: "Structured",
-        description: "Render as a structured (ACP) transcript; runs under aoe serve",
+        description: "Render as a structured (ACP) transcript; runs under gato serve",
     },
     FieldHelp {
         name: "YOLO Mode",
@@ -1797,7 +1797,7 @@ impl NewSessionDialog {
             .collect();
         if self.available_projects.is_empty() {
             self.error_message = Some(
-                "No registered projects available. Add one with `aoe project add <path>`.".into(),
+                "No registered projects available. Add one with `gato project add <path>`.".into(),
             );
         } else {
             let labels: Vec<String> = self

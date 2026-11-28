@@ -7,10 +7,10 @@ version = "1.15.0"
 edition = "2021"
 rust-version = "1.85"
 default-run = "gato"
-authors = ["Gato & Agent of Empires Contributors"]
+authors = ["Gato Contributors"]
 description = "Gato — Terminal command center for parallel AI coding agents"
 license = "MIT"
-repository = "https://github.com/jiaxux/agents-of-empire"
+repository = "https://github.com/jiaxux/gato"
 keywords = ["tmux", "tui", "ai", "claude", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -51,6 +51,9 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 toml = "1.1"
 toml_edit = "0.25"
+
+# Embedded Lua 5.4 configuration (~/.gato/init.lua)
+mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }
 
 # File watching
 notify = "8.2"
@@ -317,7 +320,3 @@ required-features = ["e2e-tests"]
 [[bin]]
 name = "gato"
 path = "src/main.rs"
-
-[[bin]]
-name = "aoe"
-path = "src/bin/aoe.rs"

@@ -274,7 +274,7 @@ impl NewSessionDialog {
             ];
             if self.structured_enabled {
                 spans.push(Span::styled(
-                    "  (runs under aoe serve)",
+                    "  (runs under gato serve)",
                     Style::default().fg(theme.dimmed),
                 ));
             }

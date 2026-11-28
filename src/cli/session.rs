@@ -880,10 +880,10 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
 fn bail_if_acp(inst: &crate::session::Instance, verb: &str) -> Result<()> {
     if inst.is_structured() {
         bail!(
-            "structured view sessions are managed by `aoe serve`; \
-             cannot `aoe session {verb}` from the CLI.\n\
+            "structured view sessions are managed by `gato serve`; \
+             cannot `gato session {verb}` from the CLI.\n\
              The ACP worker is auto-spawned within ~2s of an structured-view session \
-             while serve is running, or on next `aoe serve` startup.\n\
+             while serve is running, or on next `gato serve` startup.\n\
              To control an structured-view session, use the web dashboard or the REST API."
         );
     }
@@ -1090,7 +1090,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
             println!("Note: --launch is ignored for structured imports.");
         }
         println!(
-            "Structured sessions replay their transcript on the next `aoe serve` \
+            "Structured sessions replay their transcript on the next `gato serve` \
              (auto-spawned within ~2s while serve is running)."
         );
         return Ok(());
@@ -1099,7 +1099,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     if args.launch {
         launch_imported(profile, &created_ids)?;
     } else if !created_ids.is_empty() {
-        println!("Start them with `aoe session start <id>` (or launch on import with --launch).");
+        println!("Start them with `gato session start <id>` (or launch on import with --launch).");
     }
     Ok(())
 }
@@ -1540,7 +1540,7 @@ async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
 
     if !tmux_session.exists() {
         bail!(
-            "Session is not running. Start it first with: aoe session start {}",
+            "Session is not running. Start it first with: gato session start {}",
             args.identifier
         );
     }
@@ -1565,9 +1565,7 @@ async fn show_session(profile: &str, args: ShowArgs) -> Result<()> {
             instances
                 .iter()
                 .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Current tmux session is not an Agent of Empires session")
-                })?
+                .ok_or_else(|| anyhow::anyhow!("Current tmux session is not a Gato session"))?
                 .clone()
         } else {
             bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
@@ -1631,9 +1629,7 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
             instances
                 .iter()
                 .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Current tmux session is not an Agent of Empires session")
-                })?
+                .ok_or_else(|| anyhow::anyhow!("Current tmux session is not a Gato session"))?
         } else {
             bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
         }
@@ -1732,9 +1728,7 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
                 .iter()
                 .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
                 .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Current tmux session is not an Agent of Empires session")
-                })?
+                .ok_or_else(|| anyhow::anyhow!("Current tmux session is not a Gato session"))?
         } else {
             bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
         }
@@ -1917,7 +1911,7 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     } else if args.rename_branch {
-        bail!("--rename-branch only applies to a tied aoe-managed worktree session (session.tie_workdir_to_name)");
+        bail!("--rename-branch only applies to a tied Gato-managed worktree session (session.tie_workdir_to_name)");
     }
 
     // Persist before rekeying the live tmux session. Re-resolve by id under
@@ -2505,9 +2499,7 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
             instances
                 .iter()
                 .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Current tmux session is not an Agent of Empires session")
-                })?
+                .ok_or_else(|| anyhow::anyhow!("Current tmux session is not a Gato session"))?
         } else {
             bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
         }
@@ -2534,7 +2526,7 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
             .session
             .tie_workdir_to_name,
     ) {
-        bail!("Renaming is unified while session.tie_workdir_to_name is on; use 'aoe session rename --title <name>' instead, and the worktree directory follows. Disable the setting to edit the directory independently.");
+        bail!("Renaming is unified while session.tie_workdir_to_name is on; use 'gato session rename --title <name>' instead, and the worktree directory follows. Disable the setting to edit the directory independently.");
     }
     let duplicate_path = crate::session::worktree_edit::target_worktree_path(
         std::path::Path::new(&current_path),
@@ -2671,7 +2663,7 @@ async fn current_session(args: CurrentArgs) -> Result<()> {
         }
     }
 
-    bail!("Current tmux session is not an Agent of Empires session")
+    bail!("Current tmux session is not a Gato session")
 }
 
 async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
@@ -2818,7 +2810,7 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
         "  Branch:   {} ({})",
         outcome.repo.branch,
         if outcome.repo.branch_preexisting {
-            "existing, aoe will not delete it"
+            "existing, gato will not delete it"
         } else {
             "created"
         }

@@ -203,7 +203,7 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
             storage.profile()
         );
         println!(
-            "  Restore with `aoe session restore {removed_id}`, or delete permanently with `aoe rm --purge {removed_id}`."
+            "  Restore with `gato session restore {removed_id}`, or delete permanently with `gato rm --purge {removed_id}`."
         );
         return Ok(());
     }

@@ -215,11 +215,11 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     if (!args.extra_repos.is_empty() || !args.projects.is_empty())
         && explicit_worktree_branch(&args).is_none()
     {
-        bail!("--repo/--project requires --worktree to specify a branch\nTip: aoe add /path --project repoB -w branch-name");
+        bail!("--repo/--project requires --worktree to specify a branch\nTip: gato add /path --project repoB -w branch-name");
     }
 
     if !args.repo_bases.is_empty() && explicit_worktree_branch(&args).is_none() {
-        bail!("--repo-base requires --worktree to specify a branch\nTip: aoe add /path --project repoB -w branch-name --repo-base repoB=develop");
+        bail!("--repo-base requires --worktree to specify a branch\nTip: gato add /path --project repoB -w branch-name --repo-base repoB=develop");
     }
 
     let resolved_project_paths: Vec<PathBuf> = if args.projects.is_empty() {
@@ -565,7 +565,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
 
                 if worktree_path.exists() {
                     bail!(
-                        "Worktree already exists at {}\nTip: Use 'aoe add {}' to add the existing worktree",
+                        "Worktree already exists at {}\nTip: Use 'gato add {}' to add the existing worktree",
                         worktree_path.display(),
                         worktree_path.display()
                     );
@@ -776,7 +776,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
             bail!(
                 "agent `{agent_name}` is not ACP-capable: it has no registry entry and no \
                  `[session.agent_acp_cmd]` command.\n\
-                 Run `aoe acp doctor` to see configured agents, or omit --agent for a \
+                 Run `gato acp doctor` to see configured agents, or omit --agent for a \
                  terminal-view session."
             );
         }
@@ -784,7 +784,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         if args.structured_view && !acp_capable {
             bail!(
                 "tool `{}` is not ACP-capable, so --structured-view has no effect.\n\
-                 Run `aoe acp doctor` to see configured agents, or drop --structured-view \
+                 Run `gato acp doctor` to see configured agents, or drop --structured-view \
                  for a terminal-view session.",
                 instance.tool
             );
@@ -864,7 +864,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                     bail!(
                         "ACP adapter `{}` is not installed or not on $PATH.\n\
                          Install: {}\n\
-                         Or run: aoe acp doctor --fix\n\
+                         Or run: gato acp doctor --fix\n\
                          Or use the bundled fallback: rerun with `--agent aoe-agent`\n\
                          Or use the terminal view: drop --agent / --structured-view.",
                         spec.command,
@@ -873,7 +873,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                 }
                 eprintln!(
                     "warning: ACP adapter `{}` is not installed; this session will use the \
-                     terminal view. Install it ({}) or run `aoe acp doctor --fix`, then \
+                     terminal view. Install it ({}) or run `gato acp doctor --fix`, then \
                      switch the session to the structured view.",
                     spec.command, hint
                 );
@@ -932,7 +932,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                 bail!(
                     "Container runtime is not installed or not accessible.\n\
                      Install a supported runtime to use sandbox mode.\n\
-                     Tip: Use 'aoe add' without --sandbox to run directly on host"
+                     Tip: Use 'gato add' without --sandbox to run directly on host"
                 );
             }
         } else {
@@ -1235,13 +1235,13 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         // bail), so route the user to the dashboard instead.
         println!();
         println!("Next steps:");
-        println!("  aoe serve                   # Start the dashboard (worker auto-spawns)");
+        println!("  gato serve                  # Start the dashboard (worker auto-spawns)");
         println!("  Open the printed URL and select '{}'.", final_title);
         if args.launch {
             println!();
             println!(
                 "(--launch is a no-op for structured view sessions; \
-                 lifecycle is managed by `aoe serve`.)"
+                 lifecycle is managed by `gato serve`.)"
             );
         }
     } else if args.launch {
@@ -1282,7 +1282,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                     // to an error.
                     println!(
                         "(no controlling terminal; session started without attaching. \
-                         Use `aoe -p {} session attach {}` to view it.)",
+                         Use `gato -p {} session attach {}` to view it.)",
                         shell_words::quote(storage.profile()),
                         shell_words::quote(&instance.id)
                     );
@@ -1315,7 +1315,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                     );
                 }
                 eprintln!(
-                    "Warning: launch failed: {}. Retry with: aoe session start {}",
+                    "Warning: launch failed: {}. Retry with: gato session start {}",
                     e, final_title
                 );
                 return Err(e);
@@ -1325,10 +1325,10 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         println!();
         println!("Next steps:");
         println!(
-            "  aoe session start {}   # Start the session",
+            "  gato session start {}   # Start the session",
             shell_words::quote(&final_title)
         );
-        println!("  aoe                         # Open TUI and press Enter to attach");
+        println!("  gato                        # Open TUI and press Enter to attach");
     }
 
     Ok(())
@@ -1477,7 +1477,7 @@ fn resolve_tool_for_add(args: &AddArgs, config: &crate::session::Config) -> Resu
                 if !crate::tmux::is_binary_on_path(&bin) {
                     bail!(
                         "'{}' (from session.agent_command_override) is not installed or not on $PATH.\n\
-                         See all supported agents: aoe agents",
+                         See all supported agents: gato agents",
                         bin
                     );
                 }
@@ -1488,7 +1488,7 @@ fn resolve_tool_for_add(args: &AddArgs, config: &crate::session::Config) -> Resu
                         bail!(
                             "'{}' is not installed or not on $PATH.\n\
                              Install with: {}\n\
-                             See all supported agents: aoe agents",
+                             See all supported agents: gato agents",
                             agent_def.binary,
                             agent_def.install_hint
                         );
@@ -1601,7 +1601,7 @@ fn resolve_named_tool(tool: &str, config: &crate::session::Config) -> Result<Nam
                 bail!(
                     "'{}' is not installed or not on $PATH.\n\
                      Install with: {}\n\
-                     See all supported agents: aoe agents",
+                     See all supported agents: gato agents",
                     agent_def.binary,
                     agent_def.install_hint
                 );

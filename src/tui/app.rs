@@ -156,6 +156,7 @@ pub struct App {
     /// settings) from clearing the screen when the theme is unchanged.
     theme_name: String,
     theme_palette_mode: bool,
+    theme_color_overrides: std::collections::BTreeMap<String, String>,
     needs_redraw: bool,
     update_info: Option<UpdateInfo>,
     update_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<UpdateInfo>>>,
@@ -517,7 +518,12 @@ impl App {
         // (see config::resolve_theme_name). Empty maps to the `default` builtin.
         let theme_name = config.effective_theme_name();
         let palette_mode = config.theme_palette_mode();
-        let theme = crate::tui::styles::load_theme_with_mode(&theme_name, palette_mode);
+        let theme_color_overrides = config.theme.colors.clone();
+        let theme = crate::tui::styles::load_theme_with_mode_and_overrides(
+            &theme_name,
+            palette_mode,
+            &theme_color_overrides,
+        );
         let current_version = env!("CARGO_PKG_VERSION").to_string();
 
         if no_agents {
@@ -570,6 +576,7 @@ impl App {
             theme,
             theme_name,
             theme_palette_mode: palette_mode,
+            theme_color_overrides,
             needs_redraw: true,
             update_info: None,
             update_rx: None,
@@ -849,20 +856,27 @@ impl App {
         // global config: theme (and its color_mode) is a global preference,
         // not profile-merged.
         let palette_mode = crate::session::config::resolve_theme_palette_mode();
+        let color_overrides = crate::session::config::resolve_theme_colors();
         // No-op when the theme is already applied. The config watcher
-        // re-dispatches the theme on every `config.toml` save, so without
-        // this a list-resize / `i` / collapse-persistence / settings save
-        // would force a full-screen `clear_terminal` and flicker even though
-        // nothing visual changed.
+        // re-dispatches the theme on every `config.toml` / `init.lua` save, so
+        // without this a list-resize / `i` / collapse-persistence / settings
+        // save would force a full-screen `clear_terminal` and flicker even
+        // though nothing visual changed.
         if !theme_apply_needed(
             (&self.theme_name, self.theme_palette_mode),
             (name, palette_mode),
-        ) {
+        ) && self.theme_color_overrides == color_overrides
+        {
             return;
         }
-        self.theme = crate::tui::styles::load_theme_with_mode(name, palette_mode);
+        self.theme = crate::tui::styles::load_theme_with_mode_and_overrides(
+            name,
+            palette_mode,
+            &color_overrides,
+        );
         self.theme_name = name.to_string();
         self.theme_palette_mode = palette_mode;
+        self.theme_color_overrides = color_overrides;
         self.needs_redraw = true;
     }
 

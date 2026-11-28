@@ -254,7 +254,7 @@ impl ServeDaemon {
     /// useful diagnostic. The whole file is `#![cfg(feature = "serve")]`,
     /// so the binary always has the feature enabled at this point.
     fn spawn() -> Self {
-        let aoe = env!("CARGO_BIN_EXE_aoe");
+        let aoe = env!("CARGO_BIN_EXE_gato");
         let home = tempfile::tempdir().expect("home tempdir");
         let port = pick_free_port();
 

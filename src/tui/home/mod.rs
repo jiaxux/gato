@@ -1865,10 +1865,13 @@ impl ConfigWatchState {
                 Ok(app_dir) => {
                     let canonical_dir =
                         std::fs::canonicalize(&app_dir).unwrap_or_else(|_| app_dir.clone());
-                    let target = app_dir.join("config.toml");
+                    let targets = vec![
+                        app_dir.join("config.toml"),
+                        app_dir.join(crate::session::lua_config::LUA_CONFIG_FILENAME),
+                    ];
                     let spec = WatchSpec {
                         dir: app_dir,
-                        matcher: FileMatcher::Exact(target),
+                        matcher: FileMatcher::AnyOf(targets),
                         debounce: Some(Duration::from_millis(100)),
                     };
                     match file_watch.subscribe_channel(spec, 4) {
@@ -2703,6 +2706,9 @@ impl HomeView {
             pending_watcher_theme: None,
         };
 
+        if let Some(cfg) = user_config.as_ref() {
+            bindings::set_keybinding_overrides(&cfg.keybindings);
+        }
         view.tool_hotkey_cache = input::build_tool_hotkey_cache(&view.tool_configs);
         let hotkey_warnings = input::validate_tool_hotkeys(&view.tool_configs);
         if !hotkey_warnings.is_empty() && view.info_dialog.is_none() {
@@ -10681,6 +10687,7 @@ impl HomeView {
         crate::session::set_favorites_first(config.session.favorites_first);
         self.tips_unseen = tips_unseen_count(&config);
         self.tool_configs = config.tools;
+        bindings::set_keybinding_overrides(&config.keybindings);
         self.tool_hotkey_cache = input::build_tool_hotkey_cache(&self.tool_configs);
         let hotkey_warnings = input::validate_tool_hotkeys(&self.tool_configs);
         if matches!(origin, ConfigRefreshOrigin::Interactive)

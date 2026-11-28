@@ -15,7 +15,7 @@ pub struct KillallArgs {
     #[arg(long, default_value_t = 5)]
     pub timeout_secs: u64,
 
-    /// Leave the `aoe serve` daemon running; stop only workers and tmux
+    /// Leave the `gato serve` daemon running; stop only workers and tmux
     /// sessions.
     #[cfg(feature = "serve")]
     #[arg(long)]
@@ -38,11 +38,11 @@ pub async fn run(args: KillallArgs) -> Result<()> {
     if !args.keep_daemon {
         if crate::cli::serve::daemon_pid().is_some() {
             match crate::cli::serve::stop_daemon().await {
-                Ok(()) => println!("Stopped aoe serve daemon."),
+                Ok(()) => println!("Stopped gato serve daemon."),
                 Err(e) => errors.push(format!("daemon: {e}")),
             }
         } else {
-            println!("No aoe serve daemon running.");
+            println!("No gato serve daemon running.");
         }
     }
 
@@ -73,10 +73,10 @@ pub async fn run(args: KillallArgs) -> Result<()> {
 /// them at the right verb and exit non-zero. Never triggers a teardown itself.
 pub fn stop_trap() -> Result<()> {
     anyhow::bail!(
-        "`aoe stop` is not a command. Did you mean:\n  \
-         aoe session stop <id>   stop one session\n  \
-         aoe acp stop [--all]    stop agent workers\n  \
-         aoe serve --stop        stop the web daemon\n  \
-         aoe killall             force-stop everything"
+        "`gato stop` is not a command. Did you mean:\n  \
+         gato session stop <id>   stop one session\n  \
+         gato acp stop [--all]    stop agent workers\n  \
+         gato serve --stop        stop the web daemon\n  \
+         gato killall             force-stop everything"
     )
 }

@@ -425,6 +425,85 @@ impl Theme {
             *field = color_to_palette(*field);
         }
     }
+
+    /// Apply per-token hex color overrides (e.g. from `init.lua`'s
+    /// `theme = { name = "kanagawa-wave", colors = { accent = "#E6C384" } }`
+    /// or `[theme.colors]` in `config.toml`). Invalid hex strings or unknown
+    /// token names log a warning and are skipped without panicking.
+    pub fn apply_color_overrides(
+        &mut self,
+        overrides: &std::collections::BTreeMap<String, String>,
+    ) {
+        if overrides.is_empty() {
+            return;
+        }
+        let mut unread_overridden = false;
+        let mut accent_overridden = false;
+        let original_unread = self.unread;
+        let original_accent = self.accent;
+
+        for (key, hex) in overrides {
+            let color = match hex_color::parse_hex_color(hex) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "tui.styles",
+                        token = %key,
+                        value = %hex,
+                        "Ignoring invalid theme color override: {e}"
+                    );
+                    continue;
+                }
+            };
+            match key.as_str() {
+                "background" => self.background = color,
+                "border" => self.border = color,
+                "terminal_border" => self.terminal_border = color,
+                "selection" => self.selection = color,
+                "session_selection" => self.session_selection = color,
+                "title" => self.title = color,
+                "text" => self.text = color,
+                "dimmed" => self.dimmed = color,
+                "hint" => self.hint = color,
+                "running" => self.running = color,
+                "waiting" => self.waiting = color,
+                "fresh_idle" => self.fresh_idle = color,
+                "idle" => self.idle = color,
+                "unread" => {
+                    self.unread = color;
+                    unread_overridden = true;
+                }
+                "error" => self.error = color,
+                "terminal_active" => self.terminal_active = color,
+                "group" => self.group = color,
+                "search" => self.search = color,
+                "accent" => {
+                    self.accent = color;
+                    accent_overridden = true;
+                }
+                "diff_add" => self.diff_add = color,
+                "diff_delete" => self.diff_delete = color,
+                "diff_modified" => self.diff_modified = color,
+                "diff_header" => self.diff_header = color,
+                "help_key" => self.help_key = color,
+                "branch" => self.branch = color,
+                "sandbox" => self.sandbox = color,
+                other => {
+                    tracing::warn!(
+                        target: "tui.styles",
+                        token = %other,
+                        "Ignoring unknown theme color override token"
+                    );
+                }
+            }
+        }
+
+        // Preserve the invariant that themes whose `unread` tracked `accent`
+        // stay harmonious when only `accent` is customized.
+        if accent_overridden && !unread_overridden && original_unread == original_accent {
+            self.unread = self.accent;
+        }
+    }
 }
 
 /// Serde helper for Color as hex string (#rrggbb)
@@ -654,5 +733,22 @@ mod tests {
         let light = load_theme("catppuccin-latte");
         assert_ne!(light.sidebar_bg(), light.background);
         assert_ne!(light.keycap_bg(), light.selection);
+    }
+
+    #[test]
+    fn apply_color_overrides_updates_named_tokens_and_ignores_invalid() {
+        let mut theme = load_theme("kanagawa-wave");
+        let original_title = theme.title;
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("accent".to_string(), "#e6c384".to_string());
+        overrides.insert("background".to_string(), "#16161d".to_string());
+        overrides.insert("title".to_string(), "not-a-color".to_string());
+        overrides.insert("nonexistent_token".to_string(), "#ffffff".to_string());
+
+        theme.apply_color_overrides(&overrides);
+        assert_eq!(theme.accent, Color::Rgb(0xe6, 0xc3, 0x84));
+        assert_eq!(theme.background, Color::Rgb(0x16, 0x16, 0x1d));
+        // Invalid hex leaves existing color intact.
+        assert_eq!(theme.title, original_title);
     }
 }

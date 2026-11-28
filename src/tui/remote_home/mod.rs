@@ -28,7 +28,9 @@ use serde::Deserialize;
 use crate::acp::client::discovery::DaemonEndpoint;
 use crate::acp::client::HttpClient;
 use crate::plugin::ui_state::UiSnapshot;
-use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
+use crate::session::config::{
+    resolve_theme_colors, resolve_theme_name, resolve_theme_palette_mode,
+};
 use crate::tui::styles::Theme;
 
 /// Subset of `/api/sessions`'s `SessionResponse` we need. `serde` skips
@@ -125,7 +127,12 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
     let mut event_stream = EventStream::new();
     let theme_name = resolve_theme_name();
     let palette_mode = resolve_theme_palette_mode();
-    let theme = crate::tui::styles::load_theme_with_mode(&theme_name, palette_mode);
+    let color_overrides = resolve_theme_colors();
+    let theme = crate::tui::styles::load_theme_with_mode_and_overrides(
+        &theme_name,
+        palette_mode,
+        &color_overrides,
+    );
 
     let result = run(&mut terminal, &mut event_stream, &theme, endpoint).await;
 

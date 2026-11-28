@@ -34,7 +34,7 @@ struct FoundItem {
 #[tracing::instrument(target = "cli.session", skip_all)]
 pub async fn run(args: UninstallArgs) -> Result<()> {
     println!("╔════════════════════════════════════════╗");
-    println!("║     Agent of Empires Uninstaller       ║");
+    println!("║            Gato Uninstaller            ║");
     println!("╚════════════════════════════════════════╝");
     println!();
 
@@ -50,40 +50,22 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     // alongside the XDG path, so either layout is cleaned up.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let data_dirs = {
-        let mut dirs = vec![home_dir.join(".agent-of-empires")];
+        let mut dirs = vec![home_dir.join(".gato")];
         if let Ok(base) = crate::session::xdg_config_base() {
-            dirs.push(base.join("agent-of-empires"));
+            dirs.push(base.join("gato"));
         }
         dirs
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let data_dirs = vec![home_dir.join(".agent-of-empires")];
+    let data_dirs = vec![home_dir.join(".gato")];
 
     let mut found_items: Vec<FoundItem> = Vec::new();
 
-    // Check for Homebrew installation (formula is named "aoe")
-    let homebrew_installed = Command::new("brew")
-        .args(["list", "aoe"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-
-    if homebrew_installed {
-        found_items.push(FoundItem {
-            item_type: "homebrew".to_string(),
-            path: PathBuf::new(),
-        });
-        println!("Found: Homebrew installation");
-    }
-
-    // Check common binary locations for both "aoe" and "agent-of-empires"
+    // Check common binary locations for "gato"
     let mut binary_locations = vec![
-        home_dir.join(".local/bin/aoe"),
-        PathBuf::from("/usr/local/bin/aoe"),
-        home_dir.join("bin/aoe"),
-        home_dir.join(".local/bin/agent-of-empires"),
-        PathBuf::from("/usr/local/bin/agent-of-empires"),
-        home_dir.join("bin/agent-of-empires"),
+        home_dir.join(".local/bin/gato"),
+        PathBuf::from("/usr/local/bin/gato"),
+        home_dir.join("bin/gato"),
     ];
 
     // Also check the currently running binary's location
@@ -152,7 +134,7 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     println!();
 
     if found_items.is_empty() {
-        println!("Agent of Empires does not appear to be installed.");
+        println!("Gato does not appear to be installed.");
         return Ok(());
     }
 
@@ -287,8 +269,8 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     }
 
     println!();
-    println!("Thank you for using Agent of Empires!");
-    println!("Feedback: https://github.com/agent-of-empires/agent-of-empires/issues");
+    println!("Thank you for using Gato!");
+    println!("Feedback: https://github.com/jiaxux/gato/issues");
 
     Ok(())
 }

@@ -5,43 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::borrow::Cow;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-/// Cached host badge for the top command bar (`(is_ssh, label)`), computed at
-/// most once per process so rendering never performs per-frame syscalls or env
-/// scans.
-fn cached_host_badge() -> &'static (bool, String) {
-    static BADGE: OnceLock<(bool, String)> = OnceLock::new();
-    BADGE.get_or_init(|| {
-        let is_ssh = std::env::var_os("SSH_CONNECTION").is_some()
-            || std::env::var_os("SSH_CLIENT").is_some()
-            || std::env::var_os("SSH_TTY").is_some();
-        if !is_ssh {
-            return (false, "local".to_string());
-        }
-        let raw_host = std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty());
-        #[cfg(unix)]
-        let raw_host = raw_host.or_else(|| {
-            let mut buf = [0u8; 256];
-            let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-            if rc != 0 {
-                return None;
-            }
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-            (!s.is_empty()).then_some(s)
-        });
-        let label = match raw_host {
-            Some(host) => {
-                let short = host.split('.').next().unwrap_or(&host);
-                format!("ssh:{}", truncate_to_width(short, 14))
-            }
-            None => "ssh".to_string(),
-        };
-        (true, label)
-    })
-}
 
 use rattles::presets::prelude as spinners;
 
@@ -988,6 +952,7 @@ impl HomeView {
         // collapse handler runs ahead of `hit_diff`). The live-send banner
         // likewise replaces the footer, leaving the list empty.
         self.footer_buttons.clear();
+        self.tips_badge_rect = None;
         self.collapse_button_area = Rect::default();
         self.expand_strip_area = Rect::default();
         self.agent_icon_slots.clear();
@@ -1050,36 +1015,21 @@ impl HomeView {
             return;
         }
 
-        // Layout: optional 1-row top command bar (when terminal height >= 14) +
-        // main area + status bar + optional update bar at bottom.
-        // The update bar surfaces both persistent update-available banners
-        // (update_info) and transient toasts (update_status); we need a row
-        // for it whenever either is present, otherwise toasts fired without
-        // a pending update would never reach the screen.
-        let has_top_bar = area.height >= 14;
+        // Layout: full-height main panes + optional transient update/toast bar
+        // at bottom. The permanent 1-row status bar is intentionally omitted so
+        // the rounded dual-tone Kanagawa sidebar and preview fill 100% of the
+        // terminal height.
         let has_update_bar =
             update_info.is_some() || update_status.is_some() || image_update.is_some();
-        let mut constraints = Vec::with_capacity(4);
-        if has_top_bar {
-            constraints.push(Constraint::Length(1));
-        }
-        constraints.push(Constraint::Min(0));
-        constraints.push(Constraint::Length(1));
-        if has_update_bar {
-            constraints.push(Constraint::Length(1));
-        }
-        let main_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(constraints)
-            .split(area);
-        let mut chunk_idx = 0;
-        if has_top_bar {
-            self.render_top_command_bar(frame, main_chunks[chunk_idx], theme);
-            chunk_idx += 1;
-        }
-        let content_area = main_chunks[chunk_idx];
-        let status_bar_area = main_chunks[chunk_idx + 1];
-        let update_bar_area = has_update_bar.then(|| main_chunks[chunk_idx + 2]);
+        let (content_area, update_bar_area) = if has_update_bar {
+            let main_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0), Constraint::Length(1)])
+                .split(area);
+            (main_chunks[0], Some(main_chunks[1]))
+        } else {
+            (area, None)
+        };
 
         // The diagnostics strip docks under the session-list column (see
         // `diagnostics_dock`) so it stays narrow and the preview keeps its full
@@ -1131,7 +1081,7 @@ impl HomeView {
             // list column to dock under; the strip spans the list's width above
             // the preview.
             let list_rect = self.diagnostics_dock(frame, chunks[0], theme);
-            self.render_list(frame, list_rect, theme, PaneLayout::Stacked, !has_top_bar);
+            self.render_list(frame, list_rect, theme, PaneLayout::Stacked);
             self.render_preview(frame, chunks[1], theme, PaneLayout::Stacked);
         } else {
             // Side-by-side: cap list width so the preview pane keeps its
@@ -1156,16 +1106,9 @@ impl HomeView {
 
             // Strip docks under the list column; the preview keeps full height.
             let list_rect = self.diagnostics_dock(frame, chunks[0], theme);
-            self.render_list(
-                frame,
-                list_rect,
-                theme,
-                PaneLayout::SideBySide,
-                !has_top_bar,
-            );
+            self.render_list(frame, list_rect, theme, PaneLayout::SideBySide);
             self.render_preview(frame, chunks[1], theme, PaneLayout::SideBySide);
         }
-        self.render_status_bar(frame, status_bar_area, theme);
 
         if let Some(update_area) = update_bar_area {
             self.render_update_bar(
@@ -1331,213 +1274,6 @@ impl HomeView {
         Block::default().borders(Borders::ALL).inner(panes[1])
     }
 
-    /// Sleek 1-row full-width top command ribbon rendered above the dual-tone
-    /// workspace panes when terminal height permits: Gato crest + wordmark +
-    /// profile pill on the left, active view-mode pills in the center, and live
-    /// fleet status counts + host badge on the right.
-    fn render_top_command_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let bar_bg = theme.sidebar_bg();
-        let pill_bg = theme.pill_bg();
-
-        // Fill the entire 1-row ribbon with the deep sidebar ink surface first.
-        frame.render_widget(Block::default().style(Style::default().bg(bar_bg)), area);
-
-        // --- Left: Kitty Gato crest + tracked `g a t o` wordmark + profile pill ---
-        let mut left_spans: Vec<Span<'static>> = Vec::with_capacity(6);
-        if self.kitty_icons_enabled && area.width >= 20 {
-            // 1-cell margin, 2-cell Kitty crest slot at `area.x + 1`, 1-cell gap.
-            left_spans.push(Span::styled("    ", Style::default().bg(bar_bg)));
-            self.agent_icon_slots
-                .push(crate::tui::agent_icons::AgentIconSlot::brand_header(
-                    area.x.saturating_add(1),
-                    area.y,
-                    true,
-                ));
-        } else {
-            left_spans.push(Span::styled(
-                " ✦ ",
-                Style::default().fg(theme.help_key).bg(bar_bg).bold(),
-            ));
-        }
-        left_spans.push(Span::styled(
-            "g a t o",
-            Style::default().fg(theme.title).bg(bar_bg).bold(),
-        ));
-        if let Some(profile) = self.active_profile_display() {
-            left_spans.push(Span::styled("  ", Style::default().bg(bar_bg)));
-            left_spans.push(Span::styled(
-                format!(" {} ", truncate_to_width(profile, 14)),
-                Style::default().fg(theme.accent).bg(pill_bg).bold(),
-            ));
-        }
-        let left_line = Line::from(left_spans);
-        let left_w = left_line.width() as u16;
-
-        // --- Right: live fleet status pills + cached host badge ---
-        let mut running = 0usize;
-        let mut waiting = 0usize;
-        let mut errors = 0usize;
-        let mut idle = 0usize;
-        for inst in self.instances() {
-            if inst.is_archived() || inst.is_trashed() {
-                continue;
-            }
-            match inst.status {
-                Status::Running => running += 1,
-                Status::Waiting => waiting += 1,
-                Status::Error => errors += 1,
-                Status::Idle | Status::Stopped | Status::Unknown => idle += 1,
-                Status::Starting | Status::Creating | Status::Deleting => {}
-            }
-        }
-        let mut right_spans: Vec<Span<'static>> = Vec::new();
-        if area.width >= 38 {
-            let mut push_count = |glyph: &'static str, count: usize, fg: Color, elevated: bool| {
-                if count == 0 {
-                    return;
-                }
-                if !right_spans.is_empty() {
-                    right_spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
-                }
-                let bg = if elevated { pill_bg } else { bar_bg };
-                let style = if elevated {
-                    Style::default().fg(fg).bg(bg).bold()
-                } else {
-                    Style::default().fg(fg).bg(bg)
-                };
-                right_spans.push(Span::styled(format!(" {glyph} {count} "), style));
-            };
-            push_count("●", running, theme.running, true);
-            push_count("◐", waiting, theme.waiting, true);
-            push_count("✕", errors, theme.error, true);
-            push_count("○", idle, theme.dimmed, false);
-        }
-        let (is_ssh, host_label) = cached_host_badge();
-        if !right_spans.is_empty() {
-            right_spans.push(Span::styled("  ", Style::default().bg(bar_bg)));
-        }
-        let host_style = if *is_ssh {
-            Style::default().fg(theme.branch).bg(pill_bg).bold()
-        } else {
-            Style::default().fg(theme.hint).bg(pill_bg)
-        };
-        right_spans.push(Span::styled(format!(" {host_label} "), host_style));
-        right_spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
-        let right_line = Line::from(right_spans);
-        let right_w = right_line.width() as u16;
-
-        // Paint left segment.
-        frame.render_widget(
-            Paragraph::new(left_line),
-            Rect {
-                x: area.x,
-                y: area.y,
-                width: left_w.min(area.width),
-                height: 1,
-            },
-        );
-
-        // Paint right segment when it clears the left brand mark cleanly.
-        let right_start = area.x.saturating_add(area.width.saturating_sub(right_w));
-        let left_end = area.x.saturating_add(left_w);
-        if right_w > 0 && right_start >= left_end.saturating_add(2) {
-            frame.render_widget(
-                Paragraph::new(right_line),
-                Rect {
-                    x: right_start,
-                    y: area.y,
-                    width: right_w,
-                    height: 1,
-                },
-            );
-        }
-
-        // --- Center: sleek view-mode pills (Chat · Terminal · Tool) ---
-        if area.width >= 60 {
-            let active_chat = matches!(self.view_mode, ViewMode::Structured);
-            let active_term = matches!(self.view_mode, ViewMode::Terminal);
-            let active_tool = match &self.view_mode {
-                ViewMode::Tool(name) => Some(name.as_str()),
-                _ => None,
-            };
-            let sep = Span::styled(" · ", Style::default().fg(theme.chrome_border()).bg(bar_bg));
-            let mut center_spans = Vec::with_capacity(7);
-            if active_chat {
-                center_spans.push(Span::styled(
-                    " ● ",
-                    Style::default()
-                        .fg(theme.accent)
-                        .bg(theme.session_selection)
-                        .bold(),
-                ));
-                center_spans.push(Span::styled(
-                    "Chat ",
-                    Style::default()
-                        .fg(theme.text)
-                        .bg(theme.session_selection)
-                        .bold(),
-                ));
-            } else {
-                center_spans.push(Span::styled(
-                    " Chat ",
-                    Style::default().fg(theme.dimmed).bg(bar_bg),
-                ));
-            }
-            center_spans.push(sep.clone());
-            if active_term {
-                center_spans.push(Span::styled(
-                    " ● Terminal ",
-                    Style::default()
-                        .fg(theme.terminal_border)
-                        .bg(pill_bg)
-                        .bold(),
-                ));
-            } else {
-                center_spans.push(Span::styled(
-                    " Terminal ",
-                    Style::default().fg(theme.dimmed).bg(bar_bg),
-                ));
-            }
-            if let Some(tool_name) = active_tool {
-                center_spans.push(sep);
-                center_spans.push(Span::styled(
-                    format!(" ● {} ", truncate_to_width(tool_name, 12)),
-                    Style::default()
-                        .fg(theme.terminal_border)
-                        .bg(pill_bg)
-                        .bold(),
-                ));
-            } else if !self.tool_configs.is_empty() {
-                center_spans.push(sep);
-                center_spans.push(Span::styled(
-                    " Tool ",
-                    Style::default().fg(theme.dimmed).bg(bar_bg),
-                ));
-            }
-            let center_line = Line::from(center_spans);
-            let center_w = center_line.width() as u16;
-            let ideal_x = area
-                .x
-                .saturating_add(area.width.saturating_sub(center_w) / 2);
-            let min_x = left_end.saturating_add(2);
-            let max_end = right_start.saturating_sub(2);
-            if ideal_x >= min_x && ideal_x.saturating_add(center_w) <= max_end {
-                frame.render_widget(
-                    Paragraph::new(center_line),
-                    Rect {
-                        x: ideal_x,
-                        y: area.y,
-                        width: center_w,
-                        height: 1,
-                    },
-                );
-            }
-        }
-    }
-
     /// Render the collapsed sidebar: a narrow bordered strip standing in
     /// for the full list. The whole strip is the click target (stored in
     /// `expand_strip_area`) and re-expands the sidebar. A `»` glyph hints
@@ -1586,14 +1322,7 @@ impl HomeView {
         );
     }
 
-    fn render_list(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        theme: &Theme,
-        layout: PaneLayout,
-        show_header_crest: bool,
-    ) {
+    fn render_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: PaneLayout) {
         self.list_area = area;
         let sidebar_bg = theme.sidebar_bg();
         let list_focused = self.live_send.is_none();
@@ -1617,26 +1346,6 @@ impl HomeView {
                 self.sort_order,
             ),
         };
-        let show_kitty_brand = show_header_crest
-            && self.kitty_icons_enabled
-            && self.view_mode == ViewMode::Structured
-            && area.width >= 14;
-        let block_title = if show_kitty_brand {
-            // Reserve 2 cells at `area.x + 2..area.x + 4` for the Kitty Gato
-            // crest (1 leading space at `area.x + 1`, 2 icon cells, then the
-            // leading space of `title` as a crisp 1-cell gap before `gato`).
-            format!("   {title}")
-        } else {
-            title
-        };
-        if show_kitty_brand {
-            self.agent_icon_slots
-                .push(crate::tui::agent_icons::AgentIconSlot::brand_header(
-                    area.x.saturating_add(2),
-                    area.y,
-                    list_focused,
-                ));
-        }
         let (border_color, title_color) = if list_focused {
             // The selected list uses one focus color for every edge of its box.
             // Session status stays in the row instead of recoloring the outline.
@@ -1666,7 +1375,7 @@ impl HomeView {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border_color))
             .style(Style::default().bg(sidebar_bg))
-            .title(block_title)
+            .title(title)
             .title_style(Style::default().fg(title_color).bold())
             .padding(Padding::horizontal(1));
         if borders.contains(Borders::BOTTOM) && !show_divider {
@@ -4567,6 +4276,7 @@ impl HomeView {
         frame.render_widget(para, target);
     }
 
+    #[allow(dead_code)]
     fn render_status_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         // Cleared each frame and only set when the badge is actually drawn, so
         // a stale rect can't make a footer click open tips when the badge is

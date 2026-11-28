@@ -30,7 +30,7 @@ interface Props {
   isOffline: boolean;
   /** When true, render a "DEV" badge (in the `status-waiting` amber)
    *  in the right-hand status zone so debug builds (port 8081 /
-   *  `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct
+   *  `~/.gato-dev/`) are visually distinct
    *  from release builds at a glance, including in PWA installs where
    *  the port is not visible in the window chrome. Driven by
    *  `ServerAbout.build_flavor === "debug"`. See #1055. */

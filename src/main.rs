@@ -372,7 +372,7 @@ async fn run(
     // These work in read-only/sandboxed environments (e.g. Nix builds).
     match cli.command {
         Some(Commands::Completion { shell }) => {
-            generate(shell, &mut Cli::command(), "aoe", &mut std::io::stdout());
+            generate(shell, &mut Cli::command(), "gato", &mut std::io::stdout());
             return Ok(());
         }
         Some(Commands::Init(args)) => return cli::init::run(args).await,

@@ -251,7 +251,7 @@ fn test_tui_manager_details_popup() {
     h.send_keys("Enter");
     h.wait_for(" Plugin details ");
     h.assert_screen_contains("Web Dashboard v1.0.0 (aoe.web)");
-    h.assert_screen_contains("Builtin plugin (compiled into aoe)");
+    h.assert_screen_contains("Builtin plugin (compiled into Gato)");
     h.assert_screen_contains("No capabilities requested.");
 
     h.send_keys("Escape");

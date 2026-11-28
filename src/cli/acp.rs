@@ -402,7 +402,7 @@ async fn run_doctor_version_issue(
         }
         let reason = match (strict, min) {
             (Some(found), Ok(min)) => {
-                format!("installed {found} (aoe's pinned copy); requires >={min}")
+                format!("installed {found} (gato's pinned copy); requires >={min}")
             }
             (_, _) => {
                 format!(
@@ -464,12 +464,12 @@ async fn run_doctor_fix_action(binary: &str) {
             if crate::acp::adapters::is_bundled(binary) && !bundle_installed {
                 println!(
                     "{binary}: {reason}. That copy is on your PATH and no bundled copy is \
-                     installed yet. Upgrade it ({hint}), or run `aoe acp doctor --fix` to \
+                     installed yet. Upgrade it ({hint}), or run `gato acp doctor --fix` to \
                      install the pinned one."
                 );
             } else if crate::acp::adapters::is_bundled(binary) {
                 println!(
-                    "{binary}: {reason}. aoe will use its pinned bundled copy for new sessions; \
+                    "{binary}: {reason}. gato will use its pinned bundled copy for new sessions; \
                      upgrade the PATH copy ({hint}) or remove it to silence this."
                 );
             } else {
@@ -641,7 +641,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     println!("======================");
     println!();
     println!("The structured view is the ACP-based structured rendering. It is the default");
-    println!("in the web dashboard; `aoe add` and the TUI default to the terminal view.");
+    println!("in the web dashboard; `gato add` and the TUI default to the terminal view.");
     println!("Pass --structured-view or --agent to opt a CLI session in (or flip a session");
     println!("from the session view).");
     println!();
@@ -799,10 +799,10 @@ fn agents() -> Result<()> {
 /// old command ordered by `started_at`. Breaking: scripts must switch flags.
 pub(crate) fn ps_trap() -> Result<()> {
     anyhow::bail!(
-        "`aoe acp ps` has been removed. Use the unified runtime view:\n  \
-         aoe ps --acp                  live workers, with BUILD/MODEL/CWD/SOCKET\n  \
-         aoe ps --acp --dead           every registry entry, as `acp ps` listed them\n  \
-         aoe ps --acp --dead --json    same, machine-readable\n\
+        "`gato acp ps` has been removed. Use the unified runtime view:\n  \
+         gato ps --acp                  live workers, with BUILD/MODEL/CWD/SOCKET\n  \
+         gato ps --acp --dead           every registry entry, as `acp ps` listed them\n  \
+         gato ps --acp --dead --json    same, machine-readable\n\
         \n\
         The JSON is a superset of the old schema (adds `substrate`, `state`, \
         `age_secs`, `model`), but rows now sort by substrate, then title, then \
@@ -819,7 +819,7 @@ async fn stop(session: Option<String>, all: bool, timeout_secs: u64) -> Result<(
         let id = match session {
             Some(s) => s,
             None => {
-                anyhow::bail!("aoe acp stop requires <session> or --all");
+                anyhow::bail!("gato acp stop requires <session> or --all");
             }
         };
         worker_registry::load(&id)?
@@ -918,7 +918,7 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
             if records.len() == 1 {
                 records[0].session_id.clone()
             } else if records.is_empty() {
-                println!("No agent workers running. Use `aoe ps --acp --dead` to inspect.");
+                println!("No agent workers running. Use `gato ps --acp --dead` to inspect.");
                 return Ok(());
             } else {
                 println!("Multiple agent workers running; pass --session <id>:");
@@ -987,7 +987,7 @@ fn restart(session: &str) -> Result<()> {
     // leader liveness would skip the killpg and leak descendants.
     crate::process::worker::terminate_process_group(record.pid);
     println!(
-        "Stopped runner for {} (PID {}). `aoe serve` will respawn on its next reconciler tick.",
+        "Stopped runner for {} (PID {}). `gato serve` will respawn on its next reconciler tick.",
         session, record.pid
     );
     Ok(())
@@ -1153,7 +1153,7 @@ async fn tail(session: &str, since: u64) -> Result<()> {
                 println!("{line}");
             }
             Ok(WsMessage::Lagged) => {
-                eprintln!("warning: ring buffer lagged; some events lost. Refetch with `aoe acp history <session>`.");
+                eprintln!("warning: ring buffer lagged; some events lost. Refetch with `gato acp history <session>`.");
             }
             // `aoe acp tail` dumps the raw event frames; the server-folded
             // control-state and transcript projections are derived from
@@ -1572,7 +1572,7 @@ mod tests {
     fn ps_trap_fails_and_names_the_replacement_flags() {
         let err = ps_trap().expect_err("the trap must exit non-zero");
         let msg = err.to_string();
-        for needle in ["aoe ps --acp", "--dead", "--json", "started_at"] {
+        for needle in ["gato ps --acp", "--dead", "--json", "started_at"] {
             assert!(
                 msg.contains(needle),
                 "redirect must mention {needle}: {msg}"

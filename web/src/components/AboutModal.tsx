@@ -20,13 +20,8 @@ interface LinkRow {
 const LINKS: LinkRow[] = [
   {
     label: "GitHub",
-    href: "https://github.com/jiaxux/agents-of-empire",
-    display: "github.com/jiaxux/agents-of-empire",
-  },
-  {
-    label: "Upstream",
-    href: "https://github.com/agent-of-empires/agent-of-empires",
-    display: "agent-of-empires (MIT)",
+    href: "https://github.com/jiaxux/gato",
+    display: "github.com/jiaxux/gato",
   },
 ];
 
@@ -51,7 +46,7 @@ function buildFeedbackUrl(version: string | null): string {
     body,
     labels: "web,feedback",
   });
-  return `https://github.com/agent-of-empires/agent-of-empires/issues/new?${params.toString()}`;
+  return `https://github.com/jiaxux/gato/issues/new?${params.toString()}`;
 }
 
 export function AboutModal({ onClose, sessionId }: Props) {

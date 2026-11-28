@@ -534,7 +534,11 @@ pub async fn update_theme(
             }
             config.effective_theme_name()
         })?;
-        Ok::<_, anyhow::Error>(crate::tui::styles::resolve_theme(&theme_name))
+        let colors = crate::session::config::resolve_theme_colors();
+        Ok::<_, anyhow::Error>(crate::tui::styles::resolve_theme_with_overrides(
+            &theme_name,
+            &colors,
+        ))
     })
     .await;
 
@@ -1093,7 +1097,8 @@ pub async fn get_current_theme(
     tracing::debug!(profile = %profile, "GET /api/theme/current");
     let resolved = tokio::task::spawn_blocking(move || {
         let name = crate::session::config::resolve_theme_name();
-        crate::tui::styles::resolve_theme(&name)
+        let colors = crate::session::config::resolve_theme_colors();
+        crate::tui::styles::resolve_theme_with_overrides(&name, &colors)
     })
     .await
     .unwrap_or_else(|e| {

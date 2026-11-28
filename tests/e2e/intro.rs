@@ -84,7 +84,7 @@ fn intro_advances_through_pages_with_enter() {
     h.wait_for("(1/6)");
     h.send_keys("Enter");
     h.wait_for("(2/6)");
-    h.assert_screen_contains("Help improve aoe with anonymous usage telemetry?");
+    h.assert_screen_contains("Help improve Gato with anonymous usage telemetry?");
     h.send_keys("Enter");
     h.wait_for("(3/6)");
     h.assert_screen_contains("Start your first session");

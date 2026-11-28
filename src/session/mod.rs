@@ -25,6 +25,7 @@ pub mod fork;
 mod groups;
 pub mod idle_reap;
 mod instance;
+pub mod lua_config;
 pub mod mcp_model;
 pub mod mcp_overrides;
 pub mod mcp_state;
@@ -865,6 +866,12 @@ fn collect_startup_warnings(profile: &str, class: WarningClass) -> Option<String
         class,
     ) {
         messages.push(msg);
+    }
+
+    if class == WarningClass::All {
+        if let Some(lua_msg) = lua_config::probe_lua_config() {
+            messages.push(lua_msg);
+        }
     }
 
     let effective = if profile.is_empty() {

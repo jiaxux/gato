@@ -40,7 +40,9 @@ use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::QueuedPromptEntry;
 use crate::plugin::ui_state::{Tone, UiSnapshot};
-use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
+use crate::session::config::{
+    resolve_theme_colors, resolve_theme_name, resolve_theme_palette_mode,
+};
 use crate::tui::styles::Theme;
 
 /// Per-keystroke redraw interval. The animations are minimal (just the
@@ -99,7 +101,12 @@ pub async fn run_standalone(session_id: &str) -> anyhow::Result<()> {
     let mut event_stream = EventStream::new();
     let theme_name = resolve_theme_name();
     let palette_mode = resolve_theme_palette_mode();
-    let theme = crate::tui::styles::load_theme_with_mode(&theme_name, palette_mode);
+    let color_overrides = resolve_theme_colors();
+    let theme = crate::tui::styles::load_theme_with_mode_and_overrides(
+        &theme_name,
+        palette_mode,
+        &color_overrides,
+    );
 
     let result = run(&mut terminal, &mut event_stream, &theme, session_id).await;
 

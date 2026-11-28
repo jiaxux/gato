@@ -51,6 +51,9 @@ fn run_explain(key: &str) -> Result<()> {
             probe.ignored_keys.join(", ")
         );
     }
+    if let Some(lua_warn) = crate::session::lua_config::probe_lua_config() {
+        eprintln!("warning: {lua_warn}\n");
+    }
 
     let Some(resolved) = resolve(key) else {
         bail!("'{key}' is not a known setting. Use a core `section.field` or a `plugin:<id>.<field>` key.");

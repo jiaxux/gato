@@ -97,6 +97,13 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tools: HashMap<String, ToolSessionConfig>,
 
+    /// Custom home-view keybinding overrides: action name -> chord string
+    /// (e.g. `media_preview = "M"`, `diff = "Ctrl+D"`, `new_session = "n"`).
+    /// Set via `[keybindings]` in `config.toml` or `keys = { ... }` in
+    /// `init.lua`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, String>,
+
     /// Per-plugin configuration keyed by plugin id (`[plugins."aoe.web"]`).
     /// An explicit typed map rather than a root-level flatten, so plugin
     /// enable-state survives every save without a root catch-all quietly
@@ -1992,6 +1999,13 @@ pub struct ThemeConfig {
     #[serde(default = "default_idle_decay_minutes")]
     #[setting(label = "Idle Decay (minutes)", widget = "number", min = 0)]
     pub idle_decay_minutes: u64,
+    /// Optional per-token hex color overrides (e.g. `accent = "#E6C384"`,
+    /// `background = "#16161D"`), layered on top of the selected theme.
+    /// Set via `theme = { name = "...", colors = { ... } }` in `init.lua` or
+    /// `[theme.colors]` in `config.toml`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[setting(skip)]
+    pub colors: BTreeMap<String, String>,
 }
 
 impl Default for ThemeConfig {
@@ -2000,6 +2014,7 @@ impl Default for ThemeConfig {
             name: String::new(),
             color_mode: ColorMode::default(),
             idle_decay_minutes: default_idle_decay_minutes(),
+            colors: BTreeMap::new(),
         }
     }
 }
@@ -3059,9 +3074,24 @@ impl Config {
         Ok(table)
     }
 
+    /// Load base defaults + `config.toml` only (without applying `init.lua`).
+    /// Used by [`update_config`] so settings written from the TUI/web UI do
+    /// not bake dynamic `init.lua` overrides into `config.toml`, and by the
+    /// Lua startup probe.
+    pub(crate) fn load_toml_only() -> Result<Self> {
+        let table = Self::load_raw_table()?;
+        let mut config: Config = table.try_into()?;
+        config.app_state = AppStateConfig::load()?;
+        Ok(config)
+    }
+
     pub fn load() -> Result<Self> {
         let table = Self::load_raw_table()?;
         let mut config: Config = table.try_into()?;
+        if let Ok(app_dir) = get_app_dir() {
+            let (merged, _warning) = super::lua_config::apply_init_lua(config, &app_dir);
+            config = merged;
+        }
         config.app_state = AppStateConfig::load()?;
         Ok(config)
     }
@@ -3118,12 +3148,15 @@ impl Config {
 }
 
 /// Returns `None` only when there is truly nothing persisted yet (neither
-/// `config.toml` nor `state.toml` exists), so a caller that only ever wrote
-/// `app_state` (via [`update_app_state`]) still sees it here rather than
-/// silently falling back to defaults just because `config.toml` itself was
-/// never created.
+/// `config.toml`, `init.lua`, nor `state.toml` exists), so a caller that only
+/// ever wrote `app_state` (via [`update_app_state`]) or only uses `init.lua`
+/// still sees it here rather than silently falling back to defaults just
+/// because `config.toml` itself was never created.
 pub fn load_config() -> Result<Option<Config>> {
-    if !config_path()?.exists() && !state_path()?.exists() {
+    if !config_path()?.exists()
+        && !state_path()?.exists()
+        && !super::lua_config::lua_config_path()?.exists()
+    {
         return Ok(None);
     }
     Ok(Some(Config::load()?))
@@ -3153,7 +3186,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     let app_dir = get_app_dir()?;
     let _flock = super::storage::acquire_storage_flock(&app_dir, CONFIG_LOCK_FILENAME)?;
 
-    let mut config = Config::load()?;
+    let mut config = Config::load_toml_only()?;
     let result = f(&mut config);
 
     let mut table = toml::Table::try_from(&config)?;
@@ -3224,6 +3257,13 @@ pub fn resolve_theme_name() -> String {
 /// global config only, for the same reason as [`resolve_theme_name`].
 pub fn resolve_theme_palette_mode() -> bool {
     Config::load_or_warn().theme_palette_mode()
+}
+
+/// Per-token hex color overrides from the global config (`theme.colors` in
+/// `init.lua` or `[theme.colors]` in `config.toml`). Global-only, matching
+/// [`resolve_theme_name`].
+pub fn resolve_theme_colors() -> BTreeMap<String, String> {
+    Config::load_or_warn().theme.colors
 }
 
 /// Whether the external terminal permission responder is enabled in the

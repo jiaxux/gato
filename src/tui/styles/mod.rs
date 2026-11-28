@@ -15,7 +15,7 @@ mod themes;
 
 pub use contrast::has_min_contrast;
 #[cfg(feature = "serve")]
-pub use resolved::{resolve_theme, ResolvedTheme};
+pub use resolved::{resolve_theme, resolve_theme_with_overrides, ResolvedTheme};
 #[cfg(any(feature = "serve", test))]
 pub use themes::ThemeAppearance;
 pub use themes::{idle_decay_window, Theme};
@@ -239,14 +239,36 @@ pub fn load_theme(name: &str) -> Theme {
     parse_builtin(default)
 }
 
+/// Load a theme and apply optional per-token hex color overrides (from
+/// `init.lua`'s `theme.colors` or `[theme.colors]` in `config.toml`).
+pub fn load_theme_with_overrides(
+    name: &str,
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Theme {
+    let mut theme = load_theme(name);
+    theme.apply_color_overrides(overrides);
+    theme
+}
+
 /// Load a theme and, when `palette_mode` is true, convert every `Color::Rgb`
 /// field to `Color::Indexed` (nearest xterm-256 index). Use this from callers
 /// that have access to `ThemeConfig::color_mode`. Hex strings in the embedded
 /// and custom TOMLs deserialize to `Color::Rgb`; `palette_mode` consumers need
 /// xterm-256 `Color::Indexed`, so the downsample runs at the `Theme` level
 /// after parsing.
+#[allow(dead_code)]
 pub fn load_theme_with_mode(name: &str, palette_mode: bool) -> Theme {
-    let mut theme = load_theme(name);
+    load_theme_with_mode_and_overrides(name, palette_mode, &std::collections::BTreeMap::new())
+}
+
+/// Load a theme, apply optional per-token hex color overrides, and downsample
+/// to xterm-256 when `palette_mode` is true.
+pub fn load_theme_with_mode_and_overrides(
+    name: &str,
+    palette_mode: bool,
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Theme {
+    let mut theme = load_theme_with_overrides(name, overrides);
     if palette_mode {
         theme.downsample_to_palette();
     }

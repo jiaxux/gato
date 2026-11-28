@@ -150,7 +150,7 @@ impl AttachProjectDialog {
             frame.render_widget(
                 Paragraph::new(
                     "No other registered projects. Add one with 'p' on the home screen, or run \
-                     'aoe session add-project <session> <path>'.",
+                     'gato session add-project <session> <path>'.",
                 )
                 .style(Style::default().fg(theme.text))
                 .wrap(Wrap { trim: true }),

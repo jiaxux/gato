@@ -86,8 +86,18 @@ pub struct ResolvedTheme {
 /// `load_theme`'s behaviour) and the returned `source` reports
 /// `Fallback` so the frontend can surface that.
 pub fn resolve_theme(name: &str) -> ResolvedTheme {
+    resolve_theme_with_overrides(name, &BTreeMap::new())
+}
+
+/// Resolve a theme name with optional per-token hex color overrides (e.g. from
+/// `init.lua`'s `theme.colors`) applied before projecting CSS variables.
+pub fn resolve_theme_with_overrides(
+    name: &str,
+    overrides: &BTreeMap<String, String>,
+) -> ResolvedTheme {
     debug!("resolve_theme enter name={}", name);
-    let theme = load_theme(name);
+    let mut theme = load_theme(name);
+    theme.apply_color_overrides(overrides);
     debug!("resolve_theme: load_theme returned");
     let source = classify_source(name);
     debug!("resolve_theme: classify_source -> {:?}", source);

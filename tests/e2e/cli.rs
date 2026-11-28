@@ -119,8 +119,8 @@ fn test_cli_add_next_steps_uses_aoe_binary_name() {
 
     let stdout = String::from_utf8_lossy(&add_output.stdout);
     assert!(
-        stdout.contains("aoe session start NextStepsName"),
-        "expected 'aoe session start' hint in next steps.\nOutput:\n{}",
+        stdout.contains("gato session start NextStepsName"),
+        "expected 'gato session start' hint in next steps.\nOutput:\n{}",
         stdout
     );
     assert!(
@@ -1884,7 +1884,7 @@ fn test_cli_stop_trap_redirects() {
         assert!(!output.status.success(), "aoe {argv:?} must exit non-zero");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("aoe killall") && stderr.contains("aoe session stop"),
+            stderr.contains("gato killall") && stderr.contains("gato session stop"),
             "aoe {argv:?} should redirect to killall and session stop, got:\n{stderr}"
         );
     }

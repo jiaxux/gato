@@ -75,7 +75,7 @@ fn run_set_enabled(enabled: bool) -> Result<()> {
                  and no install id is generated."
             );
         } else {
-            println!("Telemetry enabled. Thank you for helping improve aoe.");
+            println!("Telemetry enabled. Thank you for helping improve Gato.");
             if let Some(id) = crate::telemetry::install_id() {
                 println!("  anonymous install id: {id}");
             }
@@ -95,7 +95,7 @@ fn run_set_enabled(enabled: bool) -> Result<()> {
 fn run_reset_id() -> Result<()> {
     if !Config::load_or_warn().telemetry.enabled {
         println!(
-            "Telemetry is disabled; nothing to reset. Enable it first with `aoe telemetry enable`."
+            "Telemetry is disabled; nothing to reset. Enable it first with `gato telemetry enable`."
         );
         return Ok(());
     }

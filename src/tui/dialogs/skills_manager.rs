@@ -376,7 +376,7 @@ impl SkillsManagerDialog {
         };
         if !row.provenance.is_writable() {
             self.info = Some(format!(
-                "{} is {}-managed; adopt it into AoE first.",
+                "{} is {}-managed; adopt it into Gato first.",
                 row.directory,
                 row.provenance.source_label()
             ));
@@ -409,7 +409,7 @@ impl SkillsManagerDialog {
             return;
         };
         if row.provenance.is_writable() {
-            self.info = Some(format!("{} is already AoE-managed.", row.directory));
+            self.info = Some(format!("{} is already Gato-managed.", row.directory));
             return;
         }
         let provenance = row.provenance.clone();
@@ -428,7 +428,7 @@ impl SkillsManagerDialog {
         };
         if !row.provenance.is_writable() {
             self.info = Some(format!(
-                "AoE does not manage {} ({}); nothing to delete.",
+                "Gato does not manage {} ({}); nothing to delete.",
                 row.directory,
                 row.provenance.source_label()
             ));
@@ -663,7 +663,7 @@ impl SkillsManagerDialog {
                 Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "Removes it from AoE's managed store.",
+                "Removes it from Gato's managed store.",
                 Style::default().fg(theme.dimmed),
             )),
         ];
@@ -819,11 +819,11 @@ mod tests {
     fn provenance_gates_edit_delete_and_adopt() {
         let cases = [
             ('e', "managed1", true, None),
-            ('e', "host1", false, Some("adopt it into AoE first")),
+            ('e', "host1", false, Some("adopt it into Gato first")),
             ('x', "managed1", true, None),
             ('x', "host1", false, Some("does not manage")),
             ('a', "host1", false, Some("Adopted")),
-            ('a', "managed1", false, Some("already AoE-managed")),
+            ('a', "managed1", false, Some("already Gato-managed")),
         ];
         for (key_char, directory, expect_popup, info_contains) in cases {
             let (info, popup_open) = press_on(directory, KeyCode::Char(key_char));

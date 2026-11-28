@@ -15,15 +15,15 @@ pub enum SkillCommands {
     List(SkillListArgs),
     /// Print one skill's SKILL.md.
     View(SkillViewArgs),
-    /// Create a new AoE-managed skill.
+    /// Create a new Gato-managed skill.
     Add(SkillAddArgs),
-    /// Edit an AoE-managed skill.
+    /// Edit a Gato-managed skill.
     Edit(SkillEditArgs),
-    /// Copy an external skill into AoE's managed store.
+    /// Copy an external skill into Gato's managed store.
     Adopt(SkillAdoptArgs),
-    /// Delete an AoE-managed skill.
+    /// Delete a Gato-managed skill.
     Remove(SkillRemoveArgs),
-    /// Copy AoE-managed skills into the agents' own skills directories.
+    /// Copy Gato-managed skills into the agents' own skills directories.
     Sync(SkillSyncArgs),
 }
 
@@ -70,7 +70,7 @@ pub struct SkillAdoptArgs {
     source: String,
     /// Source skill directory name.
     directory: String,
-    /// Destination directory name in AoE's managed store.
+    /// Destination directory name in Gato's managed store.
     #[arg(long = "as")]
     destination: Option<String>,
 }
@@ -86,7 +86,7 @@ pub struct SkillSyncArgs {
     /// Limit the sync to these source roots. Repeatable. Defaults to all of them.
     #[arg(long = "root", value_name = "ID")]
     roots: Vec<String>,
-    /// Take over this skill in the agents' directories, overwriting a skill AoE
+    /// Take over this skill in the agents' directories, overwriting a skill Gato
     /// does not manage or a propagated copy that was edited there. Repeatable.
     /// Without it a sync never overwrites anything it did not itself write.
     #[arg(long = "replace", value_name = "DIRECTORY")]
@@ -270,7 +270,7 @@ fn sync(args: SkillSyncArgs) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&outcomes)?);
     } else if outcomes.is_empty() {
-        println!("No AoE-managed skills to share.");
+        println!("No Gato-managed skills to share.");
     } else {
         println!("{:<24} {:<20} {:<10} DETAIL", "DIRECTORY", "ROOT", "STATUS");
         for outcome in &outcomes {

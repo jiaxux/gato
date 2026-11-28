@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Gato (gato, with `aoe` compatibility symlink) from this checkout and install it.
+# Build Gato (`gato`) from this checkout and install it.
 #
 #   ./install.sh                         fast optimized local build (dev-release, ~15-30s incremental)
 #   ./install.sh --no-serve              TUI-only build (skips web dashboard & Node/npm)
@@ -34,43 +34,40 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# Mirrors get_app_dir_path() in src/session/mod.rs for release builds:
-# prefers existing Gato dirs, falls back seamlessly to existing Armada or
-# legacy Agent of Empires dirs, and defaults to Gato on fresh installs.
 app_dir() {
   local xdg_base="${XDG_CONFIG_HOME:-$HOME/.config}"
   local gato_xdg="$xdg_base/gato"
   local gato_dot="$HOME/.gato"
-  local armada_xdg="$xdg_base/armada"
-  local armada_dot="$HOME/.armada"
-  local legacy_xdg="$xdg_base/agent-of-empires"
-  local legacy_dot="$HOME/.agent-of-empires"
   if [ "$OS" != Darwin ]; then
-    if [ -d "$gato_xdg" ]; then
-      echo "$gato_xdg"
-    elif [ -d "$armada_xdg" ]; then
-      echo "$armada_xdg"
-    elif [ -d "$legacy_xdg" ]; then
-      echo "$legacy_xdg"
-    else
-      echo "$gato_xdg"
-    fi
+    echo "$gato_xdg"
   elif [ -d "$gato_xdg" ]; then
     echo "$gato_xdg"
   elif [ -d "$gato_dot" ]; then
     echo "$gato_dot"
-  elif [ -d "$armada_xdg" ]; then
-    echo "$armada_xdg"
-  elif [ -d "$armada_dot" ]; then
-    echo "$armada_dot"
-  elif [ -d "$legacy_xdg" ]; then
-    echo "$legacy_xdg"
-  elif [ -d "$legacy_dot" ]; then
-    echo "$legacy_dot"
   elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
     echo "$gato_xdg"
   else
     echo "$gato_dot"
+  fi
+}
+
+migrate_existing_data() {
+  local target="$1"
+  [ -d "$target" ] && return 0
+  local xdg_base="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local src=""
+  if [ "$OS" != Darwin ]; then
+    for candidate in "$xdg_base/armada" "$xdg_base/agent-of-empires"; do
+      if [ -d "$candidate" ]; then src="$candidate"; break; fi
+    done
+  else
+    for candidate in "$xdg_base/armada" "$HOME/.armada" "$xdg_base/agent-of-empires" "$HOME/.agent-of-empires"; do
+      if [ -d "$candidate" ]; then src="$candidate"; break; fi
+    done
+  fi
+  if [ -n "$src" ]; then
+    mkdir -p "$(dirname "$target")"
+    cp -a "$src" "$target"
   fi
 }
 
@@ -192,20 +189,19 @@ fi
 step "Installing to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 [ -w "$INSTALL_DIR" ] || die "Can't write to $INSTALL_DIR. Pick another folder, e.g. INSTALL_DIR=~/bin ./install.sh"
-# Copy, then rename into place: a running gato/aoe keeps its old inode, and
-# macOS never sees a half-written binary. Keep `aoe` symlinked to `gato` for
-# muscle memory and script compatibility.
+# Copy, then rename into place: a running gato keeps its old inode, and
+# macOS never sees a half-written binary.
 tmp="$INSTALL_DIR/.gato.tmp.$$"
 cp "target/$PROFILE/gato" "$tmp"
 chmod 755 "$tmp"
 mv -f "$tmp" "$INSTALL_DIR/gato"
-ln -sf "gato" "$INSTALL_DIR/aoe"
-ok "$("$INSTALL_DIR/gato" --version) at $INSTALL_DIR/gato (symlinked as aoe)"
+ok "$("$INSTALL_DIR/gato" --version) at $INSTALL_DIR/gato"
 
-# The update banner and `gato update` download the stock upstream release,
-# which would replace this build. Updates come from `git pull` instead.
-step "Turning off upstream update checks"
-cfg="$(app_dir)/config.toml"
+# Updates come from `git pull && ./install.sh`.
+step "Configuring gato"
+GATO_DIR="$(app_dir)"
+migrate_existing_data "$GATO_DIR"
+cfg="$GATO_DIR/config.toml"
 if [ ! -f "$cfg" ]; then
   mkdir -p "$(dirname "$cfg")"
   (umask 077; printf '[updates]\nupdate_check_mode = "off"\n' > "$cfg")
@@ -256,12 +252,8 @@ other_gato="$(command -v gato 2>/dev/null || true)"
 if [ -n "$other_gato" ] && [ "$other_gato" != "$INSTALL_DIR/gato" ]; then
   warn "another gato at $other_gato comes first on your PATH."
 fi
-other_aoe="$(command -v aoe 2>/dev/null || true)"
-if [ -n "$other_aoe" ] && [ "$other_aoe" != "$INSTALL_DIR/aoe" ]; then
-  warn "another aoe at $other_aoe comes first on your PATH. Remove it (brew uninstall aoe, or rm \"$other_aoe\") so this build is the one that runs."
-fi
 
-if [ -f "$(app_dir)/serve.pid" ]; then
+if [ -f "$GATO_DIR/serve.pid" ]; then
   warn "the web dashboard is still running the old version. Restart it: gato serve --stop, then start it again."
 fi
 
@@ -270,7 +262,7 @@ if [ "$new_shell" = 1 ]; then
   echo "Open a new terminal window first, so it picks up the new PATH."
 fi
 cat <<'EOF'
-  gato           open the terminal command center (also aliased as `aoe`)
+  gato           open the terminal command center
   gato serve     start the web dashboard
   ./install.sh   run again after `git pull` to update
 EOF

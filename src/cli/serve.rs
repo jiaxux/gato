@@ -291,9 +291,9 @@ fn validate_behind_proxy_allowlist(
         bail!(
             "--behind-proxy requires --allowed-host <public-hostname>.\n\
              The reverse proxy forwards requests carrying your public Host header,\n\
-             which aoe cannot infer. Without it the DNS-rebinding gate would reject\n\
+             which gato cannot infer. Without it the DNS-rebinding gate would reject\n\
              every proxied request. Example:\n  \
-             aoe serve --host 127.0.0.1 --behind-proxy --allowed-host aoe.example.com"
+             gato serve --host 127.0.0.1 --behind-proxy --allowed-host gato.example.com"
         );
     }
     Ok(())
@@ -331,7 +331,7 @@ fn validate_allowed_origins(allowed_origins: &[String]) -> Result<()> {
                  A browser Origin always carries a scheme and a host and no path, \
                  query, or userinfo, so any other value can never match and would \
                  reject the requests it should allow. Example:\n  \
-                 aoe serve --allowed-origin https://aoe.example.com:8443"
+                 gato serve --allowed-origin https://gato.example.com:8443"
             );
         }
         if let Some(h) = host {
@@ -345,7 +345,7 @@ fn validate_allowed_origins(allowed_origins: &[String]) -> Result<()> {
                      Browsers can send an IP-literal Origin (e.g. http://0.0.0.0), so \
                      allowlisting one would reopen the hole the gate closes. Use the \
                      machine's routable hostname or IP instead. Example:\n  \
-                     aoe serve --allowed-origin https://aoe.example.com:8443"
+                     gato serve --allowed-origin https://gato.example.com:8443"
                 );
             }
         }
@@ -374,7 +374,7 @@ fn validate_allowed_hosts(allowed_hosts: &[String]) -> Result<()> {
                  header, so a value that carries any of those or normalizes to \
                  nothing (e.g. \":8080\") can never match and would reject the \
                  requests it should allow. Example:\n  \
-                 aoe serve --host 0.0.0.0 --allowed-host aoe.example.com"
+                 gato serve --host 0.0.0.0 --allowed-host gato.example.com"
             );
         }
         if crate::server::is_untrusted_ip_literal(&normalized) {
@@ -387,7 +387,7 @@ fn validate_allowed_hosts(allowed_hosts: &[String]) -> Result<()> {
                  so allowlisting one would reopen the hole the gate closes. Reach \
                  a wildcard-bound server by its routable LAN or tailnet IP, which \
                  needs no --allowed-host, or allow its hostname. Example:\n  \
-                 aoe serve --host 0.0.0.0 --allowed-host aoe.example.com"
+                 gato serve --host 0.0.0.0 --allowed-host gato.example.com"
             );
         }
     }
@@ -726,7 +726,7 @@ fn command_is_aoe_serve(command: &[u8]) -> bool {
         .rsplit(|byte| *byte == b'/')
         .next()
         .unwrap_or(executable);
-    if !matches!(basename, b"aoe" | b"agent-of-empires") {
+    if !matches!(basename, b"gato" | b"aoe" | b"agent-of-empires") {
         return false;
     }
 
@@ -796,7 +796,8 @@ fn inspect_daemon_process(pid: i32) -> DaemonProcessIdentity {
 /// A trailing space is required so a mention in an unrelated argument
 /// (`vim src/aoe.rs`) still classifies as foreign.
 fn command_mentions_aoe_executable(command: &[u8]) -> bool {
-    command.windows(4).any(|window| window == b"aoe ")
+    command.windows(5).any(|window| window == b"gato ")
+        || command.windows(4).any(|window| window == b"aoe ")
         || command
             .windows(17)
             .any(|window| window == b"agent-of-empires ")
@@ -922,10 +923,10 @@ pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
     if let Some(existing) = daemon_pid() {
         if existing != std::process::id() {
             bail!(
-                "aoe serve daemon already running (PID {}).\n\n  \
-                 Status:  aoe serve --status\n  \
-                 Open UI: aoe url\n  \
-                 Stop:    aoe serve --stop",
+                "gato serve daemon already running (PID {}).\n\n  \
+                 Status:  gato serve --status\n  \
+                 Open UI: gato url\n  \
+                 Stop:    gato serve --stop",
                 existing
             );
         }
@@ -966,12 +967,12 @@ pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
     if args.tunnel_name.is_some() && args.tunnel_url.is_none() {
         bail!(
             "Named tunnels require --tunnel-url to specify the hostname.\n\
-             Example: aoe serve --remote --tunnel-name my-tunnel --tunnel-url aoe.example.com\n\
+             Example: gato serve --remote --tunnel-name my-tunnel --tunnel-url gato.example.com\n\
              \n\
              Setup steps:\n\
              1. cloudflared tunnel create my-tunnel\n\
-             2. Add a CNAME record: aoe.example.com -> <tunnel-id>.cfargotunnel.com\n\
-             3. aoe serve --remote --tunnel-name my-tunnel --tunnel-url aoe.example.com"
+             2. Add a CNAME record: gato.example.com -> <tunnel-id>.cfargotunnel.com\n\
+             3. gato serve --remote --tunnel-name my-tunnel --tunnel-url gato.example.com"
         );
     }
 
@@ -1010,7 +1011,7 @@ pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
         eprintln!("  for remote access. Do NOT expose this to the");
         eprintln!("  public internet without TLS termination.");
         eprintln!();
-        eprintln!("  Or use: aoe serve --remote");
+        eprintln!("  Or use: gato serve --remote");
         eprintln!("  for automatic HTTPS via Tailscale Funnel");
         eprintln!("  (preferred) or Cloudflare Tunnel.");
         eprintln!();
@@ -1393,33 +1394,33 @@ fn start_daemon(profile: &str, args: &ServeArgs) -> Result<()> {
         tracing::warn!(target: "serve.lifecycle", error = %e, "failed to write serve.launch");
     }
 
-    println!("aoe serve started as daemon (PID {})", pid);
-    println!("Stop with: aoe serve --stop");
+    println!("gato serve started as daemon (PID {})", pid);
+    println!("Stop with: gato serve --stop");
     Ok(())
 }
 
-/// Restart the running `aoe serve` daemon from its persisted launch state
+/// Restart the running `gato serve` daemon from its persisted launch state
 /// (`serve.launch`). Everything needed to relaunch is read into memory
 /// before the old daemon is stopped, because `stop_daemon` deletes
 /// `serve.passphrase`; a daemon that needs a passphrase is never killed
 /// without the means to bring it back. The replacement is spawned via
 /// `start_daemon`, which uses the current executable. That is correct
-/// both for a hand-run `aoe serve --restart` and for the post-update
-/// path, where `aoe update` re-execs the freshly installed binary as
-/// `aoe serve --restart` so the new code spawns the new daemon.
+/// both for a hand-run `gato serve --restart` and for the post-update
+/// path, where `gato update` re-execs the freshly installed binary as
+/// `gato serve --restart` so the new code spawns the new daemon.
 #[tracing::instrument(target = "serve.lifecycle", skip_all)]
 pub async fn restart_daemon() -> Result<()> {
     let Some(pid) = daemon_pid() else {
         bail!(
-            "No running aoe serve daemon to restart.\n\
-             Start one with: aoe serve --daemon"
+            "No running gato serve daemon to restart.\n\
+             Start one with: gato serve --daemon"
         );
     };
 
     let launch = read_serve_launch().map_err(|e| {
         anyhow::anyhow!(
             "Cannot restart: no usable launch state ({e}).\n\
-             This daemon was not started by `aoe serve --daemon`; foreground\n\
+             This daemon was not started by `gato serve --daemon`; foreground\n\
              or service-supervised daemons must be restarted by their manager."
         )
     })?;
@@ -1466,7 +1467,7 @@ pub async fn restart_daemon() -> Result<()> {
 
     let args = launch.to_serve_args(passphrase);
 
-    println!("Restarting aoe serve daemon (PID {pid})…");
+    println!("Restarting gato serve daemon (PID {pid})…");
     stop_daemon().await?;
     start_daemon(&launch.profile, &args)
 }
@@ -1492,7 +1493,7 @@ pub(crate) async fn stop_daemon() -> Result<()> {
         DaemonProcessIdentity::Verified => {
             if serve_launch_contradicts(pid as u32) {
                 bail!(
-                    "PID {} is an aoe serve process, but not the daemon recorded in \
+                    "PID {} is a gato serve process, but not the daemon recorded in \
                      serve.launch (recycled PID); preserving serve state.",
                     pid
                 );
@@ -1507,7 +1508,7 @@ pub(crate) async fn stop_daemon() -> Result<()> {
         }
         DaemonProcessIdentity::Indeterminate => {
             bail!(
-                "Could not verify whether PID {} is an aoe serve daemon; \
+                "Could not verify whether PID {} is a gato serve daemon; \
                  preserving serve state. Retry once process inspection works.",
                 pid
             );
@@ -1550,7 +1551,7 @@ pub(crate) async fn stop_daemon() -> Result<()> {
                 let _ = tokio::fs::remove_file(dir.join("serve.passphrase")).await;
                 let _ = tokio::fs::remove_file(dir.join("serve.launch")).await;
             }
-            println!("Stopped aoe serve daemon (PID {})", pid);
+            println!("Stopped gato serve daemon (PID {})", pid);
         }
         Err(nix::errno::Errno::ESRCH) => {
             // Process doesn't exist; clean up stale PID file
@@ -1603,7 +1604,7 @@ async fn print_status() -> Result<()> {
 
 fn print_local_status() -> Result<()> {
     let Some(pid) = daemon_pid() else {
-        bail!("Daemon: not running\nStart one with: aoe serve --daemon");
+        bail!("Daemon: not running\nStart one with: gato serve --daemon");
     };
 
     let mode = read_serve_mode_label().unwrap_or("unknown");

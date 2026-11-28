@@ -499,23 +499,9 @@ impl IntroDialog {
             )),
             Line::from(""),
             Line::from(vec![
-                Span::styled("  Docs:      ", Style::default().fg(theme.dimmed)),
+                Span::styled("  GitHub:    ", Style::default().fg(theme.dimmed)),
                 Span::styled(
-                    "https://www.agent-of-empires.com/docs/quick-start",
-                    Style::default().fg(theme.accent),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("  Tutorials: ", Style::default().fg(theme.dimmed)),
-                Span::styled(
-                    "https://www.youtube.com/@agent-of-empires",
-                    Style::default().fg(theme.accent),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("  Discord:   ", Style::default().fg(theme.dimmed)),
-                Span::styled(
-                    "https://discord.gg/5N3QKX3f6s",
+                    "https://github.com/jiaxux/gato",
                     Style::default().fg(theme.accent),
                 ),
             ]),
@@ -558,16 +544,16 @@ impl IntroDialog {
 
         let intro = Paragraph::new(vec![
             Line::from(Span::styled(
-                "Help improve aoe with anonymous usage telemetry?",
+                "Help improve Gato with anonymous usage telemetry?",
                 Style::default().fg(theme.title).bold(),
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "It shows us how aoe is actually used, so we can prioritize the",
+                "It shows us how Gato is actually used, so we can prioritize the",
                 Style::default().fg(theme.text),
             )),
             Line::from(Span::styled(
-                "features that matter most. Off by default; when on, aoe sends",
+                "features that matter most. Off by default; when on, Gato sends",
                 Style::default().fg(theme.text),
             )),
             Line::from(Span::styled(
@@ -579,7 +565,7 @@ impl IntroDialog {
                 Style::default().fg(theme.text),
             )),
             Line::from(Span::styled(
-                "Change it any time under Settings, or with `aoe telemetry`.",
+                "Change it any time under Settings, or with `gato telemetry`.",
                 Style::default().fg(theme.dimmed),
             )),
         ])
@@ -701,7 +687,7 @@ impl IntroDialog {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "Sessions keep running when you detach or quit aoe.",
+                "Sessions keep running when you detach or quit Gato.",
                 Style::default().fg(theme.text),
             )),
             Line::from(Span::styled(
@@ -749,13 +735,13 @@ impl IntroDialog {
         // (`tmux_prefix_display()`), so the hint is correct on a
         // remapped-prefix setup.
         let prefix = crate::tmux::tmux_prefix_display();
-        let tmux_back = format!("      tmux pane. {prefix} then d comes back to aoe.");
+        let tmux_back = format!("      tmux pane. {prefix} then d comes back to Gato.");
         let options = [
             (
                 AttachMode::LiveSend,
                 "Live mode  (recommended; works for most workflows)",
                 vec![
-                    "      aoe stays open with the agent's terminal shown next to".to_string(),
+                    "      Gato stays open with the agent's terminal shown next to".to_string(),
                     "      the session list. Type to send keys to the highlighted".to_string(),
                     "      agent. Ctrl+Q stops typing. Tab attaches into tmux.".to_string(),
                 ],
@@ -915,16 +901,9 @@ impl IntroDialog {
                 Style::default().fg(theme.text).bold(),
             )),
             Line::from(vec![
-                Span::styled("  Docs:      ", Style::default().fg(theme.dimmed)),
+                Span::styled("  GitHub:    ", Style::default().fg(theme.dimmed)),
                 Span::styled(
-                    "https://www.agent-of-empires.com/docs",
-                    Style::default().fg(theme.accent),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("  Tutorials: ", Style::default().fg(theme.dimmed)),
-                Span::styled(
-                    "https://www.youtube.com/@agent-of-empires",
+                    "https://github.com/jiaxux/gato",
                     Style::default().fg(theme.accent),
                 ),
             ]),

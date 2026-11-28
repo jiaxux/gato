@@ -1677,7 +1677,7 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.dimmed),
             ))),
             None => lines.push(Line::from(Span::styled(
-                "Builtin plugin (compiled into aoe).",
+                "Builtin plugin (compiled into Gato).",
                 Style::default().fg(theme.dimmed),
             ))),
         }

@@ -14,7 +14,7 @@
 
 ---
 
-**Gato** (`gato`, also aliased as `aoe`) runs, monitors, and orchestrates parallel AI coding agents across branches, git worktrees, containers, and remote SSH workstations — pairing a modern **Kanagawa**-native TUI and **Kitty Graphics** visuals with chat-integrated inline Image, PDF, and Video previews, Fleet Operations, and an optional web dashboard.
+**Gato** (`gato`) runs, monitors, and orchestrates parallel AI coding agents across branches, git worktrees, containers, and remote SSH workstations — pairing a modern **Kanagawa**-native TUI and **Kitty Graphics** visuals with chat-integrated inline Image, PDF, and Video previews, Fleet Operations, and an optional web dashboard.
 
 ## Highlights
 
@@ -22,9 +22,9 @@
 Run and supervise side-by-side sessions across **Antigravity**, **Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, **Cursor CLI**, **Copilot CLI**, **Mistral Vibe**, **Pi.dev**, **Oh My Pi (OMP)**, **Factory Droid**, **Hermes**, **Kiro CLI**, **Qwen Code**, and **Kimi Code** — with Antigravity first-class lifecycle hooks, session resume, `/fork` with native `/rename` sync, and flicker-free VT live previews.
 
 ### Kanagawa-Native Modern TUI & Kitty Graphics
-- **Dual-tone Kanagawa Ink aesthetic**: rounded panes, elevated surface hierarchy (`sumiInk` / `fujiWhite` / `crystalBlue` / `waveAqua` / `carpYellow` / `sakuraPink` / `oniViolet`), subtle top command bar with live workspace status counts, and a clickable keycap status bar.
-- **Kitty Graphics crests & crisp sidebar brand logos**: minimalist Japanese *kamon* Gato crests alongside slightly inset 48×48 transparent PNG brand logos for Antigravity, Claude, Codex/ChatGPT, Gemini, OpenCode, Copilot, Cursor, Kimi, and Qwen.
-- **Zero-config SSH & tmux detection**: automatically probes Kitty Graphics support across Ghostty, Kitty, WezTerm, Konsole, **SSH + remote tmux** (`client_termtype`), and `TERM=xterm-256color` via a fast `a=q` capability probe, falling back cleanly to Unicode glyphs on unsupported terminals. Override any time with `GATO_KITTY_ICONS=0|1` (or legacy `ARMADA_KITTY_ICONS` / `AOE_KITTY_ICONS`).
+- **Dual-tone Kanagawa Ink aesthetic**: rounded panes, elevated surface hierarchy (`sumiInk` / `fujiWhite` / `crystalBlue` / `waveAqua` / `carpYellow` / `sakuraPink` / `oniViolet`), crisp session metadata pills, and a clickable keycap status bar.
+- **Kitty Graphics artwork & crisp sidebar brand logos**: custom Kanagawa Gato hero banner alongside slightly inset 48×48 transparent PNG brand logos for Antigravity, Claude, Codex/ChatGPT, Gemini, OpenCode, Copilot, Cursor, Kimi, and Qwen.
+- **Zero-config SSH & tmux detection**: automatically probes Kitty Graphics support across Ghostty, Kitty, WezTerm, Konsole, **SSH + remote tmux** (`client_termtype`), and `TERM=xterm-256color` via a fast `a=q` capability probe, falling back cleanly to Unicode glyphs on unsupported terminals. Override any time with `GATO_KITTY_ICONS=0|1`.
 
 ### Chat-Integrated Inline Image / PDF / Video Previewer (over SSH)
 Inspect plots, screenshots, papers, and recordings right beside your live agent stream without leaving the terminal:
@@ -37,7 +37,7 @@ Inspect plots, screenshots, papers, and recordings right beside your live agent 
 - **Git Worktrees & Diff View**: spin up parallel feature branches in isolated worktrees and inspect diffs inline.
 - **Inactive buffer (`b`)**: park or unbuffer chats into `Inactive` without killing them; chats automatically return to active view when resumed (`B` opens *New Session from Project*).
 - **Native rename bijection**: renaming or forking a session keeps native chat titles in sync across Claude, Codex, and Antigravity.
-- **Kill & crash isolation**: dedicated tmux socket (with automatic fallback to legacy default-socket sessions), exact-match targets, and parent-verified PID-tree teardown so killing or crashing one session never disrupts sibling chats.
+- **Kill & crash isolation**: dedicated tmux socket, exact-match targets, and parent-verified PID-tree teardown so killing or crashing one session never disrupts sibling chats.
 - **Fleet Operations, Approval Autopilot & Sandboxing**: coordinate attention, approvals, and container isolation across active sessions.
 - **SSH file manager (`yazi`)**: when `yazi` is installed, `./install.sh` automatically configures `[tools.yazi]` (`Alt+f` or `;`) with tmux Kitty Graphics passthrough enabled.
 - **Web Dashboard (`gato serve`)**: optional browser & mobile dashboard with live terminal streaming and structured views.
@@ -46,11 +46,11 @@ Inspect plots, screenshots, papers, and recordings right beside your live agent 
 
 ## Installation
 
-One command builds and installs `gato` to `~/.local/bin/gato`, symlinks `aoe -> gato`, disables upstream auto-update banners, and registers `yazi` if present. On macOS, missing build prerequisites (`tmux`, Node.js, Rust) are installed automatically via Homebrew.
+One command builds and installs `gato` to `~/.local/bin/gato`, initializes `~/.gato/config.toml` (macOS) or `~/.config/gato/config.toml` (Linux), and registers `yazi` if present. On macOS, missing build prerequisites (`tmux`, Node.js, Rust) are installed automatically via Homebrew.
 
 ```bash
-git clone git@github.com:jiaxux/agents-of-empire.git
-cd agents-of-empire
+git clone git@github.com:jiaxux/gato.git
+cd gato
 ./install.sh
 ```
 
@@ -82,14 +82,12 @@ brew install poppler ffmpeg yazi
 sudo apt install poppler-utils ffmpeg
 ```
 
-> **Seamless compatibility (`gato` / `armada` / `aoe`)**: Fresh installs use `~/.gato` (macOS) or `~/.config/gato` (Linux). Existing installs are detected automatically in precedence order **`gato` → `armada` → `agent-of-empires`** without moving files or interrupting live tmux sessions, and `aoe` is symlinked to `gato` so existing scripts and habits continue working unchanged.
-
 ---
 
 ## Quick Start
 
 ```bash
-gato                    # Open the terminal command center (also `aoe`)
+gato                    # Open the terminal command center
 gato add --cmd claude   # Create a new Claude Code session
 gato serve              # Start the optional web dashboard
 ```
@@ -113,6 +111,62 @@ gato serve              # Start the optional web dashboard
 
 ---
 
+## Configuration (`init.lua`)
+
+Gato supports **Neovim-style embedded Lua 5.4 configuration** at `~/.gato/init.lua` (macOS) or `~/.config/gato/init.lua` (Linux), layered cleanly on top of `config.toml` (which remains the fallback and settings-UI store).
+
+```lua
+-- ~/.gato/init.lua
+local gato = require("gato")
+
+-- Split large setups into modules under ~/.gato/lua/
+local my_tools = require("tools") -- loads ~/.gato/lua/tools.lua
+
+gato.setup({
+  theme = {
+    name = gato.os() == "macos" and "kanagawa-wave" or "tokyo-night-storm",
+    -- Automatically downsample to xterm-256 on mosh transports
+    color_mode = gato.env("MOSH_CONNECTION") and "palette" or "truecolor",
+    -- Optional per-token hex color overrides
+    colors = {
+      accent = "#E6C384",
+      background = "#16161D",
+    },
+  },
+
+  session = {
+    strict_hotkeys = false,
+    -- Show host diagnostics strip when connected over SSH
+    show_diagnostics_pane = gato.is_ssh(),
+  },
+
+  -- Custom home-view keybindings
+  keys = {
+    media_preview = "M",
+    diff = "D",
+  },
+
+  -- Tool sessions launched in the selected session's directory
+  tools = my_tools or {
+    yazi = { command = "yazi", hotkey = "Alt+f" },
+    lazygit = { command = "lazygit", hotkey = "Alt+g" },
+  },
+})
+```
+
+### Built-in `require("gato")` Helpers
+
+- `gato.setup(opts)` — deep-merges `opts` over `config.toml` (or return a table directly with `return { ... }`).
+- `gato.os()` — current OS (`"macos"`, `"linux"`, …).
+- `gato.hostname()` — current machine hostname.
+- `gato.is_ssh()` — `true` when `SSH_TTY` or `SSH_CONNECTION` is set.
+- `gato.env(name, default)` — read an environment variable with an optional fallback.
+- `gato.config_dir()` — resolved Gato config directory (`~/.gato` / `~/.config/gato`).
+
+Syntax or runtime errors in `init.lua` never crash Gato — Gato surfaces a clear startup warning and falls back cleanly to `config.toml`.
+
+---
+
 ## Development
 
 ```bash
@@ -124,12 +178,10 @@ cargo build --profile dev-release --features serve --bin gato  # Fast optimized 
 cargo build --release --features serve --bin gato              # Thin-LTO release build
 ```
 
-Debug builds use an isolated namespace (`~/.gato-dev` / `~/.config/gato-dev`, `aoe_dev_` tmux prefix, port `8081`) so development runs never collide with your installed release state.
+Debug builds use an isolated namespace (`~/.gato-dev` / `~/.config/gato-dev`, port `8081`) so development runs never collide with your installed release state.
 
 ---
 
-## Acknowledgments & License
-
-Gato is forked from and built upon [Agent of Empires](https://github.com/agent-of-empires/agent-of-empires) (`v1.15.0`, MIT License), originally inspired by [agent-deck](https://github.com/asheshgoplani/agent-deck).
+## License
 
 Released under the [MIT License](LICENSE).

@@ -105,7 +105,7 @@ fn runner_reports_native_prompt_complete_over_control_socket() {
     let control = workers.join(format!("{session_id}.control.sock"));
     let record = workers.join(format!("{session_id}.json"));
 
-    let bin = env!("CARGO_BIN_EXE_aoe");
+    let bin = env!("CARGO_BIN_EXE_gato");
     let mut child: Child = Command::new(bin)
         .args([
             "__acp-runner",
@@ -265,7 +265,7 @@ for line in sys.stdin:
     let control = workers.join(format!("{session_id}.control.sock"));
     let record = workers.join(format!("{session_id}.json"));
 
-    let bin = env!("CARGO_BIN_EXE_aoe");
+    let bin = env!("CARGO_BIN_EXE_gato");
     let _child = KillOnDrop(
         Command::new(bin)
             .args([
@@ -407,7 +407,7 @@ fn runner_load_uses_requested_id_and_caches_response() {
     let control = workers.join(format!("{session_id}.control.sock"));
     let record = workers.join(format!("{session_id}.json"));
 
-    let bin = env!("CARGO_BIN_EXE_aoe");
+    let bin = env!("CARGO_BIN_EXE_gato");
     let _child = KillOnDrop(
         Command::new(bin)
             .args([
@@ -577,7 +577,7 @@ for line in sys.stdin:
     let control = workers.join(format!("{session_id}.control.sock"));
     let record = workers.join(format!("{session_id}.json"));
 
-    let bin = env!("CARGO_BIN_EXE_aoe");
+    let bin = env!("CARGO_BIN_EXE_gato");
     let _child = KillOnDrop(
         Command::new(bin)
             .args([

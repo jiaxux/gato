@@ -46,17 +46,10 @@ async fn install_bundled() -> Result<()> {
                 }
 
                 println!("\n💡 Next steps:");
-                println!("  1. Launch the TUI: aoe");
+                println!("  1. Launch the TUI: gato");
                 println!("  2. Press 's' to open Settings");
                 println!("  3. Navigate to Sound category");
                 println!("  4. Enable sounds and configure transitions");
-
-                println!("\n🎮 Want Age of Empires II sounds instead?");
-                println!("   If you own AoE II, copy the taunt .wav files from:");
-                println!("   • (AoE II dir)/resources/_common/sound/taunt/");
-                println!("   • Or: (AoE II dir)/Sound/taunt/");
-                println!("   To: {}", sounds_dir.display());
-                println!("\n   Then configure which sounds to use in Settings!");
             }
             Ok(())
         }
@@ -66,9 +59,7 @@ async fn install_bundled() -> Result<()> {
             eprintln!("  • Check your internet connection");
             eprintln!("  • Try again later if GitHub is unavailable");
             eprintln!("  • You can manually download sounds from:");
-            eprintln!(
-                "    https://github.com/agent-of-empires/agent-of-empires/tree/main/bundled_sounds"
-            );
+            eprintln!("    https://github.com/jiaxux/gato/tree/main/bundled_sounds");
             Err(e)
         }
     }
@@ -79,7 +70,7 @@ fn list_sounds() -> Result<()> {
 
     if sounds.is_empty() {
         println!("No sounds installed yet.");
-        println!("\nRun 'aoe sounds install' to get started.");
+        println!("\nRun 'gato sounds install' to get started.");
         return Ok(());
     }
 
@@ -93,7 +84,7 @@ fn list_sounds() -> Result<()> {
         println!("\nLocation: {}", sounds_dir.display());
     }
 
-    println!("\n💡 Test a sound: aoe sounds test <name>");
+    println!("\n💡 Test a sound: gato sounds test <name>");
 
     Ok(())
 }

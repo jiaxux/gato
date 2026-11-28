@@ -107,7 +107,7 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
     if let InstallMethod::Tarball { binary_path } = &method {
         eprintln!();
         println!(
-            "✓ Updated to v{}. Restart `aoe` to use the new version.",
+            "✓ Updated to v{}. Restart `gato` to use the new version.",
             info.latest_version
         );
         #[cfg(feature = "serve")]
@@ -201,7 +201,7 @@ fn handle_daemon_restart_after_update(binary_path: &Path, yes: bool) -> Result<(
         RestartDecision::ManualExternal => println!("{}", external_restart_hint()),
         RestartDecision::ManualUnverified => println!("{}", unverified_restart_hint()),
         RestartDecision::Prompt => {
-            print!("Restart the running aoe serve daemon now? [Y/n] ");
+            print!("Restart the running gato serve daemon now? [Y/n] ");
             io::stdout().flush()?;
             let mut answer = String::new();
             io::stdin().read_line(&mut answer)?;
@@ -222,34 +222,34 @@ fn handle_daemon_restart_after_update(binary_path: &Path, yes: bool) -> Result<(
 /// point the user at the supervisor that owns the process instead.
 #[cfg(feature = "serve")]
 fn external_restart_hint() -> &'static str {
-    "  WARNING: an `aoe serve` daemon is running but was not started by\n  \
-     `aoe serve --daemon`; restart it through whatever launched it (your\n  \
+    "  WARNING: a `gato serve` daemon is running but was not started by\n  \
+     `gato serve --daemon`; restart it through whatever launched it (your\n  \
      service manager, or the terminal it runs in) so it picks up the new\n  \
      binary."
 }
 
 /// Conservative fallback when daemon PID state exists but cannot be verified.
 /// The dominant cause is `kill(pid, 0)` returning `EPERM`, i.e. a daemon owned
-/// by another user, so the hint names ownership rather than `aoe serve
+/// by another user, so the hint names ownership rather than `gato serve
 /// --restart`: that command runs the same verification and refuses an
 /// unverified daemon, which would leave the user chasing a contradiction.
 #[cfg(feature = "serve")]
 fn unverified_restart_hint() -> &'static str {
-    "  WARNING: aoe found daemon state but could not verify the running process.\n  \
-     Existing `aoe serve` processes keep running the old build until restarted.\n  \
+    "  WARNING: gato found daemon state but could not verify the running process.\n  \
+     Existing `gato serve` processes keep running the old build until restarted.\n  \
      This usually means the daemon belongs to another user (a root service unit,\n  \
-     or `sudo aoe serve`), and `aoe serve --restart` refuses what it cannot\n  \
+     or `sudo gato serve`), and `gato serve --restart` refuses what it cannot\n  \
      verify: restart it as its owner, or through its terminal or service manager."
 }
 
 #[cfg(feature = "serve")]
 fn manual_update_restart_hint() -> &'static str {
-    "  WARNING: existing `aoe serve` processes keep running the old build until\n  \
-     restarted. If started with `aoe serve --daemon`, run `aoe serve --restart`;\n  \
+    "  WARNING: existing `gato serve` processes keep running the old build until\n  \
+     restarted. If started with `gato serve --daemon`, run `gato serve --restart`;\n  \
      otherwise restart it through its terminal or service manager."
 }
 
-/// Spawn the freshly installed binary as `aoe serve --restart`. Best
+/// Spawn the freshly installed binary as `gato serve --restart`. Best
 /// effort: on any failure we fall back to the manual hint rather than
 /// failing the whole update, which already succeeded.
 #[cfg(feature = "serve")]
@@ -265,14 +265,14 @@ fn restart_via_new_binary(binary_path: &Path) {
             println!("{}", daemon_restart_hint());
         }
         Err(e) => {
-            eprintln!("Failed to launch `aoe serve --restart`: {e}");
+            eprintln!("Failed to launch `gato serve --restart`: {e}");
             println!("{}", daemon_restart_hint());
         }
     }
 }
 
 /// Reminder printed after a successful in-place update: a running
-/// `aoe serve` daemon keeps executing the old code it already loaded
+/// `gato serve` daemon keeps executing the old code it already loaded
 /// until it is restarted, and its structured view workers survive that restart by
 /// design (see #1037). The new binary therefore does not take effect
 /// anywhere until the daemon restarts; once it does, a worker left on the
@@ -280,21 +280,21 @@ fn restart_via_new_binary(binary_path: &Path) {
 /// build automatically (see #1754). Surfacing this avoids the silent
 /// mixed-version trap where a freshly-shipped fix appears not to work.
 fn daemon_restart_hint() -> &'static str {
-    "  WARNING: if `aoe serve` is running, restart it (`aoe serve --restart`) so the daemon\n  \
+    "  WARNING: if `gato serve` is running, restart it (`gato serve --restart`) so the daemon\n  \
      picks up the new binary. Acp workers from the old build finish their\n  \
      current turn, then respawn on the new build."
 }
 
 /// Reminder printed after a successful in-place update. A static completion
 /// file does not refresh itself, so it goes stale once the new binary adds or
-/// renames commands. We deliberately do not rewrite the file: aoe does not
+/// renames commands. We deliberately do not rewrite the file: gato does not
 /// track which paths the user installed completions to, and overwriting files
 /// it does not own (dotfile-managed symlinks, system paths) is unsafe. The
 /// eval-on-startup setup avoids the problem entirely.
 fn completion_refresh_hint() -> &'static str {
     "  If you use static shell completions, regenerate them so they pick up new\n  \
-     commands, e.g. `aoe completion zsh > ~/.zfunc/_aoe`. Eval-on-startup setups\n  \
-     stay in sync automatically: https://www.agent-of-empires.com/guides/shell-completions/"
+     commands, e.g. `gato completion zsh > ~/.zfunc/_gato`. Eval-on-startup setups\n  \
+     stay in sync automatically."
 }
 
 #[cfg(test)]
@@ -304,8 +304,7 @@ mod tests {
     #[test]
     fn hint_points_at_regen_and_eval_alternative() {
         let hint = completion_refresh_hint();
-        assert!(hint.contains("aoe completion"));
-        assert!(hint.contains("guides/shell-completions"));
+        assert!(hint.contains("gato completion"));
         // Mentions the always-fresh alternative so users can avoid manual refresh.
         assert!(hint.to_lowercase().contains("eval"));
     }
@@ -315,12 +314,12 @@ mod tests {
         let hint = daemon_restart_hint();
         assert!(hint.contains("WARNING:"));
         // Points the user at the restart that actually applies the binary.
-        assert!(hint.contains("aoe serve --restart"));
+        assert!(hint.contains("gato serve --restart"));
         // Sets the expectation that workers converge to the new build.
         assert!(hint.to_lowercase().contains("respawn"));
 
         // Every hint has to name a recovery path the reader can actually take,
-        // since each one is printed in place of the restart aoe declined to do.
+        // since each one is printed in place of the restart gato declined to do.
         #[cfg(feature = "serve")]
         {
             // The unverified case is usually another user's daemon, so the hint
@@ -330,17 +329,17 @@ mod tests {
             assert!(fallback.contains("terminal or service manager"));
 
             // An externally launched daemon must be sent to its launcher, not
-            // to `aoe serve --restart`, which refuses a daemon it did not start.
+            // to `gato serve --restart`, which refuses a daemon it did not start.
             let external = super::external_restart_hint();
             assert!(external.contains("WARNING:"));
-            assert!(!external.contains("aoe serve --restart"));
+            assert!(!external.contains("gato serve --restart"));
             assert!(external.contains("service manager"));
 
             // The manual-install path cannot know how the daemon was launched,
             // so it has to cover both recoveries.
             let manual = super::manual_update_restart_hint();
             assert!(manual.contains("WARNING:"));
-            assert!(manual.contains("aoe serve --restart"));
+            assert!(manual.contains("gato serve --restart"));
             assert!(manual.contains("terminal or service manager"));
         }
     }

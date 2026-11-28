@@ -48,12 +48,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(name = "gato")]
 #[command(about = "Gato — Terminal command center for parallel AI coding agents")]
 #[command(version = VERSION)]
-#[command(
-    long_about = "Gato (formerly Agent of Empires / aoe) is a terminal command center that uses \
+#[command(long_about = "Gato is a terminal command center that uses \
     tmux to run, monitor, and preview parallel AI coding agents like Claude Code, Antigravity, \
     Codex, Gemini, and OpenCode.\n\n\
-    Run without arguments to launch the TUI dashboard."
-)]
+    Run without arguments to launch the TUI dashboard.")]
 pub struct Cli {
     /// Profile to use (separate workspace with its own sessions)
     #[arg(short = 'p', long, global = true, env = "AGENT_OF_EMPIRES_PROFILE")]
@@ -62,7 +60,7 @@ pub struct Cli {
     /// Attach to a remote agent daemon instead of using the local
     /// session list. Equivalent to setting `AOE_DAEMON_URL`; pair with
     /// `AOE_DAEMON_TOKEN` for the bearer token. Only meaningful at the
-    /// no-subcommand `aoe` invocation (the TUI dashboard); ignored
+    /// no-subcommand `gato` invocation (the TUI dashboard); ignored
     /// otherwise.
     #[arg(long, global = true, env = "AOE_DAEMON_URL")]
     pub daemon_url: Option<String>,
@@ -79,7 +77,7 @@ pub enum Commands {
     /// List supported agents and their install status
     Agents,
 
-    /// Initialize .agent-of-empires/config.toml in a repository
+    /// Initialize repository configuration in a repository
     Init(InitArgs),
 
     /// List all sessions
@@ -90,7 +88,7 @@ pub enum Commands {
     /// (tmux agent panes and ACP structured-view workers), one row each.
     Ps(PsArgs),
 
-    /// View the configured AoE log file with a pretty viewer
+    /// View the configured Gato log file with a pretty viewer
     Logs(LogsArgs),
 
     /// Get or set the running daemon's log filter at runtime.
@@ -114,11 +112,11 @@ pub enum Commands {
     /// and checkpoints in one read-only projection
     Fleet(FleetArgs),
 
-    /// Force-stop everything aoe is running: the serve daemon, all agent
-    /// workers, and all aoe tmux sessions. Destructive and unprompted.
+    /// Force-stop everything gato is running: the serve daemon, all agent
+    /// workers, and all gato tmux sessions. Destructive and unprompted.
     Killall(KillallArgs),
 
-    /// Internal: trap for `aoe stop`, which is not a command in aoe (stopping
+    /// Internal: trap for `gato stop`, which is not a command in gato (stopping
     /// is always scoped to a noun). Redirects users to `session stop`,
     /// `acp stop`, `serve --stop`, or `killall`. Hidden from help.
     #[command(name = "stop", hide = true)]
@@ -217,7 +215,7 @@ pub enum Commands {
     #[cfg(feature = "serve")]
     Serve(ServeArgs),
 
-    /// Print the current dashboard URL of a running `aoe serve` daemon
+    /// Print the current dashboard URL of a running `gato serve` daemon
     #[cfg(feature = "serve")]
     Url(UrlArgs),
 
@@ -228,9 +226,9 @@ pub enum Commands {
         command: AcpCommands,
     },
 
-    /// Internal: per-acp-worker shim spawned by `aoe serve`. Owns the
+    /// Internal: per-acp-worker shim spawned by `gato serve`. Owns the
     /// agent subprocess and outlives the daemon so workers survive
-    /// `aoe serve --stop`. Hidden from help.
+    /// `gato serve --stop`. Hidden from help.
     #[cfg(feature = "serve")]
     #[command(name = "__acp-runner", hide = true)]
     AcpRunner(Box<crate::process::runner::AcpRunnerArgs>),
@@ -241,10 +239,10 @@ pub enum Commands {
     #[command(name = "__extract-session-id", hide = true)]
     ExtractSessionId(ExtractSessionIdArgs),
 
-    /// Uninstall Agent of Empires
+    /// Uninstall Gato
     Uninstall(UninstallArgs),
 
-    /// Update aoe to the latest release
+    /// Update Gato to the latest release
     Update(UpdateArgs),
 
     /// Generate shell completions

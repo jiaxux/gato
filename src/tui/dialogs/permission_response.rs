@@ -140,7 +140,7 @@ impl PermissionResponseDialog {
                 Style::default().fg(theme.title).bold(),
             )),
             Line::from(Span::styled(
-                "AoE sends these as raw keystrokes; make sure the prompt is on screen.",
+                "Gato sends these as raw keystrokes; make sure the prompt is on screen.",
                 Style::default().fg(theme.dimmed),
             )),
         ])

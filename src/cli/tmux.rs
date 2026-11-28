@@ -8,7 +8,7 @@ pub enum TmuxCommands {
     /// Output session info for use in custom tmux status bar
     ///
     /// Add this to your ~/.tmux.conf:
-    ///   set -g status-right "#(aoe tmux status)"
+    ///   set -g status-right "#(gato tmux status)"
     Status(TmuxStatusArgs),
 }
 
@@ -33,7 +33,7 @@ pub fn run_status(args: TmuxStatusArgs) -> Result<()> {
                 });
                 println!("{}", serde_json::to_string(&json)?);
             } else {
-                let mut output = format!("aoe: {}", info.title);
+                let mut output = format!("gato: {}", info.title);
                 if let Some(b) = &info.branch {
                     output.push_str(" | ");
                     output.push_str(b);
