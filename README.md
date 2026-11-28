@@ -6,7 +6,9 @@
 
 <h1>Gato</h1>
 
-<h3><strong>G</strong>ood <strong>A</strong>gen<strong>T</strong>s <strong>O</strong>rchestrator</h3>
+<p>
+  <img src="assets/gato-subtitle.svg" alt="Good AgenTs Orchestrator" height="36">
+</p>
 
 <p><em>Wizard Rico's Kanagawa Command Center for Parallel AI Coding Agents</em></p>
 
