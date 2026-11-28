@@ -97,23 +97,18 @@ impl WindowLayout {
     }
 
     /// Composite with the first pane's rows swapped for `rows`, for the live
-    /// path's fresh VT-grid frame over a cached layout.
+    /// path's fresh VT-grid frame over a cached layout without cloning any
+    /// pane's row vectors.
     pub(crate) fn composite_with_first_pane_rows(&self, rows: &[String]) -> String {
         let Some(first) = self.panes.first() else {
             return self.composite();
         };
-        let mut panes: Vec<CapturedPane> = Vec::with_capacity(self.panes.len());
-        panes.push(CapturedPane {
-            geom: first.geom,
-            rows: rows.to_vec(),
-        });
+        let mut panes: Vec<(PaneGeom, &[String])> = Vec::with_capacity(self.panes.len());
+        panes.push((first.geom, rows));
         for pane in &self.panes[1..] {
-            panes.push(CapturedPane {
-                geom: pane.geom,
-                rows: pane.rows.clone(),
-            });
+            panes.push((pane.geom, pane.rows.as_slice()));
         }
-        composite_window(self.window_width, self.window_height, &panes)
+        composite_window_borrowed(self.window_width, self.window_height, &panes)
     }
 }
 
@@ -187,18 +182,19 @@ pub(crate) fn composite_window(
     window_height: u16,
     panes: &[CapturedPane],
 ) -> String {
-    let mut out = String::new();
+    let borrowed: Vec<(PaneGeom, &[String])> =
+        panes.iter().map(|p| (p.geom, p.rows.as_slice())).collect();
+    composite_window_borrowed(window_width, window_height, &borrowed)
+}
+
+fn composite_window_borrowed(
+    window_width: u16,
+    window_height: u16,
+    panes: &[(PaneGeom, &[String])],
+) -> String {
+    let mut out = String::with_capacity(usize::from(window_width) * usize::from(window_height));
     for row in 0..window_height {
-        // An unclaimed cell is a border only where it actually separates two
-        // panes, and which glyph depends on the direction it separates them
-        // in: a pane directly above or below makes it part of a horizontal
-        // rule, a pane to the left or right makes it part of a vertical one.
-        // A cell with no pane on any side is void (the dead corner beside a
-        // short pane) and stays blank rather than drawing a border to nowhere,
-        // UNLESS a pane touches it diagonally, which only happens where a
-        // horizontal and a vertical rule cross. Those cells used to render as a
-        // hole in the middle of an otherwise unbroken rule.
-        let covered = |r: u16, c: u16| panes.iter().any(|p| p.geom.covers(r, c));
+        let covered = |r: u16, c: u16| panes.iter().any(|(geom, _)| geom.covers(r, c));
         let gap_fill = |col: u16| -> char {
             let up = row.checked_sub(1);
             let left = col.checked_sub(1);
@@ -219,7 +215,7 @@ pub(crate) fn composite_window(
             }
         };
 
-        let mut line = String::new();
+        let mut line = String::with_capacity(usize::from(window_width));
         let mut col = 0u16;
         // Whether the last thing written was pane content, whose SGR state may
         // still be live. `capture_rows_padded` only resets when it actually pads,
@@ -229,10 +225,10 @@ pub(crate) fn composite_window(
         while col < window_width {
             let hit = panes
                 .iter()
-                .find(|p| p.geom.left == col && p.geom.covers_row(row));
+                .find(|(geom, _)| geom.left == col && geom.covers_row(row));
             match hit {
-                Some(pane) if pane.geom.width > 0 => {
-                    if let Some(text) = pane.rows.get((row - pane.geom.top) as usize) {
+                Some((geom, rows)) if geom.width > 0 => {
+                    if let Some(text) = rows.get((row - geom.top) as usize) {
                         line.push_str(text);
                         // A row that already ends in the padding reset needs no
                         // second one; only a fill running to the pane's own right
@@ -241,9 +237,9 @@ pub(crate) fn composite_window(
                     } else {
                         // Short capture (pane resized mid-frame): pad rather
                         // than shift every pane to its right.
-                        line.extend(std::iter::repeat_n(' ', pane.geom.width as usize));
+                        line.extend(std::iter::repeat_n(' ', geom.width as usize));
                     }
-                    col = col.saturating_add(pane.geom.width);
+                    col = col.saturating_add(geom.width);
                 }
                 _ => {
                     if sgr_live {

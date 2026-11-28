@@ -10,25 +10,50 @@ use std::sync::OnceLock;
 pub(crate) const PANE_ENV_FILE_PREFIX: &str = "aoe-pane-env-";
 
 pub fn strip_ansi(content: &str) -> String {
-    let mut result = strip_osc_st(content);
-
-    while let Some(start) = result.find("\x1b[") {
-        let rest = &result[start + 2..];
-        let end_offset = rest
-            .find(|c: char| c.is_ascii_alphabetic())
-            .map(|i| i + 1)
-            .unwrap_or(rest.len());
-        result = format!("{}{}", &result[..start], &result[start + 2 + end_offset..]);
+    if !content.contains('\x1b') {
+        return content.to_string();
     }
 
-    while let Some(start) = result.find("\x1b]") {
-        if let Some(end) = result[start..].find('\x07') {
-            result = format!("{}{}", &result[..start], &result[start + end + 1..]);
+    let mut current: std::borrow::Cow<'_, str> = if content.contains("\x1b]") {
+        std::borrow::Cow::Owned(strip_osc_st(content))
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    };
+
+    // Strip CSI sequences (`\x1b[...<ascii_alphabetic>`) in linear time rather
+    // than re-allocating the entire buffer per escape. Re-runs only if splicing
+    // exposed a newly adjacent `\x1b[` (effectively never in real pane output).
+    while current.contains("\x1b[") {
+        let mut out = String::with_capacity(current.len());
+        let mut remaining = current.as_ref();
+        while let Some(start) = remaining.find("\x1b[") {
+            out.push_str(&remaining[..start]);
+            let rest = &remaining[start + 2..];
+            let end_offset = rest
+                .find(|c: char| c.is_ascii_alphabetic())
+                .map(|i| i + 1)
+                .unwrap_or(rest.len());
+            remaining = &rest[end_offset..];
+        }
+        out.push_str(remaining);
+        current = std::borrow::Cow::Owned(out);
+    }
+
+    // Strip BEL-terminated OSC sequences (`\x1b]...\x07`) in a single pass.
+    if !current.contains("\x1b]") {
+        return current.into_owned();
+    }
+    let mut result = String::with_capacity(current.len());
+    let mut remaining = current.as_ref();
+    while let Some(start) = remaining.find("\x1b]") {
+        if let Some(end) = remaining[start..].find('\x07') {
+            result.push_str(&remaining[..start]);
+            remaining = &remaining[start + end + 1..];
         } else {
             break;
         }
     }
-
+    result.push_str(remaining);
     result
 }
 
@@ -352,24 +377,6 @@ pub(crate) fn pane_current_command(session_name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn pane_start_command_is_protected(session_name: &str) -> bool {
-    let Some(target) = exact_pane_target(session_name) else {
-        return false;
-    };
-    crate::tmux::tmux_query_command()
-        .args([
-            "display-message",
-            "-t",
-            &target,
-            "-p",
-            "#{pane_start_command}",
-        ])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .is_some_and(|command| command.contains(PANE_ENV_FILE_PREFIX))
-}
-
 // Shells that indicate the agent is not running (the pane was restored by
 // tmux-resurrect, the agent crashed back to a prompt, or the user exited).
 const KNOWN_SHELLS: &[&str] = &[
@@ -389,10 +396,32 @@ pub(crate) fn is_pane_running_shell_command(
 }
 
 pub fn is_pane_running_shell(session_name: &str) -> bool {
-    let Some(current_command) = pane_current_command(session_name) else {
+    // Query both `#{pane_current_command}` and `#{pane_start_command}` in one
+    // `display-message` fork instead of two sequential probes.
+    let Some(target) = exact_pane_target(session_name) else {
         return false;
     };
-    if !is_shell_command(&current_command) {
+    let Some(raw) = crate::tmux::tmux_query_command()
+        .args([
+            "display-message",
+            "-t",
+            &target,
+            "-p",
+            "#{pane_current_command}|#{pane_start_command}",
+        ])
+        .output()
+        .ok()
+        .and_then(|o| o.status.success().then_some(o.stdout))
+        .and_then(|stdout| String::from_utf8(stdout).ok())
+    else {
+        return false;
+    };
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let (current_command, start_command) = match trimmed.split_once('|') {
+        Some((cur, start)) => (cur.trim(), start),
+        None => (trimmed.trim(), ""),
+    };
+    if current_command.is_empty() || !is_shell_command(current_command) {
         return false;
     }
 
@@ -403,8 +432,8 @@ pub fn is_pane_running_shell(session_name: &str) -> bool {
     // exits the pane becomes dead instead of returning to a prompt. Do not
     // mistake this live wrapper for a resurrected or interactive shell.
     is_pane_running_shell_command(
-        &current_command,
-        pane_start_command_is_protected(session_name),
+        current_command,
+        start_command.contains(PANE_ENV_FILE_PREFIX),
     )
 }
 

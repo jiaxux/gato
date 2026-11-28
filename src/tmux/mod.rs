@@ -880,14 +880,14 @@ pub fn stop_all_sessions() -> anyhow::Result<usize> {
 /// successful empty map is authoritative and means there are no panes.
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
-    let output = tmux_query_command()
-        .args([
-            "list-panes",
-            "-a",
-            "-F",
-            "#{session_name}|#{pane_index}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
-        ])
-        .output();
+    let mut command = tmux_query_command();
+    command.args([
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}|#{pane_index}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
+    ]);
+    let output = run_tmux_command_with_timeout(&mut command);
 
     let result: anyhow::Result<HashMap<String, PaneMetadata>> = match output {
         Ok(out) if out.status.success() => {
@@ -929,6 +929,49 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     result
 }
 
+/// Batch-fetch the live pane-0 PID for every aoe tmux session in a single
+/// `tmux list-panes -a` invocation, avoiding N per-session `display-message`
+/// forks in [`crate::process::metrics::MetricsSampler`].
+pub(crate) fn batch_pane_pids() -> HashMap<String, u32> {
+    let mut command = tmux_query_command();
+    command.args([
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}|#{pane_index}|#{pane_dead}|#{pane_pid}",
+    ]);
+    match run_tmux_command_with_timeout(&mut command) {
+        Ok(out) if out.status.success() => {
+            parse_batch_pane_pids(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => HashMap::new(),
+    }
+}
+
+fn parse_batch_pane_pids(output: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    for line in output.lines() {
+        let mut parts = line.splitn(4, FIELD_SEP);
+        let (Some(session_name), Some(pane_index), Some(pane_dead), Some(pane_pid_raw)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !session_name.starts_with(SESSION_PREFIX) || pane_index != "0" || pane_dead != "0" {
+            continue;
+        }
+        if map.contains_key(session_name) {
+            continue;
+        }
+        if let Ok(pid) = pane_pid_raw.trim().parse::<u32>() {
+            if pid > 1 {
+                map.insert(session_name.to_string(), pid);
+            }
+        }
+    }
+    map
+}
+
 /// Names of aoe tmux sessions that currently have at least one attached
 /// client, from a single `tmux list-sessions` call.
 ///
@@ -938,9 +981,9 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
 /// pass" rather than "nothing attached", so a transient tmux glitch cannot
 /// kill a pane the user is sitting in.
 pub fn attached_session_names() -> anyhow::Result<HashSet<String>> {
-    let output = tmux_query_command()
-        .args(["list-sessions", "-F", "#{session_name}|#{session_attached}"])
-        .output();
+    let mut command = tmux_query_command();
+    command.args(["list-sessions", "-F", "#{session_name}|#{session_attached}"]);
+    let output = run_tmux_command_with_timeout(&mut command);
 
     match output {
         Ok(out) if out.status.success() => {
@@ -2795,5 +2838,25 @@ AOE_AGENT_OK\n";
             ["kimi", "omp"].iter().map(|s| s.to_string()).collect(),
             "markers parse through profile noise; mid-line and empty markers are ignored"
         );
+    }
+
+    #[test]
+    fn test_parse_batch_pane_pids_filters_dead_and_non_pane0() {
+        let output = format!(
+            "\
+{prefix}alive_1|0|0|12345\n\
+{prefix}alive_1|1|0|99999\n\
+{prefix}alive_1|0|0|54321\n\
+{prefix}dead_1|0|1|22222\n\
+other_session|0|0|33333\n\
+{prefix}bad_pid|0|0|not_a_pid\n\
+{prefix}init_pid|0|0|1\n\
+{prefix}alive_2|0|0| 44444 \n",
+            prefix = SESSION_PREFIX
+        );
+        let pids = parse_batch_pane_pids(&output);
+        assert_eq!(pids.len(), 2);
+        assert_eq!(pids.get(&format!("{SESSION_PREFIX}alive_1")), Some(&12345));
+        assert_eq!(pids.get(&format!("{SESSION_PREFIX}alive_2")), Some(&44444));
     }
 }

@@ -27,16 +27,20 @@
 //! runaway loops) never crash Gato: evaluation logs a warning, surfaces a
 //! startup diagnostic, and falls back cleanly to `config.toml` / defaults.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
 };
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value, VmState};
 use serde_json::{Map, Value as JsonValue};
+use sha2::{Digest, Sha256};
 
 use super::config::{Config, SessionConfig};
 use super::get_app_dir;
@@ -48,6 +52,176 @@ pub const LUA_CONFIG_FILENAME: &str = "init.lua";
 /// with a readable error (protects startup against accidental infinite loops).
 const MAX_LUA_INSTRUCTIONS: usize = 2_000_000;
 const HOOK_STEP_INSTRUCTIONS: u32 = 50_000;
+
+/// Racy-clean window for [`FileStamp`]: files modified within the last 2s also
+/// hash their content so rapid same-length in-place writes (e.g. fast saves or
+/// unit tests on coarse-mtime filesystems) always invalidate caches, while
+/// steady-state files (>2s old) perform only a single `stat(2)` syscall.
+const RACY_CLEAN_WINDOW: Duration = Duration::from_secs(2);
+
+/// Maximum cached `app_dir` entries kept in [`LUA_OVERLAY_CACHE`].
+const LUA_CACHE_MAX_ENTRIES: usize = 32;
+
+/// Maximum recursion depth and file count when fingerprinting `<app_dir>/lua/`.
+const LUA_SCAN_MAX_DEPTH: usize = 4;
+const LUA_SCAN_MAX_FILES: usize = 128;
+
+#[cfg(test)]
+static LUA_VM_EVAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Metadata fingerprint of a single config file, used by the global config,
+/// profile config, and `init.lua` caches to detect edits immediately while
+/// avoiding file reads and parser/VM overhead on hot paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) exists: bool,
+    pub(crate) len: u64,
+    pub(crate) modified: Option<SystemTime>,
+    #[cfg(unix)]
+    pub(crate) ino: u64,
+    #[cfg(unix)]
+    pub(crate) ctime_secs: i64,
+    #[cfg(unix)]
+    pub(crate) ctime_nsec: i64,
+    pub(crate) recent_content_hash: Option<[u8; 32]>,
+}
+
+impl FileStamp {
+    pub(crate) fn for_path(path: &Path) -> Self {
+        let Ok(meta) = fs::metadata(path) else {
+            return Self {
+                exists: false,
+                len: 0,
+                modified: None,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                ctime_secs: 0,
+                #[cfg(unix)]
+                ctime_nsec: 0,
+                recent_content_hash: None,
+            };
+        };
+        let modified = meta.modified().ok();
+        let is_recent = match modified {
+            Some(mtime) => match SystemTime::now().duration_since(mtime) {
+                Ok(age) => age <= RACY_CLEAN_WINDOW,
+                Err(_) => true, // future mtime: treat as racy
+            },
+            None => true,
+        };
+        let recent_content_hash = if is_recent {
+            fs::read(path)
+                .ok()
+                .map(|bytes| Sha256::digest(&bytes).into())
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                exists: true,
+                len: meta.len(),
+                modified,
+                ino: meta.ino(),
+                ctime_secs: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                recent_content_hash,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                exists: true,
+                len: meta.len(),
+                modified,
+                recent_content_hash,
+            }
+        }
+    }
+}
+
+/// Fingerprint `<app_dir>/init.lua` and any `*.lua` helper modules under
+/// `<app_dir>` and `<app_dir>/lua/` so live reload invalidates immediately when
+/// either `init.lua` or a `require(...)`d Lua module is edited.
+pub(crate) fn lua_fingerprint(app_dir: &Path) -> Vec<(PathBuf, FileStamp)> {
+    let init_path = lua_config_path_in(app_dir);
+    let init_stamp = FileStamp::for_path(&init_path);
+    if !init_stamp.exists {
+        return vec![(init_path, init_stamp)];
+    }
+
+    let mut files = vec![(init_path.clone(), init_stamp)];
+    // Top-level `<app_dir>/*.lua` modules (besides `init.lua`)
+    if let Ok(entries) = fs::read_dir(app_dir) {
+        for entry in entries.flatten() {
+            if files.len() >= LUA_SCAN_MAX_FILES {
+                break;
+            }
+            let path = entry.path();
+            if path != init_path
+                && path.extension().and_then(|e| e.to_str()) == Some("lua")
+                && path.is_file()
+            {
+                let stamp = FileStamp::for_path(&path);
+                files.push((path, stamp));
+            }
+        }
+    }
+    // Neovim-style `<app_dir>/lua/**/*.lua` modules
+    let lua_subdir = app_dir.join("lua");
+    if lua_subdir.is_dir() {
+        collect_lua_files(&lua_subdir, 0, &mut files);
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn collect_lua_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, FileStamp)>) {
+    if depth >= LUA_SCAN_MAX_DEPTH || out.len() >= LUA_SCAN_MAX_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= LUA_SCAN_MAX_FILES {
+            break;
+        }
+        let path = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                collect_lua_files(&path, depth + 1, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
+                let stamp = FileStamp::for_path(&path);
+                out.push((path, stamp));
+            }
+        }
+    }
+}
+
+pub(crate) type EnvSnapshot = Vec<(String, Option<OsString>)>;
+
+pub(crate) fn env_snapshot_matches(observed: &[(String, Option<OsString>)]) -> bool {
+    observed.iter().all(|(k, v)| std::env::var_os(k) == *v)
+}
+
+struct CachedLuaOverlay {
+    files: Vec<(PathBuf, FileStamp)>,
+    observed_env: EnvSnapshot,
+    result: std::result::Result<JsonValue, String>,
+}
+
+static LUA_OVERLAY_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedLuaOverlay>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn invalidate_lua_cache() {
+    if let Ok(mut cache) = LUA_OVERLAY_CACHE.lock() {
+        cache.clear();
+    }
+}
 
 /// Return the path to `<app_dir>/init.lua`.
 pub fn lua_config_path() -> Result<PathBuf> {
@@ -68,21 +242,88 @@ pub fn lua_config_exists() -> bool {
 /// effective [`Config`] and an optional human-readable warning if `init.lua`
 /// failed to parse, run, or deserialize.
 ///
+/// Reuses the cached Lua overlay when `init.lua`, its `lua/` modules, and any
+/// environment variables queried via `gato.env`/`gato.is_ssh` are unchanged so
+/// hot paths never recreate a Lua 5.4 VM, while preserving instant live reload.
+///
 /// On any Lua error, `base` is returned untouched so Gato never crashes on a
 /// typo in `init.lua` and preserves every `config.toml` setting.
 pub fn apply_init_lua(base: Config, app_dir: &Path) -> (Config, Option<String>) {
+    let (cfg, warn, _env) = apply_init_lua_with_env(base, app_dir);
+    (cfg, warn)
+}
+
+/// Same as [`apply_init_lua`], also returning the environment variables read
+/// by `init.lua` so the global `Config::load` cache can track them too.
+pub(crate) fn apply_init_lua_with_env(
+    base: Config,
+    app_dir: &Path,
+) -> (Config, Option<String>, EnvSnapshot) {
     let path = lua_config_path_in(app_dir);
-    if !path.exists() {
-        return (base, None);
+    let files = lua_fingerprint(app_dir);
+    if !files.iter().any(|(p, stamp)| p == &path && stamp.exists) {
+        return (base, None, Vec::new());
     }
 
-    match eval_and_merge(&base, app_dir, &path) {
-        Ok(merged) => (merged, None),
-        Err(err) => {
-            let msg = format_lua_warning(&path, &err);
-            tracing::warn!(target: "session.lua_config", "{msg}");
-            (base, Some(msg))
+    // Fast path: reuse cached overlay when file stamps and observed env match.
+    let cached = {
+        let cache = LUA_OVERLAY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .get(app_dir)
+            .filter(|entry| entry.files == files && env_snapshot_matches(&entry.observed_env))
+            .map(|entry| (entry.result.clone(), entry.observed_env.clone()))
+    };
+
+    if let Some((result, observed_env)) = cached {
+        return match result {
+            Ok(overlay) => match merge_overlay_onto_config(&base, &overlay) {
+                Ok(merged) => (merged, None, observed_env),
+                Err(err) => (base, Some(format_lua_warning(&path, &err)), observed_env),
+            },
+            Err(msg) => (base, Some(msg), observed_env),
+        };
+    }
+
+    // Cache miss: evaluate init.lua in a fresh sandboxed Lua 5.4 VM.
+    let (eval_result, observed_env) = match fs::read_to_string(&path)
+        .with_context(|| format!("could not read {}", path.display()))
+    {
+        Ok(source) => match eval_lua_source_tracked(&source, app_dir, &path) {
+            Ok((overlay, env)) => (Ok(overlay), env),
+            Err((err, env)) => (Err(format_lua_warning(&path, &err)), env),
+        },
+        Err(err) => (Err(format_lua_warning(&path, &err)), Vec::new()),
+    };
+
+    if let Err(ref msg) = eval_result {
+        tracing::warn!(target: "session.lua_config", "{msg}");
+    }
+
+    {
+        let mut cache = LUA_OVERLAY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= LUA_CACHE_MAX_ENTRIES && !cache.contains_key(app_dir) {
+            cache.clear();
         }
+        cache.insert(
+            app_dir.to_path_buf(),
+            CachedLuaOverlay {
+                files,
+                observed_env: observed_env.clone(),
+                result: eval_result.clone(),
+            },
+        );
+    }
+
+    match eval_result {
+        Ok(overlay) => match merge_overlay_onto_config(&base, &overlay) {
+            Ok(merged) => (merged, None, observed_env),
+            Err(err) => {
+                let msg = format_lua_warning(&path, &err);
+                tracing::warn!(target: "session.lua_config", "{msg}");
+                (base, Some(msg), observed_env)
+            }
+        },
+        Err(msg) => (base, Some(msg), observed_env),
     }
 }
 
@@ -122,90 +363,126 @@ fn eval_and_merge(base: &Config, app_dir: &Path, init_path: &Path) -> Result<Con
 /// and `<app_dir>/lua/?.lua` module search paths, returning the normalized
 /// JSON overlay object.
 pub fn eval_lua_source(source: &str, app_dir: &Path, chunk_path: &Path) -> Result<JsonValue> {
-    let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())
-        .map_err(|e| anyhow!("failed to initialize Lua 5.4 VM: {e}"))?;
+    eval_lua_source_tracked(source, app_dir, chunk_path)
+        .map(|(overlay, _)| overlay)
+        .map_err(|(err, _)| err)
+}
 
-    // Guard against runaway loops during config evaluation.
-    let executed = Arc::new(AtomicUsize::new(0));
-    let executed_hook = Arc::clone(&executed);
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(HOOK_STEP_INSTRUCTIONS),
-        move |_lua, _debug| {
-            let total = executed_hook.fetch_add(HOOK_STEP_INSTRUCTIONS as usize, Ordering::Relaxed)
-                + HOOK_STEP_INSTRUCTIONS as usize;
-            if total > MAX_LUA_INSTRUCTIONS {
-                Err(mlua::Error::RuntimeError(format!(
-                    "init.lua exceeded instruction limit ({MAX_LUA_INSTRUCTIONS} instructions)"
-                )))
-            } else {
-                Ok(VmState::Continue)
-            }
-        },
-    );
+type ObservedEnvMap = Arc<Mutex<BTreeMap<String, Option<OsString>>>>;
+type TrackedEvalResult =
+    std::result::Result<(JsonValue, EnvSnapshot), (anyhow::Error, EnvSnapshot)>;
 
-    // Configure Neovim-style `package.path` (<app_dir>/lua/?.lua, etc.) and
-    // disable native C module loading for safety.
-    configure_package_paths(&lua, app_dir)
-        .map_err(|e| anyhow!("failed to configure Lua package.path: {e}"))?;
+fn eval_lua_source_tracked(source: &str, app_dir: &Path, chunk_path: &Path) -> TrackedEvalResult {
+    #[cfg(test)]
+    LUA_VM_EVAL_COUNT.fetch_add(1, Ordering::Relaxed);
 
-    // Register built-in `gato` module (`require("gato")`) and capture calls to
-    // `gato.setup(opts)`.
-    let setup_calls: Arc<Mutex<Vec<JsonValue>>> = Arc::new(Mutex::new(Vec::new()));
-    let gato_module = build_gato_module(&lua, app_dir, Arc::clone(&setup_calls))
+    let observed_env: ObservedEnvMap = Arc::new(Mutex::new(BTreeMap::new()));
+    let snapshot_env = |map: &ObservedEnvMap| -> EnvSnapshot {
+        map.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+
+    let res = (|| -> Result<JsonValue> {
+        let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())
+            .map_err(|e| anyhow!("failed to initialize Lua 5.4 VM: {e}"))?;
+
+        // Guard against runaway loops during config evaluation.
+        let executed = Arc::new(AtomicUsize::new(0));
+        let executed_hook = Arc::clone(&executed);
+        lua.set_hook(
+            HookTriggers::new().every_nth_instruction(HOOK_STEP_INSTRUCTIONS),
+            move |_lua, _debug| {
+                let total = executed_hook
+                    .fetch_add(HOOK_STEP_INSTRUCTIONS as usize, Ordering::Relaxed)
+                    + HOOK_STEP_INSTRUCTIONS as usize;
+                if total > MAX_LUA_INSTRUCTIONS {
+                    Err(mlua::Error::RuntimeError(format!(
+                        "init.lua exceeded instruction limit ({MAX_LUA_INSTRUCTIONS} instructions)"
+                    )))
+                } else {
+                    Ok(VmState::Continue)
+                }
+            },
+        );
+
+        // Configure Neovim-style `package.path` (<app_dir>/lua/?.lua, etc.) and
+        // disable native C module loading for safety.
+        configure_package_paths(&lua, app_dir)
+            .map_err(|e| anyhow!("failed to configure Lua package.path: {e}"))?;
+
+        // Register built-in `gato` module (`require("gato")`) and capture calls to
+        // `gato.setup(opts)`.
+        let setup_calls: Arc<Mutex<Vec<JsonValue>>> = Arc::new(Mutex::new(Vec::new()));
+        let gato_module = build_gato_module(
+            &lua,
+            app_dir,
+            Arc::clone(&setup_calls),
+            Arc::clone(&observed_env),
+        )
         .map_err(|e| anyhow!("failed to build built-in 'gato' Lua module: {e}"))?;
 
-    let package: Table = lua
-        .globals()
-        .get("package")
-        .map_err(|e| anyhow!("Lua 'package' table unavailable: {e}"))?;
-    let loaded: Table = package
-        .get("loaded")
-        .map_err(|e| anyhow!("Lua 'package.loaded' table unavailable: {e}"))?;
-    loaded
-        .set("gato", gato_module.clone())
-        .map_err(|e| anyhow!("failed to register 'gato' in package.loaded: {e}"))?;
-    lua.globals()
-        .set("gato", gato_module)
-        .map_err(|e| anyhow!("failed to register global 'gato': {e}"))?;
+        let package: Table = lua
+            .globals()
+            .get("package")
+            .map_err(|e| anyhow!("Lua 'package' table unavailable: {e}"))?;
+        let loaded: Table = package
+            .get("loaded")
+            .map_err(|e| anyhow!("Lua 'package.loaded' table unavailable: {e}"))?;
+        loaded
+            .set("gato", gato_module.clone())
+            .map_err(|e| anyhow!("failed to register 'gato' in package.loaded: {e}"))?;
+        lua.globals()
+            .set("gato", gato_module)
+            .map_err(|e| anyhow!("failed to register global 'gato': {e}"))?;
 
-    // Execute the user's init.lua chunk.
-    let chunk_name = format!("@{}", chunk_path.display());
-    let returned: Value = lua
-        .load(source)
-        .set_name(&chunk_name)
-        .eval()
-        .map_err(|e| anyhow!("{e}"))?;
+        // Execute the user's init.lua chunk.
+        let chunk_name = format!("@{}", chunk_path.display());
+        let returned: Value = lua
+            .load(source)
+            .set_name(&chunk_name)
+            .eval()
+            .map_err(|e| anyhow!("{e}"))?;
 
-    // Combine `gato.setup(...)` calls (in order) and an optional returned table
-    // (`return { ... }`).
-    let mut combined = JsonValue::Object(Map::new());
-    let calls = setup_calls
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for call in calls.iter() {
-        merge_overlay_objects(&mut combined, call);
-    }
+        // Combine `gato.setup(...)` calls (in order) and an optional returned table
+        // (`return { ... }`).
+        let mut combined = JsonValue::Object(Map::new());
+        let calls = setup_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for call in calls.iter() {
+            merge_overlay_objects(&mut combined, call);
+        }
 
-    match returned {
-        Value::Nil => {}
-        Value::Table(_) => {
-            let ret_json = lua_table_to_json(&lua, returned)
-                .map_err(|e| anyhow!("invalid returned config table: {e}"))?;
-            // If the user wrote `return gato.setup({...})`, the returned table
-            // equals the last setup call; merging is idempotent either way.
-            if calls.last() != Some(&ret_json) {
-                merge_overlay_objects(&mut combined, &ret_json);
+        match returned {
+            Value::Nil => {}
+            Value::Table(_) => {
+                let ret_json = lua_table_to_json(&lua, returned)
+                    .map_err(|e| anyhow!("invalid returned config table: {e}"))?;
+                // If the user wrote `return gato.setup({...})`, the returned table
+                // equals the last setup call; merging is idempotent either way.
+                if calls.last() != Some(&ret_json) {
+                    merge_overlay_objects(&mut combined, &ret_json);
+                }
+            }
+            other => {
+                return Err(anyhow!(
+                    "init.lua must return nil or a config table, got {}",
+                    other.type_name()
+                ));
             }
         }
-        other => {
-            return Err(anyhow!(
-                "init.lua must return nil or a config table, got {}",
-                other.type_name()
-            ));
-        }
-    }
 
-    Ok(normalize_lua_shorthands(combined))
+        Ok(normalize_lua_shorthands(combined))
+    })();
+
+    let env = snapshot_env(&observed_env);
+    match res {
+        Ok(overlay) => Ok((overlay, env)),
+        Err(err) => Err((err, env)),
+    }
 }
 
 fn configure_package_paths(lua: &Lua, app_dir: &Path) -> mlua::Result<()> {
@@ -228,6 +505,7 @@ fn build_gato_module(
     lua: &Lua,
     app_dir: &Path,
     setup_calls: Arc<Mutex<Vec<JsonValue>>>,
+    observed_env: ObservedEnvMap,
 ) -> mlua::Result<Table> {
     let gato = lua.create_table()?;
 
@@ -263,16 +541,31 @@ fn build_gato_module(
         lua.create_function(|_, ()| Ok(std::env::consts::ARCH.to_string()))?,
     )?;
 
+    let env_for_host = Arc::clone(&observed_env);
     gato.set(
         "hostname",
-        lua.create_function(|_, ()| Ok(current_hostname()))?,
+        lua.create_function(move |_, ()| {
+            record_env_lookup(&env_for_host, "HOSTNAME");
+            record_env_lookup(&env_for_host, "COMPUTERNAME");
+            Ok(current_hostname())
+        })?,
     )?;
 
-    gato.set("is_ssh", lua.create_function(|_, ()| Ok(is_ssh_session()))?)?;
+    let env_for_ssh = Arc::clone(&observed_env);
+    gato.set(
+        "is_ssh",
+        lua.create_function(move |_, ()| {
+            record_env_lookup(&env_for_ssh, "SSH_TTY");
+            record_env_lookup(&env_for_ssh, "SSH_CONNECTION");
+            Ok(is_ssh_session())
+        })?,
+    )?;
 
+    let env_for_get = Arc::clone(&observed_env);
     gato.set(
         "env",
-        lua.create_function(|_, (name, default): (String, Option<String>)| {
+        lua.create_function(move |_, (name, default): (String, Option<String>)| {
+            record_env_lookup(&env_for_get, &name);
             Ok(std::env::var(&name).ok().or(default))
         })?,
     )?;
@@ -284,6 +577,15 @@ fn build_gato_module(
     )?;
 
     Ok(gato)
+}
+
+fn record_env_lookup(observed: &ObservedEnvMap, name: &str) {
+    let val = std::env::var_os(name);
+    observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(name.to_string())
+        .or_insert(val);
 }
 
 fn current_hostname() -> String {
@@ -416,12 +718,15 @@ fn normalize_lua_shorthands(mut root: JsonValue) -> JsonValue {
     root
 }
 
-fn known_session_keys() -> std::collections::HashSet<String> {
-    serde_json::to_value(SessionConfig::default())
-        .ok()
-        .and_then(|v| v.as_object().cloned())
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default()
+fn known_session_keys() -> &'static HashSet<String> {
+    static KEYS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        serde_json::to_value(SessionConfig::default())
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    });
+    &KEYS
 }
 
 /// Deep-merge a Lua overlay object onto `base` and deserialize back into
@@ -909,5 +1214,62 @@ gato.setup({
         assert!(cfg.theme.colors.is_empty());
         assert!(cfg.tools.is_empty());
         assert!(cfg.keybindings.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn lua_overlay_cache_avoids_recreating_vm_and_invalidates_on_edit_or_module_change() {
+        invalidate_lua_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let lua_dir = dir.path().join("lua");
+        fs::create_dir_all(&lua_dir).unwrap();
+        fs::write(lua_dir.join("palette.lua"), r#"return "kanagawa-wave""#).unwrap();
+        fs::write(
+            dir.path().join("init.lua"),
+            r##"
+local gato = require("gato")
+local theme_name = require("palette")
+gato.setup({
+    theme = theme_name,
+    default_profile = gato.env("GATO_CACHE_TEST_PROF", "main"),
+})
+"##,
+        )
+        .unwrap();
+
+        let _env = EnvGuard::unset(&["GATO_CACHE_TEST_PROF"]);
+        let before = LUA_VM_EVAL_COUNT.load(Ordering::Relaxed);
+        let (cfg1, warn1) = apply_init_lua(Config::default(), dir.path());
+        assert!(warn1.is_none());
+        assert_eq!(cfg1.theme.name, "kanagawa-wave");
+        assert_eq!(cfg1.default_profile, "main");
+        assert_eq!(LUA_VM_EVAL_COUNT.load(Ordering::Relaxed), before + 1);
+
+        // Repeated calls with unchanged files + env must NOT spin up another Lua VM.
+        for _ in 0..5 {
+            let (cfg, warn) = apply_init_lua(Config::default(), dir.path());
+            assert!(warn.is_none());
+            assert_eq!(cfg.theme.name, "kanagawa-wave");
+            assert_eq!(cfg.default_profile, "main");
+        }
+        assert_eq!(
+            LUA_VM_EVAL_COUNT.load(Ordering::Relaxed),
+            before + 1,
+            "unchanged init.lua must hit cache without creating a new Lua VM"
+        );
+
+        // Editing a required module under `lua/` invalidates immediately (live reload).
+        fs::write(lua_dir.join("palette.lua"), r#"return "dracula""#).unwrap();
+        let (cfg2, warn2) = apply_init_lua(Config::default(), dir.path());
+        assert!(warn2.is_none());
+        assert_eq!(cfg2.theme.name, "dracula");
+        assert_eq!(LUA_VM_EVAL_COUNT.load(Ordering::Relaxed), before + 2);
+
+        // Changing a queried env var invalidates immediately.
+        let _env2 = EnvGuard::set(&[("GATO_CACHE_TEST_PROF", "work")]);
+        let (cfg3, warn3) = apply_init_lua(Config::default(), dir.path());
+        assert!(warn3.is_none());
+        assert_eq!(cfg3.default_profile, "work");
+        assert_eq!(LUA_VM_EVAL_COUNT.load(Ordering::Relaxed), before + 3);
     }
 }

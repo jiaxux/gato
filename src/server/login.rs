@@ -241,6 +241,18 @@ impl LoginManager {
         }
     }
 
+    /// Async counterpart to [`Self::verify_passphrase`] that runs CPU-heavy
+    /// Argon2id verification on tokio's blocking pool so concurrent WebSocket
+    /// streams and API requests are not stalled.
+    pub async fn verify_passphrase_async(&self, input: String) -> bool {
+        let Some(hash) = self.passphrase_hash.clone() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || argon2_verify(&input, &hash))
+            .await
+            .unwrap_or(false)
+    }
+
     /// Create a new login session bound to a device. Returns the
     /// session ID (64-char hex). `binding_secret_bytes` is the raw 32
     /// random bytes the client generated; only its SHA-256 hash is
@@ -1002,7 +1014,11 @@ pub async fn login_handler(
         "Login attempt"
     );
 
-    if state.login_manager.verify_passphrase(&login_req.passphrase) {
+    if state
+        .login_manager
+        .verify_passphrase_async(login_req.passphrase)
+        .await
+    {
         state.rate_limiter.record_success(client_ip).await;
 
         // Captured for the persisted session's connected-devices label
@@ -1161,7 +1177,8 @@ pub async fn elevate_handler(
 
     if !state
         .login_manager
-        .verify_passphrase(&elevate_req.passphrase)
+        .verify_passphrase_async(elevate_req.passphrase)
+        .await
     {
         let ip_locked = state.rate_limiter.record_failure(client_ip).await;
         let session_locked = state
@@ -2013,5 +2030,27 @@ mod tests {
 
         // The symlink target is untouched: the startup rewrite was skipped.
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn verify_passphrase_async_matches_sync_semantics() {
+        let enabled = LoginManager::new(Some("correct-horse-battery"));
+        assert!(
+            enabled
+                .verify_passphrase_async("correct-horse-battery".to_string())
+                .await
+        );
+        assert!(
+            !enabled
+                .verify_passphrase_async("wrong-passphrase".to_string())
+                .await
+        );
+
+        let disabled = LoginManager::new(None);
+        assert!(
+            !disabled
+                .verify_passphrase_async("anything".to_string())
+                .await
+        );
     }
 }

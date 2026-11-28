@@ -1,5 +1,7 @@
 //! Preview panel component
 
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ansi_to_tui::IntoText;
@@ -173,17 +175,16 @@ impl Preview {
 
         if let Some(info_area) = layout.info {
             // Minimal info for terminal view.
-            let (status_dot, status_label, status_style) = if terminal_running {
+            let (status_text, status_style) = if terminal_running {
                 (
-                    "● ",
-                    "Running",
+                    " ● Running ",
                     Style::default()
                         .fg(theme.terminal_active)
                         .bg(theme.pill_bg())
                         .bold(),
                 )
             } else {
-                ("○ ", "Not started", Style::default().fg(theme.dimmed))
+                ("○ Not started", Style::default().fg(theme.dimmed))
             };
             let mut info_lines = vec![
                 Line::from(vec![
@@ -199,14 +200,7 @@ impl Preview {
                 ]),
                 Line::from(vec![
                     Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
-                    Span::styled(
-                        if terminal_running {
-                            format!(" {status_dot}{status_label} ")
-                        } else {
-                            format!("{status_dot}{status_label}")
-                        },
-                        status_style,
-                    ),
+                    Span::styled(status_text, status_style),
                 ]),
             ];
             if let Some(sandbox) = &instance.sandbox_info {
@@ -360,40 +354,35 @@ impl Preview {
         ));
         info_lines.push(Line::from(profile_tool_spans));
 
-        let (status_glyph, status_label, status_color, status_pill) = if instance.is_shown_dormant()
-        {
+        let (status_text, status_color, status_pill) = if instance.is_shown_dormant() {
             // A dormant (idle-reaped, resumable) structured worker reads
             // "Dormant" in dim amber, distinct from a deliberate Stop or a
             // live Idle. See #2250.
-            ("⠶ ", "Dormant".to_string(), theme.dormant(), false)
+            ("⠶ Dormant", theme.dormant(), false)
         } else {
-            let (glyph, color, pill) = match instance.status {
-                crate::session::Status::Running => ("● ", theme.running, true),
-                crate::session::Status::Waiting => ("◐ ", theme.waiting, true),
+            match instance.status {
+                crate::session::Status::Running => (" ● Running ", theme.running, true),
+                crate::session::Status::Waiting => (" ◐ Waiting ", theme.waiting, true),
                 crate::session::Status::Idle => (
-                    "○ ",
+                    "○ Idle",
                     theme.idle_color_at_age(instance.idle_age(), idle_decay_window),
                     false,
                 ),
-                crate::session::Status::Unknown => ("○ ", theme.waiting, false),
-                crate::session::Status::Stopped => ("○ ", theme.dimmed, false),
-                crate::session::Status::Error => ("✕ ", theme.error, true),
-                crate::session::Status::Starting => ("◌ ", theme.dimmed, false),
-                crate::session::Status::Deleting => ("✕ ", theme.waiting, false),
-                crate::session::Status::Creating => ("◌ ", theme.accent, true),
-            };
-            (glyph, format!("{:?}", instance.status), color, pill)
+                crate::session::Status::Unknown => ("○ Unknown", theme.waiting, false),
+                crate::session::Status::Stopped => ("○ Stopped", theme.dimmed, false),
+                crate::session::Status::Error => (" ✕ Error ", theme.error, true),
+                crate::session::Status::Starting => ("◌ Starting", theme.dimmed, false),
+                crate::session::Status::Deleting => ("✕ Deleting", theme.waiting, false),
+                crate::session::Status::Creating => (" ◌ Creating ", theme.accent, true),
+            }
         };
         let status_span = if status_pill {
             Span::styled(
-                format!(" {status_glyph}{status_label} "),
+                status_text,
                 Style::default().fg(status_color).bg(theme.pill_bg()).bold(),
             )
         } else {
-            Span::styled(
-                format!("{status_glyph}{status_label}"),
-                Style::default().fg(status_color),
-            )
+            Span::styled(status_text, Style::default().fg(status_color))
         };
 
         info_lines.extend([
@@ -521,7 +510,7 @@ impl Preview {
             ];
             for line in error.split('\n') {
                 error_lines.push(Line::from(Span::styled(
-                    line.to_string(),
+                    line,
                     Style::default().fg(theme.error),
                 )));
             }
@@ -609,16 +598,15 @@ pub(crate) fn visible_line_range(
     (top, end)
 }
 
-/// Render only the visible window of `text` into `area`.
+/// Render only the visible window of `text` directly into `frame`'s buffer.
 ///
-/// `Paragraph::new(text).scroll((n, 0))` clones and lays out the WHOLE parsed
-/// `Text` every frame, so a deep frozen snapshot (the reading capture can run to
-/// thousands of lines) made a fast wheel flick stutter: each frame paid an
-/// O(total-lines) clone plus layout, and at a high event rate the renders
-/// couldn't keep up. Slicing to just the `visible_height` rows at the current
-/// offset first—and borrowing each span's `&str` rather than deep-cloning owned
-/// `String`s—keeps every 60fps frame O(visible) with zero string copies.
-/// Rendered at scroll 0 because the slice already starts at the top visible row.
+/// `Paragraph::new(text).scroll((n, 0))` clones and lays out the whole parsed
+/// `Text` every frame, and building a temporary `Vec<Line>` + per-line
+/// `Vec<Span>` still allocates O(visible) vectors per frame at 60fps. Painting
+/// each visible `&Line` directly via `Widget::render` onto its 1-row `Rect`
+/// after setting the base pane style keeps every frame O(visible) with zero
+/// heap allocations while preserving alignment, line/span styles, and width
+/// clipping.
 fn render_scrolled_output(
     frame: &mut Frame,
     area: Rect,
@@ -636,22 +624,18 @@ fn render_scrolled_output(
     if top >= end {
         return;
     }
-    let visible: Vec<Line<'_>> = text.lines[top..end]
-        .iter()
-        .map(|line| {
-            let spans: Vec<Span<'_>> = line
-                .spans
-                .iter()
-                .map(|span| Span::styled(span.content.as_ref(), span.style))
-                .collect();
-            let mut borrowed = Line::from(spans).style(line.style);
-            if let Some(align) = line.alignment {
-                borrowed = borrowed.alignment(align);
-            }
-            borrowed
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(Text::from(visible)).style(style), area);
+    let buf = frame.buffer_mut();
+    buf.set_style(area, style);
+    let max_rows = (area.height as usize).min(end - top);
+    for (row_idx, line) in text.lines[top..top + max_rows].iter().enumerate() {
+        let row_area = Rect {
+            x: area.x,
+            y: area.y.saturating_add(row_idx as u16),
+            width: area.width,
+            height: 1,
+        };
+        line.render(row_area, buf);
+    }
 }
 
 /// Render a tmux-style ` [offset/max] ` indicator when the user has scrolled
@@ -673,25 +657,82 @@ pub fn format_scroll_indicator(
 ///
 /// Visible at the module level so `PreviewCache::ensure_parsed` can
 /// call it from `src/tui/home/mod.rs` to drive the cache.
+///
+/// Fast paths avoid avoidable allocations and parsing work:
+/// 1. Empty strings return an empty `Text` with zero allocations.
+/// 2. Plain text without ESC (`0x1b`) or CR (`\r`) bypasses `ansi-to-tui`'s
+///    nom escape parser and builds lines directly.
+/// 3. ANSI text without ST-terminated OSC (`\x1b]` + `\x1b\\`) skips
+///    `strip_osc_st`, avoiding a full capture-sized `String` copy on every
+///    pane update.
 pub fn parse_output_text(content: &str) -> Text<'static> {
-    let cleaned = crate::tmux::utils::strip_osc_st(content);
-    cleaned.into_text().unwrap_or_else(|_| Text::from(cleaned))
+    if content.is_empty() {
+        return Text::from(Line::default());
+    }
+    let bytes = content.as_bytes();
+    if !bytes.contains(&0x1b) && !bytes.contains(&b'\r') {
+        let lines = content
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    Line::default()
+                } else {
+                    Line::raw(line.to_owned())
+                }
+            })
+            .collect::<Vec<_>>();
+        return Text::from(lines);
+    }
+    if content.contains("\x1b]") && content.contains("\x1b\\") {
+        let cleaned = crate::tmux::utils::strip_osc_st(content);
+        cleaned.into_text().unwrap_or_else(|_| Text::from(cleaned))
+    } else {
+        content
+            .into_text()
+            .unwrap_or_else(|_| Text::from(content.to_owned()))
+    }
 }
 
-fn shorten_path(path: &str) -> String {
-    let path_buf = std::path::PathBuf::from(path);
+const SHORTEN_PATH_CACHE_CAP: usize = 64;
+type ShortenPathCacheEntry = ((Option<PathBuf>, String), String);
 
-    if let Some(home) = dirs::home_dir() {
-        if let (Ok(canonical_path), Ok(canonical_home)) =
-            (path_buf.canonicalize(), home.canonicalize())
-        {
-            let path_str = canonical_path.to_string_lossy();
-            if let Some(home_str) = canonical_home.to_str() {
-                if let Some(stripped) = path_str.strip_prefix(home_str) {
-                    return format!("~{}", stripped);
-                }
+thread_local! {
+    /// Small per-thread cache for `shorten_path` keyed by `(home_dir, raw_path)`
+    /// so rendering the info header at 60fps never performs repeated
+    /// `canonicalize()` / `realpath()` filesystem syscalls per frame.
+    static SHORTEN_PATH_CACHE: RefCell<Vec<ShortenPathCacheEntry>> =
+        const { RefCell::new(Vec::new()) };
+    /// Cached canonicalized home directory keyed by raw `dirs::home_dir()`.
+    static CANONICAL_HOME_CACHE: RefCell<Option<(PathBuf, Option<PathBuf>)>> =
+        const { RefCell::new(None) };
+}
+
+fn canonicalize_home_cached(home: &Path) -> Option<PathBuf> {
+    CANONICAL_HOME_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((cached_raw, cached_canon)) = guard.as_ref() {
+            if cached_raw == home {
+                return cached_canon.clone();
             }
-            return path_str.into_owned();
+        }
+        let canon = home.canonicalize().ok();
+        *guard = Some((home.to_path_buf(), canon.clone()));
+        canon
+    })
+}
+
+fn shorten_path_uncached(path: &str, home: Option<&Path>) -> String {
+    if let Some(home) = home {
+        if let Some(canonical_home) = canonicalize_home_cached(home) {
+            if let Ok(canonical_path) = Path::new(path).canonicalize() {
+                let path_str = canonical_path.to_string_lossy();
+                if let Some(home_str) = canonical_home.to_str() {
+                    if let Some(stripped) = path_str.strip_prefix(home_str) {
+                        return format!("~{}", stripped);
+                    }
+                }
+                return path_str.into_owned();
+            }
         }
 
         if let Some(home_str) = home.to_str() {
@@ -701,6 +742,28 @@ fn shorten_path(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+fn shorten_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let home = dirs::home_dir();
+    SHORTEN_PATH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, cached)) = cache
+            .iter()
+            .find(|((cached_home, cached_path), _)| cached_home == &home && cached_path == path)
+        {
+            return cached.clone();
+        }
+        let shortened = shorten_path_uncached(path, home.as_deref());
+        if cache.len() >= SHORTEN_PATH_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(((home, path.to_string()), shortened.clone()));
+        shortened
+    })
 }
 
 #[cfg(test)]
@@ -1099,6 +1162,112 @@ mod tests {
                         );
                     })
                     .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn parse_output_text_fast_paths_match_ansi_to_tui_and_strip_osc_st() {
+        let plain_cases = [
+            "",
+            "hello",
+            "hello\n",
+            "line 1\nline 2",
+            "line 1\nline 2\n",
+            "line 1\n\nline 3\n",
+            "\n",
+            "col1\tcol2\nwide 你好 🚀\n",
+        ];
+        for input in plain_cases {
+            let parsed = parse_output_text(input);
+            let baseline = input.into_text().unwrap();
+            assert_eq!(parsed, baseline, "plain fast path diverged for {input:?}");
+        }
+
+        // ANSI SGR without OSC ST bypasses strip_osc_st and preserves colors.
+        let sgr = "\x1b[32mgreen\x1b[0m plain\n\x1b[1;31mbold red\x1b[0m\n";
+        assert_eq!(parse_output_text(sgr), sgr.into_text().unwrap());
+
+        // BEL-terminated OSC without ST passes straight through unchanged.
+        let osc_bel = "\x1b]0;window title\x07visible\n";
+        assert_eq!(parse_output_text(osc_bel), osc_bel.into_text().unwrap());
+
+        // ST-terminated OSC (e.g. OSC 8 hyperlinks) is stripped before parsing.
+        let osc_st = "see \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ now\n";
+        let parsed = parse_output_text(osc_st);
+        let rendered: String = parsed
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert_eq!(rendered, "see link now");
+    }
+
+    #[test]
+    fn render_scrolled_output_matches_paragraph_and_clips_oversized_visible_height() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let text = Text::from(vec![
+            Line::from(vec![
+                Span::styled("row0 ", Style::default().fg(Color::Red)),
+                Span::raw("truncated beyond width"),
+            ]),
+            Line::from(Span::styled("centered", Style::default().fg(Color::Green)))
+                .alignment(Alignment::Center),
+            Line::from("wide 你好世界 end").style(Style::default().bg(Color::DarkGray)),
+            Line::from("tail").alignment(Alignment::Right),
+        ]);
+        let base_style = Style::default().fg(Color::White);
+        let area = Rect::new(1, 1, 14, 3);
+
+        let mut direct_term = Terminal::new(TestBackend::new(16, 5)).unwrap();
+        direct_term
+            .draw(|f| {
+                render_scrolled_output(f, area, &text, text.lines.len(), 3, 1, base_style);
+            })
+            .unwrap();
+
+        let mut para_term = Terminal::new(TestBackend::new(16, 5)).unwrap();
+        para_term
+            .draw(|f| {
+                let slice = Text::from(text.lines[0..3].to_vec());
+                f.render_widget(Paragraph::new(slice).style(base_style), area);
+            })
+            .unwrap();
+
+        assert_eq!(
+            direct_term.backend().buffer(),
+            para_term.backend().buffer(),
+            "direct line rendering must match Paragraph cell-for-cell"
+        );
+
+        // Even if a caller passes visible_height > area.height, rendering clips
+        // safely to area.height without panicking.
+        direct_term
+            .draw(|f| {
+                render_scrolled_output(
+                    f,
+                    Rect::new(0, 0, 10, 2),
+                    &text,
+                    text.lines.len(),
+                    10,
+                    0,
+                    base_style,
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn shorten_path_cache_is_consistent_across_repeated_calls() {
+        if let Some(home) = dirs::home_dir() {
+            if let Some(home_str) = home.to_str() {
+                let p = format!("{home_str}/cached_proj/subdir");
+                let first = shorten_path(&p);
+                let second = shorten_path(&p);
+                assert_eq!(first, "~/cached_proj/subdir");
+                assert_eq!(first, second);
             }
         }
     }

@@ -171,9 +171,10 @@ describe("MobileMainPane", () => {
     expect(screen.getByTestId("mobile-back-to-agent")).toBeDefined();
   });
 
-  it("shows the diff viewer when a file is selected", () => {
+  it("shows the diff viewer when a file is selected", async () => {
     setup({ view: "diff", selectedFilePath: "src/foo.ts" });
-    expect(screen.getByTestId("diff-viewer")).toBeDefined();
+    // DiffFileViewer is lazy-loaded behind Suspense so shiki stays off cold start.
+    expect(await screen.findByTestId("diff-viewer")).toBeDefined();
     expect(screen.queryByTestId("diff-list")).toBeNull();
   });
 

@@ -10,13 +10,23 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SLIDE_OPEN_DURATION: Duration = Duration::from_millis(170);
 const SLIDE_CLOSE_DURATION: Duration = Duration::from_millis(95);
+/// Grace window past `SLIDE_OPEN_DURATION` during which `is_animating()` stays
+/// true waiting for `render_docked()` to paint the final settled frame and
+/// place the Kitty graphic. Bounding this grace window prevents an occluded
+/// docked panel (e.g. while `diff_view` or `settings` is open) from spinning
+/// the event loop at 60fps indefinitely.
+const SLIDE_OPEN_SETTLE_GRACE: Duration = Duration::from_millis(120);
+/// Hard upper bound for any single background media render subprocess
+/// (`ffmpeg`, `pdftoppm`, `magick`, `sips`, `ffprobe`, `pdfinfo`) so a
+/// corrupted file can never wedge the single background render worker.
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Docked slide progress threshold at which the Kitty graphic is placed.
 /// Waiting until the split has nearly settled avoids repeated Kitty uploads/
 /// placements across intermediate narrow slide frames while keeping the final
@@ -82,16 +92,29 @@ pub(crate) enum MediaKind {
 }
 
 impl MediaKind {
-    pub(crate) fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tif" | "tiff" => {
+    /// Zero-allocation case-insensitive extension classifier shared by both
+    /// path resolution and the hot-path `line_might_contain_media` scanner.
+    pub(crate) fn from_ext(ext: &str) -> Option<Self> {
+        let bytes = ext.as_bytes();
+        if !(3..=4).contains(&bytes.len()) {
+            return None;
+        }
+        let mut lower = [0u8; 4];
+        for (dst, &b) in lower.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        match &lower[..bytes.len()] {
+            b"png" | b"jpg" | b"jpeg" | b"webp" | b"gif" | b"svg" | b"bmp" | b"tif" | b"tiff" => {
                 Some(Self::Image)
             }
-            "pdf" => Some(Self::Pdf),
-            "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => Some(Self::Video),
+            b"pdf" => Some(Self::Pdf),
+            b"mp4" | b"mov" | b"mkv" | b"webm" | b"avi" | b"m4v" => Some(Self::Video),
             _ => None,
         }
+    }
+
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        Self::from_ext(path.extension()?.to_str()?)
     }
 
     fn tag(self) -> &'static str {
@@ -106,6 +129,9 @@ impl MediaKind {
 #[derive(Debug, Clone)]
 pub(crate) struct MediaEntry {
     pub path: PathBuf,
+    /// Pre-canonicalized path cached at discovery time so `focus_path` never
+    /// runs O(N) `std::fs::canonicalize()` syscalls on the UI thread.
+    pub canonical_path: PathBuf,
     pub display_path: String,
     pub kind: MediaKind,
     pub size_bytes: u64,
@@ -177,6 +203,174 @@ struct FileMeta {
     video_duration_secs: Option<f64>,
 }
 
+struct PendingRenderJob {
+    generation: u64,
+    key: RenderKey,
+    known_meta: FileMeta,
+}
+
+struct RenderWorkerShared {
+    pending: Mutex<Option<PendingRenderJob>>,
+    condvar: Condvar,
+    closed: Arc<AtomicBool>,
+}
+
+/// Single bounded background render worker with latest-job conflation.
+///
+/// Rapid scrubbing/clicking overwrites the single pending slot instead of
+/// spawning unbounded parallel threads and `ffmpeg`/`pdftoppm` subprocesses.
+/// The worker thread starts lazily on the first render request and exits
+/// cleanly (killing any active stale subprocess) when `MediaPreviewView` drops.
+struct RenderWorker {
+    shared: Arc<RenderWorkerShared>,
+    started: bool,
+    generation: Arc<AtomicU64>,
+    result_tx: mpsc::Sender<RenderResult>,
+    wake: Arc<Notify>,
+}
+
+impl RenderWorker {
+    fn new(
+        generation: Arc<AtomicU64>,
+        result_tx: mpsc::Sender<RenderResult>,
+        wake: Arc<Notify>,
+    ) -> Self {
+        Self {
+            shared: Arc::new(RenderWorkerShared {
+                pending: Mutex::new(None),
+                condvar: Condvar::new(),
+                closed: Arc::new(AtomicBool::new(false)),
+            }),
+            started: false,
+            generation,
+            result_tx,
+            wake,
+        }
+    }
+
+    fn submit(&mut self, job: PendingRenderJob) {
+        {
+            let mut slot = self
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(job);
+        }
+        self.shared.condvar.notify_one();
+
+        if !self.started {
+            self.started = true;
+            let shared = Arc::clone(&self.shared);
+            let generation = Arc::clone(&self.generation);
+            let tx = self.result_tx.clone();
+            let wake = Arc::clone(&self.wake);
+            let _ = std::thread::Builder::new()
+                .name("gato-media-render".to_string())
+                .spawn(move || run_render_worker_loop(shared, generation, tx, wake));
+        }
+    }
+
+    fn cancel_pending(&self) {
+        let mut slot = self
+            .shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+
+    fn shutdown(&self) {
+        self.shared.closed.store(true, Ordering::Release);
+        {
+            let mut slot = self
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+        self.shared.condvar.notify_one();
+    }
+}
+
+#[derive(Clone)]
+struct CancelToken {
+    generation: Arc<AtomicU64>,
+    expected_gen: u64,
+    closed: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+            || self.generation.load(Ordering::Acquire) != self.expected_gen
+    }
+}
+
+enum RenderJobOutcome {
+    Done(Result<RenderedFrame, String>),
+    Cancelled,
+}
+
+enum CommandAbort {
+    Cancelled,
+    TimedOut,
+    SpawnFailed,
+}
+
+fn run_render_worker_loop(
+    shared: Arc<RenderWorkerShared>,
+    generation: Arc<AtomicU64>,
+    tx: mpsc::Sender<RenderResult>,
+    wake: Arc<Notify>,
+) {
+    loop {
+        let job = {
+            let mut slot = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if shared.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(job) = slot.take() {
+                    break job;
+                }
+                slot = shared.condvar.wait(slot).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let cancel = CancelToken {
+            generation: Arc::clone(&generation),
+            expected_gen: job.generation,
+            closed: Arc::clone(&shared.closed),
+        };
+        if cancel.is_cancelled() {
+            continue;
+        }
+
+        match render_key_to_frame(&job.key, job.known_meta, &cancel) {
+            RenderJobOutcome::Cancelled => continue,
+            RenderJobOutcome::Done(outcome) => {
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                if tx
+                    .send(RenderResult {
+                        generation: job.generation,
+                        key: job.key,
+                        outcome,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                wake.notify_one();
+            }
+        }
+    }
+}
+
 pub(crate) struct MediaPreviewView {
     session_id: String,
     workspace_root: PathBuf,
@@ -207,9 +401,10 @@ pub(crate) struct MediaPreviewView {
     /// Monotonic generation to discard stale worker responses.
     generation: Arc<AtomicU64>,
     next_graphic_key: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     result_tx: mpsc::Sender<RenderResult>,
     result_rx: mpsc::Receiver<RenderResult>,
-    wake: Arc<Notify>,
+    worker: RenderWorker,
     /// Latest graphic placement computed during `render()` for `KittyIconRenderer`.
     current_graphic: Option<MediaGraphic>,
     /// Hit-test areas captured during `render()` for mouse interaction.
@@ -231,6 +426,13 @@ pub(crate) struct MediaPreviewView {
     slide_open_settled: bool,
 }
 
+impl Drop for MediaPreviewView {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        self.worker.shutdown();
+    }
+}
+
 impl MediaPreviewView {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -246,6 +448,8 @@ impl MediaPreviewView {
         let entries = discover_media_files(&workspace_root, &chat_snapshot);
         let filtered_indices: Vec<usize> = (0..entries.len()).collect();
         let (result_tx, result_rx) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(1));
+        let worker = RenderWorker::new(Arc::clone(&generation), result_tx.clone(), wake);
         let mut view = Self {
             session_id,
             workspace_root,
@@ -266,11 +470,11 @@ impl MediaPreviewView {
             cache_order: VecDeque::new(),
             loading_key: None,
             last_error: None,
-            generation: Arc::new(AtomicU64::new(1)),
+            generation,
             next_graphic_key: 1,
             result_tx,
             result_rx,
-            wake,
+            worker,
             current_graphic: None,
             outer_area: Rect::default(),
             list_area: Rect::default(),
@@ -381,10 +585,13 @@ impl MediaPreviewView {
         if !self.is_docked() {
             return false;
         }
+        let elapsed = self.slide_started.elapsed();
         if self.slide_closing {
-            self.slide_started.elapsed() < SLIDE_CLOSE_DURATION
+            elapsed < SLIDE_CLOSE_DURATION
         } else {
-            !self.slide_open_settled || self.slide_started.elapsed() < SLIDE_OPEN_DURATION
+            elapsed < SLIDE_OPEN_DURATION
+                || (!self.slide_open_settled
+                    && elapsed < SLIDE_OPEN_DURATION + SLIDE_OPEN_SETTLE_GRACE)
         }
     }
 
@@ -405,14 +612,28 @@ impl MediaPreviewView {
     /// during the workspace walk, e.g. an absolute path outside the repo) and
     /// kick off rendering immediately.
     pub(crate) fn focus_path(&mut self, path: &Path) {
+        // Fast zero-syscall pass: exact path match against already-filtered entries.
+        if let Some(pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.entries[idx].path == path)
+        {
+            if pos != self.selected {
+                self.selected = pos;
+                self.reset_item_cursor();
+            }
+            self.ensure_current_rendered();
+            return;
+        }
+
+        // Single canonicalize syscall compared against pre-cached `canonical_path`
+        // (avoids O(N) `std::fs::canonicalize` calls on the UI thread).
         let target_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(pos) = self.filtered_indices.iter().position(|&idx| {
-            let p = &self.entries[idx].path;
-            p == path
-                || std::fs::canonicalize(p)
-                    .map(|c| c == target_canon)
-                    .unwrap_or(false)
-        }) {
+        if let Some(pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.entries[idx].canonical_path == target_canon)
+        {
             if pos != self.selected {
                 self.selected = pos;
                 self.reset_item_cursor();
@@ -422,12 +643,11 @@ impl MediaPreviewView {
         }
 
         // Clear any active filter if the file exists in entries but was hidden.
-        if let Some(entry_idx) = self.entries.iter().position(|e| {
-            e.path == path
-                || std::fs::canonicalize(&e.path)
-                    .map(|c| c == target_canon)
-                    .unwrap_or(false)
-        }) {
+        if let Some(entry_idx) = self
+            .entries
+            .iter()
+            .position(|e| e.path == path || e.canonical_path == target_canon)
+        {
             self.filter_active = false;
             self.filter_query.clear();
             self.filtered_indices = (0..self.entries.len()).collect();
@@ -438,7 +658,8 @@ impl MediaPreviewView {
         }
 
         // Otherwise build a fresh entry and pin it at the top.
-        if let Some(entry) = build_entry(path, &self.workspace_root, true) {
+        if let Some(entry) = build_entry_with_canon(path, target_canon, &self.workspace_root, true)
+        {
             self.entries.insert(0, entry);
             self.filter_active = false;
             self.filter_query.clear();
@@ -1483,7 +1704,8 @@ impl MediaPreviewView {
         let prev_path = self.selected_entry().map(|e| e.path.clone());
         // Invalidate any in-flight background worker so pre-refresh bytes or
         // errors cannot land after the cache/metadata reset.
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Release);
+        self.worker.cancel_pending();
         self.loading_key = None;
         self.entries = discover_media_files(&self.workspace_root, &self.chat_snapshot);
         self.cache.clear();
@@ -1506,7 +1728,8 @@ impl MediaPreviewView {
     fn ensure_current_rendered(&mut self) {
         let Some(key) = self.current_render_key() else {
             if self.loading_key.take().is_some() {
-                self.generation.fetch_add(1, Ordering::Relaxed);
+                self.generation.fetch_add(1, Ordering::Release);
+                self.worker.cancel_pending();
             }
             return;
         };
@@ -1515,7 +1738,8 @@ impl MediaPreviewView {
             if self.loading_key.take().is_some() {
                 // Cancel any prior in-flight worker so its late completion
                 // cannot overwrite `last_error` or `pdf_page` for this item.
-                self.generation.fetch_add(1, Ordering::Relaxed);
+                self.generation.fetch_add(1, Ordering::Release);
+                self.worker.cancel_pending();
             }
             self.last_error = None;
             return;
@@ -1523,32 +1747,19 @@ impl MediaPreviewView {
         if self.loading_key.as_ref() == Some(&key) {
             return;
         }
-        let gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.loading_key = Some(key.clone());
         self.last_error = None;
 
-        let tx = self.result_tx.clone();
-        let wake = Arc::clone(&self.wake);
-        let gen_counter = Arc::clone(&self.generation);
         let known_meta = key
             .path()
             .and_then(|p| self.meta_by_path.get(p).copied())
             .unwrap_or_default();
 
-        std::thread::spawn(move || {
-            if gen_counter.load(Ordering::Relaxed) != gen {
-                return;
-            }
-            let outcome = render_key_to_frame(&key, known_meta);
-            if gen_counter.load(Ordering::Relaxed) != gen {
-                return;
-            }
-            let _ = tx.send(RenderResult {
-                generation: gen,
-                key,
-                outcome,
-            });
-            wake.notify_one();
+        self.worker.submit(PendingRenderJob {
+            generation: gen,
+            key,
+            known_meta,
         });
     }
 
@@ -1594,12 +1805,12 @@ pub(crate) fn discover_media_files(root: &Path, chat_text: &str) -> Vec<MediaEnt
     let mut out = Vec::new();
 
     // 1. Paths mentioned in the agent's recent output (most recent first).
-    for path in extract_media_paths_from_text(chat_text, root) {
-        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !seen.insert(canon) {
+    //    Reuses canonical paths computed during extraction (zero double canonicalize).
+    for (path, canon) in extract_media_paths_with_canon(chat_text, root) {
+        if !seen.insert(canon.clone()) {
             continue;
         }
-        if let Some(entry) = build_entry(&path, root, true) {
+        if let Some(entry) = build_entry_with_canon(&path, canon, root, true) {
             out.push(entry);
         }
     }
@@ -1637,8 +1848,8 @@ pub(crate) fn discover_media_files(root: &Path, chat_text: &str) -> Vec<MediaEnt
                 }
             } else if ft.is_file() && MediaKind::from_path(&path).is_some() {
                 let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if seen.insert(canon) {
-                    if let Some(entry) = build_entry(&path, root, false) {
+                if seen.insert(canon.clone()) {
+                    if let Some(entry) = build_entry_with_canon(&path, canon, root, false) {
                         workspace_entries.push(entry);
                     }
                 }
@@ -1714,19 +1925,10 @@ fn is_trailing_wrapper(c: char) -> bool {
     )
 }
 
-/// Resolve a single candidate token (which may be a relative/absolute path,
-/// `~/...`, `file:///...`, or markdown `[label](target)`) to an existing media
-/// file on disk.
-fn resolve_media_token(token: &str, root: &Path) -> Option<PathBuf> {
-    // Handle markdown links like `[plot](figures/plot.png)` or `[paper](file:///.../main.pdf)`
-    if let (Some(open), Some(close)) = (token.find("]("), token.rfind(')')) {
-        if open + 2 < close {
-            if let Some(p) = resolve_media_token(&token[open + 2..close], root) {
-                return Some(p);
-            }
-        }
-    }
-
+/// Strip outer wrappers, `file://`, `#fragment`, `?query`, and trailing dots
+/// from a single candidate media path without allocating. Returns `None` if
+/// the cleaned slice does not end in a recognized media extension.
+fn clean_media_path_slice(token: &str) -> Option<&str> {
     let mut cleaned = token
         .trim_start_matches(|c: char| is_leading_wrapper(c) || c == ')' || c == ']' || c == '}')
         .trim_end_matches(|c: char| is_trailing_wrapper(c) || c == '(' || c == '[' || c == '{');
@@ -1754,17 +1956,24 @@ fn resolve_media_token(token: &str, root: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let expanded = if let Some(rest) = cleaned.strip_prefix("~/") {
+    // Validate the media extension BEFORE allocating `PathBuf` or reading `$HOME`.
+    MediaKind::from_path(Path::new(cleaned))?;
+    Some(cleaned)
+}
+
+/// Resolve a cleaned media path slice to an existing file on disk.
+fn resolve_cleaned_media_slice(cleaned: &str, root: &Path) -> Option<PathBuf> {
+    let resolved = if let Some(rest) = cleaned.strip_prefix("~/") {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))?
     } else {
-        PathBuf::from(cleaned)
-    };
-
-    MediaKind::from_path(&expanded)?;
-    let resolved = if expanded.is_absolute() {
-        expanded
-    } else {
-        root.join(expanded)
+        let p = Path::new(cleaned);
+        if p.is_absolute() {
+            if !p.is_file() {
+                return None;
+            }
+            return Some(p.to_path_buf());
+        }
+        root.join(p)
     };
     if resolved.is_file() {
         Some(resolved)
@@ -1773,20 +1982,101 @@ fn resolve_media_token(token: &str, root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Extract existing media file paths referenced in terminal output, returning
-/// them in reverse order (most recently mentioned first), deduplicated.
-pub(crate) fn extract_media_paths_from_text(text: &str, root: &Path) -> Vec<PathBuf> {
+/// Zero-allocation existence check for absolute paths (and minimal join for
+/// relative/`~/` paths) used by `extract_media_token_col_spans`.
+fn cleaned_media_slice_exists(cleaned: &str, root: &Path) -> bool {
+    if let Some(rest) = cleaned.strip_prefix("~/") {
+        std::env::var_os("HOME").is_some_and(|h| PathBuf::from(h).join(rest).is_file())
+    } else {
+        let p = Path::new(cleaned);
+        if p.is_absolute() {
+            p.is_file()
+        } else {
+            root.join(p).is_file()
+        }
+    }
+}
+
+/// For a token containing `](`, return the byte index of the closing `)` whose
+/// target resolves to an existing media file. Tries the first `)` after `](`
+/// first (handles `[plot](a.png)(2)`) and falls back to `rfind(')')` (handles
+/// filenames containing parentheses like `[plot](plot(1).png)`).
+fn resolve_markdown_target_close(
+    token: &str,
+    open: usize,
+    root: &Path,
+) -> Option<(usize, PathBuf)> {
+    let after = open + 2;
+    let first_close = token[after..].find(')').map(|rel| after + rel);
+    let last_close = token.rfind(')');
+
+    if let Some(close) = first_close {
+        if after < close {
+            if let Some(p) = resolve_media_token(&token[after..close], root) {
+                return Some((close, p));
+            }
+        }
+    }
+    if let Some(close) = last_close {
+        if after < close && Some(close) != first_close {
+            if let Some(p) = resolve_media_token(&token[after..close], root) {
+                return Some((close, p));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a single candidate token (which may be a relative/absolute path,
+/// `~/...`, `file:///...`, or markdown `[label](target)`) to an existing media
+/// file on disk.
+fn resolve_media_token(token: &str, root: &Path) -> Option<PathBuf> {
+    // Handle markdown links like `[plot](figures/plot.png)` or `[paper](file:///.../main.pdf)`
+    if let Some(open) = token.find("](") {
+        if let Some((_, p)) = resolve_markdown_target_close(token, open, root) {
+            return Some(p);
+        }
+    }
+
+    let cleaned = clean_media_path_slice(token)?;
+    resolve_cleaned_media_slice(cleaned, root)
+}
+
+/// Extract existing media file paths and their canonicalized paths referenced
+/// in terminal output, returning them in reverse order (most recently mentioned
+/// first), deduplicated by canonical path.
+fn extract_media_paths_with_canon(text: &str, root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    if !line_might_contain_media(text) {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    for token in text.split_whitespace().rev() {
+    for token in text
+        .split(is_media_token_sep)
+        .filter(|s| !s.is_empty())
+        .rev()
+    {
+        if !line_might_contain_media(token) {
+            continue;
+        }
         if let Some(resolved) = resolve_media_token(token, root) {
             let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-            if seen.insert(canon) {
-                found.push(resolved);
+            if seen.insert(canon.clone()) {
+                found.push((resolved, canon));
             }
         }
     }
     found
+}
+
+/// Extract existing media file paths referenced in terminal output, returning
+/// them in reverse order (most recently mentioned first), deduplicated.
+#[allow(dead_code)]
+pub(crate) fn extract_media_paths_from_text(text: &str, root: &Path) -> Vec<PathBuf> {
+    extract_media_paths_with_canon(text, root)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
 }
 
 fn is_media_token_sep(c: char) -> bool {
@@ -1814,6 +2104,11 @@ fn is_media_token_sep(c: char) -> bool {
 pub(crate) fn extract_media_path_at_col(line: &str, col: usize, root: &Path) -> Option<PathBuf> {
     use unicode_width::UnicodeWidthChar;
 
+    // Zero-allocation fast-path: skip lines without any `.ext` media extension.
+    if !line_might_contain_media(line) {
+        return None;
+    }
+
     // Walk whitespace- or CJK-punctuation-separated tokens tracking exact display column spans.
     let mut cur_col = 0usize;
     let mut tok_start_byte: Option<usize> = None;
@@ -1824,18 +2119,31 @@ pub(crate) fn extract_media_path_at_col(line: &str, col: usize, root: &Path) -> 
         if is_media_token_sep(ch) {
             if let Some(start_b) = tok_start_byte.take() {
                 if col >= tok_start_col && col < cur_col {
-                    return resolve_media_token(&line[start_b..byte_idx], root);
+                    let raw = &line[start_b..byte_idx];
+                    if line_might_contain_media(raw) {
+                        return resolve_media_token(raw, root);
+                    }
+                    return None;
                 }
             }
+            if cur_col > col {
+                return None;
+            }
         } else if tok_start_byte.is_none() {
+            if cur_col > col {
+                return None;
+            }
             tok_start_byte = Some(byte_idx);
             tok_start_col = cur_col;
         }
-        cur_col += w;
+        cur_col = cur_col.saturating_add(w);
     }
     if let Some(start_b) = tok_start_byte {
         if col >= tok_start_col && col < cur_col {
-            return resolve_media_token(&line[start_b..], root);
+            let raw = &line[start_b..];
+            if line_might_contain_media(raw) {
+                return resolve_media_token(raw, root);
+            }
         }
     }
     None
@@ -1843,29 +2151,66 @@ pub(crate) fn extract_media_path_at_col(line: &str, col: usize, root: &Path) -> 
 
 /// Zero-allocation pre-check so lines with no media extensions skip
 /// tokenization and filesystem `stat()` checks completely when highlighting
-/// clickable links.
+/// or click-testing media links.
 fn line_might_contain_media(line: &str) -> bool {
-    const EXTS: &[&[u8]] = &[
-        b"png", b"jpg", b"jpeg", b"webp", b"gif", b"svg", b"bmp", b"tif", b"tiff", b"pdf", b"mp4",
-        b"mov", b"mkv", b"webm", b"avi", b"m4v",
-    ];
     let bytes = line.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'.' {
-            let rest = &bytes[i + 1..];
-            for ext in EXTS {
-                if rest.len() >= ext.len()
-                    && rest[..ext.len()].eq_ignore_ascii_case(ext)
-                    && (rest.len() == ext.len() || !rest[ext.len()].is_ascii_alphanumeric())
-                {
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'.') {
+        let dot = i + rel;
+        let rest = &bytes[dot + 1..];
+        let ext_len = rest
+            .iter()
+            .take(5)
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if (3..=4).contains(&ext_len) {
+            if let Ok(ext) = std::str::from_utf8(&rest[..ext_len]) {
+                if MediaKind::from_ext(ext).is_some() {
                     return true;
                 }
             }
         }
-        i += 1;
+        i = dot + 1;
     }
     false
+}
+
+/// Check if a candidate token resolves to an existing media file, returning
+/// `Some(md_close)` when it matched as a markdown `[label](target)` link
+/// (carrying the resolved closing `)` byte offset) or `Some(None)` for a
+/// plain/wrapped/file:// path. Avoids unnecessary `PathBuf` allocations for
+/// absolute paths.
+fn match_media_token_for_span(raw: &str, root: &Path) -> Option<Option<(usize, usize)>> {
+    if let Some(open) = raw.find("](") {
+        let after = open + 2;
+        let first_close = raw[after..].find(')').map(|rel| after + rel);
+        let last_close = raw.rfind(')');
+        if let Some(close) = first_close {
+            if after < close {
+                if let Some(cleaned) = clean_media_path_slice(&raw[after..close]) {
+                    if cleaned_media_slice_exists(cleaned, root) {
+                        return Some(Some((open, close)));
+                    }
+                }
+            }
+        }
+        if let Some(close) = last_close {
+            if after < close && Some(close) != first_close {
+                if let Some(cleaned) = clean_media_path_slice(&raw[after..close]) {
+                    if cleaned_media_slice_exists(cleaned, root) {
+                        return Some(Some((open, close)));
+                    }
+                }
+            }
+        }
+    }
+
+    let cleaned = clean_media_path_slice(raw)?;
+    if cleaned_media_slice_exists(cleaned, root) {
+        Some(None)
+    } else {
+        None
+    }
 }
 
 /// Return display-column ranges `(start_col, end_col)` of every clickable media
@@ -1882,45 +2227,34 @@ pub(crate) fn extract_media_token_col_spans(line: &str, root: &Path) -> Vec<(usi
     let mut tok_start_byte: Option<usize> = None;
     let mut tok_start_col = 0usize;
 
-    let trim_span = |raw: &str, start_col: usize, end_col: usize| -> (usize, usize) {
+    let trim_span = |raw: &str,
+                     start_col: usize,
+                     end_col: usize,
+                     md_match: Option<(usize, usize)>|
+     -> (usize, usize) {
         // Markdown links:
         // - Complete single-token `[label](target)`: strip only outer wrappers
         //   around `[...](...)`, keeping the matching `[` and `)` underlined.
         // - Split multi-word label tail `word](target)`: underline just `target`
         //   so we don't highlight half a label.
-        if let Some(open) = raw.find("](") {
-            if let Some(close) = raw.rfind(')') {
-                if open + 2 < close {
-                    let prefix = &raw[..open];
-                    let leading_stripped =
-                        prefix.trim_start_matches(|c: char| is_leading_wrapper(c) && c != '[');
-                    if leading_stripped.starts_with('[') {
-                        let lead_bytes = prefix.len() - leading_stripped.len();
-                        let s_col = start_col.saturating_add(raw[..lead_bytes].width());
-                        // Keep the closing `)` that matches `](`, stripping any
-                        // extra outer trailing punctuation/wrappers after it.
-                        let target_close = raw[open + 2..]
-                            .find(')')
-                            .map(|rel| open + 2 + rel)
-                            .unwrap_or(close);
-                        let e_col = start_col.saturating_add(raw[..=target_close].width());
-                        if s_col < e_col {
-                            return (s_col, e_col);
-                        }
-                    } else {
-                        let target_slice = &raw[open + 2..close];
-                        let target_end = target_slice
-                            .find(')')
-                            .map(|rel| open + 2 + rel)
-                            .unwrap_or(close);
-                        let inner = &raw[open + 2..target_end];
-                        let trimmed_end = inner.trim_end_matches(is_trailing_wrapper);
-                        let s_col = start_col.saturating_add(raw[..open + 2].width());
-                        let e_col = s_col.saturating_add(trimmed_end.width());
-                        if s_col < e_col {
-                            return (s_col, e_col);
-                        }
-                    }
+        if let Some((open, target_close)) = md_match {
+            let prefix = &raw[..open];
+            let leading_stripped =
+                prefix.trim_start_matches(|c: char| is_leading_wrapper(c) && c != '[');
+            if leading_stripped.starts_with('[') {
+                let lead_bytes = prefix.len() - leading_stripped.len();
+                let s_col = start_col.saturating_add(raw[..lead_bytes].width());
+                let e_col = start_col.saturating_add(raw[..=target_close].width());
+                if s_col < e_col {
+                    return (s_col, e_col);
+                }
+            } else {
+                let inner = &raw[open + 2..target_close];
+                let trimmed_end = inner.trim_end_matches(is_trailing_wrapper);
+                let s_col = start_col.saturating_add(raw[..open + 2].width());
+                let e_col = s_col.saturating_add(trimmed_end.width());
+                if s_col < e_col {
+                    return (s_col, e_col);
                 }
             }
         }
@@ -1953,8 +2287,10 @@ pub(crate) fn extract_media_token_col_spans(line: &str, root: &Path) -> Vec<(usi
         if is_media_token_sep(ch) {
             if let Some(start_b) = tok_start_byte.take() {
                 let raw = &line[start_b..byte_idx];
-                if line_might_contain_media(raw) && resolve_media_token(raw, root).is_some() {
-                    spans.push(trim_span(raw, tok_start_col, cur_col));
+                if line_might_contain_media(raw) {
+                    if let Some(md_match) = match_media_token_for_span(raw, root) {
+                        spans.push(trim_span(raw, tok_start_col, cur_col, md_match));
+                    }
                 }
             }
         } else if tok_start_byte.is_none() {
@@ -1965,14 +2301,21 @@ pub(crate) fn extract_media_token_col_spans(line: &str, root: &Path) -> Vec<(usi
     }
     if let Some(start_b) = tok_start_byte {
         let raw = &line[start_b..];
-        if line_might_contain_media(raw) && resolve_media_token(raw, root).is_some() {
-            spans.push(trim_span(raw, tok_start_col, cur_col));
+        if line_might_contain_media(raw) {
+            if let Some(md_match) = match_media_token_for_span(raw, root) {
+                spans.push(trim_span(raw, tok_start_col, cur_col, md_match));
+            }
         }
     }
     spans
 }
 
-fn build_entry(path: &Path, root: &Path, from_chat: bool) -> Option<MediaEntry> {
+fn build_entry_with_canon(
+    path: &Path,
+    canonical_path: PathBuf,
+    root: &Path,
+    from_chat: bool,
+) -> Option<MediaEntry> {
     let kind = MediaKind::from_path(path)?;
     let meta = std::fs::metadata(path).ok()?;
     let modified_secs = meta
@@ -1987,6 +2330,7 @@ fn build_entry(path: &Path, root: &Path, from_chat: bool) -> Option<MediaEntry> 
         .unwrap_or_else(|_| path.to_string_lossy().into_owned());
     Some(MediaEntry {
         path: path.to_path_buf(),
+        canonical_path,
         display_path,
         kind,
         size_bytes: meta.len(),
@@ -1995,56 +2339,250 @@ fn build_entry(path: &Path, root: &Path, from_chat: bool) -> Option<MediaEntry> 
     })
 }
 
-fn render_key_to_frame(key: &RenderKey, known_meta: FileMeta) -> Result<RenderedFrame, String> {
-    let (png_bytes, pdf_pages, video_duration_secs) = match key {
-        RenderKey::Image(path) => (render_image_png(path)?, None, None),
+/// Run an external media helper command while polling for cancellation and a
+/// hard timeout, draining stdout and stderr concurrently so large PNG outputs
+/// never deadlock pipe buffers and stale jobs kill & reap their child BEFORE
+/// any `TempFileGuard` cleans up `$TMPDIR`.
+fn run_command_cancellable(
+    cmd: &mut Command,
+    cancel: &CancelToken,
+) -> Result<Output, CommandAbort> {
+    if cancel.is_cancelled() {
+        return Err(CommandAbort::Cancelled);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|_| CommandAbort::SpawnFailed)?;
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+
+        let started = Instant::now();
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+
+        while stdout.is_some() || stderr.is_some() {
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CommandAbort::Cancelled);
+            }
+            if started.elapsed() >= SUBPROCESS_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CommandAbort::TimedOut);
+            }
+
+            let mut pfds = Vec::with_capacity(2);
+            let mut roles = [0u8; 2]; // 1 = stdout, 2 = stderr
+            if let Some(ref out_pipe) = stdout {
+                roles[pfds.len()] = 1;
+                pfds.push(nix::poll::PollFd::new(
+                    out_pipe.as_fd(),
+                    nix::poll::PollFlags::POLLIN,
+                ));
+            }
+            if let Some(ref err_pipe) = stderr {
+                roles[pfds.len()] = 2;
+                pfds.push(nix::poll::PollFd::new(
+                    err_pipe.as_fd(),
+                    nix::poll::PollFlags::POLLIN,
+                ));
+            }
+
+            let poll_res = nix::poll::poll(&mut pfds, 25u16);
+            let mut revents = [(0u8, nix::poll::PollFlags::empty()); 2];
+            let poll_count = pfds.len();
+            if matches!(poll_res, Ok(n) if n > 0) {
+                for (idx, pfd) in pfds.iter().enumerate() {
+                    revents[idx] = (
+                        roles[idx],
+                        pfd.revents().unwrap_or(nix::poll::PollFlags::empty()),
+                    );
+                }
+            }
+            drop(pfds);
+
+            match poll_res {
+                Ok(0) => continue,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
+                Ok(_) => {
+                    for &(role, rev) in &revents[..poll_count] {
+                        if rev.contains(nix::poll::PollFlags::POLLIN) {
+                            if role == 1 {
+                                if let Some(pipe) = stdout.as_mut() {
+                                    match pipe.read(&mut chunk) {
+                                        Ok(0) => stdout = None,
+                                        Ok(n) => stdout_buf.extend_from_slice(&chunk[..n]),
+                                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                        Err(_) => stdout = None,
+                                    }
+                                }
+                            } else if let Some(pipe) = stderr.as_mut() {
+                                match pipe.read(&mut chunk) {
+                                    Ok(0) => stderr = None,
+                                    Ok(n) => stderr_buf.extend_from_slice(&chunk[..n]),
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                    Err(_) => stderr = None,
+                                }
+                            }
+                        } else if rev.intersects(
+                            nix::poll::PollFlags::POLLHUP
+                                | nix::poll::PollFlags::POLLERR
+                                | nix::poll::PollFlags::POLLNVAL,
+                        ) {
+                            if role == 1 {
+                                stdout = None;
+                            } else {
+                                stderr = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CommandAbort::Cancelled);
+        }
+        let status = child.wait().map_err(|_| CommandAbort::SpawnFailed)?;
+        Ok(Output {
+            status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let out = child
+            .wait_with_output()
+            .map_err(|_| CommandAbort::SpawnFailed)?;
+        if cancel.is_cancelled() {
+            return Err(CommandAbort::Cancelled);
+        }
+        Ok(out)
+    }
+}
+
+fn render_key_to_frame(
+    key: &RenderKey,
+    known_meta: FileMeta,
+    cancel: &CancelToken,
+) -> RenderJobOutcome {
+    if cancel.is_cancelled() {
+        return RenderJobOutcome::Cancelled;
+    }
+
+    let rendered = match key {
+        RenderKey::Image(path) => match render_image_png(path, cancel) {
+            Ok(bytes) => Ok((bytes, None, None)),
+            Err(None) => return RenderJobOutcome::Cancelled,
+            Err(Some(err)) => Err(err),
+        },
         RenderKey::Pdf { path, page } => {
-            let pages = known_meta.pdf_pages.or_else(|| probe_pdf_pages(path));
+            let pages = match known_meta.pdf_pages {
+                Some(p) => Some(p),
+                None => match probe_pdf_pages(path, cancel) {
+                    Ok(p) => p,
+                    Err(()) => return RenderJobOutcome::Cancelled,
+                },
+            };
+            if cancel.is_cancelled() {
+                return RenderJobOutcome::Cancelled;
+            }
             let clamped = pages
                 .map(|max| (*page).clamp(1, max.max(1)))
                 .unwrap_or(*page);
-            let bytes = render_pdf_page_png(path, clamped)?;
-            (bytes, pages, None)
+            match render_pdf_page_png(path, clamped, cancel) {
+                Ok(bytes) => Ok((bytes, pages, None)),
+                Err(None) => return RenderJobOutcome::Cancelled,
+                Err(Some(err)) => Err(err),
+            }
         }
         RenderKey::VideoFrame { path, secs_tenths } => {
-            let dur = known_meta
-                .video_duration_secs
-                .or_else(|| probe_video_duration(path));
+            let dur = match known_meta.video_duration_secs {
+                Some(d) => Some(d),
+                None => match probe_video_duration(path, cancel) {
+                    Ok(d) => d,
+                    Err(()) => return RenderJobOutcome::Cancelled,
+                },
+            };
+            if cancel.is_cancelled() {
+                return RenderJobOutcome::Cancelled;
+            }
             let ts = f64::from(*secs_tenths) / 10.0;
-            let bytes = render_video_frame_png(path, ts)?;
-            (bytes, None, dur)
+            match render_video_frame_png(path, ts, cancel) {
+                Ok(bytes) => Ok((bytes, None, dur)),
+                Err(None) => return RenderJobOutcome::Cancelled,
+                Err(Some(err)) => Err(err),
+            }
         }
         RenderKey::VideoSheet(path) => {
-            let dur = known_meta
-                .video_duration_secs
-                .or_else(|| probe_video_duration(path));
-            let bytes = render_video_contact_sheet_png(path, dur.unwrap_or(10.0))?;
-            (bytes, None, dur)
+            let dur = match known_meta.video_duration_secs {
+                Some(d) => Some(d),
+                None => match probe_video_duration(path, cancel) {
+                    Ok(d) => d,
+                    Err(()) => return RenderJobOutcome::Cancelled,
+                },
+            };
+            if cancel.is_cancelled() {
+                return RenderJobOutcome::Cancelled;
+            }
+            match render_video_contact_sheet_png(path, dur.unwrap_or(10.0), cancel) {
+                Ok(bytes) => Ok((bytes, None, dur)),
+                Err(None) => return RenderJobOutcome::Cancelled,
+                Err(Some(err)) => Err(err),
+            }
         }
     };
 
-    let (width, height) = parse_png_dimensions(&png_bytes)
-        .ok_or_else(|| "Rendered output was not a valid PNG image".to_string())?;
+    let (png_bytes, pdf_pages, video_duration_secs) = match rendered {
+        Ok(tuple) => tuple,
+        Err(err) => return RenderJobOutcome::Done(Err(err)),
+    };
+
+    if cancel.is_cancelled() {
+        return RenderJobOutcome::Cancelled;
+    }
+
+    let Some((width, height)) = parse_png_dimensions(&png_bytes) else {
+        return RenderJobOutcome::Done(
+            Err("Rendered output was not a valid PNG image".to_string()),
+        );
+    };
     let png_b64: Arc<str> = Arc::from(base64::engine::general_purpose::STANDARD.encode(&png_bytes));
-    Ok(RenderedFrame {
+    RenderJobOutcome::Done(Ok(RenderedFrame {
         graphic_key: 0,
         png_b64,
         width,
         height,
         pdf_pages,
         video_duration_secs,
-    })
+    }))
 }
 
-fn render_image_png(path: &Path) -> Result<Vec<u8>, String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+fn render_image_png(path: &Path, cancel: &CancelToken) -> Result<Vec<u8>, Option<String>> {
+    if cancel.is_cancelled() {
+        return Err(None);
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
-    if ext == "png" {
-        let bytes = std::fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
+    if ext.eq_ignore_ascii_case("png") {
+        let bytes = std::fs::read(path).map_err(|e| Some(format!("Failed to read image: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(None);
+        }
         if let Some((w, h)) = parse_png_dimensions(&bytes) {
             if bytes.len() <= DIRECT_PNG_MAX_BYTES
                 && w <= DIRECT_PNG_MAX_WIDTH
@@ -2054,178 +2592,208 @@ fn render_image_png(path: &Path) -> Result<Vec<u8>, String> {
             }
         }
         // Downsample large PNGs for fast SSH upload; fall back to original bytes.
-        if let Ok(resized) = convert_raster_to_png(path) {
-            return Ok(resized);
+        match convert_raster_to_png(path, cancel) {
+            Ok(resized) => return Ok(resized),
+            Err(None) => return Err(None),
+            Err(Some(_)) => return Ok(bytes),
         }
-        return Ok(bytes);
     }
 
-    if ext == "svg" {
-        if let Ok(out) = Command::new("rsvg-convert")
-            .args(["-w", "1200", "--keep-aspect-ratio"])
-            .arg(path)
-            .output()
-        {
-            if out.status.success() && parse_png_dimensions(&out.stdout).is_some() {
+    if ext.eq_ignore_ascii_case("svg") {
+        let mut rsvg = Command::new("rsvg-convert");
+        rsvg.args(["-w", "1200", "--keep-aspect-ratio"]).arg(path);
+        match run_command_cancellable(&mut rsvg, cancel) {
+            Ok(out) if out.status.success() && parse_png_dimensions(&out.stdout).is_some() => {
                 return Ok(out.stdout);
             }
+            Err(CommandAbort::Cancelled) => return Err(None),
+            _ => {}
         }
-        if let Ok(out) = Command::new("magick")
+        let mut magick = Command::new("magick");
+        magick
             .args(["-background", "none"])
             .arg(path)
-            .args(["-resize", "1200x1000>", "png:-"])
-            .output()
-        {
-            if out.status.success() && parse_png_dimensions(&out.stdout).is_some() {
+            .args(["-resize", "1200x1000>", "png:-"]);
+        match run_command_cancellable(&mut magick, cancel) {
+            Ok(out) if out.status.success() && parse_png_dimensions(&out.stdout).is_some() => {
                 return Ok(out.stdout);
             }
+            Err(CommandAbort::Cancelled) => return Err(None),
+            _ => {}
         }
-        return Err(
+        return Err(Some(
             "SVG rendering requires `rsvg-convert` (librsvg) or `magick` (ImageMagick)."
                 .to_string(),
-        );
+        ));
     }
 
-    convert_raster_to_png(path)
+    convert_raster_to_png(path, cancel)
 }
 
-fn convert_raster_to_png(path: &Path) -> Result<Vec<u8>, String> {
-    if let Ok(out) = Command::new("magick")
+fn convert_raster_to_png(path: &Path, cancel: &CancelToken) -> Result<Vec<u8>, Option<String>> {
+    let mut magick = Command::new("magick");
+    magick
         .arg(format!("{}[0]", path.display()))
-        .args(["-resize", "1400x1000>", "png:-"])
-        .output()
-    {
-        if out.status.success() && parse_png_dimensions(&out.stdout).is_some() {
+        .args(["-resize", "1400x1000>", "png:-"]);
+    match run_command_cancellable(&mut magick, cancel) {
+        Ok(out) if out.status.success() && parse_png_dimensions(&out.stdout).is_some() => {
             return Ok(out.stdout);
         }
+        Err(CommandAbort::Cancelled) => return Err(None),
+        _ => {}
     }
 
-    if let Ok(out) = Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-i"])
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=min(1400\\,iw):min(1000\\,ih):force_original_aspect_ratio=decrease",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "-",
-        ])
-        .output()
-    {
-        if out.status.success() && parse_png_dimensions(&out.stdout).is_some() {
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-y", "-v", "error", "-i"]).arg(path).args([
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=min(1400\\,iw):min(1000\\,ih):force_original_aspect_ratio=decrease",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-",
+    ]);
+    match run_command_cancellable(&mut ffmpeg, cancel) {
+        Ok(out) if out.status.success() && parse_png_dimensions(&out.stdout).is_some() => {
             return Ok(out.stdout);
         }
+        Err(CommandAbort::Cancelled) => return Err(None),
+        _ => {}
     }
 
     #[cfg(target_os = "macos")]
     {
+        if cancel.is_cancelled() {
+            return Err(None);
+        }
         let tmp = unique_temp_path("aoe-img", "png");
         let _guard = TempFileGuard(tmp.clone());
-        let ok = Command::new("sips")
-            .args(["-s", "format", "png", "-Z", "1400"])
+        let mut sips = Command::new("sips");
+        sips.args(["-s", "format", "png", "-Z", "1400"])
             .arg(path)
             .arg("--out")
-            .arg(&tmp)
-            .output()
-            .is_ok_and(|o| o.status.success());
+            .arg(&tmp);
+        let ok = match run_command_cancellable(&mut sips, cancel) {
+            Ok(o) => o.status.success(),
+            Err(CommandAbort::Cancelled) => return Err(None),
+            Err(_) => false,
+        };
         let bytes = if ok { std::fs::read(&tmp).ok() } else { None };
         if let Some(b) = bytes.filter(|b| parse_png_dimensions(b).is_some()) {
             return Ok(b);
         }
     }
 
-    Err(
+    Err(Some(
         "Image conversion requires `magick` (ImageMagick) or `ffmpeg` (or `sips` on macOS)."
             .to_string(),
-    )
+    ))
 }
 
-fn probe_pdf_pages(path: &Path) -> Option<u32> {
-    let out = Command::new("pdfinfo").arg(path).output().ok()?;
+fn probe_pdf_pages(path: &Path, cancel: &CancelToken) -> Result<Option<u32>, ()> {
+    let mut cmd = Command::new("pdfinfo");
+    cmd.arg(path);
+    let out = match run_command_cancellable(&mut cmd, cancel) {
+        Ok(o) => o,
+        Err(CommandAbort::Cancelled) => return Err(()),
+        Err(_) => return Ok(None),
+    };
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Pages:") {
             if let Ok(n) = rest.trim().parse::<u32>() {
-                return Some(n.max(1));
+                return Ok(Some(n.max(1)));
             }
         }
     }
-    None
+    Ok(None)
 }
 
-fn render_pdf_page_png(path: &Path, page: u32) -> Result<Vec<u8>, String> {
+fn render_pdf_page_png(
+    path: &Path,
+    page: u32,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, Option<String>> {
+    if cancel.is_cancelled() {
+        return Err(None);
+    }
     let prefix = unique_temp_path("aoe-pdf", "page");
     let png_path = PathBuf::from(format!("{}.png", prefix.display()));
     let _png_guard = TempFileGuard(png_path.clone());
     let _prefix_guard = TempFileGuard(prefix.clone());
     let page_str = page.to_string();
-    let out = Command::new("pdftoppm")
-        .args([
-            "-png",
-            "-r",
-            "150",
-            "-f",
-            &page_str,
-            "-l",
-            &page_str,
-            "-singlefile",
-        ])
-        .arg(path)
-        .arg(&prefix)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            std::fs::read(&png_path).map_err(|e| format!("Failed to read rendered PDF page: {e}"))
-        }
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args([
+        "-png",
+        "-r",
+        "150",
+        "-f",
+        &page_str,
+        "-l",
+        &page_str,
+        "-singlefile",
+    ])
+    .arg(path)
+    .arg(&prefix);
+    match run_command_cancellable(&mut cmd, cancel) {
+        Ok(o) if o.status.success() => std::fs::read(&png_path)
+            .map_err(|e| Some(format!("Failed to read rendered PDF page: {e}"))),
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            Err(if stderr.is_empty() {
+            Err(Some(if stderr.is_empty() {
                 format!("pdftoppm exited with status {}", o.status)
             } else {
                 stderr
-            })
+            }))
         }
-        Err(_) => Err(
+        Err(CommandAbort::Cancelled) => Err(None),
+        Err(CommandAbort::TimedOut) => Err(Some("PDF page render timed out.".to_string())),
+        Err(CommandAbort::SpawnFailed) => Err(Some(
             "PDF rendering requires `pdftoppm` (brew install poppler / sudo apt install poppler-utils)."
                 .to_string(),
-        ),
+        )),
     }
 }
 
-fn probe_video_duration(path: &Path) -> Option<f64> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
+fn probe_video_duration(path: &Path, cancel: &CancelToken) -> Result<Option<f64>, ()> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+    ])
+    .arg(path);
+    let out = match run_command_cancellable(&mut cmd, cancel) {
+        Ok(o) => o,
+        Err(CommandAbort::Cancelled) => return Err(()),
+        Err(_) => return Ok(None),
+    };
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
-    String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<f64>()
         .ok()
-        .filter(|d| d.is_finite() && *d > 0.0)
+        .filter(|d| d.is_finite() && *d > 0.0))
 }
 
-fn render_video_frame_png(path: &Path, timestamp_secs: f64) -> Result<Vec<u8>, String> {
+fn render_video_frame_png(
+    path: &Path,
+    timestamp_secs: f64,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, Option<String>> {
     let ts = format!("{:.2}", timestamp_secs.max(0.0));
-    let out = Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-ss", &ts, "-i"])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-ss", &ts, "-i"])
         .arg(path)
         .args([
             "-frames:v",
@@ -2237,28 +2805,33 @@ fn render_video_frame_png(path: &Path, timestamp_secs: f64) -> Result<Vec<u8>, S
             "-vcodec",
             "png",
             "-",
-        ])
-        .output();
-    match out {
+        ]);
+    match run_command_cancellable(&mut cmd, cancel) {
         Ok(o) if o.status.success() && parse_png_dimensions(&o.stdout).is_some() => Ok(o.stdout),
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            Err(if stderr.is_empty() {
+            Err(Some(if stderr.is_empty() {
                 "ffmpeg did not produce a video frame at this timestamp.".to_string()
             } else {
                 stderr
-            })
+            }))
         }
-        Err(_) => Err(
+        Err(CommandAbort::Cancelled) => Err(None),
+        Err(CommandAbort::TimedOut) => Err(Some("Video frame render timed out.".to_string())),
+        Err(CommandAbort::SpawnFailed) => Err(Some(
             "Video preview requires `ffmpeg` (brew install ffmpeg / sudo apt install ffmpeg)."
                 .to_string(),
-        ),
+        )),
     }
 }
 
 /// Build a 3x3 contact sheet using 9 fast-seek inputs so even long videos
 /// render in under a second over SSH.
-fn render_video_contact_sheet_png(path: &Path, duration_secs: f64) -> Result<Vec<u8>, String> {
+fn render_video_contact_sheet_png(
+    path: &Path,
+    duration_secs: f64,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, Option<String>> {
     let dur = duration_secs.max(1.0);
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-v", "error"]);
@@ -2281,28 +2854,28 @@ fn render_video_contact_sheet_png(path: &Path, duration_secs: f64) -> Result<Vec
 [v3][v4][v5]hstack=inputs=3[r1];\
 [v6][v7][v8]hstack=inputs=3[r2];\
 [r0][r1][r2]vstack=inputs=3[out]";
-    let out = cmd
-        .args([
-            "-filter_complex",
-            filter,
-            "-map",
-            "[out]",
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "-",
-        ])
-        .output();
-    match out {
+    cmd.args([
+        "-filter_complex",
+        filter,
+        "-map",
+        "[out]",
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-",
+    ]);
+    match run_command_cancellable(&mut cmd, cancel) {
         Ok(o) if o.status.success() && parse_png_dimensions(&o.stdout).is_some() => Ok(o.stdout),
-        Ok(_) => render_video_frame_png(path, dur * 0.1),
-        Err(_) => Err(
+        Ok(_) => render_video_frame_png(path, dur * 0.1, cancel),
+        Err(CommandAbort::Cancelled) => Err(None),
+        Err(CommandAbort::TimedOut) => Err(Some("Video contact sheet timed out.".to_string())),
+        Err(CommandAbort::SpawnFailed) => Err(Some(
             "Video contact sheets require `ffmpeg` (brew install ffmpeg / sudo apt install ffmpeg)."
                 .to_string(),
-        ),
+        )),
     }
 }
 
@@ -2946,5 +3519,170 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn extract_media_handles_parentheses_trailing_parens_and_cjk_separators() {
+        use unicode_width::UnicodeWidthChar;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("figs")).unwrap();
+        let plain = root.join("figs/loss.png");
+        let paren = root.join("figs/plot(1).png");
+        std::fs::write(&plain, b"png").unwrap();
+        std::fs::write(&paren, b"png").unwrap();
+
+        let slice_by_cols = |line: &str, start_col: usize, end_col: usize| -> String {
+            let mut out = String::new();
+            let mut col = 0usize;
+            for ch in line.chars() {
+                let w = ch.width().unwrap_or(0);
+                if col >= start_col && col < end_col {
+                    out.push(ch);
+                }
+                col += w;
+            }
+            out
+        };
+
+        // Markdown link followed immediately by parenthesized note `[plot](figs/loss.png)(v2)`.
+        let line_md_note = "See [plot](figs/loss.png)(v2) and [alt](figs/plot(1).png).";
+        let spans = extract_media_token_col_spans(line_md_note, root);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            slice_by_cols(line_md_note, spans[0].0, spans[0].1),
+            "[plot](figs/loss.png)"
+        );
+        assert_eq!(
+            slice_by_cols(line_md_note, spans[1].0, spans[1].1),
+            "[alt](figs/plot(1).png)"
+        );
+        assert_eq!(
+            extract_media_path_at_col(line_md_note, spans[0].0 + 1, root),
+            Some(plain.clone())
+        );
+        assert_eq!(
+            extract_media_path_at_col(line_md_note, spans[1].0 + 1, root),
+            Some(paren.clone())
+        );
+
+        // CJK-separated mentions are discovered in `extract_media_paths_from_text` too
+        // (most recently mentioned first).
+        let cjk = "看图：figs/loss.png，还有：figs/plot(1).png。";
+        let found = extract_media_paths_from_text(cjk, root);
+        assert_eq!(found, vec![paren, plain]);
+
+        // Plain lines without extensions return None immediately.
+        assert_eq!(
+            extract_media_path_at_col("no extensions here at all", 5, root),
+            None
+        );
+    }
+
+    #[test]
+    fn occluded_docked_slide_stops_animating_after_settle_grace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut view = MediaPreviewView::new(
+            "sess-occluded".to_string(),
+            tmp.path().to_path_buf(),
+            "occluded".to_string(),
+            String::new(),
+            None,
+            MediaPreviewLayout::Docked,
+            false,
+            Arc::new(Notify::new()),
+        );
+        // Past open duration + grace without `render_docked()` ever running:
+        // must stop reporting `is_animating()` so an occluded panel never spins
+        // the event loop at 60fps indefinitely.
+        view.slide_started = Instant::now()
+            - SLIDE_OPEN_DURATION
+            - SLIDE_OPEN_SETTLE_GRACE
+            - Duration::from_millis(5);
+        assert!(!view.is_animating());
+    }
+
+    #[test]
+    fn worker_conflates_rapid_jobs_and_skips_stale_generations() {
+        // Submitting multiple rapid jobs while generation advances must only
+        // retain the latest job in the single bounded pending slot and skip
+        // stale generations without spawning subprocesses.
+        let generation = Arc::new(AtomicU64::new(1));
+        let (tx, _rx) = mpsc::channel();
+        let wake = Arc::new(Notify::new());
+        let worker = RenderWorker::new(Arc::clone(&generation), tx, wake);
+
+        // Put two jobs directly into the shared mailbox without starting the
+        // thread yet: second job must overwrite the first (bounded queue of 1).
+        {
+            let mut slot = worker.shared.pending.lock().unwrap();
+            *slot = Some(PendingRenderJob {
+                generation: 1,
+                key: RenderKey::Pdf {
+                    path: PathBuf::from("/nonexistent/a.pdf"),
+                    page: 1,
+                },
+                known_meta: FileMeta::default(),
+            });
+            *slot = Some(PendingRenderJob {
+                generation: 2,
+                key: RenderKey::Pdf {
+                    path: PathBuf::from("/nonexistent/a.pdf"),
+                    page: 2,
+                },
+                known_meta: FileMeta::default(),
+            });
+            assert_eq!(slot.as_ref().map(|j| j.generation), Some(2));
+        }
+
+        // A stale CancelToken immediately short-circuits `render_key_to_frame`
+        // BEFORE invoking any external tool (`ffmpeg`/`pdftoppm`).
+        generation.store(5, Ordering::Release);
+        let stale_cancel = CancelToken {
+            generation: Arc::clone(&generation),
+            expected_gen: 2,
+            closed: Arc::clone(&worker.shared.closed),
+        };
+        let outcome = render_key_to_frame(
+            &RenderKey::Pdf {
+                path: PathBuf::from("/nonexistent/a.pdf"),
+                page: 2,
+            },
+            FileMeta::default(),
+            &stale_cancel,
+        );
+        assert!(matches!(outcome, RenderJobOutcome::Cancelled));
+
+        #[cfg(unix)]
+        {
+            // An already-running subprocess is killed promptly when the
+            // generation advances (proving rapid scrubbing cancels stale jobs).
+            let gen_live = Arc::new(AtomicU64::new(1));
+            let closed_live = Arc::new(AtomicBool::new(false));
+            let cancel_live = CancelToken {
+                generation: Arc::clone(&gen_live),
+                expected_gen: 1,
+                closed: Arc::clone(&closed_live),
+            };
+            let gen_bumper = Arc::clone(&gen_live);
+            let bumper = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(40));
+                gen_bumper.store(2, Ordering::Release);
+            });
+            let started = Instant::now();
+            let mut sleep_cmd = Command::new("sleep");
+            sleep_cmd.arg("5");
+            let res = run_command_cancellable(&mut sleep_cmd, &cancel_live);
+            bumper.join().unwrap();
+            assert!(matches!(res, Err(CommandAbort::Cancelled)));
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "cancelled subprocess should abort promptly, took {:?}",
+                started.elapsed()
+            );
+        }
+
+        worker.shutdown();
     }
 }

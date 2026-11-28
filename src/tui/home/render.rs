@@ -95,10 +95,50 @@ impl PaneLayout {
     }
 }
 
+/// Pre-allocated ASCII space run so per-frame card/row padding avoids heap
+/// allocations on every line rendered at 60fps.
+const SPACES: &str = "                                                                                                                                ";
+/// Pre-allocated dotted hairline (`┄`, U+2504, 3 bytes each × 128) for group
+/// headers.
+const HAIRLINES: &str = "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄";
+/// Pre-allocated solid shelf divider (`─`, U+2500, 3 bytes each × 128).
+const DIVIDERS: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────";
+
+#[inline]
+fn spaces_cow(n: usize) -> Cow<'static, str> {
+    if n <= SPACES.len() {
+        Cow::Borrowed(&SPACES[..n])
+    } else {
+        Cow::Owned(" ".repeat(n))
+    }
+}
+
+#[inline]
+fn hairline_cow(n: usize) -> Cow<'static, str> {
+    const UNIT: usize = "┄".len();
+    let max_chars = HAIRLINES.len() / UNIT;
+    if n <= max_chars {
+        Cow::Borrowed(&HAIRLINES[..n * UNIT])
+    } else {
+        Cow::Owned("┄".repeat(n))
+    }
+}
+
+#[inline]
+fn divider_cow(n: usize) -> Cow<'static, str> {
+    const UNIT: usize = "─".len();
+    let max_chars = DIVIDERS.len() / UNIT;
+    if n <= max_chars {
+        Cow::Borrowed(&DIVIDERS[..n * UNIT])
+    } else {
+        Cow::Owned("─".repeat(n))
+    }
+}
+
 /// Rows occupied by a single sidebar workspace item: sessions render as 2-line
 /// cards (title + flush-right status on row 1, muted branch + age on row 2),
 /// while group headers stay 1 crisp line.
-fn sidebar_item_height(item: &Item) -> usize {
+pub(super) fn sidebar_item_height(item: &Item) -> usize {
     match item {
         Item::Session { .. } => 2,
         Item::Group { .. } => 1,
@@ -106,11 +146,88 @@ fn sidebar_item_height(item: &Item) -> usize {
 }
 
 /// Compute the visible slice `(start, end, has_more_above, has_more_below)` for
-/// a variable-height sidebar list so `cursor` (including both rows of a 2-line
-/// session card) always stays in view without exceeding `visible_height`.
-fn compute_card_scroll(
+/// a variable-height sidebar list anchored at `start`, pulling `start` up only
+/// if the bottom of the list (`end == n`) leaves unused vertical space.
+pub(super) fn fit_card_window_from(
+    items: &[Item],
+    mut start: usize,
+    visible_height: usize,
+) -> (usize, usize, bool, bool) {
+    let n = items.len();
+    if n == 0 || visible_height == 0 {
+        return (0, 0, false, false);
+    }
+
+    let total_rows: usize = items.iter().map(sidebar_item_height).sum();
+    if total_rows <= visible_height {
+        return (0, n, false, false);
+    }
+
+    start = start.min(n - 1);
+    let first_h = sidebar_item_height(&items[start]);
+    if visible_height <= first_h {
+        return (start, start + 1, false, false);
+    }
+
+    let mut has_above = start > 0;
+    let above_rows = usize::from(has_above);
+    let mut end = start;
+    let mut rows = 0usize;
+    while end < n {
+        let h = sidebar_item_height(&items[end]);
+        let reserved_below = usize::from(end + 1 < n);
+        if above_rows + rows + h + reserved_below <= visible_height {
+            rows += h;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if end == start {
+        if above_rows + first_h <= visible_height {
+            rows = first_h;
+            end = start + 1;
+        } else {
+            return (start, start + 1, false, false);
+        }
+    }
+
+    // If we reached the bottom (`end == n`) with leftover space (e.g. after a
+    // deletion or terminal resize), pull `start` upward so the bottom of the
+    // sidebar never sits half-empty while items hide above.
+    if end == n && start > 0 {
+        while start > 0 {
+            let h = sidebar_item_height(&items[start - 1]);
+            let next_above = usize::from(start - 1 > 0);
+            if rows + h + next_above <= visible_height {
+                start -= 1;
+                rows += h;
+            } else {
+                break;
+            }
+        }
+        has_above = start > 0;
+    }
+
+    let has_more_above = has_above && rows < visible_height;
+    let has_more_below = end < n && rows + usize::from(has_more_above) < visible_height;
+    (start, end, has_more_above, has_more_below)
+}
+
+/// Compute the visible slice `(start, end, has_more_above, has_more_below)` for
+/// a variable-height sidebar list using a sticky `prev_scroll_start`:
+/// - If `cursor` (including both rows of a 2-line session card) is ALREADY
+///   visible in the window starting at `prev_scroll_start`, keep the viewport
+///   anchored right where it is so clicking any visible card NEVER shifts the
+///   list out from under the mouse pointer.
+/// - If `cursor` moves above the viewport, scroll up minimally so `cursor`
+///   becomes the top visible item.
+/// - If `cursor` moves below the viewport, scroll down minimally so `cursor`
+///   lands cleanly at the bottom of the viewport.
+pub(super) fn compute_card_scroll(
     items: &[Item],
     cursor: usize,
+    prev_scroll_start: usize,
     visible_height: usize,
 ) -> (usize, usize, bool, bool) {
     let n = items.len();
@@ -131,27 +248,21 @@ fn compute_card_scroll(
         return (cursor, cursor + 1, false, false);
     }
 
-    // Stay anchored at the top while the cursor still fits on page 1.
-    let rows_through_cursor: usize = items[..=cursor].iter().map(sidebar_item_height).sum();
-    if rows_through_cursor + usize::from(cursor + 1 < n) <= visible_height {
-        let mut end = 0usize;
-        let mut rows = 0usize;
-        while end < n {
-            let h = sidebar_item_height(&items[end]);
-            let reserved_below = usize::from(end + 1 < n);
-            if rows + h + reserved_below > visible_height {
-                break;
-            }
-            rows += h;
-            end += 1;
+    let prev_start = prev_scroll_start.min(n - 1);
+
+    if cursor >= prev_start {
+        let (start, end, above, below) = fit_card_window_from(items, prev_start, visible_height);
+        if cursor >= start && cursor < end {
+            return (start, end, above, below);
         }
-        let end = end.max(cursor + 1);
-        let has_more_below = end < n && rows < visible_height;
-        return (0, end, false, has_more_below);
     }
 
-    // Overflowing past page 1: anchor the window on `cursor` and pull `start`
-    // upward to fill the available height while reserving indicator rows.
+    if cursor < prev_start {
+        return fit_card_window_from(items, cursor, visible_height);
+    }
+
+    // Cursor moved below the viewport: anchor the window on `cursor` and pull
+    // `start` upward to fill the available height while reserving indicator rows.
     let mut start = cursor;
     let mut end = cursor + 1;
     let mut rows = cursor_h;
@@ -186,6 +297,96 @@ fn compute_card_scroll(
     let has_more_below = end < n && rows + usize::from(has_more_above) < visible_height;
 
     (start, end, has_more_above, has_more_below)
+}
+
+/// Fit a 1-line-per-item pinned shelf window anchored at `start`.
+pub(super) fn fit_shelf_window_from(
+    total: usize,
+    start: usize,
+    visible_height: usize,
+) -> crate::tui::components::scroll::ScrollLayout {
+    use crate::tui::components::scroll::ScrollLayout;
+    if total == 0 || visible_height == 0 {
+        return ScrollLayout {
+            scroll_offset: 0,
+            list_visible: 0,
+            has_more_above: false,
+            has_more_below: false,
+        };
+    }
+    if total <= visible_height {
+        return ScrollLayout {
+            scroll_offset: 0,
+            list_visible: total,
+            has_more_above: false,
+            has_more_below: false,
+        };
+    }
+    if visible_height <= 1 {
+        return ScrollLayout {
+            scroll_offset: start.min(total - 1),
+            list_visible: 1,
+            has_more_above: false,
+            has_more_below: false,
+        };
+    }
+    let max_start = total.saturating_sub(visible_height.saturating_sub(1));
+    let scroll_offset = start.min(max_start);
+    let has_more_above = scroll_offset > 0;
+    let items_from_offset = total.saturating_sub(scroll_offset);
+    let available = if has_more_above {
+        visible_height - 1
+    } else {
+        visible_height
+    };
+    let (mut list_visible, mut has_more_above, mut has_more_below) =
+        if items_from_offset > available {
+            (available.saturating_sub(1), has_more_above, true)
+        } else {
+            (items_from_offset.min(available), has_more_above, false)
+        };
+    if list_visible == 0 {
+        if has_more_below {
+            has_more_below = false;
+            list_visible = 1;
+        }
+        if list_visible == 0 && has_more_above {
+            has_more_above = false;
+            list_visible = 1;
+        }
+    }
+    ScrollLayout {
+        scroll_offset,
+        list_visible,
+        has_more_above,
+        has_more_below,
+    }
+}
+
+/// Sticky 1-line-per-item scroll for the pinned bottom shelf: keeps
+/// `prev_scroll` anchored whenever `cursor` is already inside the visible
+/// shelf window.
+pub(super) fn compute_sticky_shelf_scroll(
+    total: usize,
+    cursor: usize,
+    prev_scroll: usize,
+    visible_height: usize,
+) -> crate::tui::components::scroll::ScrollLayout {
+    if total == 0 || visible_height == 0 || total <= visible_height {
+        return fit_shelf_window_from(total, 0, visible_height);
+    }
+    let cursor = cursor.min(total - 1);
+    if visible_height <= 1 {
+        return fit_shelf_window_from(total, cursor, visible_height);
+    }
+    let current = fit_shelf_window_from(total, prev_scroll, visible_height);
+    if cursor >= current.scroll_offset && cursor < current.scroll_offset + current.list_visible {
+        return current;
+    }
+    if cursor < current.scroll_offset {
+        return fit_shelf_window_from(total, cursor, visible_height);
+    }
+    crate::tui::components::scroll::calculate_scroll(total, cursor, visible_height)
 }
 
 /// Extra rows captured beyond the visible window so moderate scrolls don't
@@ -539,56 +740,129 @@ fn lerp_rgb(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-/// Phase-offset animation tick (in ms) derived from wall-clock time plus the
-/// session's stable phase offset so parallel sessions wave independently.
-fn fancy_anim_ms(anchor: &DateTime<Utc>) -> u128 {
-    let now_ms = std::time::SystemTime::now()
+/// Current epoch milliseconds sampled once per render frame so animated status
+/// glyphs avoid redundant `SystemTime::now()` syscalls per card.
+#[inline]
+fn now_epoch_ms() -> u128 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
+        .map_or(0, |d| d.as_millis())
+}
+
+/// Phase-offset animation tick (in ms) derived from a frame's wall-clock time
+/// plus the session's stable phase offset so parallel sessions wave independently.
+#[inline]
+fn fancy_anim_ms_at(anchor: &DateTime<Utc>, now_ms: u128) -> u128 {
     let phase = (anchor.timestamp_subsec_millis() as u128) * 7
         + (anchor.timestamp().unsigned_abs() as u128) * 131;
     now_ms.wrapping_add(phase)
 }
 
 /// Smooth sine wave in `0.0..=1.0` with period `period_ms`.
-fn fancy_pulse(anchor: &DateTime<Utc>, period_ms: u128) -> f32 {
-    let phase = (fancy_anim_ms(anchor) % period_ms) as f32 / period_ms as f32;
+#[inline]
+fn fancy_pulse_at(anchor: &DateTime<Utc>, period_ms: u128, now_ms: u128) -> f32 {
+    let phase = (fancy_anim_ms_at(anchor, now_ms) % period_ms) as f32 / period_ms as f32;
     0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
 }
 
 /// Bold, full-diameter 1-cell circle/spinner/ring status indicators for 2-line
-/// sidebar cards. Preserves the original circular motif with fuller strokes and
-/// `Modifier::BOLD` so status colors read clearly at a glance.
-fn fancy_running_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
-    let idx = ((fancy_anim_ms(created_at) / 180) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 2000);
+/// sidebar cards. Uses only circle glyphs native to JetBrains Mono & Menlo
+/// (`○`, `◔`, `◕`, `◉`, `◎`, `◌`, `●`) so every status frame shares identical
+/// 1-cell center alignment without macOS Apple Symbols fallback stretching.
+fn fancy_running_indicator_at(
+    created_at: &DateTime<Utc>,
+    now_ms: u128,
+    theme: &Theme,
+) -> (&'static str, Style) {
+    const FRAMES: [&str; 4] = ["◔", "◕", "◉", "◎"];
+    let idx = ((fancy_anim_ms_at(created_at, now_ms) / 180) as usize) % FRAMES.len();
+    let t = fancy_pulse_at(created_at, 2000, now_ms);
     let col = lerp_rgb(theme.running, theme.branch, t * 0.45);
     (FRAMES[idx], Style::default().fg(col).bold())
 }
 
-fn fancy_waiting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+fn fancy_waiting_indicator_at(
+    created_at: &DateTime<Utc>,
+    now_ms: u128,
+    theme: &Theme,
+) -> (&'static str, Style) {
     const FRAMES: [&str; 2] = ["◉", "◎"];
-    let idx = ((fancy_anim_ms(created_at) / 420) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 1600);
+    let idx = ((fancy_anim_ms_at(created_at, now_ms) / 420) as usize) % FRAMES.len();
+    let t = fancy_pulse_at(created_at, 1600, now_ms);
     let col = lerp_rgb(theme.waiting, theme.title, t * 0.5);
     (FRAMES[idx], Style::default().fg(col).bold())
 }
 
-fn fancy_starting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 4] = ["◔", "◑", "◕", "○"];
-    let idx = ((fancy_anim_ms(created_at) / 180) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 1600);
+fn fancy_starting_indicator_at(
+    created_at: &DateTime<Utc>,
+    now_ms: u128,
+    theme: &Theme,
+) -> (&'static str, Style) {
+    const FRAMES: [&str; 4] = ["○", "◔", "◕", "◎"];
+    let idx = ((fancy_anim_ms_at(created_at, now_ms) / 180) as usize) % FRAMES.len();
+    let t = fancy_pulse_at(created_at, 1600, now_ms);
     let col = lerp_rgb(theme.accent, theme.branch, t * 0.4);
     (FRAMES[idx], Style::default().fg(col).bold())
 }
 
-fn fancy_unread_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    let t = fancy_pulse(created_at, 2000);
+fn fancy_unread_indicator_at(
+    created_at: &DateTime<Utc>,
+    now_ms: u128,
+    theme: &Theme,
+) -> (&'static str, Style) {
+    let t = fancy_pulse_at(created_at, 2000, now_ms);
     let col = lerp_rgb(theme.unread, theme.text, t * 0.25);
     (ICON_UNREAD, Style::default().fg(col).bold())
 }
 
+fn fancy_idle_fresh_indicator_at(
+    created_at: &DateTime<Utc>,
+    idle_entered_at: Option<DateTime<Utc>>,
+    idle_age: Option<Duration>,
+    idle_decay_window: Duration,
+    now_ms: u128,
+    theme: &Theme,
+) -> (&'static str, Style) {
+    const FRAMES: [&str; 2] = ["◉", "○"];
+    let anchor = idle_entered_at.unwrap_or(*created_at);
+    let idx = ((fancy_anim_ms_at(&anchor, now_ms) / 480) as usize) % FRAMES.len();
+    let base = theme.idle_color_at_age(idle_age, idle_decay_window);
+    (FRAMES[idx], Style::default().fg(base).bold())
+}
+
+fn fancy_error_indicator_at(
+    created_at: &DateTime<Utc>,
+    now_ms: u128,
+    theme: &Theme,
+) -> (&'static str, Style) {
+    const FRAMES: [&str; 2] = ["✕", "!"];
+    let idx = ((fancy_anim_ms_at(created_at, now_ms) / 420) as usize) % FRAMES.len();
+    let t = fancy_pulse_at(created_at, 1400, now_ms);
+    let col = lerp_rgb(theme.error, theme.waiting, t * 0.25);
+    (FRAMES[idx], Style::default().fg(col).bold())
+}
+
+#[cfg(test)]
+fn fancy_running_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    fancy_running_indicator_at(created_at, now_epoch_ms(), theme)
+}
+
+#[cfg(test)]
+fn fancy_waiting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    fancy_waiting_indicator_at(created_at, now_epoch_ms(), theme)
+}
+
+#[cfg(test)]
+fn fancy_starting_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    fancy_starting_indicator_at(created_at, now_epoch_ms(), theme)
+}
+
+#[cfg(test)]
+fn fancy_unread_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
+    fancy_unread_indicator_at(created_at, now_epoch_ms(), theme)
+}
+
+#[cfg(test)]
 fn fancy_idle_fresh_indicator(
     created_at: &DateTime<Utc>,
     idle_entered_at: Option<DateTime<Utc>>,
@@ -596,19 +870,19 @@ fn fancy_idle_fresh_indicator(
     idle_decay_window: Duration,
     theme: &Theme,
 ) -> (&'static str, Style) {
-    const FRAMES: [&str; 2] = ["◉", "○"];
-    let anchor = idle_entered_at.unwrap_or(*created_at);
-    let idx = ((fancy_anim_ms(&anchor) / 480) as usize) % FRAMES.len();
-    let base = theme.idle_color_at_age(idle_age, idle_decay_window);
-    (FRAMES[idx], Style::default().fg(base).bold())
+    fancy_idle_fresh_indicator_at(
+        created_at,
+        idle_entered_at,
+        idle_age,
+        idle_decay_window,
+        now_epoch_ms(),
+        theme,
+    )
 }
 
+#[cfg(test)]
 fn fancy_error_indicator(created_at: &DateTime<Utc>, theme: &Theme) -> (&'static str, Style) {
-    const FRAMES: [&str; 2] = ["✕", "!"];
-    let idx = ((fancy_anim_ms(created_at) / 420) as usize) % FRAMES.len();
-    let t = fancy_pulse(created_at, 1400);
-    let col = lerp_rgb(theme.error, theme.waiting, t * 0.25);
-    (FRAMES[idx], Style::default().fg(col).bold())
+    fancy_error_indicator_at(created_at, now_epoch_ms(), theme)
 }
 
 /// Pick the structured view row icon for a session instance. Centralizes the
@@ -1005,35 +1279,39 @@ pub(crate) fn profile_short_code(profile: &str) -> String {
     code.to_lowercase()
 }
 
-/// Format a timestamp as a compact relative age (e.g. `3m`, `2h`, `4d`, `2mo`).
-/// Returns an empty string for `None` so callers can unconditionally substitute
-/// the result without guarding for absence.
-fn format_relative_age(ts: Option<DateTime<Utc>>) -> String {
+/// Format a timestamp as a compact relative age (e.g. `3m`, `2h`, `4d`, `2mo`)
+/// relative to a caller-supplied `now` so per-frame sidebar loops sample the
+/// clock once. Returns an empty borrowed string for `None`.
+fn format_relative_age_at(ts: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Cow<'static, str> {
     let Some(ts) = ts else {
-        return String::new();
+        return Cow::Borrowed("");
     };
-    let now = Utc::now();
     let secs = (now - ts).num_seconds();
-    if secs <= 0 {
-        return "<1m".to_string();
-    }
     if secs < 60 {
-        return "<1m".to_string();
+        return Cow::Borrowed("<1m");
     }
     let mins = secs / 60;
     if mins < 60 {
-        return format!("{}m", mins);
+        return Cow::Owned(format!("{}m", mins));
     }
     let hours = mins / 60;
     if hours < 24 {
-        return format!("{}h", hours);
+        return Cow::Owned(format!("{}h", hours));
     }
     let days = hours / 24;
     if days < 30 {
-        return format!("{}d", days);
+        return Cow::Owned(format!("{}d", days));
     }
     let months = days / 30;
-    format!("{}mo", months)
+    Cow::Owned(format!("{}mo", months))
+}
+
+/// Format a timestamp as a compact relative age (e.g. `3m`, `2h`, `4d`, `2mo`).
+/// Returns an empty string for `None` so callers can unconditionally substitute
+/// the result without guarding for absence.
+#[cfg(test)]
+fn format_relative_age(ts: Option<DateTime<Utc>>) -> String {
+    format_relative_age_at(ts, Utc::now()).into_owned()
 }
 
 /// Format a remaining snooze duration as a compact countdown string that
@@ -1041,21 +1319,21 @@ fn format_relative_age(ts: Option<DateTime<Utc>>) -> String {
 /// to `<1m` for sub-minute remainders so the user sees "about to wake"
 /// rather than an empty slot. Picker tops out at 1 week; validator cap
 /// is 30 days, so the day branch handles up to ~30d.
-fn format_snooze_remaining(delta: chrono::Duration) -> String {
+fn format_snooze_remaining(delta: chrono::Duration) -> Cow<'static, str> {
     let secs = delta.num_seconds();
     if secs < 60 {
-        return "<1m".to_string();
+        return Cow::Borrowed("<1m");
     }
     let mins = secs / 60;
     if mins < 60 {
-        return format!("{}m", mins);
+        return Cow::Owned(format!("{}m", mins));
     }
     let hours = mins / 60;
     if hours < 24 {
-        return format!("{}h", hours);
+        return Cow::Owned(format!("{}h", hours));
     }
     let days = hours / 24;
-    format!("{}d", days)
+    Cow::Owned(format!("{}d", days))
 }
 
 /// Minimum column width required to render the last-activity column.
@@ -1233,6 +1511,7 @@ impl HomeView {
                 self.list_inner_area = Rect::default();
                 self.list_row_to_item.clear();
                 self.shelf_inner_area = Rect::default();
+                self.shelf_row_to_item.clear();
                 let strip_col = self.diagnostics_dock(frame, chunks[0], theme);
                 self.render_collapsed_strip(frame, strip_col, theme);
                 if !self.sidebar_collapsed {
@@ -1264,6 +1543,7 @@ impl HomeView {
                     self.list_inner_area = Rect::default();
                     self.list_row_to_item.clear();
                     self.shelf_inner_area = Rect::default();
+                    self.shelf_row_to_item.clear();
                 } else {
                     self.divider_col = Some(chunks[1].x);
                 }
@@ -1289,6 +1569,7 @@ impl HomeView {
             self.list_inner_area = Rect::default();
             self.list_row_to_item.clear();
             self.shelf_inner_area = Rect::default();
+            self.shelf_row_to_item.clear();
             // Preview keeps full height; the strip docks under the collapsed
             // list column.
             let strip_col = self.diagnostics_dock(frame, chunks[0], theme);
@@ -1356,7 +1637,7 @@ impl HomeView {
 
         // Render dialogs on top
         if self.show_help {
-            let live_on_enter = self.help_live_on_enter().unwrap_or(matches!(
+            let live_on_enter = self.help_live_on_enter_cached.unwrap_or(matches!(
                 self.profile_default_attach_mode,
                 crate::session::AttachMode::LiveSend
             ));
@@ -1669,6 +1950,7 @@ impl HomeView {
 
         if !self.has_instances() && !self.has_any_groups() {
             self.list_row_to_item.clear();
+            self.shelf_row_to_item.clear();
             let empty_text = vec![
                 Line::from(Span::styled(
                     "gato",
@@ -1745,40 +2027,93 @@ impl HomeView {
         } else {
             list_region.height as usize
         };
-        let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let (scroll_start, scroll_end, has_more_above, has_more_below) = compute_card_scroll(
-            &self.flat_items[..list_len],
-            list_cursor,
-            list_visible_height,
-        );
+        let (scroll_start, scroll_end, has_more_above, has_more_below) =
+            if self.list_scroll_detached || (shelf_start.is_some() && self.cursor >= list_len) {
+                // Keep the workspace viewport anchored where it sits while the
+                // user is inspecting the pinned shelf or wheel-scrolling the
+                // sidebar independently of the live-send target.
+                fit_card_window_from(
+                    &self.flat_items[..list_len],
+                    self.list_scroll_offset,
+                    list_visible_height,
+                )
+            } else {
+                compute_card_scroll(
+                    &self.flat_items[..list_len],
+                    self.cursor,
+                    self.list_scroll_offset,
+                    list_visible_height,
+                )
+            };
+        self.list_scroll_offset = scroll_start;
 
-        // Populate the visual-row-to-item map BEFORE computing `hover_idx` so
-        // hovering either line of a 2-line session card resolves to that exact
-        // card on the very same frame (never falling back to 1-line math).
+        // Populate BOTH the workspace and shelf visual-row maps in place BEFORE
+        // computing `hover_idx` so hovering either line of a 2-line session card
+        // or a pinned shelf row resolves to that exact item on the very same
+        // frame without per-frame Vec reallocations.
         let max_body_rows = list_visible_height.saturating_sub(usize::from(has_more_below));
-        let mut row_map: Vec<Option<usize>> = Vec::with_capacity(list_visible_height);
+        self.list_row_to_item.clear();
         if has_more_above {
-            row_map.push(None);
+            self.list_row_to_item.push(None);
         }
         for (i, item) in self.flat_items[scroll_start..scroll_end].iter().enumerate() {
             let abs_idx = scroll_start + i;
             let h = sidebar_item_height(item);
             for _ in 0..h {
-                if row_map.len() < max_body_rows {
-                    row_map.push(Some(abs_idx));
+                if self.list_row_to_item.len() < max_body_rows {
+                    self.list_row_to_item.push(Some(abs_idx));
                 }
             }
         }
         if has_more_below {
-            row_map.push(None);
+            self.list_row_to_item.push(None);
         }
-        self.list_row_to_item = row_map;
+
+        self.shelf_row_to_item.clear();
+        let shelf_scroll = if shelf_start.is_some() && shelf_region.height > 0 {
+            let shelf_len = self.flat_items.len().saturating_sub(list_len);
+            let shelf_visible = shelf_region.height as usize;
+            let sscroll = if self.cursor >= list_len {
+                compute_sticky_shelf_scroll(
+                    shelf_len,
+                    self.cursor - list_len,
+                    self.shelf_scroll_offset,
+                    shelf_visible,
+                )
+            } else {
+                fit_shelf_window_from(shelf_len, self.shelf_scroll_offset, shelf_visible)
+            };
+            self.shelf_scroll_offset = sscroll.scroll_offset;
+            if sscroll.has_more_above {
+                self.shelf_row_to_item.push(None);
+            }
+            for i in 0..sscroll.list_visible {
+                self.shelf_row_to_item
+                    .push(Some(list_len + sscroll.scroll_offset + i));
+            }
+            if sscroll.has_more_below {
+                self.shelf_row_to_item.push(None);
+            }
+            Some(sscroll)
+        } else {
+            None
+        };
 
         let hover_idx = self.hovered_index();
 
-        let mut lines: Vec<Line> = Vec::new();
-        let mut icon_slots: Vec<crate::tui::agent_icons::AgentIconSlot> = Vec::new();
-        let mut gutter_marks: Vec<(u16, bool)> = Vec::new();
+        let now_ms = now_epoch_ms();
+        let now_utc = Utc::now();
+        let show_favorite =
+            self.sort_order == SortOrder::Attention || crate::session::favorites_first();
+        let unread_enabled = crate::session::unread_enabled();
+
+        let mut lines: Vec<Line> = Vec::with_capacity(list_visible_height);
+        // Reuse the `agent_icon_slots` backing buffer across frames.
+        let mut icon_slots = std::mem::take(&mut self.agent_icon_slots);
+        icon_slots.clear();
+        // At most one selected item (<=2 rows) and one hovered item (<=2 rows).
+        let mut gutter_marks = [(0u16, false); 4];
+        let mut gutter_mark_len = 0usize;
         if has_more_above {
             lines.push(Line::from(Span::styled(
                 format!("  [{} more above]", scroll_start),
@@ -1792,14 +2127,23 @@ impl HomeView {
             let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
             let is_match =
                 !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-            let (mut primary, secondary) =
-                self.render_card_lines(item, is_selected, is_match, theme, inner.width);
+            let (mut primary, secondary) = self.render_card_lines(
+                item,
+                is_selected,
+                is_match,
+                theme,
+                inner.width,
+                now_ms,
+                now_utc,
+                show_favorite,
+                unread_enabled,
+            );
 
             if lines.len() < max_body_rows {
                 if is_selected || is_hovered {
                     let pad = (inner.width as usize).saturating_sub(primary.width());
                     if pad > 0 {
-                        primary.spans.push(Span::raw(" ".repeat(pad)));
+                        primary.spans.push(Span::raw(spaces_cow(pad)));
                     }
                     let bg = if is_selected {
                         theme.session_selection
@@ -1808,8 +2152,9 @@ impl HomeView {
                     };
                     primary = primary.style(Style::default().bg(bg));
                     let row_y = list_region.y.saturating_add(lines.len() as u16);
-                    if row_y < list_region.bottom() {
-                        gutter_marks.push((row_y, is_selected));
+                    if row_y < list_region.bottom() && gutter_mark_len < gutter_marks.len() {
+                        gutter_marks[gutter_mark_len] = (row_y, is_selected);
+                        gutter_mark_len += 1;
                     }
                 }
                 if !sidebar_sliding {
@@ -1831,7 +2176,7 @@ impl HomeView {
                     if is_selected || is_hovered {
                         let pad = (inner.width as usize).saturating_sub(sub.width());
                         if pad > 0 {
-                            sub.spans.push(Span::raw(" ".repeat(pad)));
+                            sub.spans.push(Span::raw(spaces_cow(pad)));
                         }
                         let bg = if is_selected {
                             theme.session_selection
@@ -1840,8 +2185,9 @@ impl HomeView {
                         };
                         sub = sub.style(Style::default().bg(bg));
                         let row_y = list_region.y.saturating_add(lines.len() as u16);
-                        if row_y < list_region.bottom() {
-                            gutter_marks.push((row_y, is_selected));
+                        if row_y < list_region.bottom() && gutter_mark_len < gutter_marks.len() {
+                            gutter_marks[gutter_mark_len] = (row_y, is_selected);
+                            gutter_mark_len += 1;
                         }
                     }
                     lines.push(sub);
@@ -1860,7 +2206,7 @@ impl HomeView {
         // --- Divider between the workspace list and pinned shelf ---
         if let Some(dy) = divider_y {
             let divider = Line::from(Span::styled(
-                "─".repeat(list_region.width as usize),
+                divider_cow(list_region.width as usize),
                 Style::default().fg(theme.chrome_border()),
             ));
             frame.render_widget(
@@ -1875,19 +2221,9 @@ impl HomeView {
         }
 
         // --- Pinned shelf (Trash / Archived sections), scrolled on its own ---
-        if shelf_start.is_some() && shelf_region.height > 0 {
+        if let Some(sscroll) = shelf_scroll {
             let shelf_items = &self.flat_items[list_len..];
-            let shelf_visible = shelf_region.height as usize;
-            let shelf_cursor = self
-                .cursor
-                .saturating_sub(list_len)
-                .min(shelf_items.len().saturating_sub(1));
-            let sscroll = crate::tui::components::scroll::calculate_scroll(
-                shelf_items.len(),
-                shelf_cursor,
-                shelf_visible,
-            );
-            let mut slines: Vec<Line> = Vec::new();
+            let mut slines: Vec<Line> = Vec::with_capacity(shelf_region.height as usize);
             if sscroll.has_more_above {
                 slines.push(Line::from(Span::styled(
                     format!("  [{} more above]", sscroll.scroll_offset),
@@ -1910,7 +2246,7 @@ impl HomeView {
                 if is_selected || is_hovered {
                     let pad = (inner.width as usize).saturating_sub(line.width());
                     if pad > 0 {
-                        line.spans.push(Span::raw(" ".repeat(pad)));
+                        line.spans.push(Span::raw(spaces_cow(pad)));
                     }
                     let bg = if is_selected {
                         theme.session_selection
@@ -1919,8 +2255,9 @@ impl HomeView {
                     };
                     line = line.style(Style::default().bg(bg));
                     let row_y = shelf_region.y.saturating_add(slines.len() as u16);
-                    if row_y < shelf_region.bottom() {
-                        gutter_marks.push((row_y, is_selected));
+                    if row_y < shelf_region.bottom() && gutter_mark_len < gutter_marks.len() {
+                        gutter_marks[gutter_mark_len] = (row_y, is_selected);
+                        gutter_mark_len += 1;
                     }
                 }
                 if !sidebar_sliding {
@@ -1950,7 +2287,7 @@ impl HomeView {
         // Paint a crisp 1-cell accent indicator in the left padding gutter
         // (`inner.x - 1`, strictly between the outer border and the row text)
         // for the selected / hovered row without shifting any column layout.
-        if inner.x > area.x + 1 && !gutter_marks.is_empty() {
+        if inner.x > area.x + 1 && gutter_mark_len > 0 {
             let gutter_x = inner.x - 1;
             let selected_gutter_fg = if list_focused {
                 theme.accent
@@ -1959,7 +2296,7 @@ impl HomeView {
             };
             let buf = frame.buffer_mut();
             let buf_area = buf.area;
-            for (row_y, is_sel) in gutter_marks {
+            for &(row_y, is_sel) in &gutter_marks[..gutter_mark_len] {
                 if buf_area.contains(Position::from((gutter_x, row_y))) {
                     let cell = &mut buf[(gutter_x, row_y)];
                     if is_sel {
@@ -1973,7 +2310,7 @@ impl HomeView {
             }
         }
 
-        self.agent_icon_slots.extend(icon_slots);
+        self.agent_icon_slots = icon_slots;
 
         // Render the search bar while typing AND while a committed search is
         // live, so the query you searched for stays pinned at the bottom of the
@@ -2160,11 +2497,6 @@ impl HomeView {
             ..
         } = item
         {
-            let icon = if *collapsed {
-                ICON_COLLAPSED
-            } else {
-                ICON_EXPANDED
-            };
             // Mark pinned project headers with a trailing pin glyph so an
             // empty (sessionless) pinned project still reads as deliberate
             // rather than stale. Project view only; the registry lookup is
@@ -2206,16 +2538,24 @@ impl HomeView {
                 chevron_style = chevron_style.add_modifier(Modifier::BOLD);
                 name_style = name_style.add_modifier(Modifier::BOLD);
             }
-            let mut group_spans = Vec::with_capacity(8);
+            let icon = if *collapsed {
+                ICON_COLLAPSED
+            } else {
+                ICON_EXPANDED
+            };
+            let mut group_spans = Vec::with_capacity(9);
             group_spans.push(Span::raw(indent));
-            group_spans.push(Span::styled(format!("{} ", icon), chevron_style));
+            group_spans.push(Span::styled(icon, chevron_style));
+            group_spans.push(Span::raw(" "));
             if let Some(glyph) = section_glyph {
-                group_spans.push(Span::styled(format!("{} ", glyph), chevron_style));
+                group_spans.push(Span::styled(glyph, chevron_style));
+                group_spans.push(Span::raw(" "));
             }
             group_spans.push(Span::styled(name.clone(), name_style));
             group_spans.push(Span::styled(format!(" ({})", session_count), count_style));
             if pinned && section_glyph.is_none() {
-                group_spans.push(Span::styled(format!(" {}", ICON_PINNED), pin_style));
+                group_spans.push(Span::raw(" "));
+                group_spans.push(Span::styled(ICON_PINNED, pin_style));
             }
             // Subtle dotted ink hairline filling the remaining header width
             // (`┄` U+2504 never collides with `─` box-border seam tests).
@@ -2223,7 +2563,8 @@ impl HomeView {
             let avail = (list_width as usize).saturating_sub(used_w.saturating_add(2));
             if avail >= 3 && !is_selected {
                 let rule_style = archived_mod(Style::default().fg(theme.chrome_border()));
-                group_spans.push(Span::styled(format!(" {}", "┄".repeat(avail)), rule_style));
+                group_spans.push(Span::raw(" "));
+                group_spans.push(Span::styled(hairline_cow(avail), rule_style));
             }
             return Line::from(group_spans);
         }
@@ -2611,7 +2952,7 @@ impl HomeView {
                 let column_fits = column_pad.is_some();
                 if let Some(pad_len) = column_pad {
                     if pad_len > 0 {
-                        line_spans.push(Span::raw(" ".repeat(pad_len)));
+                        line_spans.push(Span::raw(spaces_cow(pad_len)));
                     }
                     // In Attention mode, snoozed rows show remaining sleep
                     // time ("23m" / "1h"). Outside Attention mode, snooze
@@ -2635,7 +2976,7 @@ impl HomeView {
                         } else {
                             inst.last_accessed_at
                         };
-                        format_relative_age(age_ts)
+                        format_relative_age_at(age_ts, Utc::now())
                     };
                     let padded = format!("{:>width$}", age, width = LAST_ACTIVITY_SLOT);
                     let activity_style = Style::default().fg(theme.dimmed);
@@ -2661,9 +3002,7 @@ impl HomeView {
                     ));
                 }
                 if column_fits {
-                    let trailing_margin: String =
-                        std::iter::repeat_n(' ', LAST_ACTIVITY_RIGHT_MARGIN).collect();
-                    line_spans.push(Span::raw(trailing_margin));
+                    line_spans.push(Span::raw(spaces_cow(LAST_ACTIVITY_RIGHT_MARGIN)));
                 }
             }
         }
@@ -2675,6 +3014,7 @@ impl HomeView {
     /// a spacious 2-line conversation card:
     /// - Line 1: `[indent][agent logo] [title]` with `[status glyph]` flush right
     /// - Line 2: `[indent + logo offset] [branch / tag · age] [badge]` under title
+    #[allow(clippy::too_many_arguments)]
     fn render_card_lines(
         &self,
         item: &Item,
@@ -2682,6 +3022,10 @@ impl HomeView {
         is_match: bool,
         theme: &Theme,
         list_width: u16,
+        now_ms: u128,
+        now_utc: DateTime<Utc>,
+        show_favorite: bool,
+        unread_enabled: bool,
     ) -> (Line<'static>, Option<Line<'static>>) {
         let Item::Session { id, depth, .. } = item else {
             return (
@@ -2690,15 +3034,17 @@ impl HomeView {
             );
         };
         let Some(inst) = self.get_instance(id) else {
+            // Keep exact 2-line height parity with `sidebar_item_height` so
+            // `list_row_to_item` never drifts even if an instance vanished
+            // mid-frame.
             return (
                 self.render_item_line(item, is_selected, is_match, theme, list_width),
-                None,
+                Some(Line::default()),
             );
         };
 
         let indent = get_indent(*depth);
         let in_attention = self.sort_order == SortOrder::Attention;
-        let show_favorite = in_attention || crate::session::favorites_first();
         let archived_or_trashed = inst.is_archived() || inst.is_trashed();
         let attention_snoozed = in_attention && inst.is_snoozed();
         let attention_urgent = in_attention && inst.is_urgent();
@@ -2709,7 +3055,7 @@ impl HomeView {
                 let idle_age = inst.idle_age();
                 let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
                 let is_shown_dormant = inst.is_shown_dormant();
-                let unread = crate::session::unread_enabled()
+                let unread = unread_enabled
                     && inst.is_unread()
                     && !inst.is_archived()
                     && !inst.is_snoozed()
@@ -2719,24 +3065,27 @@ impl HomeView {
                     let s = Style::default().fg(theme.dormant());
                     (ICON_DORMANT, s.bold(), s)
                 } else if unread {
-                    let (g, gs) = fancy_unread_indicator(&inst.created_at, theme);
+                    let (g, gs) = fancy_unread_indicator_at(&inst.created_at, now_ms, theme);
                     (g, gs, Style::default().fg(theme.unread).bold())
                 } else {
                     match inst.status {
                         Status::Running => {
-                            let (g, gs) = fancy_running_indicator(&inst.created_at, theme);
+                            let (g, gs) =
+                                fancy_running_indicator_at(&inst.created_at, now_ms, theme);
                             (g, gs, Style::default().fg(theme.running))
                         }
                         Status::Waiting => {
-                            let (g, gs) = fancy_waiting_indicator(&inst.created_at, theme);
+                            let (g, gs) =
+                                fancy_waiting_indicator_at(&inst.created_at, now_ms, theme);
                             (g, gs, Style::default().fg(theme.waiting))
                         }
                         Status::Idle if is_fresh_idle => {
-                            let (g, gs) = fancy_idle_fresh_indicator(
+                            let (g, gs) = fancy_idle_fresh_indicator_at(
                                 &inst.created_at,
                                 inst.idle_entered_at,
                                 idle_age,
                                 self.idle_decay_window,
+                                now_ms,
                                 theme,
                             );
                             let ts = Style::default()
@@ -2757,11 +3106,12 @@ impl HomeView {
                             (ICON_STOPPED, ts.bold(), ts)
                         }
                         Status::Error => {
-                            let (g, gs) = fancy_error_indicator(&inst.created_at, theme);
+                            let (g, gs) = fancy_error_indicator_at(&inst.created_at, now_ms, theme);
                             (g, gs, Style::default().fg(theme.error))
                         }
                         Status::Starting | Status::Creating => {
-                            let (g, gs) = fancy_starting_indicator(&inst.created_at, theme);
+                            let (g, gs) =
+                                fancy_starting_indicator_at(&inst.created_at, now_ms, theme);
                             let tc = if inst.status == Status::Creating {
                                 theme.accent
                             } else {
@@ -2811,7 +3161,7 @@ impl HomeView {
                         .unwrap_or(false),
                 };
                 let (mut glyph, mut g_style, mut t_style) = if terminal_running {
-                    let (g, _) = fancy_running_indicator(&inst.created_at, theme);
+                    let (g, _) = fancy_running_indicator_at(&inst.created_at, now_ms, theme);
                     let s = Style::default().fg(theme.terminal_active);
                     (g, s.bold(), s)
                 } else {
@@ -2841,7 +3191,7 @@ impl HomeView {
                 let tool_session = crate::tmux::ToolSession::new(&inst.id, &inst.title, tool_name);
                 let tool_running = tool_session.exists() && !tool_session.is_pane_dead();
                 if tool_running {
-                    let (g, _) = fancy_running_indicator(&inst.created_at, theme);
+                    let (g, _) = fancy_running_indicator_at(&inst.created_at, now_ms, theme);
                     let s = Style::default().fg(theme.terminal_active);
                     (g, s.bold(), s)
                 } else {
@@ -2858,7 +3208,7 @@ impl HomeView {
 
         // --- Row 1: [indent][logo] [title] ... [status] ---
         let list_w = list_width as usize;
-        let mut row1: Vec<Span<'static>> = Vec::with_capacity(6);
+        let mut row1: Vec<Span<'static>> = Vec::with_capacity(8);
         row1.push(Span::raw(indent));
 
         let logo_pad_cols: usize;
@@ -2874,13 +3224,14 @@ impl HomeView {
                 let muted = archived_or_trashed || attention_snoozed;
                 let tag_style = agent_badge_style(&inst.tool, muted, theme);
                 row1.push(Span::styled(
-                    format!("{badge} "),
+                    badge,
                     if is_selected {
                         selected_row_style(tag_style, theme)
                     } else {
                         tag_style
                     },
                 ));
+                row1.push(Span::raw(" "));
                 logo_pad_cols = 2;
             } else {
                 logo_pad_cols = 0;
@@ -2889,24 +3240,24 @@ impl HomeView {
             logo_pad_cols = 0;
         }
 
-        let raw_title = if archived_or_trashed {
-            inst.title.clone()
+        let raw_title: Cow<'_, str> = if archived_or_trashed {
+            Cow::Borrowed(inst.title.as_str())
         } else if attention_snoozed {
-            format!("z {}", inst.title)
+            Cow::Owned(format!("z {}", inst.title))
         } else if attention_urgent {
-            format!("! {}", inst.title)
+            Cow::Owned(format!("! {}", inst.title))
         } else if is_fav {
-            format!("* {}", inst.title)
+            Cow::Owned(format!("* {}", inst.title))
         } else {
-            inst.title.clone()
+            Cow::Borrowed(inst.title.as_str())
         };
 
         let status_w = unicode_width::UnicodeWidthStr::width(status_glyph);
         let trailing_status = status_w + 1; // glyph + 1-col right breathing room
-        let used_prefix: usize = row1.iter().map(|s| s.width()).sum();
+        let used_prefix = indent.len() + logo_pad_cols;
         let max_title_cols = list_w.saturating_sub(used_prefix + trailing_status + 1);
         let display_title = if max_title_cols > 0 {
-            truncate_to_width(&raw_title, max_title_cols)
+            truncate_to_width(raw_title.as_ref(), max_title_cols)
         } else {
             String::new()
         };
@@ -2925,53 +3276,62 @@ impl HomeView {
         if is_match {
             title_style = title_style.add_modifier(Modifier::BOLD);
         }
+        let title_w = unicode_width::UnicodeWidthStr::width(display_title.as_str());
         if !display_title.is_empty() {
             row1.push(Span::styled(display_title, title_style));
         }
 
-        let used_row1: usize = row1.iter().map(|s| s.width()).sum();
+        let used_row1 = used_prefix + title_w;
         if used_row1 + trailing_status <= list_w {
             let pad_to_status = list_w - used_row1 - trailing_status;
             if pad_to_status > 0 {
-                row1.push(Span::raw(" ".repeat(pad_to_status)));
+                row1.push(Span::raw(spaces_cow(pad_to_status)));
             }
-            row1.push(Span::styled(format!("{status_glyph} "), status_style));
+            row1.push(Span::styled(status_glyph, status_style));
+            row1.push(Span::raw(" "));
         } else if used_row1 + status_w <= list_w {
-            row1.push(Span::styled(status_glyph.to_string(), status_style));
+            row1.push(Span::styled(status_glyph, status_style));
         }
 
         // --- Row 2: [indent + logo_pad] [branch / tag · age] [badge] ---
-        let mut row2: Vec<Span<'static>> = Vec::with_capacity(8);
-        row2.push(Span::raw(format!("{indent}{}", " ".repeat(logo_pad_cols))));
+        let mut row2: Vec<Span<'static>> = Vec::with_capacity(6);
+        let sub_prefix_w = indent.len() + logo_pad_cols;
+        if sub_prefix_w > 0 {
+            row2.push(Span::raw(spaces_cow(sub_prefix_w)));
+        }
 
-        let branch_label = compute_row_tag(inst, self.row_tag_mode, self.active_profile.is_none())
-            .map(|t| {
-                let trimmed = t.content.trim();
-                if self.row_tag_mode == RowTagMode::Branch {
-                    trimmed.to_string()
-                } else {
-                    format!("[{trimmed}]")
-                }
-            })
-            .or_else(|| {
-                inst.workspace_info
-                    .as_ref()
-                    .map(|ws| ws.branch.as_str())
-                    .or_else(|| inst.worktree_info.as_ref().map(|wt| wt.branch.as_str()))
-                    .map(|b| b.rsplit('/').next().unwrap_or(b).to_string())
-            })
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                let folder = std::path::Path::new(&inst.project_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                if folder.is_empty() || folder == inst.title {
-                    String::new()
-                } else {
-                    folder.to_string()
-                }
-            });
+        let branch_label: Cow<'_, str> =
+            compute_row_tag(inst, self.row_tag_mode, self.active_profile.is_none())
+                .and_then(|t| {
+                    let trimmed = t.content.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if self.row_tag_mode == RowTagMode::Branch {
+                        Some(Cow::Owned(trimmed.to_string()))
+                    } else {
+                        Some(Cow::Owned(format!("[{trimmed}]")))
+                    }
+                })
+                .or_else(|| {
+                    inst.workspace_info
+                        .as_ref()
+                        .map(|ws| ws.branch.as_str())
+                        .or_else(|| inst.worktree_info.as_ref().map(|wt| wt.branch.as_str()))
+                        .map(|b| b.rsplit('/').next().unwrap_or(b).trim())
+                        .filter(|s| !s.is_empty())
+                        .map(Cow::Borrowed)
+                })
+                .unwrap_or_else(|| {
+                    let folder = std::path::Path::new(&inst.project_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if folder.is_empty() || folder == inst.title {
+                        Cow::Borrowed("")
+                    } else {
+                        Cow::Borrowed(folder)
+                    }
+                });
 
         let snooze_remaining = if in_attention {
             inst.snooze_remaining()
@@ -2986,7 +3346,7 @@ impl HomeView {
             } else {
                 inst.last_accessed_at
             };
-            format_relative_age(age_ts)
+            format_relative_age_at(age_ts, now_utc)
         };
 
         let badge_text: Option<&'static str> =
@@ -3003,7 +3363,6 @@ impl HomeView {
                 None
             };
 
-        let sub_prefix_w: usize = row2.iter().map(|s| s.width()).sum();
         let age_w = if age.is_empty() { 0 } else { 3 + age.len() }; // " · " + age
         let badge_w = badge_text.map_or(0, str::len);
         let right_margin = 1usize;
@@ -3013,8 +3372,8 @@ impl HomeView {
             badge_text.is_some() && sub_prefix_w + 4 + age_w + badge_w + right_margin <= list_w;
         let suffix_reserve = age_w + if show_badge { badge_w } else { 0 } + right_margin;
         let max_branch_cols = list_w.saturating_sub(sub_prefix_w + suffix_reserve);
-        let display_branch = if max_branch_cols > 0 {
-            truncate_to_width(&branch_label, max_branch_cols)
+        let display_branch = if max_branch_cols > 0 && !branch_label.is_empty() {
+            truncate_to_width(branch_label.as_ref(), max_branch_cols)
         } else {
             String::new()
         };
@@ -3038,13 +3397,14 @@ impl HomeView {
         } else {
             Style::default().fg(theme.dimmed)
         };
+        let branch_w = unicode_width::UnicodeWidthStr::width(display_branch.as_str());
         if !display_branch.is_empty() {
             row2.push(Span::styled(display_branch, branch_style));
         }
         if !age.is_empty() {
-            let used_so_far: usize = row2.iter().map(|s| s.width()).sum();
+            let used_so_far = sub_prefix_w + branch_w;
             if used_so_far + age_w + right_margin <= list_w {
-                if used_so_far > sub_prefix_w {
+                if branch_w > 0 {
                     row2.push(Span::styled(
                         " · ",
                         Style::default().fg(theme.chrome_border()),
@@ -3926,57 +4286,57 @@ impl HomeView {
 
         // In compact mode, hoist session name + status icon into the
         // outer title so the (now omitted) info header isn't missed.
-        let compact_title: Option<Line> = if compact {
-            self.selected_session
-                .as_ref()
-                .and_then(|id| self.get_instance(id))
-                .map(|inst| {
-                    let idle_age = inst.idle_age();
-                    let is_fresh_idle =
-                        matches!(idle_age, Some(age) if age < self.idle_decay_window);
-                    // An archived/trashed row is parked; its preview body
-                    // renders the "Archived" / "Trash" placeholder. Force the
-                    // compact title icon to the stopped glyph so the hoisted
-                    // title can't show a live spinner from a stale (pre-poll)
-                    // status and contradict it. Error/Deleting are live
-                    // delete-operation states (the placeholder surfaces them
-                    // too), so they keep their icon.
-                    let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
-                        && !matches!(inst.status, Status::Error | Status::Deleting)
-                    {
-                        (ICON_STOPPED, theme.dimmed)
-                    } else if inst.is_shown_dormant() {
-                        // Dormant (idle-reaped, resumable) structured worker;
-                        // distinct glyph + dim amber. See #2250.
-                        (ICON_DORMANT, theme.dormant())
-                    } else {
-                        match inst.status {
-                            Status::Running => (spinner_running(&inst.created_at), theme.running),
-                            Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
-                            Status::Idle if is_fresh_idle => (
-                                spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
-                                theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                            ),
-                            Status::Idle => (
-                                ICON_IDLE,
-                                theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                            ),
-                            Status::Unknown => (ICON_UNKNOWN, theme.waiting),
-                            Status::Stopped => (ICON_STOPPED, theme.dimmed),
-                            Status::Error => (ICON_ERROR, theme.error),
-                            Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
-                            Status::Deleting => (ICON_DELETING, theme.waiting),
-                            Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
-                        }
-                    };
-                    Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled(icon, Style::default().fg(icon_color)),
-                        Span::raw(" "),
-                        Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
-                        Span::raw(" "),
-                    ])
-                })
+        let selected_inst = self
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id));
+        let compact_title: Option<Line<'_>> = if compact {
+            selected_inst.map(|inst| {
+                let idle_age = inst.idle_age();
+                let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
+                // An archived/trashed row is parked; its preview body
+                // renders the "Archived" / "Trash" placeholder. Force the
+                // compact title icon to the stopped glyph so the hoisted
+                // title can't show a live spinner from a stale (pre-poll)
+                // status and contradict it. Error/Deleting are live
+                // delete-operation states (the placeholder surfaces them
+                // too), so they keep their icon.
+                let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
+                    && !matches!(inst.status, Status::Error | Status::Deleting)
+                {
+                    (ICON_STOPPED, theme.dimmed)
+                } else if inst.is_shown_dormant() {
+                    // Dormant (idle-reaped, resumable) structured worker;
+                    // distinct glyph + dim amber. See #2250.
+                    (ICON_DORMANT, theme.dormant())
+                } else {
+                    match inst.status {
+                        Status::Running => (spinner_running(&inst.created_at), theme.running),
+                        Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
+                        Status::Idle if is_fresh_idle => (
+                            spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
+                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                        ),
+                        Status::Idle => (
+                            ICON_IDLE,
+                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                        ),
+                        Status::Unknown => (ICON_UNKNOWN, theme.waiting),
+                        Status::Stopped => (ICON_STOPPED, theme.dimmed),
+                        Status::Error => (ICON_ERROR, theme.error),
+                        Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
+                        Status::Deleting => (ICON_DELETING, theme.waiting),
+                        Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
+                    }
+                };
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(icon, Style::default().fg(icon_color)),
+                    Span::raw(" "),
+                    Span::styled(inst.title.as_str(), Style::default().fg(title_color).bold()),
+                    Span::raw(" "),
+                ])
+            })
         } else {
             None
         };
@@ -3984,43 +4344,37 @@ impl HomeView {
         if let Some(line) = compact_title {
             block = block.title(line);
         } else {
-            let selected_inst = self
-                .selected_session
-                .as_ref()
-                .and_then(|id| self.get_instance(id));
-            let title_line = if let Some(inst) = selected_inst {
-                let mode_tag: Option<String> = match &self.view_mode {
-                    ViewMode::Structured => self.live_send.as_ref().map(|_| "live".to_string()),
-                    ViewMode::Terminal => Some("terminal".to_string()),
-                    ViewMode::Tool(name) => Some(name.clone()),
+            let title_line: Line<'_> = if let Some(inst) = selected_inst {
+                let mode_tag: Option<&str> = match &self.view_mode {
+                    ViewMode::Structured => self.live_send.as_ref().map(|_| "live"),
+                    ViewMode::Terminal => Some("terminal"),
+                    ViewMode::Tool(name) => Some(name.as_str()),
                 };
                 let title_style = Style::default().fg(title_color).bold();
-                let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(inst.title.clone(), title_style),
-                ];
+                let mut spans = Vec::with_capacity(5);
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(inst.title.as_str(), title_style));
                 if let Some(tag) = mode_tag {
                     spans.push(Span::styled(
                         " · ",
                         Style::default().fg(theme.chrome_border()),
                     ));
                     spans.push(Span::styled(
-                        format!("{tag} "),
+                        tag,
                         Style::default().fg(if self.live_send.is_some() {
                             theme.accent
                         } else {
                             theme.secondary_text()
                         }),
                     ));
-                } else {
-                    spans.push(Span::raw(" "));
                 }
+                spans.push(Span::raw(" "));
                 Line::from(spans)
             } else {
-                let title = match &self.view_mode {
-                    ViewMode::Structured => " gato · ready ".to_string(),
-                    ViewMode::Terminal => " Terminal ".to_string(),
-                    ViewMode::Tool(name) => format!(" {} ", name),
+                let title: Cow<'_, str> = match &self.view_mode {
+                    ViewMode::Structured => Cow::Borrowed(" gato · ready "),
+                    ViewMode::Terminal => Cow::Borrowed(" Terminal "),
+                    ViewMode::Tool(name) => Cow::Owned(format!(" {} ", name)),
                 };
                 Line::from(Span::styled(title, Style::default().fg(title_color).bold()))
             };
@@ -4039,7 +4393,7 @@ impl HomeView {
                 None
             };
 
-            let mut right_spans: Vec<Span<'static>> = Vec::new();
+            let mut right_spans: Vec<Span<'_>> = Vec::with_capacity(6);
             if let Some(inst) = selected_inst {
                 let branch = inst
                     .workspace_info
@@ -4069,19 +4423,17 @@ impl HomeView {
                 };
                 right_spans.push(Span::raw(" "));
                 if let Some(br) = branch.filter(|b| !b.is_empty()) {
-                    right_spans.push(Span::styled(
-                        br.to_string(),
-                        Style::default().fg(theme.branch),
-                    ));
+                    right_spans.push(Span::styled(br, Style::default().fg(theme.branch)));
                     right_spans.push(Span::styled(
                         " · ",
                         Style::default().fg(theme.chrome_border()),
                     ));
                 }
                 right_spans.push(Span::styled(
-                    format!("{status_label} "),
+                    status_label,
                     Style::default().fg(status_color),
                 ));
+                right_spans.push(Span::raw(" "));
             }
             if let Some(ind) = scroll_indicator {
                 right_spans.push(Span::styled(ind, Style::default().fg(theme.help_key)));
@@ -4091,7 +4443,11 @@ impl HomeView {
             }
         }
 
+        // Compute `inner` and render `block` before mutating `self` so title
+        // spans above borrow `inst.title`, branch, and tool name without
+        // per-frame String clones.
         let inner = block.inner(area);
+        frame.render_widget(block, area);
         self.preview_area = inner;
         // `area` is the OUTER preview rect (the block + borders + content).
         // Stash it so `App::draw_preview_only` can call back into
@@ -4118,7 +4474,6 @@ impl HomeView {
         // Paths with no scrollback (creating / no selection) leave it here
         // so a drag-select over them does nothing.
         self.preview_text_view = crate::tui::home::PreviewTextView::default();
-        frame.render_widget(block, area);
         // In Stacked mode the list and preview still share a horizontal seam;
         // recolor it when the list has focus. SideBySide now floats as two
         // independent rounded cards separated by a 1-column dark gutter.
@@ -4144,58 +4499,24 @@ impl HomeView {
             }
         }
 
-        // An archived session's pane was killed on archive, so there's nothing
-        // live to capture. Short-circuit every view mode to a calm "Archived"
-        // placeholder instead of forking captures that come back empty and
-        // surface as "No output available".
-        let selected_archived = self
+        // Single instance lookup for the preview placeholder state flags.
+        let selected_inst = self
             .selected_session
-            .as_ref()
-            .and_then(|id| self.get_instance(id))
-            .is_some_and(|inst| inst.is_archived());
-
-        // A session whose pane is simply gone (killed, exited, server reboot)
-        // with no diagnostic detail carries the generic gone-error. Present
-        // that as a calm "Stopped" placeholder rather than the red crash error;
-        // a real crash leaves a specific message and still renders red. Covers
-        // the just-unarchived row, which sits Stopped until restarted.
-        //
-        // Only in Structured view: the gone-error is about the agent pane, but
-        // Tool / Terminal views show a different, independently-live pane (a tool
-        // session can be running while the agent has exited), so the placeholder
-        // must not hide that pane's output there.
-        // A trashed session's pane was also killed (on trash). Same calm
-        // placeholder treatment as archived, with a restore hint.
-        let selected_trashed = self
-            .selected_session
-            .as_ref()
-            .and_then(|id| self.get_instance(id))
-            .is_some_and(|inst| inst.is_trashed());
-
+            .as_deref()
+            .and_then(|id| self.get_instance(id));
+        let selected_archived = selected_inst.is_some_and(|inst| inst.is_archived());
+        let selected_trashed = selected_inst.is_some_and(|inst| inst.is_trashed());
+        let is_structured_view = matches!(self.view_mode, ViewMode::Structured);
         let selected_stopped = !selected_archived
             && !selected_trashed
-            && matches!(self.view_mode, ViewMode::Structured)
-            && self
-                .selected_session
-                .as_ref()
-                .and_then(|id| self.get_instance(id))
-                .is_some_and(|inst| {
-                    inst.last_error.as_deref() == Some(crate::session::TMUX_SESSION_GONE_ERROR)
-                });
-
-        // A structured (ACP) session has no agent tmux pane at all: its
-        // transcript lives in the `aoe serve` daemon. Capturing the
-        // generated pane name would silently show an empty ` Output `
-        // pane forever, so short-circuit to an explanatory placeholder
-        // instead. Only in the Structured (agent output) view; Terminal
-        // and Tool views show their own, independently-live panes.
+            && is_structured_view
+            && selected_inst.is_some_and(|inst| {
+                inst.last_error.as_deref() == Some(crate::session::TMUX_SESSION_GONE_ERROR)
+            });
         let selected_structured = !selected_archived
             && !selected_trashed
-            && matches!(self.view_mode, ViewMode::Structured)
-            && self
-                .selected_session
-                .as_ref()
-                .and_then(|id| self.get_instance(id))
+            && is_structured_view
+            && selected_inst
                 .is_some_and(|inst| inst.is_structured() && inst.status != Status::Creating);
 
         // Keep the off-thread capture worker pointed at whatever pane this
@@ -4353,8 +4674,8 @@ impl HomeView {
                         .map_or(0, |t| t.lines.len());
                     self.set_preview_text_view(pane_area, total_lines);
 
-                    if let Some(id) = self.selected_session.clone() {
-                        if let Some(inst) = self.get_instance(&id) {
+                    if let Some(id) = self.selected_session.as_deref() {
+                        if let Some(inst) = self.get_instance(id) {
                             Preview::render_with_cache(
                                 frame,
                                 inner,
@@ -4587,14 +4908,15 @@ impl HomeView {
         if view.total_lines == 0 || view.pane.width == 0 || view.pane.height == 0 {
             return;
         }
-        let Some((session_id, project_path)) = self
+        let Some(inst) = self
             .selected_session
-            .as_ref()
+            .as_deref()
             .and_then(|id| self.get_instance(id))
-            .map(|inst| (inst.id.clone(), inst.project_path.clone()))
         else {
             return;
         };
+        let session_id = inst.id.as_str();
+        let project_path = inst.project_path.as_str();
 
         #[cfg(feature = "serve")]
         let structured_lines = self
@@ -4642,27 +4964,38 @@ impl HomeView {
                 )
             };
 
-        let cache_key = super::MediaLinkCacheKey {
-            session_id,
-            project_path: project_path.clone(),
-            view_mode: self.view_mode.clone(),
-            cache_generation,
-            parsed_ptr,
-            parsed_len,
-            first_line: view.first_line,
-            max_rows,
-            structured_hash,
-        };
-
-        let cache_hit = self.media_link_cache.key.as_ref() == Some(&cache_key)
-            && self
-                .media_link_cache
-                .cached_at
-                .is_some_and(|t| t.elapsed() < super::MEDIA_LINKS_CACHE_TTL);
+        // Zero-allocation cache-hit check on the steady-state 60fps path.
+        let cache_hit = self.media_link_cache.key.as_ref().is_some_and(|k| {
+            k.session_id == session_id
+                && k.project_path == project_path
+                && k.view_mode == self.view_mode
+                && k.cache_generation == cache_generation
+                && k.parsed_ptr == parsed_ptr
+                && k.parsed_len == parsed_len
+                && k.first_line == view.first_line
+                && k.max_rows == max_rows
+                && k.structured_hash == structured_hash
+        }) && self
+            .media_link_cache
+            .cached_at
+            .is_some_and(|t| t.elapsed() < super::MEDIA_LINKS_CACHE_TTL);
 
         if !cache_hit {
-            let root = std::path::Path::new(&project_path);
-            let mut computed: Vec<(usize, usize, usize)> = Vec::new();
+            let cache_key = super::MediaLinkCacheKey {
+                session_id: session_id.to_string(),
+                project_path: project_path.to_string(),
+                view_mode: self.view_mode.clone(),
+                cache_generation,
+                parsed_ptr,
+                parsed_len,
+                first_line: view.first_line,
+                max_rows,
+                structured_hash,
+            };
+            let root = std::path::Path::new(&cache_key.project_path);
+            let mut computed = std::mem::take(&mut self.media_link_cache.spans);
+            computed.clear();
+            let mut plain = String::new();
             let lines_ref = match structured_lines.as_ref() {
                 Some(text) => Some(text),
                 None => self.active_preview_cache().parsed_text.as_ref(),
@@ -4673,7 +5006,13 @@ impl HomeView {
                     let Some(line) = lines.lines.get(line_idx) else {
                         break;
                     };
-                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    if !line.spans.iter().any(|s| s.content.contains('.')) {
+                        continue;
+                    }
+                    plain.clear();
+                    for s in &line.spans {
+                        plain.push_str(s.content.as_ref());
+                    }
                     for (start_col, end_col) in
                         crate::tui::media_preview::extract_media_token_col_spans(&plain, root)
                     {
@@ -6882,8 +7221,8 @@ mod tests {
             test_session_item("s2"),
         ];
         // 1 + 2 + 2 = 5 rows fits in height 5 and height 10.
-        assert_eq!(compute_card_scroll(&items, 0, 5), (0, 3, false, false));
-        assert_eq!(compute_card_scroll(&items, 2, 10), (0, 3, false, false));
+        assert_eq!(compute_card_scroll(&items, 0, 0, 5), (0, 3, false, false));
+        assert_eq!(compute_card_scroll(&items, 2, 1, 10), (0, 3, false, false));
     }
 
     #[test]
@@ -6898,18 +7237,49 @@ mod tests {
         ];
         // Height 7: 3 sessions (6 rows) + 1 `[more below]` = 7 rows.
         for cursor in 0..=2 {
-            let (start, end, above, below) = compute_card_scroll(&items, cursor, 7);
+            let (start, end, above, below) = compute_card_scroll(&items, cursor, 0, 7);
             assert_eq!(start, 0, "cursor={cursor} should stay on page 1");
             assert!(!above);
             assert!(below);
             assert!(cursor < end);
         }
         // Cursor 3 pushes past page 1 and scrolls smoothly.
-        let (start, end, above, below) = compute_card_scroll(&items, 3, 7);
+        let (start, end, above, below) = compute_card_scroll(&items, 3, 0, 7);
         assert!(start > 0);
         assert!(above);
         assert!(below);
         assert!(start <= 3 && 3 < end);
+    }
+
+    #[test]
+    fn compute_card_scroll_is_sticky_for_any_visible_cursor() {
+        let items: Vec<Item> = (0..10)
+            .map(|i| test_session_item(&format!("s{i}")))
+            .collect();
+        // Height 9: page 1 shows s0..s4 (8 rows) + [6 more below] (1 row).
+        // Scroll down until cursor=6 is visible in the middle with items both
+        // above and below.
+        let (start, end, above, below) = compute_card_scroll(&items, 6, 0, 9);
+        assert!(start > 0 && above && below);
+        assert!(start <= 6 && 6 < end);
+        // Selecting ANY already-visible item inside [start..end) must NOT move
+        // `start` or `end` (clicking a visible card never shifts the list out
+        // from under the mouse pointer).
+        for clicked in start..end {
+            assert_eq!(
+                compute_card_scroll(&items, clicked, start, 9),
+                (start, end, above, below),
+                "clicking visible item {clicked} in [{start}..{end}) must not jump scroll_start"
+            );
+        }
+        // Navigating one item above `start` scrolls up minimally by 1 item.
+        let (up_start, up_end, _, _) = compute_card_scroll(&items, start - 1, start, 9);
+        assert_eq!(up_start, start - 1);
+        assert!(up_start <= start - 1 && start - 1 < up_end);
+        // Navigating one item past `end` scrolls down minimally to bring it in.
+        let (down_start, down_end, _, _) = compute_card_scroll(&items, end, start, 9);
+        assert!(down_start > start);
+        assert!(down_start <= end && end < down_end);
     }
 
     #[test]
@@ -6925,20 +7295,23 @@ mod tests {
             test_session_item("s6"),
         ];
         for height in [1usize, 2, 3, 4, 5, 7, 10] {
-            for cursor in 0..items.len() {
-                let (start, end, above, below) = compute_card_scroll(&items, cursor, height);
-                assert!(
-                    start <= cursor && cursor < end,
-                    "cursor {cursor} must be inside [{start}..{end}) at height {height}"
-                );
-                let item_rows: usize = items[start..end].iter().map(sidebar_item_height).sum();
-                let total = item_rows + usize::from(above) + usize::from(below);
-                let cursor_h = sidebar_item_height(&items[cursor]);
-                if height >= cursor_h {
+            for prev_start in 0..items.len() {
+                for cursor in 0..items.len() {
+                    let (start, end, above, below) =
+                        compute_card_scroll(&items, cursor, prev_start, height);
                     assert!(
-                        total <= height,
-                        "total rows {total} exceeded height {height} (start={start}, end={end}, above={above}, below={below}, cursor={cursor})"
+                        start <= cursor && cursor < end,
+                        "cursor {cursor} must be inside [{start}..{end}) at height {height}, prev_start {prev_start}"
                     );
+                    let item_rows: usize = items[start..end].iter().map(sidebar_item_height).sum();
+                    let total = item_rows + usize::from(above) + usize::from(below);
+                    let cursor_h = sidebar_item_height(&items[cursor]);
+                    if height >= cursor_h {
+                        assert!(
+                            total <= height,
+                            "total rows {total} exceeded height {height} (start={start}, end={end}, above={above}, below={below}, cursor={cursor}, prev_start={prev_start})"
+                        );
+                    }
                 }
             }
         }
@@ -6990,6 +7363,20 @@ mod tests {
                 1,
                 "{label} glyph {glyph:?} must be 1 cell wide"
             );
+        }
+        for phase in 0..8u128 {
+            let ms = phase * 180;
+            let (run_g, run_s) = fancy_running_indicator_at(&now, ms, &theme);
+            let (start_g, start_s) = fancy_starting_indicator_at(&now, ms, &theme);
+            for (label, glyph, style) in [("running", run_g, run_s), ("starting", start_g, start_s)]
+            {
+                assert_eq!(unicode_width::UnicodeWidthStr::width(glyph), 1, "{label}");
+                assert!(style.add_modifier.contains(Modifier::BOLD), "{label}");
+                assert!(
+                    !matches!(glyph, "◐" | "◓" | "◑" | "◒"),
+                    "{label} must avoid JetBrains Mono missing half-circle fallback glyph {glyph:?}"
+                );
+            }
         }
         assert_eq!(fancy_unread_indicator(&now, &theme).0, ICON_UNREAD);
     }

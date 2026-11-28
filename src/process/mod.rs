@@ -58,7 +58,8 @@ pub mod worker_registry;
 #[cfg(feature = "serve")]
 pub mod runner;
 
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WAIT_POLL_INITIAL_INTERVAL: Duration = Duration::from_millis(1);
+const WAIT_POLL_MAX_INTERVAL: Duration = Duration::from_millis(25);
 const PROCESS_GROUP_TERMINATION_GRACE: Duration = Duration::from_millis(250);
 
 /// Wait for `child` to exit, killing and reaping it if it outlives `timeout`.
@@ -86,6 +87,7 @@ fn wait_with_timeout_inner(
     let termination_grace = (timeout / 4).min(PROCESS_GROUP_TERMINATION_GRACE);
     let terminate_at = deadline.checked_sub(termination_grace).unwrap_or(deadline);
     let mut termination_requested = false;
+    let mut poll_interval = WAIT_POLL_INITIAL_INTERVAL;
     loop {
         if let Some(status) = child.try_wait()? {
             if !termination_requested {
@@ -106,7 +108,8 @@ fn wait_with_timeout_inner(
             let _ = child.wait();
             return Ok(None);
         }
-        std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+        std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(now)));
+        poll_interval = (poll_interval * 2).min(WAIT_POLL_MAX_INTERVAL);
     }
 }
 

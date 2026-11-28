@@ -123,7 +123,7 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
   });
 
   const btnBase =
-    "shrink-0 flex-1 min-w-[44px] h-11 flex items-center justify-center rounded-md transition-[colors,transform] duration-75 text-text-secondary select-none touch-manipulation [-webkit-tap-highlight-color:transparent] relative active:bg-surface-700/60 active:scale-95 disabled:opacity-35 disabled:active:scale-100";
+    "shrink-0 flex-1 min-w-[44px] h-11 flex items-center justify-center rounded-md transition-[color,background-color,transform] duration-75 text-text-secondary select-none touch-manipulation [-webkit-tap-highlight-color:transparent] relative active:bg-surface-700/60 active:scale-95 disabled:opacity-35 disabled:active:scale-100";
 
   const strip =
     "shrink-0 flex items-center gap-1 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] py-1.5 bg-surface-850 border-t border-surface-700/20 overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden";

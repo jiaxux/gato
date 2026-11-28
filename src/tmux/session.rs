@@ -1545,28 +1545,31 @@ impl Session {
         if !claimable {
             return false;
         }
-        self.set_user_option(opt, owner_id);
-        self.set_user_option(hb_opt, &now.to_string());
-        matches!(self.owner_at(opt, hb_opt), Some((id, _)) if id == owner_id)
+        self.set_user_option_pair(opt, owner_id, hb_opt, &now.to_string());
+        self.show_user_option(opt).as_deref() == Some(owner_id)
     }
 
     fn refresh_owner_at(&self, opt: &str, hb_opt: &str, owner_id: &str) -> bool {
-        match self.owner_at(opt, hb_opt) {
-            Some((id, _)) if id == owner_id => {
-                self.set_user_option(hb_opt, &now_ms().to_string());
-                true
-            }
-            _ => false,
+        if self.show_user_option(opt).as_deref() == Some(owner_id) {
+            self.set_user_option(hb_opt, &now_ms().to_string());
+            true
+        } else {
+            false
         }
     }
 
     fn owner_at(&self, opt: &str, hb_opt: &str) -> Option<(String, u64)> {
-        let id = self.show_user_option(opt)?;
-        let hb = self
-            .show_user_option(hb_opt)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        Some((id, hb))
+        // Read both user options in one `display-message` fork instead of two
+        // `show-options` forks (cuts contention & heartbeat fork cost in half).
+        let fmt = format!("#{{{opt}}}|#{{{hb_opt}}}");
+        let out = crate::tmux::tmux_command()
+            .args(["display-message", "-p", "-t", &self.name, "-F", &fmt])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_owner_pair(&String::from_utf8_lossy(&out.stdout))
     }
 
     /// Try to become the pane's sole `pipe-pane` owner. Same protocol as
@@ -1585,9 +1588,8 @@ impl Session {
     /// Release the VT-owner lock iff we hold it, so another viewer can arm
     /// immediately instead of waiting out the TTL.
     pub fn release_vt_owner(&self, owner_id: &str) {
-        if matches!(self.owner_at(VT_OWNER_OPT, VT_OWNER_HB_OPT), Some((id, _)) if id == owner_id) {
-            self.unset_user_option(VT_OWNER_OPT);
-            self.unset_user_option(VT_OWNER_HB_OPT);
+        if self.show_user_option(VT_OWNER_OPT).as_deref() == Some(owner_id) {
+            self.unset_user_option_pair(VT_OWNER_OPT, VT_OWNER_HB_OPT);
         }
     }
 
@@ -1598,9 +1600,13 @@ impl Session {
         if !self.exists() {
             return false;
         }
-        self.set_user_option(SIZE_OWNER_OPT, owner_id);
-        self.set_user_option(SIZE_OWNER_HB_OPT, &now_ms().to_string());
-        matches!(self.size_owner(), Some((id, _)) if id == owner_id)
+        self.set_user_option_pair(
+            SIZE_OWNER_OPT,
+            owner_id,
+            SIZE_OWNER_HB_OPT,
+            &now_ms().to_string(),
+        );
+        self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id)
     }
 
     /// Resize the window iff `owner_id` still holds the size-owner lock,
@@ -1612,12 +1618,11 @@ impl Session {
     /// the new owner's grid (the flap this lock exists to kill). Re-reading
     /// the lock here closes that window; the caller demotes itself on false.
     pub fn resize_window_if_owner(&self, owner_id: &str, cols: u16, rows: u16) -> bool {
-        match self.size_owner() {
-            Some((id, _)) if id == owner_id => {
-                self.resize_window(cols, rows);
-                true
-            }
-            _ => false,
+        if self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id) {
+            self.resize_window(cols, rows);
+            true
+        } else {
+            false
         }
     }
 
@@ -1674,12 +1679,30 @@ impl Session {
     /// lock is vacant so a later out-of-band `tmux attach` from a real terminal
     /// sizes the window to itself instead of staying pinned at our grid.
     pub fn release_size_owner(&self, owner_id: &str) {
-        if let Some((id, _)) = self.size_owner() {
-            if id == owner_id {
-                self.unset_user_option(SIZE_OWNER_OPT);
-                self.unset_user_option(SIZE_OWNER_HB_OPT);
-                self.reset_size_to_latest_client();
-            }
+        if self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id) {
+            let _ = crate::tmux::tmux_command()
+                .args([
+                    "set-option",
+                    "-q",
+                    "-u",
+                    "-t",
+                    &self.name,
+                    SIZE_OWNER_OPT,
+                    ";",
+                    "set-option",
+                    "-q",
+                    "-u",
+                    "-t",
+                    &self.name,
+                    SIZE_OWNER_HB_OPT,
+                    ";",
+                    "set-option",
+                    "-t",
+                    &self.name,
+                    "window-size",
+                    "latest",
+                ])
+                .output();
         }
     }
 
@@ -1705,9 +1728,41 @@ impl Session {
             .output();
     }
 
-    fn unset_user_option(&self, opt: &str) {
+    fn set_user_option_pair(&self, opt1: &str, val1: &str, opt2: &str, val2: &str) {
         let _ = crate::tmux::tmux_command()
-            .args(["set-option", "-u", "-t", &self.name, opt])
+            .args([
+                "set-option",
+                "-t",
+                &self.name,
+                opt1,
+                val1,
+                ";",
+                "set-option",
+                "-t",
+                &self.name,
+                opt2,
+                val2,
+            ])
+            .output();
+    }
+
+    fn unset_user_option_pair(&self, opt1: &str, opt2: &str) {
+        let _ = crate::tmux::tmux_command()
+            .args([
+                "set-option",
+                "-q",
+                "-u",
+                "-t",
+                &self.name,
+                opt1,
+                ";",
+                "set-option",
+                "-q",
+                "-u",
+                "-t",
+                &self.name,
+                opt2,
+            ])
             .output();
     }
 
@@ -1778,6 +1833,20 @@ impl Session {
 
         Ok(())
     }
+}
+
+/// Parse the `#{@owner}|#{@owner_hb}` pair returned by [`Session::owner_at`].
+/// Splits on the last `|` so an owner id containing `|` still parses, while an
+/// empty owner (unset option) returns `None`.
+fn parse_owner_pair(raw: &str) -> Option<(String, u64)> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let (id, hb_raw) = trimmed.rsplit_once('|')?;
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let hb = hb_raw.trim().parse::<u64>().unwrap_or(0);
+    Some((id.to_string(), hb))
 }
 
 fn sanitize_session_name(name: &str) -> String {
@@ -3905,6 +3974,24 @@ mod tests {
             !is_pane_running_shell(&session_name),
             "is_pane_running_shell should check pane 0 (sleep) with pane-base-index pinned to 0"
         );
+    }
+
+    #[test]
+    fn parse_owner_pair_handles_set_unset_and_missing_heartbeat() {
+        assert_eq!(
+            parse_owner_pair("pid-1234|1700000000000\n"),
+            Some(("pid-1234".to_string(), 1_700_000_000_000))
+        );
+        assert_eq!(
+            parse_owner_pair("pid-1234|\n"),
+            Some(("pid-1234".to_string(), 0))
+        );
+        assert_eq!(
+            parse_owner_pair("owner|with|pipe|999\n"),
+            Some(("owner|with|pipe".to_string(), 999))
+        );
+        assert_eq!(parse_owner_pair("|\n"), None);
+        assert_eq!(parse_owner_pair(""), None);
     }
 
     #[test]

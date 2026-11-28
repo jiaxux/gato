@@ -3,7 +3,6 @@ import { lazy, memo, Suspense, useMemo } from "react";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane } from "./PairedTerminal";
 import { DiffFileList } from "./diff/DiffFileList";
-import { DiffFileViewer } from "./diff/DiffFileViewer";
 import { CommentsBanner } from "./diff/comments/CommentsBanner";
 import { SendCommentsDialog } from "./diff/comments/SendCommentsDialog";
 import { PluginPaneBody } from "./plugin/PluginSlots";
@@ -14,6 +13,7 @@ import type { useDiffComments } from "../hooks/useDiffComments";
 import type { FileRef } from "../lib/fileRef";
 
 const StructuredView = lazy(() => import("./acp/StructuredView").then((m) => ({ default: m.StructuredView })));
+const DiffFileViewer = lazy(() => import("./diff/DiffFileViewer").then((m) => ({ default: m.DiffFileViewer })));
 
 interface Props {
   view: RightPanelView;
@@ -174,16 +174,18 @@ export const MobileMainPane = memo(function MobileMainPane({
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
             {selectedFilePath && activeSessionId ? (
-              <DiffFileViewer
-                sessionId={activeSessionId}
-                filePath={selectedFilePath}
-                repoName={selectedRepoName}
-                targetLine={selectedFileLine}
-                revision={revision}
-                onClose={onCloseFile}
-                commentsEnabled={commentsEnabled}
-                commentsStore={diffComments}
-              />
+              <Suspense fallback={null}>
+                <DiffFileViewer
+                  sessionId={activeSessionId}
+                  filePath={selectedFilePath}
+                  repoName={selectedRepoName}
+                  targetLine={selectedFileLine}
+                  revision={revision}
+                  onClose={onCloseFile}
+                  commentsEnabled={commentsEnabled}
+                  commentsStore={diffComments}
+                />
+              </Suspense>
             ) : (
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
                 {commentsEnabled && diffComments.count > 0 && (

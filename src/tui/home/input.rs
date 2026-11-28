@@ -2995,11 +2995,13 @@ impl HomeView {
             KeyCode::PageDown => self.move_cursor(10),
             KeyCode::Home => {
                 self.cursor = 0;
+                self.list_scroll_detached = false;
                 self.mouse_pos = None;
                 self.update_selected();
             }
             KeyCode::End | KeyCode::Char('G') if !self.flat_items.is_empty() => {
                 self.cursor = self.flat_items.len() - 1;
+                self.list_scroll_detached = false;
                 self.mouse_pos = None;
                 self.update_selected();
             }
@@ -3115,6 +3117,7 @@ impl HomeView {
             ActionId::Help => {
                 self.show_help = true;
                 self.help_scroll = 0;
+                self.help_live_on_enter_cached = self.help_live_on_enter();
             }
             ActionId::ToolPicker => {
                 if matches!(self.view_mode, ViewMode::Tool(_)) {
@@ -3138,6 +3141,7 @@ impl HomeView {
                 }
                 self.search_match_index = (self.search_match_index + 1) % self.search_matches.len();
                 self.cursor = self.search_matches[self.search_match_index];
+                self.list_scroll_detached = false;
                 self.update_selected();
             }
             ActionId::NewSession => self.open_new_session_dialog(),
@@ -4553,6 +4557,7 @@ impl HomeView {
         };
 
         self.cursor = new_cursor;
+        self.list_scroll_detached = false;
         // Keyboard nav overrides any prior hover. Without this, when mosh
         // (or any prediction layer) eats the `Moved` event that fires as
         // the cursor leaves the list, the hover background stays painted
@@ -4746,6 +4751,9 @@ impl HomeView {
                 // through it) so the release doesn't hinge on a dwell tick
                 // happening to fire during a quick hop to another row.
                 self.manual_unread_hold = None;
+                if self.show_help {
+                    self.help_live_on_enter_cached = self.help_live_on_enter();
+                }
             }
         }
     }
@@ -4759,6 +4767,7 @@ impl HomeView {
     /// the session is no longer in the flat list (e.g., collapsed under a
     /// group header).
     pub(super) fn reseat_cursor_after_rebuild(&mut self) {
+        self.list_scroll_detached = false;
         if let Some(sid) = self.selected_session.clone() {
             for (idx, item) in self.flat_items.iter().enumerate() {
                 if let Item::Session { id, .. } = item {
@@ -5130,11 +5139,14 @@ impl HomeView {
             return true;
         }
         // Live-send mode lets the user scroll the preview to read
-        // agent history without exiting, but list scroll is suppressed
-        // (changing the selection mid-live-send would silently aim the
-        // next keystroke at a different pane than the one the user is
-        // looking at). All other modals swallow scroll entirely.
+        // agent history without exiting. Over the sidebar, wheel scrolling
+        // shifts the viewport without moving `cursor` or switching the live
+        // target (returns `false` when the list already fits on screen).
+        // All other modals swallow scroll entirely.
         if self.live_send.is_some() {
+            if self.hit_list(col, row) && !self.has_non_live_send_overlay() {
+                return self.scroll_list_viewport_only(-1, col, row);
+            }
             if !self.hit_preview(col, row) {
                 return false;
             }
@@ -5143,8 +5155,7 @@ impl HomeView {
                 return false;
             }
             if self.hit_list(col, row) {
-                self.move_cursor(-1);
-                return true;
+                return self.scroll_list_cursor(-1, col, row);
             }
             if !self.hit_preview(col, row) {
                 return false;
@@ -5202,12 +5213,213 @@ impl HomeView {
         true
     }
 
-    /// Map a (col, row) inside the list's inner content rect to a
-    /// `flat_items` index, or `None` for rows that don't resolve to a real
-    /// item (search bar, `[N more above/below]` indicator rows, empty list,
-    /// outside the inner rect, dialog open, diff view active). Shared by
-    /// `handle_click` and `hovered_index` so selection and hover use the
-    /// exact same math.
+    /// True when `(col, row)` falls inside a sidebar region (`list_inner_area`
+    /// or `shelf_inner_area`) or its 1-cell horizontal card padding inside
+    /// `list_area`'s left/right borders (including the `▎`/`▏` accent gutter at
+    /// `region.x - 1` and the right padding column at `region.right()`).
+    /// When `list_area` is unset (synthetic unit tests that configure
+    /// `list_inner_area` directly without rendering), falls back to the exact
+    /// `region` rectangle.
+    pub(super) fn sidebar_region_contains(
+        &self,
+        region: ratatui::layout::Rect,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        if region.width == 0 || region.height == 0 {
+            return false;
+        }
+        if row < region.y || row >= region.bottom() {
+            return false;
+        }
+        let (min_x, max_x) = if self.list_area.width > 2 {
+            let inner_left = self.list_area.x.saturating_add(1);
+            let inner_right = self.list_area.right().saturating_sub(1);
+            (
+                region.x.saturating_sub(1).max(inner_left),
+                region.right().saturating_add(1).min(inner_right),
+            )
+        } else {
+            (region.x, region.right())
+        };
+        col >= min_x && col < max_x
+    }
+
+    /// Recompute `list_row_to_item` and `shelf_row_to_item` immediately after
+    /// `flat_items` or sidebar scroll changes so back-to-back mouse events
+    /// arriving before the next frame still hit-test against exact rows.
+    /// No-op before the first render (preserving synthetic tests that set
+    /// `list_inner_area` without calling `render`).
+    pub(super) fn sync_sidebar_row_maps(&mut self) {
+        if self.list_row_to_item.is_empty() && self.shelf_row_to_item.is_empty() {
+            return;
+        }
+        if self.flat_items.is_empty() {
+            self.list_row_to_item.clear();
+            self.shelf_row_to_item.clear();
+            return;
+        }
+        let shelf_start = self.shelf_start();
+        let list_len = shelf_start.unwrap_or(self.flat_items.len());
+        let list_visible_height = if self.search_bar_visible() {
+            (self.list_inner_area.height as usize).saturating_sub(1)
+        } else {
+            self.list_inner_area.height as usize
+        };
+        let list_items = &self.flat_items[..list_len];
+        let (scroll_start, scroll_end, has_more_above, has_more_below) =
+            if self.list_scroll_detached || (shelf_start.is_some() && self.cursor >= list_len) {
+                super::render::fit_card_window_from(
+                    list_items,
+                    self.list_scroll_offset,
+                    list_visible_height,
+                )
+            } else {
+                super::render::compute_card_scroll(
+                    list_items,
+                    self.cursor,
+                    self.list_scroll_offset,
+                    list_visible_height,
+                )
+            };
+        self.list_scroll_offset = scroll_start;
+        self.list_row_to_item.clear();
+        let max_body_rows = list_visible_height.saturating_sub(usize::from(has_more_below));
+        if has_more_above {
+            self.list_row_to_item.push(None);
+        }
+        for (i, item) in list_items[scroll_start..scroll_end].iter().enumerate() {
+            let abs_idx = scroll_start + i;
+            let h = super::render::sidebar_item_height(item);
+            for _ in 0..h {
+                if self.list_row_to_item.len() < max_body_rows {
+                    self.list_row_to_item.push(Some(abs_idx));
+                }
+            }
+        }
+        if has_more_below {
+            self.list_row_to_item.push(None);
+        }
+
+        self.shelf_row_to_item.clear();
+        if shelf_start.is_some() && self.shelf_inner_area.height > 0 {
+            let shelf_len = self.flat_items.len().saturating_sub(list_len);
+            let shelf_visible = self.shelf_inner_area.height as usize;
+            let sscroll = if self.cursor >= list_len {
+                super::render::compute_sticky_shelf_scroll(
+                    shelf_len,
+                    self.cursor - list_len,
+                    self.shelf_scroll_offset,
+                    shelf_visible,
+                )
+            } else {
+                super::render::fit_shelf_window_from(
+                    shelf_len,
+                    self.shelf_scroll_offset,
+                    shelf_visible,
+                )
+            };
+            self.shelf_scroll_offset = sscroll.scroll_offset;
+            if sscroll.has_more_above {
+                self.shelf_row_to_item.push(None);
+            }
+            for i in 0..sscroll.list_visible {
+                self.shelf_row_to_item
+                    .push(Some(list_len + sscroll.scroll_offset + i));
+            }
+            if sscroll.has_more_below {
+                self.shelf_row_to_item.push(None);
+            }
+        }
+    }
+
+    /// Wheel-scroll the sidebar cursor outside live-send mode while keeping
+    /// `mouse_pos` synced to `(col, row)` so hover tracks smoothly under the
+    /// pointer instead of flashing off and jumping back on the next motion.
+    fn scroll_list_cursor(&mut self, delta: i32, col: u16, row: u16) -> bool {
+        if self.flat_items.is_empty() {
+            return false;
+        }
+        let prev_hover = self.hovered_index();
+        let new_cursor = if delta < 0 {
+            self.cursor.saturating_sub((-delta) as usize)
+        } else {
+            (self.cursor + delta as usize).min(self.flat_items.len() - 1)
+        };
+        let over_sidebar = self.sidebar_region_contains(self.list_inner_area, col, row)
+            || self.sidebar_region_contains(self.shelf_inner_area, col, row);
+        self.mouse_pos = over_sidebar.then_some((col, row));
+        if new_cursor == self.cursor {
+            if self.list_scroll_detached {
+                self.list_scroll_detached = false;
+                self.sync_sidebar_row_maps();
+                return true;
+            }
+            return self.hovered_index() != prev_hover;
+        }
+        self.cursor = new_cursor;
+        self.list_scroll_detached = false;
+        self.update_selected();
+        self.sync_sidebar_row_maps();
+        true
+    }
+
+    /// Wheel-scroll only the sidebar's visible window without altering `cursor`
+    /// or `selected_session`. Used while live-send owns the active target so
+    /// the user can browse an overflowing session list and click another card
+    /// without redirecting keystrokes mid-scroll. Returns `false` when the
+    /// workspace list already fits on screen or is at its scroll boundary.
+    fn scroll_list_viewport_only(&mut self, delta: i32, col: u16, row: u16) -> bool {
+        let list_len = self.shelf_start().unwrap_or(self.flat_items.len());
+        let list_visible_height = if self.search_bar_visible() {
+            (self.list_inner_area.height as usize).saturating_sub(1)
+        } else {
+            self.list_inner_area.height as usize
+        };
+        if list_len == 0 || list_visible_height == 0 {
+            return false;
+        }
+        let list_items = &self.flat_items[..list_len];
+        let (cur_start, cur_end, _, _) = super::render::fit_card_window_from(
+            list_items,
+            self.list_scroll_offset,
+            list_visible_height,
+        );
+        let next_start = if delta < 0 {
+            if cur_start == 0 {
+                return false;
+            }
+            cur_start.saturating_sub((-delta) as usize)
+        } else {
+            if cur_end >= list_len {
+                return false;
+            }
+            let proposed = (cur_start + delta as usize).min(list_len - 1);
+            let (clamped, _, _, _) =
+                super::render::fit_card_window_from(list_items, proposed, list_visible_height);
+            if clamped == cur_start {
+                return false;
+            }
+            clamped
+        };
+        if next_start == cur_start {
+            return false;
+        }
+        self.list_scroll_offset = next_start;
+        self.list_scroll_detached = true;
+        let over_sidebar = self.sidebar_region_contains(self.list_inner_area, col, row)
+            || self.sidebar_region_contains(self.shelf_inner_area, col, row);
+        self.mouse_pos = over_sidebar.then_some((col, row));
+        self.sync_sidebar_row_maps();
+        true
+    }
+
+    /// Map a (col, row) inside the list's inner content rect (or its 1-cell
+    /// horizontal accent gutter / right card padding) to a `flat_items` index,
+    /// or `None` for rows that don't resolve to a real item (search bar,
+    /// `[N more above/below]` indicator rows, empty list, border/divider,
+    /// dialog open, diff view active). Shared by `handle_click` and
+    /// `hovered_index` so selection and hover use the exact same math.
     ///
     /// Live-send is intentionally NOT treated as a blocking dialog here.
     /// `has_dialog()` returns true while live mode is active so other
@@ -5223,15 +5435,22 @@ impl HomeView {
             return None;
         }
         // The list and the pinned shelf render in two separate rects, each with
-        // its own scroll window, so hit-testing mirrors the render split. The
-        // shelf holds the `flat_items` suffix `[list_len..]`; the list holds
-        // `[..list_len]`. Both recompute the same scroll math the renderer used
-        // (identical `calculate_scroll` inputs), so a click resolves to exactly
-        // the row drawn under the pointer.
+        // its own sticky scroll window, so hit-testing mirrors the render split.
+        // The shelf holds the `flat_items` suffix `[list_len..]`; the list holds
+        // `[..list_len]`.
         let list_len = self.shelf_start().unwrap_or(self.flat_items.len());
 
         let shelf = self.shelf_inner_area;
-        if shelf.height > 0 && shelf.contains(Position::from((col, row))) {
+        if shelf.height > 0 && self.sidebar_region_contains(shelf, col, row) {
+            let row_in = row.saturating_sub(shelf.y) as usize;
+            if !self.shelf_row_to_item.is_empty() {
+                return self
+                    .shelf_row_to_item
+                    .get(row_in)
+                    .copied()
+                    .flatten()
+                    .filter(|&idx| idx >= list_len && idx < self.flat_items.len());
+            }
             let shelf_len = self.flat_items.len() - list_len;
             let shelf_visible = shelf.height as usize;
             let shelf_cursor = self
@@ -5243,7 +5462,6 @@ impl HomeView {
                 shelf_cursor,
                 shelf_visible,
             );
-            let row_in = row.saturating_sub(shelf.y) as usize;
             let row_offset = if scroll.has_more_above { 1 } else { 0 };
             if row_in < row_offset {
                 return None;
@@ -5257,7 +5475,7 @@ impl HomeView {
         }
 
         let inner = self.list_inner_area;
-        if !inner.contains(Position::from((col, row))) {
+        if !self.sidebar_region_contains(inner, col, row) {
             return None;
         }
         let visible_height = if self.search_bar_visible() {
@@ -5329,6 +5547,8 @@ impl HomeView {
         // and inside the diff takeover, so no extra dialog gating here.
         let anchor = (col.saturating_add(1), row.saturating_add(1));
         if let Some(idx) = self.resolve_row_to_index(col, row) {
+            self.mouse_pos = Some((col, row));
+            self.list_scroll_detached = false;
             if self.cursor != idx {
                 self.cursor = idx;
                 self.update_selected();
@@ -5426,7 +5646,7 @@ impl HomeView {
         if self.has_non_live_send_overlay() || self.diff_view.is_some() {
             return false;
         }
-        if !self.list_inner_area.contains(Position::from((col, row))) {
+        if !self.sidebar_region_contains(self.list_inner_area, col, row) {
             return false;
         }
         self.context_menu = Some(ContextMenuDialog::for_empty_sidebar(anchor));
@@ -5742,11 +5962,20 @@ impl HomeView {
         if self.has_non_live_send_overlay() || self.diff_view.is_some() {
             return false;
         }
-        if !self.list_inner_area.contains(Position::from((col, row))) {
+        if !self.sidebar_region_contains(self.list_inner_area, col, row) {
             return false;
         }
         if self.resolve_row_to_index(col, row).is_some() {
             // A real row resolved here; the regular click path owns it.
+            return false;
+        }
+        let row_in_inner = row.saturating_sub(self.list_inner_area.y) as usize;
+        if self.search_bar_visible() && row_in_inner + 1 == self.list_inner_area.height as usize {
+            return false;
+        }
+        // `[N more above]` / `[N more below]` indicator rows are scroll chrome,
+        // not empty space below the last session; don't drop live-send on them.
+        if matches!(self.list_row_to_item.get(row_in_inner), Some(None)) {
             return false;
         }
         if let Some(state) = self.live_send.clone() {
@@ -6099,16 +6328,41 @@ impl HomeView {
     ) -> Option<Action> {
         let abs_idx = self.resolve_row_to_index(col, row)?;
 
+        // Sync `mouse_pos` to the click location so a click without a preceding
+        // `Moved` event (trackpad tap-to-click / remote terminal) never leaves
+        // a stale hover highlight painted on an earlier card.
+        self.mouse_pos = Some((col, row));
+
+        let item = self.flat_items[abs_idx].clone();
+        let clicked_target = match &item {
+            Item::Session { id, .. } => id.clone(),
+            Item::Group { path, .. } => path.clone(),
+        };
+
+        let same_target = |prev_col: u16, prev_row: u16| -> bool {
+            let geom_match =
+                prev_row == row || self.resolve_row_to_index(prev_col, prev_row) == Some(abs_idx);
+            match self.last_click_target.as_deref() {
+                Some(prev_target) => geom_match && prev_target == clicked_target,
+                None => geom_match,
+            }
+        };
+
         let is_double_click = matches!(
             self.last_click,
             Some((prev_time, prev_col, prev_row))
                 if now.duration_since(prev_time) <= DOUBLE_CLICK_THRESHOLD
-                    && (prev_row == row
-                        || self.resolve_row_to_index(prev_col, prev_row) == Some(abs_idx))
+                    && same_target(prev_col, prev_row)
         );
-        self.last_click = Some((now, col, row));
+        if is_double_click {
+            // Reset so a triple-click doesn't immediately re-fire activation.
+            self.last_click = None;
+            self.last_click_target = None;
+        } else {
+            self.last_click = Some((now, col, row));
+            self.last_click_target = Some(clicked_target);
+        }
 
-        let item = self.flat_items[abs_idx].clone();
         if is_double_click {
             // First click already selected the row (and toggled a group);
             // the second click only activates a session. Re-toggling a
@@ -6124,6 +6378,7 @@ impl HomeView {
             // the wrong session.
             return match item {
                 Item::Session { .. } => {
+                    self.list_scroll_detached = false;
                     if self.cursor != abs_idx {
                         self.cursor = abs_idx;
                         self.update_selected();
@@ -6136,11 +6391,13 @@ impl HomeView {
 
         match item {
             Item::Group { path, .. } => {
+                self.list_scroll_detached = false;
                 self.toggle_group_collapsed(&path);
                 None
             }
             Item::Session { id, .. } => {
                 self.system_health_open = false;
+                self.list_scroll_detached = false;
                 if self.cursor != abs_idx {
                     self.cursor = abs_idx;
                     self.update_selected();
@@ -6359,11 +6616,12 @@ impl HomeView {
         let diagnostics_changed = diagnostics_hovered != self.diagnostics_hovered;
         self.diagnostics_hovered = diagnostics_hovered;
 
-        // Hover is live over both the scrolling list and the pinned shelf, so
-        // a shelf row (Trash / Archived) highlights under the pointer the same
-        // way a list row does. `resolve_row_to_index` maps either region.
-        let over_sidebar = self.list_inner_area.contains(Position::from((col, row)))
-            || self.shelf_inner_area.contains(Position::from((col, row)));
+        // Hover is live over both the scrolling list and the pinned shelf
+        // (including their 1-cell left accent gutter and right padding inside
+        // the sidebar borders), so moving horizontally across a card never
+        // flickers the hover shadow off and back on.
+        let over_sidebar = self.sidebar_region_contains(self.list_inner_area, col, row)
+            || self.sidebar_region_contains(self.shelf_inner_area, col, row);
         let new_pos = if over_sidebar { Some((col, row)) } else { None };
         let prev_idx = self.hovered_index();
         self.mouse_pos = new_pos;
@@ -6421,6 +6679,9 @@ impl HomeView {
         }
         // See handle_scroll_up for the live-send / has_dialog reasoning.
         if self.live_send.is_some() {
+            if self.hit_list(col, row) && !self.has_non_live_send_overlay() {
+                return self.scroll_list_viewport_only(1, col, row);
+            }
             if !self.hit_preview(col, row) {
                 return false;
             }
@@ -6429,8 +6690,7 @@ impl HomeView {
                 return false;
             }
             if self.hit_list(col, row) {
-                self.move_cursor(1);
-                return true;
+                return self.scroll_list_cursor(1, col, row);
             }
             if !self.hit_preview(col, row) {
                 return false;
@@ -7433,6 +7693,7 @@ impl HomeView {
         if !self.search_matches.is_empty() {
             self.refresh_search_matches();
         }
+        self.sync_sidebar_row_maps();
     }
 
     pub(super) fn refresh_search_matches(&mut self) {

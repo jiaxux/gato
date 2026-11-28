@@ -113,7 +113,27 @@ pub fn save_profile_config(profile: &str, config: &ProfileConfig) -> Result<()> 
     let path = get_profile_config_path(profile)?;
     let content = toml::to_string_pretty(config)?;
     super::atomic_write(&path, content.as_bytes())?;
+    invalidate_profile_config_cache();
     Ok(())
+}
+
+struct CachedResolvedConfig {
+    global_gen: u64,
+    profile_stamp: super::lua_config::FileStamp,
+    cityhall_mode: bool,
+    config: Config,
+}
+
+const RESOLVED_CONFIG_CACHE_MAX_ENTRIES: usize = 32;
+
+static RESOLVED_CONFIG_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, String), CachedResolvedConfig>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn invalidate_profile_config_cache() {
+    if let Ok(mut cache) = RESOLVED_CONFIG_CACHE.lock() {
+        cache.clear();
+    }
 }
 
 /// Get the path to a profile's config file. This goes through the
@@ -145,10 +165,48 @@ pub fn apply_cityhall_overrides(config: &mut Config) {
 
 /// Load effective config for a profile (global + profile overrides merged)
 pub fn resolve_config(profile: &str) -> Result<Config> {
-    let global = Config::load()?;
+    let (global, global_gen) = Config::load_with_generation()?;
+    let app_dir = super::get_app_dir()?;
+    let profile_path = super::get_profile_dir_path(profile)?.join("config.toml");
+    let profile_stamp = super::lua_config::FileStamp::for_path(&profile_path);
+    let cityhall_mode = std::env::var_os("AOE_CITYHALL_MODE").is_some();
+    let cache_key = (app_dir, profile.to_string());
+
+    {
+        let cache = RESOLVED_CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(cached) = cache.get(&cache_key) {
+            if cached.global_gen == global_gen
+                && cached.profile_stamp == profile_stamp
+                && cached.cityhall_mode == cityhall_mode
+            {
+                crate::tmux::status_rules::install_from_config(profile, &cached.config);
+                return Ok(cached.config.clone());
+            }
+        }
+    }
+
     let profile_config = load_profile_config(profile)?;
     let mut config = merge_configs(global, &profile_config);
     apply_cityhall_overrides(&mut config);
+    {
+        let mut cache = RESOLVED_CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= RESOLVED_CONFIG_CACHE_MAX_ENTRIES && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(
+            cache_key,
+            CachedResolvedConfig {
+                global_gen,
+                profile_stamp,
+                cityhall_mode,
+                config: config.clone(),
+            },
+        );
+    }
     // (Re)install the declarative status-rule registry from the effective
     // config. The status poll hot path never loads config, so this resolve,
     // which every polling surface passes through at startup, is where
@@ -186,6 +244,9 @@ pub fn resolve_config_or_warn(profile: &str) -> Config {
 /// JSON-merged onto the global config, so adding a config field never touches
 /// this function.
 pub fn merge_configs(global: Config, profile: &ProfileConfig) -> Config {
+    if profile.overrides.is_empty() {
+        return global;
+    }
     merge_configs_generic(&global, &profile.overrides_value())
 }
 
@@ -226,8 +287,9 @@ pub fn validate_volume_format(volume: &str) -> Result<(), String> {
 /// value (after `=`) is unconstrained. Mirrors the dashboard's client-side
 /// check so the schema drives both surfaces.
 pub fn validate_env_format(entry: &str) -> Result<(), String> {
-    let re = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(=.*)?$").unwrap();
-    if re.is_match(entry) {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(=.*)?$").unwrap());
+    if RE.is_match(entry) {
         Ok(())
     } else {
         Err("Must be KEY or KEY=VALUE (letters, digits, underscores)".to_string())
@@ -236,8 +298,9 @@ pub fn validate_env_format(entry: &str) -> Result<(), String> {
 
 /// Validate a `host:container` port mapping (digits only on both sides).
 pub fn validate_port_mapping_format(mapping: &str) -> Result<(), String> {
-    let re = regex::Regex::new(r"^\d+:\d+$").unwrap();
-    if re.is_match(mapping) {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\d+:\d+$").unwrap());
+    if RE.is_match(mapping) {
         Ok(())
     } else {
         Err("Must be port:port (e.g. 3000:3000)".to_string())
@@ -256,8 +319,9 @@ pub fn validate_network_format(network: &str) -> Result<(), String> {
     if network.eq_ignore_ascii_case("host") {
         return Err("host network mode defeats sandbox isolation and is not allowed".to_string());
     }
-    let re = regex::Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$").unwrap();
-    if re.is_match(network) {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$").unwrap());
+    if RE.is_match(network) {
         Ok(())
     } else {
         Err("Must be 'none', 'bridge', or a network name".to_string())
@@ -274,8 +338,9 @@ pub fn validate_memory_limit(limit: &str) -> Result<(), String> {
     // never intended and falls below Docker's ~6MB floor anyway, so reject it
     // up front with a message that matches the field's "512m"/"8g" examples
     // (issue #2083 smoke test).
-    let re = regex::Regex::new(r"^\d+[bkmgBKMG]$").unwrap();
-    if re.is_match(limit) {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\d+[bkmgBKMG]$").unwrap());
+    if RE.is_match(limit) {
         Ok(())
     } else {
         Err("Memory limit must be a number followed by b, k, m, or g (e.g. 512m, 8g)".to_string())
@@ -886,5 +951,61 @@ mod tests {
         std::env::remove_var("AOE_CITYHALL_MODE");
         assert_eq!(on.acp.max_concurrent_workers, 50);
         assert!(on.worktree.enabled);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_config_caches_and_invalidates_on_global_lua_profile_and_cityhall_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        std::env::remove_var("AOE_CITYHALL_MODE");
+
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let config_path = app_dir.join("config.toml");
+        let lua_path = app_dir.join("init.lua");
+        let profile = "cache-test";
+        let profile_dir = crate::session::get_profile_dir(profile).unwrap();
+        let profile_path = profile_dir.join("config.toml");
+
+        std::fs::write(&config_path, "[acp]\nshow_tool_durations = false\n").unwrap();
+        std::fs::write(&lua_path, "gato.setup({ theme = { name = 'nord' } })\n").unwrap();
+        std::fs::write(&profile_path, "[acp]\nmax_concurrent_workers = 4\n").unwrap();
+
+        let first = resolve_config(profile).unwrap();
+        assert!(!first.acp.show_tool_durations);
+        assert_eq!(first.theme.name, "nord");
+        assert_eq!(first.acp.max_concurrent_workers, 4);
+
+        // Repeat call hits the cache and returns identical effective values.
+        let second = resolve_config(profile).unwrap();
+        assert!(!second.acp.show_tool_durations);
+        assert_eq!(second.theme.name, "nord");
+        assert_eq!(second.acp.max_concurrent_workers, 4);
+
+        // Editing global config.toml invalidates global + resolved caches immediately.
+        std::fs::write(&config_path, "[acp]\nshow_tool_durations = true\n").unwrap();
+        let after_global = resolve_config(profile).unwrap();
+        assert!(after_global.acp.show_tool_durations);
+
+        // Editing init.lua invalidates global + resolved caches immediately.
+        std::fs::write(&lua_path, "gato.setup({ theme = { name = 'gruvbox' } })\n").unwrap();
+        let after_lua = resolve_config(profile).unwrap();
+        assert_eq!(after_lua.theme.name, "gruvbox");
+
+        // Editing profile config.toml invalidates resolved cache immediately.
+        std::fs::write(&profile_path, "[acp]\nmax_concurrent_workers = 11\n").unwrap();
+        let after_profile = resolve_config(profile).unwrap();
+        assert_eq!(after_profile.acp.max_concurrent_workers, 11);
+
+        // Toggling AOE_CITYHALL_MODE changes the resolved cache key without disk writes.
+        std::env::set_var("AOE_CITYHALL_MODE", "1");
+        let with_cityhall = resolve_config(profile).unwrap();
+        std::env::remove_var("AOE_CITYHALL_MODE");
+        assert_eq!(with_cityhall.acp.max_concurrent_workers, 50);
+        assert!(with_cityhall.worktree.enabled);
+
+        let after_cityhall = resolve_config(profile).unwrap();
+        assert_eq!(after_cityhall.acp.max_concurrent_workers, 11);
     }
 }

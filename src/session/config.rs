@@ -3086,14 +3086,59 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
+        Self::load_with_generation().map(|(config, _)| config)
+    }
+
+    /// Load the global config (TOML + `init.lua` + `state.toml`), reusing a
+    /// process-wide cache keyed by `app_dir`, file metadata stamps, and any
+    /// env vars queried by `init.lua`. Returns `(config, generation)` so
+    /// [`crate::session::profile_config::resolve_config`] can invalidate its
+    /// own cache in O(1) whenever the global config changes.
+    pub(crate) fn load_with_generation() -> Result<(Self, u64)> {
+        let app_dir = get_app_dir()?;
+        let config_stamp = super::lua_config::FileStamp::for_path(&app_dir.join("config.toml"));
+        let state_stamp = super::lua_config::FileStamp::for_path(&app_dir.join("state.toml"));
+        let lua_files = super::lua_config::lua_fingerprint(&app_dir);
+
+        {
+            let guard = GLOBAL_CONFIG_CACHE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.app_dir == app_dir
+                    && cached.config_stamp == config_stamp
+                    && cached.state_stamp == state_stamp
+                    && cached.lua_files == lua_files
+                    && super::lua_config::env_snapshot_matches(&cached.lua_observed_env)
+                {
+                    return Ok((cached.config.clone(), cached.generation));
+                }
+            }
+        }
+
         let table = Self::load_raw_table()?;
         let mut config: Config = table.try_into()?;
-        if let Ok(app_dir) = get_app_dir() {
-            let (merged, _warning) = super::lua_config::apply_init_lua(config, &app_dir);
-            config = merged;
-        }
+        let (merged, _warning, lua_observed_env) =
+            super::lua_config::apply_init_lua_with_env(config, &app_dir);
+        config = merged;
         config.app_state = AppStateConfig::load()?;
-        Ok(config)
+
+        let generation = GLOBAL_CONFIG_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        {
+            let mut guard = GLOBAL_CONFIG_CACHE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *guard = Some(CachedGlobalConfig {
+                app_dir,
+                config_stamp,
+                state_stamp,
+                lua_files,
+                lua_observed_env,
+                generation,
+                config: config.clone(),
+            });
+        }
+        Ok((config, generation))
     }
 
     /// Dotted paths of keys in the on-disk `config.toml` that `Config` does not
@@ -3193,8 +3238,34 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     table.remove("app_state");
     let content = toml::to_string_pretty(&table)?;
     super::atomic_write(&config_path()?, content.as_bytes())?;
+    invalidate_config_cache();
 
     Ok(result)
+}
+
+struct CachedGlobalConfig {
+    app_dir: PathBuf,
+    config_stamp: super::lua_config::FileStamp,
+    state_stamp: super::lua_config::FileStamp,
+    lua_files: Vec<(PathBuf, super::lua_config::FileStamp)>,
+    lua_observed_env: Vec<(String, Option<std::ffi::OsString>)>,
+    generation: u64,
+    config: Config,
+}
+
+static GLOBAL_CONFIG_CACHE: std::sync::LazyLock<std::sync::Mutex<Option<CachedGlobalConfig>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+static GLOBAL_CONFIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Clear the process-wide global config cache so subsequent reads re-evaluate
+/// disk state immediately. Called by write paths (`update_config`,
+/// `update_app_state`).
+pub(crate) fn invalidate_config_cache() {
+    GLOBAL_CONFIG_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if let Ok(mut guard) = GLOBAL_CONFIG_CACHE.lock() {
+        *guard = None;
+    }
+    super::profile_config::invalidate_profile_config_cache();
 }
 
 pub(crate) fn state_path() -> Result<PathBuf> {
@@ -3234,7 +3305,10 @@ pub fn update_app_state<R>(f: impl FnOnce(&mut AppStateConfig) -> R) -> Result<R
         |state| -> std::result::Result<R, std::convert::Infallible> { Ok(f(state)) },
     )?;
     match outcome {
-        Ok(result) => Ok(result),
+        Ok(result) => {
+            invalidate_config_cache();
+            Ok(result)
+        }
         Err(never) => match never {},
     }
 }

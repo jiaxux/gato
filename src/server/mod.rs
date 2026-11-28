@@ -2905,6 +2905,10 @@ fn serve_embedded_file(
                         .into_response();
                 }
             }
+            let body_bytes = match file.data {
+                std::borrow::Cow::Borrowed(slice) => axum::body::Bytes::from_static(slice),
+                std::borrow::Cow::Owned(vec) => axum::body::Bytes::from(vec),
+            };
             (
                 StatusCode::OK,
                 [
@@ -2913,7 +2917,7 @@ fn serve_embedded_file(
                     (header::ETAG, etag),
                     (header::CACHE_CONTROL, cache_control_for(path).to_string()),
                 ],
-                file.data.to_vec(),
+                body_bytes,
             )
                 .into_response()
         }
@@ -4723,7 +4727,7 @@ fn init_approval_autopilot_config_watch(state: Arc<AppState>) {
     };
     let spec = WatchSpec {
         dir: app_dir.clone(),
-        matcher: FileMatcher::Exact(app_dir.join("config.toml")),
+        matcher: FileMatcher::AnyOf(vec![app_dir.join("config.toml"), app_dir.join("init.lua")]),
         debounce: Some(Duration::from_millis(100)),
     };
     let (mut rx, subscription) = match state.file_watch.subscribe_channel(spec, 4) {
@@ -4743,18 +4747,33 @@ fn init_approval_autopilot_config_watch(state: Arc<AppState>) {
         crate::task_util::PanicPolicy::Log,
         async move {
             let _subscription = subscription;
-            while rx.recv().await.is_some() {
-                let enabled = crate::session::Config::load_or_warn()
-                    .session
-                    .approval_autopilot;
-                state
-                    .approval_autopilot_enabled
-                    .store(enabled, std::sync::atomic::Ordering::Release);
-                tracing::debug!(
-                    target: "server.approval_autopilot",
-                    enabled,
-                    "reloaded approval autopilot gate"
-                );
+            let shutdown = state.shutdown.clone();
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    event = rx.recv() => {
+                        if event.is_none() {
+                            break;
+                        }
+                        let Ok(enabled) = tokio::task::spawn_blocking(|| {
+                            crate::session::Config::load_or_warn()
+                                .session
+                                .approval_autopilot
+                        })
+                        .await
+                        else {
+                            continue;
+                        };
+                        state
+                            .approval_autopilot_enabled
+                            .store(enabled, std::sync::atomic::Ordering::Release);
+                        tracing::debug!(
+                            target: "server.approval_autopilot",
+                            enabled,
+                            "reloaded approval autopilot gate"
+                        );
+                    }
+                }
             }
         },
     );
@@ -4802,8 +4821,18 @@ async fn status_poll_loop(state: Arc<AppState>) {
     #[cfg(feature = "serve")]
     let mut acp_capacity_deferred: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let shutdown = state.shutdown.clone();
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                #[cfg(feature = "serve")]
+                if let Some(mut inhibitor) = sleep_inhibitor.take() {
+                    inhibitor.release();
+                }
+                break;
+            }
+            _ = interval.tick() => {}
+        }
 
         let prev: std::collections::HashMap<String, crate::session::Status> = {
             let instances = state.instances.read().await;
@@ -10076,7 +10105,9 @@ mod tests {
         for needle in [
             "default-src 'self'",
             "script-src 'self' 'wasm-unsafe-eval'",
-            "img-src 'self' data: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com",
+            "img-src 'self' data: blob: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com",
+            "media-src 'self' blob:",
+            "frame-src 'self' blob:",
             "connect-src 'self' ws: wss:",
             "frame-ancestors 'none'",
         ] {

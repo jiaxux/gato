@@ -95,7 +95,8 @@ impl MetricsSampler {
         let elapsed = self.last_at.map(|at| now.duration_since(at).as_secs_f64());
         let memory = sample_memory();
         let (host_cpu, direct_cpu, load_average, swap) = sample_system();
-        let cpu_fraction = direct_cpu.or_else(|| {
+        let (processes, snapshot_cpu) = process_snapshot_with_cpu();
+        let cpu_fraction = direct_cpu.or(snapshot_cpu).or_else(|| {
             self.last_host_cpu
                 .zip(host_cpu)
                 .and_then(|((old_total, old_idle), (total, idle))| {
@@ -107,7 +108,6 @@ impl MetricsSampler {
                 })
         });
 
-        let processes = process_snapshot();
         let agents = aggregate_agents(instances, &processes, elapsed, &self.last_process_cpu);
         let counts = AgentCounts {
             agents: agents.len(),
@@ -254,12 +254,19 @@ fn aggregate_agents(
         .then(crate::containers::stats::cached_stats)
         .unwrap_or_default();
     let alive = crate::session::recovery::orphaned_agents_alive(&eligible);
+    // Batch-fetch all live pane-0 PIDs in one `tmux list-panes -a` fork rather
+    // than N per-agent `tmux display-message` forks.
+    let pane_pids = if alive.iter().any(|&a| a) {
+        crate::tmux::batch_pane_pids()
+    } else {
+        HashMap::new()
+    };
     for (inst, is_alive) in eligible.iter().zip(alive) {
         if !is_alive {
             continue;
         }
         let session_name = crate::tmux::Session::resolve_name(&inst.id, &inst.title);
-        let Some(root) = crate::process::get_pane_pid(&session_name) else {
+        let Some(&root) = pane_pids.get(&session_name) else {
             continue;
         };
         if !by_pid.contains_key(&root) {
@@ -382,17 +389,17 @@ fn sample_system() -> SystemReading {
     }
 }
 
-fn process_snapshot() -> Vec<ProcessRecord> {
+fn process_snapshot_with_cpu() -> (Vec<ProcessRecord>, Option<f64>) {
     #[cfg(target_os = "linux")]
     {
-        super::linux::process_snapshot()
+        super::linux::process_snapshot_with_cpu()
     }
     #[cfg(target_os = "macos")]
     {
-        super::macos::process_snapshot()
+        super::macos::process_snapshot_with_cpu()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Vec::new()
+        (Vec::new(), None)
     }
 }

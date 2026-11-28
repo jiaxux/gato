@@ -537,24 +537,54 @@ async fn restart_tunnel(kind: &TunnelKind, port: u16) -> anyhow::Result<Child> {
     }
 }
 
+/// Upper bound on non-interactive Tailscale pre-flight probes (`--version`,
+/// `status`, `funnel status`) so a wedged Tailscale daemon never hangs server
+/// startup or blocks fallback to Cloudflare.
+const TAILSCALE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Tighter cap for synchronous TUI probes so a stuck Tailscale daemon never
+/// freezes the UI.
+const TAILSCALE_SYNC_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn run_tailscale_probe(args: &[&str]) -> std::io::Result<Option<std::process::Output>> {
+    let child = Command::new("tailscale")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    match tokio::time::timeout(TAILSCALE_PROBE_TIMEOUT, child.wait_with_output()).await {
+        Ok(res) => res.map(Some),
+        Err(_) => {
+            warn!(
+                args = ?args,
+                timeout_s = TAILSCALE_PROBE_TIMEOUT.as_secs(),
+                "tailscale probe timed out"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// True if `tailscale` is on PATH, the daemon is logged in, and Funnel
 /// is enabled for the tailnet. Conservative: any failure returns false
 /// so callers fall back cleanly to Cloudflare.
 pub async fn tailscale_available() -> bool {
     // Cheapest possible check first: does the CLI exist and return
     // a successful status?
-    let version = Command::new("tailscale").arg("--version").output().await;
+    let version = run_tailscale_probe(&["--version"]).await;
     match &version {
-        Ok(o) => debug!(
+        Ok(Some(o)) => debug!(
             exit = ?o.status.code(),
             success = o.status.success(),
             stdout = %String::from_utf8_lossy(&o.stdout).trim(),
             stderr = %String::from_utf8_lossy(&o.stderr).trim(),
             "tailscale_available: `tailscale --version` returned"
         ),
+        Ok(None) => debug!("tailscale_available: `tailscale --version` timed out"),
         Err(e) => debug!(error = %e, "tailscale_available: `tailscale --version` spawn failed"),
     }
-    let Ok(out) = version else {
+    let Ok(Some(out)) = version else {
         return false;
     };
     if !out.status.success() {
@@ -562,17 +592,18 @@ pub async fn tailscale_available() -> bool {
     }
     // Then confirm the daemon is running and signed in. `status` exits
     // non-zero if not logged in.
-    let status = Command::new("tailscale").arg("status").output().await;
+    let status = run_tailscale_probe(&["status"]).await;
     match &status {
-        Ok(o) => debug!(
+        Ok(Some(o)) => debug!(
             exit = ?o.status.code(),
             success = o.status.success(),
             stderr = %String::from_utf8_lossy(&o.stderr).trim(),
             "tailscale_available: `tailscale status` returned"
         ),
+        Ok(None) => debug!("tailscale_available: `tailscale status` timed out"),
         Err(e) => debug!(error = %e, "tailscale_available: `tailscale status` spawn failed"),
     }
-    let Ok(out) = status else {
+    let Ok(Some(out)) = status else {
         return false;
     };
     out.status.success()
@@ -590,12 +621,9 @@ pub async fn tailscale_available() -> bool {
 /// for an unrelated reason, we don't want a parse miss to block a user
 /// whose Funnel would otherwise work fine.
 async fn inspect_existing_funnel(local_port: u16) -> Option<String> {
-    let out = Command::new("tailscale")
-        .args(["funnel", "status", "--json"])
-        .stdin(std::process::Stdio::null())
-        .output()
+    let out = run_tailscale_probe(&["funnel", "status", "--json"])
         .await
-        .ok()?;
+        .ok()??;
     if !out.status.success() {
         debug!(
             exit = ?out.status.code(),
@@ -711,12 +739,15 @@ async fn check_funnel_capability() -> anyhow::Result<()> {
     // a query string, e.g. `?ports=443,8443,10000`. Match by prefix so
     // future port-list changes don't break the check.
     const FUNNEL_CAP_PREFIX: &str = "https://tailscale.com/cap/funnel-ports";
-    let out = Command::new("tailscale")
-        .args(["status", "--json"])
-        .stdin(std::process::Stdio::null())
-        .output()
+    let out = run_tailscale_probe(&["status", "--json"])
         .await
-        .map_err(|e| anyhow::anyhow!("could not run `tailscale status --json`: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("could not run `tailscale status --json`: {e}"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "`tailscale status --json` timed out after {}s",
+                TAILSCALE_PROBE_TIMEOUT.as_secs()
+            )
+        })?;
     if !out.status.success() {
         anyhow::bail!(
             "`tailscale status --json` failed: {}",
@@ -744,6 +775,8 @@ async fn check_funnel_capability() -> anyhow::Result<()> {
 async fn tailscale_funnel_url() -> anyhow::Result<String> {
     let out = Command::new("tailscale")
         .args(["status", "--json"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| anyhow::anyhow!("failed to run tailscale status: {}", e))?;
@@ -890,34 +923,28 @@ pub fn check_cloudflared() -> anyhow::Result<()> {
 /// Conservative: any error means "not available" and we fall through
 /// to Cloudflare.
 pub fn tailscale_available_sync() -> bool {
-    // Unlike the async path, this runs on the TUI render hot path, so
-    // we keep it cheap and quiet on the happy path. On failure, we log
-    // at debug! so `AGENT_OF_EMPIRES_DEBUG=1` surfaces exactly which
-    // step bounced.
-    let version = std::process::Command::new("tailscale")
+    let mut version_cmd = std::process::Command::new("tailscale");
+    version_cmd
         .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let version_ok = version.as_ref().map(|s| s.success()).unwrap_or(false);
+        .stdin(std::process::Stdio::null());
+    let version = crate::process::run_with_timeout(&mut version_cmd, TAILSCALE_SYNC_PROBE_TIMEOUT);
+    let version_ok = matches!(&version, Ok(Some(o)) if o.status.success());
     if !version_ok {
         debug!(
             error = ?version.as_ref().err(),
-            exit = ?version.as_ref().ok().and_then(|s| s.code()),
+            timed_out = matches!(&version, Ok(None)),
             "tailscale_available_sync: `tailscale --version` failed"
         );
         return false;
     }
-    let status = std::process::Command::new("tailscale")
-        .arg("status")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let status_ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
+    let mut status_cmd = std::process::Command::new("tailscale");
+    status_cmd.arg("status").stdin(std::process::Stdio::null());
+    let status = crate::process::run_with_timeout(&mut status_cmd, TAILSCALE_SYNC_PROBE_TIMEOUT);
+    let status_ok = matches!(&status, Ok(Some(o)) if o.status.success());
     if !status_ok {
         debug!(
             error = ?status.as_ref().err(),
-            exit = ?status.as_ref().ok().and_then(|s| s.code()),
+            timed_out = matches!(&status, Ok(None)),
             "tailscale_available_sync: `tailscale status` failed (likely not logged in)"
         );
     }
@@ -940,11 +967,12 @@ pub fn tailscale_funnel_cap_ready_sync() -> bool {
     // a query string, e.g. `?ports=443,8443,10000`. Match by prefix so
     // future port-list changes don't break the check.
     const FUNNEL_CAP_PREFIX: &str = "https://tailscale.com/cap/funnel-ports";
-    let out = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output();
-    let Ok(out) = out else {
-        debug!("tailscale_funnel_cap_ready_sync: spawn failed");
+    let mut cmd = std::process::Command::new("tailscale");
+    cmd.args(["status", "--json"])
+        .stdin(std::process::Stdio::null());
+    let out = crate::process::run_with_timeout(&mut cmd, TAILSCALE_SYNC_PROBE_TIMEOUT);
+    let Ok(Some(out)) = out else {
+        debug!("tailscale_funnel_cap_ready_sync: spawn failed or timed out");
         return false;
     };
     if !out.status.success() {

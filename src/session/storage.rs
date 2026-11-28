@@ -573,12 +573,19 @@ impl Storage {
             return Ok(Vec::new());
         }
 
-        // Two-phase parse: deserialise the outer array as opaque values
-        // first, then attempt `Instance` per row. A single unparseable row
-        // (forward-incompatible field, partial write, manual edit) degrades
-        // to "that one session is missing" instead of locking the user out
-        // of every session. Top-level corruption (not a valid JSON array)
-        // still propagates as `Err` so it is never silently masked.
+        // Fast path: deserialize the valid array directly without building an
+        // intermediate `Vec<serde_json::Value>` DOM tree on every status tick.
+        if let Ok(mut instances) = serde_json::from_str::<Vec<Instance>>(&content) {
+            for inst in &mut instances {
+                inst.set_file_watch(self.file_watch.clone());
+            }
+            return Ok(instances);
+        }
+
+        // Slow fallback for corrupt rows: deserialise the outer array as opaque
+        // values first, then attempt `Instance` per row so a single unparseable
+        // row degrades to "that one session is missing" instead of locking the
+        // user out of every session. Top-level corruption still propagates `Err`.
         let rows: Vec<serde_json::Value> = serde_json::from_str(&content)?;
         let mut instances = Vec::with_capacity(rows.len());
         let mut corrupt: Vec<serde_json::Value> = Vec::new();
@@ -673,6 +680,8 @@ impl Storage {
             let content = fs::read_to_string(&groups_path)?;
             if content.trim().is_empty() {
                 Vec::new()
+            } else if let Ok(groups) = serde_json::from_str::<Vec<Group>>(&content) {
+                groups
             } else {
                 let rows: Vec<serde_json::Value> = serde_json::from_str(&content)?;
                 let mut groups = Vec::with_capacity(rows.len());
@@ -2459,6 +2468,47 @@ mod tests {
             1,
             "no duplicate entry"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn load_fast_path_and_corrupt_row_fallback_preserve_valid_rows() -> Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+
+        let storage = Storage::new_unwatched("fast-path-test")?;
+        let good = Instance::new("good-session", "/tmp/good");
+        storage.update(|instances, groups| {
+            instances.push(good.clone());
+            groups.push(Group::new("work", "work"));
+            Ok(())
+        })?;
+
+        // Clean JSON uses the direct deserialization fast path.
+        let (loaded, groups) = storage.load_with_groups()?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "good-session");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].path, "work");
+
+        // Inject a corrupt row into sessions.json and groups.json to verify fallback quarantine.
+        let valid_inst_json = serde_json::to_string(&good)?;
+        std::fs::write(
+            &storage.sessions_path,
+            format!("[{valid_inst_json}, {{\"id\": 12345, \"title\": null}}]"),
+        )?;
+        let groups_path = storage.sessions_path.with_file_name("groups.json");
+        std::fs::write(
+            &groups_path,
+            r#"[{"name":"work","path":"work","expanded":true,"sort_order":0}, {"broken": true}]"#,
+        )?;
+
+        let (recovered_insts, recovered_groups) = storage.load_with_groups()?;
+        assert_eq!(recovered_insts.len(), 1);
+        assert_eq!(recovered_insts[0].title, "good-session");
+        assert_eq!(recovered_groups.len(), 1);
+        assert_eq!(recovered_groups[0].path, "work");
         Ok(())
     }
 }

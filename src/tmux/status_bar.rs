@@ -29,24 +29,6 @@ pub fn apply_status_bar(
     sandbox: Option<&SandboxDisplay>,
     theme: &Theme,
 ) -> Result<()> {
-    // Re-enable the status line explicitly: a web attach turns it off
-    // for that session (the dashboard renders its own chrome), and the
-    // TUI/CLI attach experience wants the themed bar + detach hint back.
-    set_session_option(session_name, "status", "on")?;
-
-    // Set the session title as a tmux user option
-    set_session_option(session_name, "@aoe_title", title)?;
-
-    // Set branch if provided (for worktree sessions)
-    if let Some(branch_name) = branch {
-        set_session_option(session_name, "@aoe_branch", branch_name)?;
-    }
-
-    // Set sandbox info if running in docker container
-    if let Some(sandbox_info) = sandbox {
-        set_session_option(session_name, "@aoe_sandbox", &sandbox_info.container_name)?;
-    }
-
     let accent = color_to_tmux(theme.accent);
     let fg = color_to_tmux(theme.text);
     let bg = color_to_tmux(theme.background);
@@ -62,37 +44,78 @@ pub fn apply_status_bar(
          #{{?#{{@aoe_sandbox}}, #[fg={sandbox_color}]\u{2b21} #{{@aoe_sandbox}}#[fg={fg}],}}\
           | %H:%M ",
     );
-
-    set_session_option(session_name, "status-right", &status_format)?;
-    set_session_option(session_name, "status-right-length", "80")?;
-
-    set_session_option(session_name, "status-style", &format!("bg={bg},fg={fg}"))?;
+    let status_style = format!("bg={bg},fg={fg}");
     let prefix = crate::tmux::utils::tmux_prefix_display();
-    set_session_option(
-        session_name,
-        "status-left",
-        &format!(
-            " #[fg={accent},bold]#S#[fg={fg},nobold] \u{2502} #[fg={hint}]{prefix} d#[fg={hint}] to detach ",
-        ),
-    )?;
-    set_session_option(session_name, "status-left-length", "50")?;
+    let status_left = format!(
+        " #[fg={accent},bold]#S#[fg={fg},nobold] \u{2502} #[fg={hint}]{prefix} d#[fg={hint}] to detach ",
+    );
 
+    // Chain all status-bar options into one tmux command instead of 8-10
+    // sequential forks. Re-enables `status on` explicitly: a web attach turns
+    // it off for that session, and TUI/CLI attach wants the themed bar back.
+    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(10);
+    pairs.push(("status", "on"));
+    pairs.push(("@aoe_title", title));
+    if let Some(branch_name) = branch {
+        pairs.push(("@aoe_branch", branch_name));
+    }
+    if let Some(sandbox_info) = sandbox {
+        pairs.push(("@aoe_sandbox", &sandbox_info.container_name));
+    }
+    pairs.push(("status-right", &status_format));
+    pairs.push(("status-right-length", "80"));
+    pairs.push(("status-style", &status_style));
+    pairs.push(("status-left", &status_left));
+    pairs.push(("status-left-length", "50"));
+
+    set_session_options_batch(session_name, &pairs)
+}
+
+/// Apply multiple session-scoped options in a single chained tmux invocation.
+fn set_session_options_batch(session_name: &str, options: &[(&str, &str)]) -> Result<()> {
+    if options.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(options.len() * 6);
+    for (idx, &(option, value)) in options.iter().enumerate() {
+        if idx > 0 {
+            args.push(";");
+        }
+        args.extend(["set-option", "-q", "-t", session_name, option, value]);
+    }
+    let output = crate::tmux::tmux_command().args(&args).output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::debug!(target: "tmux.status", "Failed to set tmux status options: {}", stderr);
+    }
+    Ok(())
+}
+
+/// Remove multiple session-scoped option overrides in a single chained tmux invocation.
+fn unset_session_options_batch(session_name: &str, options: &[&str]) -> Result<()> {
+    if options.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(options.len() * 7);
+    for (idx, &option) in options.iter().enumerate() {
+        if idx > 0 {
+            args.push(";");
+        }
+        args.extend(["set-option", "-q", "-u", "-t", session_name, option]);
+    }
+    let output = crate::tmux::tmux_command().args(&args).output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "tmux set-option -u batch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     Ok(())
 }
 
 /// Remove a session-scoped option override so the global value applies.
 fn set_session_option_unset(session_name: &str, option: &str) -> Result<()> {
-    let output = crate::tmux::tmux_command()
-        .args(["set-option", "-u", "-t", session_name, option])
-        .output()?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "tmux set-option -u {} failed: {}",
-            option,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    Ok(())
+    unset_session_options_batch(session_name, &[option])
 }
 
 fn set_session_option(session_name: &str, option: &str, value: &str) -> Result<()> {
@@ -154,16 +177,17 @@ pub fn apply_all_tmux_options(
         // session-scoped `status off`, and a previously enabled aoe bar leaves
         // its session-scoped visual overrides behind; unset them all so the
         // user's own global config governs again in real terminals.
-        for option in [
-            "status",
-            "status-left",
-            "status-left-length",
-            "status-right",
-            "status-right-length",
-            "status-style",
-        ] {
-            let _ = set_session_option_unset(session_name, option);
-        }
+        let _ = unset_session_options_batch(
+            session_name,
+            &[
+                "status",
+                "status-left",
+                "status-left-length",
+                "status-right",
+                "status-right-length",
+                "status-style",
+            ],
+        );
     }
 
     match resolve_tmux_setting(TmuxSetting::Mouse, &config) {
@@ -194,29 +218,49 @@ pub struct SessionInfo {
 /// Get session info for the current tmux session (used by `aoe tmux-status` command).
 /// Returns structured session info for use in user's custom tmux status bar.
 pub fn get_session_info_for_current() -> Option<SessionInfo> {
-    let session_name = crate::tmux::get_current_session_name()?;
-
-    // Check if this is an aoe session
-    if !session_name.starts_with(crate::tmux::SESSION_PREFIX) {
+    // Query session name and all three user options in one `display-message`
+    // fork instead of 4 sequential tmux subprocesses.
+    let output = crate::tmux::tmux_command()
+        .args([
+            "display-message",
+            "-p",
+            "#{session_name}|#{@aoe_title}|#{@aoe_branch}|#{@aoe_sandbox}",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
         return None;
     }
+    parse_current_session_info(&String::from_utf8_lossy(&output.stdout))
+}
 
-    // Try to get the aoe title from tmux user option
-    let title = get_session_option(&session_name, "@aoe_title").unwrap_or_else(|| {
-        // Fallback: extract title from session name
-        // Session names are: aoe_<title>_<id>
+fn parse_current_session_info(raw: &str) -> Option<SessionInfo> {
+    let line = raw.trim_end_matches(['\r', '\n']);
+    let mut parts = line.splitn(4, '|');
+    let session_name = parts.next()?.trim();
+    if session_name.is_empty() || !session_name.starts_with(crate::tmux::SESSION_PREFIX) {
+        return None;
+    }
+    let raw_title = parts.next().map(str::trim).unwrap_or("");
+    let raw_branch = parts.next().map(str::trim).unwrap_or("");
+    let raw_sandbox = parts.next().map(str::trim).unwrap_or("");
+
+    let title = if !raw_title.is_empty() {
+        raw_title.to_string()
+    } else {
+        // Fallback: extract title from session name (`aoe_<title>_<id>`)
         let name_without_prefix = session_name
             .strip_prefix(crate::tmux::SESSION_PREFIX)
-            .unwrap_or(&session_name);
+            .unwrap_or(session_name);
         if let Some(last_underscore) = name_without_prefix.rfind('_') {
             name_without_prefix[..last_underscore].to_string()
         } else {
             name_without_prefix.to_string()
         }
-    });
+    };
 
-    let branch = get_session_option(&session_name, "@aoe_branch");
-    let sandbox = get_session_option(&session_name, "@aoe_sandbox");
+    let branch = (!raw_branch.is_empty()).then(|| raw_branch.to_string());
+    let sandbox = (!raw_sandbox.is_empty()).then(|| raw_sandbox.to_string());
 
     Some(SessionInfo {
         title,
@@ -246,22 +290,6 @@ pub fn get_status_for_current_session() -> Option<String> {
     Some(result)
 }
 
-/// Get a tmux option value for a session.
-fn get_session_option(session_name: &str, option: &str) -> Option<String> {
-    let output = crate::tmux::tmux_command()
-        .args(["show-options", "-t", session_name, "-v", option])
-        .output()
-        .ok()?;
-
-    if output.status.success() {
-        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !value.is_empty() {
-            return Some(value);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +301,26 @@ mod tests {
         // so get_status_for_current_session should also return None
         // This test just verifies the function doesn't panic
         let _ = get_status_for_current_session();
+    }
+
+    #[test]
+    fn test_parse_current_session_info_single_query() {
+        let name = format!("{}demo_12345678", crate::tmux::SESSION_PREFIX);
+        let parsed = parse_current_session_info(&format!("{name}|My Title|feat/x|ctr-1\n"))
+            .expect("aoe session should parse");
+        assert_eq!(parsed.title, "My Title");
+        assert_eq!(parsed.branch.as_deref(), Some("feat/x"));
+        assert_eq!(parsed.sandbox.as_deref(), Some("ctr-1"));
+
+        // Empty @aoe_title falls back to session-name title extraction; empty optionals are None.
+        let fallback = parse_current_session_info(&format!("{name}|||\n"))
+            .expect("fallback title should parse");
+        assert_eq!(fallback.title, "demo");
+        assert!(fallback.branch.is_none());
+        assert!(fallback.sandbox.is_none());
+
+        // Non-aoe sessions are ignored.
+        assert!(parse_current_session_info("other_session|T|B|S\n").is_none());
     }
 
     #[test]

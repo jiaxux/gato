@@ -121,9 +121,20 @@ pub fn install_from_config(profile: &str, config: &crate::session::Config) {
     // instead of silently missing.
     let profile = crate::session::config::effective_profile(profile);
 
-    // Held in its own scope: `install_from_config` is the only place that
-    // writes both registries, and taking them one at a time keeps it that way.
-    {
+    // Fast path: when `config` declares no aliases and this profile currently
+    // has none installed, skip taking the write lock altogether.
+    let has_new_aliases = config
+        .session
+        .agent_detect_as
+        .iter()
+        .any(|(agent, target)| !agent.is_empty() && !target.is_empty());
+    let needs_alias_write = has_new_aliases
+        || aliases()
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .any(|(p, _)| p == &profile);
+    if needs_alias_write {
         let mut map = aliases().write().unwrap_or_else(|p| p.into_inner());
         map.retain(|(p, _), _| p != &profile);
         for (agent, target) in &config.session.agent_detect_as {
@@ -135,6 +146,20 @@ pub fn install_from_config(profile: &str, config: &crate::session::Config) {
             }
             map.insert((profile.clone(), agent.clone()), target.clone());
         }
+    }
+
+    let has_new_rules = config
+        .agents
+        .values()
+        .any(|runtime| !runtime.status_rules.is_empty());
+    let needs_rules_write = has_new_rules
+        || registry()
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .any(|(p, _)| p == &profile);
+    if !needs_rules_write {
+        return;
     }
 
     let mut map = registry().write().unwrap_or_else(|p| p.into_inner());

@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    MouseButton, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use futures_util::StreamExt;
 use ratatui::prelude::*;
@@ -401,6 +402,101 @@ fn paste_burst_probe_needed(
 /// `preview_wake` delivers the reflowed capture sooner.
 const POST_SETTLE_WAKE_DELAY: Duration = Duration::from_millis(25);
 
+/// Maximum number of consecutive queued `MouseEventKind::Moved` or `Drag`
+/// events collapsed into the latest pointer position in one loop turn.
+const MAX_MOUSE_COALESCE: usize = 64;
+
+/// Maximum number of consecutive queued `ScrollUp`/`ScrollDown` notches
+/// applied before issuing a single `draw()` frame for the burst.
+const MAX_SCROLL_BURST: usize = 32;
+
+/// Non-blocking poll for one already-queued event from `stream`, using the
+/// current task waker (`tokio::select! { biased; ... }`) so `EventStream`
+/// never loses wakeups. Returns `None` when no event is immediately ready.
+async fn poll_immediate_event<S>(stream: &mut S) -> Option<Option<std::io::Result<Event>>>
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    tokio::select! {
+        biased;
+        ev = stream.next() => Some(ev),
+        _ = std::future::ready(()) => None,
+    }
+}
+
+/// Collapse a queued burst of consecutive `MouseEventKind::Moved` or matching
+/// `MouseEventKind::Drag(btn)` events down to the single latest cursor
+/// coordinate. The first non-matching immediately-ready event (e.g. a click,
+/// key, resize, or stream error/EOF) is preserved in `pending` so no click or
+/// key is ever dropped.
+async fn coalesce_motion_or_drag<S>(
+    first: MouseEvent,
+    stream: &mut S,
+    pending: &mut Option<Option<std::io::Result<Event>>>,
+) -> MouseEvent
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    let mut latest = first;
+    for _ in 0..MAX_MOUSE_COALESCE {
+        let Some(next) = poll_immediate_event(stream).await else {
+            break;
+        };
+        match next {
+            Some(Ok(Event::Mouse(ev)))
+                if matches!(
+                    (latest.kind, ev.kind),
+                    (MouseEventKind::Moved, MouseEventKind::Moved)
+                ) || (matches!(latest.kind, MouseEventKind::Drag(_))
+                    && ev.kind == latest.kind
+                    && ev.modifiers == latest.modifiers) =>
+            {
+                latest = ev;
+            }
+            other => {
+                *pending = Some(other);
+                break;
+            }
+        }
+    }
+    latest
+}
+
+/// Collect a queued burst of consecutive `ScrollUp`/`ScrollDown` events so
+/// every trackpad notch is applied in order before a single `draw()` runs.
+/// Any non-scroll event stops the burst immediately and is stored in `pending`
+/// so clicks, keys, moves, and resizes are never dropped or reordered.
+async fn collect_scroll_burst<S>(
+    first: MouseEvent,
+    stream: &mut S,
+    pending: &mut Option<Option<std::io::Result<Event>>>,
+) -> Vec<MouseEvent>
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    let mut batch = vec![first];
+    while batch.len() < MAX_SCROLL_BURST {
+        let Some(next) = poll_immediate_event(stream).await else {
+            break;
+        };
+        match next {
+            Some(Ok(Event::Mouse(ev)))
+                if matches!(
+                    ev.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) =>
+            {
+                batch.push(ev);
+            }
+            other => {
+                *pending = Some(other);
+                break;
+            }
+        }
+    }
+    batch
+}
+
 /// Whether an active 60fps animation is due for a catch-up frame before
 /// re-entering `tokio::select!`. Prevents continuous mouse-move/key streams
 /// (which `continue` past the tick block) from starving slide-out/glide frames.
@@ -434,6 +530,13 @@ fn select_refresh_ticker(is_animating: bool, is_preview_dragging: bool) -> Refre
     } else {
         RefreshTicker::Maintenance
     }
+}
+
+/// Returns `Some(next)` when the active periodic ticker changed so the event
+/// loop resets the newly-selected interval instead of firing an overdue 0ms
+/// tick immediately on transition.
+fn refresh_ticker_transition(prev: RefreshTicker, next: RefreshTicker) -> Option<RefreshTicker> {
+    (prev != next).then_some(next)
 }
 
 /// Whether the live-send refresh cooldown should suppress a low-priority
@@ -1020,15 +1123,29 @@ impl App {
         //   - 33ms (~30fps) during an in-progress preview drag autoscroll
         //     (avoids tearing on terminals without sync-update like Terminal.app),
         //   - 120ms baseline maintenance everywhere else.
-        let mut animation_interval = tokio::time::interval(ANIMATION_REFRESH_INTERVAL);
+        let tokio_now = tokio::time::Instant::now();
+        let mut animation_interval = tokio::time::interval_at(
+            tokio_now + ANIMATION_REFRESH_INTERVAL,
+            ANIMATION_REFRESH_INTERVAL,
+        );
         animation_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut was_animating = false;
+        let mut last_refresh_ticker = RefreshTicker::Maintenance;
         let mut last_animation_frame_at: Option<std::time::Instant> = None;
         let mut post_settle_wake_at: Option<std::time::Instant> = None;
-        let mut fast_refresh_interval = tokio::time::interval(PREVIEW_DRAG_REFRESH_INTERVAL);
+        let mut fast_refresh_interval = tokio::time::interval_at(
+            tokio_now + PREVIEW_DRAG_REFRESH_INTERVAL,
+            PREVIEW_DRAG_REFRESH_INTERVAL,
+        );
         fast_refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut maintenance_interval = tokio::time::interval(MAINTENANCE_REFRESH_INTERVAL);
+        let mut maintenance_interval = tokio::time::interval_at(
+            tokio_now + MAINTENANCE_REFRESH_INTERVAL,
+            MAINTENANCE_REFRESH_INTERVAL,
+        );
         maintenance_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Lookahead slot populated when coalescing a queued burst of mouse
+        // motion/drag/scroll events encounters a different event (e.g. a click
+        // or keypress) so no event is ever dropped or reordered.
+        let mut pending_event: Option<Option<std::io::Result<Event>>> = None;
         // After any keystroke routed to live-send, schedule one extra
         // refresh ~15ms later (roughly input dispatch plus agent-echo time) so
         // the resulting capture catches the echo deterministically. Cleared
@@ -1104,13 +1221,16 @@ impl App {
         let mut last_telemetry_snapshot = std::time::Instant::now();
 
         loop {
-            // Force full redraw if needed (e.g., after returning from tmux).
-            // with_raw_mode_disabled drops and recreates the EventStream, so
-            // there are no stale events to drain.
+            // Force full clear + redraw immediately if requested (e.g. after
+            // returning from tmux attach, editor shell-out, or a theme switch).
+            // Drawing right after `clear_terminal` guarantees the viewport is
+            // never left blank waiting for a future tick or input event.
             if self.needs_redraw {
                 crate::tui::clear_terminal(terminal)?;
                 self.icon_renderer.invalidate();
                 self.needs_redraw = false;
+                self.draw(terminal)?;
+                last_refresh_at = Some(std::time::Instant::now());
             }
 
             // Keep 60fps animations advancing even under continuous mouse-move
@@ -1141,6 +1261,8 @@ impl App {
                         last_refresh_at = None;
                         post_settle_wake_at = Some(now + POST_SETTLE_WAKE_DELAY);
                     }
+                } else {
+                    last_animation_frame_at = None;
                 }
             }
 
@@ -1174,17 +1296,30 @@ impl App {
                 self.home.is_media_animating() || self.home.is_sidebar_sliding(),
                 self.home.is_preview_select_dragging(),
             );
-            let animation_active = refresh_ticker == RefreshTicker::Animation;
-            if animation_active && !was_animating {
-                // Reset on idle -> animating transition so an overdue interval
-                // does not fire a redundant 0ms frame right after the event
-                // handler already painted frame 0.
-                animation_interval.reset();
-                last_animation_frame_at = Some(std::time::Instant::now());
-            } else if !animation_active {
-                last_animation_frame_at = None;
+            if let Some(next_ticker) =
+                refresh_ticker_transition(last_refresh_ticker, refresh_ticker)
+            {
+                // Reset the newly-selected interval on mode transitions so an
+                // overdue timer never fires a redundant 0ms tick immediately
+                // after a drag-start, animation frame 0, or animation settle.
+                match next_ticker {
+                    RefreshTicker::Animation => {
+                        animation_interval.reset();
+                        last_animation_frame_at = Some(std::time::Instant::now());
+                    }
+                    RefreshTicker::PreviewDrag => {
+                        fast_refresh_interval.reset();
+                        last_animation_frame_at = None;
+                    }
+                    RefreshTicker::Maintenance => {
+                        maintenance_interval.reset();
+                        last_animation_frame_at = None;
+                    }
+                }
+                last_refresh_ticker = next_ticker;
             }
-            was_animating = animation_active;
+            let was_animating = last_refresh_ticker == RefreshTicker::Animation;
+            let animation_active = refresh_ticker == RefreshTicker::Animation;
             let preview_drag_active = refresh_ticker == RefreshTicker::PreviewDrag;
             let maintenance_active = refresh_ticker == RefreshTicker::Maintenance;
 
@@ -1192,7 +1327,17 @@ impl App {
             // This ensures signal futures actually get scheduled (fixing #608
             // defect 1), and that EOF from a dead tty is detected (defect 2).
             tokio::select! {
-                event = self.event_stream.as_mut().expect("event_stream missing").next() => {
+                event = async {
+                    if let Some(ev) = pending_event.take() {
+                        ev
+                    } else {
+                        self.event_stream
+                            .as_mut()
+                            .expect("event_stream missing")
+                            .next()
+                            .await
+                    }
+                } => {
                     match event {
                         Some(Ok(Event::Key(key))) => {
                             // Only act on key-down / auto-repeat. Terminals that
@@ -1465,7 +1610,102 @@ impl App {
                             }
                             continue;
                         }
-                        Some(Ok(Event::Mouse(mouse))) => {
+                        Some(Ok(Event::Mouse(mut mouse))) => {
+                            // Batch consecutive queued wheel bursts so trackpad
+                            // momentum scrolling applies every notch cleanly
+                            // and paints once instead of once per notch.
+                            if matches!(
+                                mouse.kind,
+                                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                            ) {
+                                refresh_tui_activity(&mut last_tui_activity_write);
+                                let scroll_batch = collect_scroll_burst(
+                                    mouse,
+                                    self.event_stream.as_mut().expect("event_stream missing"),
+                                    &mut pending_event,
+                                )
+                                .await;
+                                let mut media_handled = false;
+                                let mut any_redraw = false;
+                                for ev in scroll_batch {
+                                    if self.home.handle_media_preview_mouse(ev) {
+                                        media_handled = true;
+                                        any_redraw = true;
+                                        continue;
+                                    }
+                                    #[cfg(feature = "serve")]
+                                    {
+                                        let in_pane = self.home.structured_preview.is_some()
+                                            && self.home.preview_pane_area.contains(
+                                                ratatui::layout::Position::from((
+                                                    ev.column, ev.row,
+                                                )),
+                                            );
+                                        if in_pane {
+                                            if let Some(view) = self.home.structured_preview.as_mut()
+                                            {
+                                                let _ = view.handle_event(Event::Mouse(ev)).await;
+                                            }
+                                            any_redraw = true;
+                                            continue;
+                                        }
+                                    }
+                                    let hit_list = self.home.hit_list(ev.column, ev.row);
+                                    let hit_preview = self.home.hit_preview(ev.column, ev.row);
+                                    let hit_diff = self.home.is_diff_open()
+                                        && self.home.hit_diff(ev.column, ev.row);
+                                    let hit_scroll_target = hit_diff
+                                        || hit_list
+                                        || hit_preview
+                                        || self.home.is_settings_open();
+                                    if !hit_scroll_target {
+                                        continue;
+                                    }
+                                    let preview_was_frozen = self.home.preview_is_frozen();
+                                    let handled = match ev.kind {
+                                        MouseEventKind::ScrollUp => {
+                                            self.home.handle_scroll_up(ev.column, ev.row)
+                                        }
+                                        MouseEventKind::ScrollDown => {
+                                            self.home.handle_scroll_down(ev.column, ev.row)
+                                        }
+                                        _ => false,
+                                    };
+                                    let skip_stale_scroll_draw = skip_immediate_live_scroll_draw(
+                                        self.home.live_send.is_some(),
+                                        hit_preview,
+                                        preview_was_frozen,
+                                        self.home.preview_is_frozen(),
+                                    );
+                                    if handled && !skip_stale_scroll_draw {
+                                        any_redraw = true;
+                                    }
+                                }
+                                if media_handled {
+                                    self.sync_mouse_capture(terminal)?;
+                                }
+                                if any_redraw && !self.needs_redraw {
+                                    self.draw(terminal)?;
+                                }
+                                continue;
+                            }
+
+                            // Collapse queued motion/drag bursts to the latest
+                            // pointer position so sweeping rapidly across panes
+                            // or dragging dividers never builds a render backlog
+                            // or leaves hover highlights lagging behind.
+                            if matches!(
+                                mouse.kind,
+                                MouseEventKind::Moved | MouseEventKind::Drag(_)
+                            ) {
+                                mouse = coalesce_motion_or_drag(
+                                    mouse,
+                                    self.event_stream.as_mut().expect("event_stream missing"),
+                                    &mut pending_event,
+                                )
+                                .await;
+                            }
+
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 refresh_tui_activity(&mut last_tui_activity_write);
                             }
@@ -1618,23 +1858,20 @@ impl App {
                                 mouse.column,
                                 mouse.row,
                             ) {
-                                if !self.needs_redraw {
+                                // Forwarded drags only send hex bytes to the
+                                // remote pane asynchronously without mutating
+                                // any local UI cells; wait for `preview_wake`
+                                // instead of repainting a stale snapshot.
+                                if !self.needs_redraw
+                                    && !matches!(mouse.kind, MouseEventKind::Drag(_))
+                                {
                                     self.draw(terminal)?;
                                 }
                                 continue;
                             }
                             let hit_list = self.home.hit_list(mouse.column, mouse.row);
-                            let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
                             let hit_diff = self.home.is_diff_open()
                                 && self.home.hit_diff(mouse.column, mouse.row);
-                            // Settings is a full-screen takeover: the whole
-                            // screen is a scroll target because its fields
-                            // panel is the only scrollable surface and the
-                            // list/preview rects it covers are stale.
-                            let hit_scroll_target = hit_diff
-                                || hit_list
-                                || hit_preview
-                                || self.home.is_settings_open();
                             // Left-click is handled outside the unified
                             // match because it returns an `Option<Action>`
                             // (a double-click activates the session and
@@ -1681,7 +1918,9 @@ impl App {
                                         self.set_theme(&name);
                                     }
                                     self.sync_mouse_capture(terminal)?;
-                                    self.draw(terminal)?;
+                                    if !self.needs_redraw {
+                                        self.draw(terminal)?;
+                                    }
                                     None
                                 } else if self
                                     .home
@@ -1717,8 +1956,10 @@ impl App {
                                     // selection if it started a PreviewSelect;
                                     // a fresh ListDivider drag is unrelated to
                                     // the highlight and should drop it.
-                                    if !self.home.is_preview_select_dragging() {
-                                        let _ = self.home.clear_preview_selection();
+                                    if !self.home.is_preview_select_dragging()
+                                        && self.home.clear_preview_selection()
+                                    {
+                                        self.draw(terminal)?;
                                     }
                                     None
                                 } else if hit_list {
@@ -1747,26 +1988,15 @@ impl App {
                                     self.draw(terminal)?;
                                     None
                                 } else {
-                                    let _ = self.home.clear_preview_selection();
+                                    if self.home.clear_preview_selection() {
+                                        self.draw(terminal)?;
+                                    }
                                     None
                                 }
                             } else {
                                 None
                             };
-                            // A forwarded live-pane wheel event changes the
-                            // agent asynchronously. Remember whether aoe's
-                            // own preview was frozen so we can distinguish it
-                            // from local scrollback/selection transitions
-                            // below and avoid repainting a stale frame for
-                            // every trackpad notch.
-                            let preview_was_frozen = self.home.preview_is_frozen();
                             let handled = match mouse.kind {
-                                MouseEventKind::ScrollUp if hit_scroll_target => {
-                                    self.home.handle_scroll_up(mouse.column, mouse.row)
-                                }
-                                MouseEventKind::ScrollDown if hit_scroll_target => {
-                                    self.home.handle_scroll_down(mouse.column, mouse.row)
-                                }
                                 // Drag(Left) without a matching drag_state
                                 // is a no-op inside the handler; we don't
                                 // need a separate guard here.
@@ -1823,18 +2053,7 @@ impl App {
                                 }
                                 _ => false,
                             };
-                            let scroll_event = matches!(
-                                mouse.kind,
-                                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                            );
-                            let skip_stale_scroll_draw = scroll_event
-                                && skip_immediate_live_scroll_draw(
-                                    self.home.live_send.is_some(),
-                                    hit_preview,
-                                    preview_was_frozen,
-                                    self.home.preview_is_frozen(),
-                                );
-                            if handled && !skip_stale_scroll_draw {
+                            if handled {
                                 self.draw(terminal)?;
                             }
                             // After the draw that paints a freshly-finalized
@@ -1923,8 +2142,9 @@ impl App {
                             // Redraw now so viewport-driven layout
                             // (responsive::dialog_width, STACKED_BREAKPOINT,
                             // etc.) re-evaluates; ratatui's draw() autoresizes
-                            // internally before rendering.
-                            self.icon_renderer.invalidate();
+                            // internally before rendering. Reposition Kitty
+                            // placements without re-uploading cached PNG data.
+                            self.icon_renderer.invalidate_placements();
                             self.draw(terminal)?;
                             continue;
                         }
@@ -2461,6 +2681,15 @@ impl App {
             }
 
             if refresh_needed {
+                // If periodic work (e.g. update banner change or config watcher
+                // theme switch) requested a full clear, perform it once right
+                // before this draw instead of painting now and clearing to a
+                // blank screen at the top of the next iteration.
+                if self.needs_redraw {
+                    crate::tui::clear_terminal(terminal)?;
+                    self.icon_renderer.invalidate();
+                    self.needs_redraw = false;
+                }
                 // Always do a full draw in live-send. The
                 // `draw_preview_only` snapshot-painting fast path was
                 // landed in #1495 to cheapen `%output` wakes, but
@@ -5595,5 +5824,125 @@ mod tests {
             Some(t0),
             t0 + ANIMATION_REFRESH_INTERVAL
         ));
+    }
+
+    #[test]
+    fn refresh_ticker_transition_resets_only_on_mode_change() {
+        assert_eq!(
+            refresh_ticker_transition(RefreshTicker::Maintenance, RefreshTicker::Maintenance),
+            None
+        );
+        assert_eq!(
+            refresh_ticker_transition(RefreshTicker::Maintenance, RefreshTicker::Animation),
+            Some(RefreshTicker::Animation)
+        );
+        assert_eq!(
+            refresh_ticker_transition(RefreshTicker::Animation, RefreshTicker::Maintenance),
+            Some(RefreshTicker::Maintenance)
+        );
+        assert_eq!(
+            refresh_ticker_transition(RefreshTicker::Maintenance, RefreshTicker::PreviewDrag),
+            Some(RefreshTicker::PreviewDrag)
+        );
+    }
+
+    fn mouse_ev(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[tokio::test]
+    async fn coalesce_motion_collapses_moved_storm_without_dropping_click_or_key() {
+        let mut stream = futures_util::stream::iter(vec![
+            Ok(mouse_ev(MouseEventKind::Moved, 5, 2)),
+            Ok(mouse_ev(MouseEventKind::Moved, 5, 4)),
+            Ok(mouse_ev(MouseEventKind::Moved, 5, 6)),
+            Ok(mouse_ev(MouseEventKind::Down(MouseButton::Left), 5, 6)),
+            Ok(Event::Key(key(KeyCode::Char('q'), KeyModifiers::NONE))),
+        ]);
+        let mut pending = None;
+        let first = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 5,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        let coalesced = coalesce_motion_or_drag(first, &mut stream, &mut pending).await;
+        assert_eq!((coalesced.column, coalesced.row), (5, 6));
+        assert_eq!(coalesced.kind, MouseEventKind::Moved);
+
+        // The following left-click was NOT dropped; it landed in `pending`.
+        match pending.take() {
+            Some(Some(Ok(Event::Mouse(click)))) => {
+                assert_eq!(click.kind, MouseEventKind::Down(MouseButton::Left));
+                assert_eq!((click.column, click.row), (5, 6));
+            }
+            other => panic!("expected deferred click in pending, got {other:?}"),
+        }
+
+        // And the subsequent key remains intact on the stream.
+        match stream.next().await {
+            Some(Ok(Event::Key(k))) => assert_eq!(k.code, KeyCode::Char('q')),
+            other => panic!("expected subsequent key on stream, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesce_drag_collapses_same_button_and_preserves_release() {
+        let mut stream = futures_util::stream::iter(vec![
+            Ok(mouse_ev(MouseEventKind::Drag(MouseButton::Left), 10, 3)),
+            Ok(mouse_ev(MouseEventKind::Drag(MouseButton::Left), 12, 4)),
+            Ok(mouse_ev(MouseEventKind::Up(MouseButton::Left), 12, 4)),
+        ]);
+        let mut pending = None;
+        let first = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 8,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        let coalesced = coalesce_motion_or_drag(first, &mut stream, &mut pending).await;
+        assert_eq!(coalesced.kind, MouseEventKind::Drag(MouseButton::Left));
+        assert_eq!((coalesced.column, coalesced.row), (12, 4));
+        match pending.take() {
+            Some(Some(Ok(Event::Mouse(up)))) => {
+                assert_eq!(up.kind, MouseEventKind::Up(MouseButton::Left));
+            }
+            other => panic!("expected preserved Up(Left), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_scroll_burst_batches_wheel_notches_and_preserves_trailing_click() {
+        let mut stream = futures_util::stream::iter(vec![
+            Ok(mouse_ev(MouseEventKind::ScrollDown, 10, 5)),
+            Ok(mouse_ev(MouseEventKind::ScrollDown, 10, 5)),
+            Ok(mouse_ev(MouseEventKind::ScrollUp, 10, 5)),
+            Ok(mouse_ev(MouseEventKind::Down(MouseButton::Left), 10, 5)),
+        ]);
+        let mut pending = None;
+        let first = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        let batch = collect_scroll_burst(first, &mut stream, &mut pending).await;
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0].kind, MouseEventKind::ScrollDown);
+        assert_eq!(batch[3].kind, MouseEventKind::ScrollUp);
+        match pending.take() {
+            Some(Some(Ok(Event::Mouse(click)))) => {
+                assert_eq!(click.kind, MouseEventKind::Down(MouseButton::Left));
+            }
+            other => panic!("expected preserved click after scroll burst, got {other:?}"),
+        }
     }
 }

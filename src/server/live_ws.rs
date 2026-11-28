@@ -477,19 +477,29 @@ async fn handle_live_ws(
     // dispatched input (echo latency) and after cadence/window changes.
     let nudge = Arc::new(tokio::sync::Notify::new());
 
+    // Offload config read and blocking `Osc52Channel::acquire` (tmux forks +
+    // up to 500ms connect poll) off the tokio worker thread.
     #[cfg(unix)]
-    let config = crate::session::config::Config::load_or_warn();
-    #[cfg(unix)]
-    let clipboard_forward = clipboard_forward_enabled(config.tmux.clipboard, read_only);
-    // Web terminal frames are always tmux's rendered cells. A raw observer
-    // preserves OSC 52 events without building a VT grid or seed alongside
-    // that authoritative capture.
-    #[cfg(unix)]
-    let osc52 = if clipboard_forward {
-        crate::tmux::vt::Osc52Channel::acquire(&tmux_name)
-    } else {
-        None
+    let (clipboard_forward, osc52) = {
+        let name = tmux_name.clone();
+        tokio::task::spawn_blocking(move || {
+            let config = crate::session::config::Config::load_or_warn();
+            let enabled = clipboard_forward_enabled(config.tmux.clipboard, read_only);
+            let channel = if enabled {
+                crate::tmux::vt::Osc52Channel::acquire(&name)
+            } else {
+                None
+            };
+            (enabled, channel)
+        })
+        .await
+        .unwrap_or((false, None))
     };
+    // Retain a handle until after `capture_task` terminates so the final
+    // `Osc52Channel::drop` (tmux pipe-pane + reader join + lock release) runs
+    // inside `spawn_blocking` rather than on a tokio async worker thread.
+    #[cfg(unix)]
+    let osc52_cleanup = osc52.clone();
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
@@ -708,7 +718,13 @@ async fn handle_live_ws(
                     }
                     #[cfg(unix)]
                     if let Some(source) = capture_osc52.as_ref() {
-                        source.refresh_owner_heartbeat();
+                        if source.needs_owner_heartbeat() {
+                            let src = Arc::clone(source);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                src.refresh_owner_heartbeat();
+                            })
+                            .await;
+                        }
                         let clipboard = source.clipboard_after(&mut osc52_seen);
                         if clipboard_forward && capture_settings.is_owner.load(Ordering::Relaxed) {
                             if let Some(text) = clipboard {
@@ -1003,18 +1019,19 @@ async fn handle_live_ws(
     }
 
     capture_task.abort();
+    let _ = capture_task.await;
     drop(out_tx);
     let _ = send_task.await;
 
-    // Release the size-owner lock if we held it. `release_size_owner` is a
-    // no-op for a non-owner, and restores `window-size latest` once the lock
-    // is vacant so a later full-size attach isn't pinned at phone dimensions.
-    // With another live viewer still connected, the lock stays held by
-    // whoever owns it; this disconnect doesn't disturb the survivor.
+    // Release the size-owner lock if we held it, and drop the final
+    // `Osc52Channel` handle off the async runtime so its blocking tmux/join
+    // teardown never stalls a tokio worker thread.
     {
         let name = tmux_name.clone();
         let who = owner_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            drop(osc52_cleanup);
             crate::tmux::Session::from_name(&name).release_size_owner(&who);
         })
         .await;

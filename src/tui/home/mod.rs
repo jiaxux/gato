@@ -1164,6 +1164,15 @@ pub struct HomeView {
     /// index, populated during `render_list` so 2-line session cards and 1-line
     /// group headers share exact hit-testing for click, hover, and right-click.
     pub(super) list_row_to_item: Vec<Option<usize>>,
+    /// First item index displayed at the top of the scrolling workspace list.
+    /// Kept sticky across renders so clicking an already-visible 2-line card
+    /// never shifts the list out from under the mouse pointer; only scrolls
+    /// when `cursor` leaves the visible viewport or the user wheel-scrolls.
+    pub(super) list_scroll_offset: usize,
+    /// True after a viewport-only mouse-wheel scroll over the sidebar (e.g.
+    /// browsing sessions while live-send owns the active target) until the
+    /// next cursor movement or click re-attaches scrolling to `cursor`.
+    pub(super) list_scroll_detached: bool,
     /// Inner content rect of the pinned bottom "shelf" that holds the
     /// synthetic Trash / Archived sections, rendered below the scrolling list
     /// and its divider. Zeroed on frames with no shelf (nothing trashed or
@@ -1171,6 +1180,12 @@ pub struct HomeView {
     /// resolve a click to a shelf row that isn't drawn. Clicks inside it map
     /// to the `flat_items` shelf suffix; see `resolve_row_to_index`.
     pub(super) shelf_inner_area: Rect,
+    /// First item index displayed at the top of the pinned bottom shelf,
+    /// kept sticky across renders like `list_scroll_offset`.
+    pub(super) shelf_scroll_offset: usize,
+    /// Per-visual-row mapping from `row - shelf_inner_area.y` to absolute
+    /// `flat_items` index, matching `list_row_to_item` for the pinned shelf.
+    pub(super) shelf_row_to_item: Vec<Option<usize>>,
     /// Clickable rect of the collapse button drawn on the list block's
     /// top-right border (expanded side-by-side/stacked view). Zeroed on
     /// frames where the button isn't drawn (e.g. while collapsed) so a
@@ -1202,6 +1217,13 @@ pub struct HomeView {
     /// `DOUBLE_CLICK_THRESHOLD` on the same row, which then activates the
     /// session (same as pressing Enter on the selected row).
     pub(super) last_click: Option<(std::time::Instant, u16, u16)>,
+    /// Stable identity (`session_id` or group `path`) of the item clicked in
+    /// `last_click`, so a second click after the list changes cannot falsely
+    /// double-click a different item that slid into the same row.
+    pub(super) last_click_target: Option<String>,
+    /// Cached result of `help_live_on_enter()` so rendering the `?` help
+    /// overlay never calls `resolve_config` / disk I/O on every frame.
+    pub(super) help_live_on_enter_cached: Option<bool>,
 
     /// Same as `last_click`, but for left-presses on the preview pane. Kept
     /// separate so preview and sidebar double-click detection don't cross-talk.
@@ -2708,9 +2730,15 @@ impl HomeView {
             list_area: Rect::default(),
             list_inner_area: Rect::default(),
             list_row_to_item: Vec::new(),
+            list_scroll_offset: 0,
+            list_scroll_detached: false,
             shelf_inner_area: Rect::default(),
+            shelf_scroll_offset: 0,
+            shelf_row_to_item: Vec::new(),
             mouse_pos: None,
             last_click: None,
+            last_click_target: None,
+            help_live_on_enter_cached: None,
             last_preview_click: None,
             unread_dwell: None,
             manual_unread_hold: None,
@@ -5666,6 +5694,7 @@ impl HomeView {
             self.list_width
         };
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.mouse_pos = None;
         if avail == 0 || avail >= crate::tui::responsive::STACKED_BREAKPOINT {
             self.sidebar_anim = Some(SidebarAnimation {
                 started_at: Instant::now(),
@@ -10395,6 +10424,7 @@ impl HomeView {
             if let Item::Session { id, .. } = item {
                 if id == session_id {
                     self.cursor = idx;
+                    self.list_scroll_detached = false;
                     self.update_selected();
                     return;
                 }
@@ -10422,12 +10452,14 @@ impl HomeView {
                     continue;
                 }
                 self.cursor = idx;
+                self.list_scroll_detached = false;
                 self.update_selected();
                 return;
             }
         }
         if let Some(idx) = fallback {
             self.cursor = idx;
+            self.list_scroll_detached = false;
             self.update_selected();
         }
     }
@@ -10777,6 +10809,7 @@ impl HomeView {
             .position(|item| matches!(item, Item::Session { id, .. } if id == session_id))
         {
             self.cursor = pos;
+            self.list_scroll_detached = false;
         }
     }
 
@@ -10857,6 +10890,11 @@ impl HomeView {
             worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
         }
         self.profile_default_attach_mode = config.session.default_attach_mode;
+        self.help_live_on_enter_cached = if self.show_help {
+            self.help_live_on_enter()
+        } else {
+            None
+        };
         self.idle_decay_window =
             crate::tui::styles::idle_decay_window(config.theme.idle_decay_minutes);
         crate::session::set_unread_enabled(config.session.unread_indicator);

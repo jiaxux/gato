@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -873,12 +874,21 @@ impl KittyIconRenderer {
     }
 
     /// Force re-upload and re-placement on the next frame (e.g. after
-    /// `clear_terminal` or resize). Preserves `last_slots` and `media_uploaded`
-    /// so any stale placements still on screen after a resize are deleted even
-    /// if the next frame has fewer slots or no media graphic.
+    /// `clear_terminal` or returning from a suspended subprocess). Preserves
+    /// `last_slots` and `media_uploaded` so any stale placements still on
+    /// screen are deleted even if the next frame has fewer slots or no media.
     pub(crate) fn invalidate(&mut self) {
         self.uploaded_ids.clear();
         self.uploaded_media_key = None;
+        self.last_media_sig = None;
+        self.force_resync = true;
+    }
+
+    /// Force re-placement on the next frame without discarding cached uploaded
+    /// PNGs (used on `Event::Resize` so dragging a terminal window border
+    /// repositions icons and media cleanly without re-uploading PNG payloads
+    /// over SSH).
+    pub(crate) fn invalidate_placements(&mut self) {
         self.last_media_sig = None;
         self.force_resync = true;
     }
@@ -887,7 +897,9 @@ impl KittyIconRenderer {
     ///
     /// Must be called inside the frame synchronized-update bracket right after
     /// `terminal.draw(...)`. Emits nothing when `slots` is identical to the
-    /// previous frame.
+    /// previous frame, and on normal incremental updates (e.g. hover/selection
+    /// transitions) only deletes and re-places the affected slot indices while
+    /// leaving unaffected placements and cached PNG uploads untouched.
     pub(crate) fn sync<W: Write>(
         &mut self,
         writer: &mut W,
@@ -900,48 +912,108 @@ impl KittyIconRenderer {
             return Ok(());
         }
 
-        // Delete previous placements while keeping uploaded image data cached
-        // (`d=i`, lowercase i: delete placements only, do NOT free image data).
-        let mut cleared_ids = Vec::with_capacity(self.last_slots.len().min(ICON_COUNT as usize));
-        for prev in &self.last_slots {
-            if !cleared_ids.contains(&prev.icon_id) {
-                cleared_ids.push(prev.icon_id);
-                write_kitty_apc(
-                    writer,
-                    self.in_tmux,
-                    &format!("a=d,d=i,i={},q=2", prev.icon_id),
-                )?;
-            }
-        }
-
-        // Upload any logo PNG not yet cached in the terminal.
-        for slot in slots {
-            if !self.uploaded_ids.contains(&slot.icon_id) {
-                if let Some(b64) = png_b64_for_id(slot.icon_id) {
-                    write_upload(writer, self.in_tmux, slot.icon_id, b64)?;
-                    self.uploaded_ids.insert(slot.icon_id);
-                    KITTY_ICONS_USED.store(true, Ordering::Relaxed);
+        if self.force_resync {
+            // Full resync (resize / clear_terminal): delete all previous
+            // placements per image ID while preserving uploaded image data
+            // (`d=i`, lowercase i).
+            let mut cleared_ids =
+                Vec::with_capacity(self.last_slots.len().min(ICON_COUNT as usize));
+            for prev in &self.last_slots {
+                if !cleared_ids.contains(&prev.icon_id) {
+                    cleared_ids.push(prev.icon_id);
+                    write_kitty_apc_args(
+                        writer,
+                        self.in_tmux,
+                        format_args!("a=d,d=i,i={},q=2", prev.icon_id),
+                    )?;
                 }
             }
-        }
 
-        if !slots.is_empty() {
-            // Save cursor (`DECSC`) so placements do not disturb live-send caret.
-            writer.write_all(b"\x1b7")?;
-            for (idx, slot) in slots.iter().enumerate() {
-                let placement_id = idx + 1;
-                let (cols, rows) = slot_cell_size(slot.icon_id);
-                write!(writer, "\x1b[{};{}H", slot.y + 1, slot.x + 1)?;
-                write_kitty_apc(
-                    writer,
-                    self.in_tmux,
-                    &format!(
-                        "a=p,i={},p={},c={},r={},C=1,q=2",
-                        slot.icon_id, placement_id, cols, rows
-                    ),
-                )?;
+            // Upload any logo PNG not yet cached in the terminal.
+            for slot in slots {
+                if !self.uploaded_ids.contains(&slot.icon_id) {
+                    if let Some(b64) = png_b64_for_id(slot.icon_id) {
+                        write_upload(writer, self.in_tmux, slot.icon_id, b64)?;
+                        self.uploaded_ids.insert(slot.icon_id);
+                        KITTY_ICONS_USED.store(true, Ordering::Relaxed);
+                    }
+                }
             }
-            writer.write_all(b"\x1b8")?;
+
+            let any_to_place = slots.iter().any(|s| self.uploaded_ids.contains(&s.icon_id));
+            if any_to_place {
+                // Save cursor (`DECSC`) so placements do not disturb live-send caret.
+                writer.write_all(b"\x1b7")?;
+                for (idx, slot) in slots.iter().enumerate() {
+                    if !self.uploaded_ids.contains(&slot.icon_id) {
+                        continue;
+                    }
+                    let placement_id = idx + 1;
+                    let (cols, rows) = slot_cell_size(slot.icon_id);
+                    write!(writer, "\x1b[{};{}H", slot.y + 1, slot.x + 1)?;
+                    write_kitty_apc_args(
+                        writer,
+                        self.in_tmux,
+                        format_args!(
+                            "a=p,i={},p={},c={},r={},C=1,q=2",
+                            slot.icon_id, placement_id, cols, rows
+                        ),
+                    )?;
+                }
+                writer.write_all(b"\x1b8")?;
+            }
+        } else {
+            // Incremental diff: delete only changed or removed placements using
+            // per-placement lowercase `d=i,i=<id>,p=<pid>`, keeping all
+            // unaffected placements and cached PNG image data untouched.
+            for (idx, prev) in self.last_slots.iter().enumerate() {
+                if slots.get(idx) != Some(prev) {
+                    write_kitty_apc_args(
+                        writer,
+                        self.in_tmux,
+                        format_args!("a=d,d=i,i={},p={},q=2", prev.icon_id, idx + 1),
+                    )?;
+                }
+            }
+
+            // Upload any newly referenced logo PNGs before placing.
+            for (idx, slot) in slots.iter().enumerate() {
+                if self.last_slots.get(idx) != Some(slot)
+                    && !self.uploaded_ids.contains(&slot.icon_id)
+                {
+                    if let Some(b64) = png_b64_for_id(slot.icon_id) {
+                        write_upload(writer, self.in_tmux, slot.icon_id, b64)?;
+                        self.uploaded_ids.insert(slot.icon_id);
+                        KITTY_ICONS_USED.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            let any_to_place = slots.iter().enumerate().any(|(idx, slot)| {
+                self.last_slots.get(idx) != Some(slot) && self.uploaded_ids.contains(&slot.icon_id)
+            });
+            if any_to_place {
+                writer.write_all(b"\x1b7")?;
+                for (idx, slot) in slots.iter().enumerate() {
+                    if self.last_slots.get(idx) == Some(slot)
+                        || !self.uploaded_ids.contains(&slot.icon_id)
+                    {
+                        continue;
+                    }
+                    let placement_id = idx + 1;
+                    let (cols, rows) = slot_cell_size(slot.icon_id);
+                    write!(writer, "\x1b[{};{}H", slot.y + 1, slot.x + 1)?;
+                    write_kitty_apc_args(
+                        writer,
+                        self.in_tmux,
+                        format_args!(
+                            "a=p,i={},p={},c={},r={},C=1,q=2",
+                            slot.icon_id, placement_id, cols, rows
+                        ),
+                    )?;
+                }
+                writer.write_all(b"\x1b8")?;
+            }
         }
 
         self.last_slots.clear();
@@ -967,10 +1039,10 @@ impl KittyIconRenderer {
         }
         let Some(frame) = media.filter(|f| f.cols > 0 && f.rows > 0) else {
             if self.media_uploaded {
-                write_kitty_apc(
+                write_kitty_apc_args(
                     writer,
                     self.in_tmux,
-                    &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+                    format_args!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
                 )?;
                 self.media_uploaded = false;
                 self.uploaded_media_key = None;
@@ -987,17 +1059,17 @@ impl KittyIconRenderer {
         if self.media_uploaded && self.uploaded_media_key == Some(frame.key) {
             // Same PNG already uploaded: delete only the old placement (`d=i`)
             // and re-place at the new geometry.
-            write_kitty_apc(
+            write_kitty_apc_args(
                 writer,
                 self.in_tmux,
-                &format!("a=d,d=i,i={MEDIA_IMAGE_ID},q=2"),
+                format_args!("a=d,d=i,i={MEDIA_IMAGE_ID},q=2"),
             )?;
         } else {
             if self.media_uploaded {
-                write_kitty_apc(
+                write_kitty_apc_args(
                     writer,
                     self.in_tmux,
-                    &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+                    format_args!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
                 )?;
             }
             write_upload(writer, self.in_tmux, MEDIA_IMAGE_ID, &frame.png_b64)?;
@@ -1007,10 +1079,10 @@ impl KittyIconRenderer {
 
         writer.write_all(b"\x1b7")?;
         write!(writer, "\x1b[{};{}H", frame.y + 1, frame.x + 1)?;
-        write_kitty_apc(
+        write_kitty_apc_args(
             writer,
             self.in_tmux,
-            &format!(
+            format_args!(
                 "a=p,i={MEDIA_IMAGE_ID},p=1,c={},r={},C=1,q=2",
                 frame.cols, frame.rows
             ),
@@ -1028,14 +1100,20 @@ impl KittyIconRenderer {
         if !self.enabled {
             return Ok(());
         }
-        for id in self.uploaded_ids.drain() {
-            write_kitty_apc(writer, self.in_tmux, &format!("a=d,d=I,i={},q=2", id))?;
+        let mut freed_ids: Vec<u32> = self.uploaded_ids.drain().collect();
+        for slot in &self.last_slots {
+            if !freed_ids.contains(&slot.icon_id) {
+                freed_ids.push(slot.icon_id);
+            }
+        }
+        for id in freed_ids {
+            write_kitty_apc_args(writer, self.in_tmux, format_args!("a=d,d=I,i={id},q=2"))?;
         }
         if self.media_uploaded {
-            write_kitty_apc(
+            write_kitty_apc_args(
                 writer,
                 self.in_tmux,
-                &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+                format_args!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
             )?;
             self.media_uploaded = false;
             self.uploaded_media_key = None;
@@ -1056,9 +1134,14 @@ pub(crate) fn cleanup_on_exit<W: Write>(writer: &mut W) {
     let in_tmux = KITTY_IN_TMUX.load(Ordering::Relaxed);
     for offset in 0..ICON_COUNT {
         let id = ICON_ID_BASE + offset;
-        let _ = write_kitty_apc(writer, in_tmux, &format!("a=d,d=I,i={},q=2", id));
+        let _ = write_kitty_apc_args(writer, in_tmux, format_args!("a=d,d=I,i={id},q=2"));
     }
-    let _ = write_kitty_apc(writer, in_tmux, &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"));
+    let _ = write_kitty_apc_args(
+        writer,
+        in_tmux,
+        format_args!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+    );
+    let _ = writer.flush();
 }
 
 fn parse_kitty_icons_override<F>(mut get_var: F) -> Option<bool>
@@ -1084,7 +1167,13 @@ fn detect_kitty_graphics_support(in_tmux: bool) -> bool {
         return false;
     }
     if let Some(enabled) = parse_kitty_icons_override(|k| std::env::var(k).ok()) {
-        return enabled && (!in_tmux || ensure_tmux_passthrough());
+        return enabled && (!in_tmux || ensure_tmux_passthrough(None));
+    }
+    // Mosh is a cell-only screen synchronizer that strips all Kitty APC
+    // graphics escapes and delays/drops raw TTY capability probes. Bail early
+    // to avoid a 180ms startup stall unless explicitly overridden above.
+    if std::env::var_os("MOSH_CONNECTION").is_some() {
+        return false;
     }
 
     let term = std::env::var("TERM")
@@ -1107,23 +1196,29 @@ fn detect_kitty_graphics_support(in_tmux: bool) -> bool {
         || is_known_kitty_term(&term);
 
     if env_supported {
-        return !in_tmux || ensure_tmux_passthrough();
+        return !in_tmux || ensure_tmux_passthrough(None);
     }
 
     // Over SSH into remote tmux, SSH does not forward TERM_PROGRAM / GHOSTTY_*
     // and tmux sets TERM=tmux-256color, but tmux 3.3+ records the outer client
     // terminal name & XTVERSION string in `client_termname` / `client_termtype`.
-    if in_tmux && tmux_client_is_kitty_capable() {
-        return ensure_tmux_passthrough();
+    // Query both client identity and `allow-passthrough` in a single subprocess.
+    let mut tmux_passthrough_known: Option<bool> = None;
+    if in_tmux {
+        let (client_kitty, passthrough_on) = query_tmux_kitty_env();
+        tmux_passthrough_known = Some(passthrough_on);
+        if client_kitty {
+            return ensure_tmux_passthrough(Some(passthrough_on));
+        }
     }
 
     // Final fallback for SSH sessions using TERM=xterm-256color (with or
-    // without tmux): send a fast non-blocking Kitty Graphics `a=q` + DA1
-    // capability probe to the outer terminal.
+    // without tmux): send a fast bounded Kitty Graphics `a=q` capability probe
+    // to the outer terminal.
     #[cfg(all(unix, not(test)))]
     {
         if io::stdin().is_terminal() {
-            if in_tmux && !ensure_tmux_passthrough() {
+            if in_tmux && !ensure_tmux_passthrough(tmux_passthrough_known) {
                 return false;
             }
             if probe_kitty_graphics_tty(in_tmux) {
@@ -1131,6 +1226,8 @@ fn detect_kitty_graphics_support(in_tmux: bool) -> bool {
             }
         }
     }
+    #[cfg(not(all(unix, not(test))))]
+    let _ = tmux_passthrough_known;
 
     false
 }
@@ -1143,23 +1240,119 @@ fn is_known_kitty_term(s: &str) -> bool {
         || lower.contains("konsole")
 }
 
-fn tmux_client_is_kitty_capable() -> bool {
+fn is_passthrough_enabled_val(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed == "on" || trimmed == "all" || trimmed.ends_with(" on") || trimmed.ends_with(" all")
+}
+
+/// Parse the output of our single chained tmux startup query:
+/// `display-message -p "T:#{client_termname}\t#{client_termtype}" ;
+///  display-message -p "W:" ; show-options -q -wv allow-passthrough ;
+///  display-message -p "G:" ; show-options -q -gv allow-passthrough`
+///
+/// Returns `(client_is_kitty_capable, passthrough_already_enabled)` honoring
+/// tmux precedence (explicit window option overrides global option).
+fn parse_tmux_kitty_probe_output(stdout: &str) -> (bool, bool) {
+    let mut client_kitty = false;
+    let mut window_val: Option<&str> = None;
+    let mut global_val: Option<&str> = None;
+    let mut section = 0u8; // 1 = W, 2 = G
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("T:") {
+            client_kitty = is_known_kitty_term(rest);
+            section = 0;
+        } else if line == "W:" {
+            section = 1;
+        } else if line == "G:" {
+            section = 2;
+        } else if !line.is_empty() {
+            match section {
+                1 => window_val = Some(line),
+                2 => global_val = Some(line),
+                _ => {}
+            }
+        }
+    }
+
+    let passthrough = match window_val {
+        Some(w) => is_passthrough_enabled_val(w),
+        None => global_val.is_some_and(is_passthrough_enabled_val),
+    };
+    (client_kitty, passthrough)
+}
+
+fn query_tmux_kitty_env() -> (bool, bool) {
     std::process::Command::new("tmux")
+        .stdin(Stdio::null())
         .args([
             "display-message",
             "-p",
-            "#{client_termname}\t#{client_termtype}",
+            "T:#{client_termname}\t#{client_termtype}",
+            ";",
+            "display-message",
+            "-p",
+            "W:",
+            ";",
+            "show-options",
+            "-q",
+            "-wv",
+            "allow-passthrough",
+            ";",
+            "display-message",
+            "-p",
+            "G:",
+            ";",
+            "show-options",
+            "-q",
+            "-gv",
+            "allow-passthrough",
         ])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| is_known_kitty_term(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or(false)
+        .map(|o| parse_tmux_kitty_probe_output(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or((false, false))
 }
 
+#[cfg(any(unix, test))]
 fn probe_response_supports_kitty(buf: &[u8]) -> bool {
     let text = String::from_utf8_lossy(buf);
     text.contains("\x1b_Gi=31;OK")
+}
+
+/// True once the Kitty APC reply `\x1b_Gi=31;OK...\x1b\\` has received its
+/// terminating ST (`\x1b\\`), so draining does not leave ST bytes in stdin.
+#[cfg(any(unix, test))]
+fn has_complete_kitty_ok(buf: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"\x1b_Gi=31;OK";
+    let Some(pos) = buf.windows(PREFIX.len()).position(|w| w == PREFIX) else {
+        return false;
+    };
+    let rest = &buf[pos + PREFIX.len()..];
+    rest.windows(2).any(|w| w == b"\x1b\\")
+}
+
+/// True once a Primary Device Attributes reply (`\x1b[?` + digits/`;` + `c`)
+/// appears in `buf`. Matching the exact DA1 grammar prevents an unrelated `c`
+/// byte from ending the probe prematurely.
+#[cfg(any(unix, test))]
+fn has_complete_da1_response(buf: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 <= buf.len() {
+        if &buf[i..i + 3] == b"\x1b[?" {
+            let mut j = i + 3;
+            while j < buf.len() && (buf[j].is_ascii_digit() || buf[j] == b';') {
+                j += 1;
+            }
+            if j < buf.len() && buf[j] == b'c' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(all(unix, not(test)))]
@@ -1168,6 +1361,8 @@ fn probe_kitty_graphics_tty(in_tmux: bool) -> bool {
     use std::os::fd::AsFd;
     use std::time::{Duration, Instant};
 
+    const MAX_PROBE_BYTES: usize = 512;
+
     let was_raw = crossterm::terminal::is_raw_mode_enabled().unwrap_or(false);
     if !was_raw && crossterm::terminal::enable_raw_mode().is_err() {
         return false;
@@ -1175,67 +1370,120 @@ fn probe_kitty_graphics_tty(in_tmux: bool) -> bool {
 
     let result = (|| -> bool {
         let mut stdout = io::stdout();
-        // Query 1x1 pixel support without storing/displaying anything (`a=q`),
-        // followed by Primary Device Attributes (`CSI c`) as a fast terminator
-        // so non-Kitty terminals finish in a few milliseconds instead of
-        // waiting for the full timeout.
+        // Query 1x1 pixel support without storing/displaying anything (`a=q`).
+        // Outside tmux, follow with Primary Device Attributes (`CSI c`) as a
+        // FIFO terminator so non-Kitty terminals finish in ~2ms instead of
+        // waiting for the timeout. Inside tmux, unwrapped `CSI c` would be
+        // answered locally by tmux in <1ms before the outer terminal's
+        // passthrough Kitty reply returns over SSH, causing both false
+        // negatives and late stray bytes; use a tighter bounded wait instead.
         if write_kitty_apc(&mut stdout, in_tmux, "i=31,s=1,v=1,a=q,t=d,f=24;AAAA").is_err() {
             return false;
         }
-        if stdout.write_all(b"\x1b[c").is_err() || stdout.flush().is_err() {
+        let expect_da1 = !in_tmux;
+        if expect_da1 && stdout.write_all(b"\x1b[c").is_err() {
+            return false;
+        }
+        if stdout.flush().is_err() {
             return false;
         }
 
         let stdin = io::stdin();
         let mut handle = stdin.lock();
         let mut buf = Vec::with_capacity(128);
-        let deadline = Instant::now() + Duration::from_millis(180);
+        let timeout = if in_tmux {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(180)
+        };
+        let deadline = Instant::now() + timeout;
 
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && buf.len() < MAX_PROBE_BYTES {
             let rem_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()
-                .min(180) as u16;
+                .min(200) as u16;
+            if rem_ms == 0 {
+                break;
+            }
             let mut pfd = [nix::poll::PollFd::new(
                 stdin.as_fd(),
                 nix::poll::PollFlags::POLLIN,
             )];
             match nix::poll::poll(&mut pfd, rem_ms) {
                 Ok(n) if n > 0 => {
+                    let revents = pfd[0].revents().unwrap_or(nix::poll::PollFlags::empty());
+                    if !revents.contains(nix::poll::PollFlags::POLLIN) {
+                        break;
+                    }
                     let mut tmp = [0u8; 64];
                     match handle.read(&mut tmp) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                         Ok(k) => {
-                            buf.extend_from_slice(&tmp[..k]);
+                            let take = k.min(MAX_PROBE_BYTES.saturating_sub(buf.len()));
+                            buf.extend_from_slice(&tmp[..take]);
                             if probe_response_supports_kitty(&buf) {
-                                // Drain any trailing DA1 bytes briefly so they
-                                // don't leak into the TUI's first key read.
-                                let drain_until = Instant::now() + Duration::from_millis(25);
-                                while Instant::now() < drain_until && !buf.ends_with(b"c") {
+                                // Drain trailing ST (`\x1b\\`) and (outside tmux)
+                                // the DA1 terminator so no probe bytes leak into
+                                // the TUI's first EventStream read.
+                                let drain_until =
+                                    (Instant::now() + Duration::from_millis(60)).min(deadline);
+                                while Instant::now() < drain_until
+                                    && buf.len() < MAX_PROBE_BYTES
+                                    && !(has_complete_kitty_ok(&buf)
+                                        && (!expect_da1 || has_complete_da1_response(&buf)))
+                                {
+                                    let drem = drain_until
+                                        .saturating_duration_since(Instant::now())
+                                        .as_millis()
+                                        .min(20)
+                                        as u16;
+                                    if drem == 0 {
+                                        break;
+                                    }
                                     let mut dpfd = [nix::poll::PollFd::new(
                                         stdin.as_fd(),
                                         nix::poll::PollFlags::POLLIN,
                                     )];
-                                    if matches!(nix::poll::poll(&mut dpfd, 10u16), Ok(m) if m > 0) {
-                                        if let Ok(d) = handle.read(&mut tmp) {
-                                            if d == 0 {
+                                    match nix::poll::poll(&mut dpfd, drem) {
+                                        Ok(m) if m > 0 => {
+                                            let drev = dpfd[0]
+                                                .revents()
+                                                .unwrap_or(nix::poll::PollFlags::empty());
+                                            if !drev.contains(nix::poll::PollFlags::POLLIN) {
                                                 break;
                                             }
-                                            buf.extend_from_slice(&tmp[..d]);
+                                            match handle.read(&mut tmp) {
+                                                Ok(0) => break,
+                                                Err(e)
+                                                    if e.kind() == io::ErrorKind::Interrupted =>
+                                                {
+                                                    continue
+                                                }
+                                                Err(_) => break,
+                                                Ok(d) => {
+                                                    let dtake = d.min(
+                                                        MAX_PROBE_BYTES.saturating_sub(buf.len()),
+                                                    );
+                                                    buf.extend_from_slice(&tmp[..dtake]);
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        break;
+                                        Err(nix::errno::Errno::EINTR) => continue,
+                                        _ => break,
                                     }
                                 }
                                 return true;
                             }
-                            // Stop early once the DA1 reply (`CSI ? ... c`) arrives.
-                            if buf.windows(2).any(|w| w == b"\x1b[") && buf.ends_with(b"c") {
+                            if expect_da1 && has_complete_da1_response(&buf) {
                                 return false;
                             }
                         }
                     }
                 }
+                Err(nix::errno::Errno::EINTR) => continue,
                 _ => break,
             }
         }
@@ -1248,32 +1496,41 @@ fn probe_kitty_graphics_tty(in_tmux: bool) -> bool {
     result
 }
 
-fn ensure_tmux_passthrough() -> bool {
-    let check = |flag: &str| {
-        std::process::Command::new("tmux")
-            .args(["show-options", flag, "allow-passthrough"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                let val = s.trim();
-                val == "on" || val == "all" || val.ends_with(" on") || val.ends_with(" all")
-            })
-            .unwrap_or(false)
-    };
-    if check("-wv") || check("-gv") {
+fn ensure_tmux_passthrough(known_enabled: Option<bool>) -> bool {
+    let already_enabled = known_enabled.unwrap_or_else(|| query_tmux_kitty_env().1);
+    if already_enabled {
         return true;
     }
     // Enable passthrough only on the window hosting gato (does not alter global
-    // tmux defaults) and verify tmux accepted it.
-    let _ = std::process::Command::new("tmux")
-        .args(["set-option", "-q", "-w", "allow-passthrough", "on"])
-        .status();
-    check("-wv") || check("-gv")
+    // tmux defaults) and verify tmux accepted it in a single subprocess with
+    // stdin/stderr silenced so nothing ever leaks onto the alternate screen.
+    std::process::Command::new("tmux")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "set-option",
+            "-q",
+            "-w",
+            "allow-passthrough",
+            "on",
+            ";",
+            "show-options",
+            "-q",
+            "-wv",
+            "allow-passthrough",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| is_passthrough_enabled_val(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false)
 }
 
-fn write_kitty_apc<W: Write>(writer: &mut W, in_tmux: bool, body: &str) -> io::Result<()> {
+fn write_kitty_apc_args<W: Write>(
+    writer: &mut W,
+    in_tmux: bool,
+    body: std::fmt::Arguments<'_>,
+) -> io::Result<()> {
     if in_tmux {
         write!(writer, "\x1bPtmux;\x1b\x1b_G{body}\x1b\x1b\\\x1b\\")
     } else {
@@ -1281,11 +1538,15 @@ fn write_kitty_apc<W: Write>(writer: &mut W, in_tmux: bool, body: &str) -> io::R
     }
 }
 
+fn write_kitty_apc<W: Write>(writer: &mut W, in_tmux: bool, body: &str) -> io::Result<()> {
+    write_kitty_apc_args(writer, in_tmux, format_args!("{body}"))
+}
+
 fn write_upload<W: Write>(writer: &mut W, in_tmux: bool, id: u32, b64: &str) -> io::Result<()> {
     const CHUNK: usize = 4096;
     let bytes = b64.as_bytes();
     if bytes.len() <= CHUNK {
-        return write_kitty_apc(writer, in_tmux, &format!("a=t,f=100,i={id},q=2;{b64}"));
+        return write_kitty_apc_args(writer, in_tmux, format_args!("a=t,f=100,i={id},q=2;{b64}"));
     }
     let mut offset = 0;
     let mut first = true;
@@ -1294,14 +1555,14 @@ fn write_upload<W: Write>(writer: &mut W, in_tmux: bool, id: u32, b64: &str) -> 
         let more = if end < bytes.len() { 1 } else { 0 };
         let chunk = &b64[offset..end];
         if first {
-            write_kitty_apc(
+            write_kitty_apc_args(
                 writer,
                 in_tmux,
-                &format!("a=t,f=100,i={id},m={more},q=2;{chunk}"),
+                format_args!("a=t,f=100,i={id},m={more},q=2;{chunk}"),
             )?;
             first = false;
         } else {
-            write_kitty_apc(writer, in_tmux, &format!("m={more},q=2;{chunk}"))?;
+            write_kitty_apc_args(writer, in_tmux, format_args!("m={more},q=2;{chunk}"))?;
         }
         offset = end;
     }
@@ -1397,7 +1658,8 @@ mod tests {
         renderer.sync(&mut steady, &slots).unwrap();
         assert!(steady.is_empty());
 
-        // Focus transition re-places cached header crest without re-uploading PNG data.
+        // Focus transition re-places ONLY the changed header crest without
+        // re-uploading PNG data or touching the unaffected hero banner.
         let unfocused = vec![
             AgentIconSlot::brand_header(2, 0, false),
             AgentIconSlot::brand_hero(48, 8),
@@ -1406,8 +1668,12 @@ mod tests {
         renderer.sync(&mut next, &unfocused).unwrap();
         let next_out = String::from_utf8(next).unwrap();
         assert!(!next_out.contains("a=t,"));
-        assert!(next_out.contains(&format!("a=d,d=i,i={ICON_GATO_ID},q=2")));
+        assert!(next_out.contains(&format!("a=d,d=i,i={ICON_GATO_ID},p=1,q=2")));
         assert!(next_out.contains(&format!("a=p,i={ICON_GATO_ID},p=1,c=2,r=1,C=1,q=2")));
+        assert!(
+            !next_out.contains(&format!("i={ICON_GATO_HERO_ID}")),
+            "unchanged hero slot must not be deleted or re-placed on header focus change"
+        );
     }
 
     #[test]
@@ -1477,8 +1743,9 @@ mod tests {
         renderer.sync(&mut buf2, &slots).unwrap();
         assert!(buf2.is_empty());
 
-        // Highlight change deletes placements with lowercase d=i (preserving
-        // uploaded images) and does not re-upload PNG data.
+        // Highlight change deletes only the affected placements with per-slot
+        // lowercase d=i,i=<id>,p=<pid> (preserving uploaded images) and does
+        // not re-upload PNG data.
         let mut moved = slots.clone();
         moved[0].highlight = 0;
         moved[1].highlight = 2;
@@ -1486,8 +1753,126 @@ mod tests {
         renderer.sync(&mut buf3, &moved).unwrap();
         let third_out = String::from_utf8(buf3).unwrap();
         assert!(!third_out.contains("a=t,"));
-        assert!(third_out.contains(&format!("a=d,d=i,i={ICON_ANTIGRAVITY_ID},q=2")));
+        assert!(third_out.contains(&format!("a=d,d=i,i={ICON_ANTIGRAVITY_ID},p=1,q=2")));
+        assert!(third_out.contains(&format!("a=d,d=i,i={ICON_CLAUDE_ID},p=2,q=2")));
+        assert!(third_out.contains(&format!("a=p,i={ICON_ANTIGRAVITY_ID},p=1,c=2,r=1,C=1,q=2")));
         assert!(third_out.contains(&format!("a=p,i={ICON_CLAUDE_ID},p=2,c=2,r=1,C=1,q=2")));
+    }
+
+    #[test]
+    fn hover_transition_only_replaces_affected_slots_even_with_shared_icon_ids() {
+        let mut renderer = test_renderer();
+        let slots = vec![
+            AgentIconSlot {
+                x: 4,
+                y: 2,
+                icon_id: ICON_CLAUDE_ID,
+                highlight: 1,
+            },
+            AgentIconSlot {
+                x: 4,
+                y: 4,
+                icon_id: ICON_CLAUDE_ID,
+                highlight: 0,
+            },
+            AgentIconSlot {
+                x: 4,
+                y: 6,
+                icon_id: ICON_CLAUDE_ID,
+                highlight: 0,
+            },
+            AgentIconSlot {
+                x: 4,
+                y: 8,
+                icon_id: ICON_CODEX_ID,
+                highlight: 2,
+            },
+        ];
+        let mut init = Vec::new();
+        renderer.sync(&mut init, &slots).unwrap();
+
+        // Move hover from slot 0 -> slot 1: slots 2 (same ICON_CLAUDE_ID!) and
+        // 3 (ICON_CODEX_ID) must remain untouched.
+        let mut hovered = slots.clone();
+        hovered[0].highlight = 0;
+        hovered[1].highlight = 1;
+        let mut diff = Vec::new();
+        renderer.sync(&mut diff, &hovered).unwrap();
+        let out = String::from_utf8(diff).unwrap();
+        assert!(!out.contains("a=t,"), "hover must never re-upload PNG data");
+        assert!(out.contains(&format!("a=d,d=i,i={ICON_CLAUDE_ID},p=1,q=2")));
+        assert!(out.contains(&format!("a=d,d=i,i={ICON_CLAUDE_ID},p=2,q=2")));
+        assert!(out.contains(&format!("a=p,i={ICON_CLAUDE_ID},p=1,c=2,r=1,C=1,q=2")));
+        assert!(out.contains(&format!("a=p,i={ICON_CLAUDE_ID},p=2,c=2,r=1,C=1,q=2")));
+        assert!(
+            !out.contains("p=3,"),
+            "unchanged third Claude slot must not be touched"
+        );
+        assert!(
+            !out.contains(&format!("i={ICON_CODEX_ID}")),
+            "unchanged Codex slot must not be touched"
+        );
+    }
+
+    #[test]
+    fn invalidate_placements_repositions_without_reuploading_pngs() {
+        let mut renderer = test_renderer();
+        let slots = vec![AgentIconSlot {
+            x: 4,
+            y: 2,
+            icon_id: ICON_CLAUDE_ID,
+            highlight: 0,
+        }];
+        let frame = MediaGraphic {
+            key: 42,
+            x: 36,
+            y: 3,
+            cols: 40,
+            rows: 20,
+            png_b64: Arc::from(ICON_CLAUDE_PNG_B64),
+        };
+        let mut init = Vec::new();
+        renderer.sync(&mut init, &slots).unwrap();
+        renderer.sync_media(&mut init, Some(&frame)).unwrap();
+
+        // Resize: invalidate placements only -> must re-place both icons and
+        // media without emitting any `a=t,` re-upload bytes.
+        renderer.invalidate_placements();
+        let mut after = Vec::new();
+        renderer.sync(&mut after, &slots).unwrap();
+        renderer.sync_media(&mut after, Some(&frame)).unwrap();
+        let out = String::from_utf8(after).unwrap();
+        assert!(
+            !out.contains("a=t,"),
+            "invalidate_placements must reuse terminal-cached PNG uploads"
+        );
+        assert!(out.contains(&format!("a=d,d=i,i={ICON_CLAUDE_ID},q=2")));
+        assert!(out.contains(&format!("a=p,i={ICON_CLAUDE_ID},p=1,c=2,r=1,C=1,q=2")));
+        assert!(out.contains(&format!("a=d,d=i,i={MEDIA_IMAGE_ID},q=2")));
+        assert!(out.contains(&format!("a=p,i={MEDIA_IMAGE_ID},p=1,c=40,r=20,C=1,q=2")));
+    }
+
+    #[test]
+    fn clear_all_after_invalidate_still_frees_last_slot_ids() {
+        let mut renderer = test_renderer();
+        let slots = vec![AgentIconSlot {
+            x: 4,
+            y: 2,
+            icon_id: ICON_CLAUDE_ID,
+            highlight: 0,
+        }];
+        let mut init = Vec::new();
+        renderer.sync(&mut init, &slots).unwrap();
+
+        // Simulate invalidate() immediately followed by suspend clear_all().
+        renderer.invalidate();
+        let mut cleared = Vec::new();
+        renderer.clear_all(&mut cleared).unwrap();
+        let out = String::from_utf8(cleared).unwrap();
+        assert!(
+            out.contains(&format!("a=d,d=I,i={ICON_CLAUDE_ID},q=2")),
+            "clear_all must still free icons tracked in last_slots after invalidate()"
+        );
     }
 
     #[test]
@@ -1611,5 +1996,39 @@ mod tests {
             b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c"
         ));
         assert!(!probe_response_supports_kitty(b"\x1b[?62;22c"));
+
+        // Complete vs partial APC / DA1 grammar checks.
+        assert!(!has_complete_kitty_ok(b"\x1b_Gi=31;OK"));
+        assert!(has_complete_kitty_ok(b"\x1b_Gi=31;OK\x1b\\"));
+        assert!(has_complete_da1_response(b"\x1b[?62;22c"));
+        assert!(has_complete_da1_response(
+            b"\x1b_Gi=31;OK\x1b\\\x1b[?62;1;2;22c"
+        ));
+        assert!(!has_complete_da1_response(b"random text ending in c"));
+        assert!(!has_complete_da1_response(b"\x1b[?62;22"));
+    }
+
+    #[test]
+    fn parse_tmux_kitty_probe_output_handles_window_and_global_precedence() {
+        // Global on, window unset -> passthrough true.
+        assert_eq!(
+            parse_tmux_kitty_probe_output("T:tmux-256color\tghostty 1.4.0\nW:\nG:\non\n"),
+            (true, true)
+        );
+        // Window explicitly off overrides global on.
+        assert_eq!(
+            parse_tmux_kitty_probe_output("T:tmux-256color\tghostty 1.4.0\nW:\noff\nG:\non\n"),
+            (true, false)
+        );
+        // Window on overrides global off; non-kitty client detected cleanly.
+        assert_eq!(
+            parse_tmux_kitty_probe_output("T:xterm-256color\tApple_Terminal\nW:\nall\nG:\noff\n"),
+            (false, true)
+        );
+        // Empty / unset values default safely to false.
+        assert_eq!(
+            parse_tmux_kitty_probe_output("T:\t\nW:\nG:\n"),
+            (false, false)
+        );
     }
 }

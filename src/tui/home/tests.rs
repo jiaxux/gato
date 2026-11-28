@@ -21668,4 +21668,460 @@ mod cards_and_animation_tests {
             "cache should refresh exactly once after settling"
         );
     }
+
+    #[test]
+    #[serial]
+    fn clicking_any_visible_2line_card_row_or_padding_selects_without_jumping_viewport() {
+        let mut env = create_test_env_with_sessions(10);
+        let theme = load_theme("empire");
+
+        // Compact height (16 rows) forces the 10 two-line cards (20 rows) to
+        // overflow the sidebar with `[N more above]` / `[N more below]`.
+        let _ = render_buf(&mut env.view, 120, 16);
+        assert!(env.view.list_inner_area.height < 20);
+
+        // Scroll into the middle of the list via keyboard nav so
+        // `list_scroll_offset > 0` and both indicators are active.
+        for _ in 0..7 {
+            env.view.move_cursor(1);
+        }
+        let _ = render_buf(&mut env.view, 120, 16);
+        let scroll_before = env.view.list_scroll_offset;
+        assert!(
+            scroll_before > 0,
+            "precondition: sidebar must be scrolled past top"
+        );
+        let row_map_before = env.view.list_row_to_item.clone();
+        let inner = env.view.list_inner_area;
+        let left_gutter_x = inner.x - 1;
+        let right_pad_x = inner.right();
+        let center_x = inner.x + 2;
+
+        // Collect all visible item indices and their 2 screen rows.
+        let mut visible_cards: Vec<(usize, u16, u16)> = Vec::new();
+        for idx in 0..env.view.flat_items.len() {
+            let rows: Vec<u16> = row_map_before
+                .iter()
+                .enumerate()
+                .filter_map(|(r, v)| (*v == Some(idx)).then_some(inner.y + r as u16))
+                .collect();
+            if rows.len() == 2 {
+                visible_cards.push((idx, rows[0], rows[1]));
+            }
+        }
+        assert!(
+            visible_cards.len() >= 3,
+            "expected at least 3 visible 2-line cards, got {}",
+            visible_cards.len()
+        );
+
+        // Click line 1, line 2, left accent gutter (`inner.x - 1`), and right
+        // padding (`inner.right()`) of EVERY visible card. Each click must
+        // select that exact session WITHOUT shifting `list_scroll_offset` or
+        // leaking a hover shadow onto a different card.
+        let mut click_t = Instant::now();
+        for &(idx, row1_y, row2_y) in &visible_cards {
+            let expected_id = match &env.view.flat_items[idx] {
+                Item::Session { id, .. } => id.clone(),
+                _ => panic!("expected session at {idx}"),
+            };
+            for (col, y, label) in [
+                (center_x, row1_y, "row1 center"),
+                (center_x, row2_y, "row2 center"),
+                (left_gutter_x, row1_y, "row1 left gutter"),
+                (left_gutter_x, row2_y, "row2 left gutter"),
+                (right_pad_x, row1_y, "row1 right padding"),
+                (right_pad_x, row2_y, "row2 right padding"),
+            ] {
+                // Space clicks past DOUBLE_CLICK_THRESHOLD so each is a single click.
+                click_t += Duration::from_millis(600);
+                let _ = env.view.handle_click_at(click_t, col, y);
+                let buf = render_buf(&mut env.view, 120, 16);
+                assert_eq!(
+                    env.view.cursor, idx,
+                    "clicking {label} of card {idx} must select it"
+                );
+                assert_eq!(
+                    env.view.selected_session.as_deref(),
+                    Some(expected_id.as_str()),
+                    "clicking {label} of card {idx} must sync selected_session"
+                );
+                assert_eq!(
+                    env.view.list_scroll_offset, scroll_before,
+                    "clicking visible card {idx} ({label}) must NOT jump viewport"
+                );
+                assert_eq!(
+                    env.view.list_row_to_item, row_map_before,
+                    "clicking visible card {idx} ({label}) must NOT shift row map"
+                );
+                assert_eq!(
+                    env.view.hovered_index(),
+                    Some(idx),
+                    "hover must stay locked to clicked card {idx} ({label}), never jump"
+                );
+                // Selected card paints `▎` and `session_selection` on both rows,
+                // and NO other row paints a stray hover shadow (`theme.selection`).
+                for rel in 0..inner.height {
+                    let row_y = inner.y + rel;
+                    if row_y == row1_y || row_y == row2_y {
+                        assert_eq!(buf[(left_gutter_x, row_y)].symbol(), "▎");
+                        assert_eq!(buf[(inner.x, row_y)].bg, theme.session_selection);
+                    } else {
+                        assert_ne!(
+                            buf[(inner.x, row_y)].bg,
+                            theme.selection,
+                            "stray hover shadow painted at row {row_y} after clicking card {idx} ({label})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn hover_stays_rock_steady_across_card_rows_padding_and_clears_on_chrome() {
+        let mut env = create_test_env_with_sessions(10);
+        let theme = load_theme("empire");
+
+        let _ = render_buf(&mut env.view, 120, 16);
+        for _ in 0..7 {
+            env.view.move_cursor(1);
+        }
+        let _ = render_buf(&mut env.view, 120, 16);
+
+        let inner = env.view.list_inner_area;
+        let list_area = env.view.list_area;
+        let scroll_start = env.view.list_scroll_offset;
+        assert!(scroll_start > 0);
+        // Pick a visible card that is NOT the currently selected cursor.
+        let target_idx = scroll_start;
+        assert_ne!(target_idx, env.view.cursor);
+        let target_rows: Vec<u16> = env
+            .view
+            .list_row_to_item
+            .iter()
+            .enumerate()
+            .filter_map(|(r, v)| (*v == Some(target_idx)).then_some(inner.y + r as u16))
+            .collect();
+        assert_eq!(target_rows.len(), 2);
+
+        // Initial hover enters target card.
+        assert!(env.view.handle_hover(inner.x + 2, target_rows[0]));
+        assert_eq!(env.view.hovered_index(), Some(target_idx));
+
+        // Moving across row 1, row 2, left gutter (`inner.x - 1`), and right
+        // padding (`inner.right()`) must keep hover locked to `target_idx` with
+        // ZERO flicker (`handle_hover` returns false).
+        for (col, y) in [
+            (inner.x - 1, target_rows[0]),
+            (inner.x + 5, target_rows[1]),
+            (inner.x - 1, target_rows[1]),
+            (inner.right(), target_rows[0]),
+            (inner.right(), target_rows[1]),
+        ] {
+            assert!(
+                !env.view.handle_hover(col, y),
+                "moving inside card {target_idx} to ({col}, {y}) must not flicker hover"
+            );
+            assert_eq!(env.view.hovered_index(), Some(target_idx));
+        }
+
+        // Hover shadow (`theme.selection` + `▏`) paints steadily on BOTH rows
+        // across back-to-back renders.
+        for _ in 0..2 {
+            let buf = render_buf(&mut env.view, 120, 16);
+            for &y in &target_rows {
+                assert_eq!(buf[(inner.x - 1, y)].symbol(), "▏");
+                assert_eq!(buf[(inner.x, y)].bg, theme.selection);
+            }
+        }
+
+        // Moving onto borders or `[N more above]` / `[N more below]` clears hover.
+        assert!(env.view.handle_hover(list_area.x, target_rows[0]));
+        assert_eq!(env.view.hovered_index(), None);
+
+        assert!(env.view.handle_hover(inner.x + 2, target_rows[0]));
+        assert_eq!(env.view.hovered_index(), Some(target_idx));
+        assert!(env.view.handle_hover(list_area.right() - 1, target_rows[0]));
+        assert_eq!(env.view.hovered_index(), None);
+
+        assert!(env.view.handle_hover(inner.x + 2, target_rows[0]));
+        assert_eq!(env.view.hovered_index(), Some(target_idx));
+        // Row 0 of `inner` is `[N more above]` when `scroll_start > 0`.
+        assert!(env.view.handle_hover(inner.x + 2, inner.y));
+        assert_eq!(env.view.hovered_index(), None);
+    }
+
+    #[test]
+    #[serial]
+    fn double_click_in_scrolled_viewport_activates_exact_card_not_neighbor() {
+        let mut env = create_test_env_with_sessions(10);
+        let _ = render_buf(&mut env.view, 120, 16);
+        for _ in 0..7 {
+            env.view.move_cursor(1);
+        }
+        let _ = render_buf(&mut env.view, 120, 16);
+
+        let inner = env.view.list_inner_area;
+        let scroll_before = env.view.list_scroll_offset;
+        assert!(scroll_before > 0);
+        // Target the FIRST visible card in the scrolled viewport — with the old
+        // stateless `compute_card_scroll`, clicking this card jumped the list so
+        // the second click landed on a completely different session!
+        let target_idx = scroll_before;
+        let target_id = match &env.view.flat_items[target_idx] {
+            Item::Session { id, .. } => id.clone(),
+            _ => panic!("expected session"),
+        };
+        let target_rows: Vec<u16> = env
+            .view
+            .list_row_to_item
+            .iter()
+            .enumerate()
+            .filter_map(|(r, v)| (*v == Some(target_idx)).then_some(inner.y + r as u16))
+            .collect();
+        assert_eq!(target_rows.len(), 2);
+
+        let t0 = Instant::now();
+        let first = env.view.handle_click_at(t0, inner.x + 2, target_rows[0]);
+        assert_eq!(first, Some(Action::EnterLiveSend(target_id.clone())));
+        assert_eq!(env.view.cursor, target_idx);
+        let _ = render_buf(&mut env.view, 120, 16);
+        assert_eq!(
+            env.view.list_scroll_offset, scroll_before,
+            "first click must not jump the viewport"
+        );
+
+        // Second click on row 2 of the same card within threshold attaches the
+        // exact same target session.
+        let second =
+            env.view
+                .handle_click_at(t0 + Duration::from_millis(120), inner.x + 2, target_rows[1]);
+        assert_eq!(
+            second,
+            Some(Action::AttachSession(target_id)),
+            "double-click must activate the clicked card, never a shifted neighbor"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn sticky_scroll_wheel_hover_sync_and_live_mode_viewport_scroll() {
+        use super::super::live_send::{LiveSendState, LiveSendTarget};
+
+        let mut env = create_test_env_with_sessions(10);
+        let _ = render_buf(&mut env.view, 120, 16);
+        let inner = env.view.list_inner_area;
+
+        // Wheel-scroll over sidebar outside live-send advances cursor while
+        // keeping `mouse_pos` synced so hover does NOT vanish on every tick.
+        assert!(env.view.handle_hover(inner.x + 2, inner.y + 4));
+        assert_eq!(env.view.hovered_index(), Some(2));
+        assert!(env.view.handle_scroll_down(inner.x + 2, inner.y + 4));
+        assert_eq!(env.view.cursor, 1);
+        assert_eq!(
+            env.view.hovered_index(),
+            Some(2),
+            "wheel scroll over sidebar must keep hover synced instead of clearing mouse_pos"
+        );
+
+        // Enter live-send mode on session 1: wheel scrolling over an overflowing
+        // sidebar scrolls the viewport without changing `cursor` / live target.
+        let live_id = env.view.selected_session.clone().unwrap();
+        env.view.live_send = Some(LiveSendState {
+            session_id: live_id.clone(),
+            title: "session1".to_string(),
+            tmux_name: "aoe_test_live_scroll".to_string(),
+            target: LiveSendTarget::Agent,
+            exit_chords: Vec::new(),
+            leader: None,
+        });
+        assert_eq!(env.view.list_scroll_offset, 0);
+        assert!(env.view.handle_scroll_down(inner.x + 2, inner.y + 4));
+        assert_eq!(
+            env.view.cursor, 1,
+            "live-send wheel scroll must not move cursor"
+        );
+        assert_eq!(
+            env.view.selected_session.as_deref(),
+            Some(live_id.as_str()),
+            "live-send wheel scroll must not switch selected session"
+        );
+        assert!(
+            env.view.list_scroll_offset > 0,
+            "live-send wheel scroll over overflowing list must advance viewport"
+        );
+        let scrolled_offset = env.view.list_scroll_offset;
+        let _ = render_buf(&mut env.view, 120, 16);
+        assert_eq!(
+            env.view.list_scroll_offset, scrolled_offset,
+            "render must preserve detached wheel-scrolled viewport"
+        );
+
+        // Clicking `[N more above]` indicator row in live-send must NOT exit live-send.
+        assert!(
+            !env.view.handle_empty_list_click(inner.x + 2, inner.y),
+            "clicking `[N more above]` indicator must not exit live-send"
+        );
+        assert!(env.view.live_send.is_some());
+
+        // Clicking a newly revealed card switches selection cleanly without jumping.
+        let revealed_idx = env
+            .view
+            .list_row_to_item
+            .iter()
+            .filter_map(|v| *v)
+            .last()
+            .expect("visible item");
+        let revealed_row = inner.y
+            + env
+                .view
+                .list_row_to_item
+                .iter()
+                .position(|v| *v == Some(revealed_idx))
+                .unwrap() as u16;
+        let _ = env.view.handle_click(inner.x + 2, revealed_row);
+        assert_eq!(env.view.cursor, revealed_idx);
+        let _ = render_buf(&mut env.view, 120, 16);
+        assert_eq!(
+            env.view.list_scroll_offset, scrolled_offset,
+            "clicking a revealed card after detached scroll must not jump viewport"
+        );
+
+        // Boundary edge cases in `scroll_list_cursor`:
+        // 1) After detached scroll + exiting live-send with cursor at top (0),
+        //    wheel-up at the boundary clears `list_scroll_detached` and re-syncs
+        //    the viewport back to cursor 0, returning `true`.
+        env.view.live_send = None;
+        env.view.cursor = 0;
+        env.view.update_selected();
+        env.view.list_scroll_offset = scrolled_offset;
+        env.view.list_scroll_detached = true;
+        assert!(
+            env.view.handle_scroll_up(inner.x + 2, inner.y + 4),
+            "boundary scroll-up must clear detached viewport and request redraw"
+        );
+        assert!(!env.view.list_scroll_detached);
+        assert_eq!(env.view.list_scroll_offset, 0);
+
+        // 2) At top boundary after keyboard nav cleared `mouse_pos`, wheel-up
+        //    over a card reveals hover and returns `true`; a second boundary
+        //    wheel-up at the exact same position with unchanged hover returns `false`.
+        env.view.mouse_pos = None;
+        assert_eq!(env.view.hovered_index(), None);
+        assert!(
+            env.view.handle_scroll_up(inner.x + 2, inner.y + 4),
+            "boundary wheel revealing hover after keyboard nav must trigger redraw"
+        );
+        assert_eq!(env.view.hovered_index(), Some(2));
+        assert!(
+            !env.view.handle_scroll_up(inner.x + 2, inner.y + 4),
+            "repeated boundary wheel with unchanged hover must return false"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn clicking_pinned_shelf_does_not_jump_workspace_list() {
+        let mut env = create_test_env_with_sessions(10);
+        // Keep archived section expanded so both the header and the archived
+        // session row sit in the pinned bottom shelf while the 9 active
+        // workspace sessions still overflow a 16-row terminal.
+        env.view.archived_section_collapsed = false;
+        env.view.cursor = 9;
+        env.view.update_selected();
+        env.view.toggle_archive_at_cursor().unwrap();
+        env.view.cursor = 0;
+        env.view.update_selected();
+        env.view.list_scroll_offset = 0;
+
+        let _ = render_buf(&mut env.view, 120, 16);
+        let list_len = env.view.shelf_start().expect("shelf must be present");
+        assert_eq!(env.view.list_scroll_offset, 0);
+        assert!(env.view.shelf_inner_area.height >= 2);
+        let shelf_session_y = env.view.shelf_inner_area.y + 1;
+        let shelf_x = env.view.shelf_inner_area.x + 1;
+
+        // Click the archived session row inside the pinned shelf and re-render:
+        // `cursor` moves into the shelf (`>= list_len`), while the workspace
+        // list must stay anchored at 0 instead of jumping to its bottom.
+        let _ = env.view.handle_click(shelf_x, shelf_session_y);
+        assert!(
+            env.view.cursor >= list_len,
+            "clicking the archived shelf session must select it in the shelf"
+        );
+        let _ = render_buf(&mut env.view, 120, 16);
+        assert_eq!(
+            env.view.list_scroll_offset, 0,
+            "clicking a pinned shelf session must not jump the workspace list"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn row1_status_glyph_aligns_on_exact_same_column_across_statuses_and_title_lengths() {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+
+        let cases: &[(&str, Status, bool)] = &[
+            ("api", Status::Running, false),
+            (
+                "very-long-session-title-that-truncates-inside-the-sidebar",
+                Status::Running,
+                false,
+            ),
+            ("api", Status::Waiting, false),
+            (
+                "very-long-session-title-that-truncates-inside-the-sidebar",
+                Status::Waiting,
+                false,
+            ),
+            ("api", Status::Idle, false),
+            (
+                "very-long-session-title-that-truncates-inside-the-sidebar",
+                Status::Idle,
+                false,
+            ),
+            ("api", Status::Idle, true),
+            ("api", Status::Stopped, false),
+            ("api", Status::Error, false),
+            ("api", Status::Starting, false),
+        ];
+
+        for &(title, status, unread) in cases {
+            env.view.mutate_instance(&id, |inst| {
+                inst.title = title.to_string();
+                inst.status = status;
+                if unread {
+                    inst.mark_unread();
+                } else {
+                    inst.mark_read();
+                }
+            });
+            env.view.flat_items = env.view.build_flat_items();
+            let buf = render_buf(&mut env.view, 120, 40);
+            let inner = env.view.list_inner_area;
+            let expected_col = inner.x + inner.width - 2;
+            let trailing_col = inner.x + inner.width - 1;
+            let row_y = inner.y;
+
+            let glyph = buf[(expected_col, row_y)].symbol();
+            let trailing = buf[(trailing_col, row_y)].symbol();
+            assert_ne!(
+                glyph, " ",
+                "status glyph missing at col {expected_col} for title={title:?} status={status:?} unread={unread}"
+            );
+            assert_eq!(
+                trailing, " ",
+                "right breathing-room cell should be space at col {trailing_col} for title={title:?} status={status:?}"
+            );
+            assert!(
+                buf[(expected_col, row_y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD),
+                "status glyph at col {expected_col} must be bold for status={status:?}"
+            );
+        }
+    }
 }

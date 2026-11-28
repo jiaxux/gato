@@ -56,7 +56,30 @@ pub(super) fn processes_matching(
 ) -> Vec<bool> {
     let n = env_needles.len();
     let mut found = vec![false; n];
-    let mut remaining = n;
+    let mut env_index: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut cmd_indices: Vec<(usize, &str)> = Vec::new();
+    let mut remaining = 0usize;
+    for i in 0..n {
+        let mut matchable = false;
+        if !env_needles[i].is_empty() {
+            env_index
+                .entry(env_needles[i].as_str())
+                .or_default()
+                .push(i);
+            matchable = true;
+        }
+        if let Some(needle) = cmdline_needles[i].as_deref().filter(|s| !s.is_empty()) {
+            cmd_indices.push((i, needle));
+            matchable = true;
+        }
+        if matchable {
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
+        return found;
+    }
+
     let Ok(entries) = fs::read_dir("/proc") else {
         return found;
     };
@@ -70,26 +93,41 @@ pub(super) fn processes_matching(
         }
         let dir = entry.path();
 
-        let environ_raw = fs::read(dir.join("environ")).unwrap_or_default();
-        let environ = String::from_utf8_lossy(&environ_raw);
-        let env_entries: std::collections::HashSet<&str> =
-            environ.split('\0').filter(|s| !s.is_empty()).collect();
-
-        let cmd_raw = fs::read(dir.join("cmdline")).unwrap_or_default();
-        let cmdline = String::from_utf8_lossy(&cmd_raw).replace('\0', " ");
-
-        for i in 0..n {
-            if found[i] {
-                continue;
+        if !env_index.is_empty() {
+            if let Ok(environ_raw) = fs::read(dir.join("environ")) {
+                let environ = String::from_utf8_lossy(&environ_raw);
+                for entry_str in environ.split('\0').filter(|s| !s.is_empty()) {
+                    if let Some(indices) = env_index.get(entry_str) {
+                        for &i in indices {
+                            if !found[i] {
+                                found[i] = true;
+                                remaining -= 1;
+                            }
+                        }
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
             }
-            let env_hit =
-                !env_needles[i].is_empty() && env_entries.contains(env_needles[i].as_str());
-            let cmd_hit = cmdline_needles[i]
-                .as_deref()
-                .is_some_and(|s| !s.is_empty() && cmdline.contains(s));
-            if env_hit || cmd_hit {
-                found[i] = true;
-                remaining -= 1;
+        }
+        if remaining == 0 {
+            break;
+        }
+
+        let need_cmd = cmd_indices.iter().any(|&(i, _)| !found[i]);
+        if need_cmd {
+            if let Ok(cmd_raw) = fs::read(dir.join("cmdline")) {
+                let cmdline = String::from_utf8_lossy(&cmd_raw).replace('\0', " ");
+                for &(i, needle) in &cmd_indices {
+                    if !found[i] && cmdline.contains(needle) {
+                        found[i] = true;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -165,24 +203,27 @@ pub(super) fn sample_system() -> super::metrics::SystemReading {
     (cpu, None, load, (total, total.saturating_sub(free)))
 }
 
-pub(super) fn process_snapshot() -> Vec<super::metrics::ProcessRecord> {
+pub(super) fn process_snapshot_with_cpu() -> (Vec<super::metrics::ProcessRecord>, Option<f64>) {
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
     let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    entries
+    let records = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
             let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
             let end = stat.rfind(')')?;
-            let fields: Vec<&str> = stat[end + 2..].split_whitespace().collect();
-            let ppid = fields.get(1)?.parse().ok()?;
-            let utime: u64 = fields.get(11)?.parse().ok()?;
-            let stime: u64 = fields.get(12)?.parse().ok()?;
-            let start_id = fields.get(19)?.parse().ok()?;
-            let rss_pages: i64 = fields.get(21)?.parse().ok()?;
+            let mut fields = stat[end + 2..].split_whitespace();
+            let ppid = fields.nth(1)?.parse().ok()?;
+            // Relative offsets after consuming index 1 (ppid):
+            // 11 - 1 - 1 = 9 -> utime, next -> stime (12),
+            // 19 - 12 - 1 = 6 -> start_id, 21 - 19 - 1 = 1 -> rss_pages.
+            let utime: u64 = fields.nth(9)?.parse().ok()?;
+            let stime: u64 = fields.next()?.parse().ok()?;
+            let start_id = fields.nth(6)?.parse().ok()?;
+            let rss_pages: i64 = fields.nth(1)?.parse().ok()?;
             Some(super::metrics::ProcessRecord {
                 pid,
                 ppid,
@@ -191,7 +232,8 @@ pub(super) fn process_snapshot() -> Vec<super::metrics::ProcessRecord> {
                 cpu_seconds: (utime + stime) as f64 / hz,
             })
         })
-        .collect()
+        .collect();
+    (records, None)
 }
 
 fn kib_to_bytes(kib: u64) -> u64 {
@@ -302,8 +344,11 @@ fn parse_stat_field(content: &str, field_idx: usize) -> Option<i64> {
     // Fields after comm start at index 2 (state is index 2)
     // So field_idx 4 means we want the 3rd field after comm (index 2 in after_comm split)
     let adjusted_idx = field_idx.checked_sub(2)?;
-    let fields: Vec<&str> = after_comm.split_whitespace().collect();
-    fields.get(adjusted_idx)?.parse().ok()
+    after_comm
+        .split_whitespace()
+        .nth(adjusted_idx)?
+        .parse()
+        .ok()
 }
 
 /// Prevents user-idle system sleep by holding a `systemd-inhibit` block lock.
