@@ -1,12 +1,14 @@
 <div align="center">
 
 <a href="#1-command-a-fleet-of-agents">
-  <img src="assets/logo.png" alt="Gato — Wizard Rico" width="172">
+  <img src="assets/logo.png" alt="Gato — Good Agents Orchestrator (Wizard Rico)" width="172">
 </a>
 
 <h1>Gato</h1>
 
-<h3><em>Wizard Rico's Kanagawa Command Center for Parallel AI Coding Agents</em></h3>
+<h3><strong>G</strong>ood <strong>A</strong>gen<strong>T</strong>s <strong>O</strong>rchestrator</h3>
+
+<p><em>Wizard Rico's Kanagawa Command Center for Parallel AI Coding Agents</em></p>
 
 <p>
   Orchestrate <strong>Antigravity</strong>, <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Gemini</strong> &amp; friends side by side in one calm 60fps terminal —<br>
@@ -44,7 +46,7 @@
 
 Running one AI coding agent in a terminal tab is easy. Running **five** across branches, git worktrees, and a remote GPU box over SSH? That's how tabs multiply like gremlins at midnight.
 
-**Gato** (`gato`) puts **Wizard Rico** at the helm: a razor-sharp, full-height **Kanagawa Wave** terminal command center that launches, monitors, and orchestrates parallel AI agents side by side — complete with real **Kitty Graphics** brand logos, clickable inline **Image / PDF / Video** previews right over SSH, **Neovim-style `init.lua`** configuration, and a 120Hz **iPhone PWA** over Tailscale.
+**Gato** (**G**ood **A**gen**T**s **O**rchestrator, `gato`) puts **Wizard Rico** at the helm: a razor-sharp, full-height **Kanagawa Wave** terminal command center that launches, monitors, and orchestrates parallel AI agents side by side — complete with real **Kitty Graphics** brand logos, clickable inline **Image / PDF / Video** previews right over SSH, **Neovim-style `init.lua`** configuration, and a 120Hz **iPhone PWA** over Tailscale.
 
 ---
 
