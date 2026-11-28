@@ -1341,16 +1341,18 @@ fn spawn_antigravity_fork_trigger(
             };
 
             let is_ready = |lower: &str| {
-                let ready = lower
+                let tail: Vec<&str> = lower
                     .lines()
                     .filter(|l| !l.trim().is_empty())
                     .rev()
                     .take(3)
-                    .any(|line| line.contains("? for shortcuts"));
+                    .collect();
+                let ready = tail.iter().any(|line| line.contains("? for shortcuts"));
+                let busy = tail.iter().any(|line| line.contains("esc to cancel"));
                 let blocked = lower.contains("do you trust the contents")
                     || lower.contains("not signed in")
                     || lower.contains("signing in");
-                ready && !blocked
+                ready && !busy && !blocked
             };
 
             let latest_title = || {

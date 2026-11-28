@@ -405,6 +405,10 @@ pub(super) struct PreviewCache {
     /// `tmux capture-pane` subprocess while the cached window still covers
     /// the requested scroll.
     pub(super) captured_lines: usize,
+    /// Monotonic counter incremented each time `store_capture` writes fresh
+    /// content, used by `paint_clickable_media_links` to avoid re-statting the
+    /// filesystem on every frame during animations or cursor moves.
+    pub(super) generation: u64,
     /// Lazily parsed ratatui `Text` view of `content`. Populated on the
     /// first render after a refresh that wasn't a no-op; reused as-is
     /// on every subsequent render until `content` is replaced. The
@@ -428,6 +432,7 @@ impl Default for PreviewCache {
             last_refresh: Instant::now(),
             dimensions: (0, 0),
             captured_lines: 0,
+            generation: 0,
             parsed_text: None,
         }
     }
@@ -467,6 +472,7 @@ impl PreviewCache {
     ) -> usize {
         self.captured_lines = content.lines().count();
         self.content = content;
+        self.generation = self.generation.wrapping_add(1);
         // Invalidate the cached parse; the next `ensure_parsed` re-runs
         // `ansi-to-tui`.
         self.parsed_text = None;
@@ -475,6 +481,44 @@ impl PreviewCache {
         self.last_refresh = Instant::now();
         self.captured_lines
     }
+}
+
+/// Duration of the sidebar collapse/expand cubic ease-out width glide.
+pub(super) const SIDEBAR_ANIM_DURATION: Duration = Duration::from_millis(150);
+
+/// Active cubic ease-out width glide for sidebar collapse/expand transitions.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SidebarAnimation {
+    pub(super) started_at: Instant,
+    pub(super) from_width: u16,
+    pub(super) to_collapsed: bool,
+}
+
+/// Cache key for clickable media link spans painted over the visible preview rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MediaLinkCacheKey {
+    pub(super) session_id: String,
+    pub(super) project_path: String,
+    pub(super) view_mode: ViewMode,
+    pub(super) cache_generation: u64,
+    pub(super) parsed_ptr: usize,
+    pub(super) parsed_len: usize,
+    pub(super) first_line: usize,
+    pub(super) max_rows: usize,
+    pub(super) structured_hash: Option<u64>,
+}
+
+/// Re-stat TTL so newly written media files appear without per-frame disk I/O
+/// during 60fps animations or rapid cursor moves.
+pub(super) const MEDIA_LINKS_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Cached `(rel_row, start_col, end_col)` clickable media spans for the current
+/// visible preview window.
+#[derive(Default)]
+pub(super) struct MediaLinkCache {
+    pub(super) key: Option<MediaLinkCacheKey>,
+    pub(super) cached_at: Option<Instant>,
+    pub(super) spans: Vec<(usize, usize, usize)>,
 }
 
 /// Per-frame durations for the preview pipeline's two fork/CPU phases.
@@ -801,6 +845,8 @@ pub struct HomeView {
     /// (`leader b`). Persisted to `app_state.home_sidebar_collapsed` so the
     /// choice survives restarts.
     pub(super) sidebar_collapsed: bool,
+    /// Active cubic ease-out width glide when toggling `sidebar_collapsed`.
+    pub(super) sidebar_anim: Option<SidebarAnimation>,
     /// Whether the outer terminal supports Kitty Graphics Protocol brand logos
     /// for sidebar rows. Disabled in tests and unsupported terminals so rows
     /// fall back to 1-cell Unicode icons.
@@ -1042,6 +1088,7 @@ pub struct HomeView {
     pub(super) terminal_preview_cache: PreviewCache,
     pub(super) container_terminal_preview_cache: PreviewCache,
     pub(super) tool_preview_cache: PreviewCache,
+    pub(super) media_link_cache: MediaLinkCache,
 
     /// Per-frame timing of the preview pipeline's two latency-sensitive
     /// phases, reset by `App::render` before each `render` and populated
@@ -1102,6 +1149,10 @@ pub struct HomeView {
     /// keep working; clicks use the inner rect so we don't try to select
     /// the border row.
     pub(super) list_inner_area: Rect,
+    /// Per-visual-row mapping from `row - list_inner_area.y` to `flat_items`
+    /// index, populated during `render_list` so 2-line session cards and 1-line
+    /// group headers share exact hit-testing for click, hover, and right-click.
+    pub(super) list_row_to_item: Vec<Option<usize>>,
     /// Inner content rect of the pinned bottom "shelf" that holds the
     /// synthetic Trash / Archived sections, rendered below the scrolling list
     /// and its divider. Zeroed on frames with no shelf (nothing trashed or
@@ -2518,6 +2569,7 @@ impl HomeView {
                 .as_ref()
                 .and_then(|c| c.app_state.home_sidebar_collapsed)
                 .unwrap_or(false),
+            sidebar_anim: None,
             kitty_icons_enabled: false,
             agent_icon_slots: Vec::new(),
             collapse_button_area: Rect::default(),
@@ -2630,6 +2682,7 @@ impl HomeView {
             terminal_preview_cache: PreviewCache::default(),
             container_terminal_preview_cache: PreviewCache::default(),
             tool_preview_cache: PreviewCache::default(),
+            media_link_cache: MediaLinkCache::default(),
             preview_scroll_offset: 0,
             preview_scroll_offsets: HashMap::new(),
             preview_text_view: PreviewTextView::default(),
@@ -2640,6 +2693,7 @@ impl HomeView {
             diff_area: Rect::default(),
             list_area: Rect::default(),
             list_inner_area: Rect::default(),
+            list_row_to_item: Vec::new(),
             shelf_inner_area: Rect::default(),
             mouse_pos: None,
             last_click: None,
@@ -2677,7 +2731,7 @@ impl HomeView {
             show_preview_info: user_config
                 .as_ref()
                 .and_then(|c| c.app_state.show_preview_info)
-                .unwrap_or(true),
+                .unwrap_or(false),
             archived_section_collapsed: user_config
                 .as_ref()
                 .and_then(|c| c.app_state.archived_section_collapsed)
@@ -5255,20 +5309,30 @@ impl HomeView {
     }
 
     pub(in crate::tui) fn is_media_animating(&self) -> bool {
-        self.media_preview
-            .as_ref()
-            .is_some_and(|m| m.is_animating() || m.is_close_finished())
+        self.is_sidebar_sliding()
+            || self
+                .media_preview
+                .as_ref()
+                .is_some_and(|m| m.is_animating() || m.is_close_finished())
     }
 
     pub(in crate::tui) fn tick_media_animation(&mut self) -> bool {
-        let Some(media) = self.media_preview.as_ref() else {
-            return false;
-        };
-        if media.is_close_finished() {
-            self.media_preview = None;
-            return true;
+        let mut dirty = false;
+        if let Some(anim) = self.sidebar_anim {
+            dirty = true;
+            if anim.started_at.elapsed() >= SIDEBAR_ANIM_DURATION {
+                self.sidebar_anim = None;
+            }
         }
-        media.is_animating()
+        if let Some(media) = self.media_preview.as_ref() {
+            if media.is_close_finished() {
+                self.media_preview = None;
+                dirty = true;
+            } else if media.is_animating() {
+                dirty = true;
+            }
+        }
+        dirty
     }
 
     pub(in crate::tui) fn media_preview_graphic(
@@ -5517,21 +5581,84 @@ impl HomeView {
     }
 
     pub fn shrink_list(&mut self) {
+        self.sidebar_anim = None;
         self.list_width = self.list_width.saturating_sub(5).max(10);
         self.save_list_width();
     }
 
     pub fn grow_list(&mut self) {
+        self.sidebar_anim = None;
         self.list_width = (self.list_width + 5).min(80);
         self.save_list_width();
     }
 
+    /// Clamped expanded sidebar width for a given horizontal main-area width,
+    /// leaving room for the 1-column gutter and `PREVIEW_MIN_WIDTH`.
+    pub(super) fn effective_list_width_for(&self, available_width: u16) -> u16 {
+        let max_w = available_width
+            .saturating_sub(crate::tui::responsive::PREVIEW_MIN_WIDTH.saturating_add(1));
+        self.list_width.min(max_w).max(10)
+    }
+
+    /// Interpolated sidebar width during an active collapse/expand glide, or
+    /// `None` once settled (or when the viewport is in stacked mode).
+    pub(super) fn sidebar_animated_width(&mut self, available_width: u16) -> Option<u16> {
+        let anim = self.sidebar_anim?;
+        if available_width < crate::tui::responsive::STACKED_BREAKPOINT {
+            self.sidebar_anim = None;
+            return None;
+        }
+        let elapsed = anim.started_at.elapsed();
+        if elapsed >= SIDEBAR_ANIM_DURATION {
+            self.sidebar_anim = None;
+            return None;
+        }
+        let t = (elapsed.as_secs_f32() / SIDEBAR_ANIM_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        let eased = 1.0 - inv * inv * inv; // cubic ease-out
+        let min_w = crate::tui::responsive::COLLAPSED_STRIP_WIDTH.min(available_width);
+        let expanded_w = self.effective_list_width_for(available_width);
+        let target_w = if anim.to_collapsed { min_w } else { expanded_w };
+        let start_w = anim.from_width.clamp(min_w, expanded_w.max(min_w));
+        let interp = start_w as f32 + (target_w as f32 - start_w as f32) * eased;
+        Some((interp.round() as i32).clamp(min_w as i32, expanded_w.max(min_w) as i32) as u16)
+    }
+
+    /// True while the sidebar collapse/expand animation is still in flight.
+    pub(super) fn is_sidebar_sliding(&self) -> bool {
+        self.sidebar_anim
+            .is_some_and(|anim| anim.started_at.elapsed() < SIDEBAR_ANIM_DURATION)
+    }
+
     /// Collapse the session list to a narrow click-to-expand strip, or
-    /// re-expand it. The next render reflows the preview into the freed
-    /// width; in live mode the resize loop pushes the new geometry to the
-    /// agent's pane. Persisted so the choice survives restarts.
+    /// re-expand it. The next render glides the sidebar width smoothly with a
+    /// cubic ease-out curve; in live mode the resize loop pushes the new
+    /// geometry to the agent's pane. Persisted so the choice survives restarts.
     pub fn toggle_sidebar_collapsed(&mut self) {
+        let avail = self.main_area_width;
+        let current_width = if avail >= crate::tui::responsive::STACKED_BREAKPOINT {
+            self.sidebar_animated_width(avail).unwrap_or_else(|| {
+                if self.sidebar_collapsed {
+                    crate::tui::responsive::COLLAPSED_STRIP_WIDTH.min(avail)
+                } else {
+                    self.effective_list_width_for(avail)
+                }
+            })
+        } else if self.sidebar_collapsed {
+            crate::tui::responsive::COLLAPSED_STRIP_WIDTH
+        } else {
+            self.list_width
+        };
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        if avail == 0 || avail >= crate::tui::responsive::STACKED_BREAKPOINT {
+            self.sidebar_anim = Some(SidebarAnimation {
+                started_at: Instant::now(),
+                from_width: current_width,
+                to_collapsed: self.sidebar_collapsed,
+            });
+        } else {
+            self.sidebar_anim = None;
+        }
         self.save_sidebar_collapsed();
     }
 

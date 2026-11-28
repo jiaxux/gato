@@ -21,6 +21,7 @@
   <img src="https://img.shields.io/badge/Kanagawa%20Wave-TUI-D27E99?style=flat-square&labelColor=1F1F28" alt="Kanagawa Wave">
   <img src="https://img.shields.io/badge/SSH%20Ready-PDF%20%2F%20Image%20%2F%20Video-7AA89F?style=flat-square&labelColor=1F1F28" alt="SSH Ready">
   <img src="https://img.shields.io/badge/Platform-macOS%20%26%20Linux-98BB6C?style=flat-square&labelColor=1F1F28" alt="macOS & Linux">
+  <img src="https://img.shields.io/badge/Mobile%20PWA-Tailscale%20%2F%20iPhone-FFA066?style=flat-square&labelColor=1F1F28" alt="iPhone PWA over Tailscale">
   <img src="https://img.shields.io/badge/Multiplexer-tmux-7AA89F?style=flat-square&labelColor=1F1F28&logo=tmux&logoColor=7AA89F" alt="tmux">
 </p>
 
@@ -138,6 +139,23 @@ gato.setup({
 ```
 
 **Built-in `require("gato")` helpers**: `gato.setup(opts)` · `gato.is_ssh()` · `gato.os()` · `gato.hostname()` · `gato.env(name, default)` · `gato.config_dir()`. Syntax or runtime errors in `init.lua` never crash Gato — you get a clear warning and clean fallback to `config.toml`.
+
+---
+
+## 5. Control Your Fleet from iPhone over Tailscale
+
+Step away from your desk without losing touch with your agents. `gato serve --remote` turns your Mac or Linux workstation into a private, mobile-first **PWA** with automatic **Tailscale Funnel** detection (stable `https://<machine>.ts.net` URL) or Cloudflare Tunnel fallback:
+
+```bash
+# Auto-detects Tailscale (stable .ts.net HTTPS URL) + prints QR code
+gato serve --remote --daemon
+
+# Optional: lock with a passphrase + keep running across restarts
+gato serve --remote --auth passphrase --passphrase "your-secret" --daemon
+```
+
+- **Install like a native iPhone app**: open the `.ts.net` URL in Safari on iOS and tap **Share → Add to Home Screen** — launches full-screen with Wizard Rico's app icon, Kanban/fleet view, live terminal + chat input, diffs, and Web Push notifications when an agent finishes or waits for approval.
+- **Survives restarts**: because Tailscale gives your machine a permanent `.ts.net` hostname, your pinned iPhone app keeps working seamlessly after `gato serve --restart`.
 
 ---
 

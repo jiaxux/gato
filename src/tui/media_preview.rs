@@ -15,8 +15,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SLIDE_OPEN_DURATION: Duration = Duration::from_millis(160);
+const SLIDE_OPEN_DURATION: Duration = Duration::from_millis(170);
 const SLIDE_CLOSE_DURATION: Duration = Duration::from_millis(140);
+/// Docked slide progress threshold at which the Kitty graphic is placed.
+/// Waiting until the split has nearly settled avoids repeated Kitty uploads/
+/// placements across intermediate narrow slide frames while keeping the final
+/// image crisp as soon as the split lands.
+const DOCKED_GRAPHIC_PROGRESS_THRESHOLD: f32 = 0.98;
+
+/// Smooth cubic ease-out curve on `0.0..=1.0` (`1 - (1 - t)^3`).
+/// Gives distinct column motion on every 16ms frame while settling smoothly.
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// RAII cleanup guard for temporary files created during PDF/image conversion
+/// so a failed conversion or panic never leaks files in `$TMPDIR`.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 use base64::Engine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -199,6 +221,9 @@ pub(crate) struct MediaPreviewView {
     /// Smooth slide-in / slide-out animation clock for the docked split panel.
     slide_started: Instant,
     slide_closing: bool,
+    /// Starting progress (`0.0..=1.0`) for the current slide segment so
+    /// mid-animation reversals (`begin_close` / `cancel_close`) never jump.
+    slide_from: f32,
 }
 
 impl MediaPreviewView {
@@ -249,6 +274,7 @@ impl MediaPreviewView {
             list_scroll_offset: 0,
             slide_started: Instant::now(),
             slide_closing: false,
+            slide_from: 0.0,
         };
         if let Some(path) = initial_path {
             view.focus_path(&path);
@@ -274,6 +300,7 @@ impl MediaPreviewView {
         if self.layout != layout && layout == MediaPreviewLayout::Docked {
             self.slide_started = Instant::now();
             self.slide_closing = false;
+            self.slide_from = 0.0;
         }
         self.layout = layout;
     }
@@ -288,12 +315,16 @@ impl MediaPreviewView {
 
     /// Begin a smooth slide-out animation for a docked panel. Returns `true`
     /// when the panel should be dropped immediately (e.g. Full mode or already
-    /// finished closing).
+    /// finished closing). Clears `current_graphic` immediately so Kitty
+    /// graphics disappear on frame 0 and never ghost over the chat while the
+    /// split recedes.
     pub(crate) fn begin_close(&mut self) -> bool {
-        if !self.is_docked() {
+        self.current_graphic = None;
+        if !self.is_docked() || self.is_close_finished() {
             return true;
         }
         if !self.slide_closing {
+            self.slide_from = self.docked_slide_progress();
             self.slide_closing = true;
             self.slide_started = Instant::now();
         }
@@ -304,6 +335,7 @@ impl MediaPreviewView {
     /// before the previous panel finished closing).
     pub(crate) fn cancel_close(&mut self) {
         if self.slide_closing {
+            self.slide_from = self.docked_slide_progress();
             self.slide_closing = false;
             self.slide_started = Instant::now();
         }
@@ -312,6 +344,10 @@ impl MediaPreviewView {
     /// Cubic ease-out progress in `0.0..=1.0` representing how open the docked
     /// split currently is.
     pub(crate) fn docked_slide_progress(&self) -> f32 {
+        self.docked_slide_progress_at(self.slide_started.elapsed())
+    }
+
+    fn docked_slide_progress_at(&self, elapsed: Duration) -> f32 {
         if !self.is_docked() {
             return 1.0;
         }
@@ -320,13 +356,12 @@ impl MediaPreviewView {
         } else {
             SLIDE_OPEN_DURATION
         };
-        let raw =
-            (self.slide_started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - raw).powi(3);
+        let raw = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+        let eased = ease_out_cubic(raw);
         if self.slide_closing {
-            1.0 - eased
+            (self.slide_from * (1.0 - eased)).clamp(0.0, 1.0)
         } else {
-            eased
+            (self.slide_from + (1.0 - self.slide_from) * eased).clamp(0.0, 1.0)
         }
     }
 
@@ -408,6 +443,7 @@ impl MediaPreviewView {
     pub(crate) fn poll(&mut self) -> bool {
         let mut changed = false;
         let current_gen = self.generation.load(Ordering::Relaxed);
+        let active_key = self.current_render_key();
         while let Ok(res) = self.result_rx.try_recv() {
             if res.generation != current_gen {
                 continue;
@@ -415,6 +451,7 @@ impl MediaPreviewView {
             if self.loading_key.as_ref() == Some(&res.key) {
                 self.loading_key = None;
             }
+            let is_current = active_key.as_ref() == Some(&res.key);
             match res.outcome {
                 Ok(mut frame) => {
                     self.next_graphic_key = self.next_graphic_key.wrapping_add(1).max(1);
@@ -423,17 +460,23 @@ impl MediaPreviewView {
                         let meta = self.meta_by_path.entry(path.to_path_buf()).or_default();
                         if let Some(pages) = frame.pdf_pages {
                             meta.pdf_pages = Some(pages);
-                            self.pdf_page = self.pdf_page.clamp(1, pages.max(1));
+                            if is_current {
+                                self.pdf_page = self.pdf_page.clamp(1, pages.max(1));
+                            }
                         }
                         if let Some(dur) = frame.video_duration_secs {
                             meta.video_duration_secs = Some(dur);
                         }
                     }
                     self.insert_cache(res.key, frame);
-                    self.last_error = None;
+                    if is_current {
+                        self.last_error = None;
+                    }
                 }
                 Err(err) => {
-                    self.last_error = Some(err);
+                    if is_current {
+                        self.last_error = Some(err);
+                    }
                 }
             }
             changed = true;
@@ -532,6 +575,11 @@ impl MediaPreviewView {
     }
 
     pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) -> MediaPreviewMouseResult {
+        // Ignore all clicks/scrolls while the docked split is sliding out so
+        // interaction passes straight through to the chat pane underneath.
+        if self.slide_closing {
+            return MediaPreviewMouseResult::Ignored;
+        }
         let col = mouse.column;
         let row = mouse.row;
         let in_outer = rect_contains(self.outer_area, col, row);
@@ -994,7 +1042,9 @@ impl MediaPreviewView {
                 }
                 if canvas.width >= 2
                     && canvas.height >= 1
-                    && (!self.is_docked() || self.docked_slide_progress() >= 0.85)
+                    && !self.slide_closing
+                    && (!self.is_docked()
+                        || self.docked_slide_progress() >= DOCKED_GRAPHIC_PROGRESS_THRESHOLD)
                 {
                     let (cw, ch) = terminal_cell_pixel_aspect();
                     let (x, y, cols, rows) =
@@ -1114,15 +1164,15 @@ impl MediaPreviewView {
                         style: Style,
                         target: &mut Rect| {
             let w = unicode_width::UnicodeWidthStr::width(label) as u16;
-            if *x + w > max_x {
+            if x.saturating_add(w) > max_x {
                 return;
             }
             *target = Rect::new(*x, y, w, 1);
             spans.push(Span::styled(label, style));
-            *x += w;
+            *x = x.saturating_add(w);
             if *x < max_x {
                 spans.push(Span::styled(" ", spacer_style));
-                *x += 1;
+                *x = x.saturating_add(1);
             }
         };
 
@@ -1162,12 +1212,12 @@ impl MediaPreviewView {
         let close_label = " × ";
         let toggle_w = unicode_width::UnicodeWidthStr::width(toggle_label) as u16;
         let close_w = unicode_width::UnicodeWidthStr::width(close_label) as u16;
-        let right_total = toggle_w + 1 + close_w;
-        if x + right_total <= max_x {
-            let pad = max_x - x - right_total;
+        let right_total = toggle_w.saturating_add(1).saturating_add(close_w);
+        if x.saturating_add(right_total) <= max_x {
+            let pad = max_x.saturating_sub(x).saturating_sub(right_total);
             if pad > 0 {
                 spans.push(Span::styled(" ".repeat(pad as usize), spacer_style));
-                x += pad;
+                x = x.saturating_add(pad);
             }
             push_btn(
                 &mut x,
@@ -1176,10 +1226,10 @@ impl MediaPreviewView {
                 layout_btn_style,
                 &mut self.buttons.toggle_layout,
             );
-            if x + close_w <= max_x {
+            if x.saturating_add(close_w) <= max_x {
                 self.buttons.close = Rect::new(x, y, close_w, 1);
                 spans.push(Span::styled(close_label, close_style));
-                x += close_w;
+                x = x.saturating_add(close_w);
             }
         }
         if x < max_x {
@@ -1413,6 +1463,10 @@ impl MediaPreviewView {
 
     fn refresh(&mut self) {
         let prev_path = self.selected_entry().map(|e| e.path.clone());
+        // Invalidate any in-flight background worker so pre-refresh bytes or
+        // errors cannot land after the cache/metadata reset.
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.loading_key = None;
         self.entries = discover_media_files(&self.workspace_root, &self.chat_snapshot);
         self.cache.clear();
         self.cache_order.clear();
@@ -1433,11 +1487,18 @@ impl MediaPreviewView {
 
     fn ensure_current_rendered(&mut self) {
         let Some(key) = self.current_render_key() else {
-            self.loading_key = None;
+            if self.loading_key.take().is_some() {
+                self.generation.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         };
         if self.cache.contains_key(&key) {
-            self.loading_key = None;
+            self.touch_cache(&key);
+            if self.loading_key.take().is_some() {
+                // Cancel any prior in-flight worker so its late completion
+                // cannot overwrite `last_error` or `pdf_page` for this item.
+                self.generation.fetch_add(1, Ordering::Relaxed);
+            }
             self.last_error = None;
             return;
         }
@@ -1450,13 +1511,20 @@ impl MediaPreviewView {
 
         let tx = self.result_tx.clone();
         let wake = Arc::clone(&self.wake);
+        let gen_counter = Arc::clone(&self.generation);
         let known_meta = key
             .path()
             .and_then(|p| self.meta_by_path.get(p).copied())
             .unwrap_or_default();
 
         std::thread::spawn(move || {
+            if gen_counter.load(Ordering::Relaxed) != gen {
+                return;
+            }
             let outcome = render_key_to_frame(&key, known_meta);
+            if gen_counter.load(Ordering::Relaxed) != gen {
+                return;
+            }
             let _ = tx.send(RenderResult {
                 generation: gen,
                 key,
@@ -1466,8 +1534,18 @@ impl MediaPreviewView {
         });
     }
 
+    fn touch_cache(&mut self, key: &RenderKey) {
+        if let Some(pos) = self.cache_order.iter().position(|k| k == key) {
+            if let Some(existing) = self.cache_order.remove(pos) {
+                self.cache_order.push_back(existing);
+            }
+        }
+    }
+
     fn insert_cache(&mut self, key: RenderKey, frame: RenderedFrame) {
-        if !self.cache.contains_key(&key) {
+        if self.cache.contains_key(&key) {
+            self.touch_cache(&key);
+        } else {
             if self.cache_order.len() >= MAX_CACHE_ENTRIES {
                 if let Some(oldest) = self.cache_order.pop_front() {
                     self.cache.remove(&oldest);
@@ -1560,6 +1638,64 @@ pub(crate) fn discover_media_files(root: &Path, chat_text: &str) -> Vec<MediaEnt
     out
 }
 
+fn is_leading_wrapper(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\''
+            | '`'
+            | '('
+            | '['
+            | '{'
+            | '<'
+            | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '*'
+            | '（'
+            | '「'
+            | '『'
+            | '【'
+            | '《'
+            | '，'
+            | '；'
+            | '：'
+            | '、'
+    )
+}
+
+fn is_trailing_wrapper(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\''
+            | '`'
+            | ')'
+            | ']'
+            | '}'
+            | '>'
+            | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '*'
+            | '.'
+            | '）'
+            | '」'
+            | '』'
+            | '】'
+            | '》'
+            | '，'
+            | '。'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+    )
+}
+
 /// Resolve a single candidate token (which may be a relative/absolute path,
 /// `~/...`, `file:///...`, or markdown `[label](target)`) to an existing media
 /// file on disk.
@@ -1574,35 +1710,18 @@ fn resolve_media_token(token: &str, root: &Path) -> Option<PathBuf> {
     }
 
     let mut cleaned = token
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\''
-                    | '`'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | '<'
-                    | '>'
-                    | ','
-                    | ';'
-                    | ':'
-                    | '!'
-                    | '?'
-                    | '*'
-            )
-        })
-        .trim_end_matches('.');
+        .trim_start_matches(|c: char| is_leading_wrapper(c) || c == ')' || c == ']' || c == '}')
+        .trim_end_matches(|c: char| is_trailing_wrapper(c) || c == '(' || c == '[' || c == '{');
     if cleaned.is_empty() {
         return None;
     }
 
-    // Strip `file://` prefix and optional `#fragment` / `?query`.
+    // Strip `file://` (or `file://localhost`) prefix and optional `#fragment` / `?query`.
     if let Some(rest) = cleaned.strip_prefix("file://") {
-        cleaned = rest;
+        cleaned = rest
+            .strip_prefix("localhost")
+            .filter(|s| s.starts_with('/'))
+            .unwrap_or(rest);
     } else if cleaned.contains("://") {
         return None;
     }
@@ -1652,20 +1771,39 @@ pub(crate) fn extract_media_paths_from_text(text: &str, root: &Path) -> Vec<Path
     found
 }
 
+fn is_media_token_sep(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '，' | '。'
+                | '；'
+                | '：'
+                | '、'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+        )
+}
+
 /// If the character cell at display column `col` on `line` falls inside a
 /// media file path (relative, absolute, `~/...`, `file://...`, or markdown
 /// link), return the resolved existing file path.
 pub(crate) fn extract_media_path_at_col(line: &str, col: usize, root: &Path) -> Option<PathBuf> {
     use unicode_width::UnicodeWidthChar;
 
-    // Walk whitespace-separated tokens tracking exact display column spans.
+    // Walk whitespace- or CJK-punctuation-separated tokens tracking exact display column spans.
     let mut cur_col = 0usize;
     let mut tok_start_byte: Option<usize> = None;
     let mut tok_start_col = 0usize;
 
     for (byte_idx, ch) in line.char_indices() {
         let w = ch.width().unwrap_or(0);
-        if ch.is_whitespace() {
+        if is_media_token_sep(ch) {
             if let Some(start_b) = tok_start_byte.take() {
                 if col >= tok_start_col && col < cur_col {
                     return resolve_media_token(&line[start_b..byte_idx], root);
@@ -1685,25 +1823,37 @@ pub(crate) fn extract_media_path_at_col(line: &str, col: usize, root: &Path) -> 
     None
 }
 
-/// Fast pre-check so lines with no media extensions skip tokenization and
-/// filesystem `stat()` checks completely when highlighting clickable links.
+/// Zero-allocation pre-check so lines with no media extensions skip
+/// tokenization and filesystem `stat()` checks completely when highlighting
+/// clickable links.
 fn line_might_contain_media(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    if !bytes.contains(&b'.') {
-        return false;
-    }
-    let lower = line.to_ascii_lowercase();
-    const EXTS: &[&str] = &[
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".tif", ".tiff", ".pdf", ".mp4",
-        ".mov", ".mkv", ".webm", ".avi", ".m4v",
+    const EXTS: &[&[u8]] = &[
+        b"png", b"jpg", b"jpeg", b"webp", b"gif", b"svg", b"bmp", b"tif", b"tiff", b"pdf", b"mp4",
+        b"mov", b"mkv", b"webm", b"avi", b"m4v",
     ];
-    EXTS.iter().any(|ext| lower.contains(ext))
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            let rest = &bytes[i + 1..];
+            for ext in EXTS {
+                if rest.len() >= ext.len()
+                    && rest[..ext.len()].eq_ignore_ascii_case(ext)
+                    && (rest.len() == ext.len() || !rest[ext.len()].is_ascii_alphanumeric())
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Return display-column ranges `(start_col, end_col)` of every clickable media
 /// file path on `line` that exists on disk relative to `root`.
 pub(crate) fn extract_media_token_col_spans(line: &str, root: &Path) -> Vec<(usize, usize)> {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
     if !line_might_contain_media(line) {
         return Vec::new();
@@ -1715,23 +1865,59 @@ pub(crate) fn extract_media_token_col_spans(line: &str, root: &Path) -> Vec<(usi
     let mut tok_start_col = 0usize;
 
     let trim_span = |raw: &str, start_col: usize, end_col: usize| -> (usize, usize) {
+        // Markdown links:
+        // - Complete single-token `[label](target)`: strip only outer wrappers
+        //   around `[...](...)`, keeping the matching `[` and `)` underlined.
+        // - Split multi-word label tail `word](target)`: underline just `target`
+        //   so we don't highlight half a label.
+        if let Some(open) = raw.find("](") {
+            if let Some(close) = raw.rfind(')') {
+                if open + 2 < close {
+                    let prefix = &raw[..open];
+                    let leading_stripped =
+                        prefix.trim_start_matches(|c: char| is_leading_wrapper(c) && c != '[');
+                    if leading_stripped.starts_with('[') {
+                        let lead_bytes = prefix.len() - leading_stripped.len();
+                        let s_col = start_col.saturating_add(raw[..lead_bytes].width());
+                        // Keep the closing `)` that matches `](`, stripping any
+                        // extra outer trailing punctuation/wrappers after it.
+                        let target_close = raw[open + 2..]
+                            .find(')')
+                            .map(|rel| open + 2 + rel)
+                            .unwrap_or(close);
+                        let e_col = start_col.saturating_add(raw[..=target_close].width());
+                        if s_col < e_col {
+                            return (s_col, e_col);
+                        }
+                    } else {
+                        let target_slice = &raw[open + 2..close];
+                        let target_end = target_slice
+                            .find(')')
+                            .map(|rel| open + 2 + rel)
+                            .unwrap_or(close);
+                        let inner = &raw[open + 2..target_end];
+                        let trimmed_end = inner.trim_end_matches(is_trailing_wrapper);
+                        let s_col = start_col.saturating_add(raw[..open + 2].width());
+                        let e_col = s_col.saturating_add(trimmed_end.width());
+                        if s_col < e_col {
+                            return (s_col, e_col);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut s_col = start_col;
         let mut e_col = end_col;
         for ch in raw.chars() {
-            if matches!(
-                ch,
-                '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';' | ':' | '!' | '?' | '*'
-            ) {
-                s_col += ch.width().unwrap_or(0);
+            if is_leading_wrapper(ch) {
+                s_col = s_col.saturating_add(ch.width().unwrap_or(0));
             } else {
                 break;
             }
         }
         for ch in raw.chars().rev() {
-            if matches!(
-                ch,
-                '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '!' | '?' | '*' | '.'
-            ) {
+            if is_trailing_wrapper(ch) {
                 e_col = e_col.saturating_sub(ch.width().unwrap_or(0));
             } else {
                 break;
@@ -1746,7 +1932,7 @@ pub(crate) fn extract_media_token_col_spans(line: &str, root: &Path) -> Vec<(usi
 
     for (byte_idx, ch) in line.char_indices() {
         let w = ch.width().unwrap_or(0);
-        if ch.is_whitespace() {
+        if is_media_token_sep(ch) {
             if let Some(start_b) = tok_start_byte.take() {
                 let raw = &line[start_b..byte_idx];
                 if line_might_contain_media(raw) && resolve_media_token(raw, root).is_some() {
@@ -1757,7 +1943,7 @@ pub(crate) fn extract_media_token_col_spans(line: &str, root: &Path) -> Vec<(usi
             tok_start_byte = Some(byte_idx);
             tok_start_col = cur_col;
         }
-        cur_col += w;
+        cur_col = cur_col.saturating_add(w);
     }
     if let Some(start_b) = tok_start_byte {
         let raw = &line[start_b..];
@@ -1920,6 +2106,7 @@ fn convert_raster_to_png(path: &Path) -> Result<Vec<u8>, String> {
     #[cfg(target_os = "macos")]
     {
         let tmp = unique_temp_path("aoe-img", "png");
+        let _guard = TempFileGuard(tmp.clone());
         let ok = Command::new("sips")
             .args(["-s", "format", "png", "-Z", "1400"])
             .arg(path)
@@ -1928,7 +2115,6 @@ fn convert_raster_to_png(path: &Path) -> Result<Vec<u8>, String> {
             .output()
             .is_ok_and(|o| o.status.success());
         let bytes = if ok { std::fs::read(&tmp).ok() } else { None };
-        let _ = std::fs::remove_file(&tmp);
         if let Some(b) = bytes.filter(|b| parse_png_dimensions(b).is_some()) {
             return Ok(b);
         }
@@ -1959,6 +2145,8 @@ fn probe_pdf_pages(path: &Path) -> Option<u32> {
 fn render_pdf_page_png(path: &Path, page: u32) -> Result<Vec<u8>, String> {
     let prefix = unique_temp_path("aoe-pdf", "page");
     let png_path = PathBuf::from(format!("{}.png", prefix.display()));
+    let _png_guard = TempFileGuard(png_path.clone());
+    let _prefix_guard = TempFileGuard(prefix.clone());
     let page_str = page.to_string();
     let out = Command::new("pdftoppm")
         .args([
@@ -1974,7 +2162,7 @@ fn render_pdf_page_png(path: &Path, page: u32) -> Result<Vec<u8>, String> {
         .arg(path)
         .arg(&prefix)
         .output();
-    let res = match out {
+    match out {
         Ok(o) if o.status.success() => {
             std::fs::read(&png_path).map_err(|e| format!("Failed to read rendered PDF page: {e}"))
         }
@@ -1990,9 +2178,7 @@ fn render_pdf_page_png(path: &Path, page: u32) -> Result<Vec<u8>, String> {
             "PDF rendering requires `pdftoppm` (brew install poppler / sudo apt install poppler-utils)."
                 .to_string(),
         ),
-    };
-    let _ = std::fs::remove_file(&png_path);
-    res
+    }
 }
 
 fn probe_video_duration(path: &Path) -> Option<f64> {
@@ -2410,5 +2596,321 @@ mod tests {
         // Full mode closes immediately.
         view.set_layout(MediaPreviewLayout::Full);
         assert!(view.begin_close());
+    }
+
+    #[test]
+    fn begin_close_immediately_clears_graphic_and_ignores_mouse_during_slide_out() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let img = root.join("plot.png");
+        std::fs::write(&img, b"fake").unwrap();
+
+        let mut view = MediaPreviewView::new(
+            "sess-close".to_string(),
+            root.to_path_buf(),
+            "close-test".to_string(),
+            String::new(),
+            Some(img.clone()),
+            MediaPreviewLayout::Docked,
+            true,
+            Arc::new(Notify::new()),
+        );
+        view.insert_cache(
+            RenderKey::Image(img),
+            RenderedFrame {
+                graphic_key: 7,
+                png_b64: Arc::from("iVBORw0KGgo="),
+                width: 800,
+                height: 600,
+                pdf_pages: None,
+                video_duration_secs: None,
+            },
+        );
+        view.loading_key = None;
+        // Fast-forward past open duration so the docked split has settled.
+        view.slide_started = Instant::now() - SLIDE_OPEN_DURATION - Duration::from_millis(20);
+        assert!(!view.is_animating());
+
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| view.render_docked(f, Rect::new(20, 0, 60, 24), &theme))
+            .unwrap();
+        assert!(
+            view.current_graphic().is_some(),
+            "settled docked split should expose current_graphic"
+        );
+
+        // Beginning close must clear current_graphic immediately before any
+        // subsequent render, so Kitty graphics disappear on frame 0 of slide-out.
+        assert!(!view.begin_close());
+        assert!(
+            view.current_graphic().is_none(),
+            "begin_close must immediately clear current_graphic"
+        );
+
+        // Rendering a slide-out frame right after begin_close (progress ~ 1.0)
+        // must NOT re-populate current_graphic (prevents ghost Kitty overlays).
+        terminal
+            .draw(|f| view.render_docked(f, Rect::new(22, 0, 58, 24), &theme))
+            .unwrap();
+        assert!(
+            view.current_graphic().is_none(),
+            "closing docked split must never emit a Kitty graphic"
+        );
+
+        // Mouse clicks and scrolls inside the receding panel are ignored so
+        // clicks reach the chat underneath.
+        let click_inside = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 35,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            view.handle_mouse(click_inside),
+            MediaPreviewMouseResult::Ignored
+        );
+    }
+
+    #[test]
+    fn docked_slide_progress_is_monotonic_for_open_and_close() {
+        // Pure cubic ease-out endpoints and strict monotonicity.
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        let mut prev = 0.0f32;
+        for step in 1..=20 {
+            let t = step as f32 / 20.0;
+            let v = ease_out_cubic(t);
+            assert!(v > prev, "ease_out_cubic must be strictly increasing");
+            prev = v;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut view = MediaPreviewView::new(
+            "sess-mono".to_string(),
+            tmp.path().to_path_buf(),
+            "mono".to_string(),
+            String::new(),
+            None,
+            MediaPreviewLayout::Docked,
+            false,
+            Arc::new(Notify::new()),
+        );
+
+        // Slide open: monotonic 0.0 -> 1.0 across SLIDE_OPEN_DURATION.
+        let mut last_open = view.docked_slide_progress_at(Duration::ZERO);
+        assert_eq!(last_open, 0.0);
+        for ms in (16..=SLIDE_OPEN_DURATION.as_millis() as u64).step_by(16) {
+            let p = view.docked_slide_progress_at(Duration::from_millis(ms));
+            assert!(
+                p >= last_open,
+                "open progress regressed at {ms}ms: {p} < {last_open}"
+            );
+            last_open = p;
+        }
+        assert_eq!(view.docked_slide_progress_at(SLIDE_OPEN_DURATION), 1.0);
+
+        // Simulate settled open -> begin_close -> monotonic 1.0 -> 0.0.
+        view.slide_started = Instant::now() - SLIDE_OPEN_DURATION - Duration::from_millis(10);
+        assert!(!view.begin_close());
+        let mut last_close = view.docked_slide_progress_at(Duration::ZERO);
+        assert!((last_close - 1.0).abs() < 1e-5);
+        for ms in (16..=SLIDE_CLOSE_DURATION.as_millis() as u64).step_by(16) {
+            let p = view.docked_slide_progress_at(Duration::from_millis(ms));
+            assert!(
+                p <= last_close,
+                "close progress increased at {ms}ms: {p} > {last_close}"
+            );
+            last_close = p;
+        }
+        assert_eq!(view.docked_slide_progress_at(SLIDE_CLOSE_DURATION), 0.0);
+    }
+
+    #[test]
+    fn extract_media_token_col_spans_handles_edge_cases_and_wide_unicode() {
+        use unicode_width::UnicodeWidthChar;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("figs")).unwrap();
+        let plot = root.join("figs/loss.png");
+        let pdf = root.join("paper.pdf");
+        let wide_img = root.join("图表.png");
+        std::fs::write(&plot, b"png").unwrap();
+        std::fs::write(&pdf, b"pdf").unwrap();
+        std::fs::write(&wide_img, b"png").unwrap();
+
+        let slice_by_cols = |line: &str, start_col: usize, end_col: usize| -> String {
+            let mut out = String::new();
+            let mut col = 0usize;
+            for ch in line.chars() {
+                let w = ch.width().unwrap_or(0);
+                if col >= start_col && col < end_col {
+                    out.push(ch);
+                }
+                col += w;
+            }
+            out
+        };
+
+        // 1. Lines without media extensions short-circuit cleanly.
+        assert!(!line_might_contain_media("plain text without dot"));
+        assert!(!line_might_contain_media("src/main.rs:42 version 1.2.3"));
+        assert!(extract_media_token_col_spans("src/main.rs:42 version 1.2.3", root).is_empty());
+
+        // 2. Trailing punctuation and wrappers.
+        let line_punct = "Saved (figs/loss.png), paper.pdf! And `figs/loss.png`.";
+        let spans_punct = extract_media_token_col_spans(line_punct, root);
+        assert_eq!(spans_punct.len(), 3);
+        assert_eq!(
+            slice_by_cols(line_punct, spans_punct[0].0, spans_punct[0].1),
+            "figs/loss.png"
+        );
+        assert_eq!(
+            slice_by_cols(line_punct, spans_punct[1].0, spans_punct[1].1),
+            "paper.pdf"
+        );
+        assert_eq!(
+            slice_by_cols(line_punct, spans_punct[2].0, spans_punct[2].1),
+            "figs/loss.png"
+        );
+
+        // 3. Markdown links: single-word label keeps [label](target) intact;
+        //    multi-word label highlights the target path cleanly.
+        let line_md = format!(
+            "See [plot](figs/loss.png). Also [full paper](file://{}).",
+            pdf.display()
+        );
+        let spans_md = extract_media_token_col_spans(&line_md, root);
+        assert_eq!(spans_md.len(), 2);
+        assert_eq!(
+            slice_by_cols(&line_md, spans_md[0].0, spans_md[0].1),
+            "[plot](figs/loss.png)"
+        );
+        assert_eq!(
+            slice_by_cols(&line_md, spans_md[1].0, spans_md[1].1),
+            format!("file://{}", pdf.display())
+        );
+
+        // 4. Wide unicode chars (CJK + emoji before and inside filename).
+        let line_wide = "看图 📊 （图表.png），done";
+        let spans_wide = extract_media_token_col_spans(line_wide, root);
+        assert_eq!(spans_wide.len(), 1);
+        assert_eq!(
+            slice_by_cols(line_wide, spans_wide[0].0, spans_wide[0].1),
+            "图表.png"
+        );
+        assert_eq!(
+            extract_media_path_at_col(line_wide, spans_wide[0].0, root),
+            Some(wide_img)
+        );
+
+        // 5. `~/...` path when HOME resolves to an existing file.
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_tmp = tempfile::Builder::new()
+                .prefix("gato-media-span-test-")
+                .suffix(".png")
+                .tempfile_in(&home);
+            if let Ok(file) = home_tmp {
+                if let Some(name) = file.path().file_name().and_then(|n| n.to_str()) {
+                    let tilde_token = format!("~/{name}");
+                    let line_tilde = format!("Check {tilde_token}!");
+                    let spans_tilde = extract_media_token_col_spans(&line_tilde, root);
+                    assert_eq!(spans_tilde.len(), 1);
+                    assert_eq!(
+                        slice_by_cols(&line_tilde, spans_tilde[0].0, spans_tilde[0].1),
+                        tilde_token
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_worker_generation_is_discarded_after_cache_hit_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let a = root.join("a.png");
+        let b = root.join("b.png");
+        std::fs::write(&a, b"fake").unwrap();
+        std::fs::write(&b, b"fake").unwrap();
+
+        let mut view = MediaPreviewView::new(
+            "sess-gen".to_string(),
+            root.to_path_buf(),
+            "gen".to_string(),
+            String::new(),
+            Some(a.clone()),
+            MediaPreviewLayout::Docked,
+            false,
+            Arc::new(Notify::new()),
+        );
+        // Seed `b` in the cache and simulate an in-flight render for `a`.
+        let key_a = RenderKey::Image(a);
+        let key_b = RenderKey::Image(b.clone());
+        view.insert_cache(
+            key_b.clone(),
+            RenderedFrame {
+                graphic_key: 1,
+                png_b64: Arc::from("iVBORw0KGgo="),
+                width: 100,
+                height: 100,
+                pdf_pages: None,
+                video_duration_secs: None,
+            },
+        );
+        let stale_gen = view.generation.load(Ordering::Relaxed);
+        view.loading_key = Some(key_a.clone());
+
+        // Switching to already-cached `b` bumps generation so `a`'s late error
+        // cannot pollute `last_error` on `b`.
+        view.focus_path(&b);
+        assert!(view.loading_key.is_none());
+        view.result_tx
+            .send(RenderResult {
+                generation: stale_gen,
+                key: key_a,
+                outcome: Err("stale worker error".to_string()),
+            })
+            .unwrap();
+        assert!(!view.poll());
+        assert!(view.last_error.is_none());
+    }
+
+    #[test]
+    fn render_docked_narrow_widths_never_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let img = root.join("plot.png");
+        std::fs::write(&img, b"fake").unwrap();
+
+        let mut view = MediaPreviewView::new(
+            "sess-narrow".to_string(),
+            root.to_path_buf(),
+            "narrow".to_string(),
+            String::new(),
+            Some(img),
+            MediaPreviewLayout::Docked,
+            true,
+            Arc::new(Notify::new()),
+        );
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let backend = TestBackend::new(40, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        for w in 0..=12u16 {
+            for h in 0..=6u16 {
+                terminal
+                    .draw(|f| view.render_docked(f, Rect::new(0, 0, w, h), &theme))
+                    .unwrap();
+            }
+        }
     }
 }

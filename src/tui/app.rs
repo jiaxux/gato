@@ -34,6 +34,11 @@ const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
 /// margin for notification suppression.
 const TUI_ACTIVITY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// 60fps animation cadence while a UI transition (docked media split slide or
+/// sidebar collapse/expand glide) is actively animating. Dropped back to
+/// `MAINTENANCE_REFRESH_INTERVAL` the instant the animation settles.
+const ANIMATION_REFRESH_INTERVAL: Duration = Duration::from_millis(16);
+
 /// Fast refresh while a preview selection is being dragged at a pane edge.
 /// Live pane output is event-driven by the capture worker instead.
 const PREVIEW_DRAG_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
@@ -388,6 +393,45 @@ fn paste_burst_probe_needed(
     embedded_composer_active: bool,
 ) -> bool {
     wants_paste_burst && (mosh_active || (!has_dialog && !embedded_composer_active))
+}
+
+/// Which periodic wake timer the main loop should arm for the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshTicker {
+    /// 60fps (~16ms) while any pane/split slide animation is in flight.
+    Animation,
+    /// ~30fps (33ms) while drag-selecting at a preview edge.
+    PreviewDrag,
+    /// Slow idle maintenance (120ms) when steady-state.
+    Maintenance,
+}
+
+fn select_refresh_ticker(is_animating: bool, is_preview_dragging: bool) -> RefreshTicker {
+    if is_animating {
+        RefreshTicker::Animation
+    } else if is_preview_dragging {
+        RefreshTicker::PreviewDrag
+    } else {
+        RefreshTicker::Maintenance
+    }
+}
+
+/// Whether the live-send refresh cooldown should suppress a low-priority
+/// periodic paint. Animation ticks and other `needs_full_refresh` work, as well
+/// as deterministic preview / post-key wakes, always bypass the cooldown.
+fn should_throttle_live_refresh(
+    live_send_active: bool,
+    woke_via_post_key: bool,
+    woke_via_preview: bool,
+    needs_full_refresh: bool,
+    since_last_refresh: Option<Duration>,
+    cooldown: Duration,
+) -> bool {
+    live_send_active
+        && !woke_via_post_key
+        && !woke_via_preview
+        && !needs_full_refresh
+        && since_last_refresh.is_some_and(|elapsed| elapsed < cooldown)
 }
 
 /// A live full-screen pane consumes wheel input asynchronously. When the
@@ -950,14 +994,15 @@ impl App {
         };
 
         // Pane changes wake the loop directly, and the post-key timer below
-        // covers typed echo. The fast ticker (~30fps) is therefore only needed
-        // during an in-progress preview drag. A separate 120ms maintenance
-        // ticker keeps status drains and animation alive everywhere else.
-        //
-        // A 33ms drag tick comfortably drives the 40ms line-autoscroll pace.
-        // The previous 16ms experiment produced visible tearing on terminals
-        // without synchronized-update support, notably macOS Terminal.app,
-        // without improving selection motion.
+        // covers typed echo. Select exactly one periodic ticker per iteration:
+        //   - 16ms (~60fps) while a pane/split animation is actively gliding
+        //     (dropped immediately when the animation settles -> 0% idle CPU),
+        //   - 33ms (~30fps) during an in-progress preview drag autoscroll
+        //     (avoids tearing on terminals without sync-update like Terminal.app),
+        //   - 120ms baseline maintenance everywhere else.
+        let mut animation_interval = tokio::time::interval(ANIMATION_REFRESH_INTERVAL);
+        animation_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut was_animating = false;
         let mut fast_refresh_interval = tokio::time::interval(PREVIEW_DRAG_REFRESH_INTERVAL);
         fast_refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut maintenance_interval = tokio::time::interval(MAINTENANCE_REFRESH_INTERVAL);
@@ -1069,10 +1114,22 @@ impl App {
             let embedded_mounted = false;
 
             // Select exactly one periodic ticker. Live pane changes have their
-            // own notification, so only a selection drag or docked media slide
-            // animation needs the fast wake.
-            let fast_refresh_active =
-                self.home.is_preview_select_dragging() || self.home.is_media_animating();
+            // own notification, so only active UI glide animations (60fps) or
+            // preview drag-selects (30fps) wake faster than 120ms maintenance.
+            let refresh_ticker = select_refresh_ticker(
+                self.home.is_media_animating() || self.home.is_sidebar_sliding(),
+                self.home.is_preview_select_dragging(),
+            );
+            let animation_active = refresh_ticker == RefreshTicker::Animation;
+            if animation_active && !was_animating {
+                // Reset on idle -> animating transition so an overdue interval
+                // does not fire a redundant 0ms frame right after the event
+                // handler already painted frame 0.
+                animation_interval.reset();
+            }
+            was_animating = animation_active;
+            let preview_drag_active = refresh_ticker == RefreshTicker::PreviewDrag;
+            let maintenance_active = refresh_ticker == RefreshTicker::Maintenance;
 
             // All event sources are polled cooperatively via tokio::select!.
             // This ensures signal futures actually get scheduled (fixing #608
@@ -1339,7 +1396,10 @@ impl App {
                             //     no-op paint that on non-sync-update
                             //     terminals can still emit cursor-move
                             //     bytes mid-frame.
-                            if !self.needs_redraw && !live_after {
+                            if !self.needs_redraw
+                                && (!live_after
+                                    || (!was_animating && self.home.is_media_animating()))
+                            {
                                 self.draw(terminal)?;
                             }
 
@@ -1353,7 +1413,10 @@ impl App {
                                 refresh_tui_activity(&mut last_tui_activity_write);
                             }
                             if self.home.handle_media_preview_mouse(mouse) {
-                                if !matches!(mouse.kind, MouseEventKind::Moved) && !self.needs_redraw {
+                                self.sync_mouse_capture(terminal)?;
+                                if !matches!(mouse.kind, MouseEventKind::Moved)
+                                    && !self.needs_redraw
+                                {
                                     self.draw(terminal)?;
                                 }
                                 continue;
@@ -1857,8 +1920,9 @@ impl App {
                         let _: () = ev;
                     }
                 }
-                _ = fast_refresh_interval.tick(), if fast_refresh_active => {}
-                _ = maintenance_interval.tick(), if !fast_refresh_active => {}
+                _ = animation_interval.tick(), if animation_active => {}
+                _ = fast_refresh_interval.tick(), if preview_drag_active => {}
+                _ = maintenance_interval.tick(), if maintenance_active => {}
                 _ = preview_wake.notified() => {
                     // The capture worker produced fresh content, a changed
                     // cursor, or a clipboard event. An idle pane never fires
@@ -2284,7 +2348,12 @@ impl App {
                 }
             }
 
-            if self.home.poll_media_preview() || self.home.tick_media_animation() {
+            // Evaluate both unconditionally so a background media render completing
+            // on the same tick never short-circuits animation settle/drop logic.
+            let media_polled = self.home.poll_media_preview();
+            let animation_ticked = self.home.tick_media_animation();
+            let sidebar_sliding = self.home.is_sidebar_sliding();
+            if media_polled || animation_ticked || sidebar_sliding {
                 refresh_needed = true;
                 needs_full_refresh = true;
             }
@@ -2304,17 +2373,18 @@ impl App {
             }
 
             // Cool-down guard against a redundant periodic paint immediately
-            // after a live frame. Deterministic status work and the two preview
-            // signals bypass it; the capture worker deduplicates its frames, so
-            // its wake always carries new content or a changed cursor.
+            // after a live frame. Deterministic status work, 60fps animation
+            // ticks (`needs_full_refresh`), and the two preview signals always
+            // bypass it.
             if refresh_needed
-                && self.home.live_send.is_some()
-                && !woke_via_post_key
-                && !woke_via_preview
-                && !needs_full_refresh
-                && last_refresh_at
-                    .map(|t| t.elapsed() < REFRESH_COOLDOWN)
-                    .unwrap_or(false)
+                && should_throttle_live_refresh(
+                    self.home.live_send.is_some(),
+                    woke_via_post_key,
+                    woke_via_preview,
+                    needs_full_refresh,
+                    last_refresh_at.map(|t| t.elapsed()),
+                    REFRESH_COOLDOWN,
+                )
             {
                 refresh_needed = false;
             }
@@ -5357,5 +5427,61 @@ mod tests {
         let (paste, enter) = App::split_trailing_enter("hi\n\n", &burst_keys);
         assert_eq!(paste, "hi\n");
         assert!(enter.is_some());
+    }
+
+    #[test]
+    fn refresh_ticker_uses_60fps_only_while_animating() {
+        assert_eq!(ANIMATION_REFRESH_INTERVAL, Duration::from_millis(16));
+        assert_eq!(select_refresh_ticker(true, false), RefreshTicker::Animation);
+        assert_eq!(select_refresh_ticker(true, true), RefreshTicker::Animation);
+        assert_eq!(
+            select_refresh_ticker(false, true),
+            RefreshTicker::PreviewDrag
+        );
+        assert_eq!(
+            select_refresh_ticker(false, false),
+            RefreshTicker::Maintenance
+        );
+    }
+
+    #[test]
+    fn live_refresh_cooldown_never_throttles_animation_or_full_refresh() {
+        let cooldown = Duration::from_millis(15);
+        // Low-priority periodic tick right after a live frame IS throttled.
+        assert!(should_throttle_live_refresh(
+            true,
+            false,
+            false,
+            false,
+            Some(Duration::from_millis(4)),
+            cooldown,
+        ));
+        // Animation ticks set `needs_full_refresh = true` -> NEVER throttled
+        // during live-send even 1ms after the previous paint.
+        assert!(!should_throttle_live_refresh(
+            true,
+            false,
+            false,
+            true,
+            Some(Duration::from_millis(1)),
+            cooldown,
+        ));
+        // Preview/post-key wakes also bypass cooldown.
+        assert!(!should_throttle_live_refresh(
+            true,
+            true,
+            false,
+            false,
+            Some(Duration::from_millis(1)),
+            cooldown,
+        ));
+        assert!(!should_throttle_live_refresh(
+            true,
+            false,
+            true,
+            false,
+            Some(Duration::from_millis(1)),
+            cooldown,
+        ));
     }
 }

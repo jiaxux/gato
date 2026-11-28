@@ -822,7 +822,15 @@ pub(crate) struct KittyIconRenderer {
     uploaded_ids: HashSet<u32>,
     last_slots: Vec<AgentIconSlot>,
     media_uploaded: bool,
+    /// Content key currently stored in `MEDIA_IMAGE_ID` on the terminal so
+    /// moving/resizing the same image only re-places (`a=p`) without
+    /// re-uploading the base64 PNG payload.
+    uploaded_media_key: Option<u64>,
     last_media_sig: Option<(u64, u16, u16, u16, u16)>,
+    /// Set by `invalidate()` so the next `sync` / `sync_media` re-uploads and
+    /// clears any prior placements even if the new slot slice happens to match
+    /// `last_slots` or is empty.
+    force_resync: bool,
 }
 
 impl KittyIconRenderer {
@@ -833,7 +841,9 @@ impl KittyIconRenderer {
             uploaded_ids: HashSet::new(),
             last_slots: Vec::new(),
             media_uploaded: false,
+            uploaded_media_key: None,
             last_media_sig: None,
+            force_resync: false,
         }
     }
 
@@ -852,7 +862,9 @@ impl KittyIconRenderer {
             uploaded_ids: HashSet::new(),
             last_slots: Vec::new(),
             media_uploaded: false,
+            uploaded_media_key: None,
             last_media_sig: None,
+            force_resync: false,
         }
     }
 
@@ -861,12 +873,14 @@ impl KittyIconRenderer {
     }
 
     /// Force re-upload and re-placement on the next frame (e.g. after
-    /// `clear_terminal` or resize).
+    /// `clear_terminal` or resize). Preserves `last_slots` and `media_uploaded`
+    /// so any stale placements still on screen after a resize are deleted even
+    /// if the next frame has fewer slots or no media graphic.
     pub(crate) fn invalidate(&mut self) {
-        self.last_slots.clear();
         self.uploaded_ids.clear();
+        self.uploaded_media_key = None;
         self.last_media_sig = None;
-        self.media_uploaded = false;
+        self.force_resync = true;
     }
 
     /// Reconcile on-screen Kitty placements against `slots`.
@@ -882,15 +896,16 @@ impl KittyIconRenderer {
         if !self.enabled {
             return Ok(());
         }
-        if self.last_slots == slots {
+        if !self.force_resync && self.last_slots == slots {
             return Ok(());
         }
 
         // Delete previous placements while keeping uploaded image data cached
         // (`d=i`, lowercase i: delete placements only, do NOT free image data).
-        let mut cleared_ids = HashSet::new();
+        let mut cleared_ids = Vec::with_capacity(self.last_slots.len().min(ICON_COUNT as usize));
         for prev in &self.last_slots {
-            if cleared_ids.insert(prev.icon_id) {
+            if !cleared_ids.contains(&prev.icon_id) {
+                cleared_ids.push(prev.icon_id);
                 write_kitty_apc(
                     writer,
                     self.in_tmux,
@@ -931,13 +946,17 @@ impl KittyIconRenderer {
 
         self.last_slots.clear();
         self.last_slots.extend_from_slice(slots);
+        self.force_resync = false;
         Ok(())
     }
 
     /// Reconcile the full-pane media preview image (`MEDIA_IMAGE_ID`).
     ///
     /// Emits nothing when the image key and target box are unchanged. Passing
-    /// `None` deletes any active preview image cleanly.
+    /// `None` (or a zero-sized placement) deletes any active preview image
+    /// cleanly. When only the placement box `(x, y, cols, rows)` changes for
+    /// the same `key`, re-places the already-uploaded image without re-sending
+    /// the PNG payload.
     pub(crate) fn sync_media<W: Write>(
         &mut self,
         writer: &mut W,
@@ -946,7 +965,7 @@ impl KittyIconRenderer {
         if !self.enabled {
             return Ok(());
         }
-        let Some(frame) = media else {
+        let Some(frame) = media.filter(|f| f.cols > 0 && f.rows > 0) else {
             if self.media_uploaded {
                 write_kitty_apc(
                     writer,
@@ -954,6 +973,7 @@ impl KittyIconRenderer {
                     &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
                 )?;
                 self.media_uploaded = false;
+                self.uploaded_media_key = None;
                 self.last_media_sig = None;
             }
             return Ok(());
@@ -964,15 +984,26 @@ impl KittyIconRenderer {
             return Ok(());
         }
 
-        if self.media_uploaded {
+        if self.media_uploaded && self.uploaded_media_key == Some(frame.key) {
+            // Same PNG already uploaded: delete only the old placement (`d=i`)
+            // and re-place at the new geometry.
             write_kitty_apc(
                 writer,
                 self.in_tmux,
-                &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+                &format!("a=d,d=i,i={MEDIA_IMAGE_ID},q=2"),
             )?;
+        } else {
+            if self.media_uploaded {
+                write_kitty_apc(
+                    writer,
+                    self.in_tmux,
+                    &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
+                )?;
+            }
+            write_upload(writer, self.in_tmux, MEDIA_IMAGE_ID, &frame.png_b64)?;
+            self.uploaded_media_key = Some(frame.key);
+            KITTY_ICONS_USED.store(true, Ordering::Relaxed);
         }
-        write_upload(writer, self.in_tmux, MEDIA_IMAGE_ID, &frame.png_b64)?;
-        KITTY_ICONS_USED.store(true, Ordering::Relaxed);
 
         writer.write_all(b"\x1b7")?;
         write!(writer, "\x1b[{};{}H", frame.y + 1, frame.x + 1)?;
@@ -1007,9 +1038,11 @@ impl KittyIconRenderer {
                 &format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2"),
             )?;
             self.media_uploaded = false;
+            self.uploaded_media_key = None;
             self.last_media_sig = None;
         }
         self.last_slots.clear();
+        self.force_resync = false;
         Ok(())
     }
 }
@@ -1330,16 +1363,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gato_crest_placements_upload_once_and_skip_unchanged_frames() {
-        let mut renderer = KittyIconRenderer {
+    fn test_renderer() -> KittyIconRenderer {
+        KittyIconRenderer {
             enabled: true,
             in_tmux: false,
             uploaded_ids: HashSet::new(),
             last_slots: Vec::new(),
             media_uploaded: false,
+            uploaded_media_key: None,
             last_media_sig: None,
-        };
+            force_resync: false,
+        }
+    }
+
+    #[test]
+    fn gato_crest_placements_upload_once_and_skip_unchanged_frames() {
+        let mut renderer = test_renderer();
         let slots = vec![
             AgentIconSlot::brand_header(2, 0, true),
             AgentIconSlot::brand_hero(48, 8),
@@ -1409,14 +1448,7 @@ mod tests {
 
     #[test]
     fn sync_uploads_once_and_skips_unchanged_frames() {
-        let mut renderer = KittyIconRenderer {
-            enabled: true,
-            in_tmux: false,
-            uploaded_ids: HashSet::new(),
-            last_slots: Vec::new(),
-            media_uploaded: false,
-            last_media_sig: None,
-        };
+        let mut renderer = test_renderer();
         let slots = vec![
             AgentIconSlot {
                 x: 4,
@@ -1470,14 +1502,7 @@ mod tests {
 
     #[test]
     fn sync_media_uploads_places_dedups_and_clears() {
-        let mut renderer = KittyIconRenderer {
-            enabled: true,
-            in_tmux: false,
-            uploaded_ids: HashSet::new(),
-            last_slots: Vec::new(),
-            media_uploaded: false,
-            last_media_sig: None,
-        };
+        let mut renderer = test_renderer();
         let frame = MediaGraphic {
             key: 1,
             x: 36,
@@ -1497,12 +1522,83 @@ mod tests {
         renderer.sync_media(&mut buf2, Some(&frame)).unwrap();
         assert!(buf2.is_empty());
 
-        // Clearing deletes the image with uppercase d=I.
+        // Moving/resizing the SAME image key re-places with lowercase d=i
+        // without re-uploading the PNG payload.
+        let moved = MediaGraphic {
+            x: 42,
+            cols: 34,
+            ..frame.clone()
+        };
+        let mut buf_move = Vec::new();
+        renderer.sync_media(&mut buf_move, Some(&moved)).unwrap();
+        let move_out = String::from_utf8(buf_move).unwrap();
+        assert!(!move_out.contains("a=t,"));
+        assert!(move_out.contains(&format!("a=d,d=i,i={MEDIA_IMAGE_ID},q=2")));
+        assert!(move_out.contains(&format!("a=p,i={MEDIA_IMAGE_ID},p=1,c=34,r=20,C=1,q=2")));
+
+        // Changing content key frees old image (uppercase d=I) and uploads once.
+        let next_key = MediaGraphic { key: 2, ..moved };
+        let mut buf_key = Vec::new();
+        renderer.sync_media(&mut buf_key, Some(&next_key)).unwrap();
+        let key_out = String::from_utf8(buf_key).unwrap();
+        assert!(key_out.contains(&format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2")));
+        assert!(key_out.contains(&format!("a=t,f=100,i={MEDIA_IMAGE_ID}")));
+
+        // Clearing deletes the image with uppercase d=I, and repeated None
+        // frames emit zero bytes.
         let mut buf3 = Vec::new();
         renderer.sync_media(&mut buf3, None).unwrap();
         assert!(String::from_utf8(buf3)
             .unwrap()
             .contains(&format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2")));
+
+        let mut buf4 = Vec::new();
+        renderer.sync_media(&mut buf4, None).unwrap();
+        assert!(buf4.is_empty());
+    }
+
+    #[test]
+    fn invalidate_clears_stale_placements_even_when_next_frame_is_empty() {
+        let mut renderer = test_renderer();
+        let slots = vec![AgentIconSlot {
+            x: 4,
+            y: 2,
+            icon_id: ICON_CLAUDE_ID,
+            highlight: 0,
+        }];
+        let frame = MediaGraphic {
+            key: 9,
+            x: 36,
+            y: 3,
+            cols: 40,
+            rows: 20,
+            png_b64: Arc::from(ICON_CLAUDE_PNG_B64),
+        };
+        let mut init = Vec::new();
+        renderer.sync(&mut init, &slots).unwrap();
+        renderer.sync_media(&mut init, Some(&frame)).unwrap();
+
+        // Simulate a resize (`invalidate`) where the smaller viewport now hides
+        // both sidebar icons and the media graphic. Stale placements MUST be
+        // deleted rather than orphaned on screen.
+        renderer.invalidate();
+        let mut after_slots = Vec::new();
+        renderer.sync(&mut after_slots, &[]).unwrap();
+        assert!(String::from_utf8(after_slots)
+            .unwrap()
+            .contains(&format!("a=d,d=i,i={ICON_CLAUDE_ID},q=2")));
+
+        let mut after_media = Vec::new();
+        renderer.sync_media(&mut after_media, None).unwrap();
+        assert!(String::from_utf8(after_media)
+            .unwrap()
+            .contains(&format!("a=d,d=I,i={MEDIA_IMAGE_ID},q=2")));
+
+        // Subsequent empty steady-state frames emit zero bytes.
+        let mut steady = Vec::new();
+        renderer.sync(&mut steady, &[]).unwrap();
+        renderer.sync_media(&mut steady, None).unwrap();
+        assert!(steady.is_empty());
     }
 
     #[test]

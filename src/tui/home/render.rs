@@ -95,6 +95,99 @@ impl PaneLayout {
     }
 }
 
+/// Rows occupied by a single sidebar workspace item: sessions render as 2-line
+/// cards (title + flush-right status on row 1, muted branch + age on row 2),
+/// while group headers stay 1 crisp line.
+fn sidebar_item_height(item: &Item) -> usize {
+    match item {
+        Item::Session { .. } => 2,
+        Item::Group { .. } => 1,
+    }
+}
+
+/// Compute the visible slice `(start, end, has_more_above, has_more_below)` for
+/// a variable-height sidebar list so `cursor` (including both rows of a 2-line
+/// session card) always stays in view without exceeding `visible_height`.
+fn compute_card_scroll(
+    items: &[Item],
+    cursor: usize,
+    visible_height: usize,
+) -> (usize, usize, bool, bool) {
+    let n = items.len();
+    if n == 0 || visible_height == 0 {
+        return (0, 0, false, false);
+    }
+    let cursor = cursor.min(n - 1);
+
+    let total_rows: usize = items.iter().map(sidebar_item_height).sum();
+    if total_rows <= visible_height {
+        return (0, n, false, false);
+    }
+
+    // On tiny viewports that can barely hold the selected card, drop indicators
+    // so the cursor item itself is never hidden behind `[N more above/below]`.
+    let cursor_h = sidebar_item_height(&items[cursor]);
+    if visible_height <= cursor_h {
+        return (cursor, cursor + 1, false, false);
+    }
+
+    // Stay anchored at the top while the cursor still fits on page 1.
+    let rows_through_cursor: usize = items[..=cursor].iter().map(sidebar_item_height).sum();
+    if rows_through_cursor + usize::from(cursor + 1 < n) <= visible_height {
+        let mut end = 0usize;
+        let mut rows = 0usize;
+        while end < n {
+            let h = sidebar_item_height(&items[end]);
+            let reserved_below = usize::from(end + 1 < n);
+            if rows + h + reserved_below > visible_height {
+                break;
+            }
+            rows += h;
+            end += 1;
+        }
+        let end = end.max(cursor + 1);
+        let has_more_below = end < n && rows < visible_height;
+        return (0, end, false, has_more_below);
+    }
+
+    // Overflowing past page 1: anchor the window on `cursor` and pull `start`
+    // upward to fill the available height while reserving indicator rows.
+    let mut start = cursor;
+    let mut end = cursor + 1;
+    let mut rows = cursor_h;
+    let below_fixed = usize::from(end < n);
+
+    while start > 0 {
+        let h = sidebar_item_height(&items[start - 1]);
+        let next_above = usize::from(start - 1 > 0);
+        if rows + h + next_above + below_fixed <= visible_height {
+            start -= 1;
+            rows += h;
+        } else {
+            break;
+        }
+    }
+
+    // Fill any leftover rows below `cursor` (e.g. a 1-line group header).
+    while end < n {
+        let h = sidebar_item_height(&items[end]);
+        let above = usize::from(start > 0);
+        let next_below = usize::from(end + 1 < n);
+        if rows + h + above + next_below <= visible_height {
+            rows += h;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Only show indicators that actually fit alongside the selected card.
+    let has_more_above = start > 0 && rows < visible_height;
+    let has_more_below = end < n && rows + usize::from(has_more_above) < visible_height;
+
+    (start, end, has_more_above, has_more_below)
+}
+
 /// Extra rows captured beyond the visible window so moderate scrolls don't
 /// force a fresh capture on every wheel tick. Cache invalidation uses the same
 /// reserve to decide when the captured window can no longer cover the
@@ -1035,12 +1128,61 @@ impl HomeView {
         // height.
         let available_width = content_area.width;
         self.main_area_width = available_width;
-        // Collapsed sidebar: the list shrinks to a narrow click-to-expand
-        // strip on the left and the preview takes the rest of the width
-        // (in live mode the resize loop then reflows the agent pane). This
-        // path is width-independent: a collapsed list is narrow enough that
-        // re-imposing the stacked breakpoint would only waste space.
-        if self.sidebar_collapsed {
+        // Smooth cubic ease-out width glide when toggling sidebar collapse/expand.
+        // While sliding, interpolate between COLLAPSED_STRIP_WIDTH and
+        // effective_list_width and skip Kitty sidebar icons to avoid spam.
+        let animated_sidebar_w = self.sidebar_animated_width(available_width);
+        if let Some(anim_w) = animated_sidebar_w {
+            if anim_w <= responsive::COLLAPSED_STRIP_WIDTH.saturating_add(2) {
+                self.divider_col = None;
+                let chunks = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(anim_w), Constraint::Min(0)])
+                    .split(content_area);
+                self.list_area = Rect::default();
+                self.list_inner_area = Rect::default();
+                self.list_row_to_item.clear();
+                self.shelf_inner_area = Rect::default();
+                let strip_col = self.diagnostics_dock(frame, chunks[0], theme);
+                self.render_collapsed_strip(frame, strip_col, theme);
+                if !self.sidebar_collapsed {
+                    self.expand_strip_area = Rect::default();
+                }
+                self.render_preview(frame, chunks[1], theme, PaneLayout::Collapsed);
+            } else {
+                let chunks = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Length(anim_w),
+                        Constraint::Length(1),
+                        Constraint::Min(responsive::PREVIEW_MIN_WIDTH),
+                    ])
+                    .split(content_area);
+                frame.render_widget(
+                    Block::default().style(Style::default().bg(theme.background)),
+                    chunks[1],
+                );
+                let list_rect = self.diagnostics_dock(frame, chunks[0], theme);
+                self.render_list(frame, list_rect, theme, PaneLayout::SideBySide);
+                if self.sidebar_collapsed {
+                    // Sliding closed: treat the shrinking sidebar as the
+                    // click-to-expand strip and prevent hidden list hit-tests.
+                    self.divider_col = None;
+                    self.collapse_button_area = Rect::default();
+                    self.expand_strip_area = list_rect;
+                    self.list_area = Rect::default();
+                    self.list_inner_area = Rect::default();
+                    self.list_row_to_item.clear();
+                    self.shelf_inner_area = Rect::default();
+                } else {
+                    self.divider_col = Some(chunks[1].x);
+                }
+                self.render_preview(frame, chunks[2], theme, PaneLayout::SideBySide);
+            }
+            // Skip all Kitty graphics placements while sliding horizontally so
+            // icons/heroes never jitter or spam Kitty protocol frames.
+            self.agent_icon_slots.clear();
+        } else if self.sidebar_collapsed {
             self.divider_col = None;
             let strip_width = responsive::COLLAPSED_STRIP_WIDTH.min(available_width);
             let chunks = Layout::default()
@@ -1055,6 +1197,7 @@ impl HomeView {
             // collapse button rect, and the strip sets its own.
             self.list_area = Rect::default();
             self.list_inner_area = Rect::default();
+            self.list_row_to_item.clear();
             self.shelf_inner_area = Rect::default();
             // Preview keeps full height; the strip docks under the collapsed
             // list column.
@@ -1085,12 +1228,7 @@ impl HomeView {
         } else {
             // Side-by-side: cap list width so the 1-col floating gutter and
             // preview pane keep the usability floor (PREVIEW_MIN_WIDTH).
-            let effective_list_width = self
-                .list_width
-                .min(
-                    available_width.saturating_sub(responsive::PREVIEW_MIN_WIDTH.saturating_add(1)),
-                )
-                .max(10);
+            let effective_list_width = self.effective_list_width_for(available_width);
             let chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
@@ -1402,6 +1540,7 @@ impl HomeView {
 
         let inner = block.inner(area);
         self.list_inner_area = inner;
+        self.list_row_to_item.clear();
         // Zeroed by default; the shelf branch below sets it when a shelf is
         // drawn, so the early-return paths (collapsed strip, empty list) leave
         // no stale rect that could resolve a click to an undrawn shelf row.
@@ -1420,7 +1559,9 @@ impl HomeView {
         // the collapse affordance only draws when it won't collide with it.
         const COLLAPSE_LABEL_TITLE_RESERVE: u16 = 6;
         let right_corner_inset = u16::from(borders.contains(Borders::RIGHT));
-        if area.width > COLLAPSE_LABEL_WIDTH + COLLAPSE_LABEL_TITLE_RESERVE + right_corner_inset {
+        if !self.sidebar_collapsed
+            && area.width > COLLAPSE_LABEL_WIDTH + COLLAPSE_LABEL_TITLE_RESERVE + right_corner_inset
+        {
             let btn_rect = Rect {
                 x: area.right() - right_corner_inset - COLLAPSE_LABEL_WIDTH,
                 y: area.y,
@@ -1508,81 +1649,107 @@ impl HomeView {
         let hover_idx = self.hovered_index();
 
         // --- Workspace list (every row before the shelf) ---
+        // Sessions render as spacious 2-line cards (title + flush-right status
+        // on row 1, muted branch + age directly underneath on row 2); group
+        // headers remain crisp 1-line dividers.
         let list_visible_height = if self.search_bar_visible() {
             (list_region.height as usize).saturating_sub(1)
         } else {
             list_region.height as usize
         };
-        // The cursor may be parked in the shelf; clamp it to the last list row
-        // for scroll purposes so the list keeps a stable offset instead of
-        // trying to scroll to a shelf index. No list row ends up selected in
-        // that case, because the real `self.cursor` never matches a list index.
         let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let scroll = crate::tui::components::scroll::calculate_scroll(
-            list_len,
+        let (scroll_start, scroll_end, has_more_above, has_more_below) = compute_card_scroll(
+            &self.flat_items[..list_len],
             list_cursor,
             list_visible_height,
         );
 
         let mut lines: Vec<Line> = Vec::new();
+        let mut row_map: Vec<Option<usize>> = Vec::new();
         let mut icon_slots: Vec<crate::tui::agent_icons::AgentIconSlot> = Vec::new();
         let mut gutter_marks: Vec<(u16, bool)> = Vec::new();
-        if scroll.has_more_above {
+        if has_more_above {
             lines.push(Line::from(Span::styled(
-                format!("  [{} more above]", scroll.scroll_offset),
+                format!("  [{} more above]", scroll_start),
                 Style::default().fg(theme.dimmed).italic(),
             )));
+            row_map.push(None);
         }
-        for (i, item) in self.flat_items[..list_len]
-            .iter()
-            .skip(scroll.scroll_offset)
-            .take(scroll.list_visible)
-            .enumerate()
-        {
-            let abs_idx = i + scroll.scroll_offset;
+        let max_body_rows = list_visible_height.saturating_sub(usize::from(has_more_below));
+        let sidebar_sliding = self.is_sidebar_sliding();
+        for (i, item) in self.flat_items[scroll_start..scroll_end].iter().enumerate() {
+            let abs_idx = scroll_start + i;
             let is_selected = abs_idx == self.cursor;
             let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
             let is_match =
                 !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-            let mut line = self.render_item_line(item, is_selected, is_match, theme, inner.width);
-            // Selection wins over hover: when the mouse is over the
-            // already-selected row, keep the brighter selected bg rather
-            // than the dimmer hover bg.
-            if is_selected || is_hovered {
-                let pad = (inner.width as usize).saturating_sub(line.width());
-                if pad > 0 {
-                    line.spans.push(Span::raw(" ".repeat(pad)));
+            let (mut primary, secondary) =
+                self.render_card_lines(item, is_selected, is_match, theme, inner.width);
+
+            if lines.len() < max_body_rows {
+                if is_selected || is_hovered {
+                    let pad = (inner.width as usize).saturating_sub(primary.width());
+                    if pad > 0 {
+                        primary.spans.push(Span::raw(" ".repeat(pad)));
+                    }
+                    let bg = if is_selected {
+                        theme.session_selection
+                    } else {
+                        theme.selection
+                    };
+                    primary = primary.style(Style::default().bg(bg));
+                    let row_y = list_region.y.saturating_add(lines.len() as u16);
+                    if row_y < list_region.bottom() {
+                        gutter_marks.push((row_y, is_selected));
+                    }
                 }
-                let bg = if is_selected {
-                    theme.session_selection
-                } else {
-                    theme.selection
-                };
-                line = line.style(Style::default().bg(bg));
-                let row_y = list_region.y.saturating_add(lines.len() as u16);
-                if row_y < list_region.bottom() {
-                    gutter_marks.push((row_y, is_selected));
+                if !sidebar_sliding {
+                    if let Some(slot) = self.build_agent_icon_slot(
+                        item,
+                        &primary,
+                        list_region,
+                        lines.len(),
+                        is_selected,
+                        is_hovered,
+                    ) {
+                        icon_slots.push(slot);
+                    }
+                }
+                lines.push(primary);
+                row_map.push(Some(abs_idx));
+            }
+            if let Some(mut sub) = secondary {
+                if lines.len() < max_body_rows {
+                    if is_selected || is_hovered {
+                        let pad = (inner.width as usize).saturating_sub(sub.width());
+                        if pad > 0 {
+                            sub.spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        let bg = if is_selected {
+                            theme.session_selection
+                        } else {
+                            theme.selection
+                        };
+                        sub = sub.style(Style::default().bg(bg));
+                        let row_y = list_region.y.saturating_add(lines.len() as u16);
+                        if row_y < list_region.bottom() {
+                            gutter_marks.push((row_y, is_selected));
+                        }
+                    }
+                    lines.push(sub);
+                    row_map.push(Some(abs_idx));
                 }
             }
-            if let Some(slot) = self.build_agent_icon_slot(
-                item,
-                &line,
-                list_region,
-                lines.len(),
-                is_selected,
-                is_hovered,
-            ) {
-                icon_slots.push(slot);
-            }
-            lines.push(line);
         }
-        if scroll.has_more_below {
-            let remaining = list_len - scroll.scroll_offset - scroll.list_visible;
+        if has_more_below {
+            let remaining = list_len.saturating_sub(scroll_end);
             lines.push(Line::from(Span::styled(
                 format!("  [{} more below]", remaining),
                 Style::default().fg(theme.dimmed).italic(),
             )));
+            row_map.push(None);
         }
+        self.list_row_to_item = row_map;
         frame.render_widget(Paragraph::new(lines), list_region);
 
         // --- Divider between the workspace list and pinned shelf ---
@@ -1651,15 +1818,17 @@ impl HomeView {
                         gutter_marks.push((row_y, is_selected));
                     }
                 }
-                if let Some(slot) = self.build_agent_icon_slot(
-                    item,
-                    &line,
-                    shelf_region,
-                    slines.len(),
-                    is_selected,
-                    is_hovered,
-                ) {
-                    icon_slots.push(slot);
+                if !sidebar_sliding {
+                    if let Some(slot) = self.build_agent_icon_slot(
+                        item,
+                        &line,
+                        shelf_region,
+                        slines.len(),
+                        is_selected,
+                        is_hovered,
+                    ) {
+                        icon_slots.push(slot);
+                    }
                 }
                 slines.push(line);
             }
@@ -1776,10 +1945,20 @@ impl HomeView {
         };
         let inst = self.get_instance(id)?;
         let icon_id = crate::tui::agent_icons::icon_id_for_tool(&inst.tool)?;
-        if line.spans.len() < 2 {
+        if line.spans.is_empty() {
             return None;
         }
-        let prefix_cols = (line.spans[0].width() + line.spans[1].width()) as u16;
+        // In 2-line session cards, span[0] is the indent and span[1] is the
+        // 3-cell logo placeholder (`"   "`), while compact shelf rows put the
+        // status glyph in span[1] and the placeholder in span[2]. Match the
+        // placeholder span directly so both layouts place the logo cleanly.
+        let prefix_cols = if line.spans.get(1).is_some_and(|s| s.content == "   ") {
+            line.spans[0].width() as u16
+        } else if line.spans.get(2).is_some_and(|s| s.content == "   ") {
+            (line.spans[0].width() + line.spans[1].width()) as u16
+        } else {
+            return None;
+        };
         let x = region.x.saturating_add(prefix_cols);
         let y = region.y.saturating_add(row_offset as u16);
         let icon_cols = crate::tui::agent_icons::KITTY_ICON_COLS as u16;
@@ -2385,6 +2564,389 @@ impl HomeView {
         }
 
         Line::from(line_spans)
+    }
+
+    /// Render a sidebar workspace item as either a crisp 1-line group header or
+    /// a spacious 2-line conversation card:
+    /// - Line 1: `[indent][agent logo] [title]` with `[status glyph]` flush right
+    /// - Line 2: `[indent + logo offset] [branch / tag · age] [badge]` under title
+    fn render_card_lines(
+        &self,
+        item: &Item,
+        is_selected: bool,
+        is_match: bool,
+        theme: &Theme,
+        list_width: u16,
+    ) -> (Line<'static>, Option<Line<'static>>) {
+        let Item::Session { id, depth, .. } = item else {
+            return (
+                self.render_item_line(item, is_selected, is_match, theme, list_width),
+                None,
+            );
+        };
+        let Some(inst) = self.get_instance(id) else {
+            return (
+                self.render_item_line(item, is_selected, is_match, theme, list_width),
+                None,
+            );
+        };
+
+        let indent = get_indent(*depth);
+        let in_attention = self.sort_order == SortOrder::Attention;
+        let show_favorite = in_attention || crate::session::favorites_first();
+        let archived_or_trashed = inst.is_archived() || inst.is_trashed();
+        let attention_snoozed = in_attention && inst.is_snoozed();
+        let attention_urgent = in_attention && inst.is_urgent();
+        let is_fav = show_favorite && crate::session::is_live_favorite(inst);
+
+        let (status_glyph, mut status_style, unread_resting) = match &self.view_mode {
+            ViewMode::Structured => {
+                let idle_age = inst.idle_age();
+                let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
+                let is_shown_dormant = inst.is_shown_dormant();
+                let unread = crate::session::unread_enabled()
+                    && inst.is_unread()
+                    && !inst.is_archived()
+                    && !inst.is_snoozed()
+                    && matches!(inst.status, Status::Idle | Status::Unknown);
+
+                let (mut glyph, mut style) = if is_shown_dormant && !unread {
+                    (ICON_DORMANT, Style::default().fg(theme.dormant()))
+                } else if unread {
+                    (ICON_UNREAD, Style::default().fg(theme.unread).bold())
+                } else {
+                    let g = match inst.status {
+                        Status::Running => spinner_running(&inst.created_at),
+                        Status::Waiting => spinner_waiting(&inst.created_at),
+                        Status::Idle if is_fresh_idle => {
+                            spinner_idle_fresh(&inst.created_at, inst.idle_entered_at)
+                        }
+                        Status::Idle => ICON_IDLE,
+                        Status::Unknown => ICON_UNKNOWN,
+                        Status::Stopped => ICON_STOPPED,
+                        Status::Error => ICON_ERROR,
+                        Status::Starting | Status::Creating => spinner_starting(&inst.created_at),
+                        Status::Deleting => ICON_DELETING,
+                    };
+                    let c = match inst.status {
+                        Status::Running => theme.running,
+                        Status::Waiting => theme.waiting,
+                        Status::Idle => theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                        Status::Unknown => theme.waiting,
+                        Status::Stopped | Status::Starting => theme.dimmed,
+                        Status::Error => theme.error,
+                        Status::Deleting => theme.waiting,
+                        Status::Creating => theme.accent,
+                    };
+                    (g, Style::default().fg(c))
+                };
+                if archived_or_trashed && !matches!(inst.status, Status::Error | Status::Deleting) {
+                    glyph = agent_row_icon(inst);
+                    style = Style::default().fg(theme.dimmed);
+                } else if attention_snoozed {
+                    glyph = agent_row_icon(inst);
+                    style = Style::default()
+                        .fg(theme.dimmed)
+                        .add_modifier(Modifier::ITALIC | Modifier::DIM);
+                } else if attention_urgent {
+                    style = Style::default()
+                        .fg(theme.error)
+                        .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
+                }
+                (glyph, style, unread)
+            }
+            ViewMode::Terminal => {
+                let terminal_mode = if inst.is_sandboxed() {
+                    self.get_terminal_mode(id)
+                } else {
+                    TerminalMode::Host
+                };
+                let terminal_running = match terminal_mode {
+                    TerminalMode::Container => inst
+                        .container_terminal_tmux_session()
+                        .map(|s| s.exists())
+                        .unwrap_or(false),
+                    TerminalMode::Host => inst
+                        .terminal_tmux_session()
+                        .map(|s| s.exists())
+                        .unwrap_or(false),
+                };
+                let (mut glyph, color) = if terminal_running {
+                    (spinner_running(&inst.created_at), theme.terminal_active)
+                } else {
+                    (ICON_IDLE, theme.dimmed)
+                };
+                let mut style = Style::default().fg(color);
+                if archived_or_trashed {
+                    glyph = ICON_STOPPED;
+                    style = Style::default().fg(theme.dimmed);
+                } else if attention_snoozed {
+                    glyph = ICON_STOPPED;
+                    style = Style::default()
+                        .fg(theme.dimmed)
+                        .add_modifier(Modifier::ITALIC | Modifier::DIM);
+                } else if attention_urgent {
+                    style = Style::default()
+                        .fg(theme.error)
+                        .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK);
+                }
+                (glyph, style, false)
+            }
+            ViewMode::Tool(tool_name) => {
+                let tool_session = crate::tmux::ToolSession::new(&inst.id, &inst.title, tool_name);
+                let tool_running = tool_session.exists() && !tool_session.is_pane_dead();
+                let (glyph, color) = if tool_running {
+                    (spinner_running(&inst.created_at), theme.terminal_active)
+                } else {
+                    (ICON_IDLE, theme.dimmed)
+                };
+                (glyph, Style::default().fg(color), false)
+            }
+        };
+        if is_match {
+            status_style = status_style.add_modifier(Modifier::BOLD);
+        }
+
+        // --- Row 1: [indent][logo] [title] ... [status] ---
+        let list_w = list_width as usize;
+        let mut row1: Vec<Span<'static>> = Vec::with_capacity(6);
+        row1.push(Span::raw(indent));
+
+        let logo_pad_cols: usize;
+        if self.view_mode == ViewMode::Structured
+            && self.kitty_icons_enabled
+            && crate::tui::agent_icons::icon_id_for_tool(&inst.tool).is_some()
+        {
+            row1.push(Span::raw("   "));
+            logo_pad_cols = 3;
+        } else if self.view_mode == ViewMode::Structured {
+            let badge = agent_sidebar_badge(&inst.tool);
+            if !badge.is_empty() {
+                let muted = archived_or_trashed || attention_snoozed;
+                let tag_style = agent_badge_style(&inst.tool, muted, theme);
+                row1.push(Span::styled(
+                    format!("{badge} "),
+                    if is_selected {
+                        selected_row_style(tag_style, theme)
+                    } else {
+                        tag_style
+                    },
+                ));
+                logo_pad_cols = 2;
+            } else {
+                logo_pad_cols = 0;
+            }
+        } else {
+            logo_pad_cols = 0;
+        }
+
+        let raw_title = if archived_or_trashed {
+            inst.title.clone()
+        } else if attention_snoozed {
+            format!("z {}", inst.title)
+        } else if attention_urgent {
+            format!("! {}", inst.title)
+        } else if is_fav {
+            format!("* {}", inst.title)
+        } else {
+            inst.title.clone()
+        };
+
+        let status_w = unicode_width::UnicodeWidthStr::width(status_glyph);
+        let trailing_status = status_w + 1; // glyph + 1-col right breathing room
+        let used_prefix: usize = row1.iter().map(|s| s.width()).sum();
+        let max_title_cols = list_w.saturating_sub(used_prefix + trailing_status + 1);
+        let display_title = if max_title_cols > 0 {
+            truncate_to_width(&raw_title, max_title_cols)
+        } else {
+            String::new()
+        };
+
+        let mut title_style = if archived_or_trashed {
+            Style::default().fg(theme.dimmed)
+        } else if attention_snoozed {
+            Style::default()
+                .fg(theme.dimmed)
+                .add_modifier(Modifier::ITALIC | Modifier::DIM)
+        } else if attention_urgent {
+            Style::default()
+                .fg(theme.error)
+                .add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK)
+        } else if inst.status == Status::Error {
+            Style::default().fg(theme.error)
+        } else if matches!(inst.status, Status::Running | Status::Waiting) || unread_resting {
+            let s = Style::default().fg(theme.text);
+            if unread_resting {
+                s.add_modifier(Modifier::BOLD)
+            } else {
+                s
+            }
+        } else {
+            Style::default().fg(theme.secondary_text())
+        };
+        if is_fav && !archived_or_trashed && !attention_snoozed && !attention_urgent {
+            title_style = title_style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        }
+        if is_selected {
+            title_style = selected_row_style(
+                if archived_or_trashed
+                    || attention_snoozed
+                    || attention_urgent
+                    || inst.status == Status::Error
+                {
+                    title_style
+                } else {
+                    title_style.fg(theme.text)
+                },
+                theme,
+            );
+        }
+        if is_match {
+            title_style = title_style.add_modifier(Modifier::BOLD);
+        }
+        if !display_title.is_empty() {
+            row1.push(Span::styled(display_title, title_style));
+        }
+
+        let used_row1: usize = row1.iter().map(|s| s.width()).sum();
+        if used_row1 + trailing_status <= list_w {
+            let pad_to_status = list_w - used_row1 - trailing_status;
+            if pad_to_status > 0 {
+                row1.push(Span::raw(" ".repeat(pad_to_status)));
+            }
+            row1.push(Span::styled(format!("{status_glyph} "), status_style));
+        } else if used_row1 + status_w <= list_w {
+            row1.push(Span::styled(status_glyph.to_string(), status_style));
+        }
+
+        // --- Row 2: [indent + logo_pad] [branch / tag · age] [badge] ---
+        let mut row2: Vec<Span<'static>> = Vec::with_capacity(8);
+        row2.push(Span::raw(format!("{indent}{}", " ".repeat(logo_pad_cols))));
+
+        let branch_label = compute_row_tag(inst, self.row_tag_mode, self.active_profile.is_none())
+            .map(|t| {
+                let trimmed = t.content.trim();
+                if self.row_tag_mode == RowTagMode::Branch {
+                    trimmed.to_string()
+                } else {
+                    format!("[{trimmed}]")
+                }
+            })
+            .or_else(|| {
+                inst.workspace_info
+                    .as_ref()
+                    .map(|ws| ws.branch.as_str())
+                    .or_else(|| inst.worktree_info.as_ref().map(|wt| wt.branch.as_str()))
+                    .map(|b| b.rsplit('/').next().unwrap_or(b).to_string())
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let folder = std::path::Path::new(&inst.project_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if folder.is_empty() || folder == inst.title {
+                    inst.tool.clone()
+                } else {
+                    format!("{folder} · {}", inst.tool)
+                }
+            });
+
+        let snooze_remaining = if in_attention {
+            inst.snooze_remaining()
+        } else {
+            None
+        };
+        let age = if let Some(remaining) = snooze_remaining {
+            format_snooze_remaining(remaining)
+        } else {
+            let age_ts = if inst.status == Status::Idle {
+                inst.idle_entered_at.or(inst.last_accessed_at)
+            } else {
+                inst.last_accessed_at
+            };
+            format_relative_age(age_ts)
+        };
+
+        let badge_text: Option<&'static str> =
+            if inst.is_structured() && self.view_mode != ViewMode::Terminal {
+                Some(" [structured]")
+            } else if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
+                Some(match self.get_terminal_mode(id) {
+                    TerminalMode::Container => " [container]",
+                    TerminalMode::Host => " [host]",
+                })
+            } else if inst.is_structured() {
+                Some(" [structured]")
+            } else {
+                None
+            };
+
+        let sub_prefix_w: usize = row2.iter().map(|s| s.width()).sum();
+        let age_w = if age.is_empty() { 0 } else { 3 + age.len() }; // " · " + age
+        let badge_w = badge_text.map_or(0, str::len);
+        let right_margin = 1usize;
+
+        // Prioritize branch + age; include mode badge when it fits cleanly.
+        let show_badge =
+            badge_text.is_some() && sub_prefix_w + 4 + age_w + badge_w + right_margin <= list_w;
+        let suffix_reserve = age_w + if show_badge { badge_w } else { 0 } + right_margin;
+        let max_branch_cols = list_w.saturating_sub(sub_prefix_w + suffix_reserve);
+        let display_branch = if max_branch_cols > 0 {
+            truncate_to_width(&branch_label, max_branch_cols)
+        } else {
+            String::new()
+        };
+
+        let branch_style = if is_selected {
+            let base = Style::default().fg(theme.branch);
+            if has_min_contrast(
+                theme.branch,
+                theme.session_selection,
+                SELECTED_ROW_CONTRAST_RATIO,
+            ) {
+                base
+            } else {
+                Style::default().fg(theme.text)
+            }
+        } else {
+            Style::default().fg(theme.dimmed)
+        };
+        let age_style = if is_selected {
+            Style::default().fg(theme.secondary_text())
+        } else {
+            Style::default().fg(theme.dimmed)
+        };
+        if !display_branch.is_empty() {
+            row2.push(Span::styled(display_branch, branch_style));
+        }
+        if !age.is_empty() {
+            let used_so_far: usize = row2.iter().map(|s| s.width()).sum();
+            if used_so_far + age_w + right_margin <= list_w {
+                if used_so_far > sub_prefix_w {
+                    row2.push(Span::styled(
+                        " · ",
+                        Style::default().fg(theme.chrome_border()),
+                    ));
+                }
+                row2.push(Span::styled(age, age_style));
+            }
+        }
+        if show_badge {
+            if let Some(badge) = badge_text {
+                let badge_style = Style::default().fg(theme.sandbox);
+                row2.push(Span::styled(
+                    badge,
+                    if is_selected {
+                        selected_row_style(badge_style, theme)
+                    } else {
+                        badge_style
+                    },
+                ));
+            }
+        }
+
+        (Line::from(row1), Some(Line::from(row2)))
     }
 
     /// Refresh preview cache if needed (session changed, dimensions changed, or timer expired)
@@ -3198,33 +3760,6 @@ impl HomeView {
             };
             block = block.title(title_line);
 
-            // Advertise the info-header toggle. The `i` key toggles
-            // `show_preview_info`, which gates the info header in every
-            // view mode now (Agent uses the worktree-flavored header,
-            // Terminal/Tool use the minimal header in `render_terminal_preview`),
-            // so the hint applies everywhere except the compact branch
-            // above, where the outer title is already taken.
-            let key = if self.strict_hotkeys { "I" } else { "i" };
-            let hint_prefix = if self.show_preview_info {
-                " hide info with "
-            } else {
-                " show info with "
-            };
-            let hint_style = Style::default().fg(theme.dimmed).italic();
-
-            // When the info section is hidden, the inner ` Output ` /
-            // ` Terminal Output ` banner (which usually carries the
-            // scroll indicator) is also gone. Surface the indicator
-            // here so users still see how far back they've scrolled.
-            // With borders::ALL the inner is area - 2; with the banner
-            // hidden the output paragraph claims that full inner, so the
-            // visible height is `inner_height` (no extra row dropped). That
-            // equals `PreviewLayout::compute(..).output.height` for the
-            // hidden-header case, which is what the renderers paint into.
-            // A mounted structured preview owns its own scroll state (the
-            // transcript scrolls inside the embedded view); the generic
-            // indicator below reads the tmux capture cache and home's
-            // wheel offset, both of which are stale or empty for it.
             #[cfg(feature = "serve")]
             let structured_mounted = self.structured_preview.is_some();
             #[cfg(not(feature = "serve"))]
@@ -3238,15 +3773,56 @@ impl HomeView {
                 None
             };
 
-            let mut hint_spans = vec![
-                Span::styled(hint_prefix, hint_style),
-                Span::styled(key, Style::default().fg(theme.hint).bold()),
-                Span::styled(" ", hint_style),
-            ];
-            if let Some(ind) = scroll_indicator {
-                hint_spans.push(Span::styled(ind, Style::default().fg(theme.help_key)));
+            let mut right_spans: Vec<Span<'static>> = Vec::new();
+            if let Some(inst) = selected_inst {
+                let branch = inst
+                    .workspace_info
+                    .as_ref()
+                    .map(|ws| ws.branch.as_str())
+                    .or_else(|| inst.worktree_info.as_ref().map(|wt| wt.branch.as_str()));
+                let (status_label, status_color) = if inst.is_trashed() {
+                    ("trashed", theme.dimmed)
+                } else if inst.is_archived() {
+                    ("archived", theme.dimmed)
+                } else if inst.is_snoozed() {
+                    ("snoozed", theme.dimmed)
+                } else if inst.is_shown_dormant() {
+                    ("dormant", theme.dormant())
+                } else {
+                    match inst.status {
+                        Status::Running => ("running", theme.running),
+                        Status::Waiting => ("waiting", theme.waiting),
+                        Status::Idle => ("idle", theme.dimmed),
+                        Status::Stopped => ("stopped", theme.dimmed),
+                        Status::Error => ("error", theme.error),
+                        Status::Starting => ("starting", theme.hint),
+                        Status::Creating => ("creating", theme.accent),
+                        Status::Deleting => ("deleting", theme.waiting),
+                        Status::Unknown => ("ready", theme.dimmed),
+                    }
+                };
+                right_spans.push(Span::raw(" "));
+                if let Some(br) = branch.filter(|b| !b.is_empty()) {
+                    right_spans.push(Span::styled(
+                        br.to_string(),
+                        Style::default().fg(theme.branch),
+                    ));
+                    right_spans.push(Span::styled(
+                        " · ",
+                        Style::default().fg(theme.chrome_border()),
+                    ));
+                }
+                right_spans.push(Span::styled(
+                    format!("{status_label} "),
+                    Style::default().fg(status_color),
+                ));
             }
-            block = block.title_top(Line::from(hint_spans).right_aligned());
+            if let Some(ind) = scroll_indicator {
+                right_spans.push(Span::styled(ind, Style::default().fg(theme.help_key)));
+            }
+            if !right_spans.is_empty() {
+                block = block.title_top(Line::from(right_spans).right_aligned());
+            }
         }
 
         let inner = block.inner(area);
@@ -3740,65 +4316,130 @@ impl HomeView {
         self.paint_preview_selection(frame, theme);
     }
 
-    fn paint_clickable_media_links(&self, frame: &mut Frame, theme: &Theme) {
+    fn paint_clickable_media_links(&mut self, frame: &mut Frame, theme: &Theme) {
         let view = self.preview_text_view;
         if view.total_lines == 0 || view.pane.width == 0 || view.pane.height == 0 {
             return;
         }
-        let Some(inst) = self
+        let Some((session_id, project_path)) = self
             .selected_session
             .as_ref()
             .and_then(|id| self.get_instance(id))
+            .map(|inst| (inst.id.clone(), inst.project_path.clone()))
         else {
             return;
         };
-        let root = std::path::Path::new(&inst.project_path);
 
         #[cfg(feature = "serve")]
         let structured_lines = self
             .structured_preview
             .as_ref()
-            .filter(|v| v.session_id() == inst.id)
+            .filter(|v| v.session_id() == session_id)
             .map(|v| v.selection_text(view.pane.width));
-        #[cfg(feature = "serve")]
-        let Some(lines) = (match structured_lines.as_ref() {
-            Some(text) => Some(text),
-            None => self.active_preview_cache().parsed_text.as_ref(),
-        }) else {
-            return;
-        };
         #[cfg(not(feature = "serve"))]
-        let Some(lines) = self.active_preview_cache().parsed_text.as_ref() else {
-            return;
+        let structured_lines: Option<ratatui::text::Text<'static>> = None;
+
+        let (cache_generation, parsed_ptr, parsed_len, max_rows, structured_hash) =
+            if let Some(text) = structured_lines.as_ref() {
+                use std::hash::{Hash, Hasher};
+                let max_rows = (view.pane.height as usize)
+                    .min(text.lines.len().saturating_sub(view.first_line));
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                for rel_row in 0..max_rows {
+                    if let Some(line) = text.lines.get(view.first_line + rel_row) {
+                        rel_row.hash(&mut hasher);
+                        for s in &line.spans {
+                            s.content.as_ref().hash(&mut hasher);
+                        }
+                    }
+                }
+                (
+                    0u64,
+                    0usize,
+                    text.lines.len(),
+                    max_rows,
+                    Some(hasher.finish()),
+                )
+            } else {
+                let cache = self.active_preview_cache();
+                let Some(text) = cache.parsed_text.as_ref() else {
+                    return;
+                };
+                let max_rows = (view.pane.height as usize)
+                    .min(text.lines.len().saturating_sub(view.first_line));
+                (
+                    cache.generation,
+                    text.lines.as_ptr() as usize,
+                    text.lines.len(),
+                    max_rows,
+                    None,
+                )
+            };
+
+        let cache_key = super::MediaLinkCacheKey {
+            session_id,
+            project_path: project_path.clone(),
+            view_mode: self.view_mode.clone(),
+            cache_generation,
+            parsed_ptr,
+            parsed_len,
+            first_line: view.first_line,
+            max_rows,
+            structured_hash,
         };
 
+        let cache_hit = self.media_link_cache.key.as_ref() == Some(&cache_key)
+            && self
+                .media_link_cache
+                .cached_at
+                .is_some_and(|t| t.elapsed() < super::MEDIA_LINKS_CACHE_TTL);
+
+        if !cache_hit {
+            let root = std::path::Path::new(&project_path);
+            let mut computed: Vec<(usize, usize, usize)> = Vec::new();
+            let lines_ref = match structured_lines.as_ref() {
+                Some(text) => Some(text),
+                None => self.active_preview_cache().parsed_text.as_ref(),
+            };
+            if let Some(lines) = lines_ref {
+                for rel_row in 0..max_rows {
+                    let line_idx = view.first_line + rel_row;
+                    let Some(line) = lines.lines.get(line_idx) else {
+                        break;
+                    };
+                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    for (start_col, end_col) in
+                        crate::tui::media_preview::extract_media_token_col_spans(&plain, root)
+                    {
+                        computed.push((rel_row, start_col, end_col));
+                    }
+                }
+            }
+            self.media_link_cache.key = Some(cache_key);
+            self.media_link_cache.cached_at = Some(Instant::now());
+            self.media_link_cache.spans = computed;
+        }
+
+        if self.media_link_cache.spans.is_empty() {
+            return;
+        }
         let buf = frame.buffer_mut();
         let buf_area = buf.area;
-        let max_rows =
-            (view.pane.height as usize).min(lines.lines.len().saturating_sub(view.first_line));
-        for rel_row in 0..max_rows {
-            let line_idx = view.first_line + rel_row;
-            let Some(line) = lines.lines.get(line_idx) else {
-                break;
-            };
-            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            let spans = crate::tui::media_preview::extract_media_token_col_spans(&plain, root);
-            if spans.is_empty() {
+        for &(rel_row, start_col, end_col) in &self.media_link_cache.spans {
+            if rel_row >= view.pane.height as usize {
                 continue;
             }
             let screen_y = view.pane.y.saturating_add(rel_row as u16);
-            for (start_col, end_col) in spans {
-                let s = start_col.min(view.pane.width as usize);
-                let e = end_col.min(view.pane.width as usize);
-                for col_off in s..e {
-                    let screen_x = view.pane.x.saturating_add(col_off as u16);
-                    if !buf_area.contains(Position::from((screen_x, screen_y))) {
-                        continue;
-                    }
-                    let cell = &mut buf[(screen_x, screen_y)];
-                    cell.set_fg(theme.accent);
-                    cell.modifier.insert(Modifier::UNDERLINED);
+            let s = start_col.min(view.pane.width as usize);
+            let e = end_col.min(view.pane.width as usize);
+            for col_off in s..e {
+                let screen_x = view.pane.x.saturating_add(col_off as u16);
+                if !buf_area.contains(Position::from((screen_x, screen_y))) {
+                    continue;
                 }
+                let cell = &mut buf[(screen_x, screen_y)];
+                cell.set_fg(theme.accent);
+                cell.modifier.insert(Modifier::UNDERLINED);
             }
         }
     }
@@ -5945,6 +6586,95 @@ mod tests {
             PaneLayout::SideBySide,
         ] {
             assert_eq!(layout.preview_borders(), Borders::ALL);
+        }
+    }
+
+    fn test_group_item(name: &str) -> Item {
+        Item::Group {
+            path: name.to_string(),
+            name: name.to_string(),
+            depth: 0,
+            collapsed: false,
+            session_count: 1,
+            profile: Some("test".to_string()),
+            archived_at: None,
+        }
+    }
+
+    fn test_session_item(id: &str) -> Item {
+        Item::Session {
+            id: id.to_string(),
+            depth: 1,
+        }
+    }
+
+    #[test]
+    fn compute_card_scroll_fits_all_items_without_indicators() {
+        let items = vec![
+            test_group_item("work"),
+            test_session_item("s1"),
+            test_session_item("s2"),
+        ];
+        // 1 + 2 + 2 = 5 rows fits in height 5 and height 10.
+        assert_eq!(compute_card_scroll(&items, 0, 5), (0, 3, false, false));
+        assert_eq!(compute_card_scroll(&items, 2, 10), (0, 3, false, false));
+    }
+
+    #[test]
+    fn compute_card_scroll_stays_anchored_at_top_on_page_one() {
+        let items = vec![
+            test_session_item("s0"),
+            test_session_item("s1"),
+            test_session_item("s2"),
+            test_session_item("s3"),
+            test_session_item("s4"),
+            test_session_item("s5"),
+        ];
+        // Height 7: 3 sessions (6 rows) + 1 `[more below]` = 7 rows.
+        for cursor in 0..=2 {
+            let (start, end, above, below) = compute_card_scroll(&items, cursor, 7);
+            assert_eq!(start, 0, "cursor={cursor} should stay on page 1");
+            assert!(!above);
+            assert!(below);
+            assert!(cursor < end);
+        }
+        // Cursor 3 pushes past page 1 and scrolls smoothly.
+        let (start, end, above, below) = compute_card_scroll(&items, 3, 7);
+        assert!(start > 0);
+        assert!(above);
+        assert!(below);
+        assert!(start <= 3 && 3 < end);
+    }
+
+    #[test]
+    fn compute_card_scroll_invariants_across_heights_and_cursors() {
+        let items = vec![
+            test_group_item("g1"),
+            test_session_item("s1"),
+            test_session_item("s2"),
+            test_session_item("s3"),
+            test_group_item("g2"),
+            test_session_item("s4"),
+            test_session_item("s5"),
+            test_session_item("s6"),
+        ];
+        for height in [1usize, 2, 3, 4, 5, 7, 10] {
+            for cursor in 0..items.len() {
+                let (start, end, above, below) = compute_card_scroll(&items, cursor, height);
+                assert!(
+                    start <= cursor && cursor < end,
+                    "cursor {cursor} must be inside [{start}..{end}) at height {height}"
+                );
+                let item_rows: usize = items[start..end].iter().map(sidebar_item_height).sum();
+                let total = item_rows + usize::from(above) + usize::from(below);
+                let cursor_h = sidebar_item_height(&items[cursor]);
+                if height >= cursor_h {
+                    assert!(
+                        total <= height,
+                        "total rows {total} exceeded height {height} (start={start}, end={end}, above={above}, below={below}, cursor={cursor})"
+                    );
+                }
+            }
         }
     }
 }

@@ -125,7 +125,7 @@ impl PreviewLayout {
         let banner = if chrome > info_h {
             Some(Rect {
                 x: area.x,
-                y: area.y + info_h,
+                y: area.y.saturating_add(info_h),
                 width: area.width,
                 height: 1,
             })
@@ -134,9 +134,9 @@ impl PreviewLayout {
         };
         let output = Rect {
             x: area.x,
-            y: area.y + chrome,
+            y: area.y.saturating_add(chrome),
             width: area.width,
-            height: area.height - chrome,
+            height: area.height.saturating_sub(chrome),
         };
         Self {
             info: Some(info),
@@ -161,6 +161,9 @@ impl Preview {
         compact: bool,
         show_info: bool,
     ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         // One source of truth for the header / banner / output split. Compact
         // viewports and the hidden-header toggle both collapse to "output owns
         // the whole area" inside `PreviewLayout::compute`, symmetric with the
@@ -306,6 +309,9 @@ impl Preview {
         compact: bool,
         show_info: bool,
     ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         // One source of truth for the split. With the header hidden or the
         // viewport compact, `PreviewLayout::compute` returns `info: None` /
         // `banner: None` and the output claims the whole pane (the outer block
@@ -501,6 +507,9 @@ impl Preview {
             frame.render_widget(block, banner_block_area(output, banner));
         }
         let inner = output;
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
 
         if let Some(error) = &instance.last_error {
             let mut error_lines: Vec<Line> = vec![
@@ -583,7 +592,7 @@ pub(crate) fn compute_scroll(line_count: usize, visible_height: usize, user_offs
     if line_count <= visible_height {
         return 0;
     }
-    let bottom = (line_count - visible_height) as u16;
+    let bottom = (line_count - visible_height).min(u16::MAX as usize) as u16;
     bottom.saturating_sub(user_offset)
 }
 
@@ -607,9 +616,9 @@ pub(crate) fn visible_line_range(
 /// thousands of lines) made a fast wheel flick stutter: each frame paid an
 /// O(total-lines) clone plus layout, and at a high event rate the renders
 /// couldn't keep up. Slicing to just the `visible_height` rows at the current
-/// offset first keeps every frame O(visible), so scroll cost is flat no matter
-/// how much scrollback is held. Rendered at scroll 0 because the slice already
-/// starts at the top visible row.
+/// offset first—and borrowing each span's `&str` rather than deep-cloning owned
+/// `String`s—keeps every 60fps frame O(visible) with zero string copies.
+/// Rendered at scroll 0 because the slice already starts at the top visible row.
 fn render_scrolled_output(
     frame: &mut Frame,
     area: Rect,
@@ -619,8 +628,29 @@ fn render_scrolled_output(
     scroll_offset: u16,
     style: Style,
 ) {
-    let (top, end) = visible_line_range(line_count, visible_height, scroll_offset);
-    let visible: Vec<Line<'static>> = text.lines[top..end].to_vec();
+    if area.width == 0 || area.height == 0 || visible_height == 0 {
+        return;
+    }
+    let actual_count = line_count.min(text.lines.len());
+    let (top, end) = visible_line_range(actual_count, visible_height, scroll_offset);
+    if top >= end {
+        return;
+    }
+    let visible: Vec<Line<'_>> = text.lines[top..end]
+        .iter()
+        .map(|line| {
+            let spans: Vec<Span<'_>> = line
+                .spans
+                .iter()
+                .map(|span| Span::styled(span.content.as_ref(), span.style))
+                .collect();
+            let mut borrowed = Line::from(spans).style(line.style);
+            if let Some(align) = line.alignment {
+                borrowed = borrowed.alignment(align);
+            }
+            borrowed
+        })
+        .collect();
     frame.render_widget(Paragraph::new(Text::from(visible)).style(style), area);
 }
 
@@ -634,7 +664,7 @@ pub fn format_scroll_indicator(
     if user_offset == 0 || line_count <= visible_height {
         return None;
     }
-    let max_offset = (line_count - visible_height) as u16;
+    let max_offset = (line_count - visible_height).min(u16::MAX as usize) as u16;
     let clamped = user_offset.min(max_offset);
     Some(format!(" [{}/{}] ", clamped, max_offset))
 }
@@ -997,6 +1027,79 @@ mod tests {
                 base_branch: Some("main".into()),
             });
             assert_eq!(terminal_info_height(&inst), 3);
+        }
+    }
+
+    #[test]
+    fn narrow_preview_panes_never_panic_during_slide_animations() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut inst = Instance::new("slide-test", "/tmp/slide-test");
+        let parsed = parse_output_text("line 1\n\x1b[32mgreen line 2\x1b[0m\nline 3\n");
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let backend = TestBackend::new(20, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        for w in 0..=4u16 {
+            for h in 0..=4u16 {
+                let area = Rect::new(0, 0, w, h);
+                for show_info in [false, true] {
+                    terminal
+                        .draw(|f| {
+                            Preview::render_with_cache(
+                                f,
+                                area,
+                                &inst,
+                                CachedPreview::from_text(Some(&parsed)),
+                                0,
+                                &theme,
+                                Duration::from_secs(60),
+                                false,
+                                show_info,
+                            );
+                        })
+                        .unwrap();
+                    terminal
+                        .draw(|f| {
+                            Preview::render_terminal_preview(
+                                f,
+                                area,
+                                &inst,
+                                true,
+                                CachedPreview::from_text(Some(&parsed)),
+                                0,
+                                &theme,
+                                false,
+                                show_info,
+                            );
+                        })
+                        .unwrap();
+                }
+            }
+        }
+
+        // Also exercise error rendering and empty output on narrow widths.
+        inst.last_error = Some("failed to connect\nsecond line".to_string());
+        for w in 0..=4u16 {
+            for h in 0..=3u16 {
+                let area = Rect::new(0, 0, w, h);
+                terminal
+                    .draw(|f| {
+                        Preview::render_with_cache(
+                            f,
+                            area,
+                            &inst,
+                            CachedPreview::from_text(None),
+                            0,
+                            &theme,
+                            Duration::from_secs(60),
+                            false,
+                            false,
+                        );
+                    })
+                    .unwrap();
+            }
         }
     }
 }

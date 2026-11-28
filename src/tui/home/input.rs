@@ -699,6 +699,7 @@ impl HomeView {
     /// mobile clients where Shift-bypass does nothing.
     pub fn handle_drag_start(&mut self, col: u16, row: u16) -> bool {
         if self.hit_divider(col, row) {
+            self.sidebar_anim = None;
             self.drag_state = Some(DragKind::ListDivider {
                 start_col: col,
                 start_width: self.list_width,
@@ -5272,6 +5273,17 @@ impl HomeView {
             return None;
         }
 
+        // Prefer the exact visual-row map captured by `render_list` (handles
+        // 2-line session cards and 1-line group headers seamlessly).
+        if !self.list_row_to_item.is_empty() {
+            return self
+                .list_row_to_item
+                .get(row_in_inner)
+                .copied()
+                .flatten()
+                .filter(|&idx| idx < list_len);
+        }
+
         // Cursor may sit in the shelf; clamp it into the list range so the
         // list's scroll offset matches what the renderer computed.
         let list_cursor = self.cursor.min(list_len.saturating_sub(1));
@@ -6089,9 +6101,10 @@ impl HomeView {
 
         let is_double_click = matches!(
             self.last_click,
-            Some((prev_time, _, prev_row))
-                if prev_row == row
-                    && now.duration_since(prev_time) <= DOUBLE_CLICK_THRESHOLD
+            Some((prev_time, prev_col, prev_row))
+                if now.duration_since(prev_time) <= DOUBLE_CLICK_THRESHOLD
+                    && (prev_row == row
+                        || self.resolve_row_to_index(prev_col, prev_row) == Some(abs_idx))
         );
         self.last_click = Some((now, col, row));
 

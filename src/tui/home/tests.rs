@@ -21278,3 +21278,267 @@ mod daemon_status_apply_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod cards_and_animation_tests {
+    use super::*;
+    use crate::tui::responsive;
+    use crate::tui::styles::load_theme;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::time::{Duration, Instant};
+
+    fn render_buf(view: &mut HomeView, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let theme = load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                view.render(f, area, &theme, None, None, None);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    #[serial]
+    fn two_line_card_hit_testing_hover_double_click_and_accent_rail() {
+        let mut env = create_test_env_with_groups();
+        let theme = load_theme("empire");
+        let buf = render_buf(&mut env.view, 120, 40);
+
+        // Locate a group item (1 row) and two session items (2 rows each) in list_row_to_item.
+        let group_idx = env
+            .view
+            .flat_items
+            .iter()
+            .position(|it| matches!(it, Item::Group { .. }))
+            .expect("fixture has a group");
+        let group_rows: Vec<usize> = env
+            .view
+            .list_row_to_item
+            .iter()
+            .enumerate()
+            .filter_map(|(r, v)| (*v == Some(group_idx)).then_some(r))
+            .collect();
+        assert_eq!(group_rows.len(), 1, "group header must span exactly 1 row");
+
+        let session_indices: Vec<usize> = env
+            .view
+            .flat_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, it)| matches!(it, Item::Session { .. }).then_some(idx))
+            .collect();
+        assert!(session_indices.len() >= 2);
+
+        let s0 = session_indices[0];
+        let s1 = session_indices[1];
+        let s0_rows: Vec<usize> = env
+            .view
+            .list_row_to_item
+            .iter()
+            .enumerate()
+            .filter_map(|(r, v)| (*v == Some(s0)).then_some(r))
+            .collect();
+        let s1_rows: Vec<usize> = env
+            .view
+            .list_row_to_item
+            .iter()
+            .enumerate()
+            .filter_map(|(r, v)| (*v == Some(s1)).then_some(r))
+            .collect();
+        assert_eq!(s0_rows.len(), 2, "session card must span 2 visual rows");
+        assert_eq!(s1_rows.len(), 2, "session card must span 2 visual rows");
+        assert_eq!(s1_rows[1], s1_rows[0] + 1);
+
+        // Selected session (cursor == s0) paints the left `▎` accent rail and
+        // `session_selection` bg across BOTH rows of the card.
+        let inner = env.view.list_inner_area;
+        let gutter_x = inner.x - 1;
+        for &rel_row in &s0_rows {
+            let y = inner.y + rel_row as u16;
+            assert_eq!(buf[(gutter_x, y)].symbol(), "▎");
+            assert_eq!(buf[(inner.x, y)].bg, theme.session_selection);
+        }
+
+        // Hovering either row of session 1 resolves to s1.
+        let col = inner.x + 2;
+        let s1_row1_y = inner.y + s1_rows[0] as u16;
+        let s1_row2_y = inner.y + s1_rows[1] as u16;
+        assert_eq!(env.view.resolve_row_to_index(col, s1_row1_y), Some(s1));
+        assert_eq!(env.view.resolve_row_to_index(col, s1_row2_y), Some(s1));
+
+        // Clicking Row 2 of session 1 selects s1, and a quick second click on
+        // Row 1 of the same card counts as a double-click.
+        let t0 = Instant::now();
+        let _ = env.view.handle_click_at(t0, col, s1_row2_y);
+        assert_eq!(env.view.cursor, s1);
+        let second = env
+            .view
+            .handle_click_at(t0 + Duration::from_millis(80), col, s1_row1_y);
+        assert!(
+            second.is_some(),
+            "double-clicking across Row 2 and Row 1 of the same 2-line card should activate"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn two_line_card_places_kitty_icon_on_row1_and_skips_while_sliding() {
+        let mut env = create_test_env_with_sessions(2);
+        env.view.set_kitty_icons_enabled(true);
+        let _ = render_buf(&mut env.view, 120, 40);
+
+        let inner = env.view.list_inner_area;
+        let slots = env.view.agent_icon_slots();
+        assert_eq!(
+            slots.len(),
+            2,
+            "two sessions should emit 2 Kitty logo slots"
+        );
+        assert_eq!(slots[0].x, inner.x);
+        assert_eq!(slots[0].y, inner.y);
+        assert_eq!(
+            slots[1].y,
+            inner.y + 2,
+            "second card logo sits on Row 1 of card 2"
+        );
+
+        // Toggling collapse starts the slide animation and suppresses Kitty slots
+        // during the transition to avoid Kitty protocol spam.
+        env.view.toggle_sidebar_collapsed();
+        assert!(env.view.is_media_animating());
+        let _ = render_buf(&mut env.view, 120, 40);
+        assert!(
+            env.view.agent_icon_slots().is_empty(),
+            "Kitty sidebar icons must be skipped while sidebar is sliding"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn sidebar_collapse_animation_interpolates_and_settles_cleanly() {
+        let mut env = create_test_env_with_sessions(2);
+        let _ = render_buf(&mut env.view, 120, 40);
+        assert!(!env.view.is_media_animating());
+        assert!(!env.view.tick_media_animation());
+
+        let expanded_w = env.view.effective_list_width_for(120);
+        env.view.toggle_sidebar_collapsed();
+        assert!(env.view.sidebar_collapsed);
+        assert!(env.view.is_media_animating());
+        assert!(env.view.tick_media_animation());
+
+        // Mid-way through the 150ms cubic ease-out glide: width must lie
+        // strictly between COLLAPSED_STRIP_WIDTH and expanded_w.
+        if let Some(ref mut anim) = env.view.sidebar_anim {
+            anim.started_at = Instant::now() - Duration::from_millis(75);
+        }
+        let mid_w = env
+            .view
+            .sidebar_animated_width(120)
+            .expect("still animating at 75ms");
+        assert!(
+            mid_w > responsive::COLLAPSED_STRIP_WIDTH && mid_w < expanded_w,
+            "expected mid width between {} and {}, got {}",
+            responsive::COLLAPSED_STRIP_WIDTH,
+            expanded_w,
+            mid_w
+        );
+
+        // Past duration: tick_media_animation returns true once for final
+        // settled draw, clears sidebar_anim, and then goes completely idle.
+        if let Some(ref mut anim) = env.view.sidebar_anim {
+            anim.started_at = Instant::now() - Duration::from_millis(200);
+        }
+        assert!(env.view.tick_media_animation());
+        assert!(!env.view.is_media_animating());
+        assert!(!env.view.tick_media_animation());
+    }
+
+    #[test]
+    #[serial]
+    fn preview_top_right_border_shows_branch_and_status() {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.mutate_instance(&id, |inst| {
+            inst.status = Status::Running;
+            inst.worktree_info = Some(crate::session::WorktreeInfo {
+                branch: "feat/kanagawa-cards".to_string(),
+                main_repo_path: "/tmp/0".to_string(),
+                managed_by_aoe: true,
+                created_at: chrono::Utc::now(),
+                base_branch: Some("main".to_string()),
+            });
+        });
+
+        let buf = render_buf(&mut env.view, 120, 40);
+        let preview = env.view.preview_outer_area;
+        let top_row: String = (preview.x..preview.right())
+            .map(|x| buf[(x, preview.y)].symbol())
+            .collect();
+        assert!(
+            top_row.contains("feat/kanagawa-cards") && top_row.contains("running"),
+            "top-right border should display `<branch> · <status>`, got: {top_row}"
+        );
+        assert!(
+            !top_row.contains("hide info with") && !top_row.contains("show info with"),
+            "verbose info toggle hint must not appear on top-right border: {top_row}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn media_link_cache_avoids_recompute_across_width_changes() {
+        use super::super::live_send::{LiveSendState, LiveSendTarget};
+
+        let mut env = create_test_env_with_sessions(1);
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("figures")).unwrap();
+        std::fs::write(tmp.path().join("figures/loss.png"), b"png").unwrap();
+
+        let id = env.view.instance_at(0).id.clone();
+        env.view.mutate_instance(&id, |inst| {
+            inst.project_path = tmp.path().to_string_lossy().to_string();
+        });
+        env.view.preview_cache.store_capture(
+            "Check figures/loss.png for details\n".to_string(),
+            id.clone(),
+            (80, 38),
+        );
+        // Live-send preserves the last-good preview cache across resizes when
+        // no live tmux pane is running in headless tests.
+        env.view.live_send = Some(LiveSendState {
+            session_id: id,
+            title: "session0".to_string(),
+            tmux_name: "aoe_test_media_cache".to_string(),
+            target: LiveSendTarget::Agent,
+            exit_chords: Vec::new(),
+            leader: None,
+        });
+
+        let theme = load_theme("empire");
+        let buf1 = render_buf(&mut env.view, 120, 40);
+        assert_eq!(env.view.media_link_cache.spans.len(), 1);
+        let first_cached_at = env.view.media_link_cache.cached_at;
+        assert!(first_cached_at.is_some());
+        let (rel_row, start_col, _) = env.view.media_link_cache.spans[0];
+        let link_cell = &buf1[(
+            env.view.preview_text_view.pane.x + start_col as u16,
+            env.view.preview_text_view.pane.y + rel_row as u16,
+        )];
+        assert_eq!(link_cell.fg, theme.accent);
+        assert!(link_cell
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED));
+
+        // Re-render at a narrower terminal width (simulating slide animation):
+        // cache key must still hit without re-statting the filesystem.
+        let _ = render_buf(&mut env.view, 100, 40);
+        assert_eq!(
+            env.view.media_link_cache.cached_at, first_cached_at,
+            "media link cache should hit across width changes while content is unchanged"
+        );
+    }
+}
