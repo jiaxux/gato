@@ -5,7 +5,7 @@
  * Antigravity, Gemini), and clean Terminal Mirror fallback into a calm,
  * 2026 Orca / Claude Desktop-grade editorial conversation canvas:
  * - Zero double-header chrome: whisper-quiet floating top-right utility pill
- *   (expanding `/` search, 1-click Raw Terminal flip, optional ACP switch).
+ *   (expanding `/` search and 1-click Raw Terminal flip).
  * - Unified `TurnActivityTimeline` per assistant turn combining thinking & tool
  *   steps behind one borderless inline summary + vertical hairline rail.
  * - Client-side defensive turn coalescing so adjacent assistant steps merge
@@ -2119,7 +2119,6 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   const [searchQuery, setSearchQuery] = useState<string>(
     () => initialView.chatSearchQuery,
   );
-  const [switchingView, setSwitchingView] = useState(false);
 
   // Session Media Drawer & shared gallery lightbox state
   const [mediaDrawerOpen, setMediaDrawerOpen] = useState(false);
@@ -4120,45 +4119,6 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     timelineMeta?.canCancel,
   ]);
 
-  // Switch between ACP Structured & Terminal backend modes when supported
-  const handleToggleBackendViewMode = useCallback(async () => {
-    if (switchingView) return;
-    const nextView =
-      timelineMeta?.viewMode === "structured" ? "terminal" : "structured";
-    setSwitchingView(true);
-    try {
-      await gatoIpc.switchSessionView(session.id, nextView);
-      onRefreshSessions?.();
-      await fetchTimeline({ resetFingerprint: true });
-      onNotify(
-        `Switched ${session.title} to ${
-          nextView === "structured" ? "ACP Structured" : "Terminal"
-        } mode`,
-        "success",
-        session.tool,
-      );
-    } catch (err) {
-      onNotify(
-        `Could not switch session view: ${err instanceof Error ? err.message : String(err)}`,
-        "error",
-        session.tool,
-      );
-    } finally {
-      if (mountedRef.current) {
-        setSwitchingView(false);
-      }
-    }
-  }, [
-    fetchTimeline,
-    onNotify,
-    onRefreshSessions,
-    session.id,
-    session.title,
-    session.tool,
-    switchingView,
-    timelineMeta?.viewMode,
-  ]);
-
   // Composer keybindings: `/` & `@` menu nav, Enter sends, Shift+Enter newline, Up recalls prompt
   const handleComposerKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -4277,10 +4237,6 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   );
 
   const toolIconPath = getToolIconPath(session.tool);
-  const canToggleAcpMode =
-    session.acp_capable ||
-    Boolean(session.acp_session_id) ||
-    timelineMeta?.viewMode === "structured";
   const showStopButton = Boolean(timelineMeta?.canCancel) || isLiveRunning;
   const canSubmit =
     (draft.trim().length > 0 || attachedImages.length > 0) && !sending;
@@ -4426,29 +4382,6 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           compact ? "top-2.5 right-3" : "top-3 right-4"
         }`}
       >
-        {canToggleAcpMode && !compact && (
-          <button
-            type="button"
-            disabled={switchingView}
-            onClick={() => void handleToggleBackendViewMode()}
-            title={
-              timelineMeta?.viewMode === "structured"
-                ? "ACP Structured active — click for Terminal mode"
-                : "Enable ACP Structured mode"
-            }
-            className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-bg-rgb)/0.84)] px-2.5 text-[11px] font-medium text-[var(--gato-dimmed)] shadow-[0_4px_14px_-6px_rgba(0,0,0,0.4)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer disabled:opacity-50"
-          >
-            <Sparkles className="h-3 w-3 text-[var(--gato-accent)]" />
-            <span>
-              {switchingView
-                ? "Switching…"
-                : timelineMeta?.viewMode === "structured"
-                  ? "ACP"
-                  : "Enable ACP"}
-            </span>
-          </button>
-        )}
-
         <div className="pointer-events-auto inline-flex h-7 items-center gap-0.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-bg-rgb)/0.84)] px-1 shadow-[0_4px_14px_-6px_rgba(0,0,0,0.4)]">
           {searchOpen ? (
             <div className="flex items-center gap-1.5 pl-1.5 pr-1">
@@ -5196,7 +5129,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                     aria-label="Stop agent"
                     title={
                       timelineMeta?.canCancel
-                        ? "Cancel active ACP turn"
+                        ? "Cancel active turn"
                         : "Send interrupt (Ctrl+C)"
                     }
                     className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-[rgb(var(--gato-error-rgb)/0.38)] bg-[rgb(var(--gato-error-rgb)/0.14)] px-3 text-[11.5px] font-medium text-[var(--gato-error)] transition-colors hover:bg-[rgb(var(--gato-error-rgb)/0.24)] cursor-pointer disabled:opacity-50"
