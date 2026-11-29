@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { MessageSquare, RefreshCw, Reply, Send, X } from "lucide-react";
 import {
   fetchChatMessages,
@@ -91,6 +91,227 @@ function kindBadge(msg: ChatMessage): { label: string; className: string } | nul
   }
 }
 
+const PEER_RAIL_PALETTE = [
+  "border-l-accent-500",
+  "border-l-sky-500",
+  "border-l-violet-500",
+  "border-l-emerald-500",
+  "border-l-rose-500",
+  "border-l-indigo-500",
+  "border-l-cyan-500",
+  "border-l-amber-500",
+] as const;
+
+function senderRailClass(fromId: string): string {
+  if (fromId === "human") return "border-l-brand-500";
+  let hash = 2166136261;
+  for (let i = 0; i < fromId.length; i += 1) {
+    hash ^= fromId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return PEER_RAIL_PALETTE[(hash >>> 0) % PEER_RAIL_PALETTE.length]!;
+}
+
+function computeActiveThreadSet(messages: ChatMessage[], focusSeq: number | null): Set<number> | null {
+  if (focusSeq === null) return null;
+  const bySeq = new Map<number, ChatMessage>();
+  for (const m of messages) bySeq.set(m.seq, m);
+
+  const rootMemo = new Map<number, number>();
+  const resolveRoot = (seq: number): number => {
+    const cached = rootMemo.get(seq);
+    if (cached !== undefined) return cached;
+    const seen = new Set<number>([seq]);
+    let curSeq = seq;
+    let cur = bySeq.get(curSeq);
+    while (cur?.reply_to != null && !seen.has(cur.reply_to)) {
+      curSeq = cur.reply_to;
+      seen.add(curSeq);
+      cur = bySeq.get(curSeq);
+    }
+    for (const s of seen) rootMemo.set(s, curSeq);
+    return curSeq;
+  };
+
+  const rootSeq = resolveRoot(focusSeq);
+  const thread = new Set<number>([focusSeq, rootSeq]);
+  for (const m of messages) {
+    if (resolveRoot(m.seq) === rootSeq || m.reply_to === focusSeq) {
+      thread.add(m.seq);
+    }
+  }
+  return thread;
+}
+
+type ChatBodyToken =
+  | { kind: "text"; value: string }
+  | { kind: "code"; value: string }
+  | { kind: "command"; value: string }
+  | { kind: "path"; value: string }
+  | { kind: "mention"; value: string }
+  | { kind: "ref"; value: string; seq: number };
+
+const MESSAGE_TOKEN_RE =
+  /`([^`\n]+)`|(https?:\/\/[^\s<>"'`]+)|(\bgato\s+chat(?:\s+(?:send|ask|reply|instruct)\s+(?:@[a-zA-Z0-9_.:-]+|<[^>\n]+>|[a-zA-Z0-9_.:-]+)|\s+(?:peers|broadcast|history|wait|read|status|inbox|whoami|help)\b)?(?:\s+(?:--(?:from|to|peer|group|limit|timeout|kind|reply-to)\s+(?:@[a-zA-Z0-9_.:-]+|[a-zA-Z0-9_.:-]+)|--?[a-zA-Z0-9_-]+(?:=[^\s),;]+)?|"[^"\n]*"|'[^'\n]*'|<[^>\n]+>|\d+))*)|((?:(?:\.{1,2}|~)\/|[a-zA-Z0-9_.-]+\/)[a-zA-Z0-9_./-]*\.[a-zA-Z][a-zA-Z0-9]{0,7}(?::\d+(?::\d+)?)?|\/(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+(?:\.[a-zA-Z][a-zA-Z0-9]{0,7})?(?::\d+(?::\d+)?)?)|(@[a-zA-Z0-9][a-zA-Z0-9_.:-]*[a-zA-Z0-9_-]|@[a-zA-Z0-9])|#([1-9]\d{0,5})\b/g;
+
+function pushTextToken(tokens: ChatBodyToken[], value: string) {
+  if (!value) return;
+  const last = tokens[tokens.length - 1];
+  if (last && last.kind === "text") {
+    last.value += value;
+  } else {
+    tokens.push({ kind: "text", value });
+  }
+}
+
+function tokenizeMessageBody(body: string): ChatBodyToken[] {
+  const tokens: ChatBodyToken[] = [];
+  MESSAGE_TOKEN_RE.lastIndex = 0;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = MESSAGE_TOKEN_RE.exec(body)) !== null) {
+    const start = match.index;
+    const raw = match[0];
+    const prevChar = start > 0 ? body[start - 1]! : "";
+
+    const codeInner = match[1];
+    const urlRaw = match[2];
+    const cmdRaw = match[3];
+    const pathRaw = match[4];
+    const mentionRaw = match[5];
+    const refDigits = match[6];
+
+    if (urlRaw !== undefined) {
+      pushTextToken(tokens, body.slice(cursor, start + raw.length));
+      cursor = start + raw.length;
+      continue;
+    }
+
+    if (pathRaw !== undefined && /[a-zA-Z0-9_@]/.test(prevChar)) {
+      pushTextToken(tokens, body.slice(cursor, start + 1));
+      cursor = start + 1;
+      MESSAGE_TOKEN_RE.lastIndex = cursor;
+      continue;
+    }
+
+    if (mentionRaw !== undefined && /[a-zA-Z0-9._%+-]/.test(prevChar)) {
+      pushTextToken(tokens, body.slice(cursor, start + 1));
+      cursor = start + 1;
+      MESSAGE_TOKEN_RE.lastIndex = cursor;
+      continue;
+    }
+
+    if (refDigits !== undefined && /[a-zA-Z0-9_/&]/.test(prevChar)) {
+      pushTextToken(tokens, body.slice(cursor, start + 1));
+      cursor = start + 1;
+      MESSAGE_TOKEN_RE.lastIndex = cursor;
+      continue;
+    }
+
+    if (start > cursor) {
+      pushTextToken(tokens, body.slice(cursor, start));
+    }
+
+    if (codeInner !== undefined) {
+      tokens.push({ kind: "code", value: codeInner });
+    } else if (cmdRaw !== undefined) {
+      tokens.push({ kind: "command", value: cmdRaw });
+    } else if (pathRaw !== undefined) {
+      tokens.push({ kind: "path", value: pathRaw });
+    } else if (mentionRaw !== undefined) {
+      tokens.push({ kind: "mention", value: mentionRaw });
+    } else if (refDigits !== undefined) {
+      tokens.push({ kind: "ref", value: raw, seq: Number(refDigits) });
+    } else {
+      pushTextToken(tokens, raw);
+    }
+    cursor = start + raw.length;
+  }
+
+  if (cursor < body.length) {
+    pushTextToken(tokens, body.slice(cursor));
+  }
+
+  return tokens;
+}
+
+const ChatMessageBody = memo(function ChatMessageBody({
+  body,
+  onJumpToMessage,
+}: {
+  body: string;
+  onJumpToMessage: (seq: number) => void;
+}) {
+  const tokens = useMemo(() => tokenizeMessageBody(body), [body]);
+  const nodes: ReactNode[] = tokens.map((tok, index) => {
+    switch (tok.kind) {
+      case "text":
+        return tok.value;
+      case "code":
+        return (
+          <code
+            key={index}
+            data-chat-token="code"
+            className="rounded border border-surface-700/60 bg-surface-800/80 px-1 py-0.5 font-mono text-[0.86em] text-accent-500"
+          >
+            {tok.value}
+          </code>
+        );
+      case "command":
+        return (
+          <span
+            key={index}
+            data-chat-token="command"
+            className="inline-flex items-baseline rounded border border-accent-500/35 bg-accent-500/12 px-1.5 py-0.5 font-mono text-[0.85em] font-medium text-accent-500"
+          >
+            {tok.value}
+          </span>
+        );
+      case "path":
+        return (
+          <span
+            key={index}
+            data-chat-token="path"
+            className="font-mono text-[0.88em] text-sky-500 underline decoration-sky-500/45 underline-offset-2"
+          >
+            {tok.value}
+          </span>
+        );
+      case "mention":
+        return (
+          <span
+            key={index}
+            data-chat-token="mention"
+            className="inline-flex items-baseline rounded-md border border-violet-500/35 bg-violet-500/14 px-1 py-0 font-mono text-[0.88em] font-medium text-violet-500"
+          >
+            {tok.value}
+          </span>
+        );
+      case "ref":
+        return (
+          <button
+            key={index}
+            type="button"
+            data-chat-token="ref"
+            data-chat-ref={tok.seq}
+            onClick={(event) => {
+              event.stopPropagation();
+              onJumpToMessage(tok.seq);
+            }}
+            title={`Jump to #${tok.seq}`}
+            aria-label={`Jump to message #${tok.seq}`}
+            className="inline-flex items-baseline rounded border border-brand-500/40 bg-brand-500/15 px-1 py-0 font-mono text-[0.86em] font-semibold text-brand-500 transition-colors hover:border-brand-400/70 hover:bg-brand-500/25 cursor-pointer"
+          >
+            {tok.value}
+          </button>
+        );
+    }
+  });
+
+  return <p className="mt-1.5 whitespace-pre-wrap break-words text-sm leading-relaxed text-text-primary">{nodes}</p>;
+});
+
 export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = false }: Props) {
   const [profile, setProfile] = useState<string | null>(null);
   const [peers, setPeers] = useState<ChatPeerSummary[]>([]);
@@ -101,6 +322,8 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
 
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const [hoveredThreadSeq, setHoveredThreadSeq] = useState<number | null>(null);
+  const [pinnedThreadSeq, setPinnedThreadSeq] = useState<number | null>(null);
 
   const [composerTarget, setComposerTarget] = useState<string>(activeSessionId ?? BROADCAST_TARGET);
   const [composerKind, setComposerKind] = useState<"message" | "ask">("message");
@@ -111,6 +334,7 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const feedRef = useRef<HTMLDivElement>(null);
+  const messageRefs = useRef<Map<number, HTMLElement>>(new Map());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const latestSeqRef = useRef(0);
   const stickToBottomRef = useRef(true);
@@ -298,6 +522,30 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
     return effectiveTarget;
   }, [effectiveTarget, peers, replyContext]);
 
+  const activeThreadSeq = pinnedThreadSeq ?? hoveredThreadSeq;
+
+  const activeThreadSet = useMemo(() => computeActiveThreadSet(messages, activeThreadSeq), [messages, activeThreadSeq]);
+
+  const handleJumpToMessage = useCallback((seq: number) => {
+    setPinnedThreadSeq(seq);
+    setHoveredThreadSeq(null);
+    const target = messageRefs.current.get(seq);
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, []);
+
+  const handleCardClick = (seq: number) => {
+    const selection = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+    if (selection) return;
+    if (pinnedThreadSeq === seq) {
+      setPinnedThreadSeq(null);
+      setHoveredThreadSeq(null);
+    } else {
+      setPinnedThreadSeq(seq);
+    }
+  };
+
   const handleFeedScroll = () => {
     const el = feedRef.current;
     if (!el) return;
@@ -313,6 +561,8 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
   const handleSelectPeerFilter = (peerId: string | null) => {
     if (peerId === selectedPeerId) return;
     setSelectedPeerId(peerId);
+    setPinnedThreadSeq(null);
+    setHoveredThreadSeq(null);
     setLoading(true);
     setLoadError(null);
     stickToBottomRef.current = true;
@@ -582,6 +832,12 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
         <main
           ref={feedRef}
           onScroll={handleFeedScroll}
+          onClick={(event) => {
+            if (event.target === event.currentTarget && pinnedThreadSeq !== null) {
+              setPinnedThreadSeq(null);
+              setHoveredThreadSeq(null);
+            }
+          }}
           className="min-h-0 flex-1 overflow-y-auto px-4 py-3 space-y-2.5"
           aria-label="Agent chat messages"
         >
@@ -600,11 +856,34 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
           ) : (
             messages.map((msg) => {
               const badge = kindBadge(msg);
+              const railClass = senderRailClass(msg.from_id);
+              const inActiveThread = activeThreadSet !== null && activeThreadSet.has(msg.seq);
+              const isDimmed = activeThreadSet !== null && !inActiveThread;
+              const isFocusCard = activeThreadSeq === msg.seq;
+              const threadState = activeThreadSet === null ? "idle" : inActiveThread ? "active" : "dimmed";
+
               return (
                 <article
                   key={msg.seq}
-                  className="rounded-lg border border-surface-700/60 bg-surface-850/70 px-3 py-2.5 transition-colors hover:border-surface-600/80"
+                  ref={(node) => {
+                    if (node) messageRefs.current.set(msg.seq, node);
+                    else messageRefs.current.delete(msg.seq);
+                  }}
+                  onMouseEnter={() => setHoveredThreadSeq(msg.seq)}
+                  onMouseLeave={() => setHoveredThreadSeq((cur) => (cur === msg.seq ? null : cur))}
+                  onClick={() => handleCardClick(msg.seq)}
                   data-testid={`chat-message-${msg.seq}`}
+                  data-thread-state={threadState}
+                  data-thread-pinned={pinnedThreadSeq === msg.seq ? "true" : undefined}
+                  className={`rounded-lg border border-l-2 px-3 py-2.5 transition-all duration-150 ${railClass} ${
+                    inActiveThread
+                      ? isFocusCard
+                        ? "border-brand-400/75 bg-surface-850 ring-1 ring-brand-400/50 shadow-[0_0_16px_rgba(245,158,11,0.16)]"
+                        : "border-brand-500/50 bg-surface-850/90 ring-1 ring-brand-500/30 shadow-[0_0_12px_rgba(245,158,11,0.1)]"
+                      : isDimmed
+                        ? "border-surface-700/60 bg-surface-850/70 opacity-55"
+                        : "border-surface-700/60 bg-surface-850/70 hover:border-surface-600/80"
+                  }`}
                 >
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                     <span className="font-mono text-[11px] text-text-dim">#{msg.seq}</span>
@@ -618,12 +897,44 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
                     <span className="text-text-secondary truncate max-w-[160px]" title={msg.to_title}>
                       {msg.to_title}
                     </span>
-                    {badge && (
-                      <span
-                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none ${badge.className}`}
+                    {badge &&
+                      (msg.kind === "reply" && msg.reply_to != null ? (
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            handleJumpToMessage(msg.reply_to!);
+                          }}
+                          data-testid={`chat-reply-jump-${msg.seq}`}
+                          title={`Jump to #${msg.reply_to}`}
+                          aria-label={`Jump to reply target #${msg.reply_to}`}
+                          className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none transition-all hover:brightness-110 cursor-pointer ${badge.className}`}
+                        >
+                          <span aria-hidden="true">↳</span>
+                          <span>{badge.label}</span>
+                        </button>
+                      ) : (
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                      ))}
+                    {msg.kind !== "reply" && msg.reply_to != null && (
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          handleJumpToMessage(msg.reply_to!);
+                        }}
+                        data-testid={`chat-reply-jump-${msg.seq}`}
+                        title={`Jump to #${msg.reply_to}`}
+                        aria-label={`Jump to reply target #${msg.reply_to}`}
+                        className="inline-flex items-center gap-0.5 rounded-full bg-status-running/15 px-1.5 py-0.5 font-mono text-[10px] leading-none text-status-running ring-1 ring-status-running/30 transition-all hover:brightness-110 cursor-pointer"
                       >
-                        {badge.label}
-                      </span>
+                        <span aria-hidden="true">↳</span>
+                        <span>#{msg.reply_to}</span>
+                      </button>
                     )}
                     {!msg.delivered && (
                       <span className="rounded-full bg-surface-800 px-1.5 py-0.5 font-mono text-[10px] leading-none text-text-dim">
@@ -637,7 +948,10 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
                       {!readOnly && (
                         <button
                           type="button"
-                          onClick={() => handleStartReply(msg)}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            handleStartReply(msg);
+                          }}
                           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] text-text-muted transition-colors hover:bg-surface-700/70 hover:text-text-primary cursor-pointer"
                           aria-label={`Reply to #${msg.seq}`}
                         >
@@ -647,9 +961,7 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
                       )}
                     </span>
                   </div>
-                  <p className="mt-1.5 whitespace-pre-wrap break-words text-sm leading-relaxed text-text-primary">
-                    {msg.body}
-                  </p>
+                  <ChatMessageBody body={msg.body} onJumpToMessage={handleJumpToMessage} />
                 </article>
               );
             })

@@ -600,7 +600,16 @@ struct RecoveryUpdate {
     result: Result<crate::session::StartOutcome, String>,
 }
 
-/// Background load/send result for [`AgentChatDialog`].
+/// Minimum interval between `stat()`-only chat badge signature checks on the
+/// TUI maintenance tick.
+const CHAT_BADGE_CHECK_INTERVAL: Duration = Duration::from_millis(1_500);
+
+/// Refresh cadence while `chat_badges` is non-empty even when `chat.jsonl` is
+/// unchanged so `recently_active` indicators decay naturally after the active
+/// window elapses.
+const CHAT_BADGE_DECAY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Background load/send result for [`AgentChatDialog`] and sidebar chat badges.
 enum AgentChatEvent {
     Loaded {
         open_gen: u64,
@@ -622,6 +631,10 @@ enum AgentChatEvent {
         open_gen: u64,
         source_id: String,
         summary: Result<String, String>,
+    },
+    BadgesComputed {
+        badge_gen: u64,
+        badges: Option<HashMap<String, crate::session::chat::SessionChatBadge>>,
     },
 }
 
@@ -767,6 +780,17 @@ pub struct HomeView {
     agent_chat_rx: std::sync::mpsc::Receiver<AgentChatEvent>,
     pub(super) agent_chat_open_gen: u64,
     agent_chat_request_id: u64,
+    /// Cached per-session unread/recent chat badges for sidebar rows. Refreshed
+    /// off-thread via `poll_chat_badges_if_due` only when `chat_activity_signature`
+    /// changes (zero disk reads / JSON parses while idle, never called in `render`).
+    pub(super) chat_badges: HashMap<String, crate::session::chat::SessionChatBadge>,
+    last_chat_badge_sig: Option<crate::session::chat::ChatActivitySignature>,
+    last_chat_badge_extra_sigs:
+        HashMap<String, Option<crate::session::chat::ChatActivitySignature>>,
+    last_chat_badge_check: Option<Instant>,
+    last_chat_badge_refresh: Option<Instant>,
+    chat_badge_in_flight: bool,
+    chat_badge_gen: u64,
     #[cfg(feature = "serve")]
     pub(super) serve_view: Option<ServeView>,
     pub(super) update_confirm_dialog: Option<UpdateConfirmDialog>,
@@ -2607,6 +2631,13 @@ impl HomeView {
             agent_chat_rx,
             agent_chat_open_gen: 0,
             agent_chat_request_id: 0,
+            chat_badges: HashMap::new(),
+            last_chat_badge_sig: None,
+            last_chat_badge_extra_sigs: HashMap::new(),
+            last_chat_badge_check: None,
+            last_chat_badge_refresh: None,
+            chat_badge_in_flight: false,
+            chat_badge_gen: 0,
             #[cfg(feature = "serve")]
             serve_view: None,
             update_confirm_dialog: None,
@@ -6424,6 +6455,15 @@ impl HomeView {
         self.tool_preview_cache = PreviewCache::default();
         self.preview_scroll_offset = 0;
         self.preview_scroll_offsets.clear();
+        // Reset sidebar chat badge state so the new profile starts clean and
+        // any in-flight scan for the old profile is discarded.
+        self.chat_badges.clear();
+        self.last_chat_badge_sig = None;
+        self.last_chat_badge_extra_sigs.clear();
+        self.last_chat_badge_check = None;
+        self.last_chat_badge_refresh = None;
+        self.chat_badge_in_flight = false;
+        self.chat_badge_gen = self.chat_badge_gen.wrapping_add(1);
         // Clear search since match indices are invalid with new flat_items
         if self.search_active {
             self.search_active = false;
@@ -8817,7 +8857,12 @@ impl HomeView {
 
     /// Spawn a background async send (`chat::send_direct` or `chat::broadcast`)
     /// from the TUI inline composer with `ChatActor::human("tui")`.
-    pub(super) fn request_agent_chat_send(&mut self, target: AgentChatTarget, body: String) {
+    pub(super) fn request_agent_chat_send(
+        &mut self,
+        target: AgentChatTarget,
+        body: String,
+        reply_to: Option<u64>,
+    ) {
         let Some(dialog) = self.agent_chat_dialog.as_ref() else {
             return;
         };
@@ -8871,14 +8916,27 @@ impl HomeView {
                     };
                     match resolved_inst {
                         Ok(inst) => {
+                            let (kind, delivery_mode) = if reply_to.is_some() {
+                                (
+                                    crate::session::chat::ChatKind::Reply,
+                                    crate::session::chat::DeliveryMode::DeliverUnlessWaiter {
+                                        revive: true,
+                                    },
+                                )
+                            } else {
+                                (
+                                    crate::session::chat::ChatKind::Message,
+                                    crate::session::chat::DeliveryMode::Deliver { revive: true },
+                                )
+                            };
                             match crate::session::chat::send_direct(
                                 &profile,
                                 &actor,
                                 &inst,
                                 &body,
-                                crate::session::chat::ChatKind::Message,
-                                None,
-                                crate::session::chat::DeliveryMode::Deliver { revive: true },
+                                kind,
+                                reply_to,
+                                delivery_mode,
                             )
                             .await
                             {
@@ -8890,7 +8948,17 @@ impl HomeView {
                                     } else {
                                         "inbox"
                                     };
-                                    Ok(format!("Sent #{} to {} ({status})", res.message.seq, title))
+                                    if let Some(parent_seq) = reply_to {
+                                        Ok(format!(
+                                            "Replied to #{parent_seq} → {title} (#{}, {status})",
+                                            res.message.seq
+                                        ))
+                                    } else {
+                                        Ok(format!(
+                                            "Sent #{} to {} ({status})",
+                                            res.message.seq, title
+                                        ))
+                                    }
                                 }
                                 Err(err) => Err(err.to_string()),
                             }
@@ -9021,12 +9089,13 @@ impl HomeView {
         self.pending_status_toast.take()
     }
 
-    /// Drain completed background loads and sends for [`AgentChatDialog`] and
-    /// [`AskAgentDialog`]. Single non-blocking channel check when closed — zero
-    /// overhead.
+    /// Drain completed background loads, sends, and sidebar chat badge scans
+    /// for [`AgentChatDialog`], [`AskAgentDialog`], and the sidebar. Runs on
+    /// periodic maintenance ticks (never inside `render()`).
     pub(super) fn apply_agent_chat_results(&mut self) -> bool {
         let mut touched = false;
         let mut reload_after_send = false;
+        let mut nudge_badge_check = false;
         while let Ok(event) = self.agent_chat_rx.try_recv() {
             match event {
                 AgentChatEvent::Loaded {
@@ -9053,6 +9122,7 @@ impl HomeView {
                     summary,
                     draft_on_error,
                 } => {
+                    nudge_badge_check = true;
                     let Some(dialog) = self.agent_chat_dialog.as_mut() else {
                         continue;
                     };
@@ -9069,6 +9139,7 @@ impl HomeView {
                     summary,
                 } => {
                     touched = true;
+                    nudge_badge_check = true;
                     match summary {
                         Ok(msg) => {
                             self.stamp_last_accessed(&source_id);
@@ -9092,12 +9163,221 @@ impl HomeView {
                         }
                     }
                 }
+                AgentChatEvent::BadgesComputed { badge_gen, badges } => {
+                    if badge_gen != self.chat_badge_gen {
+                        continue;
+                    }
+                    self.chat_badge_in_flight = false;
+                    if let Some(next_badges) = badges {
+                        if self.chat_badges != next_badges {
+                            self.chat_badges = next_badges;
+                            touched = true;
+                        }
+                    }
+                }
             }
         }
         if reload_after_send {
             self.request_agent_chat_load();
         }
+        if nudge_badge_check {
+            self.last_chat_badge_check = None;
+        }
+        if self.poll_chat_badges_if_due() {
+            touched = true;
+        }
         touched
+    }
+
+    /// Periodically check `chat::chat_activity_signature` (metadata `stat()`
+    /// only, at most once every 1.5s, never inside `render()`) and dispatch a
+    /// background `spawn_blocking` call to `chat::compute_session_chat_badges`
+    /// only when the signature changed or >30s elapsed while `chat_badges` is
+    /// non-empty so `recently_active` decays naturally.
+    fn poll_chat_badges_if_due(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .last_chat_badge_check
+            .is_some_and(|t| now.saturating_duration_since(t) < CHAT_BADGE_CHECK_INTERVAL)
+        {
+            return false;
+        }
+        self.last_chat_badge_check = Some(now);
+
+        if self.chat_badge_in_flight {
+            return false;
+        }
+
+        if self.instances.is_empty() {
+            if !self.chat_badges.is_empty() {
+                self.chat_badges.clear();
+                self.last_chat_badge_sig = None;
+                self.last_chat_badge_extra_sigs.clear();
+                self.last_chat_badge_refresh = None;
+                return true;
+            }
+            return false;
+        }
+
+        let decay_due = !self.chat_badges.is_empty()
+            && self
+                .last_chat_badge_refresh
+                .is_none_or(|t| now.saturating_duration_since(t) >= CHAT_BADGE_DECAY_INTERVAL);
+
+        let profiles: Vec<String> = if let Some(ref active) = self.active_profile {
+            vec![active.clone()]
+        } else if !self.storages.is_empty() {
+            let mut names: Vec<String> = self.storages.keys().cloned().collect();
+            names.sort();
+            names
+        } else {
+            vec![self.config_profile()]
+        };
+
+        let mut sigs: Vec<(String, Option<crate::session::chat::ChatActivitySignature>)> =
+            Vec::with_capacity(profiles.len());
+        let mut any_log = false;
+        let mut sig_changed = false;
+
+        if profiles.len() == 1 {
+            let sig = crate::session::chat::chat_activity_signature(&profiles[0]);
+            if sig.as_ref().is_some_and(|s| s.log.is_some()) {
+                any_log = true;
+            }
+            if sig != self.last_chat_badge_sig || !self.last_chat_badge_extra_sigs.is_empty() {
+                sig_changed = true;
+            }
+            sigs.push((profiles[0].clone(), sig));
+        } else {
+            for profile in &profiles {
+                let sig = crate::session::chat::chat_activity_signature(profile);
+                if sig.as_ref().is_some_and(|s| s.log.is_some()) {
+                    any_log = true;
+                }
+                if self.last_chat_badge_extra_sigs.get(profile) != Some(&sig) {
+                    sig_changed = true;
+                }
+                sigs.push((profile.clone(), sig));
+            }
+            if self.last_chat_badge_extra_sigs.len() != profiles.len() {
+                sig_changed = true;
+            }
+        }
+
+        // Fast zero-I/O exit when no profile has a `chat.jsonl` log on disk.
+        if !any_log {
+            if profiles.len() == 1 {
+                self.last_chat_badge_sig = sigs.into_iter().next().and_then(|(_, s)| s);
+                self.last_chat_badge_extra_sigs.clear();
+            } else {
+                self.last_chat_badge_sig = sigs.first().and_then(|(_, s)| s.clone());
+                self.last_chat_badge_extra_sigs = sigs.into_iter().collect();
+            }
+            if !self.chat_badges.is_empty() {
+                self.chat_badges.clear();
+                self.last_chat_badge_refresh = None;
+                return true;
+            }
+            return false;
+        }
+
+        if !sig_changed && !decay_due {
+            return false;
+        }
+
+        let profiles_with_logs: Vec<String> = sigs
+            .iter()
+            .filter_map(|(p, s)| {
+                s.as_ref()
+                    .and_then(|sig| sig.log.as_ref())
+                    .map(|_| p.clone())
+            })
+            .collect();
+        if profiles.len() == 1 {
+            self.last_chat_badge_sig = sigs.into_iter().next().and_then(|(_, s)| s);
+            self.last_chat_badge_extra_sigs.clear();
+        } else {
+            self.last_chat_badge_sig = sigs.first().and_then(|(_, s)| s.clone());
+            self.last_chat_badge_extra_sigs = sigs.into_iter().collect();
+        }
+
+        let default_profile = self.config_profile();
+        let mut work_items: Vec<(String, Vec<Instance>)> =
+            Vec::with_capacity(profiles_with_logs.len());
+        for profile in profiles_with_logs {
+            let matching: Vec<Instance> = if self.active_profile.is_some() {
+                self.instances.values().cloned().collect()
+            } else {
+                self.instances
+                    .values()
+                    .filter(|inst| {
+                        let inst_profile = if inst.source_profile.is_empty() {
+                            default_profile.as_str()
+                        } else {
+                            inst.source_profile.as_str()
+                        };
+                        inst_profile == profile
+                    })
+                    .cloned()
+                    .collect()
+            };
+            if !matching.is_empty() {
+                work_items.push((profile, matching));
+            }
+        }
+
+        if work_items.is_empty() {
+            if !self.chat_badges.is_empty() {
+                self.chat_badges.clear();
+                self.last_chat_badge_refresh = None;
+                return true;
+            }
+            return false;
+        }
+
+        self.last_chat_badge_refresh = Some(now);
+        self.chat_badge_in_flight = true;
+        let badge_gen = self.chat_badge_gen;
+        let tx = self.agent_chat_tx.clone();
+        let wake = self.preview_wake.clone();
+
+        let work = move || {
+            let mut merged: HashMap<String, crate::session::chat::SessionChatBadge> =
+                HashMap::new();
+            let mut any_ok = false;
+            for (profile, instances) in work_items {
+                match crate::session::chat::compute_session_chat_badges(
+                    &profile,
+                    &instances,
+                    crate::session::chat::DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+                ) {
+                    Ok(map) => {
+                        any_ok = true;
+                        merged.extend(map);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            target: "tui.chat",
+                            profile = %profile,
+                            ?err,
+                            "chat badge background scan failed"
+                        );
+                    }
+                }
+            }
+            let _ = tx.send(AgentChatEvent::BadgesComputed {
+                badge_gen,
+                badges: any_ok.then_some(merged),
+            });
+            wake.notify_one();
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else {
+            std::thread::spawn(work);
+        }
+        false
     }
 
     pub fn set_instance_status(&mut self, id: &str, status: crate::session::Status) {

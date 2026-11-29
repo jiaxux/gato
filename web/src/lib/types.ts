@@ -214,6 +214,12 @@ export interface SessionResponse {
   /** The `description` the agent gave the `Monitor` tool, shown as the
    *  badge tooltip. Only set when `monitor_active` is true. */
   monitor_description?: string;
+  /** Number of unread agent chat messages addressed to this session. Omitted
+   *  when zero. Drives the sidebar's `✦ N` live chat badge. */
+  chat_unread?: number;
+  /** True when this session recently sent or received an agent chat message.
+   *  Omitted when false. Drives the sidebar's `✦` live chat activity badge. */
+  chat_active?: boolean;
 }
 
 export interface PlanSummary {

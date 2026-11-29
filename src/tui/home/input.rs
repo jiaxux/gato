@@ -1350,8 +1350,12 @@ impl HomeView {
                 AgentChatAction::Continue => {}
                 AgentChatAction::Close => self.agent_chat_dialog = None,
                 AgentChatAction::Refresh => self.request_agent_chat_load(),
-                AgentChatAction::Send { target, body } => {
-                    self.request_agent_chat_send(target, body);
+                AgentChatAction::Send {
+                    target,
+                    body,
+                    reply_to,
+                } => {
+                    self.request_agent_chat_send(target, body, reply_to);
                 }
             }
             return true;
@@ -1988,8 +1992,12 @@ impl HomeView {
                 AgentChatAction::Continue => {}
                 AgentChatAction::Close => self.agent_chat_dialog = None,
                 AgentChatAction::Refresh => self.request_agent_chat_load(),
-                AgentChatAction::Send { target, body } => {
-                    self.request_agent_chat_send(target, body);
+                AgentChatAction::Send {
+                    target,
+                    body,
+                    reply_to,
+                } => {
+                    self.request_agent_chat_send(target, body, reply_to);
                 }
             }
             return None;

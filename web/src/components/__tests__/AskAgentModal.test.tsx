@@ -265,4 +265,88 @@ describe("AskAgentModal", () => {
     fireEvent.keyDown(getByTestId("ask-agent-modal"), { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("supports Alt+1..9 quick peer selection with keycap hints without intercepting plain digits", async () => {
+    const manyPeers: ChatPeerSummary[] = [
+      PEERS[0]!,
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `peer-${idx + 1}`,
+        title: `agent-${idx + 1}`,
+        tool: idx % 2 === 0 ? "claude" : "gemini",
+        status: "running",
+        state: "live" as const,
+        group: "swarm",
+        path: `/repo/agent-${idx + 1}`,
+        is_self: false,
+        is_structured: false,
+        unread: 0,
+      })),
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ profile: "main", peers: manyPeers }));
+
+    const { getByTestId, queryByTestId } = render(<AskAgentModal initialSession={SEED_SESSION} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(getByTestId("ask-agent-peer-peer-1")).toBeTruthy();
+      expect(getByTestId("ask-agent-peer-peer-10")).toBeTruthy();
+    });
+
+    // Keycap hints 1..9 appear on the first 9 rows only.
+    expect(getByTestId("ask-agent-peer-hint-1").textContent).toBe("1");
+    expect(getByTestId("ask-agent-peer-hint-9").textContent).toBe("9");
+    expect(queryByTestId("ask-agent-peer-hint-10")).toBeNull();
+
+    // Direction flow pill renders colored tool dots for both endpoints.
+    expect(getByTestId("ask-agent-source-dot").getAttribute("data-tool")).toBe("codex");
+    expect(getByTestId("ask-agent-target-dot").getAttribute("data-tool")).toBe("claude");
+
+    const input = getByTestId("ask-agent-input") as HTMLTextAreaElement;
+    expect(getByTestId("ask-agent-target").textContent).toBe("agent-1");
+
+    // Plain digit without Alt leaves selected peer untouched.
+    fireEvent.keyDown(input, { key: "3" });
+    expect(getByTestId("ask-agent-target").textContent).toBe("agent-1");
+
+    // Alt+3 immediately selects the 3rd peer and keeps focus in input.
+    fireEvent.keyDown(input, { key: "3", altKey: true });
+    expect(getByTestId("ask-agent-target").textContent).toBe("agent-3");
+    expect(getByTestId("ask-agent-peer-peer-3").getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(input);
+
+    // Alt+9 selects the 9th peer; macOS Option+2 (code: Digit2) selects the 2nd peer.
+    fireEvent.keyDown(input, { key: "9", altKey: true });
+    expect(getByTestId("ask-agent-target").textContent).toBe("agent-9");
+
+    fireEvent.keyDown(input, { key: "™", code: "Digit2", altKey: true });
+    expect(getByTestId("ask-agent-target").textContent).toBe("agent-2");
+    expect(getByTestId("ask-agent-target-dot").getAttribute("data-tool")).toBe("gemini");
+  });
+
+  it("pre-fills prompt text and focuses cursor at the end via Learn, Review, and Sync starter chips", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ profile: "main", peers: PEERS }));
+
+    const { getByTestId } = render(<AskAgentModal initialSession={SEED_SESSION} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(getByTestId("ask-agent-peer-peer-backend")).toBeTruthy();
+    });
+
+    const input = getByTestId("ask-agent-input") as HTMLTextAreaElement;
+
+    const cases: Array<[string, string]> = [
+      ["ask-agent-starter-learn", "ask this chat to learn "],
+      ["ask-agent-starter-review", "ask this chat to review "],
+      ["ask-agent-starter-sync", "sync with this chat on "],
+    ];
+
+    for (const [testId, expectedPrefix] of cases) {
+      input.blur();
+      fireEvent.click(getByTestId(testId));
+      expect(input.value).toBe(expectedPrefix);
+      expect(document.activeElement).toBe(input);
+      expect(input.selectionStart).toBe(expectedPrefix.length);
+      expect(input.selectionEnd).toBe(expectedPrefix.length);
+    }
+  });
 });

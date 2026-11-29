@@ -22,6 +22,10 @@ use super::validate_display_label;
 use super::validate_no_shell_injection;
 use super::AppState;
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Serialize)]
 pub struct SessionResponse {
     pub id: String,
@@ -311,6 +315,16 @@ pub struct SessionResponse {
     /// badge tooltip. Only set when `monitor_active` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_description: Option<String>,
+    /// Unread incoming agent-chat message count for this session. Populated by
+    /// `list_sessions` via the signature-cached chat badge reader; omitted on
+    /// the wire when zero.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub chat_unread: usize,
+    /// True when this session has recent agent-chat traffic (sent or received
+    /// within `DEFAULT_CHAT_ACTIVE_WINDOW_SECS`). Populated by `list_sessions`;
+    /// omitted on the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_active: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -547,6 +561,9 @@ impl SessionResponse {
             next_wakeup_reason,
             monitor_active,
             monitor_description,
+            // Overlaid per-profile in `list_sessions`; single-session responses stay 0/false.
+            chat_unread: 0,
+            chat_active: false,
         }
     }
 }
@@ -601,6 +618,112 @@ pub struct SessionsEnvelope {
 fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
     static REG: std::sync::OnceLock<crate::acp::AgentRegistry> = std::sync::OnceLock::new();
     REG.get_or_init(crate::acp::AgentRegistry::with_defaults)
+}
+
+/// TTL before a cached non-empty chat badge map is recomputed even when
+/// `chat.jsonl` and `chat_cursors.json` are unchanged, allowing
+/// `recently_active` badges to decay naturally past
+/// `DEFAULT_CHAT_ACTIVE_WINDOW_SECS`.
+const CHAT_BADGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct CachedChatBadges {
+    sig: crate::session::chat::ChatActivitySignature,
+    computed_at: std::time::Instant,
+    instances_fp: Vec<(String, String, bool)>,
+    badges: HashMap<String, crate::session::chat::SessionChatBadge>,
+}
+
+fn session_chat_badge_cache() -> &'static std::sync::Mutex<HashMap<String, CachedChatBadges>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, CachedChatBadges>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+static CHAT_BADGE_CACHE_MISSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Return cached per-session chat badges for `profile`, doing ZERO `chat.jsonl`
+/// opens or JSON parses when idle (unchanged `stat()` signature and either no
+/// active badges to decay or within `CHAT_BADGE_CACHE_TTL`).
+fn cached_profile_chat_badges(
+    profile: &str,
+    instances: &[&Instance],
+) -> HashMap<String, crate::session::chat::SessionChatBadge> {
+    use crate::session::chat::{
+        chat_activity_signature, compute_session_chat_badges, DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+    };
+
+    if instances.is_empty() || instances.iter().all(|i| i.is_trashed()) {
+        return HashMap::new();
+    }
+
+    let Some(sig) = chat_activity_signature(profile) else {
+        return HashMap::new();
+    };
+    if sig.log.is_none() {
+        if let Ok(mut guard) = session_chat_badge_cache().lock() {
+            guard.remove(profile);
+        }
+        return HashMap::new();
+    }
+
+    let mut instances_fp: Vec<(String, String, bool)> = instances
+        .iter()
+        .filter(|i| !i.is_trashed())
+        .map(|i| {
+            (
+                i.id.clone(),
+                i.group_path.clone(),
+                i.effective_bucket() == crate::session::SessionBucket::Active,
+            )
+        })
+        .collect();
+    instances_fp.sort_unstable();
+
+    let now = std::time::Instant::now();
+    if let Ok(guard) = session_chat_badge_cache().lock() {
+        if let Some(entry) = guard.get(profile) {
+            let has_active = entry.badges.values().any(|b| b.recently_active);
+            let ttl_ok = !has_active
+                || now.saturating_duration_since(entry.computed_at) < CHAT_BADGE_CACHE_TTL;
+            if entry.sig == sig && entry.instances_fp == instances_fp && ttl_ok {
+                return entry.badges.clone();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    CHAT_BADGE_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let owned: Vec<Instance> = instances.iter().map(|i| (*i).clone()).collect();
+    let badges = match compute_session_chat_badges(profile, &owned, DEFAULT_CHAT_ACTIVE_WINDOW_SECS)
+    {
+        Ok(map) => map,
+        Err(err) => {
+            tracing::warn!(
+                target: "http.api.sessions",
+                profile = %profile,
+                error = %err,
+                "failed to compute session chat badges"
+            );
+            return HashMap::new();
+        }
+    };
+
+    if let Ok(mut guard) = session_chat_badge_cache().lock() {
+        guard.insert(
+            profile.to_string(),
+            CachedChatBadges {
+                sig,
+                computed_at: now,
+                instances_fp,
+                badges: badges.clone(),
+            },
+        );
+    }
+
+    badges
 }
 
 /// True iff this custom agent can run in structured view: it declares a valid
@@ -937,6 +1060,40 @@ pub async fn list_sessions(
                     if let Some(resolved) = resolved_map.get(repo_path) {
                         session.remote_owner = resolved.as_ref().map(|(owner, _)| owner.clone());
                         session.remote_owner_key = resolved.as_ref().map(|(_, key)| key.clone());
+                    }
+                }
+            }
+        }
+
+        // Overlay signature-cached per-profile chat activity badges
+        // (`chat_unread` / `chat_active`). Idle polls hit the `stat()`-checked
+        // cache with zero `chat.jsonl` reads.
+        {
+            let mut by_profile: HashMap<&str, Vec<&Instance>> = HashMap::new();
+            for inst in &scoped_instances {
+                by_profile
+                    .entry(inst.source_profile.as_str())
+                    .or_default()
+                    .push(inst);
+            }
+            let mut badges_by_profile: HashMap<
+                &str,
+                HashMap<String, crate::session::chat::SessionChatBadge>,
+            > = HashMap::with_capacity(by_profile.len());
+            for (profile, prof_instances) in by_profile {
+                let prof_badges = cached_profile_chat_badges(profile, &prof_instances);
+                if !prof_badges.is_empty() {
+                    badges_by_profile.insert(profile, prof_badges);
+                }
+            }
+            if !badges_by_profile.is_empty() {
+                for resp in &mut sessions {
+                    if let Some(badge) = badges_by_profile
+                        .get(resp.profile.as_str())
+                        .and_then(|m| m.get(&resp.id))
+                    {
+                        resp.chat_unread = badge.unread;
+                        resp.chat_active = badge.recently_active;
                     }
                 }
             }
@@ -12052,6 +12209,8 @@ mod workspace_ordering_tests {
             next_wakeup_reason: None,
             monitor_active: false,
             monitor_description: None,
+            chat_unread: 0,
+            chat_active: false,
             favorited: false,
             color: None,
             urgent: false,
@@ -12442,5 +12601,112 @@ mod ssh_session_response_tests {
 
         assert!(diff_repos_of(&ssh_inst).is_empty());
         assert_eq!(diff_repos_of(&local_inst).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod chat_badge_session_response_tests {
+    use super::*;
+    use serial_test::serial;
+
+    #[test]
+    fn chat_unread_and_chat_active_omit_when_zero_and_serialize_when_set() {
+        let inst = Instance::new("chat-peer", "/tmp/project");
+        let mut resp = SessionResponse::from_instance(&inst, false);
+        assert_eq!(resp.chat_unread, 0);
+        assert!(!resp.chat_active);
+
+        let idle_json = serde_json::to_value(&resp).unwrap();
+        assert!(
+            idle_json.get("chat_unread").is_none(),
+            "chat_unread=0 should be omitted: {idle_json}"
+        );
+        assert!(
+            idle_json.get("chat_active").is_none(),
+            "chat_active=false should be omitted: {idle_json}"
+        );
+
+        resp.chat_unread = 3;
+        resp.chat_active = true;
+        let active_json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(active_json["chat_unread"], 3);
+        assert_eq!(active_json["chat_active"], true);
+
+        resp.chat_unread = 0;
+        let active_only_json = serde_json::to_value(&resp).unwrap();
+        assert!(active_only_json.get("chat_unread").is_none());
+        assert_eq!(active_only_json["chat_active"], true);
+    }
+
+    #[test]
+    #[serial]
+    fn cached_profile_chat_badges_skips_idle_reads_and_invalidates_on_change() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let profile = "api-chat-badge-cache-test";
+        let dir = crate::session::get_profile_dir(profile).unwrap();
+        if let Ok(mut guard) = session_chat_badge_cache().lock() {
+            guard.remove(profile);
+        }
+        CHAT_BADGE_CACHE_MISSES.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        let mut p1 = Instance::new("backend", "/tmp/be");
+        p1.id = "cache-p1".to_string();
+        p1.source_profile = profile.to_string();
+        let mut p2 = Instance::new("frontend", "/tmp/fe");
+        p2.id = "cache-p2".to_string();
+        p2.source_profile = profile.to_string();
+        let refs = [&p1, &p2];
+
+        // No chat.jsonl yet -> empty map with 0 cache misses (0 log reads).
+        let empty = cached_profile_chat_badges(profile, &refs);
+        assert!(empty.is_empty());
+        assert_eq!(
+            CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Append a chat message -> triggers 1 miss and computes badges.
+        let msg = crate::session::chat::ChatMessage {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            from_id: p1.id.clone(),
+            from_title: p1.title.clone(),
+            from_tool: "claude".into(),
+            to_id: Some(p2.id.clone()),
+            to_group: None,
+            to_title: p2.title.clone(),
+            reply_to: None,
+            kind: crate::session::chat::ChatKind::Message,
+            body: "ping".into(),
+            delivered: true,
+        };
+        let line = format!("{}\n", serde_json::to_string(&msg).unwrap());
+        std::fs::write(dir.join("chat.jsonl"), line).unwrap();
+
+        let b1 = cached_profile_chat_badges(profile, &refs);
+        assert_eq!(b1.get("cache-p2").map(|b| b.unread), Some(1));
+        assert_eq!(b1.get("cache-p1").map(|b| b.recently_active), Some(true));
+        assert_eq!(
+            CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // Second idle poll hits the cache (still 1 miss total).
+        let b2 = cached_profile_chat_badges(profile, &refs);
+        assert_eq!(b2, b1);
+        assert_eq!(
+            CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // Updating read cursor invalidates signature and recomputes once.
+        crate::session::chat::mark_read(profile, &p2.id, 1).unwrap();
+        let b3 = cached_profile_chat_badges(profile, &refs);
+        assert_eq!(b3.get("cache-p2").map(|b| b.unread), Some(0));
+        assert_eq!(b3.get("cache-p2").map(|b| b.recently_active), Some(true));
+        assert_eq!(
+            CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
     }
 }

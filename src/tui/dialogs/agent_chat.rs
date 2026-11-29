@@ -5,12 +5,14 @@
 //! message feed with vim scrolling, and provides an inline quick-compose bar
 //! targeting any peer or `@all (broadcast)`.
 
+use std::collections::{HashMap, HashSet};
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::session::chat::{ChatKind, ChatMessage, PeerSummary, HUMAN_SENDER_ID};
 use crate::tui::components::render_text_field_with_ghost;
@@ -58,6 +60,7 @@ pub enum AgentChatAction {
     Send {
         target: AgentChatTarget,
         body: String,
+        reply_to: Option<u64>,
     },
 }
 
@@ -78,9 +81,14 @@ enum SpanTone {
     ReplyBadge,
     BroadcastBadge,
     MessageBadge,
+    InlineCode,
+    GatoCommand,
+    MessageRef,
+    Mention,
+    FilePath,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StyledSegment {
     tone: SpanTone,
     text: String,
@@ -88,7 +96,16 @@ struct StyledSegment {
 
 #[derive(Debug, Clone)]
 struct CachedFeedLine {
+    msg_seq: Option<u64>,
+    rail_tone: Option<SpanTone>,
+    is_header: bool,
     segments: Vec<StyledSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReplyContext {
+    seq: u64,
+    sender_title: String,
 }
 
 pub struct AgentChatDialog {
@@ -101,6 +118,10 @@ pub struct AgentChatDialog {
     selected_target: usize,
     compose_focused: bool,
     compose_input: Input,
+    focused_msg_seq: Option<u64>,
+    active_thread_seqs: HashSet<u64>,
+    reply_to: Option<ReplyContext>,
+    pending_reply_to: Option<ReplyContext>,
     loading: bool,
     sending: bool,
     status: Option<(StatusTone, String)>,
@@ -110,9 +131,13 @@ pub struct AgentChatDialog {
     revision: u64,
     cached_revision: u64,
     wrapped: Vec<CachedFeedLine>,
+    /// Ordered `(msg_seq, start_line, end_line_inclusive)` index rebuilt alongside `wrapped`.
+    msg_ranges: Vec<(u64, usize, usize)>,
     follow_tail: bool,
     dialog_area: Rect,
+    feed_area: Rect,
     target_area: Rect,
+    reply_chip_area: Rect,
     input_area: Rect,
 }
 
@@ -139,6 +164,10 @@ impl AgentChatDialog {
             selected_target: 0,
             compose_focused: false,
             compose_input: Input::default(),
+            focused_msg_seq: None,
+            active_thread_seqs: HashSet::new(),
+            reply_to: None,
+            pending_reply_to: None,
             loading: true,
             sending: false,
             status: None,
@@ -148,9 +177,12 @@ impl AgentChatDialog {
             revision: 1,
             cached_revision: 0,
             wrapped: Vec::new(),
+            msg_ranges: Vec::new(),
             follow_tail: true,
             dialog_area: Rect::default(),
+            feed_area: Rect::default(),
             target_area: Rect::default(),
+            reply_chip_area: Rect::default(),
             input_area: Rect::default(),
         };
         let preferred_peer = dialog.focused_session.as_ref().map(|(id, _)| id.clone());
@@ -180,6 +212,18 @@ impl AgentChatDialog {
             .unwrap_or(&AgentChatTarget::BroadcastAll)
     }
 
+    pub fn focused_msg_seq(&self) -> Option<u64> {
+        self.focused_msg_seq
+    }
+
+    pub fn reply_to_seq(&self) -> Option<u64> {
+        self.reply_to.as_ref().map(|ctx| ctx.seq)
+    }
+
+    pub fn is_in_active_thread(&self, seq: u64) -> bool {
+        self.active_thread_seqs.contains(&seq)
+    }
+
     pub fn set_loading(&mut self, loading: bool) {
         self.loading = loading;
     }
@@ -202,6 +246,7 @@ impl AgentChatDialog {
             let preferred = self.focused_session.as_ref().map(|(id, _)| id.clone());
             self.rebuild_targets(preferred.as_deref(), true);
         }
+        self.reconcile_focus_and_thread();
         self.bump_revision();
     }
 
@@ -215,12 +260,16 @@ impl AgentChatDialog {
         self.sending = false;
         match result {
             Ok(msg) => {
+                self.pending_reply_to = None;
                 self.status = Some((StatusTone::Success, msg));
                 self.follow_tail = true;
             }
             Err(err) => {
                 if self.compose_input.value().is_empty() && !draft_on_error.is_empty() {
                     self.compose_input = Input::new(draft_on_error);
+                }
+                if self.reply_to.is_none() {
+                    self.reply_to = self.pending_reply_to.take();
                 }
                 self.status = Some((StatusTone::Error, format!("Send failed: {err}")));
             }
@@ -267,6 +316,18 @@ impl AgentChatDialog {
         } else {
             (self.selected_target + len - 1) % len
         };
+    }
+
+    fn select_target_by_peer_id(&mut self, peer_id: &str) -> bool {
+        if let Some(pos) = self
+            .targets
+            .iter()
+            .position(|t| t.peer_id() == Some(peer_id))
+        {
+            self.selected_target = pos;
+            return true;
+        }
+        false
     }
 
     fn filtered_message_count(&self) -> usize {
@@ -319,6 +380,138 @@ impl AgentChatDialog {
         self.follow_tail = self.scroll == self.max_scroll();
     }
 
+    fn reconcile_focus_and_thread(&mut self) {
+        if let Some(seq) = self.focused_msg_seq {
+            let still_visible = self.filtered_messages().iter().any(|m| m.seq == seq);
+            if !still_visible {
+                self.focused_msg_seq = None;
+            }
+        }
+        self.recompute_active_thread();
+    }
+
+    fn recompute_active_thread(&mut self) {
+        self.active_thread_seqs.clear();
+        let Some(focused) = self.focused_msg_seq else {
+            return;
+        };
+        let visible = self.filtered_messages();
+        self.active_thread_seqs = compute_thread_set(&visible, focused);
+    }
+
+    fn ensure_focused_visible(&mut self) {
+        let Some(focused) = self.focused_msg_seq else {
+            return;
+        };
+        let Some(&(_, start_row, end_row)) = self.msg_ranges.iter().find(|(s, _, _)| *s == focused)
+        else {
+            return;
+        };
+        let visible = self.visible_rows.max(1);
+        if start_row < self.scroll {
+            self.scroll = start_row;
+        } else if end_row >= self.scroll + visible {
+            let needed = (end_row + 1).saturating_sub(visible);
+            // Keep the message header visible if a single message is taller than the viewport.
+            self.scroll = needed.min(start_row);
+        }
+        self.scroll = self.scroll.min(self.max_scroll());
+        self.follow_tail = self.scroll == self.max_scroll();
+    }
+
+    fn set_focused_message(&mut self, seq: Option<u64>, auto_scroll: bool) {
+        if self.focused_msg_seq != seq {
+            self.focused_msg_seq = seq;
+            self.recompute_active_thread();
+        }
+        if auto_scroll {
+            self.ensure_focused_visible();
+        }
+    }
+
+    fn move_focus(&mut self, delta: isize) {
+        let seqs: Vec<u64> = self.filtered_messages().iter().map(|m| m.seq).collect();
+        if seqs.is_empty() {
+            self.scroll_by(delta);
+            return;
+        }
+
+        let next_seq = match self.focused_msg_seq {
+            Some(cur) => {
+                if let Some(pos) = seqs.iter().position(|&s| s == cur) {
+                    let next_pos = if delta < 0 {
+                        pos.saturating_sub(delta.unsigned_abs())
+                    } else {
+                        pos.saturating_add(delta as usize).min(seqs.len() - 1)
+                    };
+                    seqs[next_pos]
+                } else if delta < 0 {
+                    *seqs.last().unwrap()
+                } else {
+                    seqs[0]
+                }
+            }
+            None => {
+                if delta < 0 {
+                    if self.follow_tail || self.scroll >= self.max_scroll() {
+                        *seqs.last().unwrap()
+                    } else {
+                        // Pick the bottom-most message currently intersecting the viewport.
+                        let view_end = self.scroll + self.visible_rows.max(1);
+                        self.msg_ranges
+                            .iter()
+                            .rev()
+                            .find(|(_, start, _)| *start < view_end)
+                            .map(|(s, _, _)| *s)
+                            .unwrap_or(*seqs.last().unwrap())
+                    }
+                } else if self.scroll == 0 {
+                    seqs[0]
+                } else {
+                    // Pick the top-most message currently intersecting the viewport.
+                    self.msg_ranges
+                        .iter()
+                        .find(|(_, _, end)| *end >= self.scroll)
+                        .map(|(s, _, _)| *s)
+                        .unwrap_or(seqs[0])
+                }
+            }
+        };
+
+        self.set_focused_message(Some(next_seq), true);
+    }
+
+    fn begin_reply_to_seq(&mut self, seq: u64) {
+        let msg = self
+            .filtered_messages()
+            .into_iter()
+            .find(|m| m.seq == seq)
+            .or_else(|| self.messages.iter().find(|m| m.seq == seq))
+            .cloned();
+        let Some(msg) = msg else {
+            self.compose_focused = true;
+            return;
+        };
+
+        if msg.from_id != HUMAN_SENDER_ID {
+            self.select_target_by_peer_id(&msg.from_id);
+        } else if let Some(to_id) = msg.to_id.as_deref() {
+            self.select_target_by_peer_id(to_id);
+        } else if let Some(pos) = self
+            .targets
+            .iter()
+            .position(|t| matches!(t, AgentChatTarget::BroadcastAll))
+        {
+            self.selected_target = pos;
+        }
+
+        self.reply_to = Some(ReplyContext {
+            seq: msg.seq,
+            sender_title: msg.from_title,
+        });
+        self.compose_focused = true;
+    }
+
     pub fn scroll_wheel(&mut self, down: bool) {
         self.scroll_by(if down { 3 } else { -3 });
     }
@@ -336,12 +529,26 @@ impl AgentChatDialog {
         if self.dialog_area.width > 0 && !self.dialog_area.contains(pos) {
             return AgentChatAction::Close;
         }
+        if self.reply_chip_area.width > 0 && self.reply_chip_area.contains(pos) {
+            self.reply_to = None;
+            return AgentChatAction::Continue;
+        }
         if self.target_area.contains(pos) {
             self.cycle_target(true);
             return AgentChatAction::Continue;
         }
         if self.input_area.contains(pos) {
             self.compose_focused = true;
+            return AgentChatAction::Continue;
+        }
+        if self.feed_area.contains(pos) {
+            let line_idx = self
+                .scroll
+                .saturating_add(row.saturating_sub(self.feed_area.y) as usize);
+            if let Some(seq) = self.wrapped.get(line_idx).and_then(|line| line.msg_seq) {
+                self.compose_focused = false;
+                self.set_focused_message(Some(seq), false);
+            }
             return AgentChatAction::Continue;
         }
         AgentChatAction::Continue
@@ -361,11 +568,11 @@ impl AgentChatDialog {
         match key.code {
             KeyCode::Esc => AgentChatAction::Close,
             KeyCode::Up | KeyCode::Char('k') => {
-                self.scroll_by(-1);
+                self.move_focus(-1);
                 AgentChatAction::Continue
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.scroll_by(1);
+                self.move_focus(1);
                 AgentChatAction::Continue
             }
             KeyCode::PageUp => {
@@ -391,17 +598,22 @@ impl AgentChatDialog {
             KeyCode::Home | KeyCode::Char('g') => {
                 self.scroll = 0;
                 self.follow_tail = false;
+                let first_seq = self.filtered_messages().first().map(|m| m.seq);
+                self.set_focused_message(first_seq, false);
                 AgentChatAction::Continue
             }
             KeyCode::End | KeyCode::Char('G') => {
                 self.scroll = self.max_scroll();
                 self.follow_tail = true;
+                let last_seq = self.filtered_messages().last().map(|m| m.seq);
+                self.set_focused_message(last_seq, false);
                 AgentChatAction::Continue
             }
             KeyCode::Char('f' | 'F') => {
                 if self.focused_session.is_some() {
                     self.filter_to_focused = !self.filter_to_focused;
                     self.follow_tail = true;
+                    self.reconcile_focus_and_thread();
                     self.bump_revision();
                 } else {
                     self.status = Some((
@@ -416,8 +628,31 @@ impl AgentChatDialog {
                 self.status = Some((StatusTone::Info, "Refreshing chat feed…".to_string()));
                 AgentChatAction::Refresh
             }
-            KeyCode::Char('s' | 'S') | KeyCode::Enter => {
+            KeyCode::Char('s' | 'S') => {
+                self.reply_to = None;
                 self.compose_focused = true;
+                AgentChatAction::Continue
+            }
+            KeyCode::Char('p' | 'P') => {
+                let target_seq = self
+                    .focused_msg_seq
+                    .or_else(|| self.filtered_messages().last().map(|m| m.seq));
+                if let Some(seq) = target_seq {
+                    self.set_focused_message(Some(seq), true);
+                    self.begin_reply_to_seq(seq);
+                } else {
+                    self.reply_to = None;
+                    self.compose_focused = true;
+                }
+                AgentChatAction::Continue
+            }
+            KeyCode::Enter => {
+                if let Some(seq) = self.focused_msg_seq {
+                    self.begin_reply_to_seq(seq);
+                } else {
+                    self.reply_to = None;
+                    self.compose_focused = true;
+                }
                 AgentChatAction::Continue
             }
             KeyCode::Tab => {
@@ -435,7 +670,11 @@ impl AgentChatDialog {
     fn handle_compose_key(&mut self, key: KeyEvent) -> AgentChatAction {
         match key.code {
             KeyCode::Esc => {
-                self.compose_focused = false;
+                if self.reply_to.is_some() {
+                    self.reply_to = None;
+                } else {
+                    self.compose_focused = false;
+                }
                 AgentChatAction::Continue
             }
             KeyCode::Tab => {
@@ -469,10 +708,23 @@ impl AgentChatDialog {
                 }
                 let target = self.selected_target().clone();
                 let target_label = target.label();
+                let reply_ctx = self.reply_to.take();
+                let reply_to = reply_ctx.as_ref().map(|ctx| ctx.seq);
+                self.pending_reply_to = reply_ctx;
                 self.compose_input.reset();
                 self.sending = true;
-                self.status = Some((StatusTone::Info, format!("Sending to {target_label}…")));
-                AgentChatAction::Send { target, body }
+                self.status = Some((
+                    StatusTone::Info,
+                    match reply_to {
+                        Some(seq) => format!("Replying to #{seq} → {target_label}…"),
+                        None => format!("Sending to {target_label}…"),
+                    },
+                ));
+                AgentChatAction::Send {
+                    target,
+                    body,
+                    reply_to,
+                }
             }
             _ => {
                 self.compose_input.handle_event(&Event::Key(key));
@@ -484,7 +736,9 @@ impl AgentChatDialog {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         if area.width < 12 || area.height < 8 {
             self.dialog_area = Rect::default();
+            self.feed_area = Rect::default();
             self.target_area = Rect::default();
+            self.reply_chip_area = Rect::default();
             self.input_area = Rect::default();
             return;
         }
@@ -529,18 +783,40 @@ impl AgentChatDialog {
             .bold();
         let lbl_style = Style::default().fg(theme.dimmed).bg(card_bg);
         let bottom_hints = if self.compose_focused {
+            let esc_lbl = if self.reply_to.is_some() {
+                " clear reply "
+            } else {
+                " back "
+            };
             Line::from(vec![
                 Span::styled(" Tab ", cap_style),
                 Span::styled(" target  ", lbl_style),
                 Span::styled(" Enter ", cap_style),
                 Span::styled(" send  ", lbl_style),
                 Span::styled(" Esc ", cap_style),
-                Span::styled(" back ", lbl_style),
+                Span::styled(esc_lbl, lbl_style),
+            ])
+        } else if self.focused_msg_seq.is_some() {
+            Line::from(vec![
+                Span::styled(" j/k ", cap_style),
+                Span::styled(" msg  ", lbl_style),
+                Span::styled(" Enter/p ", cap_style),
+                Span::styled(" reply  ", lbl_style),
+                Span::styled(" s ", cap_style),
+                Span::styled(" compose  ", lbl_style),
+                Span::styled(" f ", cap_style),
+                Span::styled(" filter  ", lbl_style),
+                Span::styled(" r ", cap_style),
+                Span::styled(" refresh  ", lbl_style),
+                Span::styled(" Esc ", cap_style),
+                Span::styled(" close ", lbl_style),
             ])
         } else {
             Line::from(vec![
                 Span::styled(" j/k ", cap_style),
-                Span::styled(" scroll  ", lbl_style),
+                Span::styled(" focus  ", lbl_style),
+                Span::styled(" p ", cap_style),
+                Span::styled(" reply  ", lbl_style),
                 Span::styled(" f ", cap_style),
                 Span::styled(" filter  ", lbl_style),
                 Span::styled(" r ", cap_style),
@@ -576,7 +852,7 @@ impl AgentChatDialog {
         if has_status {
             constraints.push(Constraint::Length(1)); // feedback/status line
         }
-        constraints.push(Constraint::Length(1)); // compose target row
+        constraints.push(Constraint::Length(1)); // compose target / reply chip row
         constraints.push(Constraint::Length(if boxed_compose { 3 } else { 1 })); // compose input
 
         let chunks = Layout::vertical(constraints)
@@ -602,7 +878,9 @@ impl AgentChatDialog {
         let target_area = chunks[idx];
         idx += 1;
         let input_area = chunks[idx];
+        self.feed_area = feed_area;
         self.target_area = target_area;
+        self.reply_chip_area = Rect::default();
         self.input_area = input_area;
 
         // 1. Header bar with Kanagawa pill badge
@@ -628,6 +906,18 @@ impl AgentChatDialog {
                 Style::default().fg(theme.dimmed).bg(card_bg),
             ),
         ];
+        if let Some(focused_seq) = self.focused_msg_seq {
+            let thread_len = self.active_thread_seqs.len();
+            let thread_note = if thread_len > 1 {
+                format!(" · Thread #{focused_seq} ({thread_len})")
+            } else {
+                format!(" · Focus #{focused_seq}")
+            };
+            header_spans.push(Span::styled(
+                thread_note,
+                Style::default().fg(theme.waiting).bg(card_bg).bold(),
+            ));
+        }
         if self.loading {
             header_spans.push(Span::styled(
                 " · Loading…",
@@ -654,7 +944,7 @@ impl AgentChatDialog {
             top_sep_area,
         );
 
-        // 3. Scrollable color-coded message feed
+        // 3. Scrollable color-coded message feed (cached per `(revision, wrap_width)` — zero per-frame tokenizing!)
         self.visible_rows = feed_area.height.max(1) as usize;
         let wrap_width = feed_area.width.max(1) as usize;
         if self.cached_revision != self.revision || self.wrap_width != wrap_width {
@@ -664,26 +954,54 @@ impl AgentChatDialog {
                 self.scroll = self.max_scroll();
             } else {
                 self.scroll = self.scroll.min(self.max_scroll());
+                if self.focused_msg_seq.is_some() {
+                    self.ensure_focused_visible();
+                }
             }
         }
 
-        let visible_lines: Vec<Line<'static>> = self
+        let has_focus = self.focused_msg_seq.is_some();
+        let visible_lines: Vec<Line<'_>> = self
             .wrapped
             .iter()
             .skip(self.scroll)
             .take(self.visible_rows)
             .map(|row| {
-                let spans: Vec<Span<'static>> = row
-                    .segments
-                    .iter()
-                    .map(|seg| {
-                        Span::styled(
-                            seg.text.clone(),
-                            style_for_tone(seg.tone, theme).bg(card_bg),
-                        )
-                    })
-                    .collect();
-                Line::from(spans)
+                let is_focused = row.msg_seq.is_some() && row.msg_seq == self.focused_msg_seq;
+                let is_in_thread = row
+                    .msg_seq
+                    .is_some_and(|seq| self.active_thread_seqs.contains(&seq));
+                let is_dimmed = has_focus && row.msg_seq.is_some() && !is_in_thread;
+                let row_bg = if is_focused && row.is_header {
+                    theme.pill_bg()
+                } else {
+                    card_bg
+                };
+
+                let mut spans = Vec::with_capacity(row.segments.len() + 2);
+                if let Some(rail_tone) = row.rail_tone {
+                    let mut rail_style = style_for_tone(rail_tone, theme, row_bg);
+                    if is_dimmed {
+                        rail_style = rail_style
+                            .remove_modifier(Modifier::BOLD)
+                            .add_modifier(Modifier::DIM);
+                    } else if is_in_thread {
+                        rail_style = rail_style.add_modifier(Modifier::BOLD);
+                    }
+                    spans.push(Span::styled("┃", rail_style));
+                    spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+                }
+                for seg in &row.segments {
+                    let mut style = style_for_tone(seg.tone, theme, row_bg);
+                    if is_dimmed {
+                        style = style
+                            .bg(card_bg)
+                            .remove_modifier(Modifier::BOLD)
+                            .add_modifier(Modifier::DIM);
+                    }
+                    spans.push(Span::styled(seg.text.as_str(), style));
+                }
+                Line::from(spans).style(Style::default().bg(row_bg))
             })
             .collect();
         frame.render_widget(
@@ -710,33 +1028,74 @@ impl AgentChatDialog {
             frame.render_widget(Paragraph::new(text.as_str()).style(style), rect);
         }
 
-        // 6. Inline quick-compose target row
+        // 6. Inline quick-compose target row (+ active reply chip when replying)
         let target_label = self.selected_target().label();
         let target_style = if self.compose_focused {
             Style::default().fg(theme.accent).bg(theme.pill_bg()).bold()
         } else {
             Style::default().fg(theme.title).bg(theme.pill_bg())
         };
-        let target_line = Line::from(vec![
+        let target_prefix = format!("[{target_label}]");
+        let mut target_spans = vec![
             Span::styled("To: ", Style::default().fg(theme.dimmed).bg(card_bg)),
-            Span::styled(format!("[{target_label}]"), target_style),
-            Span::styled("  ", Style::default().bg(card_bg)),
-            Span::styled(" Tab ", cap_style),
-            Span::styled(" switch", lbl_style),
-        ]);
+            Span::styled(target_prefix.clone(), target_style),
+        ];
+        if let Some(reply_ctx) = &self.reply_to {
+            let used_cols = "To: ".width() + target_prefix.width() + 2;
+            let avail_chip = (target_area.width as usize).saturating_sub(used_cols);
+            let chip_lead = format!(" ↳ Reply to #{} (", reply_ctx.seq);
+            let chip_tail = ") · Esc clear ";
+            let sender_budget = avail_chip
+                .saturating_sub(chip_lead.width() + chip_tail.width())
+                .max(4);
+            let sender_display = truncate_cols(&reply_ctx.sender_title, sender_budget);
+            let chip_main = format!("{chip_lead}{sender_display})");
+            let chip_hint = " · Esc clear ";
+            let chip_w = (chip_main.width() + chip_hint.width()).min(avail_chip) as u16;
+            if chip_w > 0 {
+                self.reply_chip_area = Rect::new(
+                    target_area.x.saturating_add(used_cols as u16),
+                    target_area.y,
+                    chip_w,
+                    1,
+                );
+            }
+            target_spans.push(Span::styled("  ", Style::default().bg(card_bg)));
+            target_spans.push(Span::styled(
+                chip_main,
+                Style::default()
+                    .fg(theme.running)
+                    .bg(theme.pill_bg())
+                    .bold(),
+            ));
+            target_spans.push(Span::styled(
+                chip_hint,
+                Style::default().fg(theme.dimmed).bg(theme.pill_bg()),
+            ));
+        } else {
+            target_spans.push(Span::styled("  ", Style::default().bg(card_bg)));
+            target_spans.push(Span::styled(" Tab ", cap_style));
+            target_spans.push(Span::styled(" switch", lbl_style));
+        }
         frame.render_widget(
-            Paragraph::new(target_line).style(Style::default().bg(card_bg)),
+            Paragraph::new(Line::from(target_spans)).style(Style::default().bg(card_bg)),
             target_area,
         );
 
         // 7. Inline quick-compose input (bordered well when space allows)
         let placeholder = if self.compose_focused {
             None
+        } else if self.focused_msg_seq.is_some() {
+            Some("Press [Enter]/[p] to reply or [s] to compose…")
         } else {
             Some("Press [s] or [Enter] to compose…")
         };
         let ghost = if self.compose_focused && self.compose_input.value().is_empty() {
-            Some("Type a message, Enter to send…")
+            if let Some(reply_ctx) = &self.reply_to {
+                Some(format!("Reply to #{}…, Enter to send", reply_ctx.seq))
+            } else {
+                Some("Type a message, Enter to send…".to_string())
+            }
         } else {
             None
         };
@@ -765,7 +1124,7 @@ impl AgentChatDialog {
                 &self.compose_input,
                 self.compose_focused,
                 placeholder,
-                ghost,
+                ghost.as_deref(),
                 theme,
             );
         }
@@ -773,6 +1132,7 @@ impl AgentChatDialog {
 
     fn rebuild_feed(&mut self, width: usize) {
         self.wrapped.clear();
+        self.msg_ranges.clear();
         let messages: Vec<ChatMessage> = self.filtered_messages().into_iter().cloned().collect();
 
         if messages.is_empty() {
@@ -792,6 +1152,9 @@ impl AgentChatDialog {
             };
             for row in wrap_text(&empty_msg, width) {
                 self.wrapped.push(CachedFeedLine {
+                    msg_seq: None,
+                    rail_tone: None,
+                    is_header: false,
                     segments: vec![StyledSegment {
                         tone: SpanTone::Dimmed,
                         text: row,
@@ -803,8 +1166,10 @@ impl AgentChatDialog {
             return;
         }
 
+        // Reserve 2 columns for the colored per-agent left rail (`┃ `).
         let body_width = width.saturating_sub(2).max(1);
         for msg in &messages {
+            let start_line = self.wrapped.len();
             let ts = msg.ts.with_timezone(&chrono::Local).format("%H:%M:%S");
             let from_tone = actor_tone(&msg.from_id);
             let to_tone = match msg.to_id.as_deref() {
@@ -812,13 +1177,10 @@ impl AgentChatDialog {
                 Some(to_id) => actor_tone(to_id),
             };
             let (badge_text, badge_tone) = match msg.kind {
-                ChatKind::Ask => ("[ask]".to_string(), SpanTone::AskBadge),
-                ChatKind::Reply => match msg.reply_to {
-                    Some(parent) => (format!("[reply #{parent}]"), SpanTone::ReplyBadge),
-                    None => ("[reply]".to_string(), SpanTone::ReplyBadge),
-                },
-                ChatKind::Broadcast => ("[all]".to_string(), SpanTone::BroadcastBadge),
-                ChatKind::Message => ("[msg]".to_string(), SpanTone::MessageBadge),
+                ChatKind::Ask => ("[ask]", SpanTone::AskBadge),
+                ChatKind::Reply => ("[reply]", SpanTone::ReplyBadge),
+                ChatKind::Broadcast => ("[all]", SpanTone::BroadcastBadge),
+                ChatKind::Message => ("[msg]", SpanTone::MessageBadge),
             };
 
             let mut header_segments = vec![
@@ -830,11 +1192,17 @@ impl AgentChatDialog {
                     tone: badge_tone,
                     text: format!("{badge_text} "),
                 },
-                StyledSegment {
-                    tone: from_tone,
-                    text: msg.from_title.clone(),
-                },
             ];
+            if let Some(parent) = msg.reply_to {
+                header_segments.push(StyledSegment {
+                    tone: SpanTone::ReplyBadge,
+                    text: format!("↳ #{parent} "),
+                });
+            }
+            header_segments.push(StyledSegment {
+                tone: from_tone,
+                text: msg.from_title.clone(),
+            });
             if !msg.from_tool.is_empty() {
                 header_segments.push(StyledSegment {
                     tone: SpanTone::Dimmed,
@@ -857,19 +1225,50 @@ impl AgentChatDialog {
             }
 
             self.wrapped.push(CachedFeedLine {
+                msg_seq: Some(msg.seq),
+                rail_tone: Some(from_tone),
+                is_header: true,
                 segments: header_segments,
             });
 
-            for row in wrap_text(&msg.body, body_width) {
+            let mut pushed_body = false;
+            for logical_line in msg.body.lines() {
+                pushed_body = true;
+                if logical_line.is_empty() {
+                    self.wrapped.push(CachedFeedLine {
+                        msg_seq: Some(msg.seq),
+                        rail_tone: Some(from_tone),
+                        is_header: false,
+                        segments: Vec::new(),
+                    });
+                    continue;
+                }
+                let tokens = tokenize_inline_body(logical_line);
+                for wrapped_row in wrap_styled_segments(tokens, body_width) {
+                    self.wrapped.push(CachedFeedLine {
+                        msg_seq: Some(msg.seq),
+                        rail_tone: Some(from_tone),
+                        is_header: false,
+                        segments: wrapped_row,
+                    });
+                }
+            }
+            if !pushed_body {
                 self.wrapped.push(CachedFeedLine {
-                    segments: vec![StyledSegment {
-                        tone: SpanTone::Text,
-                        text: format!("  {row}"),
-                    }],
+                    msg_seq: Some(msg.seq),
+                    rail_tone: Some(from_tone),
+                    is_header: false,
+                    segments: Vec::new(),
                 });
             }
 
+            let end_line = self.wrapped.len().saturating_sub(1);
+            self.msg_ranges.push((msg.seq, start_line, end_line));
+
             self.wrapped.push(CachedFeedLine {
+                msg_seq: None,
+                rail_tone: None,
+                is_header: false,
                 segments: Vec::new(),
             });
         }
@@ -878,7 +1277,7 @@ impl AgentChatDialog {
         if self
             .wrapped
             .last()
-            .is_some_and(|line| line.segments.is_empty())
+            .is_some_and(|line| line.msg_seq.is_none() && line.segments.is_empty())
         {
             self.wrapped.pop();
         }
@@ -886,6 +1285,36 @@ impl AgentChatDialog {
         self.wrap_width = width;
         self.cached_revision = self.revision;
     }
+}
+
+/// Compute the active thread set for `focused_seq`: includes `focused_seq`, its
+/// parent/ancestor `reply_to` chain, all replies referencing `focused_seq`, and
+/// any messages sharing the same root `reply_to`.
+fn compute_thread_set(messages: &[&ChatMessage], focused_seq: u64) -> HashSet<u64> {
+    let parent_map: HashMap<u64, Option<u64>> =
+        messages.iter().map(|m| (m.seq, m.reply_to)).collect();
+
+    let resolve_root = |start: u64| -> u64 {
+        let mut cur = start;
+        let max_hops = parent_map.len().min(64) + 1;
+        for _ in 0..max_hops {
+            match parent_map.get(&cur).copied().flatten() {
+                Some(parent) if parent != cur => cur = parent,
+                _ => break,
+            }
+        }
+        cur
+    };
+
+    let target_root = resolve_root(focused_seq);
+    let mut set = HashSet::new();
+    set.insert(focused_seq);
+    for msg in messages {
+        if resolve_root(msg.seq) == target_root {
+            set.insert(msg.seq);
+        }
+    }
+    set
 }
 
 fn actor_tone(id: &str) -> SpanTone {
@@ -898,11 +1327,11 @@ fn actor_tone(id: &str) -> SpanTone {
     SpanTone::Peer(hash % 5)
 }
 
-fn style_for_tone(tone: SpanTone, theme: &Theme) -> Style {
+fn style_for_tone(tone: SpanTone, theme: &Theme, row_bg: Color) -> Style {
     match tone {
-        SpanTone::Dimmed => Style::default().fg(theme.dimmed),
-        SpanTone::Text => Style::default().fg(theme.text),
-        SpanTone::Human => Style::default().fg(theme.title).bold(),
+        SpanTone::Dimmed => Style::default().fg(theme.dimmed).bg(row_bg),
+        SpanTone::Text => Style::default().fg(theme.text).bg(row_bg),
+        SpanTone::Human => Style::default().fg(theme.title).bg(row_bg).bold(),
         SpanTone::Peer(slot) => {
             let color = match slot {
                 0 => theme.accent,
@@ -911,13 +1340,525 @@ fn style_for_tone(tone: SpanTone, theme: &Theme) -> Style {
                 3 => theme.waiting,
                 _ => theme.group,
             };
-            Style::default().fg(color).bold()
+            Style::default().fg(color).bg(row_bg).bold()
         }
-        SpanTone::AskBadge => Style::default().fg(theme.waiting).bold(),
-        SpanTone::ReplyBadge => Style::default().fg(theme.running).bold(),
-        SpanTone::BroadcastBadge => Style::default().fg(theme.branch).bold(),
-        SpanTone::MessageBadge => Style::default().fg(theme.dimmed),
+        SpanTone::AskBadge => Style::default().fg(theme.waiting).bg(row_bg).bold(),
+        SpanTone::ReplyBadge => Style::default().fg(theme.running).bg(row_bg).bold(),
+        SpanTone::BroadcastBadge => Style::default().fg(theme.branch).bg(row_bg).bold(),
+        SpanTone::MessageBadge => Style::default().fg(theme.dimmed).bg(row_bg),
+        SpanTone::InlineCode => Style::default().fg(theme.branch).bg(theme.keycap_bg()),
+        SpanTone::GatoCommand => Style::default().fg(theme.accent).bg(row_bg).bold(),
+        SpanTone::MessageRef => Style::default().fg(theme.waiting).bg(row_bg).bold(),
+        SpanTone::Mention => Style::default().fg(theme.sandbox).bg(row_bg).bold(),
+        SpanTone::FilePath => Style::default()
+            .fg(theme.terminal_active)
+            .bg(row_bg)
+            .underlined(),
     }
+}
+
+/// Fast single-pass, zero-regex inline highlighter for chat message bodies.
+///
+/// Distinguishes:
+/// - `` `inline code` `` -> [`SpanTone::InlineCode`]
+/// - `gato chat ...` commands -> [`SpanTone::GatoCommand`]
+/// - `#123` message references -> [`SpanTone::MessageRef`]
+/// - `@peer` mentions -> [`SpanTone::Mention`]
+/// - File paths (`src/foo/bar.rs:42`, `web/src/App.tsx`, `./Cargo.toml`) -> [`SpanTone::FilePath`]
+fn tokenize_inline_body(text: &str) -> Vec<StyledSegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut plain_start = 0usize;
+    let mut i = 0usize;
+
+    let flush_plain = |out: &mut Vec<StyledSegment>, start: usize, end: usize| {
+        if start < end {
+            out.push(StyledSegment {
+                tone: SpanTone::Text,
+                text: text[start..end].to_string(),
+            });
+        }
+    };
+
+    while i < len {
+        let b = bytes[i];
+
+        // 1. Inline code: `...`
+        if b == b'`' {
+            if let Some(rel_close) = text[i + 1..].find('`') {
+                if rel_close > 0 {
+                    let end = i + 1 + rel_close + 1;
+                    flush_plain(&mut out, plain_start, i);
+                    out.push(StyledSegment {
+                        tone: SpanTone::InlineCode,
+                        text: text[i..end].to_string(),
+                    });
+                    i = end;
+                    plain_start = i;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // 2. `gato chat ...` commands
+        if b == b'g' && is_cmd_start_boundary(bytes, i) {
+            if let Some(end) = match_gato_command(text, i) {
+                flush_plain(&mut out, plain_start, i);
+                out.push(StyledSegment {
+                    tone: SpanTone::GatoCommand,
+                    text: text[i..end].to_string(),
+                });
+                i = end;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // 3. `#123` message refs
+        if b == b'#' && is_ref_start_boundary(bytes, i) {
+            if let Some(end) = match_message_ref(bytes, i) {
+                flush_plain(&mut out, plain_start, i);
+                out.push(StyledSegment {
+                    tone: SpanTone::MessageRef,
+                    text: text[i..end].to_string(),
+                });
+                i = end;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // 4. `@peer` mentions
+        if b == b'@' && is_mention_start_boundary(bytes, i) {
+            if let Some(end) = match_mention(bytes, i) {
+                flush_plain(&mut out, plain_start, i);
+                out.push(StyledSegment {
+                    tone: SpanTone::Mention,
+                    text: text[i..end].to_string(),
+                });
+                i = end;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // 5. File paths (e.g. `src/foo/bar.rs:42`, `web/src/App.tsx`, `./Cargo.toml`)
+        if is_path_start_byte(b) && is_path_start_boundary(bytes, i) {
+            if let Some(end) = match_file_path(text, i) {
+                flush_plain(&mut out, plain_start, i);
+                out.push(StyledSegment {
+                    tone: SpanTone::FilePath,
+                    text: text[i..end].to_string(),
+                });
+                i = end;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    flush_plain(&mut out, plain_start, len);
+    out
+}
+
+fn is_cmd_start_boundary(bytes: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = bytes[i - 1];
+    !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-' | b'/' | b'.'))
+}
+
+fn is_ref_start_boundary(bytes: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = bytes[i - 1];
+    !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'/' | b'.' | b'-' | b'&' | b':'))
+}
+
+fn is_mention_start_boundary(bytes: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = bytes[i - 1];
+    !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'.' | b'-' | b'/' | b'+'))
+}
+
+fn is_path_start_boundary(bytes: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = bytes[i - 1];
+    prev.is_ascii_whitespace()
+        || matches!(
+            prev,
+            b'(' | b'[' | b'<' | b'"' | b'\'' | b',' | b';' | b'=' | b':' | b'{'
+        )
+        || prev >= 0x80
+}
+
+fn is_path_start_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'~' | b'_')
+}
+
+fn match_gato_command(text: &str, start: usize) -> Option<usize> {
+    const PREFIX: &str = "gato chat";
+    let rest = &text[start..];
+    if !rest.starts_with(PREFIX) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut end = start + PREFIX.len();
+    // Ensure `gato chat` isn't followed immediately by word chars (e.g. `gato chatter`).
+    if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        return None;
+    }
+
+    // Consume an optional known subcommand (`ask`, `reply`, `send`, `peers`, etc.).
+    let subcmd = next_space_token(text, end);
+    let mut expects_peer_arg = false;
+    if let Some((tok_start, tok_end)) = subcmd {
+        let tok = &text[tok_start..tok_end];
+        if matches!(
+            tok,
+            "ask"
+                | "reply"
+                | "send"
+                | "broadcast"
+                | "peers"
+                | "read"
+                | "history"
+                | "list"
+                | "inbox"
+                | "wait"
+                | "tail"
+                | "status"
+                | "clear"
+                | "help"
+        ) {
+            end = tok_end;
+            expects_peer_arg = matches!(tok, "ask" | "send");
+        }
+    }
+
+    // Consume flags, numeric args, peer target right after `ask`/`send`, and quoted payloads.
+    for _ in 0..8 {
+        if end >= bytes.len() || !matches!(bytes[end], b' ' | b'\t') {
+            break;
+        }
+        let mut ws_end = end;
+        while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+            ws_end += 1;
+        }
+        if ws_end >= bytes.len() {
+            break;
+        }
+        let next_b = bytes[ws_end];
+
+        // Quoted payload: `"..."` or `'...'`
+        if next_b == b'"' || next_b == b'\'' {
+            if let Some(rel_close) = text[ws_end + 1..].find(next_b as char) {
+                end = ws_end + 1 + rel_close + 1;
+                expects_peer_arg = false;
+                continue;
+            }
+            break;
+        }
+
+        // Scan bare token up to whitespace or closing delimiter.
+        let tok_end = scan_cmd_arg_end(bytes, ws_end);
+        if tok_end == ws_end {
+            break;
+        }
+        let tok = &text[ws_end..tok_end];
+
+        // Flag (`--to`, `--unread`, `-n`, `--limit=20`)
+        if tok.starts_with('-') && tok.len() >= 2 {
+            end = tok_end;
+            let takes_value = matches!(
+                tok,
+                "--to"
+                    | "--from"
+                    | "--group"
+                    | "--limit"
+                    | "--timeout"
+                    | "--reply-to"
+                    | "-n"
+                    | "-t"
+            );
+            if takes_value {
+                if let Some((val_start, val_end)) = next_space_token(text, end) {
+                    let val = &text[val_start..val_end];
+                    if !val.is_empty() && !val.starts_with('-') {
+                        end = val_end;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Numeric arg (e.g. `gato chat reply 12`)
+        if tok.bytes().all(|c| c.is_ascii_digit()) {
+            end = tok_end;
+            expects_peer_arg = false;
+            continue;
+        }
+
+        // Peer target slug right after `ask` / `send` (avoid swallowing prose stopwords).
+        if expects_peer_arg
+            && tok
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'@'))
+            && !matches!(
+                tok,
+                "to" | "and" | "or" | "then" | "for" | "in" | "with" | "about" | "the" | "a"
+            )
+        {
+            end = tok_end;
+            expects_peer_arg = false;
+            continue;
+        }
+
+        break;
+    }
+
+    Some(end)
+}
+
+fn next_space_token(text: &str, pos: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if pos >= bytes.len() || !matches!(bytes[pos], b' ' | b'\t') {
+        return None;
+    }
+    let mut start = pos;
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    if start >= bytes.len() {
+        return None;
+    }
+    let end = scan_cmd_arg_end(bytes, start);
+    (end > start).then_some((start, end))
+}
+
+fn scan_cmd_arg_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_whitespace() || matches!(b, b')' | b']' | b'}' | b',' | b';' | b'`') {
+            break;
+        }
+        end += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b'.' | b':' | b'!' | b'?') {
+        end -= 1;
+    }
+    end
+}
+
+fn match_message_ref(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut end = start + 1;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    let digits = end - (start + 1);
+    if digits == 0 || digits > 6 {
+        return None;
+    }
+    if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        return None;
+    }
+    Some(end)
+}
+
+fn match_mention(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut end = start + 1;
+    if end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        return None;
+    }
+    end += 1;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
+    {
+        end += 1;
+    }
+    while end > start + 1 && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    (end > start + 1).then_some(end)
+}
+
+fn match_file_path(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'~' | b':' | b'+')
+        {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    // Trim trailing sentence punctuation (`src/app.rs.` -> `src/app.rs`).
+    while end > start && matches!(bytes[end - 1], b'.' | b':') {
+        end -= 1;
+    }
+    let candidate = &text[start..end];
+    if candidate.len() < 3 || candidate.contains("://") || !candidate.contains('/') {
+        return None;
+    }
+
+    // Separate optional `:line` or `:line:col` suffix.
+    let path_part = strip_line_col_suffix(candidate);
+    let trimmed = path_part.trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.contains('/') {
+        // Allow explicit known-dir trailing slash like `src/tui/dialogs/`.
+        if !path_part.ends_with('/') || !has_known_path_prefix(path_part) {
+            return None;
+        }
+    }
+
+    // Reject pure numeric dates/ratios like `2026/11/29`.
+    if trimmed
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .all(|seg| seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+
+    let last_seg = trimmed.rsplit('/').next().unwrap_or("");
+    let has_extension = last_seg.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 10
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic())
+    });
+    let explicit_prefix = path_part.starts_with("./")
+        || path_part.starts_with("../")
+        || path_part.starts_with("~/")
+        || path_part.starts_with('/');
+
+    if has_extension
+        || has_known_path_prefix(path_part)
+        || (explicit_prefix && !last_seg.is_empty())
+    {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn strip_line_col_suffix(token: &str) -> &str {
+    let mut base = token;
+    for _ in 0..2 {
+        if let Some((head, tail)) = base.rsplit_once(':') {
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                base = head;
+                continue;
+            }
+        }
+        break;
+    }
+    base
+}
+
+fn has_known_path_prefix(path: &str) -> bool {
+    const ROOTS: [&str; 16] = [
+        "src/",
+        "web/",
+        "tests/",
+        "docs/",
+        "skills/",
+        "themes/",
+        "scripts/",
+        "crates/",
+        "packages/",
+        "bin/",
+        "lib/",
+        "app/",
+        "cmd/",
+        "pkg/",
+        "internal/",
+        "config/",
+    ];
+    ROOTS
+        .iter()
+        .any(|prefix| path.starts_with(prefix) && path.len() > prefix.len())
+}
+
+fn wrap_styled_segments(segments: Vec<StyledSegment>, width: usize) -> Vec<Vec<StyledSegment>> {
+    let width = width.max(1);
+    let mut rows: Vec<Vec<StyledSegment>> = Vec::new();
+    let mut cur_row: Vec<StyledSegment> = Vec::new();
+    let mut cur_width = 0usize;
+
+    for seg in segments {
+        let mut chunk = String::new();
+        for ch in seg.text.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if cur_width + cw > width && (cur_width > 0 || !chunk.is_empty()) {
+                if !chunk.is_empty() {
+                    cur_row.push(StyledSegment {
+                        tone: seg.tone,
+                        text: std::mem::take(&mut chunk),
+                    });
+                }
+                rows.push(std::mem::take(&mut cur_row));
+                cur_width = 0;
+            }
+            chunk.push(ch);
+            cur_width += cw;
+        }
+        if !chunk.is_empty() {
+            cur_row.push(StyledSegment {
+                tone: seg.tone,
+                text: chunk,
+            });
+        }
+    }
+
+    if !cur_row.is_empty() || rows.is_empty() {
+        rows.push(cur_row);
+    }
+    rows
+}
+
+fn truncate_cols(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if text.width() <= max_cols {
+        return text.to_string();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
@@ -1003,24 +1944,31 @@ mod tests {
         }
     }
 
-    fn render_to_string(dialog: &mut AgentChatDialog, width: u16, height: u16) -> String {
+    fn render_buffer(dialog: &mut AgentChatDialog, width: u16, height: u16) -> Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        let theme = Theme::default();
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
         terminal
             .draw(|frame| {
                 dialog.render(frame, frame.area(), &theme);
             })
             .unwrap();
-        let buf = terminal.backend().buffer();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_to_string(buf: &Buffer) -> String {
         let mut out = String::new();
-        for y in 0..height {
-            for x in 0..width {
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
                 out.push_str(buf[(x, y)].symbol());
             }
             out.push('\n');
         }
         out
+    }
+
+    fn render_to_string(dialog: &mut AgentChatDialog, width: u16, height: u16) -> String {
+        buffer_to_string(&render_buffer(dialog, width, height))
     }
 
     #[test]
@@ -1055,20 +2003,39 @@ mod tests {
         let _ = render_to_string(&mut dialog, 80, 20);
         let bottom = dialog.scroll;
         assert!(bottom > 0, "20 messages should overflow a 20-row modal");
+        assert_eq!(dialog.focused_msg_seq(), None);
 
-        // `g` jumps to top, `j` moves down, `k` moves up, `G` jumps to tail.
+        // `g` jumps to top & focuses #1; `j`/`k` step message focus & auto-scroll; `G` jumps to tail.
         assert_eq!(
             dialog.handle_key(key(KeyCode::Char('g'))),
             AgentChatAction::Continue
         );
         assert_eq!(dialog.scroll, 0);
+        assert_eq!(dialog.focused_msg_seq(), Some(1));
         assert_eq!(
             dialog.handle_key(key(KeyCode::Char('j'))),
             AgentChatAction::Continue
         );
-        assert_eq!(dialog.scroll, 1);
+        assert_eq!(dialog.focused_msg_seq(), Some(2));
         assert_eq!(
             dialog.handle_key(key(KeyCode::Char('k'))),
+            AgentChatAction::Continue
+        );
+        assert_eq!(dialog.focused_msg_seq(), Some(1));
+        assert_eq!(dialog.scroll, 0);
+
+        // Stepping down past the visible viewport auto-scrolls to keep the focused message in view.
+        for _ in 0..8 {
+            dialog.handle_key(key(KeyCode::Char('j')));
+        }
+        assert_eq!(dialog.focused_msg_seq(), Some(9));
+        assert!(
+            dialog.scroll > 0,
+            "auto-scroll should advance when focusing #9"
+        );
+
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Char('g'))),
             AgentChatAction::Continue
         );
         assert_eq!(dialog.scroll, 0);
@@ -1087,6 +2054,7 @@ mod tests {
             AgentChatAction::Continue
         );
         assert_eq!(dialog.scroll, bottom);
+        assert_eq!(dialog.focused_msg_seq(), Some(20));
 
         // `r` requests refresh, `Esc` / `Ctrl+Y` close.
         assert_eq!(
@@ -1136,7 +2104,7 @@ mod tests {
         );
         assert_eq!(dialog.selected_target().peer_id(), Some("b"));
 
-        // Typing + Enter sends to selected peer.
+        // Typing + Enter sends to selected peer with `reply_to: None`.
         for ch in "hello peer".chars() {
             assert_eq!(
                 dialog.handle_key(key(KeyCode::Char(ch))),
@@ -1152,6 +2120,7 @@ mod tests {
                     tool: "codex".to_string(),
                 },
                 body: "hello peer".to_string(),
+                reply_to: None,
             }
         );
         assert!(dialog.sending);
@@ -1246,6 +2215,7 @@ mod tests {
             AgentChatAction::Send {
                 target: AgentChatTarget::BroadcastAll,
                 body: "check buildnow".to_string(),
+                reply_to: None,
             }
         );
         assert_eq!(dialog.compose_input.value(), "");
@@ -1263,7 +2233,7 @@ mod tests {
     }
 
     #[test]
-    fn render_includes_badges_and_compose_bar() {
+    fn render_includes_badges_rails_thread_connectors_and_compose_bar() {
         let peers = vec![
             peer("a", "backend", "claude"),
             peer("b", "frontend", "codex"),
@@ -1312,10 +2282,15 @@ mod tests {
 
         let screen = render_to_string(&mut dialog, 100, 28);
         assert!(screen.contains("Agent Chat · main"), "screen:\n{screen}");
+        assert!(screen.contains("┃"), "missing colored left rail:\n{screen}");
         assert!(screen.contains("[ask]"), "missing [ask] badge:\n{screen}");
         assert!(
-            screen.contains("[reply #1]"),
+            screen.contains("[reply]"),
             "missing [reply] badge:\n{screen}"
+        );
+        assert!(
+            screen.contains("↳ #1"),
+            "missing ↳ #1 thread connector:\n{screen}"
         );
         assert!(screen.contains("[all]"), "missing [all] badge:\n{screen}");
         assert!(
@@ -1330,5 +2305,296 @@ mod tests {
 
         // Narrow terminal must also render without panicking.
         let _ = render_to_string(&mut dialog, 36, 12);
+    }
+
+    #[test]
+    fn inline_syntax_tokenizer_highlights_code_commands_refs_mentions_and_paths() {
+        let body = "Hey @backend, check `cargo test` in src/foo/bar.rs:42 and web/src/App.tsx for #123 or run gato chat reply 12 \"done\" (not alice@example.com or yes/no or https://a.co/x.rs).";
+        let tokens = tokenize_inline_body(body);
+
+        let reconstructed: String = tokens.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(reconstructed, body);
+
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::Mention && t.text == "@backend"),
+            "expected @backend mention in {tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::InlineCode && t.text == "`cargo test`"),
+            "expected inline code in {tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::FilePath && t.text == "src/foo/bar.rs:42"),
+            "expected rust path:line in {tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::FilePath && t.text == "web/src/App.tsx"),
+            "expected web path in {tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::MessageRef && t.text == "#123"),
+            "expected #123 ref in {tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::GatoCommand && t.text == "gato chat reply 12 \"done\""),
+            "expected gato chat command in {tokens:?}"
+        );
+        // Negative guards: emails, prose slashes, URLs stay plain text.
+        assert!(
+            !tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::Mention && t.text.contains("example.com")),
+            "email must not highlight as mention: {tokens:?}"
+        );
+        assert!(
+            !tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::FilePath && t.text == "yes/no"),
+            "prose slash must not highlight as file path: {tokens:?}"
+        );
+        assert!(
+            !tokens
+                .iter()
+                .any(|t| t.tone == SpanTone::FilePath && t.text.contains("https://")),
+            "URL must not highlight as file path: {tokens:?}"
+        );
+
+        // Styled wrapping preserves tones across line splits and handles Unicode cleanly.
+        let wrapped = wrap_styled_segments(
+            tokenize_inline_body("看 @backend 的 src/tui/dialogs/agent_chat.rs:42"),
+            16,
+        );
+        assert!(wrapped.len() >= 2);
+        let rejoined: String = wrapped
+            .iter()
+            .flat_map(|row| row.iter().map(|seg| seg.text.as_str()))
+            .collect();
+        assert_eq!(rejoined, "看 @backend 的 src/tui/dialogs/agent_chat.rs:42");
+        assert!(wrapped
+            .iter()
+            .flatten()
+            .any(|seg| seg.tone == SpanTone::FilePath));
+    }
+
+    #[test]
+    fn active_thread_highlighting_dims_unrelated_messages_and_keeps_thread_bright() {
+        let peers = vec![
+            peer("a", "backend", "claude"),
+            peer("b", "frontend", "codex"),
+            peer("c", "worker", "gemini"),
+        ];
+        let mut dialog = AgentChatDialog::new(
+            "main".to_string(),
+            Some(("a".to_string(), "backend".to_string())),
+            false,
+            peers.clone(),
+        );
+        dialog.apply_loaded(
+            peers,
+            vec![
+                msg(
+                    1,
+                    "a",
+                    "backend",
+                    Some("b"),
+                    "frontend",
+                    ChatKind::Ask,
+                    None,
+                    "THREAD_ROOT_ONE",
+                ),
+                msg(
+                    2,
+                    "c",
+                    "worker",
+                    Some("a"),
+                    "backend",
+                    ChatKind::Message,
+                    None,
+                    "UNRELATED_TWO",
+                ),
+                msg(
+                    3,
+                    "b",
+                    "frontend",
+                    Some("a"),
+                    "backend",
+                    ChatKind::Reply,
+                    Some(1),
+                    "THREAD_REPLY_THREE",
+                ),
+                msg(
+                    4,
+                    "a",
+                    "backend",
+                    Some("b"),
+                    "frontend",
+                    ChatKind::Reply,
+                    Some(3),
+                    "THREAD_NESTED_FOUR",
+                ),
+            ],
+        );
+
+        // Render initially unfocused: no message body cell is dimmed.
+        let _ = render_buffer(&mut dialog, 100, 30);
+        assert_eq!(dialog.focused_msg_seq(), None);
+
+        // Focus #3 via `g`, `j`, `j` (#1 -> #2 -> #3) -> thread set should be {1, 3, 4}, excluding #2.
+        dialog.handle_key(key(KeyCode::Char('g')));
+        dialog.handle_key(key(KeyCode::Char('j')));
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(dialog.focused_msg_seq(), Some(3));
+        assert!(dialog.is_in_active_thread(1));
+        assert!(dialog.is_in_active_thread(3));
+        assert!(dialog.is_in_active_thread(4));
+        assert!(!dialog.is_in_active_thread(2));
+
+        let buf = render_buffer(&mut dialog, 100, 30);
+        let find_marker_row = |needle: &str| -> u16 {
+            (dialog.feed_area.y..dialog.feed_area.bottom())
+                .find(|&y| {
+                    let row: String = (dialog.feed_area.x..dialog.feed_area.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect();
+                    row.contains(needle)
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "marker {needle:?} not found in:\n{}",
+                        buffer_to_string(&buf)
+                    )
+                })
+        };
+
+        let root_y = find_marker_row("THREAD_ROOT_ONE");
+        let unrelated_y = find_marker_row("UNRELATED_TWO");
+        let reply_y = find_marker_row("THREAD_REPLY_THREE");
+        let nested_y = find_marker_row("THREAD_NESTED_FOUR");
+
+        // Active-thread rails are bright & bold; unrelated message rail & body are DIM.
+        let rail_x = dialog.feed_area.x;
+        assert_eq!(buf[(rail_x, root_y)].symbol(), "┃");
+        assert!(buf[(rail_x, root_y)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(rail_x, root_y)].modifier.contains(Modifier::DIM));
+
+        assert_eq!(buf[(rail_x, reply_y)].symbol(), "┃");
+        assert!(buf[(rail_x, reply_y)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(rail_x, reply_y)].modifier.contains(Modifier::DIM));
+
+        assert_eq!(buf[(rail_x, nested_y)].symbol(), "┃");
+        assert!(!buf[(rail_x, nested_y)].modifier.contains(Modifier::DIM));
+
+        assert_eq!(buf[(rail_x, unrelated_y)].symbol(), "┃");
+        assert!(buf[(rail_x, unrelated_y)].modifier.contains(Modifier::DIM));
+        assert!(buf[(rail_x + 3, unrelated_y)]
+            .modifier
+            .contains(Modifier::DIM));
+
+        // Clicking unrelated message #2 row switches focus to #2.
+        assert_eq!(
+            dialog.handle_click(rail_x + 3, unrelated_y),
+            AgentChatAction::Continue
+        );
+        assert_eq!(dialog.focused_msg_seq(), Some(2));
+        assert!(dialog.is_in_active_thread(2));
+        assert!(!dialog.is_in_active_thread(1));
+    }
+
+    #[test]
+    fn one_keystroke_reply_targets_sender_shows_chip_and_populates_reply_to() {
+        let peers = vec![
+            peer("a", "backend", "claude"),
+            peer("b", "frontend", "codex"),
+        ];
+        let mut dialog = AgentChatDialog::new(
+            "main".to_string(),
+            Some(("a".to_string(), "backend".to_string())),
+            false,
+            peers.clone(),
+        );
+        dialog.apply_loaded(
+            peers,
+            vec![
+                msg(
+                    1,
+                    "a",
+                    "backend",
+                    Some("b"),
+                    "frontend",
+                    ChatKind::Ask,
+                    None,
+                    "Need review on src/app.rs",
+                ),
+                msg(
+                    2,
+                    "b",
+                    "frontend",
+                    Some("a"),
+                    "backend",
+                    ChatKind::Message,
+                    None,
+                    "Looking now",
+                ),
+            ],
+        );
+        let _ = render_to_string(&mut dialog, 100, 24);
+
+        // Initially targeted to focused session `a` (backend).
+        assert_eq!(dialog.selected_target().peer_id(), Some("a"));
+
+        // Press `k` to focus latest message #2 (from `b` / frontend), then Enter for 1-key reply!
+        dialog.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(dialog.focused_msg_seq(), Some(2));
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.is_composing());
+        assert_eq!(dialog.selected_target().peer_id(), Some("b"));
+        assert_eq!(dialog.reply_to_seq(), Some(2));
+
+        let screen = render_to_string(&mut dialog, 100, 24);
+        assert!(
+            screen.contains("↳ Reply to #2 (frontend) · Esc clear"),
+            "expected reply chip in compose header:\n{screen}"
+        );
+
+        // Esc once clears reply_to while staying in compose mode; `p` from browse mode re-enters reply.
+        dialog.handle_key(key(KeyCode::Esc));
+        assert_eq!(dialog.reply_to_seq(), None);
+        assert!(dialog.is_composing());
+        dialog.handle_key(key(KeyCode::Esc));
+        assert!(!dialog.is_composing());
+
+        dialog.handle_key(key(KeyCode::Char('p')));
+        assert!(dialog.is_composing());
+        assert_eq!(dialog.reply_to_seq(), Some(2));
+        assert_eq!(dialog.selected_target().peer_id(), Some("b"));
+
+        for ch in "thanks!".chars() {
+            dialog.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Enter)),
+            AgentChatAction::Send {
+                target: AgentChatTarget::Peer {
+                    id: "b".to_string(),
+                    title: "frontend".to_string(),
+                    tool: "codex".to_string(),
+                },
+                body: "thanks!".to_string(),
+                reply_to: Some(2),
+            }
+        );
+        assert_eq!(dialog.reply_to_seq(), None);
     }
 }

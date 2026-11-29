@@ -504,4 +504,180 @@ describe("AgentChatDrawer", () => {
     action?.perform();
     expect(onPaletteOpen).toHaveBeenCalledTimes(1);
   });
+
+  it("highlights inline code, gato chat commands, paths, @mentions, and clickable #refs safely as React elements", async () => {
+    const richMessages: ChatMessage[] = [
+      {
+        seq: 1,
+        ts: "2026-11-29T10:00:00Z",
+        from_id: "peer-backend",
+        from_title: "backend",
+        from_tool: "claude",
+        to_id: "peer-frontend",
+        to_group: null,
+        to_title: "frontend",
+        reply_to: null,
+        kind: "ask",
+        body: "Initial question on port 8081",
+        delivered: true,
+      },
+      {
+        seq: 2,
+        ts: "2026-11-29T10:01:00Z",
+        from_id: "human",
+        from_title: "user",
+        from_tool: "web",
+        to_id: "peer-backend",
+        to_group: null,
+        to_title: "backend",
+        reply_to: null,
+        kind: "message",
+        body: 'Check `parse_args()` in src/foo/bar.rs:42 and web/src/App.tsx for @backend about #1; run gato chat reply 1 "fixed" (ignore alice@example.com, https://example.com/a/b.ts#9, and <img src=x onerror=alert(1)>).',
+        delivered: true,
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return jsonResponse({ profile: "main", peers: PEERS });
+      }
+      return jsonResponse({ profile: "main", messages: richMessages, latest_seq: 2 });
+    });
+
+    const { getByTestId } = render(<AgentChatDrawer onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-2")).toBeTruthy();
+    });
+
+    const msg1 = getByTestId("chat-message-1");
+    const msg2 = getByTestId("chat-message-2");
+
+    // Inline code token
+    const codeTokens = msg2.querySelectorAll('[data-chat-token="code"]');
+    expect(Array.from(codeTokens).map((el) => el.textContent)).toEqual(["parse_args()"]);
+
+    // File path tokens (URL path must NOT be tokenized)
+    const pathTokens = msg2.querySelectorAll('[data-chat-token="path"]');
+    expect(Array.from(pathTokens).map((el) => el.textContent)).toEqual(["src/foo/bar.rs:42", "web/src/App.tsx"]);
+
+    // @mention token (email must NOT be tokenized)
+    const mentionTokens = msg2.querySelectorAll('[data-chat-token="mention"]');
+    expect(Array.from(mentionTokens).map((el) => el.textContent)).toEqual(["@backend"]);
+
+    // gato chat command chip
+    const commandTokens = msg2.querySelectorAll('[data-chat-token="command"]');
+    expect(Array.from(commandTokens).map((el) => el.textContent)).toEqual(['gato chat reply 1 "fixed"']);
+
+    // Clickable #1 ref (URL anchor #9 must NOT be tokenized)
+    const refTokens = msg2.querySelectorAll('[data-chat-token="ref"]');
+    expect(Array.from(refTokens).map((el) => el.textContent)).toEqual(["#1"]);
+
+    // Pure React rendering — raw HTML strings are never injected as DOM elements.
+    expect(msg2.querySelector("img")).toBeNull();
+    expect(msg2.textContent).toContain("<img src=x onerror=alert(1)>");
+
+    // Distinct deterministic left accent rails (human gets brand rail; peer gets border-l-2 rail).
+    expect(msg1.className).toContain("border-l-2");
+    expect(msg2.className).toContain("border-l-2");
+    expect(msg2.className).toContain("border-l-brand-500");
+
+    // Clicking the inline #1 ref scrolls to #1 and pins/highlights its thread.
+    const scrollSpy = vi.fn();
+    msg1.scrollIntoView = scrollSpy;
+    fireEvent.click(refTokens[0]!);
+    expect(scrollSpy).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+    expect(msg1.getAttribute("data-thread-state")).toBe("active");
+    expect(msg2.getAttribute("data-thread-state")).toBe("dimmed");
+    expect(msg2.className).toContain("opacity-55");
+  });
+
+  it("highlights active threads on hover/click, dims unrelated cards, and jumps via reply badge", async () => {
+    const threadedMessages: ChatMessage[] = [
+      ...INITIAL_MESSAGES,
+      {
+        seq: 3,
+        ts: "2026-11-29T10:02:00Z",
+        from_id: "peer-backend",
+        from_title: "backend",
+        from_tool: "claude",
+        to_id: "peer-frontend",
+        to_group: null,
+        to_title: "frontend",
+        reply_to: 2,
+        kind: "reply",
+        body: "Thanks, connecting now.",
+        delivered: true,
+      },
+      {
+        seq: 4,
+        ts: "2026-11-29T10:03:00Z",
+        from_id: "peer-frontend",
+        from_title: "frontend",
+        from_tool: "codex",
+        to_id: null,
+        to_group: null,
+        to_title: "@all",
+        reply_to: null,
+        kind: "broadcast",
+        body: "Unrelated deployment note.",
+        delivered: true,
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return jsonResponse({ profile: "main", peers: PEERS });
+      }
+      return jsonResponse({ profile: "main", messages: threadedMessages, latest_seq: 4 });
+    });
+
+    const { getByTestId } = render(<AgentChatDrawer onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-4")).toBeTruthy();
+    });
+
+    const msg1 = getByTestId("chat-message-1");
+    const msg2 = getByTestId("chat-message-2");
+    const msg3 = getByTestId("chat-message-3");
+    const msg4 = getByTestId("chat-message-4");
+
+    // Hovering #1 highlights #1, #2, #3 (connected reply chain) and dims unrelated #4.
+    fireEvent.mouseEnter(msg1);
+    expect(msg1.getAttribute("data-thread-state")).toBe("active");
+    expect(msg2.getAttribute("data-thread-state")).toBe("active");
+    expect(msg3.getAttribute("data-thread-state")).toBe("active");
+    expect(msg4.getAttribute("data-thread-state")).toBe("dimmed");
+    expect(msg4.className).toContain("opacity-55");
+
+    // Mouse leave clears temporary hover highlight.
+    fireEvent.mouseLeave(msg1);
+    expect(msg1.getAttribute("data-thread-state")).toBe("idle");
+    expect(msg4.getAttribute("data-thread-state")).toBe("idle");
+
+    // Clicking #2 pins the thread so mouse leave keeps it highlighted; clicking again unpins.
+    fireEvent.click(msg2);
+    fireEvent.mouseLeave(msg2);
+    expect(msg1.getAttribute("data-thread-state")).toBe("active");
+    expect(msg2.getAttribute("data-thread-pinned")).toBe("true");
+    expect(msg3.getAttribute("data-thread-state")).toBe("active");
+    expect(msg4.getAttribute("data-thread-state")).toBe("dimmed");
+
+    fireEvent.click(msg2);
+    expect(msg2.getAttribute("data-thread-pinned")).toBeNull();
+    expect(msg4.getAttribute("data-thread-state")).toBe("idle");
+
+    // Clicking the reply badge on #2 scrolls smoothly to #1 and highlights the thread.
+    const scrollSpy = vi.fn();
+    msg1.scrollIntoView = scrollSpy;
+    fireEvent.click(getByTestId("chat-reply-jump-2"));
+    expect(scrollSpy).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+    expect(msg1.getAttribute("data-thread-pinned")).toBe("true");
+    expect(msg1.getAttribute("data-thread-state")).toBe("active");
+    expect(msg2.getAttribute("data-thread-state")).toBe("active");
+    expect(msg4.getAttribute("data-thread-state")).toBe("dimmed");
+  });
 });

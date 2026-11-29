@@ -1027,3 +1027,70 @@ describe("SessionRow Remote SSH badge", () => {
     expect(screen.queryByTestId("sidebar-session-ssh-badge")).toBeNull();
   });
 });
+
+describe("SessionRow live chat activity badge", () => {
+  it("renders unread count pill when chat_unread > 0 without backdrop-blur", () => {
+    const ws = workspace("w-chat-unread", [
+      session({ id: "sess-chat-1", title: "backend", chat_unread: 3, chat_active: true }),
+    ]);
+    const { unmount } = render(
+      <Wrap>
+        <Row ws={ws} />
+      </Wrap>,
+    );
+
+    const badge = screen.getByTestId("sidebar-session-chat-badge");
+    expect(badge.textContent).toBe("✦ 3");
+    expect(badge.getAttribute("data-chat-state")).toBe("unread");
+    expect(badge.getAttribute("title")).toBe("3 unread agent chat messages");
+    expect(badge.className).not.toContain("backdrop-blur");
+    unmount();
+
+    const singleWs = workspace("w-chat-one", [session({ id: "sess-chat-one", chat_unread: 1 })]);
+    render(
+      <Wrap>
+        <Row ws={singleWs} />
+      </Wrap>,
+    );
+    expect(screen.getByTestId("sidebar-session-chat-badge").getAttribute("title")).toBe("1 unread agent chat message");
+  });
+
+  it("renders subtle live sparkle badge when chat_active is true and chat_unread is 0", () => {
+    const ws = workspace("w-chat-active", [
+      session({ id: "sess-chat-active", title: "frontend", chat_unread: 0, chat_active: true }),
+    ]);
+    render(
+      <Wrap>
+        <Row ws={ws} />
+      </Wrap>,
+    );
+
+    const badge = screen.getByTestId("sidebar-session-chat-badge");
+    expect(badge.textContent).toBe("✦");
+    expect(badge.getAttribute("data-chat-state")).toBe("active");
+    expect(badge.getAttribute("title")).toBe("Recent agent chat activity");
+    expect(badge.className).not.toContain("backdrop-blur");
+  });
+
+  it("renders no chat badge when neither unread nor active and coexists cleanly with SshHostBadge", () => {
+    const idleWs = workspace("w-chat-none", [session({ id: "sess-chat-none", chat_unread: 0, chat_active: false })]);
+    const { unmount } = render(
+      <Wrap>
+        <Row ws={idleWs} />
+      </Wrap>,
+    );
+    expect(screen.queryByTestId("sidebar-session-chat-badge")).toBeNull();
+    unmount();
+
+    const sshAndChatWs = workspace("w-ssh-chat", [
+      session({ id: "sess-ssh-chat", ssh_host: "gpu-box", chat_unread: 2 }),
+    ]);
+    render(
+      <Wrap>
+        <Row ws={sshAndChatWs} />
+      </Wrap>,
+    );
+    expect(screen.getByTestId("sidebar-session-ssh-badge").textContent).toBe("ssh:gpu-box");
+    expect(screen.getByTestId("sidebar-session-chat-badge").textContent).toBe("✦ 2");
+  });
+});

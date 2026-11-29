@@ -94,6 +94,44 @@ pub fn chat_log_signature(path: &Path) -> Option<ChatLogSignature> {
     })
 }
 
+/// Lightweight per-session chat activity summary surfaced as sidebar badges in
+/// the TUI and web `/api/sessions` response.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionChatBadge {
+    pub unread: usize,
+    pub recently_active: bool,
+    pub latest_seq: u64,
+}
+
+/// Default rolling window (seconds) during which a session involved in chat
+/// traffic (as sender or recipient) is marked `recently_active`.
+pub const DEFAULT_CHAT_ACTIVE_WINDOW_SECS: i64 = 300; // 5 minutes
+
+/// Combined `stat()`-only metadata signature for both `chat.jsonl` and
+/// `chat_cursors.json`, allowing idle pollers to skip opening or parsing chat
+/// storage completely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatActivitySignature {
+    pub log: Option<ChatLogSignature>,
+    pub cursors: Option<ChatLogSignature>,
+}
+
+/// Capture `stat()`-only metadata signatures for `chat.jsonl` and
+/// `chat_cursors.json` in `profile` (zero file opens, zero JSON parsing).
+///
+/// Returns `None` only if the profile directory path cannot be resolved.
+pub fn chat_activity_signature(profile: &str) -> Option<ChatActivitySignature> {
+    let dir = get_profile_dir_path(profile).ok()?;
+    Some(chat_activity_signature_in_dir(&dir))
+}
+
+fn chat_activity_signature_in_dir(dir: &Path) -> ChatActivitySignature {
+    ChatActivitySignature {
+        log: chat_log_signature(&chat_log_path_in(dir)),
+        cursors: chat_log_signature(&chat_cursors_path_in(dir)),
+    }
+}
+
 /// Semantic kind of a [`ChatMessage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1803,6 +1841,264 @@ fn compute_unread_counts(
     }
 
     unreads
+}
+
+/// Compute compact per-session chat activity badges (`unread`,
+/// `recently_active`, and `latest_seq`) for `instances` in `profile`.
+///
+/// Fast-path: returns an empty map immediately without opening or parsing any
+/// JSON when `instances` is empty or `chat.jsonl` does not exist or is empty.
+///
+/// Otherwise reads `chat_cursors.json` and `chat.jsonl` once and runs a single
+/// reverse scan stopping as soon as BOTH `msg.seq <= min_cursor` AND
+/// `msg.ts < cutoff`. Only entries with `unread > 0 || recently_active` are
+/// inserted into the returned map.
+pub fn compute_session_chat_badges(
+    profile: &str,
+    instances: &[Instance],
+    recent_window_secs: i64,
+) -> Result<HashMap<String, SessionChatBadge>> {
+    if instances.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let dir = get_profile_dir_path(profile)?;
+    compute_session_chat_badges_in_dir(&dir, instances, Utc::now(), recent_window_secs)
+}
+
+fn compute_session_chat_badges_in_dir(
+    dir: &Path,
+    instances: &[Instance],
+    now: DateTime<Utc>,
+    recent_window_secs: i64,
+) -> Result<HashMap<String, SessionChatBadge>> {
+    if instances.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let log_path = chat_log_path_in(dir);
+    let meta = match fs::metadata(&log_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => {
+            return Err(annotate_storage_permission_error(
+                anyhow::Error::new(e).context(format!("reading {}", log_path.display())),
+                &log_path,
+            ))
+        }
+    };
+    if meta.len() == 0 {
+        return Ok(HashMap::new());
+    }
+
+    let messages = read_messages_from_dir(dir)?;
+    if messages.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let cursors = read_cursors_from_dir(dir)?;
+    Ok(compute_session_chat_badges_from_data(
+        instances,
+        &messages,
+        &cursors,
+        now,
+        recent_window_secs,
+    ))
+}
+
+fn compute_session_chat_badges_from_data(
+    instances: &[Instance],
+    messages: &[ChatMessage],
+    cursors: &HashMap<String, u64>,
+    now: DateTime<Utc>,
+    recent_window_secs: i64,
+) -> HashMap<String, SessionChatBadge> {
+    if instances.is_empty() || messages.is_empty() {
+        return HashMap::new();
+    }
+
+    struct TrackedSession<'a> {
+        id: &'a str,
+        group_lower: Option<String>,
+        cursor: u64,
+        is_live: bool,
+    }
+
+    let mut tracked: Vec<TrackedSession<'_>> = Vec::with_capacity(instances.len());
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(instances.len());
+    let mut min_cursor = u64::MAX;
+
+    for inst in instances {
+        let bucket = inst.effective_bucket();
+        if bucket == SessionBucket::Trashed {
+            continue;
+        }
+        if id_to_idx.contains_key(inst.id.as_str()) {
+            continue;
+        }
+        let cursor = cursors.get(&inst.id).copied().unwrap_or(0);
+        let group_lower =
+            (!inst.group_path.is_empty()).then(|| inst.group_path.to_ascii_lowercase());
+        let idx = tracked.len();
+        id_to_idx.insert(inst.id.as_str(), idx);
+        min_cursor = min_cursor.min(cursor);
+        tracked.push(TrackedSession {
+            id: inst.id.as_str(),
+            group_lower,
+            cursor,
+            is_live: bucket == SessionBucket::Active,
+        });
+    }
+
+    if tracked.is_empty() {
+        return HashMap::new();
+    }
+
+    let track_recent = recent_window_secs > 0;
+    let cutoff = now - chrono::Duration::seconds(recent_window_secs.max(0));
+
+    let n = tracked.len();
+    let mut unreads = vec![0usize; n];
+    let mut recently_active = vec![false; n];
+    let mut latest_seq = vec![0u64; n];
+
+    let mut global_bc_seqs: Vec<u64> = Vec::new();
+    let mut global_bc_latest_seq: u64 = 0;
+    let mut global_bc_recent = false;
+    let mut self_global_bc = vec![0usize; n];
+
+    let mut group_bc_seqs: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut group_bc_activity: HashMap<String, (u64, bool)> = HashMap::new();
+    let mut self_group_bc = vec![0usize; n];
+
+    for m in messages.iter().rev() {
+        let is_recent = track_recent && m.ts >= cutoff;
+        if m.seq <= min_cursor && !is_recent {
+            break;
+        }
+
+        // Sender activity tracking (for both direct messages and broadcasts).
+        if let Some(&sender_idx) = id_to_idx.get(m.from_id.as_str()) {
+            if m.seq > latest_seq[sender_idx] {
+                latest_seq[sender_idx] = m.seq;
+            }
+            if is_recent {
+                recently_active[sender_idx] = true;
+            }
+        }
+
+        match m.to_id.as_deref() {
+            Some(to) => {
+                if let Some(&idx) = id_to_idx.get(to) {
+                    if m.seq > latest_seq[idx] {
+                        latest_seq[idx] = m.seq;
+                    }
+                    if is_recent {
+                        recently_active[idx] = true;
+                    }
+                    if m.from_id != to && m.seq > tracked[idx].cursor {
+                        unreads[idx] += 1;
+                    }
+                }
+            }
+            None => match m.to_group.as_deref().filter(|g| !g.is_empty()) {
+                Some(group) => {
+                    let g_lower = group.to_ascii_lowercase();
+                    if m.seq > min_cursor {
+                        if let Some(&sender_idx) = id_to_idx.get(m.from_id.as_str()) {
+                            if tracked[sender_idx].is_live
+                                && m.seq > tracked[sender_idx].cursor
+                                && tracked[sender_idx].group_lower.as_deref()
+                                    == Some(g_lower.as_str())
+                            {
+                                self_group_bc[sender_idx] += 1;
+                            }
+                        }
+                        group_bc_seqs
+                            .entry(g_lower.clone())
+                            .or_default()
+                            .push(m.seq);
+                    }
+                    let entry = group_bc_activity.entry(g_lower).or_insert((0, false));
+                    if m.seq > entry.0 {
+                        entry.0 = m.seq;
+                    }
+                    if is_recent {
+                        entry.1 = true;
+                    }
+                }
+                None => {
+                    if m.seq > min_cursor {
+                        if let Some(&sender_idx) = id_to_idx.get(m.from_id.as_str()) {
+                            if tracked[sender_idx].is_live && m.seq > tracked[sender_idx].cursor {
+                                self_global_bc[sender_idx] += 1;
+                            }
+                        }
+                        global_bc_seqs.push(m.seq);
+                    }
+                    if m.seq > global_bc_latest_seq {
+                        global_bc_latest_seq = m.seq;
+                    }
+                    if is_recent {
+                        global_bc_recent = true;
+                    }
+                }
+            },
+        }
+    }
+
+    global_bc_seqs.reverse();
+    if global_bc_seqs.windows(2).any(|w| w[0] > w[1]) {
+        global_bc_seqs.sort_unstable();
+    }
+    for seqs in group_bc_seqs.values_mut() {
+        seqs.reverse();
+        if seqs.windows(2).any(|w| w[0] > w[1]) {
+            seqs.sort_unstable();
+        }
+    }
+
+    let mut badges = HashMap::new();
+    for (idx, session) in tracked.iter().enumerate() {
+        if session.is_live {
+            if !global_bc_seqs.is_empty() {
+                let after =
+                    global_bc_seqs.len() - global_bc_seqs.partition_point(|&s| s <= session.cursor);
+                unreads[idx] += after.saturating_sub(self_global_bc[idx]);
+            }
+            if global_bc_latest_seq > latest_seq[idx] {
+                latest_seq[idx] = global_bc_latest_seq;
+            }
+            if global_bc_recent {
+                recently_active[idx] = true;
+            }
+
+            if let Some(ref g_lower) = session.group_lower {
+                if let Some(seqs) = group_bc_seqs.get(g_lower) {
+                    let after = seqs.len() - seqs.partition_point(|&s| s <= session.cursor);
+                    unreads[idx] += after.saturating_sub(self_group_bc[idx]);
+                }
+                if let Some(&(g_latest, g_recent)) = group_bc_activity.get(g_lower) {
+                    if g_latest > latest_seq[idx] {
+                        latest_seq[idx] = g_latest;
+                    }
+                    if g_recent {
+                        recently_active[idx] = true;
+                    }
+                }
+            }
+        }
+
+        if unreads[idx] > 0 || recently_active[idx] {
+            badges.insert(
+                session.id.to_string(),
+                SessionChatBadge {
+                    unread: unreads[idx],
+                    recently_active: recently_active[idx],
+                    latest_seq: latest_seq[idx],
+                },
+            );
+        }
+    }
+
+    badges
 }
 
 /// Like [`list_peers`], optionally overriding the caller's identity via
@@ -3923,5 +4219,355 @@ mod tests {
             .collect();
 
         assert_eq!(fast, oracle);
+    }
+
+    #[test]
+    fn compute_session_chat_badges_returns_empty_on_missing_or_empty_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let instances = vec![
+            make_instance("p1", "backend", "claude", "/repo/be"),
+            make_instance("p2", "frontend", "codex", "/repo/fe"),
+        ];
+
+        // Missing chat.jsonl -> empty map without error.
+        let missing = compute_session_chat_badges_in_dir(
+            dir,
+            &instances,
+            Utc::now(),
+            DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+        )
+        .unwrap();
+        assert!(missing.is_empty());
+
+        // Empty (0-byte) chat.jsonl -> empty map without error.
+        fs::write(chat_log_path_in(dir), "").unwrap();
+        let empty = compute_session_chat_badges_in_dir(
+            dir,
+            &instances,
+            Utc::now(),
+            DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Empty instances -> empty map even with a log file present.
+        let no_insts = compute_session_chat_badges_in_dir(
+            dir,
+            &[],
+            Utc::now(),
+            DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+        )
+        .unwrap();
+        assert!(no_insts.is_empty());
+    }
+
+    #[test]
+    fn compute_session_chat_badges_counts_direct_group_and_global_messages() {
+        let now = Utc::now();
+        let recent = now - chrono::Duration::seconds(30);
+
+        let mk =
+            |seq: u64, ts: DateTime<Utc>, from: &str, to: Option<&str>, group: Option<&str>| {
+                ChatMessage {
+                    seq,
+                    ts,
+                    from_id: from.into(),
+                    from_title: from.into(),
+                    from_tool: "claude".into(),
+                    to_id: to.map(str::to_string),
+                    to_group: group.map(str::to_string),
+                    to_title: to.unwrap_or("@all").into(),
+                    reply_to: None,
+                    kind: if to.is_none() {
+                        ChatKind::Broadcast
+                    } else {
+                        ChatKind::Message
+                    },
+                    body: format!("m{seq}"),
+                    delivered: true,
+                }
+            };
+
+        let mut p1 = make_instance("p1", "api-1", "claude", "/repo/a");
+        p1.group_path = "api".into();
+        let mut p2 = make_instance("p2", "api-2", "codex", "/repo/b");
+        p2.group_path = "API".into();
+        let mut p3 = make_instance("p3", "web-1", "claude", "/repo/c");
+        p3.group_path = "web".into();
+        let p4 = make_instance("p4", "idle", "claude", "/repo/d");
+        let mut archived = make_instance("arch", "old-api", "claude", "/repo/e");
+        archived.group_path = "api".into();
+        archived.archive();
+        let mut trashed = make_instance("trash", "gone", "claude", "/repo/f");
+        trashed.group_path = "api".into();
+        trashed.trash();
+
+        let instances = vec![p1, p2, p3, p4, archived, trashed];
+
+        // 1. Direct + group broadcast (no global broadcast yet so p3/p4 stay compactly absent).
+        let msgs_direct_and_group = vec![
+            mk(1, recent, "p1", Some("p2"), None),       // direct p1 -> p2
+            mk(2, recent, "human", None, Some("api")),   // group broadcast to api (p1 & p2)
+            mk(3, recent, "p1", Some("p1"), None),       // self-send ignored for unread
+            mk(4, recent, "human", Some("trash"), None), // trashed ignored
+        ];
+        let badges = compute_session_chat_badges_from_data(
+            &instances,
+            &msgs_direct_and_group,
+            &HashMap::new(),
+            now,
+            DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+        );
+        assert_eq!(
+            badges.get("p1"),
+            Some(&SessionChatBadge {
+                unread: 1, // #2 group broadcast (not #1/#3 self-sent)
+                recently_active: true,
+                latest_seq: 3,
+            })
+        );
+        assert_eq!(
+            badges.get("p2"),
+            Some(&SessionChatBadge {
+                unread: 2, // #1 direct + #2 group broadcast
+                recently_active: true,
+                latest_seq: 2,
+            })
+        );
+        // Unrelated live peers, archived peer (not live for group broadcast), and trashed peer omitted.
+        assert!(!badges.contains_key("p3"));
+        assert!(!badges.contains_key("p4"));
+        assert!(!badges.contains_key("arch"));
+        assert!(!badges.contains_key("trash"));
+
+        // 2. Global broadcast lights up all live peers (excluding sender for unread), not archived/trashed.
+        let mut msgs_with_global = msgs_direct_and_group;
+        msgs_with_global.push(mk(5, recent, "p3", None, None)); // global @all by p3
+        let mut cursors = HashMap::new();
+        cursors.insert("p2".to_string(), 2); // p2 already read #1 and #2
+
+        let badges_global = compute_session_chat_badges_from_data(
+            &instances,
+            &msgs_with_global,
+            &cursors,
+            now,
+            DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+        );
+        assert_eq!(
+            badges_global.get("p1"),
+            Some(&SessionChatBadge {
+                unread: 2, // #2 + #5
+                recently_active: true,
+                latest_seq: 5,
+            })
+        );
+        assert_eq!(
+            badges_global.get("p2"),
+            Some(&SessionChatBadge {
+                unread: 1, // only #5 (cursor = 2)
+                recently_active: true,
+                latest_seq: 5,
+            })
+        );
+        assert_eq!(
+            badges_global.get("p3"),
+            Some(&SessionChatBadge {
+                unread: 0, // sent #5 itself
+                recently_active: true,
+                latest_seq: 5,
+            })
+        );
+        assert_eq!(
+            badges_global.get("p4"),
+            Some(&SessionChatBadge {
+                unread: 1, // #5 global broadcast
+                recently_active: true,
+                latest_seq: 5,
+            })
+        );
+        assert!(!badges_global.contains_key("arch"));
+        assert!(!badges_global.contains_key("trash"));
+    }
+
+    #[test]
+    fn compute_session_chat_badges_marks_stale_messages_inactive_and_keeps_recent_read_active() {
+        let now = Utc::now();
+        let stale = now - chrono::Duration::seconds(DEFAULT_CHAT_ACTIVE_WINDOW_SECS + 60);
+        let recent = now - chrono::Duration::seconds(10);
+
+        let mk = |seq: u64, ts: DateTime<Utc>, from: &str, to: &str| ChatMessage {
+            seq,
+            ts,
+            from_id: from.into(),
+            from_title: from.into(),
+            from_tool: "claude".into(),
+            to_id: Some(to.into()),
+            to_group: None,
+            to_title: to.into(),
+            reply_to: None,
+            kind: ChatKind::Message,
+            body: format!("m{seq}"),
+            delivered: true,
+        };
+
+        let instances = vec![
+            make_instance("p1", "p1", "claude", "/repo/1"),
+            make_instance("p2", "p2", "claude", "/repo/2"),
+            make_instance("p3", "p3", "claude", "/repo/3"),
+            make_instance("p4", "p4", "claude", "/repo/4"),
+        ];
+
+        let messages = vec![
+            // Stale message p1 -> p2: p2 hasn't read it (unread=1, recently_active=false),
+            // p1 is sender with 0 unread and stale -> omitted from compact map.
+            mk(1, stale, "p1", "p2"),
+            // Stale message p3 -> p4: p4 HAS read it -> both p3 and p4 omitted.
+            mk(2, stale, "p3", "p4"),
+        ];
+        let mut cursors = HashMap::new();
+        cursors.insert("p4".to_string(), 2);
+
+        let badges = compute_session_chat_badges_from_data(
+            &instances,
+            &messages,
+            &cursors,
+            now,
+            DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+        );
+        assert!(!badges.contains_key("p1"));
+        assert_eq!(
+            badges.get("p2"),
+            Some(&SessionChatBadge {
+                unread: 1,
+                recently_active: false,
+                latest_seq: 1,
+            })
+        );
+        assert!(!badges.contains_key("p3"));
+        assert!(!badges.contains_key("p4"));
+
+        // Recent message already read by every peer (seq <= min_cursor) MUST still
+        // mark both sender and recipient `recently_active = true`.
+        let recent_msgs = vec![mk(1, stale, "p1", "p2"), mk(2, recent, "p3", "p4")];
+        let all_read: HashMap<String, u64> = ["p1", "p2", "p3", "p4"]
+            .into_iter()
+            .map(|id| (id.to_string(), 2))
+            .collect();
+        let badges_recent_read = compute_session_chat_badges_from_data(
+            &instances,
+            &recent_msgs,
+            &all_read,
+            now,
+            DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+        );
+        assert!(!badges_recent_read.contains_key("p1"));
+        assert!(!badges_recent_read.contains_key("p2"));
+        assert_eq!(
+            badges_recent_read.get("p3"),
+            Some(&SessionChatBadge {
+                unread: 0,
+                recently_active: true,
+                latest_seq: 2,
+            })
+        );
+        assert_eq!(
+            badges_recent_read.get("p4"),
+            Some(&SessionChatBadge {
+                unread: 0,
+                recently_active: true,
+                latest_seq: 2,
+            })
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn chat_activity_signature_changes_on_append_and_cursor_update() {
+        let _app = isolate_app_dir();
+        let profile = "chat-sig-test";
+        let dir = get_profile_dir(profile).unwrap();
+
+        let p1 = make_instance("sig-p1", "backend", "claude", "/repo/be");
+        let p2 = make_instance("sig-p2", "frontend", "codex", "/repo/fe");
+        let instances = vec![p1, p2];
+
+        // Before any files exist: signature is valid with both entries None, badges empty.
+        let sig0 = chat_activity_signature(profile).expect("profile dir should resolve");
+        assert!(sig0.log.is_none());
+        assert!(sig0.cursors.is_none());
+        assert!(
+            compute_session_chat_badges(profile, &instances, DEFAULT_CHAT_ACTIVE_WINDOW_SECS)
+                .unwrap()
+                .is_empty()
+        );
+
+        // First append changes `log` signature while `cursors` remains None.
+        let m1 = append_message_in_dir(
+            &dir,
+            "sig-p1",
+            "backend",
+            "claude",
+            Some("sig-p2".into()),
+            None,
+            "frontend".into(),
+            None,
+            ChatKind::Message,
+            "hello".into(),
+            true,
+        )
+        .unwrap();
+        let sig1 = chat_activity_signature(profile).unwrap();
+        assert_ne!(sig0, sig1);
+        assert!(sig1.log.is_some());
+        assert!(sig1.cursors.is_none());
+
+        let badges1 =
+            compute_session_chat_badges(profile, &instances, DEFAULT_CHAT_ACTIVE_WINDOW_SECS)
+                .unwrap();
+        assert_eq!(badges1.get("sig-p2").map(|b| b.unread), Some(1));
+        assert_eq!(badges1.get("sig-p1").map(|b| b.recently_active), Some(true));
+
+        // Second append changes `log` signature again.
+        let m2 = append_message_in_dir(
+            &dir,
+            "sig-p1",
+            "backend",
+            "claude",
+            Some("sig-p2".into()),
+            None,
+            "frontend".into(),
+            None,
+            ChatKind::Message,
+            "follow up".into(),
+            true,
+        )
+        .unwrap();
+        let sig2 = chat_activity_signature(profile).unwrap();
+        assert_ne!(sig1, sig2);
+        assert_ne!(sig1.log, sig2.log);
+
+        // Cursor update changes `cursors` signature while leaving `log` signature unchanged.
+        mark_read(profile, "sig-p2", m1.seq).unwrap();
+        let sig3 = chat_activity_signature(profile).unwrap();
+        assert_ne!(sig2, sig3);
+        assert_eq!(sig2.log, sig3.log);
+        assert!(sig3.cursors.is_some());
+
+        // Subsequent cursor update changes `cursors` signature again (atomic_write swaps inode).
+        mark_read(profile, "sig-p2", m2.seq).unwrap();
+        let sig4 = chat_activity_signature(profile).unwrap();
+        assert_ne!(sig3, sig4);
+        assert_eq!(sig3.log, sig4.log);
+        assert_ne!(sig3.cursors, sig4.cursors);
+
+        let badges_after_read =
+            compute_session_chat_badges(profile, &instances, DEFAULT_CHAT_ACTIVE_WINDOW_SECS)
+                .unwrap();
+        assert_eq!(badges_after_read.get("sig-p2").map(|b| b.unread), Some(0));
+        assert_eq!(
+            badges_after_read.get("sig-p2").map(|b| b.recently_active),
+            Some(true)
+        );
     }
 }

@@ -556,6 +556,38 @@ function SshHostBadge({ host, remoteTmux }: { host: string; remoteTmux?: boolean
   );
 }
 
+/** Crisp, lightweight pill indicating unread or recent agent chat activity on
+ *  a sidebar row. Strictly avoids `backdrop-blur` so repeated rows stay fast. */
+function ChatActivityBadge({ unread, active }: { unread: number; active: boolean }) {
+  if (unread <= 0 && !active) return null;
+  if (unread > 0) {
+    const title = `${unread} unread agent chat message${unread === 1 ? "" : "s"}`;
+    return (
+      <span
+        data-testid="sidebar-session-chat-badge"
+        data-chat-state="unread"
+        title={title}
+        aria-label={title}
+        className="inline-flex shrink-0 items-center rounded-full border border-accent-500/50 bg-accent-500/16 px-1.5 py-px text-[10px] font-mono font-semibold leading-tight tabular-nums text-accent-500 shadow-[0_0_8px_color-mix(in_srgb,var(--color-accent-500)_32%,transparent)]"
+      >
+        ✦ {unread}
+      </span>
+    );
+  }
+  const title = "Recent agent chat activity";
+  return (
+    <span
+      data-testid="sidebar-session-chat-badge"
+      data-chat-state="active"
+      title={title}
+      aria-label={title}
+      className="inline-flex shrink-0 items-center rounded-full border border-accent-500/30 bg-accent-500/10 px-1 py-px text-[10px] font-mono leading-tight text-accent-500"
+    >
+      ✦
+    </span>
+  );
+}
+
 /** Compact duration formatting used by the wakeup chip: `45s`, `3m`,
  *  `1h 7m`. Drops sub-minute resolution above one minute since the chip
  *  is read at a glance. */
@@ -1078,6 +1110,8 @@ export const SessionRow = memo(function SessionRow({
   const sshSession = workspace.sessions.find((s) => !!s.ssh_host?.trim());
   const sshHost = sshSession?.ssh_host?.trim() || null;
   const sshRemoteTmux = sshSession?.ssh_remote_tmux === true;
+  const chatUnread = workspace.sessions.reduce((sum, s) => sum + (s.chat_unread ?? 0), 0);
+  const chatActive = workspace.sessions.some((s) => s.chat_active === true);
   // Repo path used to prefill a "New Session" launched from this row, matching
   // the per-project "+" button (handleCreateSession keys off this same path).
   const newSessionRepoPath = firstSession?.main_repo_path || firstSession?.project_path || null;
@@ -1658,6 +1692,7 @@ export const SessionRow = memo(function SessionRow({
               {!compact && (
                 <>
                   {sshHost && <SshHostBadge host={sshHost} remoteTmux={sshRemoteTmux} />}
+                  {(chatUnread > 0 || chatActive) && <ChatActivityBadge unread={chatUnread} active={chatActive} />}
                   {rowTag && (
                     <span
                       data-testid="sidebar-session-row-tag"

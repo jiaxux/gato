@@ -35,6 +35,32 @@ function statusDotClass(status: string): string {
   }
 }
 
+function toolDotClass(tool: string | undefined): string {
+  switch (tool?.toLowerCase()) {
+    case "claude":
+    case "claude-code":
+      return "bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.55)]";
+    case "codex":
+      return "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.55)]";
+    case "gemini":
+    case "antigravity":
+      return "bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.55)]";
+    case "opencode":
+      return "bg-violet-400 shadow-[0_0_6px_rgba(167,139,250,0.55)]";
+    case "cursor":
+    case "aider":
+      return "bg-rose-400 shadow-[0_0_6px_rgba(251,113,133,0.55)]";
+    default:
+      return "bg-accent-500 shadow-[0_0_6px_rgba(20,184,166,0.45)]";
+  }
+}
+
+const QUICK_STARTERS = [
+  { id: "learn", label: "Learn", prefix: "ask this chat to learn " },
+  { id: "review", label: "Review", prefix: "ask this chat to review " },
+  { id: "sync", label: "Sync", prefix: "sync with this chat on " },
+] as const;
+
 export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props) {
   const [peers, setPeers] = useState<ChatPeerSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -134,6 +160,24 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
     inputRef.current?.focus();
   };
 
+  const handleApplyStarter = (prefix: string) => {
+    if (sending) return;
+    setDraft(prefix);
+    setSubmitError(null);
+    const el = inputRef.current;
+    if (el) {
+      el.focus();
+      const end = prefix.length;
+      window.requestAnimationFrame(() => {
+        const current = inputRef.current;
+        if (current) {
+          current.focus();
+          current.setSelectionRange(end, end);
+        }
+      });
+    }
+  };
+
   const handleFlip = () => {
     if (!selectedPeer || sending) return;
     setFlipped((prev) => !prev);
@@ -182,6 +226,26 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
       event.preventDefault();
       if (!sending) onClose();
       return;
+    }
+    if (!sending && event.altKey && !event.ctrlKey && !event.metaKey) {
+      let digit: number | null = null;
+      if (event.key >= "1" && event.key <= "9") {
+        digit = Number(event.key);
+      } else if (/^Digit[1-9]$/.test(event.code)) {
+        digit = Number(event.code.slice(5));
+      }
+      if (digit !== null) {
+        const peer = otherPeers[digit - 1];
+        if (peer) {
+          event.preventDefault();
+          handleSelectPeer(peer.id);
+          const button = peerButtonRefs.current.get(peer.id);
+          if (button && typeof button.scrollIntoView === "function") {
+            button.scrollIntoView({ block: "nearest" });
+          }
+        }
+        return;
+      }
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -241,30 +305,44 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
 
         {/* Direction header + 1-click Flip */}
         <div className="liquid-glass-divider liquid-glass-subsurface flex items-center gap-2 border-b px-4 py-2">
-          <p
+          <div
             data-testid="ask-agent-direction"
-            className="min-w-0 flex-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-text-secondary"
+            className="min-w-0 flex-1 flex flex-wrap items-center gap-1.5 text-xs text-text-secondary"
           >
-            <span className="text-text-dim">Tell</span>
             <span
               data-testid="ask-agent-source"
-              className="liquid-glass-field inline-flex max-w-[140px] items-center gap-1 rounded-lg px-2 py-0.5 font-medium text-text-primary border border-surface-700/45"
+              className="liquid-glass-field inline-flex max-w-[148px] items-center gap-1.5 rounded-full border border-surface-700/50 px-2.5 py-0.5 font-medium text-text-primary"
               title={source ? `${source.title} (${source.tool})` : undefined}
             >
+              <span
+                data-testid="ask-agent-source-dot"
+                data-tool={source?.tool}
+                className={`h-2 w-2 shrink-0 rounded-full ${toolDotClass(source?.tool)}`}
+                aria-hidden="true"
+              />
               <span className="truncate">{source?.title ?? "…"}</span>
             </span>
-            <span className="text-text-dim" aria-hidden="true">
-              →
+            <span className="sr-only">asks</span>
+            <span
+              className="inline-flex shrink-0 items-center font-mono text-[10px] tracking-tighter text-brand-500 select-none"
+              aria-hidden="true"
+            >
+              ━━▶
             </span>
-            <span className="text-text-dim">ask</span>
             <span
               data-testid="ask-agent-target"
-              className="inline-flex max-w-[140px] items-center gap-1 rounded-lg bg-brand-600/18 px-2 py-0.5 font-medium text-brand-300 border border-brand-500/35"
+              className="inline-flex max-w-[148px] items-center gap-1.5 rounded-full border border-brand-500/40 bg-brand-600/18 px-2.5 py-0.5 font-medium text-brand-500 shadow-[0_0_10px_rgba(245,158,11,0.12)]"
               title={target ? `${target.title} (${target.tool})` : undefined}
             >
+              <span
+                data-testid="ask-agent-target-dot"
+                data-tool={target?.tool}
+                className={`h-2 w-2 shrink-0 rounded-full ${toolDotClass(target?.tool)}`}
+                aria-hidden="true"
+              />
               <span className="truncate">{target?.title ?? "…"}</span>
             </span>
-          </p>
+          </div>
           <button
             type="button"
             onClick={handleFlip}
@@ -288,7 +366,7 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
                 {flipped ? "Session that will ask" : "Peer to ask"}
               </span>
               {!loading && otherPeers.length > 1 && (
-                <span className="font-mono text-[10px] text-text-dim">↑/↓ to switch</span>
+                <span className="font-mono text-[10px] text-text-dim">↑/↓ · Alt+1–9</span>
               )}
             </div>
 
@@ -329,7 +407,7 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
                 data-testid="ask-agent-peer-list"
                 className="liquid-glass-subsurface max-h-44 overflow-y-auto rounded-xl border border-surface-700/40 p-1 space-y-0.5"
               >
-                {otherPeers.map((peer) => {
+                {otherPeers.map((peer, index) => {
                   const isSelected = selectedPeer?.id === peer.id;
                   return (
                     <button
@@ -350,6 +428,19 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
                           : "liquid-glass-item text-text-secondary"
                       }`}
                     >
+                      {index < 9 && (
+                        <kbd
+                          data-testid={`ask-agent-peer-hint-${index + 1}`}
+                          aria-hidden="true"
+                          className={`inline-flex h-4 min-w-[1rem] shrink-0 items-center justify-center rounded border px-1 font-mono text-[10px] leading-none ${
+                            isSelected
+                              ? "border-brand-500/45 bg-brand-500/15 text-brand-500"
+                              : "border-surface-700/50 bg-surface-900/40 text-text-dim"
+                          }`}
+                        >
+                          {index + 1}
+                        </kbd>
+                      )}
                       <span
                         className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass(peer.status)}`}
                         aria-hidden="true"
@@ -370,6 +461,27 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
 
           {/* Prompt input */}
           <div>
+            <div className="mb-1.5 flex flex-wrap items-center gap-1.5" data-testid="ask-agent-starters">
+              {QUICK_STARTERS.map((starter) => {
+                const active = draft.startsWith(starter.prefix);
+                return (
+                  <button
+                    key={starter.id}
+                    type="button"
+                    disabled={sending}
+                    data-testid={`ask-agent-starter-${starter.id}`}
+                    onClick={() => handleApplyStarter(starter.prefix)}
+                    className={`inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 ${
+                      active
+                        ? "border-brand-500/50 bg-brand-500/18 text-brand-500"
+                        : "liquid-glass-item liquid-glass-field border-surface-700/50 text-text-secondary hover:border-brand-500/40 hover:text-text-primary"
+                    }`}
+                  >
+                    {starter.label}
+                  </button>
+                );
+              })}
+            </div>
             <label htmlFor="ask-agent-goal-input" className="sr-only">
               Instruction for agent chat
             </label>

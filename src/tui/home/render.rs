@@ -465,6 +465,354 @@ fn apply_preview_selection_style(cell: &mut ratatui::buffer::Cell, fg: Color, bg
     );
 }
 
+/// Subtle tinted background for `[gato chat ...]` envelope pills in live
+/// terminal previews. Uses a 16% blend from `background` toward `accent` on
+/// RGB themes so it stays legible on both dark and light palettes, falling
+/// back to `session_selection` on 16/256-color palettes.
+fn chat_header_tint_bg(theme: &Theme) -> Color {
+    match (theme.background, theme.accent) {
+        (Color::Rgb(..), Color::Rgb(..)) => lerp_rgb(theme.background, theme.accent, 0.16),
+        _ => theme.session_selection,
+    }
+}
+
+/// Fast zero-allocation pre-check testing whether row `y` within `area`
+/// contains the ASCII bytes `"gato chat"`. Since `'g'` only appears at byte 0
+/// of the needle, a single match index handles overlaps without a prefix table.
+fn row_contains_gato_chat(buf: &Buffer, area: Rect, y: u16) -> bool {
+    const NEEDLE: &[u8] = b"gato chat";
+    let mut matched = 0usize;
+    let x_end = area.right();
+    for x in area.x..x_end {
+        let cell = &buf[(x, y)];
+        if matches!(cell.diff_option, ratatui::buffer::CellDiffOption::Skip) {
+            continue;
+        }
+        for &b in cell.symbol().as_bytes() {
+            if b == NEEDLE[matched] {
+                matched += 1;
+                if matched == NEEDLE.len() {
+                    return true;
+                }
+            } else if b == NEEDLE[0] {
+                matched = 1;
+            } else {
+                matched = 0;
+            }
+        }
+    }
+    false
+}
+
+/// Apply foreground, optional background, and modifiers to the lead buffer
+/// cells covering `[byte_start, byte_end)` in the reconstructed row text.
+/// Continuation cells of multi-width Unicode glyphs are never touched so wide
+/// characters are never corrupted.
+#[allow(clippy::too_many_arguments)]
+fn style_row_byte_range(
+    buf: &mut Buffer,
+    y: u16,
+    cell_spans: &[(usize, usize, u16)],
+    byte_start: usize,
+    byte_end: usize,
+    fg: Color,
+    bg: Option<Color>,
+    add_mod: Modifier,
+) {
+    if byte_start >= byte_end {
+        return;
+    }
+    for &(bs, be, col_x) in cell_spans {
+        if be <= byte_start {
+            continue;
+        }
+        if bs >= byte_end {
+            break;
+        }
+        let cell = &mut buf[(col_x, y)];
+        cell.set_fg(fg);
+        if let Some(bg_col) = bg {
+            cell.set_bg(bg_col);
+        }
+        cell.modifier.remove(
+            Modifier::DIM
+                | Modifier::REVERSED
+                | Modifier::HIDDEN
+                | Modifier::SLOW_BLINK
+                | Modifier::RAPID_BLINK,
+        );
+        cell.modifier.insert(add_mod);
+    }
+}
+
+/// Find the byte span `(start, end)` of the quoted peer title following
+/// `from "` or `talk to "` inside a `[gato chat ...]` header.
+fn find_quoted_peer_span(header: &str) -> Option<(usize, usize)> {
+    let quote_start = header
+        .find("from \"")
+        .map(|i| i + "from ".len())
+        .or_else(|| header.find("talk to \"").map(|i| i + "talk to ".len()))?;
+    let rest = &header[quote_start + 1..];
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((quote_start, quote_start + 1 + i + 1));
+        }
+        i += 1;
+    }
+    let end = header.trim_end().len();
+    (end > quote_start).then_some((quote_start, end))
+}
+
+/// Find the closing `]` of a `[gato chat ...]` envelope header while respecting
+/// double-quoted peer titles. Returns the exclusive byte offset after `]`, or
+/// the trimmed line end if the header wrapped across rows.
+fn find_bracket_header_end(slice: &str) -> usize {
+    let bytes = slice.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 1; // skip leading '['
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_quotes && i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'"' => in_quotes = !in_quotes,
+            b']' if !in_quotes => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    slice.trim_end().len()
+}
+
+/// Highlight `[gato chat #N ...]` / `[gato chat task ...]` envelope headers
+/// and `(Reply by running: gato chat reply ...)` / `(Reply with: gato chat reply ...)`
+/// command spans directly on rendered preview buffer cells.
+///
+/// Purely inspects rendered `Buffer` cells (zero disk/fs/tmux I/O) and works
+/// identically for local tmux, remote SSH, and structured previews.
+pub(super) fn paint_chat_envelope_highlights(buf: &mut Buffer, content_area: Rect, theme: &Theme) {
+    let area = content_area.intersection(buf.area);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let x_end = area.right();
+    let y_end = area.bottom();
+    let tint_bg = chat_header_tint_bg(theme);
+    let seq_color = theme.waiting;
+    let peer_color = theme.accent;
+    let base_fg = theme.text;
+    let title_fg = if has_min_contrast(theme.title, tint_bg, 3.0) {
+        theme.title
+    } else {
+        theme.text
+    };
+    let tool_fg = theme.secondary_text();
+
+    let mut row_text = String::new();
+    // `(byte_start, byte_end, lead_col_x)` for each non-continuation cell.
+    let mut cell_spans: Vec<(usize, usize, u16)> = Vec::new();
+
+    for y in area.y..y_end {
+        // Fast zero-alloc skip for the 99.9% of rows without chat envelopes.
+        if !row_contains_gato_chat(buf, area, y) {
+            continue;
+        }
+
+        row_text.clear();
+        cell_spans.clear();
+        let mut x = area.x;
+        while x < x_end {
+            let cell = &buf[(x, y)];
+            if matches!(cell.diff_option, ratatui::buffer::CellDiffOption::Skip) {
+                x += 1;
+                continue;
+            }
+            let sym = cell.symbol();
+            let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            let col_w = w.min(x_end - x);
+            let bs = row_text.len();
+            row_text.push_str(sym);
+            let be = row_text.len();
+            cell_spans.push((bs, be, x));
+            x = x.saturating_add(col_w);
+        }
+
+        // 1. Highlight `[gato chat #N ...]` and `[gato chat task ...]` headers.
+        let mut search_from = 0usize;
+        while let Some(rel) = row_text[search_from..].find("[gato chat ") {
+            let header_start = search_from + rel;
+            let after_prefix = &row_text[header_start + "[gato chat ".len()..];
+            let is_seq_header = after_prefix
+                .strip_prefix('#')
+                .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit));
+            let is_task_header = after_prefix.starts_with("task ")
+                || after_prefix.starts_with("task —")
+                || after_prefix.starts_with("task -")
+                || after_prefix == "task";
+
+            if !is_seq_header && !is_task_header {
+                search_from = header_start + "[gato chat ".len();
+                continue;
+            }
+
+            let header_len = find_bracket_header_end(&row_text[header_start..]);
+            let header_end = header_start + header_len;
+            let header = &row_text[header_start..header_end];
+
+            // Base pill styling across the whole bracketed header.
+            style_row_byte_range(
+                buf,
+                y,
+                &cell_spans,
+                header_start,
+                header_end,
+                base_fg,
+                Some(tint_bg),
+                Modifier::empty(),
+            );
+
+            // Bold `[gato chat` prefix (and `task` keyword on task headers).
+            let prefix_len = if is_task_header {
+                "[gato chat task".len().min(header.len())
+            } else {
+                "[gato chat".len().min(header.len())
+            };
+            style_row_byte_range(
+                buf,
+                y,
+                &cell_spans,
+                header_start,
+                header_start + prefix_len,
+                title_fg,
+                Some(tint_bg),
+                Modifier::BOLD,
+            );
+
+            // Find quoted peer name `"<peer>"` (after `from "` or `talk to "`).
+            let peer_span = find_quoted_peer_span(header);
+            let seq_limit = peer_span.map_or(header.len(), |(s, _)| s);
+
+            // Highlight `#N` sequence refs (including `reply to #M`) before the
+            // peer title in warm gold + bold.
+            let h_bytes = header.as_bytes();
+            let mut idx = 0usize;
+            while idx < seq_limit {
+                if h_bytes[idx] == b'#' && idx + 1 < seq_limit && h_bytes[idx + 1].is_ascii_digit()
+                {
+                    let mut end = idx + 1;
+                    while end < seq_limit && h_bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    style_row_byte_range(
+                        buf,
+                        y,
+                        &cell_spans,
+                        header_start + idx,
+                        header_start + end,
+                        seq_color,
+                        Some(tint_bg),
+                        Modifier::BOLD,
+                    );
+                    idx = end;
+                } else {
+                    idx += 1;
+                }
+            }
+
+            // Highlight `"<peer>"` in bright accent + bold, and trailing `(<tool>)`.
+            if let Some((ps, pe)) = peer_span {
+                style_row_byte_range(
+                    buf,
+                    y,
+                    &cell_spans,
+                    header_start + ps,
+                    header_start + pe,
+                    peer_color,
+                    Some(tint_bg),
+                    Modifier::BOLD,
+                );
+                if let Some(after_peer) = header.get(pe..) {
+                    if let Some(open_paren) = after_peer.find('(') {
+                        if let Some(close_paren) = after_peer[open_paren..].find(')') {
+                            let ts = header_start + pe + open_paren;
+                            let te = ts + close_paren + 1;
+                            style_row_byte_range(
+                                buf,
+                                y,
+                                &cell_spans,
+                                ts,
+                                te,
+                                tool_fg,
+                                Some(tint_bg),
+                                Modifier::empty(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Highlight `expects reply` cue in warm gold + bold if present.
+            if let Some(exp_idx) = header.find("expects reply") {
+                style_row_byte_range(
+                    buf,
+                    y,
+                    &cell_spans,
+                    header_start + exp_idx,
+                    header_start + exp_idx + "expects reply".len(),
+                    seq_color,
+                    Some(tint_bg),
+                    Modifier::BOLD,
+                );
+            }
+
+            search_from = header_end.max(header_start + 1);
+        }
+
+        // 2. Highlight `(Reply by running: gato chat reply ...)` and
+        // `(Reply with: gato chat reply ...)` command spans.
+        for reply_prefix in ["(Reply by running: ", "(Reply with: "] {
+            let mut search_from = 0usize;
+            while let Some(rel) = row_text[search_from..].find(reply_prefix) {
+                let prefix_end = search_from + rel + reply_prefix.len();
+                let tail = &row_text[prefix_end..];
+                let trimmed = tail.trim_start_matches(' ');
+                let ws = tail.len() - trimmed.len();
+                let cmd_start = prefix_end + ws;
+                if trimmed.starts_with("gato chat reply") {
+                    let stop = trimmed
+                        .find(" — ")
+                        .into_iter()
+                        .chain(trimmed.find(')'))
+                        .min()
+                        .unwrap_or_else(|| trimmed.trim_end().len());
+                    let cmd_end = cmd_start + stop;
+                    style_row_byte_range(
+                        buf,
+                        y,
+                        &cell_spans,
+                        cmd_start,
+                        cmd_end,
+                        theme.accent,
+                        None,
+                        Modifier::BOLD,
+                    );
+                    search_from = cmd_end.max(cmd_start + 1);
+                } else {
+                    search_from = prefix_end;
+                }
+            }
+        }
+    }
+}
+
 /// Number of pane lines to capture for the preview, accounting for the user's
 /// scrollback offset. A small buffer is added so moderate scrolls don't force a
 /// fresh capture on every wheel tick.
@@ -1434,6 +1782,41 @@ fn activity_column_padding(
         Some(list_width as usize - total)
     } else {
         None
+    }
+}
+
+/// Format a session's sidebar chat badge `(text, is_unread)` when it has
+/// unread chat messages (`✦{unread}`) or recent chat activity (`✦`).
+/// Archived/trashed rows stay quiet.
+fn format_chat_badge(
+    badge: Option<&crate::session::chat::SessionChatBadge>,
+    archived_or_trashed: bool,
+) -> Option<(String, bool)> {
+    if archived_or_trashed {
+        return None;
+    }
+    let b = badge?;
+    if b.unread > 0 {
+        Some((format!("✦{}", b.unread), true))
+    } else if b.recently_active {
+        Some(("✦".to_string(), false))
+    } else {
+        None
+    }
+}
+
+/// Style for a sidebar chat badge: bold warm gold for unread counts, subtle
+/// accent for recently active sessions, preserving contrast on selected rows.
+fn chat_badge_style(is_unread: bool, is_selected: bool, theme: &Theme) -> Style {
+    let base = if is_unread {
+        Style::default().fg(theme.waiting).bold()
+    } else {
+        Style::default().fg(theme.accent)
+    };
+    if is_selected {
+        selected_row_style(base, theme)
+    } else {
+        base
     }
 }
 
@@ -3047,7 +3430,39 @@ impl HomeView {
                 // existing container/host badge in Structured view; the
                 // Terminal view keeps its existing badging because
                 // the host terminal still works against the worktree.
-                let used_width: usize = line_spans.iter().map(|s| s.width()).sum();
+                let mut used_width: usize = line_spans.iter().map(|s| s.width()).sum();
+
+                // Crisp single-width-safe live chat indicator (`✦{unread}` or `✦`),
+                // truncated/dropped cleanly on narrow sidebars without evicting
+                // an SSH host badge when `[ssh:<host>]` would otherwise fit.
+                if let Some((badge_str, is_unread)) = format_chat_badge(
+                    self.chat_badges.get(&inst.id),
+                    inst.is_archived() || inst.is_trashed(),
+                ) {
+                    let list_w = list_width as usize;
+                    let ssh_min_reserve = if inst.ssh_host().is_some()
+                        && used_width + 8 + LAST_ACTIVITY_RIGHT_MARGIN <= list_w
+                    {
+                        8 + LAST_ACTIVITY_RIGHT_MARGIN
+                    } else {
+                        0
+                    };
+                    let chat_budget = list_w.saturating_sub(used_width + ssh_min_reserve);
+                    let full_w = 1 + unicode_width::UnicodeWidthStr::width(badge_str.as_str());
+                    let chosen: Option<Cow<'static, str>> = if full_w <= chat_budget {
+                        Some(Cow::Owned(format!(" {badge_str}")))
+                    } else if is_unread && 2 <= chat_budget {
+                        Some(Cow::Borrowed(" ✦"))
+                    } else {
+                        None
+                    };
+                    if let Some(rendered) = chosen {
+                        let w = unicode_width::UnicodeWidthStr::width(rendered.as_ref());
+                        let style = chat_badge_style(is_unread, is_selected, theme);
+                        line_spans.push(Span::styled(rendered, style));
+                        used_width += w;
+                    }
+                }
 
                 let mut is_ssh_badge = false;
                 let badge_text: Option<Cow<'static, str>> =
@@ -3406,7 +3821,30 @@ impl HomeView {
         let status_w = unicode_width::UnicodeWidthStr::width(status_glyph);
         let trailing_status = status_w + 1; // glyph + 1-col right breathing room
         let used_prefix = indent.len() + logo_pad_cols;
-        let max_title_cols = list_w.saturating_sub(used_prefix + trailing_status + 1);
+
+        // Optional live chat indicator (`✦{unread}` or `✦`) rendered flush
+        // before the right-edge status glyph when there is room alongside the
+        // title; coexists cleanly with SSH / branch subtitles on Row 2.
+        let raw_title_w = unicode_width::UnicodeWidthStr::width(raw_title.as_ref());
+        let min_title_keep = raw_title_w.min(4);
+        let card_chat_badge: Option<(Cow<'static, str>, bool, usize)> = format_chat_badge(
+            self.chat_badges.get(&inst.id),
+            archived_or_trashed,
+        )
+        .and_then(|(badge_str, is_unread)| {
+            let full_w = unicode_width::UnicodeWidthStr::width(badge_str.as_str());
+            if used_prefix + min_title_keep + 1 + (full_w + 1) + trailing_status <= list_w {
+                Some((Cow::Owned(badge_str), is_unread, full_w))
+            } else if is_unread && used_prefix + min_title_keep + 1 + 2 + trailing_status <= list_w
+            {
+                Some((Cow::Borrowed("✦"), true, 1))
+            } else {
+                None
+            }
+        });
+        let chat_reserve = card_chat_badge.as_ref().map_or(0, |(_, _, w)| w + 1);
+        let trailing_right = chat_reserve + trailing_status;
+        let max_title_cols = list_w.saturating_sub(used_prefix + trailing_right + 1);
         let display_title = if max_title_cols > 0 {
             truncate_to_width(raw_title.as_ref(), max_title_cols)
         } else {
@@ -3433,7 +3871,21 @@ impl HomeView {
         }
 
         let used_row1 = used_prefix + title_w;
-        if used_row1 + trailing_status <= list_w {
+        if used_row1 + trailing_right <= list_w {
+            let pad_to_right = list_w - used_row1 - trailing_right;
+            if pad_to_right > 0 {
+                row1.push(Span::raw(spaces_cow(pad_to_right)));
+            }
+            if let Some((badge_str, is_unread, _)) = card_chat_badge {
+                row1.push(Span::styled(
+                    badge_str,
+                    chat_badge_style(is_unread, is_selected, theme),
+                ));
+                row1.push(Span::raw(" "));
+            }
+            row1.push(Span::styled(status_glyph, status_style));
+            row1.push(Span::raw(" "));
+        } else if used_row1 + trailing_status <= list_w {
             let pad_to_status = list_w - used_row1 - trailing_status;
             if pad_to_status > 0 {
                 row1.push(Span::raw(spaces_cow(pad_to_status)));
@@ -4821,6 +5273,11 @@ impl HomeView {
                             total_lines: g.total_lines,
                         };
                     }
+                    paint_chat_envelope_highlights(
+                        frame.buffer_mut(),
+                        self.preview_text_view.pane,
+                        theme,
+                    );
                     self.paint_preview_selection(frame, theme);
                     return;
                 }
@@ -5116,6 +5573,11 @@ impl HomeView {
         // visible chat rows with Kanagawa blue + underline so users immediately
         // see what can be clicked to open the docked Kitty split preview.
         self.paint_clickable_media_links(frame, theme);
+
+        // Highlight `[gato chat ...]` envelopes and reply command affordances
+        // directly on rendered cells (works for local tmux, remote SSH, and
+        // tool previews with zero disk/fs/tmux I/O).
+        paint_chat_envelope_highlights(frame.buffer_mut(), self.preview_text_view.pane, theme);
 
         // Selection highlight goes last so it sits on top of whatever
         // the active ViewMode painted into the inner area. The handlers
@@ -7707,5 +8169,314 @@ mod tests {
             !slot_intersects_rect(&inside_popup, Rect::default()),
             "empty popup rect must never drop slots"
         );
+    }
+
+    #[test]
+    fn paint_chat_envelope_highlights_styles_headers_tasks_and_reply_commands() {
+        let theme = crate::tui::styles::load_theme_with_mode("kanagawa-wave", false);
+        let area = Rect::new(0, 0, 120, 6);
+        let mut buf = Buffer::empty(area);
+
+        let header = r#"[gato chat #12 from "aoe-smooth" (antigravity)]"#;
+        let task = r#"[gato chat task — talk to "aoe-smooth"]"#;
+        let reply = r#"(Reply by running: gato chat reply 12 "<your reply>" — sender is waiting)"#;
+        let reply_short = r#"(Reply with: gato chat reply 15 "<your reply>")"#;
+        let ordinary = "cargo test --lib tui::home::render::tests";
+        let unicode_row = "❯ 你好 [gato chat #7 reply to #3 from \"后端\" (claude)]";
+
+        buf.set_string(0, 0, header, Style::default());
+        buf.set_string(0, 1, task, Style::default());
+        buf.set_string(0, 2, reply, Style::default());
+        buf.set_string(0, 3, reply_short, Style::default());
+        buf.set_string(0, 4, ordinary, Style::default());
+        buf.set_string(0, 5, unicode_row, Style::default());
+
+        let expected_tint = chat_header_tint_bg(&theme);
+        paint_chat_envelope_highlights(&mut buf, area, &theme);
+
+        // Row 0: `[gato chat #12 from "aoe-smooth" (antigravity)]`
+        let seq_col = header.find("#12").unwrap() as u16;
+        let peer_col = header.find("\"aoe-smooth\"").unwrap() as u16;
+        assert_eq!(buf[(0, 0)].bg, expected_tint);
+        assert_eq!(buf[(seq_col, 0)].fg, theme.waiting);
+        assert!(buf[(seq_col, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(seq_col, 0)].bg, expected_tint);
+        assert_eq!(buf[(peer_col + 1, 0)].fg, theme.accent);
+        assert!(buf[(peer_col + 1, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(peer_col + 1, 0)].bg, expected_tint);
+        // Trailing cells after closing `]` remain untouched.
+        assert_eq!(buf[(header.len() as u16 + 2, 0)].bg, Color::Reset);
+
+        // Row 1: `[gato chat task — talk to "aoe-smooth"]`
+        let task_peer_col =
+            unicode_width::UnicodeWidthStr::width(&task[..task.find("\"aoe-smooth\"").unwrap()])
+                as u16;
+        assert_eq!(buf[(0, 1)].bg, expected_tint);
+        assert!(buf[(1, 1)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(task_peer_col + 1, 1)].fg, theme.accent);
+        assert!(buf[(task_peer_col + 1, 1)]
+            .modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(buf[(task_peer_col + 1, 1)].bg, expected_tint);
+
+        // Row 2: `(Reply by running: gato chat reply 12 "<your reply>" — sender is waiting)`
+        let cmd_col = reply.find("gato chat reply").unwrap() as u16;
+        let tail_col = unicode_width::UnicodeWidthStr::width(
+            &reply[..reply.find("sender is waiting").unwrap()],
+        ) as u16;
+        assert_eq!(buf[(0, 2)].fg, Color::Reset);
+        assert_eq!(buf[(cmd_col, 2)].fg, theme.accent);
+        assert!(buf[(cmd_col, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(tail_col, 2)].fg, Color::Reset);
+
+        // Row 3: `(Reply with: gato chat reply 15 "<your reply>")`
+        let short_cmd_col = reply_short.find("gato chat reply").unwrap() as u16;
+        let close_paren_col = reply_short.rfind(')').unwrap() as u16;
+        assert_eq!(buf[(short_cmd_col, 3)].fg, theme.accent);
+        assert!(buf[(short_cmd_col, 3)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(close_paren_col, 3)].fg, Color::Reset);
+
+        // Row 4: ordinary terminal line completely untouched.
+        for x in 0..ordinary.len() as u16 {
+            assert_eq!(buf[(x, 4)].fg, Color::Reset);
+            assert_eq!(buf[(x, 4)].bg, Color::Reset);
+            assert!(buf[(x, 4)].modifier.is_empty());
+        }
+
+        // Row 5: wide Unicode glyphs before & inside the header preserve alignment
+        // and never corrupt continuation cells.
+        let prefix_cols =
+            unicode_width::UnicodeWidthStr::width(&unicode_row[..unicode_row.find('[').unwrap()])
+                as u16;
+        let seq7_cols =
+            unicode_width::UnicodeWidthStr::width(&unicode_row[..unicode_row.find("#7").unwrap()])
+                as u16;
+        let seq3_cols =
+            unicode_width::UnicodeWidthStr::width(&unicode_row[..unicode_row.find("#3").unwrap()])
+                as u16;
+        let cjk_peer_cols = unicode_width::UnicodeWidthStr::width(
+            &unicode_row[..unicode_row.find("后端").unwrap()],
+        ) as u16;
+        assert_eq!(buf[(0, 5)].bg, Color::Reset);
+        assert_eq!(buf[(prefix_cols, 5)].bg, expected_tint);
+        assert_eq!(buf[(seq7_cols, 5)].fg, theme.waiting);
+        assert_eq!(buf[(seq3_cols, 5)].fg, theme.waiting);
+        assert_eq!(buf[(cjk_peer_cols, 5)].symbol(), "后");
+        assert_eq!(buf[(cjk_peer_cols, 5)].fg, theme.accent);
+        assert_eq!(buf[(cjk_peer_cols, 5)].bg, expected_tint);
+        // Continuation cell of wide CJK char `后` must not be modified or overwritten.
+        assert_eq!(buf[(cjk_peer_cols + 1, 5)].fg, Color::Reset);
+        assert_eq!(buf[(cjk_peer_cols + 1, 5)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn paint_chat_envelope_highlights_clamps_out_of_bounds_content_area() {
+        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 2));
+        buf.set_string(0, 0, "[gato chat #9 from \"你好世界\"]", Style::default());
+        // Pass a content_area larger than buf.area — must never panic.
+        paint_chat_envelope_highlights(&mut buf, Rect::new(0, 0, 80, 10), &theme);
+        assert_eq!(buf[(0, 0)].bg, chat_header_tint_bg(&theme));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sidebar_rows_render_chat_badges_without_breaking_narrow_widths_or_ssh() {
+        use crate::session::chat::SessionChatBadge;
+        use crate::session::{Instance, SshInfo, Storage};
+        use crate::tmux::AvailableTools;
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let _storage = Storage::new_unwatched("test").unwrap();
+        let mut view = HomeView::new(
+            Some("test".to_string()),
+            AvailableTools::with_tools(&["claude"]),
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+
+        let mut unread_inst = Instance::new("frontend", "/tmp/frontend");
+        unread_inst.tool = "claude".to_string();
+        let mut active_inst = Instance::new("backend", "/tmp/backend");
+        active_inst.tool = "codex".to_string();
+        let mut ssh_inst = Instance::new("gpu-dev", "~/app");
+        ssh_inst.tool = "antigravity".to_string();
+        ssh_inst.ssh_info = Some(SshInfo {
+            host: "gpu-box".to_string(),
+            user: None,
+            port: None,
+            extra_ssh_args: None,
+            remote_tmux: true,
+        });
+
+        let unread_id = unread_inst.id.clone();
+        let active_id = active_inst.id.clone();
+        let ssh_id = ssh_inst.id.clone();
+
+        view.instances.insert(unread_id.clone(), unread_inst);
+        view.instances.insert(active_id.clone(), active_inst);
+        view.instances.insert(ssh_id.clone(), ssh_inst);
+
+        view.chat_badges.insert(
+            unread_id.clone(),
+            SessionChatBadge {
+                unread: 2,
+                recently_active: true,
+                latest_seq: 12,
+            },
+        );
+        view.chat_badges.insert(
+            active_id.clone(),
+            SessionChatBadge {
+                unread: 0,
+                recently_active: true,
+                latest_seq: 11,
+            },
+        );
+        view.chat_badges.insert(
+            ssh_id.clone(),
+            SessionChatBadge {
+                unread: 2,
+                recently_active: true,
+                latest_seq: 14,
+            },
+        );
+
+        let theme = crate::tui::styles::load_theme_with_mode("kanagawa-wave", false);
+        let now_ms = now_epoch_ms();
+        let now_utc = Utc::now();
+
+        let unread_item = Item::Session {
+            id: unread_id,
+            depth: 0,
+        };
+        let active_item = Item::Session {
+            id: active_id,
+            depth: 0,
+        };
+        let ssh_item = Item::Session {
+            id: ssh_id,
+            depth: 0,
+        };
+
+        let line_text =
+            |line: &Line<'_>| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
+
+        // 1. Compact 1-line rows: unread shows `✦2`, recently active shows `✦`.
+        let compact_unread = view.render_item_line(&unread_item, false, false, &theme, 44);
+        assert!(
+            line_text(&compact_unread).contains("✦2"),
+            "compact unread row should show ✦2: {:?}",
+            line_text(&compact_unread)
+        );
+        assert!(compact_unread.width() <= 44);
+
+        let compact_active = view.render_item_line(&active_item, false, false, &theme, 44);
+        let active_txt = line_text(&compact_active);
+        assert!(
+            active_txt.contains(" ✦"),
+            "compact active row should show ✦: {active_txt:?}"
+        );
+        assert!(
+            !active_txt.contains("✦0"),
+            "compact active row must not show zero count: {active_txt:?}"
+        );
+        assert!(compact_active.width() <= 44);
+
+        // 2. Compact SSH row: `✦2` and `[ssh:gpu-box]` coexist cleanly without overflow.
+        let compact_ssh = view.render_item_line(&ssh_item, false, false, &theme, 46);
+        let ssh_txt = line_text(&compact_ssh);
+        assert!(
+            ssh_txt.contains("✦2"),
+            "compact SSH row missing ✦2: {ssh_txt:?}"
+        );
+        assert!(
+            ssh_txt.contains("[ssh:gpu-box]"),
+            "compact SSH row missing [ssh:gpu-box]: {ssh_txt:?}"
+        );
+        assert!(compact_ssh.width() <= 46);
+
+        // Narrow compact SSH row still preserves `[ssh:...]` without overflowing.
+        let compact_ssh_narrow = view.render_item_line(&ssh_item, false, false, &theme, 24);
+        let ssh_narrow_txt = line_text(&compact_ssh_narrow);
+        assert!(
+            ssh_narrow_txt.contains("[ssh:"),
+            "narrow compact SSH row must keep [ssh:...]: {ssh_narrow_txt:?}"
+        );
+        assert!(compact_ssh_narrow.width() <= 24);
+
+        // 3. Spacious 2-line cards: Row 1 shows `✦2` / `✦`, exact width, Row 2 preserves SSH.
+        let (card_unread_r1, card_unread_r2) = view.render_card_lines(
+            &unread_item,
+            false,
+            false,
+            &theme,
+            32,
+            now_ms,
+            now_utc,
+            false,
+            true,
+        );
+        assert!(card_unread_r2.is_some());
+        let card_unread_txt = line_text(&card_unread_r1);
+        assert!(
+            card_unread_txt.contains("✦2"),
+            "spacious unread card should show ✦2: {card_unread_txt:?}"
+        );
+        assert_eq!(card_unread_r1.width(), 32);
+
+        let (card_active_r1, _) = view.render_card_lines(
+            &active_item,
+            false,
+            false,
+            &theme,
+            32,
+            now_ms,
+            now_utc,
+            false,
+            true,
+        );
+        let card_active_txt = line_text(&card_active_r1);
+        assert!(
+            card_active_txt.contains(" ✦ "),
+            "spacious active card should show ✦: {card_active_txt:?}"
+        );
+        assert!(!card_active_txt.contains("✦0"));
+        assert_eq!(card_active_r1.width(), 32);
+
+        let (card_ssh_r1, card_ssh_r2) = view.render_card_lines(
+            &ssh_item, false, false, &theme, 32, now_ms, now_utc, false, true,
+        );
+        assert!(line_text(&card_ssh_r1).contains("✦2"));
+        assert_eq!(card_ssh_r1.width(), 32);
+        let ssh_r2_txt = line_text(card_ssh_r2.as_ref().unwrap());
+        assert!(
+            ssh_r2_txt.contains("ssh:gpu-box"),
+            "spacious SSH card Row 2 must keep ssh:gpu-box: {ssh_r2_txt:?}"
+        );
+
+        // Ultra-narrow spacious card must never exceed `list_width`.
+        for narrow_w in [8u16, 12, 16] {
+            let (r1, r2) = view.render_card_lines(
+                &unread_item,
+                false,
+                false,
+                &theme,
+                narrow_w,
+                now_ms,
+                now_utc,
+                false,
+                true,
+            );
+            assert!(
+                r1.width() <= narrow_w as usize,
+                "card row 1 overflowed narrow width {narrow_w}: width={}",
+                r1.width()
+            );
+            assert!(
+                r2.as_ref().unwrap().width() <= narrow_w as usize,
+                "card row 2 overflowed narrow width {narrow_w}"
+            );
+        }
     }
 }

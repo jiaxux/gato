@@ -46,6 +46,30 @@ pub enum AskAgentAction {
 const PLACEHOLDER: &str = "e.g. ask this chat to learn how xxx works";
 const EMPTY_PEERS_HINT: &str = "No other sessions in this profile yet (Ctrl+Y for chat log).";
 
+struct StarterChip {
+    key_label: &'static str,
+    title: &'static str,
+    prefix: &'static str,
+}
+
+const STARTER_CHIPS: [StarterChip; 3] = [
+    StarterChip {
+        key_label: "F1",
+        title: "Learn",
+        prefix: "ask this chat to learn ",
+    },
+    StarterChip {
+        key_label: "F2",
+        title: "Review",
+        prefix: "ask this chat to review ",
+    },
+    StarterChip {
+        key_label: "F3",
+        title: "Sync",
+        prefix: "sync with this chat on ",
+    },
+];
+
 pub struct AskAgentDialog {
     profile: String,
     anchor: AskAgentPeer,
@@ -60,11 +84,14 @@ pub struct AskAgentDialog {
     sending: bool,
     error: Option<String>,
     hovered_peer: Option<usize>,
+    hovered_chip: Option<usize>,
     dialog_area: Rect,
     direction_area: Rect,
     list_area: Rect,
     /// `(screen_row, peer_index)` pairs captured during the last `render`.
     peer_row_hits: Vec<(u16, usize)>,
+    /// `(chip_rect, chip_index)` pairs captured during the last `render`.
+    starter_chip_hits: Vec<(Rect, usize)>,
 }
 
 impl AskAgentDialog {
@@ -92,10 +119,12 @@ impl AskAgentDialog {
             sending: false,
             error: None,
             hovered_peer: None,
+            hovered_chip: None,
             dialog_area: Rect::default(),
             direction_area: Rect::default(),
             list_area: Rect::default(),
             peer_row_hits: Vec::new(),
+            starter_chip_hits: Vec::new(),
         }
     }
 
@@ -179,6 +208,35 @@ impl AskAgentDialog {
         }
     }
 
+    fn select_peer_by_index(&mut self, index: usize) {
+        if self.sending || index >= self.peers.len() {
+            return;
+        }
+        if index != self.selected_peer {
+            self.selected_peer = index;
+            self.error = None;
+            self.ensure_selected_visible();
+        }
+    }
+
+    fn apply_starter_chip(&mut self, chip_idx: usize) {
+        if self.sending || self.peers.is_empty() {
+            return;
+        }
+        let Some(chip) = STARTER_CHIPS.get(chip_idx) else {
+            return;
+        };
+        let current = self.prompt_input.value();
+        let remainder = STARTER_CHIPS
+            .iter()
+            .find_map(|existing| current.strip_prefix(existing.prefix))
+            .unwrap_or(current.trim_start());
+        let next = format!("{}{}", chip.prefix, remainder);
+        // `Input::new` places the cursor at the end so the user types the topic immediately.
+        self.prompt_input = Input::new(next);
+        self.error = None;
+    }
+
     pub fn scroll_wheel(&mut self, down: bool) {
         self.move_peer(if down { 1 } else { -1 });
     }
@@ -193,7 +251,7 @@ impl AskAgentDialog {
 
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
         let pos = Position::from((col, row));
-        let next = if self.list_area.contains(pos) {
+        let next_peer = if self.list_area.contains(pos) {
             self.peer_row_hits
                 .iter()
                 .find(|(r, _)| *r == row)
@@ -201,10 +259,16 @@ impl AskAgentDialog {
         } else {
             None
         };
-        if self.hovered_peer == next {
+        let next_chip = self
+            .starter_chip_hits
+            .iter()
+            .find(|(rect, _)| rect.contains(pos))
+            .map(|(_, idx)| *idx);
+        if self.hovered_peer == next_peer && self.hovered_chip == next_chip {
             return false;
         }
-        self.hovered_peer = next;
+        self.hovered_peer = next_peer;
+        self.hovered_chip = next_chip;
         true
     }
 
@@ -219,6 +283,14 @@ impl AskAgentDialog {
         if self.direction_area.contains(pos) && !self.peers.is_empty() {
             self.flipped = !self.flipped;
             self.error = None;
+            return AskAgentAction::Continue;
+        }
+        if let Some(&(_, chip_idx)) = self
+            .starter_chip_hits
+            .iter()
+            .find(|(rect, _)| rect.contains(pos))
+        {
+            self.apply_starter_chip(chip_idx);
             return AskAgentAction::Continue;
         }
         if self.list_area.contains(pos) {
@@ -241,8 +313,29 @@ impl AskAgentDialog {
             return AskAgentAction::OpenChatLog;
         }
 
+        // Alt+1..Alt+9 instant peer quick-pick without disturbing prompt input.
+        if alt && !ctrl {
+            if let KeyCode::Char(c @ '1'..='9') = key.code {
+                let target_idx = (c as usize) - ('1' as usize);
+                self.select_peer_by_index(target_idx);
+                return AskAgentAction::Continue;
+            }
+        }
+
         match key.code {
             KeyCode::Esc => AskAgentAction::Close,
+            KeyCode::F(1) => {
+                self.apply_starter_chip(0);
+                AskAgentAction::Continue
+            }
+            KeyCode::F(2) => {
+                self.apply_starter_chip(1);
+                AskAgentAction::Continue
+            }
+            KeyCode::F(3) => {
+                self.apply_starter_chip(2);
+                AskAgentAction::Continue
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 if !self.sending && !self.peers.is_empty() {
                     self.flipped = !self.flipped;
@@ -331,6 +424,7 @@ impl AskAgentDialog {
             self.direction_area = Rect::default();
             self.list_area = Rect::default();
             self.peer_row_hits.clear();
+            self.starter_chip_hits.clear();
             return;
         }
 
@@ -350,6 +444,7 @@ impl AskAgentDialog {
         let dialog_area = super::centered_rect(area, width, height);
         self.dialog_area = dialog_area;
         self.peer_row_hits.clear();
+        self.starter_chip_hits.clear();
 
         // Subtle backdrop dim behind the floating card.
         {
@@ -400,16 +495,20 @@ impl AskAgentDialog {
         }
 
         let spacious = inner.height >= 14;
+        let show_chips = inner.height >= 10;
         let h_margin = if inner.width >= 56 { 2 } else { 1 };
         let composer_height: u16 = if inner.height >= 16 { 5 } else { 3 };
 
-        let mut constraints = Vec::with_capacity(8);
+        let mut constraints = Vec::with_capacity(9);
         if spacious {
             constraints.push(Constraint::Length(1)); // top breathing room
         }
-        constraints.push(Constraint::Length(1)); // From → To badge bar
+        constraints.push(Constraint::Length(1)); // Colored directional flow pill bar
         constraints.push(Constraint::Length(1)); // dotted section divider + label
         constraints.push(Constraint::Min(3)); // bordered peer picker box
+        if show_chips {
+            constraints.push(Constraint::Length(1)); // quick starter chips row
+        }
         constraints.push(Constraint::Length(composer_height)); // composer box
         if has_feedback {
             constraints.push(Constraint::Length(1)); // inline sending / error line
@@ -430,6 +529,13 @@ impl AskAgentDialog {
         idx += 1;
         let peer_box_area = chunks[idx];
         idx += 1;
+        let chips_area = if show_chips {
+            let rect = chunks[idx];
+            idx += 1;
+            Some(rect)
+        } else {
+            None
+        };
         let input_box_area = chunks[idx];
         idx += 1;
         let feedback_area = if has_feedback {
@@ -443,59 +549,152 @@ impl AskAgentDialog {
 
         self.direction_area = direction_area;
 
-        // 1. Sleek Kanagawa `From → To` direction badge row
+        // 1. Colored directional flow pill: `[<source> · <tool>] ━━▶ [<target> · <tool>]   [Tab] flip`
         if let Some((source, target)) = self.resolved_pair() {
-            let flip_key = " Tab ";
+            let flip_key = "[Tab]";
             let flip_label = " flip";
             let flip_width = flip_key.width() + flip_label.width();
+            let arrow = " ━━▶ ";
             let avail = direction_area.width as usize;
-            let fixed_overhead = "Tell ".width() + " → ask ".width() + flip_width + 2;
-            let name_budget = avail.saturating_sub(fixed_overhead);
-            let half = (name_budget / 2).max(6);
-            let src_title = truncate_cols(&source.title, half);
-            let dst_title = truncate_cols(
-                &target.title,
-                name_budget.saturating_sub(src_title.width()).max(6),
-            );
-            let left_width =
-                "Tell ".width() + src_title.width() + " → ask ".width() + dst_title.width();
-            let pad = avail.saturating_sub(left_width + flip_width).max(1);
 
-            let dir_line = Line::from(vec![
-                Span::styled("Tell ", Style::default().fg(theme.dimmed).bg(card_bg)),
+            // Bracket overhead: `[` + `]` for both pills (4 cols), arrow (5), gap (1), flip (10).
+            let show_flip = avail >= 32;
+            let reserved_flip = if show_flip { flip_width + 1 } else { 0 };
+            let content_budget = avail.saturating_sub(4 + arrow.width() + reserved_flip);
+
+            let src_tool_full = source.tool.as_str();
+            let dst_tool_full = target.tool.as_str();
+            let tool_cols = |t: &str| if t.is_empty() { 0 } else { 3 + t.width() };
+
+            // Prefer showing full titles + full tool names; if tight, compact long tool names
+            // (e.g. `antigravity` -> `agy`) before ever truncating session titles.
+            let full_tools_need = tool_cols(src_tool_full) + tool_cols(dst_tool_full);
+            let titles_need = source.title.width() + target.title.width();
+
+            let (src_tool_str, dst_tool_str) = if titles_need + full_tools_need <= content_budget {
+                (src_tool_full.to_string(), dst_tool_full.to_string())
+            } else {
+                let src_short = compact_tool_name(src_tool_full);
+                let dst_short = compact_tool_name(dst_tool_full);
+                let short_tools_need = tool_cols(src_short) + tool_cols(dst_short);
+                if titles_need + short_tools_need <= content_budget
+                    || content_budget.saturating_sub(short_tools_need) >= 16
+                {
+                    (src_short.to_string(), dst_short.to_string())
+                } else {
+                    (String::new(), String::new())
+                }
+            };
+
+            let used_tools = tool_cols(&src_tool_str) + tool_cols(&dst_tool_str);
+            let title_budget = content_budget.saturating_sub(used_tools).max(4);
+            let (src_budget, dst_budget) =
+                split_pair_budget(source.title.width(), target.title.width(), title_budget);
+            let src_title = truncate_cols(&source.title, src_budget.max(2));
+            let dst_title = truncate_cols(&target.title, dst_budget.max(2));
+
+            let src_bg = theme.pill_bg();
+            let dst_bg = theme.session_selection;
+            let src_tool_fg = tool_color(&source.tool, theme);
+            let dst_tool_fg = tool_color(&target.tool, theme);
+
+            let mut spans = vec![
+                Span::styled("[", Style::default().fg(theme.dimmed).bg(src_bg)),
                 Span::styled(
                     src_title,
-                    Style::default().fg(theme.accent).bg(theme.pill_bg()).bold(),
+                    Style::default().fg(theme.accent).bg(src_bg).bold(),
                 ),
-                Span::styled(" → ask ", Style::default().fg(theme.dimmed).bg(card_bg)),
-                Span::styled(
-                    dst_title,
-                    Style::default().fg(theme.title).bg(theme.pill_bg()).bold(),
-                ),
-                Span::styled(" ".repeat(pad), Style::default().bg(card_bg)),
-                Span::styled(
+            ];
+            if !src_tool_str.is_empty() {
+                spans.push(Span::styled(
+                    " · ",
+                    Style::default().fg(theme.dimmed).bg(src_bg),
+                ));
+                spans.push(Span::styled(
+                    src_tool_str,
+                    Style::default().fg(src_tool_fg).bg(src_bg),
+                ));
+            }
+            spans.push(Span::styled(
+                "]",
+                Style::default().fg(theme.dimmed).bg(src_bg),
+            ));
+
+            spans.push(Span::styled(
+                arrow,
+                Style::default().fg(theme.waiting).bg(card_bg).bold(),
+            ));
+
+            spans.push(Span::styled(
+                "[",
+                Style::default().fg(theme.dimmed).bg(dst_bg),
+            ));
+            spans.push(Span::styled(
+                dst_title,
+                Style::default().fg(theme.title).bg(dst_bg).bold(),
+            ));
+            if !dst_tool_str.is_empty() {
+                spans.push(Span::styled(
+                    " · ",
+                    Style::default().fg(theme.dimmed).bg(dst_bg),
+                ));
+                spans.push(Span::styled(
+                    dst_tool_str,
+                    Style::default().fg(dst_tool_fg).bg(dst_bg),
+                ));
+            }
+            spans.push(Span::styled(
+                "]",
+                Style::default().fg(theme.dimmed).bg(dst_bg),
+            ));
+
+            if show_flip {
+                let left_width: usize = spans.iter().map(|s| s.content.width()).sum();
+                let pad = avail.saturating_sub(left_width + flip_width).max(1);
+                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(card_bg)));
+                spans.push(Span::styled(
                     flip_key,
                     Style::default()
                         .fg(theme.help_key)
                         .bg(theme.keycap_bg())
                         .bold(),
-                ),
-                Span::styled(flip_label, Style::default().fg(theme.dimmed).bg(card_bg)),
-            ]);
+                ));
+                spans.push(Span::styled(
+                    flip_label,
+                    Style::default().fg(theme.dimmed).bg(card_bg),
+                ));
+            }
             frame.render_widget(
-                Paragraph::new(dir_line).style(Style::default().bg(card_bg)),
+                Paragraph::new(Line::from(spans)).style(Style::default().bg(card_bg)),
                 direction_area,
             );
         } else {
-            let solo = Line::from(vec![
-                Span::styled("Session ", Style::default().fg(theme.dimmed).bg(card_bg)),
+            let src_bg = theme.pill_bg();
+            let mut solo_spans = vec![
+                Span::styled("[", Style::default().fg(theme.dimmed).bg(src_bg)),
                 Span::styled(
                     self.anchor.title.as_str(),
-                    Style::default().fg(theme.accent).bg(theme.pill_bg()).bold(),
+                    Style::default().fg(theme.accent).bg(src_bg).bold(),
                 ),
-            ]);
+            ];
+            if !self.anchor.tool.is_empty() {
+                solo_spans.push(Span::styled(
+                    " · ",
+                    Style::default().fg(theme.dimmed).bg(src_bg),
+                ));
+                solo_spans.push(Span::styled(
+                    self.anchor.tool.as_str(),
+                    Style::default()
+                        .fg(tool_color(&self.anchor.tool, theme))
+                        .bg(src_bg),
+                ));
+            }
+            solo_spans.push(Span::styled(
+                "]",
+                Style::default().fg(theme.dimmed).bg(src_bg),
+            ));
             frame.render_widget(
-                Paragraph::new(solo).style(Style::default().bg(card_bg)),
+                Paragraph::new(Line::from(solo_spans)).style(Style::default().bg(card_bg)),
                 direction_area,
             );
         }
@@ -552,7 +751,7 @@ impl AskAgentDialog {
             divider_area,
         );
 
-        // 3. Peer picker box with crisp `▎` selection rail & `session_selection` fill
+        // 3. Peer picker box with crisp `▎` selection rail, `1`..`9` quick-pick markers & `session_selection` fill
         frame.render_widget(peer_block, peer_box_area);
         if list_area.width > 0 && list_area.height > 0 {
             if self.peers.is_empty() {
@@ -605,22 +804,32 @@ impl AskAgentDialog {
                     } else {
                         "  "
                     };
+                    // Subtle `1`..`9` index marker for `Alt+1`..`Alt+9` quick-pick on the first 9 rows.
+                    let idx_marker = if peer_idx < 9 {
+                        format!("{} ", peer_idx + 1)
+                    } else {
+                        "  ".to_string()
+                    };
                     let dot = "● ";
                     let title_budget = avail_w
-                        .saturating_sub(prefix.width() + dot.width() + meta.width() + 1)
+                        .saturating_sub(
+                            prefix.width() + idx_marker.width() + dot.width() + meta.width() + 1,
+                        )
                         .max(6);
                     let title_text = truncate_cols(&peer.title, title_budget);
                     let dot_color = status_color(&peer.status, &peer.state, theme);
 
-                    let (rail_style, title_style, meta_style) = if is_selected {
+                    let (rail_style, idx_style, title_style, meta_style) = if is_selected {
                         (
                             Style::default().fg(theme.accent).bg(row_bg).bold(),
+                            Style::default().fg(theme.help_key).bg(row_bg).bold(),
                             Style::default().fg(theme.title).bg(row_bg).bold(),
                             Style::default().fg(theme.secondary_text()).bg(row_bg),
                         )
                     } else if is_hovered {
                         (
                             Style::default().fg(theme.dimmed).bg(row_bg),
+                            Style::default().fg(theme.secondary_text()).bg(row_bg),
                             Style::default().fg(theme.title).bg(row_bg).bold(),
                             Style::default().fg(theme.dimmed).bg(row_bg),
                         )
@@ -632,6 +841,7 @@ impl AskAgentDialog {
                         };
                         (
                             Style::default().fg(theme.dimmed).bg(row_bg),
+                            Style::default().fg(theme.dimmed).bg(row_bg),
                             Style::default().fg(title_fg).bg(row_bg),
                             Style::default().fg(theme.dimmed).bg(row_bg),
                         )
@@ -639,6 +849,7 @@ impl AskAgentDialog {
 
                     let mut spans = vec![
                         Span::styled(prefix, rail_style),
+                        Span::styled(idx_marker, idx_style),
                         Span::styled(dot, Style::default().fg(dot_color).bg(row_bg)),
                         Span::styled(title_text, title_style),
                         Span::styled(meta, meta_style),
@@ -656,8 +867,87 @@ impl AskAgentDialog {
             }
         }
 
-        // 4. Distinct focused Kanagawa composer box (`Message / goal`)
+        // 4. Sleek 1-click / `F1`–`F3` quick starter chips row (`[F1 Learn] [F2 Review] [F3 Sync]`)
         let can_type = !self.peers.is_empty() && !self.sending;
+        if let Some(rect) = chips_area {
+            let prompt_val = self.prompt_input.value();
+            let mut chip_spans = Vec::with_capacity(16);
+            let mut cursor_x = rect.x;
+            if rect.width >= 48 {
+                let lead = "Quick: ";
+                chip_spans.push(Span::styled(
+                    lead,
+                    Style::default().fg(theme.dimmed).bg(card_bg),
+                ));
+                cursor_x = cursor_x.saturating_add(lead.width() as u16);
+            }
+            for (chip_idx, chip) in STARTER_CHIPS.iter().enumerate() {
+                if chip_idx > 0 {
+                    chip_spans.push(Span::styled(" ", Style::default().bg(card_bg)));
+                    cursor_x = cursor_x.saturating_add(1);
+                }
+                let chip_width = (1 + chip.key_label.width() + 1 + chip.title.width() + 1) as u16;
+                if cursor_x.saturating_add(chip_width) > rect.right() {
+                    break;
+                }
+                let is_active = can_type && prompt_val.starts_with(chip.prefix);
+                let is_hovered = can_type && self.hovered_chip == Some(chip_idx) && !is_active;
+                let (chip_bg, key_fg, lbl_style) = if !can_type {
+                    (
+                        card_bg,
+                        theme.dimmed,
+                        Style::default().fg(theme.dimmed).bg(card_bg),
+                    )
+                } else if is_active {
+                    (
+                        theme.session_selection,
+                        theme.help_key,
+                        Style::default()
+                            .fg(theme.title)
+                            .bg(theme.session_selection)
+                            .bold(),
+                    )
+                } else if is_hovered {
+                    (
+                        theme.selection,
+                        theme.help_key,
+                        Style::default().fg(theme.title).bg(theme.selection),
+                    )
+                } else {
+                    (
+                        theme.pill_bg(),
+                        theme.help_key,
+                        Style::default()
+                            .fg(theme.secondary_text())
+                            .bg(theme.pill_bg()),
+                    )
+                };
+                chip_spans.push(Span::styled(
+                    "[",
+                    Style::default().fg(theme.dimmed).bg(chip_bg),
+                ));
+                chip_spans.push(Span::styled(
+                    chip.key_label,
+                    Style::default().fg(key_fg).bg(chip_bg).bold(),
+                ));
+                chip_spans.push(Span::styled(" ", Style::default().bg(chip_bg)));
+                chip_spans.push(Span::styled(chip.title, lbl_style));
+                chip_spans.push(Span::styled(
+                    "]",
+                    Style::default().fg(theme.dimmed).bg(chip_bg),
+                ));
+
+                self.starter_chip_hits
+                    .push((Rect::new(cursor_x, rect.y, chip_width, 1), chip_idx));
+                cursor_x = cursor_x.saturating_add(chip_width);
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(chip_spans)).style(Style::default().bg(card_bg)),
+                rect,
+            );
+        }
+
+        // 5. Distinct focused Kanagawa composer box (`Message / goal`)
         let input_border_color = if self.error.is_some() {
             theme.error
         } else if can_type {
@@ -722,9 +1012,14 @@ impl AskAgentDialog {
                 ghost,
                 theme,
             );
+            // Overlay live `@peer` and `#N` highlights directly onto rendered cells
+            // without disturbing `tui_input` cursor positioning or horizontal scrolling.
+            if !self.prompt_input.value().is_empty() {
+                paint_prompt_token_highlights(frame.buffer_mut(), field_rect, 2, theme);
+            }
         }
 
-        // 5. Optional inline sending / error feedback line
+        // 6. Optional inline sending / error feedback line
         if let Some(rect) = feedback_area {
             if self.sending {
                 let target_msg = self
@@ -745,26 +1040,56 @@ impl AskAgentDialog {
             }
         }
 
-        // 6. Kanagawa keycap footer hints
+        // 7. Kanagawa keycap footer hints
         let cap_style = Style::default()
             .fg(theme.help_key)
             .bg(theme.keycap_bg())
             .bold();
         let lbl_style = Style::default().fg(theme.dimmed).bg(card_bg);
-        let footer_line = Line::from(vec![
-            Span::styled(" ↑↓ ", cap_style),
-            Span::styled(" peer  ", lbl_style),
-            Span::styled(" Tab ", cap_style),
-            Span::styled(" flip  ", lbl_style),
-            Span::styled(" Enter ", cap_style),
-            Span::styled(" send  ", lbl_style),
-            Span::styled(" Ctrl+Y ", cap_style),
-            Span::styled(" log  ", lbl_style),
-            Span::styled(" Esc ", cap_style),
-            Span::styled(" cancel", lbl_style),
-        ]);
+        let footer_spans = if footer_area.width >= 76 {
+            vec![
+                Span::styled(" ↑↓ ", cap_style),
+                Span::styled(" peer  ", lbl_style),
+                Span::styled(" Alt+1-9 ", cap_style),
+                Span::styled(" pick  ", lbl_style),
+                Span::styled(" Tab ", cap_style),
+                Span::styled(" flip  ", lbl_style),
+                Span::styled(" Enter ", cap_style),
+                Span::styled(" send  ", lbl_style),
+                Span::styled(" Ctrl+Y ", cap_style),
+                Span::styled(" log  ", lbl_style),
+                Span::styled(" Esc ", cap_style),
+                Span::styled(" cancel", lbl_style),
+            ]
+        } else if footer_area.width >= 64 {
+            vec![
+                Span::styled(" ↑↓ ", cap_style),
+                Span::styled(" peer  ", lbl_style),
+                Span::styled(" Tab ", cap_style),
+                Span::styled(" flip  ", lbl_style),
+                Span::styled(" Enter ", cap_style),
+                Span::styled(" send  ", lbl_style),
+                Span::styled(" Ctrl+Y ", cap_style),
+                Span::styled(" log  ", lbl_style),
+                Span::styled(" Esc ", cap_style),
+                Span::styled(" cancel", lbl_style),
+            ]
+        } else {
+            vec![
+                Span::styled(" ↑↓ ", cap_style),
+                Span::styled("peer ", lbl_style),
+                Span::styled(" Tab ", cap_style),
+                Span::styled("flip ", lbl_style),
+                Span::styled(" Enter ", cap_style),
+                Span::styled("send ", lbl_style),
+                Span::styled(" ^Y ", cap_style),
+                Span::styled("log ", lbl_style),
+                Span::styled(" Esc ", cap_style),
+                Span::styled("cancel", lbl_style),
+            ]
+        };
         frame.render_widget(
-            Paragraph::new(footer_line)
+            Paragraph::new(Line::from(footer_spans))
                 .alignment(Alignment::Center)
                 .style(Style::default().bg(card_bg)),
             footer_area,
@@ -777,6 +1102,144 @@ fn state_rank(state: &str) -> u8 {
         "live" => 0,
         "archived" => 1,
         _ => 2,
+    }
+}
+
+fn compact_tool_name(tool: &str) -> &str {
+    match tool.to_ascii_lowercase().as_str() {
+        "antigravity" => "agy",
+        "opencode" => "ocode",
+        "copilot" => "cop",
+        _ => tool,
+    }
+}
+
+fn tool_color(tool: &str, theme: &Theme) -> Color {
+    match tool.to_ascii_lowercase().as_str() {
+        "claude" => theme.waiting,
+        "codex" | "openai" => theme.running,
+        "antigravity" | "gemini" => theme.terminal_active,
+        "opencode" => theme.branch,
+        "cursor" => theme.sandbox,
+        "copilot" => theme.title,
+        _ => theme.accent,
+    }
+}
+
+fn split_pair_budget(a_need: usize, b_need: usize, total: usize) -> (usize, usize) {
+    if a_need + b_need <= total {
+        return (a_need, b_need);
+    }
+    let half = total / 2;
+    if a_need < half {
+        (a_need, total.saturating_sub(a_need))
+    } else if b_need < total - half {
+        (total.saturating_sub(b_need), b_need)
+    } else {
+        (half, total.saturating_sub(half))
+    }
+}
+
+/// Overlay crisp live highlighting for `@peer` mentions and `#N` message refs
+/// onto the already-rendered prompt input row, leaving the inverse cursor cell
+/// (`bg == theme.accent`) and `tui_input` cursor positioning completely intact.
+fn paint_prompt_token_highlights(
+    buf: &mut Buffer,
+    field_rect: Rect,
+    prefix_cols: u16,
+    theme: &Theme,
+) {
+    if field_rect.height == 0 || field_rect.width <= prefix_cols {
+        return;
+    }
+    let y = field_rect.y;
+    let start_x = field_rect.x.saturating_add(prefix_cols);
+    let end_x = field_rect.right();
+    let cols = usize::from(end_x.saturating_sub(start_x));
+    if cols == 0 {
+        return;
+    }
+
+    let mut ascii: Vec<Option<u8>> = Vec::with_capacity(cols);
+    for offset in 0..cols {
+        let sym = buf[(start_x + offset as u16, y)].symbol();
+        let bytes = sym.as_bytes();
+        if bytes.len() == 1 && bytes[0].is_ascii() {
+            ascii.push(Some(bytes[0]));
+        } else {
+            ascii.push(None);
+        }
+    }
+
+    let mut i = 0usize;
+    while i < cols {
+        match ascii[i] {
+            Some(b'@') => {
+                let boundary = i == 0
+                    || ascii[i - 1].is_none_or(|prev| {
+                        !(prev.is_ascii_alphanumeric()
+                            || matches!(prev, b'_' | b'.' | b'-' | b'/' | b'+'))
+                    });
+                if boundary
+                    && i + 1 < cols
+                    && ascii[i + 1].is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    let mut end = i + 2;
+                    while end < cols
+                        && ascii[end].is_some_and(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')
+                        })
+                    {
+                        end += 1;
+                    }
+                    while end > i + 1 && ascii[end - 1] == Some(b'.') {
+                        end -= 1;
+                    }
+                    if end > i + 1 {
+                        for idx in i..end {
+                            let cell = &mut buf[(start_x + idx as u16, y)];
+                            if cell.bg != theme.accent {
+                                cell.set_style(
+                                    cell.style().fg(theme.sandbox).add_modifier(Modifier::BOLD),
+                                );
+                            }
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            Some(b'#') => {
+                let boundary = i == 0
+                    || ascii[i - 1].is_none_or(|prev| {
+                        !(prev.is_ascii_alphanumeric()
+                            || matches!(prev, b'_' | b'/' | b'.' | b'-' | b'&' | b':'))
+                    });
+                if boundary {
+                    let mut end = i + 1;
+                    while end < cols && ascii[end].is_some_and(|c| c.is_ascii_digit()) {
+                        end += 1;
+                    }
+                    let digits = end - (i + 1);
+                    let trailing_ok = end == cols
+                        || ascii[end].is_none_or(|c| !(c.is_ascii_alphanumeric() || c == b'_'));
+                    if (1..=6).contains(&digits) && trailing_ok {
+                        for idx in i..end {
+                            let cell = &mut buf[(start_x + idx as u16, y)];
+                            if cell.bg != theme.accent {
+                                cell.set_style(
+                                    cell.style().fg(theme.waiting).add_modifier(Modifier::BOLD),
+                                );
+                            }
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
 }
 
@@ -842,14 +1305,21 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
-    fn render_dialog(dialog: &mut AskAgentDialog) -> String {
-        let backend = TestBackend::new(90, 28);
+    fn alt_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+
+    fn render_dialog_buffer(dialog: &mut AskAgentDialog, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        let theme = Theme::default();
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
         terminal
             .draw(|f| dialog.render(f, f.area(), &theme))
             .unwrap();
-        let buf = terminal.backend().buffer().clone();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_to_string(buf: &Buffer) -> String {
         let mut out = String::new();
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
@@ -858,6 +1328,10 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    fn render_dialog(dialog: &mut AskAgentDialog) -> String {
+        buffer_to_string(&render_dialog_buffer(dialog, 90, 28))
     }
 
     #[test]
@@ -951,7 +1425,11 @@ mod tests {
 
         let rendered = render_dialog(&mut dialog);
         assert!(
-            rendered.contains("Tell rss-attention → ask aoe-test"),
+            rendered.contains("[rss-attention · antigravity] ━━▶ [aoe-test · antigravity]")
+                || (rendered.contains("rss-attention")
+                    && rendered.contains("━━▶")
+                    && rendered.contains("aoe-test")
+                    && rendered.contains("[Tab] flip")),
             "{rendered}"
         );
 
@@ -1183,5 +1661,197 @@ mod tests {
             dialog.handle_click(rect.right(), rect.y + 2),
             AskAgentAction::Close
         );
+    }
+
+    #[test]
+    fn flow_pill_renders_colored_tool_pills_and_flip_hint() {
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let anchor = peer("a1", "backend", "claude", "running", "live");
+        let peers = vec![peer("b1", "frontend", "codex", "idle", "live")];
+        let mut dialog = AskAgentDialog::new("main".into(), anchor, peers);
+
+        let buf = render_dialog_buffer(&mut dialog, 110, 30);
+        let dir_y = dialog.direction_area.y;
+        let dir_row: String = (dialog.direction_area.x..dialog.direction_area.right())
+            .map(|x| buf[(x, dir_y)].symbol())
+            .collect();
+
+        assert!(
+            dir_row.contains("[backend · claude] ━━▶ [frontend · codex]"),
+            "unexpected flow pill row:\n{dir_row}"
+        );
+        assert!(
+            dir_row.contains("[Tab] flip"),
+            "missing [Tab] flip hint:\n{dir_row}"
+        );
+
+        // Verify arrow gets waiting bold accent and pills carry distinct tool colors.
+        let arrow_col = dir_row.find("━━▶").unwrap();
+        // Locate arrow cell by scanning symbols on `dir_y`.
+        let arrow_x = (dialog.direction_area.x..dialog.direction_area.right())
+            .find(|&x| buf[(x, dir_y)].symbol() == "▶")
+            .unwrap();
+        assert_eq!(buf[(arrow_x, dir_y)].fg, theme.waiting);
+        assert!(buf[(arrow_x, dir_y)].modifier.contains(Modifier::BOLD));
+        let _ = arrow_col;
+
+        // Flip direction with Tab -> pills swap!
+        dialog.handle_key(key(KeyCode::Tab));
+        let flipped_buf = render_dialog_buffer(&mut dialog, 110, 30);
+        let flipped_row: String = (dialog.direction_area.x..dialog.direction_area.right())
+            .map(|x| flipped_buf[(x, dir_y)].symbol())
+            .collect();
+        assert!(
+            flipped_row.contains("[frontend · codex] ━━▶ [backend · claude]"),
+            "expected flipped flow pill:\n{flipped_row}"
+        );
+    }
+
+    #[test]
+    fn alt_digits_quick_pick_peers_without_disturbing_plain_digit_typing() {
+        let anchor = peer("a0", "anchor", "antigravity", "running", "live");
+        let peers: Vec<AskAgentPeer> = (1..=10)
+            .map(|i| {
+                peer(
+                    &format!("p{i}"),
+                    &format!("peer-{i:02}"),
+                    "claude",
+                    "idle",
+                    "live",
+                )
+            })
+            .collect();
+        let mut dialog = AskAgentDialog::new("main".into(), anchor, peers);
+
+        // Render and verify `1`..`9` markers appear on visible rows.
+        let screen = render_dialog(&mut dialog);
+        assert!(
+            screen.contains("1 ● peer-01"),
+            "missing 1 marker:\n{screen}"
+        );
+        assert!(
+            screen.contains("2 ● peer-02"),
+            "missing 2 marker:\n{screen}"
+        );
+
+        // Plain digits `1`..`9` type normally into the prompt input!
+        for ch in "check #123 and step 4".chars() {
+            assert_eq!(
+                dialog.handle_key(key(KeyCode::Char(ch))),
+                AskAgentAction::Continue
+            );
+        }
+        assert_eq!(dialog.prompt_value(), "check #123 and step 4");
+        assert_eq!(dialog.selected_peer_index(), 0);
+
+        // Alt+3 jumps immediately to peer index 2 (`peer-03`) without altering prompt!
+        assert_eq!(dialog.handle_key(alt_key('3')), AskAgentAction::Continue);
+        assert_eq!(dialog.selected_peer_index(), 2);
+        assert_eq!(dialog.resolved_pair().unwrap().1.title, "peer-03");
+        assert_eq!(dialog.prompt_value(), "check #123 and step 4");
+
+        // Alt+9 jumps to peer index 8 (`peer-09`) and scrolls it into view.
+        assert_eq!(dialog.handle_key(alt_key('9')), AskAgentAction::Continue);
+        assert_eq!(dialog.selected_peer_index(), 8);
+        assert_eq!(dialog.resolved_pair().unwrap().1.title, "peer-09");
+        assert_eq!(dialog.prompt_value(), "check #123 and step 4");
+
+        // Alt+1 jumps straight back to index 0 (`peer-01`).
+        assert_eq!(dialog.handle_key(alt_key('1')), AskAgentAction::Continue);
+        assert_eq!(dialog.selected_peer_index(), 0);
+        assert_eq!(dialog.prompt_value(), "check #123 and step 4");
+
+        // Out-of-range Alt+9 on a small peer list is a safe no-op and does not leak into prompt.
+        let mut small = AskAgentDialog::new(
+            "main".into(),
+            peer("a0", "anchor", "claude", "idle", "live"),
+            vec![peer("p1", "only-peer", "codex", "idle", "live")],
+        );
+        small.handle_key(alt_key('9'));
+        assert_eq!(small.selected_peer_index(), 0);
+        assert_eq!(small.prompt_value(), "");
+    }
+
+    #[test]
+    fn starter_chips_work_via_function_keys_and_mouse_click() {
+        let anchor = peer("a1", "backend", "claude", "running", "live");
+        let peers = vec![peer("b1", "frontend", "codex", "idle", "live")];
+        let mut dialog = AskAgentDialog::new("main".into(), anchor, peers);
+
+        let screen = render_dialog(&mut dialog);
+        assert!(screen.contains("[F1 Learn]"), "missing F1 chip:\n{screen}");
+        assert!(screen.contains("[F2 Review]"), "missing F2 chip:\n{screen}");
+        assert!(screen.contains("[F3 Sync]"), "missing F3 chip:\n{screen}");
+        assert_eq!(dialog.starter_chip_hits.len(), 3);
+
+        // F1 sets Learn prefix with cursor at end so typing appends seamlessly.
+        dialog.handle_key(key(KeyCode::F(1)));
+        assert_eq!(dialog.prompt_value(), "ask this chat to learn ");
+        for ch in "auth flow".chars() {
+            dialog.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(dialog.prompt_value(), "ask this chat to learn auth flow");
+
+        // F2 cleanly swaps starter prefix while preserving topic!
+        dialog.handle_key(key(KeyCode::F(2)));
+        assert_eq!(dialog.prompt_value(), "ask this chat to review auth flow");
+
+        // F3 swaps to Sync prefix.
+        dialog.handle_key(key(KeyCode::F(3)));
+        assert_eq!(dialog.prompt_value(), "sync with this chat on auth flow");
+
+        // Mouse click on chip 0 (`[F1 Learn]`) swaps back to Learn!
+        let (chip0_rect, chip0_idx) = dialog.starter_chip_hits[0];
+        assert_eq!(chip0_idx, 0);
+        assert_eq!(
+            dialog.handle_click(chip0_rect.x + 1, chip0_rect.y),
+            AskAgentAction::Continue
+        );
+        assert_eq!(dialog.prompt_value(), "ask this chat to learn auth flow");
+
+        // Re-clicking same chip is idempotent (no double prefix).
+        dialog.handle_click(chip0_rect.x + 1, chip0_rect.y);
+        assert_eq!(dialog.prompt_value(), "ask this chat to learn auth flow");
+
+        // Hovering chip 2 updates hovered_chip state cleanly.
+        let (chip2_rect, chip2_idx) = dialog.starter_chip_hits[2];
+        assert_eq!(chip2_idx, 2);
+        assert!(dialog.handle_hover(chip2_rect.x + 1, chip2_rect.y));
+        assert_eq!(dialog.hovered_chip, Some(2));
+    }
+
+    #[test]
+    fn prompt_live_highlights_mentions_and_message_refs_preserving_cursor() {
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let anchor = peer("a1", "backend", "claude", "running", "live");
+        let peers = vec![peer("b1", "frontend", "codex", "idle", "live")];
+        let mut dialog = AskAgentDialog::new("main".into(), anchor, peers);
+
+        for ch in "ask @frontend about #42 now".chars() {
+            dialog.handle_key(key(KeyCode::Char(ch)));
+        }
+
+        let buf = render_dialog_buffer(&mut dialog, 100, 30);
+        // Locate the prompt row containing `> ask @frontend about #42 now`.
+        let prompt_y = (dialog.dialog_area.y..dialog.dialog_area.bottom())
+            .find(|&y| {
+                let row: String = (dialog.dialog_area.x..dialog.dialog_area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect();
+                row.contains("@frontend") && row.contains("#42")
+            })
+            .expect("prompt row not rendered");
+
+        let at_x = (dialog.dialog_area.x..dialog.dialog_area.right())
+            .find(|&x| buf[(x, prompt_y)].symbol() == "@")
+            .expect("missing @ cell");
+        assert_eq!(buf[(at_x, prompt_y)].fg, theme.sandbox);
+        assert!(buf[(at_x, prompt_y)].modifier.contains(Modifier::BOLD));
+
+        let hash_x = (dialog.dialog_area.x..dialog.dialog_area.right())
+            .find(|&x| buf[(x, prompt_y)].symbol() == "#")
+            .expect("missing # cell");
+        assert_eq!(buf[(hash_x, prompt_y)].fg, theme.waiting);
+        assert!(buf[(hash_x, prompt_y)].modifier.contains(Modifier::BOLD));
     }
 }
