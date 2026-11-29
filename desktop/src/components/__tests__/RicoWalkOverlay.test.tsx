@@ -43,10 +43,13 @@ describe("RicoWalkOverlay", () => {
     expect(overlay.className).toContain("overflow-hidden");
     expect(overlay.getAttribute("aria-label")).toMatch(/rico/i);
     expect(overlay.querySelector("svg")).not.toBeNull();
+    const sprite = screen.getByTestId("rico-walk-sprite");
+    expect(sprite.getAttribute("src")).toBe("/icons/rico-walk-sprite.png");
     expect(overlay.textContent).toContain("meow");
 
     const styleTag = overlay.querySelector("style");
     expect(styleTag?.textContent).toContain("@keyframes rico-cameo-track");
+    expect(styleTag?.textContent).toContain("@keyframes rico-cameo-frames");
     expect(styleTag?.textContent).toContain("prefers-reduced-motion: reduce");
   });
 
