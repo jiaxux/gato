@@ -73,6 +73,20 @@ import {
   type LocalMediaInfo,
   type MediaKind,
 } from "../lib/mediaUrl";
+import { PdfViewer } from "./PdfViewer";
+
+function getMediaMtimeMs(
+  info: (LocalMediaInfo & { mtimeMs?: number | null }) | null | undefined,
+): number | null {
+  if (!info) return null;
+  if (typeof info.mtimeMs === "number" && Number.isFinite(info.mtimeMs)) {
+    return info.mtimeMs;
+  }
+  if (typeof info.modifiedMs === "number" && Number.isFinite(info.modifiedMs)) {
+    return info.modifiedMs;
+  }
+  return null;
+}
 
 export type ImageBgMode = "dark" | "light" | "checkerboard";
 
@@ -112,6 +126,15 @@ export interface MediaLightboxModalProps {
   displayPath: string;
   sizeLabel?: string;
   dimensionsLabel?: string;
+  sessionRoot?: string;
+  artifactDir?: string;
+  initialMtimeMs?: number | null;
+  initialSizeBytes?: number;
+  resolveMedia?: (
+    path: string,
+    root?: string,
+    artifactDir?: string,
+  ) => Promise<LocalMediaInfo>;
   items?: MediaGalleryItem[];
   initialIndex?: number;
   initialVideoTime?: number;
@@ -337,6 +360,11 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
   displayPath,
   sizeLabel,
   dimensionsLabel,
+  sessionRoot,
+  artifactDir,
+  initialMtimeMs = null,
+  initialSizeBytes = 0,
+  resolveMedia,
   items,
   initialIndex = 0,
   initialVideoTime,
@@ -691,7 +719,9 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
         {/* Modal Body */}
         <div
           onWheel={handleImageWheel}
-          className={`relative flex flex-1 items-center justify-center overflow-auto p-3 ${
+          className={`relative flex flex-1 items-center justify-center overflow-auto ${
+            activeKind === "pdf" ? "p-0" : "p-3"
+          } ${
             activeKind === "image" ? imageBgClass(imageBg) : "bg-[rgb(var(--gato-bg-rgb)/0.92)]"
           }`}
         >
@@ -779,11 +809,27 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
               />
             ))}
           {activeKind === "pdf" && (
-            <iframe
+            <PdfViewer
               key={activeMediaUrl}
-              src={activeMediaUrl}
-              title={activeFilename}
-              className="h-[86vh] w-full rounded-lg border-0 bg-[var(--gato-bg)]"
+              mode="full"
+              url={activeMediaUrl}
+              filename={activeFilename}
+              localPath={activeDisplayPath}
+              sessionRoot={activeItem?.sessionRoot ?? sessionRoot}
+              artifactDir={activeItem?.artifactDir ?? artifactDir}
+              initialMtimeMs={activeItem ? null : initialMtimeMs}
+              initialSizeBytes={activeItem ? 0 : initialSizeBytes}
+              autoReload={!activeIsRemote}
+              isRemote={activeIsRemote}
+              enableWindowKeyboard={galleryCount <= 1}
+              resolveMedia={resolveMedia}
+              onOpenExternal={() => onOpenExternal(activeDisplayPath)}
+              onRevealInFinder={
+                onRevealInFinder && !activeIsRemote
+                  ? () => onRevealInFinder(activeDisplayPath)
+                  : undefined
+              }
+              className="h-[86vh] w-full"
             />
           )}
           {activeKind === "video" && (
@@ -922,15 +968,8 @@ export const InlineMediaCard = memo(function InlineMediaCard({
   const [imgError, setImgError] = useState(false);
   const imgElRef = useRef<HTMLImageElement | null>(null);
 
-  // PDF controls & automatic Blob URL fallback state
+  // PDF height toggle (420px compact <-> 720px tall)
   const [pdfExpanded, setPdfExpanded] = useState(false);
-  const [pdfLoaded, setPdfLoaded] = useState(false);
-  const [pdfMode, setPdfMode] = useState<"direct" | "loading-blob" | "blob" | "failed">(
-    "direct",
-  );
-  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
-  const [pdfIframeEl, setPdfIframeEl] = useState<HTMLIFrameElement | null>(null);
-  const blobUrlRef = useRef<string | null>(null);
 
   // Video controls & metadata state
   const [videoError, setVideoError] = useState(false);
@@ -947,30 +986,14 @@ export const InlineMediaCard = memo(function InlineMediaCard({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyImgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyScpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(true);
-
-  // Revoke any created Blob URL on unmount or source change
-  const revokeBlobUrl = useCallback(() => {
-    if (blobUrlRef.current) {
-      try {
-        URL.revokeObjectURL(blobUrlRef.current);
-      } catch {
-        // Ignore in environments without revokeObjectURL
-      }
-      blobUrlRef.current = null;
-    }
-  }, []);
 
   useEffect(() => {
-    mountedRef.current = true;
     return () => {
-      mountedRef.current = false;
-      revokeBlobUrl();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       if (copyImgTimerRef.current) clearTimeout(copyImgTimerRef.current);
       if (copyScpTimerRef.current) clearTimeout(copyScpTimerRef.current);
     };
-  }, [revokeBlobUrl]);
+  }, []);
 
   // Probe local media existence and metadata (skipped for Remote SSH & HTTP URLs)
   useEffect(() => {
@@ -978,10 +1001,6 @@ export const InlineMediaCard = memo(function InlineMediaCard({
     setImgError(false);
     setVideoError(false);
     setVideoMeta(null);
-    setPdfLoaded(false);
-    setPdfMode("direct");
-    setPdfBlobUrl(null);
-    revokeBlobUrl();
 
     if (isUnsafe || !src.trim() || isRemoteSsh) {
       setProbeState({ status: "missing" });
@@ -1035,7 +1054,6 @@ export const InlineMediaCard = memo(function InlineMediaCard({
     isRemoteSsh,
     isUnsafe,
     resolveMedia,
-    revokeBlobUrl,
   ]);
 
   // Sync playbackRate onto <video> element
@@ -1139,8 +1157,8 @@ export const InlineMediaCard = memo(function InlineMediaCard({
   );
 
   const handleCopyPath = useCallback(
-    (event: MouseEvent) => {
-      event.stopPropagation();
+    (event?: MouseEvent) => {
+      event?.stopPropagation();
       void copyText(displayPath).then((ok) => {
         if (ok) {
           setCopiedPath(true);
@@ -1225,53 +1243,6 @@ export const InlineMediaCard = memo(function InlineMediaCard({
       return next;
     });
   }, []);
-
-  const handlePdfIframeError = useCallback(() => {
-    if (pdfMode === "blob") {
-      setPdfMode("failed");
-      return;
-    }
-    if (pdfMode !== "direct" || !mediaUrl) return;
-    setPdfMode("loading-blob");
-
-    void fetch(mediaUrl)
-      .then(async (resp) => {
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const blob = await resp.blob();
-        if (!blob || blob.size === 0) throw new Error("Empty PDF response");
-        const objUrl = URL.createObjectURL(blob);
-        if (!mountedRef.current) {
-          try {
-            URL.revokeObjectURL(objUrl);
-          } catch {
-            // ignore
-          }
-          return;
-        }
-        revokeBlobUrl();
-        blobUrlRef.current = objUrl;
-        setPdfBlobUrl(objUrl);
-        setPdfMode("blob");
-      })
-      .catch(() => {
-        if (mountedRef.current) {
-          setPdfMode("failed");
-        }
-      });
-  }, [pdfMode, mediaUrl, revokeBlobUrl]);
-
-  // React DOM does not register a non-delegated `error` listener on `<iframe>`,
-  // so bind a native DOM `error` listener directly for reliable Blob fallback.
-  useEffect(() => {
-    if (!pdfIframeEl) return;
-    const onNativeError = () => {
-      handlePdfIframeError();
-    };
-    pdfIframeEl.addEventListener("error", onNativeError);
-    return () => {
-      pdfIframeEl.removeEventListener("error", onNativeError);
-    };
-  }, [pdfIframeEl, handlePdfIframeError]);
 
   // Unsafe source renders nothing
   if (isUnsafe || !src.trim()) {
@@ -1567,8 +1538,9 @@ export const InlineMediaCard = memo(function InlineMediaCard({
   // PDF CARD
   // --------------------------------------------------------------------------
   if (resolvedKind === "pdf") {
-    const activePdfSrc = pdfMode === "blob" && pdfBlobUrl ? pdfBlobUrl : mediaUrl;
     const pdfHeightPx = pdfExpanded ? 720 : 420;
+    const resolvedMtimeMs = getMediaMtimeMs(resolvedInfo);
+    const resolvedSizeBytes = resolvedInfo?.sizeBytes ?? 0;
 
     return (
       <>
@@ -1667,87 +1639,39 @@ export const InlineMediaCard = memo(function InlineMediaCard({
             </div>
           </div>
 
-          {/* Embedded PDF Viewer / Shimmer / Blob Fallback / Error CTA */}
-          {pdfMode === "failed" ? (
-            <div className="flex flex-col items-center justify-center gap-2.5 bg-[rgb(var(--gato-bg-rgb)/0.65)] px-4 py-8 text-center">
-              <FileText className="h-7 w-7 text-[var(--gato-error)] opacity-85" />
-              <div className="space-y-0.5">
-                <p className="text-xs font-medium text-[var(--gato-text)]">
-                  Inline PDF preview unavailable
-                </p>
-                <p className="font-mono text-[11px] text-[var(--gato-dimmed)]">
-                  {filename}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleOpenExternal}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-accent-rgb)/0.45)] bg-[rgb(var(--gato-accent-rgb)/0.16)] px-3 py-1.5 text-xs font-medium text-[var(--gato-accent)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.26)] cursor-pointer"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>Open in Default App</span>
-                </button>
-                {!isRemote && (
-                  <button
-                    type="button"
-                    onClick={handleRevealInFinder}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] px-3 py-1.5 text-xs font-medium text-[var(--gato-text)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.9)] cursor-pointer"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    <span>Reveal in Finder</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={handleCopyPath}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] px-3 py-1.5 text-xs font-medium text-[var(--gato-text)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.9)] cursor-pointer"
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Copy Path</span>
-                </button>
-              </div>
-            </div>
-          ) : pdfMode === "loading-blob" ? (
-            <div
-              style={{ height: pdfHeightPx }}
-              className="flex items-center justify-center gap-2 bg-[rgb(var(--gato-bg-rgb)/0.75)] font-mono text-xs text-[var(--gato-dimmed)]"
-            >
-              <span className="h-2 w-2 animate-pulse rounded-full bg-[var(--gato-accent)]" />
-              <span>Loading PDF preview…</span>
-            </div>
-          ) : (
-            <div className="relative">
-              {!pdfLoaded && (
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 z-[1] flex items-center justify-center bg-[rgb(var(--gato-bg-rgb)/0.6)]"
-                >
-                  <div className="flex items-center gap-2 rounded-full border border-[rgb(var(--gato-border-rgb)/0.25)] bg-[rgb(var(--gato-surface-rgb)/0.75)] px-3 py-1 font-mono text-[11px] text-[var(--gato-dimmed)]">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--gato-accent)]" />
-                    <span>Rendering PDF…</span>
-                  </div>
-                </div>
-              )}
-              <iframe
-                ref={setPdfIframeEl}
-                src={activePdfSrc}
-                title={filename}
-                onLoad={() => setPdfLoaded(true)}
-                style={{ height: `${pdfHeightPx}px` }}
-                className="block w-full border-0 bg-[rgb(var(--gato-bg-rgb)/0.85)] transition-[height] duration-200"
-              />
-            </div>
-          )}
+          {/* Retina Cross-Platform PDF.js Preview (with automatic native iframe fallback) */}
+          <PdfViewer
+            mode="compact"
+            url={mediaUrl}
+            filename={filename}
+            localPath={displayPath}
+            sessionRoot={sessionRoot}
+            artifactDir={artifactDir}
+            initialMtimeMs={resolvedMtimeMs}
+            initialSizeBytes={resolvedSizeBytes}
+            autoReload={!isRemote}
+            compactHeightPx={pdfHeightPx}
+            isRemote={isRemote}
+            resolveMedia={resolveMedia}
+            onExpandFullscreen={() => handleInspect()}
+            onOpenExternal={() => handleOpenExternal()}
+            onRevealInFinder={!isRemote ? () => handleRevealInFinder() : undefined}
+            onCopyPath={() => handleCopyPath()}
+          />
         </div>
 
         <MediaLightboxModal
           open={lightboxOpen}
           kind="pdf"
-          mediaUrl={activePdfSrc}
+          mediaUrl={mediaUrl}
           filename={filename}
           displayPath={displayPath}
           sizeLabel={sizeLabel}
+          sessionRoot={sessionRoot}
+          artifactDir={artifactDir}
+          initialMtimeMs={resolvedMtimeMs}
+          initialSizeBytes={resolvedSizeBytes}
+          resolveMedia={resolveMedia}
           onClose={() => setLightboxOpen(false)}
           onOpenExternal={(path) => handleOpenExternal(undefined, path)}
           onRevealInFinder={(path) => handleRevealInFinder(undefined, path)}

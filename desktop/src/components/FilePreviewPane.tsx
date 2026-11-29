@@ -26,10 +26,19 @@ import {
   type SessionFileContentResponse,
   type ThemePalette,
 } from "../lib/ipc";
-import { detectMediaKind, type LocalMediaInfo } from "../lib/mediaUrl";
+import {
+  buildGatoMediaUrl,
+  detectMediaKind,
+  extractMediaFilename,
+  resolveLocalMediaSafe,
+  splitMediaFragment,
+  subscribeMediaServerConfig,
+  type LocalMediaInfo,
+} from "../lib/mediaUrl";
 import type { NotifyFn } from "../lib/uiTypes";
 import { getSessionViewState, updateSessionViewState } from "../lib/workspaceState";
 import { InlineMediaCard } from "./InlineMediaCard";
+import { PdfViewer, type PdfMediaProbeInfo } from "./PdfViewer";
 
 export interface FilePreviewPaneProps {
   session: GatoSession;
@@ -146,11 +155,287 @@ function renderSyntaxTintedLine(line: string): React.ReactNode {
   return nodes;
 }
 
+const LATEX_EXTENSIONS = new Set([".tex", ".sty", ".cls", ".bib", ".ltx"]);
+
+const LATEX_SECTION_COMMANDS = new Set([
+  "\\documentclass",
+  "\\usepackage",
+  "\\title",
+  "\\author",
+  "\\date",
+  "\\maketitle",
+  "\\part",
+  "\\part*",
+  "\\chapter",
+  "\\chapter*",
+  "\\section",
+  "\\section*",
+  "\\subsection",
+  "\\subsection*",
+  "\\subsubsection",
+  "\\subsubsection*",
+  "\\paragraph",
+  "\\paragraph*",
+  "\\subparagraph",
+  "\\subparagraph*",
+  "\\appendix",
+  "\\newcommand",
+  "\\renewcommand",
+  "\\providecommand",
+  "\\DeclareMathOperator",
+  "\\newtheorem",
+]);
+
+const LATEX_REF_COMMANDS = new Set([
+  "\\cite",
+  "\\citep",
+  "\\citet",
+  "\\citeauthor",
+  "\\citeyear",
+  "\\autocite",
+  "\\parencite",
+  "\\textcite",
+  "\\ref",
+  "\\eqref",
+  "\\pageref",
+  "\\autoref",
+  "\\cref",
+  "\\Cref",
+  "\\label",
+  "\\includegraphics",
+  "\\input",
+  "\\include",
+  "\\bibliography",
+  "\\addbibresource",
+]);
+
+/** Return true for LaTeX/BibTeX source files that get dedicated LaTeX syntax tinting. */
+export function isLatexFile(path: string): boolean {
+  const clean = splitMediaFragment(path).path.trim().toLowerCase();
+  const dot = clean.lastIndexOf(".");
+  if (dot < 0) return false;
+  return LATEX_EXTENSIONS.has(clean.slice(dot));
+}
+
+/** Return the sibling `.pdf` path for a `.tex` file (e.g. `paper/main.tex` -> `paper/main.pdf`). */
+export function siblingPdfPathForTex(path: string): string | null {
+  const clean = splitMediaFragment(path).path.trim();
+  if (!/\.tex$/i.test(clean)) return null;
+  return `${clean.slice(0, -4)}.pdf`;
+}
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function getProbeMtimeMs(info: PdfMediaProbeInfo | null): number | null {
+  if (!info) return null;
+  if (typeof info.mtimeMs === "number" && Number.isFinite(info.mtimeMs)) {
+    return info.mtimeMs;
+  }
+  if (typeof info.modifiedMs === "number" && Number.isFinite(info.modifiedMs)) {
+    return info.modifiedMs;
+  }
+  return null;
+}
+
+/**
+ * Strictly O(N) pure-React syntax highlighter for `.tex`, `.sty`, `.cls`,
+ * `.bib`, and `.ltx` source files: highlights `%` comments, `\section`/
+ * `\begin`/`\end` environments, `\cite`/`\ref`/`\label`, general `\commands`,
+ * `$math$`/`\(...\)` spans, BibTeX `@entries`, and `{braces}`.
+ */
+export function renderLatexSyntaxLine(line: string): React.ReactNode {
+  if (line.length === 0) return "\u00A0";
+  if (line.length > 600) return line;
+
+  const nodes: React.ReactNode[] = [];
+  const len = line.length;
+  let i = 0;
+  let plainStart = 0;
+  let keyIdx = 0;
+
+  const flushPlain = (end: number) => {
+    if (end > plainStart) {
+      nodes.push(line.slice(plainStart, end));
+    }
+  };
+
+  const pushToken = (
+    text: string,
+    tokenType: string,
+    color: string,
+    extraStyle?: React.CSSProperties,
+  ) => {
+    nodes.push(
+      <span
+        key={keyIdx}
+        data-latex-token={tokenType}
+        style={extraStyle ? { color, ...extraStyle } : { color }}
+      >
+        {text}
+      </span>,
+    );
+    keyIdx += 1;
+  };
+
+  while (i < len) {
+    const ch = line[i];
+
+    // 1. Line comment (`% ...`), not escaped
+    if (ch === "%") {
+      flushPlain(i);
+      pushToken(line.slice(i), "comment", "var(--gato-dimmed)", {
+        fontStyle: "italic",
+      });
+      return nodes;
+    }
+
+    // 2. Inline/display `$ ... $` or `$$ ... $$` math span
+    if (ch === "$") {
+      const isDouble = i + 1 < len && line[i + 1] === "$";
+      const delimLen = isDouble ? 2 : 1;
+      let j = i + delimLen;
+      let foundClose = -1;
+      while (j < len) {
+        if (line[j] === "\\" && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (line[j] === "$") {
+          if (isDouble) {
+            if (j + 1 < len && line[j + 1] === "$") {
+              foundClose = j + 2;
+              break;
+            }
+          } else {
+            foundClose = j + 1;
+            break;
+          }
+        }
+        j += 1;
+      }
+      if (foundClose > i) {
+        flushPlain(i);
+        pushToken(line.slice(i, foundClose), "math", "var(--gato-waiting)");
+        i = foundClose;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    // 3. Backslash commands, `\begin{...}`/`\end{...}`, `\(...\)` / `\[...\]`, escaped chars
+    if (ch === "\\") {
+      // Inline/display LaTeX math `\(...\)` or `\[...\]`
+      if (i + 1 < len && (line[i + 1] === "(" || line[i + 1] === "[")) {
+        const closeChar = line[i + 1] === "(" ? ")" : "]";
+        let j = i + 2;
+        let foundClose = -1;
+        while (j + 1 < len) {
+          if (line[j] === "\\" && line[j + 1] === closeChar) {
+            foundClose = j + 2;
+            break;
+          }
+          j += 1;
+        }
+        if (foundClose > i) {
+          flushPlain(i);
+          pushToken(line.slice(i, foundClose), "math", "var(--gato-waiting)");
+          i = foundClose;
+          plainStart = i;
+          continue;
+        }
+      }
+
+      // Named command: `\alpha`, `\section*`, `\begin`, `\makeatletter`
+      if (i + 1 < len && /[A-Za-z@]/.test(line[i + 1])) {
+        let j = i + 2;
+        while (j < len && /[A-Za-z@]/.test(line[j])) {
+          j += 1;
+        }
+        if (j < len && line[j] === "*") {
+          j += 1;
+        }
+        const cmd = line.slice(i, j);
+        flushPlain(i);
+
+        if (cmd === "\\begin" || cmd === "\\end") {
+          pushToken(cmd, "env", "var(--gato-accent)", { fontWeight: 600 });
+          i = j;
+          // Highlight `{envname}` right after `\begin` / `\end`
+          if (i < len && line[i] === "{") {
+            const closeBrace = line.indexOf("}", i + 1);
+            if (closeBrace > i) {
+              pushToken("{", "brace", "var(--gato-diff-header)");
+              pushToken(
+                line.slice(i + 1, closeBrace),
+                "env-name",
+                "var(--gato-branch)",
+                { fontWeight: 500 },
+              );
+              pushToken("}", "brace", "var(--gato-diff-header)");
+              i = closeBrace + 1;
+            }
+          }
+          plainStart = i;
+          continue;
+        }
+
+        if (LATEX_SECTION_COMMANDS.has(cmd)) {
+          pushToken(cmd, "section", "var(--gato-accent)", { fontWeight: 500 });
+        } else if (LATEX_REF_COMMANDS.has(cmd)) {
+          pushToken(cmd, "ref", "var(--gato-fresh-idle)");
+        } else {
+          pushToken(cmd, "command", "var(--gato-group)");
+        }
+        i = j;
+        plainStart = i;
+        continue;
+      }
+
+      // Single-character escaped symbol (`\%`, `\$`, `\\`, `\{`, `\,`)
+      if (i + 1 < len) {
+        flushPlain(i);
+        pushToken(line.slice(i, i + 2), "command", "var(--gato-group)");
+        i += 2;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    // 4. BibTeX entry header (`@article`, `@inproceedings`, etc.)
+    if (ch === "@" && (i === 0 || /\s/.test(line[i - 1])) && i + 1 < len && /[A-Za-z]/.test(line[i + 1])) {
+      let j = i + 2;
+      while (j < len && /[A-Za-z]/.test(line[j])) j += 1;
+      flushPlain(i);
+      pushToken(line.slice(i, j), "section", "var(--gato-accent)", { fontWeight: 500 });
+      i = j;
+      plainStart = i;
+      continue;
+    }
+
+    // 5. Braces & brackets
+    if (ch === "{" || ch === "}" || ch === "[" || ch === "]") {
+      flushPlain(i);
+      pushToken(ch, "brace", "var(--gato-diff-header)");
+      i += 1;
+      plainStart = i;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  flushPlain(len);
+  return nodes;
+}
+
 function extensionDotColor(path: string): string {
   const mediaKind = detectMediaKind(path);
   if (mediaKind === "image") return "var(--gato-fresh-idle)";
   if (mediaKind === "pdf") return "var(--gato-error)";
   if (mediaKind === "video") return "var(--gato-branch)";
+  if (isLatexFile(path)) return "var(--gato-fresh-idle)";
   const lower = path.toLowerCase();
   if (lower.endsWith(".rs")) return "var(--gato-unread)";
   if (lower.endsWith(".ts") || lower.endsWith(".tsx")) return "var(--gato-accent)";
@@ -216,9 +501,17 @@ const CodePreviewSurface = memo(function CodePreviewSurface({
     [contentLines, visibleLineLimit]
   );
 
+  const useLatexSyntax = useMemo(
+    () => isLatexFile(selectedFilePath),
+    [selectedFilePath]
+  );
+
   const renderedLines = useMemo(
-    () => visibleRawLines.map((line) => renderSyntaxTintedLine(line)),
-    [visibleRawLines]
+    () =>
+      visibleRawLines.map((line) =>
+        useLatexSyntax ? renderLatexSyntaxLine(line) : renderSyntaxTintedLine(line)
+      ),
+    [visibleRawLines, useLatexSyntax]
   );
 
   return (
@@ -332,6 +625,16 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
   const [fileError, setFileError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [visibleLineLimit, setVisibleLineLimit] = useState(INITIAL_PREVIEW_LINES);
+  const [mediaServerRev, setMediaServerRev] = useState(0);
+  const [directPdfProbe, setDirectPdfProbe] = useState<
+    | { status: "idle" }
+    | { status: "loading" }
+    | { status: "missing" }
+    | { status: "ready"; info: PdfMediaProbeInfo }
+  >({ status: "idle" });
+  const [texViewMode, setTexViewMode] = useState<"source" | "pdf">("source");
+  const [siblingPdfInfo, setSiblingPdfInfo] = useState<PdfMediaProbeInfo | null>(null);
+  const [siblingProbeNonce, setSiblingProbeNonce] = useState(0);
 
   const mountedRef = useRef(true);
   const sessionIdRef = useRef(session.id);
@@ -446,6 +749,206 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     () => (selectedFilePath ? detectMediaKind(selectedFilePath) : null),
     [selectedFilePath]
   );
+
+  const siblingPdfPath = useMemo(
+    () => (selectedFilePath ? siblingPdfPathForTex(selectedFilePath) : null),
+    [selectedFilePath]
+  );
+
+  const hasSiblingPdf = Boolean(
+    siblingPdfPath && siblingPdfInfo?.exists && siblingPdfInfo.kind === "pdf"
+  );
+  const showingDirectPdf = selectedMediaKind === "pdf";
+  const showingTexSiblingPdf = hasSiblingPdf && texViewMode === "pdf";
+  const showingFullPdf = showingDirectPdf || showingTexSiblingPdf;
+
+  // Reactively upgrade PDF URLs when loopback HTTP media server configures
+  useEffect(() => {
+    if (!showingDirectPdf && !siblingPdfPath) return;
+    return subscribeMediaServerConfig(() => {
+      setMediaServerRev((v) => v + 1);
+    });
+  }, [showingDirectPdf, siblingPdfPath]);
+
+  // Probe direct `.pdf` metadata for full-pane <PdfViewer mode="full" />
+  useEffect(() => {
+    if (!selectedFilePath || session.ssh_host || selectedMediaKind !== "pdf") {
+      setDirectPdfProbe({ status: "idle" });
+      return;
+    }
+    let cancelled = false;
+    setDirectPdfProbe({ status: "loading" });
+
+    const { path: cleanPath } = splitMediaFragment(selectedFilePath);
+    const probePromise = resolveMedia
+      ? resolveMedia(cleanPath, session.project_path, session.artifact_dir || undefined)
+      : isTauriRuntime()
+        ? gatoIpc.resolveLocalMedia(
+            cleanPath,
+            session.project_path,
+            session.artifact_dir || undefined
+          )
+        : resolveLocalMediaSafe(
+            cleanPath,
+            session.project_path,
+            session.artifact_dir || undefined
+          );
+
+    void probePromise
+      .then((info) => {
+        if (cancelled) return;
+        if (!info || !info.exists) {
+          setDirectPdfProbe({ status: "missing" });
+          return;
+        }
+        setDirectPdfProbe({ status: "ready", info: info as PdfMediaProbeInfo });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDirectPdfProbe({ status: "missing" });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedFilePath,
+    selectedMediaKind,
+    session.ssh_host,
+    session.project_path,
+    session.artifact_dir,
+    resolveMedia,
+    siblingProbeNonce,
+  ]);
+
+  // Reset Source|PDF view mode when switching files or sessions
+  useEffect(() => {
+    setTexViewMode("source");
+    setSiblingPdfInfo(null);
+  }, [session.id, selectedFilePath]);
+
+  // Smart `.tex` <-> sibling `.pdf` probe (`paper/main.tex` -> `paper/main.pdf`)
+  const siblingListedInFiles = Boolean(
+    siblingPdfPath && files.includes(siblingPdfPath)
+  );
+  useEffect(() => {
+    if (!siblingPdfPath || session.ssh_host) {
+      setSiblingPdfInfo(null);
+      return;
+    }
+    // Outside Tauri without an explicit resolver, only resolve if present in file list
+    if (!resolveMedia && !isTauriRuntime() && !siblingListedInFiles) {
+      setSiblingPdfInfo(null);
+      return;
+    }
+
+    let cancelled = false;
+    const probePromise = resolveMedia
+      ? resolveMedia(
+          siblingPdfPath,
+          session.project_path,
+          session.artifact_dir || undefined
+        )
+      : isTauriRuntime()
+        ? gatoIpc.resolveLocalMedia(
+            siblingPdfPath,
+            session.project_path,
+            session.artifact_dir || undefined
+          )
+        : resolveLocalMediaSafe(
+            siblingPdfPath,
+            session.project_path,
+            session.artifact_dir || undefined
+          );
+
+    void probePromise
+      .then((info) => {
+        if (cancelled) return;
+        if (info && info.exists && info.kind === "pdf") {
+          setSiblingPdfInfo(info as PdfMediaProbeInfo);
+        } else {
+          setSiblingPdfInfo(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSiblingPdfInfo(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    siblingPdfPath,
+    siblingListedInFiles,
+    session.ssh_host,
+    session.project_path,
+    session.artifact_dir,
+    resolveMedia,
+    siblingProbeNonce,
+  ]);
+
+  // Active full-pane PDF target info & reactive loopback URL
+  const activeFullPdf = useMemo(() => {
+    if (!showingFullPdf) return null;
+    void mediaServerRev;
+    if (showingDirectPdf && selectedFilePath) {
+      if (directPdfProbe.status !== "ready") return null;
+      const { path: cleanPath, fragment } = splitMediaFragment(selectedFilePath);
+      const info = directPdfProbe.info;
+      const mtimeMs = getProbeMtimeMs(info);
+      const target = info.resolvedPath ?? cleanPath;
+      const url = buildGatoMediaUrl(
+        target,
+        session.project_path,
+        session.artifact_dir || undefined,
+        {
+          cacheBust: mtimeMs ?? undefined,
+          fragment: fragment || undefined,
+        }
+      );
+      return {
+        url,
+        filename: info.filename || extractMediaFilename(selectedFilePath),
+        localPath: target,
+        targetRelOrAbsPath: selectedFilePath,
+        mtimeMs,
+        sizeBytes: info.sizeBytes ?? 0,
+      };
+    }
+    if (showingTexSiblingPdf && siblingPdfPath && siblingPdfInfo) {
+      const mtimeMs = getProbeMtimeMs(siblingPdfInfo);
+      const target = siblingPdfInfo.resolvedPath ?? siblingPdfPath;
+      const url = buildGatoMediaUrl(
+        target,
+        session.project_path,
+        session.artifact_dir || undefined,
+        {
+          cacheBust: mtimeMs ?? undefined,
+        }
+      );
+      return {
+        url,
+        filename: siblingPdfInfo.filename || extractMediaFilename(siblingPdfPath),
+        localPath: target,
+        targetRelOrAbsPath: siblingPdfPath,
+        mtimeMs,
+        sizeBytes: siblingPdfInfo.sizeBytes ?? 0,
+      };
+    }
+    return null;
+  }, [
+    showingFullPdf,
+    showingDirectPdf,
+    showingTexSiblingPdf,
+    selectedFilePath,
+    directPdfProbe,
+    siblingPdfPath,
+    siblingPdfInfo,
+    session.project_path,
+    session.artifact_dir,
+    mediaServerRev,
+  ]);
 
   // Restore saved file-tree scroll position after workspace files finish loading
   useEffect(() => {
@@ -727,6 +1230,41 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
         <div className="flex items-center gap-1.5 shrink-0">
           {selectedFilePath && (
             <>
+              {hasSiblingPdf && (
+                <div
+                  role="group"
+                  aria-label="LaTeX preview mode"
+                  data-testid="tex-pdf-toggle"
+                  className="inline-flex shrink-0 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.3)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setTexViewMode("source")}
+                    aria-pressed={texViewMode === "source"}
+                    className={`inline-flex h-5 items-center justify-center rounded-full px-2 text-[10.5px] font-medium transition-colors cursor-pointer ${
+                      texViewMode === "source"
+                        ? "bg-[rgb(var(--gato-accent-rgb)/0.2)] text-[var(--gato-accent)]"
+                        : "text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+                    }`}
+                  >
+                    Source
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTexViewMode("pdf")}
+                    aria-pressed={texViewMode === "pdf"}
+                    title={`Preview compiled ${siblingPdfPath}`}
+                    className={`inline-flex h-5 items-center justify-center rounded-full px-2 text-[10.5px] font-medium transition-colors cursor-pointer ${
+                      texViewMode === "pdf"
+                        ? "bg-[rgb(var(--gato-accent-rgb)/0.2)] text-[var(--gato-accent)]"
+                        : "text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+                    }`}
+                  >
+                    PDF
+                  </button>
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => onInsertPathToAgent(`@${selectedFilePath} `)}
@@ -796,7 +1334,10 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
 
           <button
             type="button"
-            onClick={() => void loadFiles()}
+            onClick={() => {
+              setSiblingProbeNonce((n) => n + 1);
+              void loadFiles();
+            }}
             className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
             title="Refresh workspace files"
             style={{ color: "var(--gato-dimmed)" }}
@@ -904,7 +1445,11 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
           ref={fileContentScrollRef}
           onScroll={handleFileContentScroll}
           data-testid="file-preview-content-scroll"
-          className="flex-1 min-w-0 overflow-auto"
+          className={
+            showingFullPdf
+              ? "flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
+              : "flex-1 min-w-0 overflow-auto"
+          }
         >
           {!selectedFilePath ? (
             <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-2">
@@ -918,6 +1463,61 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
                 agent.
               </p>
             </div>
+          ) : showingFullPdf ? (
+            showingDirectPdf && directPdfProbe.status === "loading" ? (
+              <div
+                className="p-6 flex items-center gap-2 text-xs"
+                style={{ color: "var(--gato-dimmed)" }}
+              >
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <span>Loading {selectedFilePath}…</span>
+              </div>
+            ) : !activeFullPdf || !activeFullPdf.url ? (
+              <div
+                className="p-6 text-xs"
+                style={{ color: "var(--gato-dimmed)" }}
+              >
+                PDF file could not be resolved for inline preview.
+              </div>
+            ) : (
+              <div
+                data-testid="file-preview-media"
+                data-media-card="pdf"
+                className="flex h-full min-h-0 flex-1 flex-col"
+              >
+                <PdfViewer
+                  mode="full"
+                  url={activeFullPdf.url}
+                  filename={activeFullPdf.filename}
+                  localPath={activeFullPdf.localPath}
+                  sessionRoot={session.project_path}
+                  artifactDir={session.artifact_dir || undefined}
+                  initialMtimeMs={activeFullPdf.mtimeMs}
+                  initialSizeBytes={activeFullPdf.sizeBytes}
+                  autoReload
+                  enableWindowKeyboard={false}
+                  resolveMedia={resolveMedia}
+                  onOpenExternal={() =>
+                    handleOpenMediaExternally(activeFullPdf.targetRelOrAbsPath)
+                  }
+                  onRevealInFinder={() => {
+                    const full = joinWorkspacePath(
+                      session.project_path,
+                      activeFullPdf.targetRelOrAbsPath
+                    );
+                    void gatoIpc.openExternal(full, "finder").catch((err) => {
+                      onNotify(
+                        `Could not reveal file in Finder: ${
+                          err instanceof Error ? err.message : String(err)
+                        }`,
+                        "error",
+                        session.tool
+                      );
+                    });
+                  }}
+                />
+              </div>
+            )
           ) : selectedMediaKind !== null ? (
             <div
               data-testid="file-preview-media"

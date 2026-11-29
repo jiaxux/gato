@@ -731,6 +731,8 @@ pub struct LocalMediaInfo {
     pub filename: String,
     #[serde(default)]
     pub modified_ms: Option<u64>,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
 }
 
 /// Discovered workspace or artifact media entry returned by `list_session_media`.
@@ -899,14 +901,17 @@ mod tests {
             resolved_path: Some("/tmp/report.pdf".into()),
             filename: "report.pdf".into(),
             modified_ms: Some(1_700_000_000_000),
+            mtime_ms: Some(1_700_000_000_000),
         };
         let v = serde_json::to_value(&info).expect("serialize LocalMediaInfo");
         assert_eq!(v["exists"], true);
         assert_eq!(v["sizeBytes"], 1234);
         assert_eq!(v["resolvedPath"], "/tmp/report.pdf");
         assert_eq!(v["modifiedMs"], 1_700_000_000_000u64);
+        assert_eq!(v["mtimeMs"], 1_700_000_000_000u64);
         assert!(v.get("size_bytes").is_none());
         assert!(v.get("modified_ms").is_none());
+        assert!(v.get("mtime_ms").is_none());
 
         let entry = WorkspaceMediaEntry {
             path: "/repo/figures/loss.png".into(),

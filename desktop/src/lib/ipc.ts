@@ -471,6 +471,7 @@ export interface LocalMediaInfo {
   resolvedPath: string | null;
   filename: string;
   modifiedMs?: number | null;
+  mtimeMs?: number | null;
 }
 
 export interface WorkspaceMediaEntry {

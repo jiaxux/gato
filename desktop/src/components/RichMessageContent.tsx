@@ -75,6 +75,11 @@ import {
   type MediaKind,
 } from "../lib/mediaUrl";
 import { InlineMediaCard, MediaLightboxModal } from "./InlineMediaCard";
+import {
+  DisplayMath,
+  InlineMath,
+  stripOuterMathDelimiters,
+} from "./MathBlock";
 
 export interface RichMessageContentProps {
   content: string;
@@ -282,6 +287,81 @@ function renderSyntaxTintedLine(line: string): ReactNode {
     nodes.push(line.slice(lastIdx));
   }
   return nodes.length > 0 ? nodes : line;
+}
+
+const LATEX_TOKEN_RE =
+  /((?<!\\)%.*$|\\[a-zA-Z]+\*?|\\[\\{}[\]$%&#_^~]|[{}])/g;
+
+function renderLatexSyntaxLine(line: string): ReactNode {
+  if (line.length === 0) return "\u00A0";
+  if (line.length > MAX_HIGHLIGHT_LINE_LEN) return line;
+
+  const nodes: ReactNode[] = [];
+  LATEX_TOKEN_RE.lastIndex = 0;
+  let lastIdx = 0;
+  let keyIdx = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = LATEX_TOKEN_RE.exec(line)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(line.slice(lastIdx, match.index));
+    }
+    const token = match[0];
+    let color: string | undefined;
+    if (token.startsWith("%")) {
+      color = "var(--gato-dimmed)";
+    } else if (token.startsWith("\\")) {
+      color = "var(--gato-branch)";
+    } else if (token === "{" || token === "}") {
+      color = "var(--gato-hint)";
+    }
+
+    if (color) {
+      nodes.push(
+        <span key={keyIdx} style={{ color }}>
+          {token}
+        </span>,
+      );
+      keyIdx += 1;
+    } else {
+      nodes.push(token);
+    }
+    lastIdx = match.index + token.length;
+  }
+
+  if (lastIdx < line.length) {
+    nodes.push(line.slice(lastIdx));
+  }
+  return nodes.length > 0 ? nodes : line;
+}
+
+const LATEX_DOCUMENT_CMD_RE =
+  /\\(?:documentclass|usepackage|begin\{document\}|end\{document\}|section\*?|subsection\*?|subsubsection\*?|chapter\*?|part\*?|paragraph\*?|maketitle|title|author|date|bibliography|bibliographystyle|tableofcontents|newcommand|renewcommand|newtheorem|input|include|begin\{(?:figure|table|itemize|enumerate|tabular|tikzpicture|verbatim|lstlisting)\*?\})\b/;
+
+const LATEX_MATH_ENV_RE =
+  /\\begin\{(?:equation|align|gather|multline|eqnarray|cases|dcases|rcases|matrix|bmatrix|pmatrix|vmatrix|Bmatrix|Vmatrix|aligned|gathered|split|array)\*?\}/;
+
+const LATEX_MATH_MACRO_RE =
+  /\\(?:frac|dfrac|tfrac|sqrt|sum|prod|int|iint|iiint|oint|lim|inf|sup|max|min|arg|log|ln|exp|sin|cos|tan|alpha|beta|gamma|delta|epsilon|varepsilon|theta|lambda|mu|nu|pi|rho|sigma|tau|phi|varphi|psi|omega|Gamma|Delta|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega|partial|nabla|infty|cdot|cdots|ldots|times|otimes|oplus|pm|mp|leq|geq|le|ge|neq|ne|approx|equiv|sim|simeq|propto|subset|subseteq|in|notin|forall|exists|rightarrow|leftarrow|Rightarrow|Leftarrow|iff|mapsto|to|mathbb|mathcal|mathbf|mathrm|mathsf|mathfrak|boldsymbol|bm|hat|bar|tilde|vec|dot|ddot|overline|underline|operatorname|left|right)\b/;
+
+/**
+ * Returns true when a fenced `latex` / `tex` snippet represents pure renderable
+ * math rather than a full LaTeX document (`\documentclass`, `\section`, etc.).
+ */
+export function looksLikePureLatexMath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (LATEX_DOCUMENT_CMD_RE.test(trimmed)) return false;
+  if (LATEX_MATH_ENV_RE.test(trimmed)) return true;
+  if (LATEX_MATH_MACRO_RE.test(trimmed)) return true;
+  if (
+    trimmed.length > 4 &&
+    ((trimmed.startsWith("$$") && trimmed.endsWith("$$")) ||
+      (trimmed.startsWith("\\[") && trimmed.endsWith("\\]")))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 // ============================================================================
@@ -876,6 +956,17 @@ const RichCodeBlock = memo(function RichCodeBlock({
   closed,
   onNotify,
 }: RichCodeBlockProps) {
+  const normalizedLang = lang.toLowerCase();
+  const isMathFence = normalizedLang === "math";
+  const isLatexFence = normalizedLang === "latex" || normalizedLang === "tex";
+  const canRenderMath = useMemo(
+    () => isMathFence || (isLatexFence && looksLikePureLatexMath(value)),
+    [isMathFence, isLatexFence, value],
+  );
+
+  const [viewMode, setViewMode] = useState<"rendered" | "source">(() =>
+    isMathFence ? "rendered" : "source",
+  );
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -885,9 +976,12 @@ const RichCodeBlock = memo(function RichCodeBlock({
     };
   }, []);
 
+  const showRendered = canRenderMath && viewMode === "rendered";
+
   const lines = useMemo(() => (value.length === 0 ? [""] : value.split("\n")), [value]);
   const lineCount = lines.length;
   const shouldHighlight = lineCount <= MAX_HIGHLIGHT_LINES;
+  const useLatexTint = isMathFence || isLatexFence;
 
   const handleCopy = useCallback(() => {
     void copyToClipboard(value).then((ok) => {
@@ -901,6 +995,77 @@ const RichCodeBlock = memo(function RichCodeBlock({
       }
     });
   }, [value, onNotify]);
+
+  const renderMathModePill = () => {
+    if (!canRenderMath) return null;
+    if (isMathFence) {
+      return (
+        <div
+          role="group"
+          aria-label="Math display mode"
+          className="inline-flex h-6 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.86)] p-0.5 text-[10.5px] font-medium"
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setViewMode("source");
+            }}
+            aria-pressed={!showRendered}
+            className={`inline-flex h-5 items-center rounded-full px-2 transition-colors cursor-pointer ${
+              !showRendered
+                ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
+                : "text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+            }`}
+          >
+            Source
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setViewMode("rendered");
+            }}
+            aria-pressed={showRendered}
+            className={`inline-flex h-5 items-center rounded-full px-2 transition-colors cursor-pointer ${
+              showRendered
+                ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
+                : "text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+            }`}
+          >
+            Rendered
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          setViewMode((prev) => (prev === "rendered" ? "source" : "rendered"));
+        }}
+        aria-label={showRendered ? "Show LaTeX source" : "Render LaTeX math"}
+        aria-pressed={showRendered}
+        className="inline-flex h-6 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.86)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
+      >
+        {showRendered ? "Source" : "Render"}
+      </button>
+    );
+  };
+
+  if (showRendered) {
+    return (
+      <DisplayMath
+        tex={stripOuterMathDelimiters(value)}
+        copyText={value}
+        streaming={!closed}
+        headerAction={renderMathModePill()}
+        onNotify={onNotify}
+      />
+    );
+  }
 
   return (
     <div
@@ -926,27 +1091,30 @@ const RichCodeBlock = memo(function RichCodeBlock({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            handleCopy();
-          }}
-          aria-label="Copy code"
-          className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
-        >
-          {copied ? (
-            <>
-              <Check className="h-3 w-3 text-[var(--gato-running)]" />
-              <span>Copied</span>
-            </>
-          ) : (
-            <>
-              <Copy className="h-3 w-3" />
-              <span>Copy</span>
-            </>
-          )}
-        </button>
+        <div className="flex items-center gap-1.5">
+          {renderMathModePill()}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleCopy();
+            }}
+            aria-label="Copy code"
+            className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+          >
+            {copied ? (
+              <>
+                <Check className="h-3 w-3 text-[var(--gato-running)]" />
+                <span>Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3 w-3" />
+                <span>Copy</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       <pre className="m-0 overflow-x-auto px-4 py-3 font-mono text-[12.5px] leading-[1.6] text-[var(--gato-text)]">
@@ -954,7 +1122,9 @@ const RichCodeBlock = memo(function RichCodeBlock({
           {shouldHighlight
             ? lines.map((line, idx) => (
                 <span key={idx} className="block">
-                  {renderSyntaxTintedLine(line)}
+                  {useLatexTint
+                    ? renderLatexSyntaxLine(line)
+                    : renderSyntaxTintedLine(line)}
                 </span>
               ))
             : value}
@@ -1316,6 +1486,9 @@ export const RichMessageContent = memo(function RichMessageContent({
               </code>
             );
           }
+
+          case "mathInline":
+            return <InlineMath key={idx} tex={node.tex} />;
 
           case "mention":
             return (
@@ -1905,6 +2078,17 @@ export const RichMessageContent = memo(function RichMessageContent({
                 lang={block.lang}
                 value={block.value}
                 closed={block.closed}
+                onNotify={onNotify}
+              />,
+            );
+            break;
+
+          case "mathBlock":
+            rendered.push(
+              <DisplayMath
+                key={key}
+                tex={block.tex}
+                streaming={block.closed === false}
                 onNotify={onNotify}
               />,
             );

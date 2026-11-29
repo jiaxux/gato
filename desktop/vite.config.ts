@@ -23,6 +23,13 @@ export default defineConfig({
             if (id.includes("/@xterm/") && !id.includes("@xterm/addon-webgl")) {
               return "vendor-xterm";
             }
+            // Keep dynamically imported math & PDF engines in dedicated lazy chunks
+            if (id.includes("/katex/")) {
+              return "vendor-katex";
+            }
+            if (id.includes("/pdfjs-dist/")) {
+              return "vendor-pdfjs";
+            }
           }
           return undefined;
         },

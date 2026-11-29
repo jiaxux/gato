@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import {
   RichMessageContent,
   MAX_INLINE_MEDIA_CARDS,
+  looksLikePureLatexMath,
   stripLocalFileHref,
 } from "../RichMessageContent";
 import {
@@ -1146,5 +1147,177 @@ describe("RichMessageContent", () => {
     fireEvent.click(triggers[2]!);
     expect(screen.getByTestId("media-lightbox")).toBeTruthy();
     expect(onOpenFile).not.toHaveBeenCalled();
+  });
+
+  it("renders inline and display LaTeX math with KaTeX across prose, headings, lists, blockquotes, and tables, and copies LaTeX cleanly", async () => {
+    const writeText = mockClipboard();
+    const onNotify = vi.fn();
+
+    const md = [
+      "## Identity: $e^{i\\pi} + 1 = 0$",
+      "",
+      "Price is $10 to $20 (with $PATH set), while energy is $E = mc^2$ and \\(\\alpha + \\beta\\).",
+      "",
+      "$$",
+      "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+      "$$",
+      "",
+      "\\begin{equation}",
+      "\\mathcal{L}(\\theta) = \\frac{1}{N} \\sum_{i=1}^{N} \\ell_i \\label{eq:loss}",
+      "\\end{equation}",
+      "",
+      "\\begin{multline*}",
+      "a + b \\\\",
+      "+ c",
+      "\\end{multline*}",
+      "",
+      "> [!NOTE]",
+      "> Norm $\\|x\\|_2$ in $\\mathbb{R}^3$",
+      "",
+      "- Complexity: $O(n \\log n)$",
+      "",
+      "| Metric | Formula |",
+      "| --- | --- |",
+      "| Abs | $|x|$ |",
+    ].join("\n");
+
+    const { container } = render(
+      <RichMessageContent content={md} onNotify={onNotify} />,
+    );
+
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-math-inline="true"][data-math-rendered="true"]'),
+      ).toHaveLength(7);
+      expect(
+        container.querySelectorAll('[data-math-display="true"][data-math-rendered="true"]'),
+      ).toHaveLength(3);
+    });
+
+    // KaTeX HTML + accessible MathML rendered cleanly with zero error spans
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(10);
+    expect(container.querySelectorAll(".katex-display")).toHaveLength(3);
+    expect(container.querySelectorAll(".katex-mathml").length).toBeGreaterThanOrEqual(10);
+    expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
+
+    // Currency & shell variables stayed untouched plain text
+    expect(container.textContent).toContain("$10 to $20");
+    expect(container.textContent).toContain("$PATH");
+
+    // Copy LaTeX button copies exact raw TeX (including `\label{eq:loss}` on equation #2)
+    const copyButtons = screen.getAllByRole("button", { name: "Copy LaTeX" });
+    expect(copyButtons).toHaveLength(3);
+
+    fireEvent.click(copyButtons[0]!);
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+      ),
+    );
+    expect(onNotify).toHaveBeenCalledWith("Copied LaTeX", "success");
+
+    fireEvent.click(copyButtons[1]!);
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        "\\begin{equation}\n\\mathcal{L}(\\theta) = \\frac{1}{N} \\sum_{i=1}^{N} \\ell_i \\label{eq:loss}\n\\end{equation}",
+      ),
+    );
+  });
+
+  it("falls back calmly to monospace on malformed or incomplete streaming math without crashing or showing red error boxes", async () => {
+    const md = [
+      "Streaming inline $\\frac{1}{$ mid-token.",
+      "",
+      "$$",
+      "\\begin{align}",
+      "x &= \\frac{1}{",
+    ].join("\n");
+
+    const { container } = render(<RichMessageContent content={md} />);
+
+    // Wait a tick for KaTeX (already cached or loading) to evaluate
+    await waitFor(() => {
+      const inlineFallback = container.querySelector(
+        '[data-math-inline="true"][data-math-fallback="true"]',
+      );
+      const displayFallback = container.querySelector(
+        '[data-math-display="true"][data-math-fallback="true"]',
+      );
+      expect(inlineFallback).toBeTruthy();
+      expect(displayFallback).toBeTruthy();
+    });
+
+    // Zero harsh red `.katex-error` elements!
+    expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
+    expect(container.textContent).toContain("\\frac{1}{");
+    expect(container.textContent).toContain("x &= \\frac{1}{");
+  });
+
+  it("renders fenced math blocks by default with Source|Rendered pill and offers 1-click Render toggle only for pure-math latex/tex blocks", async () => {
+    expect(looksLikePureLatexMath("\\begin{align} a &= b \\end{align}")).toBe(true);
+    expect(looksLikePureLatexMath("\\frac{1}{2} + \\sqrt{x}")).toBe(true);
+    expect(
+      looksLikePureLatexMath(
+        "\\documentclass{article}\n\\usepackage{amsmath}\n\\section{Intro}",
+      ),
+    ).toBe(false);
+
+    const md = [
+      "```math",
+      "\\nabla \\times \\mathbf{E} = -\\frac{\\partial \\mathbf{B}}{\\partial t}",
+      "```",
+      "",
+      "```latex",
+      "\\begin{align}",
+      "  f(x) &= x^2 + 1",
+      "\\end{align}",
+      "```",
+      "",
+      "```latex",
+      "\\documentclass{article}",
+      "\\usepackage{amsmath}",
+      "\\section{Introduction}",
+      "Hello world.",
+      "```",
+    ].join("\n");
+
+    const { container } = render(<RichMessageContent content={md} />);
+
+    // 1. ```math renders as DisplayMath by default; ```latex defaults to code blocks (2 code blocks initially)
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-math-display="true"][data-math-rendered="true"]'),
+      ).toHaveLength(1);
+    });
+    expect(container.querySelectorAll('[data-rich-code="true"]')).toHaveLength(2);
+
+    // Toggle ```math from Rendered -> Source -> Rendered
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    expect(container.querySelectorAll('[data-rich-code="true"]')).toHaveLength(3);
+    expect(container.querySelectorAll('[data-math-display="true"]')).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Rendered" }));
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-math-display="true"][data-math-rendered="true"]'),
+      ).toHaveLength(1);
+    });
+
+    // 2. Only the pure-math ```latex block has the 1-click Render button (not the \documentclass block!)
+    const renderButtons = screen.getAllByRole("button", { name: "Render LaTeX math" });
+    expect(renderButtons).toHaveLength(1);
+
+    fireEvent.click(renderButtons[0]!);
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-math-display="true"][data-math-rendered="true"]'),
+      ).toHaveLength(2);
+    });
+    // Only the full \documentclass block remains as code
+    expect(container.querySelectorAll('[data-rich-code="true"]')).toHaveLength(1);
+
+    // Switch the pure-math latex block back to source
+    fireEvent.click(screen.getByRole("button", { name: "Show LaTeX source" }));
+    expect(container.querySelectorAll('[data-rich-code="true"]')).toHaveLength(2);
   });
 });

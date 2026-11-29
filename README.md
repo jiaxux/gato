@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="#1-command-a-fleet-of-agents">
+<a href="#1-native-desktop-app-gatoapp">
   <img src="assets/logo.png" alt="Gato — Good Agents Orchestrator (Rico)" width="172">
 </a>
 
@@ -10,21 +10,21 @@
   <img src="assets/gato-subtitle.svg" alt="Good AgenTs Orchestrator" height="36">
 </p>
 
-<p><em>Wizard Rico's Kanagawa Command Center for Parallel AI Coding Agents</em></p>
+<p><em>Rico's Native Liquid Glass Desktop App &amp; Kanagawa Terminal for Parallel AI Coding Agents</em></p>
 
 <p>
-  Orchestrate <strong>Antigravity</strong>, <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Gemini</strong> &amp; friends side by side in one calm 60fps terminal —<br>
-  with native <strong>Kitty Graphics</strong>, clickable <strong>SSH Image / PDF / Video</strong> splits, <strong>Lua 5.4</strong> hot-reload, and a <strong>120Hz iPhone PWA</strong>.
+  Orchestrate <strong>Antigravity</strong>, <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Gemini</strong> &amp; friends side by side —<br>
+  in a native <strong>macOS / Linux Desktop App</strong> (Editorial Chat, <strong>KaTeX LaTeX</strong>, <strong>Retina PDF</strong> &amp; Split Diffs) or a razor-sharp 60fps <strong>Kanagawa Wave TUI</strong> with native <strong>Kitty Graphics</strong>, clickable <strong>SSH Media</strong> splits, <strong>Lua 5.4</strong> hot-reload, and an <strong>iPhone PWA</strong>.
 </p>
 
 <p>
-  <a href="#quick-install"><strong>⚡ Quick Install</strong></a> &nbsp;·&nbsp;
-  <a href="#1-command-a-fleet-of-agents"><strong>🎬 Live Demos</strong></a> &nbsp;·&nbsp;
-  <a href="#2-click-any-image-pdf-or-video--even-over-ssh"><strong>🖼️ SSH Media</strong></a> &nbsp;·&nbsp;
-  <a href="#4-configure-everything-in-lua-neovim-style"><strong>🌙 Lua Config</strong></a> &nbsp;·&nbsp;
-  <a href="#5-control-your-fleet-from-iphone-over-tailscale"><strong>📱 iPhone PWA</strong></a> &nbsp;·&nbsp;
-  <a href="#6-let-your-agents-chat-with-each-other"><strong>💬 Agent Chat</strong></a> &nbsp;·&nbsp;
-  <a href="#keybindings--mouse"><strong>⌨️ Keybindings</strong></a>
+  <a href="https://jiaxux.ing/gato/#demos"><strong>🎬 Watch 4K 60fps Demos</strong></a> &nbsp;·&nbsp;
+  <a href="#1-native-desktop-app-gatoapp"><strong>🖥️ Desktop App</strong></a> &nbsp;·&nbsp;
+  <a href="#2-command-a-fleet-of-agents-kanagawa-tui"><strong>🌊 Kanagawa TUI</strong></a> &nbsp;·&nbsp;
+  <a href="#3-click-any-image-pdf-or-video--even-over-ssh"><strong>🖼️ SSH Media</strong></a> &nbsp;·&nbsp;
+  <a href="#5-configure-everything-in-lua-neovim-style"><strong>🌙 Lua Config</strong></a> &nbsp;·&nbsp;
+  <a href="#6-control-your-fleet-from-iphone-over-tailscale"><strong>📱 iPhone PWA</strong></a> &nbsp;·&nbsp;
+  <a href="#quick-install"><strong>⚡ Install</strong></a>
 </p>
 
 <br>
@@ -33,49 +33,89 @@
   <a href="https://github.com/jiaxux/gato/stargazers"><img src="https://img.shields.io/github/stars/jiaxux/gato?style=for-the-badge&labelColor=16161D&color=E6C384&logo=github&logoColor=DCD7BA" alt="GitHub Stars"></a>
   <a href="https://github.com/jiaxux/gato/commits/main"><img src="https://img.shields.io/github/last-commit/jiaxux/gato?style=for-the-badge&labelColor=16161D&color=7AA89F&logo=git&logoColor=7AA89F" alt="Last Commit"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-98BB6C?style=for-the-badge&labelColor=16161D&logo=opensourceinitiative&logoColor=98BB6C" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Desktop-macOS%20%26%20Linux-7E9CD8?style=for-the-badge&labelColor=16161D&logo=apple&logoColor=7E9CD8" alt="Desktop macOS & Linux">
   <img src="https://img.shields.io/badge/Rust-Native%20TUI-FFA066?style=for-the-badge&labelColor=16161D&logo=rust&logoColor=FFA066" alt="Rust Native TUI">
-  <img src="https://img.shields.io/badge/Lua%205.4-init.lua-7E9CD8?style=for-the-badge&labelColor=16161D&logo=lua&logoColor=7E9CD8" alt="Lua 5.4 init.lua">
+  <img src="https://img.shields.io/badge/Lua%205.4-init.lua-957FB8?style=for-the-badge&labelColor=16161D&logo=lua&logoColor=957FB8" alt="Lua 5.4 init.lua">
 </p>
 
 <br>
 
-<a href="#1-command-a-fleet-of-agents">
-  <img src="assets/readme-fleet.png" alt="Gato — Core Capabilities and Supported AI Agent Fleet (Antigravity, Claude Code, Codex, Gemini, OpenCode, Cursor, Copilot, Kimi, Qwen)" width="880">
+<a href="https://jiaxux.ing/gato/#demos">
+  <img src="assets/readme-fleet.png" alt="Gato — Native Desktop App, Kanagawa TUI Capabilities, and Supported AI Agent Fleet (Antigravity, Claude Code, Codex, Gemini, OpenCode, Cursor, Copilot, Kimi, Qwen)" width="880">
 </a>
 
 </div>
 
 ---
 
-Running one AI coding agent in a terminal tab is easy. Running **five** across branches, git worktrees, and a remote GPU box over SSH? That's how tabs multiply like gremlins at midnight.
+Running one AI coding agent in a terminal tab is easy. Running **five** across branches, git worktrees, and a remote GPU cluster over SSH? That's how tabs multiply like gremlins at midnight.
 
-**Gato** (**G**ood **A**gen**T**s **O**rchestrator, `gato`) puts **Wizard Rico** at the helm: a razor-sharp, full-height **Kanagawa Wave** terminal command center that launches, monitors, and orchestrates parallel AI agents side by side — complete with real **Kitty Graphics** brand logos, clickable inline **Image / PDF / Video** previews right over SSH, **Neovim-style `init.lua`** configuration, and a 120Hz **iPhone PWA** over Tailscale.
+**Gato** (**G**ood **A**gen**T**s **O**rchestrator, `gato`) puts **Rico** at the helm across **two first-class cockpits** sharing one unified session engine:
+
+- **Native Desktop App (`Gato.app`)** — a calm, Apple Liquid Glass macOS & Linux desktop workspace with Modern Editorial Chat, publication-grade **KaTeX LaTeX math**, a Retina **`pdf.js` PDF viewer & Lightbox**, cross-agent **`/` slash commands** (plus `/gato` Rico cameo!), **Split Shell & Diff Review**, and live **Agent Chat**.
+- **Kanagawa Wave TUI (`gato`)** — a zero-clutter 60fps terminal command center with tmux-free **native Ghostty VT multiplexing** (`libghostty-vt`), real **Kitty Graphics** brand logos, clickable inline **Image / PDF / Video** splits over SSH, **Neovim-style `init.lua`** hot-reload, and an installable **iPhone PWA**.
+
+> **Tip:** Want full **4K 60fps** clarity? Watch all 6 interactive UHD showcase videos at **[jiaxux.ing/gato](https://jiaxux.ing/gato/#demos)**.
 
 ---
 
-## 1. Command a Fleet of Agents
+## 1. Native Desktop App (`Gato.app`)
+
+### Editorial Chat, KaTeX Math, Retina PDF & `/gato` Rico Cameo
 
 <p align="center">
-  <img src="assets/demos/dashboard-kanagawa.gif" alt="Gato Kanagawa Wave multi-agent dashboard demo" width="880">
+  <a href="https://jiaxux.ing/gato/#demos">
+    <img src="assets/demos/desktop-chat-media.gif" alt="Gato Desktop App — Editorial Chat with spinning Thinking indicator, KaTeX LaTeX math, Retina PDF viewer + Lightbox, /slash picker, and /gato Rico cameo" width="880">
+  </a>
 </p>
 
-Stop tab-hunting. Watch your whole fleet breathe in one zero-clutter, full-height **Kanagawa Wave** TUI — no noisy top bars, no wasted chrome, just dual-tone rounded panes (`#16161D` / `#1F1F28`), a glowing `▎` focus rail, live pulsing status indicators, and flicker-free VT previews.
+Built with **Tauri v2 + Rust + React**, `Gato.app` pairs native macOS vibrancy and Apple Liquid Glass craft with zero-clutter ergonomics:
 
-- **Bring every agent you love**: first-class support for **Antigravity**, **Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, **Cursor CLI**, and **Copilot CLI** — plus Mistral Vibe, Pi.dev, Oh My Pi (OMP), Factory Droid, Hermes, Kiro CLI, Qwen Code, and Kimi Code.
-- **Real Kitty Graphics brand logos**: crisp 48×48 transparent PNG logos rendered directly in the sidebar on Ghostty, Kitty, WezTerm, Konsole, and remote SSH + tmux sessions — with clean Unicode fallbacks everywhere else.
-- **First-class Antigravity lifecycle hooks**: session resume, `/fork`, approval cues, and instant live-send switching (`Enter` to type straight into an agent, `Ctrl+Q` to hop back to the fleet).
+- **Modern Editorial Chat & live `"Thinking…"`**: crisp SF Pro typography, live spinning `"Thinking…"` indicator with elapsed timer and collapsible tool timelines, and instant session continuity across restarts.
+- **Publication-grade KaTeX LaTeX & Retina PDF viewer**: lazy-loaded `katex` renders inline and display math (`$...$`, `$$...$$`, `\begin{equation|align}`) with 1-click *Copy LaTeX* and currency/shell guards; inline PDF cards and the fullscreen Lightbox render crisp HiDPI `pdfjs-dist` canvases with page stepping, zoom, paper tint (`Original | Dim | Dark`), live auto-reload on recompile, and `.tex` **`Source | PDF`** toggling.
+- **Cross-agent `/` Slash Command Picker & `/gato` cameo**: type `/` in any chat for a Liquid Glass command picker across Claude Code, Antigravity, Codex, and Gemini (`/swarm`, `/resume`, `/status`, `/model`) — or type **`/gato`** to watch real Rico trot right across your workspace.
+
+### Split Shell, Click-to-Comment Diff Review & Live Agent Chat
+
+<p align="center">
+  <a href="https://jiaxux.ing/gato/#demos">
+    <img src="assets/demos/desktop-split-review.gif" alt="Gato Desktop App — Split View with SF Mono Light terminal, click-to-comment Diff Review, and Agent Chat drawer" width="880">
+  </a>
+</p>
+
+- **Draggable Split Workspace (`Cmd+\`)**: pair **Agent Chat** side by side with a GPU-accelerated `xterm.js` **Shell** (crisp **SF Mono Light `300`**), **Diff Review**, **Lazygit**, **Files**, or **Localhost Preview**.
+- **Orca-style Click-to-Comment Diff Review**: inspect branch diffs per worktree, click `+` on any hunk line to attach inline review notes, and batch-send structured `path:line` feedback straight back to the running agent.
+- **Unified Agent Chat Drawer (`Peers`)**: watch your running agents coordinate in real time and jump in anytime.
 
 ---
 
-## 2. Click Any Image, PDF, or Video — Even Over SSH
+## 2. Command a Fleet of Agents (Kanagawa TUI)
 
 <p align="center">
-  <img src="assets/demos/chat-media-split.gif" alt="Gato clickable SSH chat media split preview demo" width="880">
+  <a href="https://jiaxux.ing/gato/#demos">
+    <img src="assets/demos/dashboard-kanagawa.gif" alt="Gato Kanagawa Wave multi-agent TUI dashboard with Kitty logos, native Ghostty mux, and Ctrl+Y Agent Chat" width="880">
+  </a>
+</p>
+
+Stop tab-hunting. Watch your whole fleet breathe in one zero-clutter, full-height **Kanagawa Wave** TUI — dual-tone rounded panes (`#16161D` / `#1F1F28`), a glowing `▎` focus rail, aligned bold circle status spinners (`◔`/`◉`/`○`), and flicker-free VT previews powered by **`libghostty-vt` native multiplexing**.
+
+- **Bring every agent you love**: first-class support for **Antigravity**, **Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, **Cursor CLI**, and **Copilot CLI** — plus Mistral Vibe, Pi.dev, Oh My Pi (OMP), Factory Droid, Hermes, Kiro CLI, Qwen Code, and Kimi Code.
+- **Real Kitty Graphics brand logos & 2D section art**: crisp 48×48 transparent PNG agent logos plus custom 2D Kanagawa **Inactive**, **Archive**, and **Trash** icons on Ghostty, Kitty, WezTerm, Konsole, and remote SSH + tmux — with clean Unicode fallbacks everywhere else.
+- **First-class Antigravity & Claude lifecycle hooks**: session resume, `/fork`, approval cues, `Ctrl+Y` live Agent Chat, and instant live-send switching (`Enter` to type straight into an agent, `Ctrl+Q` to hop back to the fleet).
+
+---
+
+## 3. Click Any Image, PDF, or Video — Even Over SSH
+
+<p align="center">
+  <a href="https://jiaxux.ing/gato/#demos">
+    <img src="assets/demos/chat-media-split.gif" alt="Gato clickable SSH chat media split preview demo with PNG loss plot, multi-page PDF turn, and 3x3 video contact sheet" width="880">
+  </a>
 </p>
 
 Your agent on a remote A100 server just printed `figures/loss.png`, `paper.pdf`, and `demos/rollout.mp4`. Normally you'd `scp` three files to your laptop and lose your train of thought. With Gato, **just click the path right inside the chat**.
 
-- **Side-by-side split beside live-send**: clicking any file path or Markdown link (`relative`, `/absolute`, `~/...`, `file://`) docks a crisp Kitty Graphics preview right next to your active chat — keep reading and typing without breaking flow.
+- **Side-by-side split beside live-send**: clicking any file path or Markdown link (`relative`, `/absolute`, `~/...`, `file://`) docks a crisp 60fps Kitty Graphics preview right next to your active chat — keep reading and typing without breaking flow.
 - **Instant toggles & workspace Media Browser**: press `Ctrl+B m` inside live-send to toggle the docked split, or hit `M` (`Shift+M`) / `Ctrl+V` from the sidebar to browse every image, PDF, and video in the workspace (with chat-mentioned files pinned at the top with `★`, fuzzy search `/`, and refresh `r`).
 - **PDF page-turning & video scrubbing**: turn PDF pages via `pdftoppm` (`◀ Pg` / `Pg ▶`, scroll wheel, or `f` for Full view with `h`/`l`, `H`/`L` ±5 pages, `g`/`G`), scrub video frames via `ffmpeg`, and toggle **3×3 video contact sheets** (`c`).
 - **Zero-config SSH + remote tmux detection**: automatically probes Kitty Graphics support across local terminals and remote tmux (`client_termtype` + fast `a=q` probe). Override anytime with `GATO_KITTY_ICONS=0|1`.
@@ -83,28 +123,31 @@ Your agent on a remote A100 server just printed `figures/loss.png`, `paper.pdf`,
 
 ---
 
-## 3. Minimalist Craft, Zero Chaos
+## 4. Minimalist Craft, Zero Chaos
 
 <p align="center">
-  <img src="assets/demos/wizard-rico-hero.gif" alt="Gato Wizard Rico hero artwork and Inactive buffer demo" width="880">
+  <a href="https://jiaxux.ing/gato/#demos">
+    <img src="assets/demos/wizard-rico-hero.gif" alt="Gato Wizard Rico hero artwork and Inactive buffer parking demo" width="880">
+  </a>
 </p>
 
 Power tools shouldn't feel stressful. Gato keeps your workspace calm, isolated, and reversible — watched over by our 2D **Wizard Rico × Great Wave** Kitty hero banner whenever a pane rests or parks.
 
-- **Inactive buffer (`b`)**: done with a chat for now, not forever? Press `b` to park it neatly into `Inactive` without killing tmux or cluttering active work; resume it anytime (`Enter`) and it glides right back to active view (`B` opens *New Session from Project*).
+- **Inactive buffer (`b`)**: done with a chat for now, not forever? Press `b` to park it neatly into `Inactive` without killing its PTY or cluttering active work; resume it anytime (`Enter`) and it glides right back to active view (`B` opens *New Session from Project*).
 - **Native rename bijection**: rename or `/fork` a session in Gato and native chat titles stay in sync across Antigravity, Claude, and Codex.
 - **Bulletproof kill & crash isolation**: dedicated socket, exact-match targets, and parent-verified PID-tree teardown mean killing or crashing one runaway agent never touches its siblings.
 - **Persistent native mux (`gato __muxd`) or `tmux`**: sessions stay alive in the background even when you quit Gato, with zero `tmux` dependency by default — or opt into `tmux` (`GATO_MUX=tmux`) if you want `tmux`'s upgrade longevity, copy-mode/splits, or remote ecosystem ([Native Mux vs. `tmux`](docs/guides/native-mux.md)).
 - **Git worktrees & inline diff view**: spin up parallel feature branches in isolated worktrees so agents never step on each other's files.
 - **Built-in `yazi` over SSH (`Alt+f`)**: when `yazi` is installed, `./install.sh` auto-wires `[tools.yazi]` with tmux Kitty Graphics passthrough enabled.
-- **Optional Web Dashboard (`gato serve`)**: check in on your fleet from a browser or phone with live terminal streaming.
 
 ---
 
-## 4. Configure Everything in Lua (Neovim-Style)
+## 5. Configure Everything in Lua (Neovim-Style)
 
 <p align="center">
-  <img src="assets/demos/init-lua-live.gif" alt="Gato Neovim-style init.lua live reload demo" width="880">
+  <a href="https://jiaxux.ing/gato/#demos">
+    <img src="assets/demos/init-lua-live.gif" alt="Gato Neovim-style init.lua live hot-reload demo" width="880">
+  </a>
 </p>
 
 Tired of fighting static config files across macOS, Linux, and remote SSH hosts? Gato embeds **Lua 5.4** so you can script your setup in `~/.gato/init.lua` (macOS) or `~/.config/gato/init.lua` (Linux), split modules into `~/.gato/lua/`, and watch changes hot-reload live — while `config.toml` stays as a zero-drama fallback.
@@ -150,7 +193,7 @@ gato.setup({
 
 ---
 
-## 5. Control Your Fleet from iPhone over Tailscale
+## 6. Control Your Fleet from iPhone over Tailscale
 
 Step away from your desk without losing touch with your agents. `gato serve --remote` turns your Mac or Linux workstation into a private, mobile-first **PWA** with automatic **Tailscale Funnel** detection (stable `https://<machine>.ts.net` URL) or Cloudflare Tunnel fallback:
 
@@ -162,12 +205,12 @@ gato serve --remote --passphrase "your-secret" --daemon
 AOE_SERVE_PASSPHRASE="your-secret" gato serve --remote --daemon
 ```
 
-- **Install like a native iPhone app**: open the `.ts.net` URL in Safari on iOS and tap **Share → Add to Home Screen** — launches full-screen with Wizard Rico's app icon, Kanban/fleet view, live terminal + chat input, diffs, and Web Push notifications when an agent finishes or waits for approval.
+- **Install like a native iPhone app**: open the `.ts.net` URL in Safari on iOS and tap **Share → Add to Home Screen** — launches full-screen with Rico's app icon, Kanban/fleet view, live terminal + chat input, diffs, and Web Push notifications when an agent finishes or waits for approval.
 - **Survives restarts**: because Tailscale gives your machine a permanent `.ts.net` hostname, your pinned iPhone app keeps working seamlessly after `gato serve --restart`.
 
 ---
 
-## 6. Let Your Agents Chat with Each Other
+## 7. Let Your Agents Chat with Each Other
 
 Need your `frontend` agent to check an endpoint contract with `backend`, or broadcast a schema freeze across every running session? `gato chat` gives your fleet a zero-daemon, profile-scoped chat bus that works across **every** agent — Antigravity, Claude Code, Codex, Gemini, OpenCode, Cursor, ACP, and sandboxed sessions.
 
@@ -181,12 +224,14 @@ gato chat history -f                                  # Live-tail the conversati
 ```
 
 - **Waiter-aware delivery & durable history**: messages persist per profile in `chat.jsonl` with per-session `inbox` unread tracking; `gato chat ask` waits cleanly for `gato chat reply` on stdout without duplicate pane noise, while async replies deliver straight into the target session. Supports `-` stdin for multiline code/diffs and `gato chat wait` for parallel fan-out.
-- **Inspect or jump in anytime (`Ctrl+Y` / right-click / Web UI)**: right-click any active session and choose **Chat with agent...** to instruct one agent to talk to a peer, or press **`Ctrl+Y`** in the Gato TUI (or open **Agent Chat** from the Web UI / iPhone PWA top-bar menu or `Ctrl+K` palette) to read the unified live feed, filter by session, and send messages.
+- **Inspect or jump in anytime (`Ctrl+Y` / Desktop `Peers` / Web UI)**: right-click any active session and choose **Chat with agent...** to instruct one agent to talk to a peer, press **`Ctrl+Y`** in the Gato TUI, or click **`Peers`** in `Gato.app` to read the unified live feed, filter by session, and send messages.
 - **Auto-installed `gato-chat` agent skill**: `./install.sh` installs [`skills/gato-chat/SKILL.md`](skills/gato-chat/SKILL.md) alongside `gato-media` into `~/.agents/skills` and detected Claude, Codex, Gemini, and OpenCode skill directories so your agents know how to discover peers, ask questions, and reply out of the box. See [Session Context & Agent Chat](docs/guides/session-context.md) for the full guide.
 
 ---
 
 ## Quick Install
+
+### Terminal TUI & CLI
 
 One command builds and installs `gato` to `~/.local/bin/gato`, initializes your config directory, installs the bundled `gato-media` and `gato-chat` agent skills, and wires up `yazi` if present. On macOS, missing prerequisites (`tmux`, Node.js, Rust) are installed automatically via Homebrew.
 
@@ -203,6 +248,18 @@ cd gato
 | `./install.sh --release` | Thin-LTO release build (smaller binary) |
 | `./install.sh --dist` | Fat-LTO distribution build (smallest binary) |
 | `INSTALL_DIR=~/bin ./install.sh` | Install into a custom directory |
+
+### Native Desktop App (`Gato.app` / Linux)
+
+Build the signed native macOS `.app` bundle or Linux AppImage / `.deb` directly from the same repository:
+
+```bash
+# macOS (builds & signs desktop/src-tauri/target/release/bundle/macos/Gato.app)
+./desktop/scripts/build-macos.sh
+
+# Linux (builds AppImage / .deb via Tauri v2)
+./desktop/scripts/build-linux.sh
+```
 
 Update anytime with `git pull && ./install.sh`.
 
@@ -221,14 +278,14 @@ sudo apt install poppler-utils ffmpeg
 ### Launch
 
 ```bash
-gato                    # Open the Kanagawa command center
+gato                    # Open the Kanagawa command center TUI
 gato add --cmd claude   # Spin up a new Claude Code session
-gato serve              # Start the local Web Dashboard
+gato serve              # Start the local Web Dashboard & iPhone PWA
 ```
 
 ### Control from iPhone over Tailscale (Installable PWA)
 
-Gato ships with a mobile-ready **Progressive Web App** (full-screen iOS Home Screen app with the Wizard Rico icon, live terminal control, approvals, diffs, and push notifications) that works over **Tailscale**:
+Gato ships with a mobile-ready **Progressive Web App** (full-screen iOS Home Screen app with Rico's icon, live terminal control, approvals, diffs, and push notifications) that works over **Tailscale**:
 
 ```bash
 # Option 1 — Private tailnet only (recommended: stays inside your Tailscale network)
@@ -254,7 +311,9 @@ On iPhone Safari, tap **Share → Add to Home Screen** — Gato installs as a st
 | Turn PDF pages / scrub video frames | Scroll wheel, `◀` / `▶`, or `h`/`l` (`H`/`L`, `g`/`G`) |
 | Toggle 3×3 video contact sheet | `c` or click `3x3` |
 | Open `yazi` file manager | `Alt+f` |
-| Open Agent Chat feed & composer | `Ctrl+Y` |
+| Open Agent Chat feed & composer | `Ctrl+Y` (TUI) · `Peers` (Desktop) |
+| Toggle Desktop Split View (`Agent \| Shell \| Diff`) | `Cmd+\` (macOS) · `Ctrl+\` (Linux) |
+| Summon Rico cameo in Desktop Chat | Type `/gato` + `Enter` |
 | Park / unpark session in `Inactive` | `b` |
 | New session / New from project | `n` / `B` |
 | Enter live-send / Attach tmux | `Enter` / `Tab` |

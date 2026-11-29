@@ -13,7 +13,7 @@
 //! - Strict canonical path confinement (`root`, `artifact_dir`, `$HOME`, temp dirs)
 //! - Regular files only + strict media-extension allowlist
 //! - `X-Content-Type-Options: nosniff`, `Content-Disposition: inline`,
-//!   `Accept-Ranges: bytes`, `Cache-Control: private, no-cache`, `ETag`, and
+//!   `Accept-Ranges: bytes`, `Cache-Control: private, no-store, no-cache`, `ETag`, and
 //!   `Content-Security-Policy: sandbox` on SVGs.
 
 use std::collections::{HashSet, VecDeque};
@@ -409,6 +409,7 @@ fn resolve_local_media_impl(
             resolved_path: Some(resolved.canonical.to_string_lossy().into_owned()),
             filename: resolved.filename,
             modified_ms: Some(resolved.modified_ms),
+            mtime_ms: Some(resolved.modified_ms),
         },
         Err(_) => LocalMediaInfo {
             exists: false,
@@ -418,6 +419,7 @@ fn resolve_local_media_impl(
             resolved_path: None,
             filename: fallback_filename(path),
             modified_ms: None,
+            mtime_ms: None,
         },
     }
 }
@@ -1082,7 +1084,7 @@ where
         let resp = "HTTP/1.1 204 No Content\r\n\
                     Access-Control-Allow-Origin: *\r\n\
                     Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
-                    Access-Control-Allow-Headers: Range, Content-Type, Authorization\r\n\
+                    Access-Control-Allow-Headers: Range, Content-Type, Authorization, Cache-Control, Pragma, If-None-Match\r\n\
                     Access-Control-Max-Age: 600\r\n\
                     Content-Length: 0\r\n\
                     Connection: close\r\n\r\n";
@@ -1203,7 +1205,7 @@ where
             "HTTP/1.1 304 Not Modified\r\n\
              ETag: {etag}\r\n\
              Accept-Ranges: bytes\r\n\
-             Cache-Control: private, no-cache\r\n\
+             Cache-Control: private, no-store, no-cache\r\n\
              Access-Control-Allow-Origin: *\r\n\
              Connection: close\r\n\r\n"
         );
@@ -1217,7 +1219,7 @@ where
         ""
     };
 
-    // 8. HTTP 206 Partial Content Range streaming (supports AVPlayer scrubbing & PDFKit)
+    // 8. HTTP 206 Partial Content Range streaming (supports AVPlayer scrubbing & PDF.js)
     if let Some(range_val) = req.range.as_deref() {
         let Some((start, end)) = parse_streaming_byte_range(range_val, total) else {
             let resp = format!(
@@ -1247,7 +1249,7 @@ where
              Accept-Ranges: bytes\r\n\
              Content-Disposition: inline\r\n\
              X-Content-Type-Options: nosniff\r\n\
-             Cache-Control: private, no-cache\r\n\
+             Cache-Control: private, no-store, no-cache\r\n\
              ETag: {etag}\r\n\
              Access-Control-Allow-Origin: *\r\n\
              Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type, ETag\r\n\
@@ -1270,7 +1272,7 @@ where
          Accept-Ranges: bytes\r\n\
          Content-Disposition: inline\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Cache-Control: private, no-cache\r\n\
+         Cache-Control: private, no-store, no-cache\r\n\
          ETag: {etag}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type, ETag\r\n\
@@ -1309,7 +1311,7 @@ fn apply_common_headers(
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_DISPOSITION, "inline")
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header(header::CACHE_CONTROL, "private, no-store, no-cache")
         .header(header::ETAG, etag)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(
@@ -1686,7 +1688,7 @@ mod tests {
             resp.headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
-            Some("private, no-cache")
+            Some("private, no-store, no-cache")
         );
         assert_eq!(
             resp.headers()
@@ -2003,7 +2005,7 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200 OK"), "head={head}");
         assert!(head.contains("Content-Type: video/mp4"));
         assert!(head.contains("Accept-Ranges: bytes"));
-        assert!(head.contains("Cache-Control: private, no-cache"));
+        assert!(head.contains("Cache-Control: private, no-store, no-cache"));
         assert!(head.contains("X-Content-Type-Options: nosniff"));
         assert!(head.contains("Content-Disposition: inline"));
         assert_eq!(body.len(), video_bytes.len());
@@ -2308,5 +2310,111 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(escaped.status_and_message().0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn pdf_response_includes_no_store_etag_and_resolve_reports_updated_mtime_ms() {
+        let workspace = tempdir().expect("workspace");
+        let pdf_path = workspace.path().join("fig1_overview.pdf");
+        let v1_bytes = b"%PDF-1.7\n% version 1\n";
+        fs::write(&pdf_path, v1_bytes).expect("write v1 pdf");
+
+        let root_str = workspace.path().to_string_lossy().into_owned();
+        let info1 = resolve_local_media_with_home(
+            "fig1_overview.pdf",
+            Some(&root_str),
+            None,
+            Some(workspace.path()),
+        );
+        assert!(info1.exists);
+        assert_eq!(info1.kind.as_deref(), Some("pdf"));
+        assert_eq!(info1.mime.as_deref(), Some("application/pdf"));
+        assert!(info1.mtime_ms.is_some());
+        assert_eq!(info1.mtime_ms, info1.modified_ms);
+        assert_eq!(info1.size_bytes, v1_bytes.len() as u64);
+
+        // 1. Custom scheme `gato-media://` returns Cache-Control with no-store and ETag
+        let scheme_url = format!(
+            "gato-media://localhost/file?path=fig1_overview.pdf&root={}",
+            encode_query(&root_str),
+        );
+        let scheme_resp =
+            handle_request_with_home(build_get(&scheme_url, None), Some(workspace.path()));
+        assert_eq!(scheme_resp.status(), StatusCode::OK);
+        let scheme_cc = scheme_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .expect("Cache-Control header");
+        assert!(scheme_cc.contains("no-store"), "scheme_cc={scheme_cc}");
+        assert!(scheme_resp.headers().get(header::ETAG).is_some());
+        assert_eq!(scheme_resp.body().as_slice(), v1_bytes);
+
+        // 2. Loopback HTTP/1.1 Range server returns Cache-Control with no-store + ETag
+        let token = generate_media_server_token();
+        let ctx = MediaServerContext {
+            port: 54323,
+            token: token.clone(),
+            home: Some(workspace.path().to_path_buf()),
+            extra_allowed_roots: Vec::new(),
+        };
+        let (head1, body1) = run_duplex_http(
+            &format!(
+                "GET /media?token={token}&path=fig1_overview.pdf&root={}&v={} HTTP/1.1\r\nHost: 127.0.0.1:54323\r\n\r\n",
+                encode_query(&root_str),
+                info1.mtime_ms.unwrap_or(0),
+            ),
+            &ctx,
+        )
+        .await;
+        assert!(head1.starts_with("HTTP/1.1 200 OK"), "head1={head1}");
+        assert!(
+            head1.contains("Content-Type: application/pdf"),
+            "head1={head1}"
+        );
+        assert!(head1.contains("no-store"), "head1={head1}");
+        let etag1 = head1
+            .lines()
+            .find_map(|l| l.strip_prefix("ETag: "))
+            .expect("ETag v1")
+            .trim()
+            .to_string();
+        assert_eq!(body1, v1_bytes);
+
+        // 3. Simulate `latexmk` recompiling the PDF on disk with new content/size
+        let v2_bytes = b"%PDF-1.7\n% version 2 recompiled by latexmk with extra bytes\n";
+        fs::write(&pdf_path, v2_bytes).expect("write v2 pdf");
+
+        let info2 = resolve_local_media_with_home(
+            "fig1_overview.pdf",
+            Some(&root_str),
+            None,
+            Some(workspace.path()),
+        );
+        assert!(info2.exists);
+        assert!(info2.mtime_ms.is_some());
+        assert_eq!(info2.mtime_ms, info2.modified_ms);
+        assert_eq!(info2.size_bytes, v2_bytes.len() as u64);
+        assert!(info2.mtime_ms >= info1.mtime_ms);
+
+        let (head2, body2) = run_duplex_http(
+            &format!(
+                "GET /media?token={token}&path=fig1_overview.pdf&root={}&v={} HTTP/1.1\r\nHost: 127.0.0.1:54323\r\n\r\n",
+                encode_query(&root_str),
+                info2.mtime_ms.unwrap_or(0),
+            ),
+            &ctx,
+        )
+        .await;
+        assert!(head2.starts_with("HTTP/1.1 200 OK"), "head2={head2}");
+        assert!(head2.contains("no-store"), "head2={head2}");
+        let etag2 = head2
+            .lines()
+            .find_map(|l| l.strip_prefix("ETag: "))
+            .expect("ETag v2")
+            .trim()
+            .to_string();
+        assert_ne!(etag1, etag2);
+        assert_eq!(body2, v2_bytes);
     }
 }
