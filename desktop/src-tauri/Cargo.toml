@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "gato-desktop"
+version = "1.15.0"
+description = "Gato Desktop — Cross-platform Liquid Glass command center for parallel AI coding agents"
+authors = ["Gato Contributors"]
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+name = "gato_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+portable-pty = "0.9"
+notify = "8.2"
+dirs = "6"
+glob = "0.3"
+base64 = "0.22"
+libc = "0.2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+window-vibrancy = "0.6"
+
+[dev-dependencies]
+tempfile = "3"

@@ -83,3 +83,9 @@ website/src/pages/docs/development/internals/*.md
 web/coverage/
 web/playwright-report/
 web/playwright-live-report/
+
+# Cross-platform desktop app build artifacts (Tauri v2)
+desktop/node_modules/
+desktop/dist/
+desktop/tsconfig.tsbuildinfo
+desktop/src-tauri/target/

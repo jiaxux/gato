@@ -1,0 +1,774 @@
+//! Shared IPC & REST wire models for Gato Desktop.
+//!
+//! Field names and serde defaults mirror `src/server/api/{sessions,chat,system}.rs`
+//! in `/Users/jixing/Code/gato` verbatim so the desktop frontend and `gato serve`
+//! stay in strict lockstep without failing on omitted optional fields.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+// ============================================================================
+// Sessions
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanupDefaults {
+    #[serde(default)]
+    pub delete_worktree: bool,
+    #[serde(default)]
+    pub delete_branch: bool,
+    #[serde(default)]
+    pub delete_sandbox: bool,
+    #[serde(default)]
+    pub delete_to_trash: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceRepoSummary {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanSummary {
+    #[serde(default)]
+    pub current_step_title: Option<String>,
+    #[serde(default)]
+    pub completed: u32,
+    #[serde(default)]
+    pub total: u32,
+}
+
+fn default_view() -> String {
+    "terminal".to_string()
+}
+
+/// Wire representation of a session returned by `GET /api/sessions` and
+/// single-session mutation endpoints.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GatoSession {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub project_path: String,
+    #[serde(default)]
+    pub artifact_dir: String,
+    #[serde(default)]
+    pub group_path: String,
+    #[serde(default)]
+    pub tool: String,
+    /// PascalCase wire status (`Running`, `Waiting`, `Idle`, `Stopped`, `Error`,
+    /// `Starting`, `Creating`, `Deleting`, `Unknown`).
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub dormant: bool,
+    #[serde(default)]
+    pub yolo_mode: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_accessed_at: Option<String>,
+    #[serde(default)]
+    pub idle_entered_at: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub main_repo_path: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub base_branch_override: Option<String>,
+    #[serde(default)]
+    pub is_sandboxed: bool,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub ssh_remote_tmux: bool,
+    #[serde(default)]
+    pub scratch: bool,
+    #[serde(default)]
+    pub favorited: bool,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub urgent: bool,
+    #[serde(default)]
+    pub pinned_at: Option<String>,
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub snoozed_until: Option<String>,
+    #[serde(default)]
+    pub trashed_at: Option<String>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub has_managed_worktree: bool,
+    #[serde(default)]
+    pub has_cleanable_worktree: bool,
+    #[serde(default)]
+    pub tie_workdir_to_name: bool,
+    #[serde(default)]
+    pub default_name: bool,
+    #[serde(default)]
+    pub has_terminal: bool,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub cleanup_defaults: CleanupDefaults,
+    #[serde(default)]
+    pub remote_owner: Option<String>,
+    #[serde(default)]
+    pub remote_owner_key: Option<String>,
+    #[serde(default = "default_view")]
+    pub view: String,
+    #[serde(default)]
+    pub acp_capable: bool,
+    #[serde(default)]
+    pub acp_can_fork: bool,
+    #[serde(default)]
+    pub acp_session_id: Option<String>,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    #[serde(default)]
+    pub claude_fullscreen: bool,
+    #[serde(default)]
+    pub workspace_repos: Vec<WorkspaceRepoSummary>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub plan_summary: Option<PlanSummary>,
+    #[serde(default)]
+    pub chat_unread: usize,
+    #[serde(default)]
+    pub chat_active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionsEnvelope {
+    #[serde(default)]
+    pub sessions: Vec<GatoSession>,
+    #[serde(default)]
+    pub workspace_ordering: Vec<String>,
+}
+
+/// Request payload for `POST /api/sessions` (Local, Worktree, Sandbox, Scratch,
+/// Fork, Structured, and Remote SSH sessions).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateSessionPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub path: String,
+    pub tool: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub yolo_mode: bool,
+    #[serde(default)]
+    pub worktree_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub create_new_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub sandbox: bool,
+    #[serde(default)]
+    pub extra_args: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_image: Option<String>,
+    #[serde(default)]
+    pub extra_env: Vec<String>,
+    #[serde(default)]
+    pub extra_repo_paths: Vec<String>,
+    #[serde(default)]
+    pub command_override: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub scratch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_hooks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub ssh_remote_tmux: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeleteSessionOptions {
+    #[serde(default)]
+    pub delete_worktree: bool,
+    #[serde(default)]
+    pub delete_branch: bool,
+    #[serde(default)]
+    pub delete_sandbox: bool,
+    #[serde(default)]
+    pub force_delete: bool,
+    #[serde(default)]
+    pub keep_scratch: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionOutputResponse {
+    #[serde(default)]
+    pub lines: usize,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub content: String,
+}
+
+// ============================================================================
+// Agent Chat Bus
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatKind {
+    #[default]
+    Message,
+    Ask,
+    Reply,
+    Broadcast,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub seq: u64,
+    pub ts: String,
+    pub from_id: String,
+    pub from_title: String,
+    #[serde(default)]
+    pub from_tool: String,
+    #[serde(default)]
+    pub to_id: Option<String>,
+    #[serde(default)]
+    pub to_group: Option<String>,
+    #[serde(default)]
+    pub to_title: String,
+    #[serde(default)]
+    pub reply_to: Option<u64>,
+    #[serde(default)]
+    pub kind: ChatKind,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub delivered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPeerSummary {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub is_self: bool,
+    #[serde(default)]
+    pub is_structured: bool,
+    #[serde(default)]
+    pub unread: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChatPeersResponse {
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub peers: Vec<ChatPeerSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChatMessagesResponse {
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub latest_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeliveryOutcome {
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default)]
+    pub woke_waiter: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BroadcastRecipientResult {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendChatPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ChatKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default = "default_true")]
+    pub deliver: bool,
+    #[serde(default = "default_true")]
+    pub revive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendChatResponse {
+    pub profile: String,
+    pub message: ChatMessage,
+    #[serde(default)]
+    pub delivery: Option<DeliveryOutcome>,
+    #[serde(default)]
+    pub recipients: Option<Vec<BroadcastRecipientResult>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstructChatPayload {
+    pub from: String,
+    pub to: String,
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstructChatResponse {
+    pub profile: String,
+    pub message: ChatMessage,
+    pub delivery: DeliveryOutcome,
+}
+
+// ============================================================================
+// Git Diff
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiffFileSummary {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub additions: usize,
+    #[serde(default)]
+    pub deletions: usize,
+    #[serde(default)]
+    pub repo_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoBaseInfo {
+    #[serde(default)]
+    pub repo_name: Option<String>,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default)]
+    pub base_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiffFilesResponse {
+    #[serde(default)]
+    pub files: Vec<DiffFileSummary>,
+    #[serde(default)]
+    pub per_repo_bases: Vec<RepoBaseInfo>,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiffFileContent {
+    pub file: DiffFileSummary,
+    #[serde(default)]
+    pub old_content: String,
+    #[serde(default)]
+    pub new_content: String,
+    #[serde(default)]
+    pub patch: String,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionFilesResponse {
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionFileContentResponse {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+// ============================================================================
+// System, Profiles, Agents, SSH & Themes
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileInfo {
+    pub name: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentInfo {
+    #[serde(default)]
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub binary: String,
+    #[serde(default)]
+    pub host_only: bool,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub install_hint: String,
+    #[serde(default)]
+    pub oneshot_capable: bool,
+    #[serde(default)]
+    pub acp_capable: bool,
+    #[serde(default)]
+    pub acp_installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostEntry {
+    pub alias: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub recent: bool,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// Complete resolved theme palette matching Gato's `themes/builtin/*.toml`
+/// plus full 16-color ANSI palette for `@xterm/xterm`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub name: String,
+    /// `"dark"` or `"light"`
+    pub appearance: String,
+    pub background: String,
+    pub border: String,
+    pub terminal_border: String,
+    pub selection: String,
+    pub session_selection: String,
+    pub title: String,
+    pub text: String,
+    pub dimmed: String,
+    pub hint: String,
+    pub running: String,
+    pub waiting: String,
+    pub fresh_idle: String,
+    pub idle: String,
+    pub unread: String,
+    pub error: String,
+    pub terminal_active: String,
+    pub group: String,
+    pub search: String,
+    pub accent: String,
+    pub diff_add: String,
+    pub diff_delete: String,
+    pub diff_modified: String,
+    pub diff_header: String,
+    pub help_key: String,
+    pub branch: String,
+    pub sandbox: String,
+    /// 16 ANSI terminal colors (0..7 normal, 8..15 bright) for `@xterm/xterm`.
+    pub ansi: [String; 16],
+    pub cursor: String,
+    pub cursor_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThemeSummary {
+    pub name: String,
+    pub appearance: String,
+    pub background: String,
+    pub accent: String,
+    pub text: String,
+    pub builtin: bool,
+}
+
+/// Subset of `~/.gato/config.toml` surfaced to the desktop UI so both terminal
+/// `gato` and `Gato Desktop` behave identically from one shared config.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GatoConfigSnapshot {
+    #[serde(default)]
+    pub default_profile: String,
+    #[serde(default)]
+    pub theme_name: String,
+    #[serde(default)]
+    pub theme_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tmux_socket_name: Option<String>,
+    #[serde(default)]
+    pub mux_backend: Option<String>,
+    #[serde(default)]
+    pub mux_vt_engine: Option<String>,
+    #[serde(default)]
+    pub mux_detach_key: Option<String>,
+    #[serde(default)]
+    pub mux_scrollback_lines: Option<usize>,
+    #[serde(default = "default_true")]
+    pub unread_indicator: bool,
+    #[serde(default = "default_true")]
+    pub favorites_first: bool,
+    #[serde(default = "default_true")]
+    pub delete_to_trash: bool,
+    #[serde(default)]
+    pub yolo_mode_default: bool,
+    #[serde(default = "default_snooze_minutes")]
+    pub snooze_duration_minutes: u32,
+    #[serde(default)]
+    pub row_tag: String,
+    #[serde(default)]
+    pub idle_decay_minutes: u64,
+    #[serde(default)]
+    pub archived_section_collapsed: bool,
+    #[serde(default)]
+    pub inactive_section_collapsed: bool,
+    #[serde(default)]
+    pub recent_ssh_hosts: Vec<String>,
+}
+
+fn default_snooze_minutes() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppBootstrapInfo {
+    pub app_dir: String,
+    pub platform: String,
+    pub daemon_url: Option<String>,
+    pub daemon_running: bool,
+    pub daemon_error: Option<String>,
+    pub gato_binary: Option<String>,
+    pub default_profile: String,
+    pub tmux_socket: Option<String>,
+    pub mux_backend: String,
+    pub mux_socket: Option<String>,
+    pub mux_vt_engine: Option<String>,
+    pub mux_daemon_running: bool,
+    pub tmux_available: bool,
+    pub active_theme: ThemePalette,
+    pub available_themes: Vec<ThemeSummary>,
+    pub config: GatoConfigSnapshot,
+    pub remote_ssh_tools: Vec<String>,
+}
+
+// ============================================================================
+// PTY Streaming
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MuxBackendKind {
+    /// Persistent detached Ghostty/PTY daemon (`gato __muxd`) over Unix socket.
+    #[default]
+    Native,
+    /// Legacy external `tmux` server attach (`tmux attach-session`).
+    Tmux,
+    /// Direct in-process `portable-pty` (zero `tmux`, zero external daemon).
+    Direct,
+}
+
+impl MuxBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Tmux => "tmux",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtyPaneKind {
+    Agent,
+    Terminal,
+    ContainerTerminal,
+    Lazygit,
+}
+
+impl PtyPaneKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Terminal => "terminal",
+            Self::ContainerTerminal => "container_terminal",
+            Self::Lazygit => "lazygit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtyAttachResult {
+    pub key: String,
+    pub tmux_session: String,
+    pub reused_warm: bool,
+    pub backend: MuxBackendKind,
+}
+
+/// Discriminated union streamed over Tauri v2 `Channel<PtyEvent>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum PtyEvent {
+    /// Base64-encoded raw VT/ANSI byte chunk from the attached PTY.
+    Data { data: String },
+    /// The attached terminal stream or child process exited/detached.
+    Exited { reason: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_minimal_and_full_session_response_with_pascal_case_status() {
+        let minimal = r#"{
+            "id": "abc123456789",
+            "title": "backend-api",
+            "project_path": "/Users/dev/api",
+            "tool": "claude",
+            "status": "Running"
+        }"#;
+        let s: GatoSession = serde_json::from_str(minimal).expect("decode minimal session");
+        assert_eq!(s.id, "abc123456789");
+        assert_eq!(s.status, "Running");
+        assert_eq!(s.view, "terminal");
+        assert!(!s.unread);
+        assert_eq!(s.chat_unread, 0);
+        assert!(s.ssh_host.is_none());
+
+        let rich = r#"{
+            "id": "deadbeef1234",
+            "title": "gpu-train",
+            "project_path": "~/models",
+            "group_path": "research",
+            "tool": "codex",
+            "status": "Waiting",
+            "ssh_host": "ubuntu@gpu-box:2222",
+            "ssh_remote_tmux": true,
+            "favorited": true,
+            "unread": true,
+            "urgent": false,
+            "chat_unread": 3,
+            "chat_active": true,
+            "branch": "feat/glass",
+            "has_terminal": true,
+            "profile": "main"
+        }"#;
+        let s2: GatoSession = serde_json::from_str(rich).expect("decode rich session");
+        assert_eq!(s2.ssh_host.as_deref(), Some("ubuntu@gpu-box:2222"));
+        assert!(s2.ssh_remote_tmux);
+        assert_eq!(s2.chat_unread, 3);
+        assert!(s2.chat_active);
+        assert!(s2.unread);
+        assert!(s2.favorited);
+    }
+
+    #[test]
+    fn decodes_chat_message_and_peers_envelope() {
+        let json = r#"{
+            "profile": "main",
+            "latest_seq": 42,
+            "messages": [
+                {
+                    "seq": 42,
+                    "ts": "2026-11-29T12:00:00Z",
+                    "from_id": "abc123",
+                    "from_title": "backend",
+                    "from_tool": "claude",
+                    "to_id": "def456",
+                    "to_title": "frontend",
+                    "reply_to": 41,
+                    "kind": "reply",
+                    "body": "Updated `src/api.rs:12` for @frontend #41",
+                    "delivered": true
+                }
+            ]
+        }"#;
+        let resp: ChatMessagesResponse =
+            serde_json::from_str(json).expect("decode chat messages response");
+        assert_eq!(resp.profile, "main");
+        assert_eq!(resp.latest_seq, 42);
+        assert_eq!(resp.messages.len(), 1);
+        assert_eq!(resp.messages[0].kind, ChatKind::Reply);
+        assert_eq!(resp.messages[0].reply_to, Some(41));
+        assert!(resp.messages[0].delivered);
+    }
+}

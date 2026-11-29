@@ -1,0 +1,699 @@
+/**
+ * Orca-inspired Workspace File Explorer & Code Preview pane.
+ * Lists workspace files via `gatoIpc.listSessionFiles`, previews contents via
+ * `gatoIpc.readSessionFile`, renders line-numbered syntax-tinted code (strictly
+ * O(N) pure React spans), and offers 1-click `@path` / `@path:line` insertion
+ * directly into the active agent!
+ */
+
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AtSign,
+  Check,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  FolderTree,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RefreshCw,
+  Search,
+} from "lucide-react";
+import {
+  gatoIpc,
+  type GatoSession,
+  type SessionFileContentResponse,
+  type ThemePalette,
+} from "../lib/ipc";
+import type { ToastTone } from "../lib/uiTypes";
+
+export interface FilePreviewPaneProps {
+  session: GatoSession;
+  theme: ThemePalette;
+  selectedFilePath: string | null;
+  compact?: boolean;
+  onSelectFile: (path: string | null) => void;
+  onInsertPathToAgent: (mention: string) => void;
+  onNotify: (message: string, tone?: ToastTone) => void;
+}
+
+export const INITIAL_PREVIEW_LINES = 1500;
+const PREVIEW_LINES_STEP = 1500;
+
+const TOKEN_RE =
+  /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|fn|pub|struct|enum|impl|trait|match|return|if|else|for|while|loop|async|await|import|export|from|type|interface|class|def|use|mod|where|true|false|null|undefined|None|Some|Ok|Err)\b|\b\d+(?:\.\d+)?\b)/g;
+
+const KEYWORDS = new Set([
+  "const",
+  "let",
+  "var",
+  "fn",
+  "pub",
+  "struct",
+  "enum",
+  "impl",
+  "trait",
+  "match",
+  "return",
+  "if",
+  "else",
+  "for",
+  "while",
+  "loop",
+  "async",
+  "await",
+  "import",
+  "export",
+  "from",
+  "type",
+  "interface",
+  "class",
+  "def",
+  "use",
+  "mod",
+  "where",
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "None",
+  "Some",
+  "Ok",
+  "Err",
+]);
+
+function renderSyntaxTintedLine(line: string): React.ReactNode {
+  if (line.length === 0) return "\u00A0";
+  if (line.length > 600) return line; // Fast path for minified lines
+
+  const nodes: React.ReactNode[] = [];
+  TOKEN_RE.lastIndex = 0;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null = TOKEN_RE.exec(line);
+  let keyIdx = 0;
+
+  while (match !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(line.slice(lastIdx, match.index));
+    }
+    const token = match[0];
+    let color: string | undefined;
+    if (token.startsWith("//") || token.startsWith("#")) {
+      color = "var(--gato-dimmed)";
+    } else if (
+      token.startsWith('"') ||
+      token.startsWith("'") ||
+      token.startsWith("`")
+    ) {
+      color = "var(--gato-running)";
+    } else if (KEYWORDS.has(token)) {
+      color = "var(--gato-group)";
+    } else if (/^\d/.test(token)) {
+      color = "var(--gato-waiting)";
+    }
+
+    if (color) {
+      nodes.push(
+        <span key={keyIdx} style={{ color }}>
+          {token}
+        </span>
+      );
+      keyIdx += 1;
+    } else {
+      nodes.push(token);
+    }
+
+    lastIdx = match.index + token.length;
+    if (token.length === 0) {
+      TOKEN_RE.lastIndex += 1;
+    }
+    match = TOKEN_RE.exec(line);
+  }
+
+  if (lastIdx < line.length) {
+    nodes.push(line.slice(lastIdx));
+  }
+  return nodes;
+}
+
+function extensionDotColor(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".rs")) return "var(--gato-unread)";
+  if (lower.endsWith(".ts") || lower.endsWith(".tsx")) return "var(--gato-accent)";
+  if (lower.endsWith(".js") || lower.endsWith(".jsx")) return "var(--gato-waiting)";
+  if (lower.endsWith(".py")) return "var(--gato-running)";
+  if (lower.endsWith(".json") || lower.endsWith(".toml") || lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+    return "var(--gato-group)";
+  }
+  if (lower.endsWith(".css") || lower.endsWith(".scss") || lower.endsWith(".html")) {
+    return "var(--gato-diff-header)";
+  }
+  if (lower.endsWith(".md")) return "var(--gato-text)";
+  return "var(--gato-dimmed)";
+}
+
+function splitPath(path: string): { name: string; dir: string } {
+  const idx = path.lastIndexOf("/");
+  if (idx < 0) return { name: path, dir: "" };
+  return { name: path.slice(idx + 1), dir: path.slice(0, idx) };
+}
+
+function joinWorkspacePath(root: string, rel: string): string {
+  if (!root) return rel;
+  if (rel.startsWith("/")) return rel;
+  return `${root.replace(/\/+$/, "")}/${rel.replace(/^\/+/, "")}`;
+}
+
+interface CodePreviewSurfaceProps {
+  selectedFilePath: string;
+  fileData: SessionFileContentResponse | null;
+  visibleLineLimit: number;
+  onShowMore: () => void;
+  onShowAll: (totalLines: number) => void;
+  onInsertPathToAgent: (mention: string) => void;
+}
+
+/**
+ * Memoized code surface: slices lines BEFORE regex syntax tinting and stays
+ * completely isolated from file-tree filter & copy-button re-renders.
+ */
+const CodePreviewSurface = memo(function CodePreviewSurface({
+  selectedFilePath,
+  fileData,
+  visibleLineLimit,
+  onShowMore,
+  onShowAll,
+  onInsertPathToAgent,
+}: CodePreviewSurfaceProps) {
+  const contentLines = useMemo(() => {
+    if (!fileData || fileData.is_binary) return [];
+    return fileData.content.split("\n");
+  }, [fileData]);
+
+  const visibleRawLines = useMemo(
+    () => contentLines.slice(0, visibleLineLimit),
+    [contentLines, visibleLineLimit]
+  );
+
+  const renderedLines = useMemo(
+    () => visibleRawLines.map((line) => renderSyntaxTintedLine(line)),
+    [visibleRawLines]
+  );
+
+  return (
+    <div>
+      {fileData?.truncated && (
+        <div
+          className="px-3 py-1 text-[11px] border-b"
+          style={{
+            backgroundColor: "rgb(var(--gato-waiting-rgb) / 0.1)",
+            borderColor: "rgb(var(--gato-waiting-rgb) / 0.2)",
+            color: "var(--gato-waiting)",
+          }}
+        >
+          File truncated for fast preview.
+        </div>
+      )}
+
+      <div className="py-2 font-mono text-[12px] leading-[1.6]">
+        {renderedLines.map((nodes, idx) => {
+          const lineNum = idx + 1;
+          return (
+            <div
+              key={lineNum}
+              className="group flex items-stretch hover:bg-[var(--glass-hover)]"
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  onInsertPathToAgent(`@${selectedFilePath}:${lineNum} `)
+                }
+                title={`Insert @${selectedFilePath}:${lineNum} into agent`}
+                className="w-12 shrink-0 pr-3 text-right select-none tabular-nums cursor-pointer opacity-45 group-hover:opacity-100"
+                style={{ color: "var(--gato-dimmed)" }}
+              >
+                {lineNum}
+              </button>
+              <pre
+                className="flex-1 min-w-0 pr-4 whitespace-pre"
+                style={{ color: "var(--gato-text)" }}
+              >
+                {nodes}
+              </pre>
+            </div>
+          );
+        })}
+      </div>
+
+      {contentLines.length > renderedLines.length && (
+        <div
+          className="mx-4 mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs"
+          style={{
+            borderColor: "rgb(var(--gato-border-rgb) / 0.28)",
+            backgroundColor: "rgb(var(--gato-surface-rgb) / 0.45)",
+          }}
+        >
+          <span style={{ color: "var(--gato-dimmed)" }}>
+            Showing {renderedLines.length.toLocaleString()} of{" "}
+            {contentLines.length.toLocaleString()} lines
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onShowMore}
+              className="liquid-glass-pill rounded-lg px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+              style={{ color: "var(--gato-text)" }}
+            >
+              Show next {PREVIEW_LINES_STEP.toLocaleString()} lines
+            </button>
+            <button
+              type="button"
+              onClick={() => onShowAll(contentLines.length)}
+              className="rounded-lg px-2.5 py-1 text-[11px] font-medium cursor-pointer hover:bg-[var(--glass-hover)]"
+              style={{ color: "var(--gato-dimmed)" }}
+            >
+              Show all
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
+export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
+  session,
+  selectedFilePath,
+  compact = false,
+  onSelectFile,
+  onInsertPathToAgent,
+  onNotify,
+}) => {
+  const [files, setFiles] = useState<string[]>([]);
+  const [truncatedList, setTruncatedList] = useState(false);
+  const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const [filter, setFilter] = useState("");
+  const [showTree, setShowTree] = useState(!compact || !selectedFilePath);
+
+  const [fileData, setFileData] = useState<SessionFileContentResponse | null>(null);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [visibleLineLimit, setVisibleLineLimit] = useState(INITIAL_PREVIEW_LINES);
+
+  const mountedRef = useRef(true);
+  const filesReqSeqRef = useRef(0);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      filesReqSeqRef.current += 1;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const loadFiles = useCallback(async () => {
+    const reqSeq = ++filesReqSeqRef.current;
+    if (session.ssh_host) return;
+    setLoadingList(true);
+    setListError(null);
+    try {
+      const resp = await gatoIpc.listSessionFiles(session.id);
+      if (!mountedRef.current || reqSeq !== filesReqSeqRef.current) return;
+      setFiles(resp.files);
+      setTruncatedList(resp.truncated);
+    } catch (err) {
+      if (!mountedRef.current || reqSeq !== filesReqSeqRef.current) return;
+      setListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current && reqSeq === filesReqSeqRef.current) {
+        setLoadingList(false);
+      }
+    }
+  }, [session.id, session.ssh_host]);
+
+  useEffect(() => {
+    setFilter("");
+    setFileData(null);
+    setFileError(null);
+    setVisibleLineLimit(INITIAL_PREVIEW_LINES);
+    void loadFiles();
+  }, [loadFiles]);
+
+  // Reset progressive line window when switching selected file
+  useEffect(() => {
+    setVisibleLineLimit(INITIAL_PREVIEW_LINES);
+  }, [session.id, selectedFilePath]);
+
+  // If a file is selected via Cmd+P while compact, prioritize showing code
+  useEffect(() => {
+    if (compact && selectedFilePath) {
+      setShowTree(false);
+    }
+  }, [compact, selectedFilePath]);
+
+  useEffect(() => {
+    if (!selectedFilePath || session.ssh_host) {
+      setFileData(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingFile(true);
+    setFileError(null);
+
+    gatoIpc
+      .readSessionFile(session.id, selectedFilePath)
+      .then((res) => {
+        if (!cancelled) setFileData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setFileError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingFile(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [session.id, session.ssh_host, selectedFilePath]);
+
+  const filteredFiles = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return files.slice(0, 300);
+    const terms = q.split(/\s+/).filter(Boolean);
+    const out: string[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+      const candidate = files[i];
+      const lower = candidate.toLowerCase();
+      let ok = true;
+      for (let t = 0; t < terms.length; t += 1) {
+        if (!lower.includes(terms[t])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        out.push(candidate);
+        if (out.length >= 250) break;
+      }
+    }
+    return out;
+  }, [files, filter]);
+
+  const handleShowMoreLines = useCallback(() => {
+    setVisibleLineLimit((n) => n + PREVIEW_LINES_STEP);
+  }, []);
+
+  const handleShowAllLines = useCallback((total: number) => {
+    setVisibleLineLimit(total);
+  }, []);
+
+  const handleCopyPath = useCallback(async () => {
+    if (!selectedFilePath) return;
+    try {
+      await navigator.clipboard.writeText(selectedFilePath);
+      if (!mountedRef.current) return;
+      setCopied(true);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 1200);
+    } catch {
+      onNotify("Could not copy path to clipboard", "error");
+    }
+  }, [selectedFilePath, onNotify]);
+
+  const handleOpenInEditor = useCallback(async () => {
+    if (!selectedFilePath) return;
+    const full = joinWorkspacePath(session.project_path, selectedFilePath);
+    try {
+      await gatoIpc.openExternal(full, "cursor");
+    } catch {
+      try {
+        await gatoIpc.openExternal(full, "vscode");
+      } catch (err) {
+        onNotify(
+          `Could not open editor: ${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      }
+    }
+  }, [selectedFilePath, session.project_path, onNotify]);
+
+  if (session.ssh_host) {
+    return (
+      <div
+        className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-2"
+        style={{ backgroundColor: "var(--gato-bg)" }}
+      >
+        <FolderTree className="w-7 h-7" style={{ color: "var(--gato-dimmed)" }} />
+        <p className="text-sm font-medium" style={{ color: "var(--gato-text)" }}>
+          Local File Explorer is unavailable for Remote SSH sessions
+        </p>
+        <p className="text-xs max-w-sm" style={{ color: "var(--gato-dimmed)" }}>
+          Browse files directly in your SSH session on{" "}
+          <span className="font-mono">{session.ssh_host}</span>.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
+      style={{ backgroundColor: "var(--gato-bg)" }}
+    >
+      {/* Top File Preview Toolbar */}
+      <div
+        className="shrink-0 h-9 px-3 flex items-center justify-between gap-2 border-b text-xs"
+        style={{
+          borderColor: "rgb(var(--gato-border-rgb) / 0.25)",
+          backgroundColor: "rgb(var(--gato-surface-rgb) / 0.45)",
+        }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setShowTree((v) => !v)}
+            className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+            title={showTree ? "Hide file list" : "Show file list"}
+            style={{ color: "var(--gato-dimmed)" }}
+          >
+            {showTree ? (
+              <PanelLeftClose className="w-3.5 h-3.5" />
+            ) : (
+              <PanelLeftOpen className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {selectedFilePath ? (
+            <span className="font-mono truncate" style={{ color: "var(--gato-text)" }}>
+              {selectedFilePath}
+            </span>
+          ) : (
+            <span style={{ color: "var(--gato-dimmed)" }}>
+              Workspace Files ({files.length}
+              {truncatedList ? "+" : ""})
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {selectedFilePath && (
+            <>
+              <button
+                type="button"
+                onClick={() => onInsertPathToAgent(`@${selectedFilePath} `)}
+                className="liquid-glass-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-0.5 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-90"
+                style={{
+                  backgroundColor: "rgb(var(--gato-accent-rgb) / 0.2)",
+                  borderColor: "rgb(var(--gato-accent-rgb) / 0.45)",
+                  color: "var(--gato-text)",
+                }}
+                title="Insert @path into active agent"
+              >
+                <AtSign className="w-3 h-3" style={{ color: "var(--gato-accent)" }} />
+                <span>Insert @path</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyPath()}
+                className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                title="Copy relative path"
+                style={{ color: "var(--gato-dimmed)" }}
+              >
+                {copied ? (
+                  <Check className="w-3.5 h-3.5" style={{ color: "var(--gato-running)" }} />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleOpenInEditor()}
+                className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                title="Open file in external editor"
+                style={{ color: "var(--gato-dimmed)" }}
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void loadFiles()}
+            className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+            title="Refresh workspace files"
+            style={{ color: "var(--gato-dimmed)" }}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? "animate-spin" : ""}`} />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {showTree && (
+          <div
+            className="w-60 shrink-0 border-r flex flex-col overflow-hidden"
+            style={{
+              borderColor: "rgb(var(--gato-border-rgb) / 0.22)",
+              backgroundColor: "rgb(var(--gato-surface-rgb) / 0.24)",
+            }}
+          >
+            <div
+              className="p-2 border-b"
+              style={{ borderColor: "rgb(var(--gato-border-rgb) / 0.18)" }}
+            >
+              <div
+                className="flex items-center gap-1.5 px-2 py-1 rounded-lg border"
+                style={{
+                  backgroundColor: "rgb(var(--gato-bg-rgb) / 0.65)",
+                  borderColor: "rgb(var(--gato-border-rgb) / 0.28)",
+                }}
+              >
+                <Search className="w-3 h-3 shrink-0" style={{ color: "var(--gato-dimmed)" }} />
+                <input
+                  type="text"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  placeholder="Filter files…"
+                  className="w-full bg-transparent text-xs outline-none"
+                  style={{ color: "var(--gato-text)" }}
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-1.5 flex flex-col gap-0.5">
+              {listError ? (
+                <div className="p-2 text-xs" style={{ color: "var(--gato-error)" }}>
+                  {listError}
+                </div>
+              ) : filteredFiles.length === 0 ? (
+                <div className="p-3 text-xs text-center" style={{ color: "var(--gato-dimmed)" }}>
+                  {loadingList ? "Indexing workspace…" : "No matching files"}
+                </div>
+              ) : (
+                filteredFiles.map((path) => {
+                  const selected = path === selectedFilePath;
+                  const { name, dir } = splitPath(path);
+                  return (
+                    <button
+                      key={path}
+                      type="button"
+                      onClick={() => onSelectFile(path)}
+                      className="w-full text-left px-2 py-1 rounded-lg flex items-center gap-2 cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: selected
+                          ? "rgb(var(--gato-accent-rgb) / 0.16)"
+                          : "transparent",
+                      }}
+                    >
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: extensionDotColor(path) }}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className="text-xs truncate"
+                          style={{
+                            color: selected ? "var(--gato-accent)" : "var(--gato-text)",
+                          }}
+                        >
+                          {name}
+                        </div>
+                        {dir && (
+                          <div
+                            className="text-[10px] font-mono truncate"
+                            style={{ color: "var(--gato-dimmed)" }}
+                          >
+                            {dir}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Code Preview Surface */}
+        <div className="flex-1 min-w-0 overflow-auto">
+          {!selectedFilePath ? (
+            <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-2">
+              <FileCode2 className="w-7 h-7" style={{ color: "var(--gato-dimmed)" }} />
+              <p className="text-sm font-medium" style={{ color: "var(--gato-text)" }}>
+                Select a file to preview
+              </p>
+              <p className="text-xs max-w-xs" style={{ color: "var(--gato-dimmed)" }}>
+                Use <span className="font-mono">⌘P</span> for instant fuzzy open, or click any
+                line number to insert <span className="font-mono">@path:line</span> into your
+                agent.
+              </p>
+            </div>
+          ) : loadingFile ? (
+            <div className="p-6 flex items-center gap-2 text-xs" style={{ color: "var(--gato-dimmed)" }}>
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              <span>Loading {selectedFilePath}…</span>
+            </div>
+          ) : fileError ? (
+            <div className="p-6 text-xs" style={{ color: "var(--gato-error)" }}>
+              {fileError}
+            </div>
+          ) : fileData?.is_binary ? (
+            <div className="p-6 text-xs" style={{ color: "var(--gato-dimmed)" }}>
+              Binary file cannot be rendered as text.
+            </div>
+          ) : (
+            <CodePreviewSurface
+              selectedFilePath={selectedFilePath}
+              fileData={fileData}
+              visibleLineLimit={visibleLineLimit}
+              onShowMore={handleShowMoreLines}
+              onShowAll={handleShowAllLines}
+              onInsertPathToAgent={onInsertPathToAgent}
+            />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export default FilePreviewPane;
