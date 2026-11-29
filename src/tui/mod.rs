@@ -292,8 +292,20 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         std::process::exit(1);
     }
 
-    // Check for coding tools (no-agents case is handled inside the TUI)
-    let available_tools = crate::tmux::AvailableTools::detect();
+    // Fast pure-Rust PATH scan (<1ms, zero subprocesses) so Frame 1 renders
+    // immediately without blocking 0.5-2.5s on a login shell. Always kick off
+    // the authoritative background backfill so Settings / NewSessionDialog hit
+    // a warm memo; only block on the full probe when zero tools were found in
+    // the inherited PATH so the NoAgents onboarding gate never fires falsely.
+    let available_tools = {
+        let fast = crate::tmux::AvailableTools::detect_fast();
+        if fast.any_available() {
+            crate::tmux::AvailableTools::spawn_background_backfill();
+            fast
+        } else {
+            crate::tmux::AvailableTools::detect()
+        }
+    };
 
     // If version changed, refresh the update cache before showing TUI.
     // This ensures we have release notes for the changelog dialog.

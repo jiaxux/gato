@@ -300,6 +300,94 @@ enum ProbeResult {
     Dead,
 }
 
+/// Deferred background crash-detection probe spawned after an interactive
+/// resume commits its lifecycle launch. Carries the exact `expected_generation`
+/// from `acquire_lifecycle_reservation` so a newer user restart/delete can
+/// never be clobbered or killed by an older probe thread.
+struct BackgroundResumeProbe {
+    profile: String,
+    sid: String,
+    expected_generation: u64,
+}
+
+impl Instance {
+    fn handle_background_resume_probe_dead(
+        mut probe_inst: Instance,
+        profile: &str,
+        sid: &str,
+        expected_generation: u64,
+    ) {
+        let Ok(storage) = super::storage::Storage::new(profile, probe_inst.resolve_file_watch())
+        else {
+            return;
+        };
+        let Ok(_lock) = storage.acquire_instance_lifecycle_lock(&probe_inst.id) else {
+            return;
+        };
+        // Verify this launch is still the authoritative lifecycle generation
+        // before touching disk or tearing down any pane.
+        let still_current = storage
+            .load()
+            .ok()
+            .and_then(|insts| insts.into_iter().find(|i| i.id == probe_inst.id))
+            .is_some_and(|disk| disk.lifecycle_generation == expected_generation);
+        if !still_current {
+            return;
+        }
+        // If a live pane has since appeared under this session name, leave it alone.
+        if probe_inst
+            .tmux_session()
+            .is_ok_and(|s| s.exists() && !s.is_pane_dead())
+        {
+            return;
+        }
+        tracing::warn!(
+            target: "session.store",
+            "interactive resume with sid {} for session {} crashed pane within probe; \
+             preserving sid and marking resume failure",
+            sid,
+            probe_inst.id,
+        );
+        probe_inst.stop_poller();
+        probe_inst.session_id_poller = None;
+        let _ = probe_inst.kill_clean_locked();
+        let target_id = probe_inst.id.clone();
+        let sid_owned = sid.to_string();
+        let err_msg = format!(
+            "resume failed for sid {}; preserved for explicit retry",
+            sid_owned
+        );
+        let _ = storage.update(|instances, _groups| {
+            if let Some(disk) = instances.iter_mut().find(|i| i.id == target_id) {
+                if disk.lifecycle_generation != expected_generation {
+                    return Ok(());
+                }
+                if disk.agent_session_id.as_deref() == Some(sid_owned.as_str()) {
+                    disk.resume_probe_failed_sid = Some(sid_owned.clone());
+                }
+                disk.status = Status::Error;
+                disk.last_error = Some(err_msg.clone());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Controls whether the post-launch resume crash-detection probe (`probe_settle`)
+/// runs synchronously before returning or asynchronously on a background thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeProbeMode {
+    /// Block until `probe_settle` completes (2-3s). Used by CLI, daemon recovery,
+    /// programmatic `SendMessage`, and callers that synchronously assert on
+    /// `StartOutcome::ResumeFailed`.
+    Blocking,
+    /// Return as soon as the pane is spawned and committed (<20ms), running
+    /// `probe_settle` on a detached background thread so interactive live-send
+    /// entry feels instantaneous while preserving crash detection + loop-breaker
+    /// persistence if `--resume <sid>` exits immediately.
+    Background,
+}
+
 const RESUME_PROBE_MAX: std::time::Duration = std::time::Duration::from_millis(3000);
 const RESUME_PROBE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// Grace window we keep observing after the pane stops running its boot
@@ -6582,7 +6670,13 @@ impl Instance {
         skip_on_launch: bool,
         resume_policy: ResumeAttemptPolicy,
     ) -> Result<StartOutcome> {
-        self.orchestrate_resume_launch(size, skip_on_launch, resume_policy, true)
+        self.orchestrate_resume_launch(
+            size,
+            skip_on_launch,
+            resume_policy,
+            true,
+            ResumeProbeMode::Blocking,
+        )
     }
 
     /// Settle-based pane probe used by the resume-fallback cascade.
@@ -6681,7 +6775,13 @@ impl Instance {
         skip_on_launch: bool,
         resume_policy: ResumeAttemptPolicy,
     ) -> Result<StartOutcome> {
-        self.orchestrate_resume_launch(size, skip_on_launch, resume_policy, false)
+        self.orchestrate_resume_launch(
+            size,
+            skip_on_launch,
+            resume_policy,
+            false,
+            ResumeProbeMode::Blocking,
+        )
     }
 
     fn orchestrate_resume_launch(
@@ -6690,6 +6790,7 @@ impl Instance {
         skip_on_launch: bool,
         resume_policy: ResumeAttemptPolicy,
         restart: bool,
+        probe_mode: ResumeProbeMode,
     ) -> Result<StartOutcome> {
         crate::session::validate_instance_id(&self.id)
             .context("refusing to start: AOE_INSTANCE_ID failed validation")?;
@@ -6753,16 +6854,54 @@ impl Instance {
                 self.kill_clean_locked()?;
             }
             let launch_outcome = self.spawn_prepared_launch(size, &profile, prepared)?;
-            let outcome =
-                self.finish_resume_launch(launch_outcome, skipped_failed_resume_sid, &profile)?;
+            let (outcome, bg_probe) = self.finish_resume_launch(
+                launch_outcome,
+                skipped_failed_resume_sid,
+                &profile,
+                probe_mode,
+            )?;
             self.commit_lifecycle_launch(&storage, restart)?;
-            Ok(outcome)
+            Ok((outcome, bg_probe))
         })();
-        if let Err(error) = result {
-            self.fail_reserved_launch(&storage, &error, true);
-            return Err(error);
+        match result {
+            Ok((outcome, bg_probe)) => {
+                if let Some(probe) = bg_probe {
+                    let probe_inst = self.clone();
+                    let thread_name = format!(
+                        "resume-probe-{}",
+                        &probe_inst.id[..probe_inst.id.len().min(8)]
+                    );
+                    let _ = std::thread::Builder::new()
+                        .name(thread_name)
+                        .spawn(move || {
+                            match probe_inst.probe_settle(RESUME_PROBE_MAX, RESUME_PROBE_POLL) {
+                                Ok(ProbeResult::Alive) => {}
+                                Ok(ProbeResult::Dead) => {
+                                    Self::handle_background_resume_probe_dead(
+                                        probe_inst,
+                                        &probe.profile,
+                                        &probe.sid,
+                                        probe.expected_generation,
+                                    );
+                                }
+                                Err(error) => {
+                                    tracing::debug!(
+                                        target: "session.store",
+                                        id = %probe_inst.id,
+                                        error = %error,
+                                        "background resume probe failed"
+                                    );
+                                }
+                            }
+                        });
+                }
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.fail_reserved_launch(&storage, &error, true);
+                Err(error)
+            }
         }
-        result
     }
 
     fn apply_resume_policy(&mut self, resume_policy: ResumeAttemptPolicy) -> Option<String> {
@@ -6848,7 +6987,8 @@ impl Instance {
         launch_outcome: LaunchSidOutcome,
         skipped_failed_resume_sid: Option<String>,
         profile: &str,
-    ) -> Result<StartOutcome> {
+        probe_mode: ResumeProbeMode,
+    ) -> Result<(StartOutcome, Option<BackgroundResumeProbe>)> {
         let (attempted_sid, pinned_prior_sid) = match launch_outcome {
             LaunchSidOutcome::Existing { sid } if should_attempt_resume(Some(&sid), &self.tool) => {
                 (Some(sid), None)
@@ -6860,11 +7000,23 @@ impl Instance {
             if let Some(sid) = pinned_prior_sid {
                 self.probe_pinned_fresh_launch(&sid)?;
             }
-            return Ok(match skipped_failed_resume_sid {
+            let outcome = match skipped_failed_resume_sid {
                 Some(sid) => StartOutcome::FreshAfterFailedResume { sid },
                 None => StartOutcome::Fresh,
-            });
+            };
+            return Ok((outcome, None));
         };
+
+        if probe_mode == ResumeProbeMode::Background {
+            return Ok((
+                StartOutcome::Resumed,
+                Some(BackgroundResumeProbe {
+                    profile: profile.to_string(),
+                    sid: stale_sid,
+                    expected_generation: self.lifecycle_generation,
+                }),
+            ));
+        }
 
         let probe = match self.probe_settle(RESUME_PROBE_MAX, RESUME_PROBE_POLL) {
             Ok(probe) => probe,
@@ -6875,7 +7027,7 @@ impl Instance {
             }
         };
         if probe == ProbeResult::Alive {
-            return Ok(StartOutcome::Resumed);
+            return Ok((StartOutcome::Resumed, None));
         }
 
         tracing::warn!(
@@ -6903,7 +7055,7 @@ impl Instance {
             stale_sid
         ));
         self.last_error_check = Some(std::time::Instant::now());
-        Ok(StartOutcome::ResumeFailed { sid: stale_sid })
+        Ok((StartOutcome::ResumeFailed { sid: stale_sid }, None))
     }
     /// Smart-send precondition: bring this session's tmux pane to a state
     /// where `send_keys_with_delay` is safe.
@@ -7003,6 +7155,60 @@ impl Instance {
             }
             self.wait_for_pane_ready(&session);
             return Ok(EnsureReadyOutcome::Respawned);
+        }
+        Ok(EnsureReadyOutcome::AlreadyAlive)
+    }
+
+    /// Interactive low-latency variant of [`ensure_pane_ready_with_size`] for
+    /// TUI live-send entry. Spawns or respawns the pane immediately at `size`
+    /// and returns control in <20ms while running the 3s `probe_settle`
+    /// crash-detection guard asynchronously on a background thread (and without
+    /// the programmatic `wait_for_pane_ready` sleep, since the user watches and
+    /// interacts directly with the live pane).
+    pub fn ensure_pane_ready_interactive(
+        &mut self,
+        size: Option<(u16, u16)>,
+    ) -> Result<EnsureReadyOutcome, EnsureReadyError> {
+        if matches!(self.status, Status::Creating | Status::Deleting) {
+            return Err(EnsureReadyError::Transient(self.status));
+        }
+        if self.is_structured() {
+            return Err(EnsureReadyError::StructuredView);
+        }
+        let session = self.tmux_session().map_err(EnsureReadyError::Tmux)?;
+        if !session.exists() {
+            let outcome = self
+                .orchestrate_resume_launch(
+                    size,
+                    false,
+                    ResumeAttemptPolicy::Allow,
+                    false,
+                    ResumeProbeMode::Background,
+                )
+                .map_err(EnsureReadyError::Tmux)?;
+            return match outcome {
+                StartOutcome::ResumeFailed { sid } => Ok(EnsureReadyOutcome::ResumeFailed { sid }),
+                StartOutcome::Resumed
+                | StartOutcome::Fresh
+                | StartOutcome::FreshAfterFailedResume { .. } => Ok(EnsureReadyOutcome::Started),
+            };
+        }
+        if session.is_pane_dead() {
+            let outcome = self
+                .orchestrate_resume_launch(
+                    size,
+                    false,
+                    ResumeAttemptPolicy::Allow,
+                    true,
+                    ResumeProbeMode::Background,
+                )
+                .map_err(EnsureReadyError::Tmux)?;
+            return match outcome {
+                StartOutcome::ResumeFailed { sid } => Ok(EnsureReadyOutcome::ResumeFailed { sid }),
+                StartOutcome::Resumed
+                | StartOutcome::Fresh
+                | StartOutcome::FreshAfterFailedResume { .. } => Ok(EnsureReadyOutcome::Respawned),
+            };
         }
         Ok(EnsureReadyOutcome::AlreadyAlive)
     }
@@ -17582,5 +17788,104 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         let parsed: Instance = serde_json::from_value(val).unwrap();
         assert!(!parsed.is_ssh());
         assert!(parsed.ssh_info.is_none());
+    }
+
+    #[test]
+    fn ensure_pane_ready_interactive_guards_transient_and_structured_states() {
+        let mut creating = Instance::new("creating", "/tmp");
+        creating.status = Status::Creating;
+        assert!(matches!(
+            creating.ensure_pane_ready_interactive(Some((120, 40))),
+            Err(EnsureReadyError::Transient(Status::Creating))
+        ));
+
+        let mut deleting = Instance::new("deleting", "/tmp");
+        deleting.status = Status::Deleting;
+        assert!(matches!(
+            deleting.ensure_pane_ready_interactive(Some((120, 40))),
+            Err(EnsureReadyError::Transient(Status::Deleting))
+        ));
+
+        #[cfg(feature = "serve")]
+        {
+            let mut structured = Instance::new("structured", "/tmp");
+            structured.status = Status::Stopped;
+            structured.view = crate::session::View::Structured;
+            assert!(matches!(
+                structured.ensure_pane_ready_interactive(Some((120, 40))),
+                Err(EnsureReadyError::StructuredView)
+            ));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn background_resume_probe_dead_respects_lifecycle_generation_and_sid_cas() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("test").unwrap();
+
+        let mut inst = Instance::new("bg-probe", "/tmp/bg");
+        inst.source_profile = "test".to_string();
+        inst.status = Status::Starting;
+        inst.lifecycle_generation = 4;
+        inst.agent_session_id = Some("sid-live".to_string());
+        let id = inst.id.clone();
+
+        storage
+            .update(|instances, _groups| {
+                *instances = vec![inst.clone()];
+                Ok(())
+            })
+            .unwrap();
+
+        // A stale probe from generation 3 must NOT touch generation 4.
+        Instance::handle_background_resume_probe_dead(inst.clone(), "test", "sid-live", 3);
+        let after_stale = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == id)
+            .unwrap();
+        assert_eq!(after_stale.status, Status::Starting);
+        assert_eq!(after_stale.resume_probe_failed_sid, None);
+
+        // A matching generation probe with a mismatched sid must mark Error
+        // without recording a stale sid in `resume_probe_failed_sid`.
+        Instance::handle_background_resume_probe_dead(inst.clone(), "test", "sid-other", 4);
+        let after_mismatch = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == id)
+            .unwrap();
+        assert_eq!(after_mismatch.status, Status::Error);
+        assert_eq!(after_mismatch.resume_probe_failed_sid, None);
+
+        // Reset back to Starting and fire matching generation + matching sid.
+        storage
+            .update(|instances, _groups| {
+                if let Some(row) = instances.iter_mut().find(|i| i.id == id) {
+                    row.status = Status::Starting;
+                }
+                Ok(())
+            })
+            .unwrap();
+        Instance::handle_background_resume_probe_dead(inst, "test", "sid-live", 4);
+        let after_match = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == id)
+            .unwrap();
+        assert_eq!(after_match.status, Status::Error);
+        assert_eq!(
+            after_match.resume_probe_failed_sid.as_deref(),
+            Some("sid-live")
+        );
+        assert_eq!(
+            after_match.agent_session_id.as_deref(),
+            Some("sid-live"),
+            "durable agent_session_id must be preserved for explicit retry"
+        );
     }
 }

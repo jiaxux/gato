@@ -668,17 +668,27 @@ impl App {
         file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
     ) -> Result<Self> {
         let no_agents = !available_tools.any_available();
+        // Check config early so an omitted CLI `--profile` can restore the
+        // user's last active profile filter when it still exists.
+        let config = Config::load_or_warn();
         let active_profile = if profile.is_empty() {
-            None // all-profiles mode
+            config
+                .app_state
+                .last_active_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .and_then(|saved| {
+                    crate::session::list_profiles()
+                        .ok()
+                        .and_then(|profiles| profiles.into_iter().find(|p| p == saved))
+                })
         } else {
             Some(profile.to_string())
         };
         let mut home = HomeView::new(active_profile, available_tools, file_watch)?;
         let icon_renderer = super::agent_icons::KittyIconRenderer::detect();
         home.set_kitty_icons_enabled(icon_renderer.is_enabled());
-
-        // Check if we need to show welcome or changelog dialogs
-        let config = Config::load_or_warn();
 
         // Theme is a global preference: read it from the global config, never
         // profile-merged, so boot matches Settings-close and the web dashboard
@@ -1063,8 +1073,21 @@ impl App {
         // immediate redundant clear_terminal on iteration 1 of the loop.
         self.needs_redraw = false;
 
-        // Refresh tmux session cache
+        // Refresh tmux session cache and run deferred post-Frame-1 startup
+        // maintenance (off-thread hidden-env sync, poller repair, and startup
+        // recovery sized to the real preview pane) now that Frame 1 is already
+        // on screen.
         crate::tmux::refresh_session_cache();
+        self.home.run_post_frame1_startup();
+
+        // If the user quit while actively typing in live-send and the restored
+        // session's pane is still live (with no modal/onboarding dialog open),
+        // jump straight back into live-send on launch.
+        if let Some(restore_id) = self.home.pending_restore_live_send.take() {
+            if !self.home.has_dialog() && self.home.prepare_restore_live_send_target(&restore_id) {
+                self.execute_action(Action::EnterLiveSend(restore_id), terminal)?;
+            }
+        }
 
         // Spawn async update check at startup. The periodic re-check below
         // covers long-running sessions (#1471). `last_update_check` stays
@@ -2576,6 +2599,8 @@ impl App {
                 needs_full_refresh = true;
             }
 
+            self.home.flush_continuity_if_due();
+
             if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                 crate::session::write_tui_heartbeat();
                 last_heartbeat = std::time::Instant::now();
@@ -2760,6 +2785,7 @@ impl App {
         self.home.cleanup_pending_creation();
         self.home.shutdown_trials();
         self.home.flush_trial_results_on_shutdown();
+        self.home.flush_continuity_on_quit();
 
         if let Err(e) = self.home.save() {
             tracing::error!(target: "tui.input", "Failed to save on quit: {}", e);
@@ -4167,36 +4193,33 @@ impl App {
                 }
             }
             Action::EnterLiveSend(id) => {
-                // Same revive flow as SendMessage so cold-start (Docker,
-                // agent splash) gives the user "Reviving..." feedback.
-                // After the pane is ready, install the live-send state on
-                // HomeView so the next key event routes through the live
-                // handler instead of the normal action dispatch.
+                // Same revive flow as SendMessage so slow cold-starts (Docker
+                // container creation/pull) give the user "Reviving..." feedback,
+                // while local host/native-mux sessions resume interactively in
+                // <20ms via `ensure_pane_ready_interactive` with zero toast
+                // flicker.
                 //
-                // The toast frame is skipped entirely for a warm target:
-                // its bottom bar row shifts the bottom-anchored preview
-                // paint up a row for as long as the frame is on screen,
-                // which on a warm entry is the only visible effect the
-                // toast has (the entry itself is near-instant). See
-                // `live_entry_is_warm`.
+                // Snapshot `preview_pane_area` BEFORE any toast renders so even
+                // a slow sandbox revival boots the pane at the exact post-toast
+                // dimensions (eliminating the J2 41->40->41 SIGWINCH bounce).
                 let warm = self.home.live_entry_is_warm(&id);
+                let pre_toast_boot_size = self.home.live_send_boot_size();
+                let show_revive_toast = !warm
+                    && self
+                        .home
+                        .get_instance(&id)
+                        .is_some_and(|inst| inst.is_sandboxed());
                 if !warm {
                     self.home
                         .set_instance_status(&id, crate::session::Status::Starting);
+                }
+                if show_revive_toast {
                     self.update_status =
                         Some(UpdateStatus::transient("Reviving session...".into()));
                     self.draw(terminal)?;
                 }
-                let outcome = self.home.prepare_live_send(&id);
-                // Settle the toast to its final state BEFORE the sync resize
-                // and redraw, so HomeView's cached `preview_pane_area`
-                // matches the geometry the user will see for the next
-                // several frames. Otherwise the toast row that was on screen
-                // during `prepare_live_send` would make the preview pane one
-                // row shorter than post-toast, the sync resize would target
-                // the smaller pane, and the first capture would render
-                // shifted up.
-                if !warm {
+                let outcome = self.home.prepare_live_send(&id, pre_toast_boot_size);
+                if show_revive_toast {
                     self.update_status = match &outcome {
                         // On clean ready, drop the toast entirely. On Err the
                         // info_dialog already carries the failure detail, so the

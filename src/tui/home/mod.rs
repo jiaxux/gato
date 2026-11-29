@@ -387,6 +387,37 @@ impl ViewMode {
     fn preview_vt_enabled(&self, configured: bool) -> bool {
         configured && !matches!(self, Self::Terminal)
     }
+
+    /// Encode this view mode (plus sandbox host/container terminal distinction)
+    /// into a stable `state.toml` string for restart continuity.
+    pub(crate) fn to_persisted_string(&self, terminal_mode: TerminalMode) -> String {
+        match self {
+            Self::Structured => "agent".to_string(),
+            Self::Terminal => match terminal_mode {
+                TerminalMode::Host => "terminal".to_string(),
+                TerminalMode::Container => "container_terminal".to_string(),
+            },
+            Self::Tool(name) => format!("tool:{name}"),
+        }
+    }
+
+    /// Decode a persisted `state.toml` view-mode string back into `(ViewMode, Option<TerminalMode>)`.
+    pub(crate) fn from_persisted_string(raw: &str) -> (Self, Option<TerminalMode>) {
+        let trimmed = raw.trim();
+        match trimmed {
+            "terminal" => (Self::Terminal, Some(TerminalMode::Host)),
+            "container_terminal" => (Self::Terminal, Some(TerminalMode::Container)),
+            _ if trimmed.starts_with("tool:") => {
+                let tool = trimmed["tool:".len()..].trim();
+                if tool.is_empty() {
+                    (Self::Structured, None)
+                } else {
+                    (Self::Tool(tool.to_string()), None)
+                }
+            }
+            _ => (Self::Structured, None),
+        }
+    }
 }
 
 /// Terminal mode for sandboxed sessions (container vs host)
@@ -425,6 +456,9 @@ pub(super) struct PreviewCache {
     /// wake-ups or unrelated key events. With it, the parse happens
     /// at most once per actual content change.
     pub(super) parsed_text: Option<ratatui::text::Text<'static>>,
+    /// True when `content` was loaded from the on-disk last-screen snapshot
+    /// (`<app_dir>/snapshots/<session_id>.ansi`) rather than a live pane capture.
+    pub(super) is_snapshot: bool,
 }
 
 impl Default for PreviewCache {
@@ -437,6 +471,7 @@ impl Default for PreviewCache {
             captured_lines: 0,
             generation: 0,
             parsed_text: None,
+            is_snapshot: false,
         }
     }
 }
@@ -482,6 +517,27 @@ impl PreviewCache {
         self.session_id = Some(session_id);
         self.dimensions = dimensions;
         self.last_refresh = Instant::now();
+        self.is_snapshot = false;
+        self.captured_lines
+    }
+
+    /// Seed the cache with a persisted last-screen ANSI snapshot for a stopped
+    /// or cold-starting session so Frame 1 shows the previous conversation
+    /// immediately until a live capture replaces it.
+    pub(super) fn store_snapshot(
+        &mut self,
+        content: String,
+        session_id: String,
+        dimensions: (u16, u16),
+    ) -> usize {
+        self.captured_lines = content.lines().count();
+        self.content = content;
+        self.generation = self.generation.wrapping_add(1);
+        self.parsed_text = None;
+        self.session_id = Some(session_id);
+        self.dimensions = dimensions;
+        self.last_refresh = Instant::now();
+        self.is_snapshot = true;
         self.captured_lines
     }
 }
@@ -600,16 +656,7 @@ struct RecoveryUpdate {
     result: Result<crate::session::StartOutcome, String>,
 }
 
-/// Minimum interval between `stat()`-only chat badge signature checks on the
-/// TUI maintenance tick.
-const CHAT_BADGE_CHECK_INTERVAL: Duration = Duration::from_millis(1_500);
-
-/// Refresh cadence while `chat_badges` is non-empty even when `chat.jsonl` is
-/// unchanged so `recently_active` indicators decay naturally after the active
-/// window elapses.
-const CHAT_BADGE_DECAY_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Background load/send result for [`AgentChatDialog`] and sidebar chat badges.
+/// Background load/send result for [`AgentChatDialog`] and [`AskAgentDialog`].
 enum AgentChatEvent {
     Loaded {
         open_gen: u64,
@@ -631,10 +678,6 @@ enum AgentChatEvent {
         open_gen: u64,
         source_id: String,
         summary: Result<String, String>,
-    },
-    BadgesComputed {
-        badge_gen: u64,
-        badges: Option<HashMap<String, crate::session::chat::SessionChatBadge>>,
     },
 }
 
@@ -780,17 +823,6 @@ pub struct HomeView {
     agent_chat_rx: std::sync::mpsc::Receiver<AgentChatEvent>,
     pub(super) agent_chat_open_gen: u64,
     agent_chat_request_id: u64,
-    /// Cached per-session unread/recent chat badges for sidebar rows. Refreshed
-    /// off-thread via `poll_chat_badges_if_due` only when `chat_activity_signature`
-    /// changes (zero disk reads / JSON parses while idle, never called in `render`).
-    pub(super) chat_badges: HashMap<String, crate::session::chat::SessionChatBadge>,
-    last_chat_badge_sig: Option<crate::session::chat::ChatActivitySignature>,
-    last_chat_badge_extra_sigs:
-        HashMap<String, Option<crate::session::chat::ChatActivitySignature>>,
-    last_chat_badge_check: Option<Instant>,
-    last_chat_badge_refresh: Option<Instant>,
-    chat_badge_in_flight: bool,
-    chat_badge_gen: u64,
     #[cfg(feature = "serve")]
     pub(super) serve_view: Option<ServeView>,
     pub(super) update_confirm_dialog: Option<UpdateConfirmDialog>,
@@ -1519,6 +1551,29 @@ pub struct HomeView {
     /// echo also fires this path (idempotent: the Interactive dispatch
     /// already applied the same theme).
     pub(super) pending_watcher_theme: Option<String>,
+    /// Last TUI continuity snapshot persisted to (or loaded from) `state.toml`,
+    /// used to suppress no-op disk writes during debounced saves.
+    last_persisted_continuity: crate::session::TuiContinuityState,
+    /// When continuity state last diverged from `last_persisted_continuity`.
+    /// Flushed off-thread after `CONTINUITY_SAVE_DEBOUNCE` and synchronously on
+    /// quit/signals.
+    continuity_dirty_since: Option<Instant>,
+    /// Restored session ID to automatically re-enter live-send on right after
+    /// Frame 1 if the user quit while actively live-sending and the pane is live.
+    pub(in crate::tui) pending_restore_live_send: Option<String>,
+    /// True until post-Frame-1 startup maintenance (hidden-env sync, poller
+    /// repair, startup recovery) has been kicked off. Keeping those out of
+    /// `HomeView::new` cuts hundreds of milliseconds before Frame 1.
+    startup_maintenance_pending: bool,
+    /// Session ID for which a disk snapshot lookup already returned `None`,
+    /// preventing repeated filesystem stats on every render frame for stopped
+    /// sessions that have no saved snapshot yet.
+    pub(super) snapshot_miss_session_id: Option<String>,
+    /// Cold-start `(cols, rows)` used by `prepare_live_send_with_boot_size` on
+    /// the current entry so `finalize_live_send_resize` can skip the redundant
+    /// 50ms post-SIGWINCH settle sleep when the pane already booted at the
+    /// exact preview geometry.
+    live_send_cold_boot_size: Option<(u16, u16)>,
 }
 
 /// Identifies config-watch entries without letting a profile literally named
@@ -2531,7 +2586,23 @@ impl HomeView {
             || tips_unseen_count(&crate::session::Config::default()),
             tips_unseen_count,
         );
-        let view_mode = ViewMode::default();
+        let continuity = user_config
+            .as_ref()
+            .map(|c| c.app_state.tui_continuity())
+            .unwrap_or_default();
+        let (restored_view_mode, restored_terminal_mode) = continuity
+            .last_view_mode
+            .as_deref()
+            .map(ViewMode::from_persisted_string)
+            .unwrap_or((ViewMode::default(), None));
+        let tool_configs = user_config
+            .as_ref()
+            .map(|c| c.tools.clone())
+            .unwrap_or_default();
+        let view_mode = match restored_view_mode {
+            ViewMode::Tool(ref name) if !tool_configs.contains_key(name) => ViewMode::default(),
+            other => other,
+        };
 
         let disk_watch = DiskWatchState {
             dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2631,13 +2702,6 @@ impl HomeView {
             agent_chat_rx,
             agent_chat_open_gen: 0,
             agent_chat_request_id: 0,
-            chat_badges: HashMap::new(),
-            last_chat_badge_sig: None,
-            last_chat_badge_extra_sigs: HashMap::new(),
-            last_chat_badge_check: None,
-            last_chat_badge_refresh: None,
-            chat_badge_in_flight: false,
-            chat_badge_gen: 0,
             #[cfg(feature = "serve")]
             serve_view: None,
             update_confirm_dialog: None,
@@ -2853,10 +2917,7 @@ impl HomeView {
             recovery_lock: None,
             recovery_in_flight: std::collections::HashSet::new(),
             restart_cooldown_at: std::collections::HashMap::new(),
-            tool_configs: user_config
-                .as_ref()
-                .map(|c| c.tools.clone())
-                .unwrap_or_default(),
+            tool_configs,
             tool_hotkey_cache: Vec::new(),
             tool_picker_dialog: None,
             file_watch,
@@ -2866,6 +2927,12 @@ impl HomeView {
             reload_failure_state: ReloadFailureState::default(),
             // App::new loads the boot theme; no startup stash from HomeView.
             pending_watcher_theme: None,
+            last_persisted_continuity: continuity.clone(),
+            continuity_dirty_since: None,
+            pending_restore_live_send: None,
+            startup_maintenance_pending: true,
+            snapshot_miss_session_id: None,
+            live_send_cold_boot_size: None,
         };
 
         if let Some(cfg) = user_config.as_ref() {
@@ -2897,76 +2964,75 @@ impl HomeView {
             }
         }
 
-        // Batch-sync instance IDs and captured session IDs to tmux hidden env
-        // so that build_exclusion_set() on other AoE instances can see them.
-        {
-            let mut set_batch: Vec<(String, String, String)> = Vec::new();
-            let mut unset_batch: Vec<(String, String)> = Vec::new();
-            for inst in view.instances.values() {
-                let Some(tmux_name) = inst.tmux_env_session_name() else {
-                    continue;
-                };
-
-                set_batch.push((
-                    tmux_name.clone(),
-                    crate::tmux::env::AOE_INSTANCE_ID_KEY.to_string(),
-                    inst.id.clone(),
-                ));
-                if let Some(ref sid) = inst.agent_session_id {
-                    set_batch.push((
-                        tmux_name,
-                        crate::tmux::env::AOE_CAPTURED_SESSION_ID_KEY.to_string(),
-                        sid.clone(),
-                    ));
-                } else {
-                    unset_batch.push((
-                        tmux_name,
-                        crate::tmux::env::AOE_CAPTURED_SESSION_ID_KEY.to_string(),
-                    ));
-                }
-            }
-            if !set_batch.is_empty() {
-                let batch_refs: Vec<(&str, &str, &str)> = set_batch
-                    .iter()
-                    .map(|(s, k, v)| (s.as_str(), k.as_str(), v.as_str()))
-                    .collect();
-                if let Err(e) = crate::tmux::env::set_hidden_env_batch(&batch_refs) {
-                    tracing::warn!(target: "tui.home", "Batch env sync failed: {}", e);
-                }
-            }
-            if !unset_batch.is_empty() {
-                let batch_refs: Vec<(&str, &str)> = unset_batch
-                    .iter()
-                    .map(|(s, k)| (s.as_str(), k.as_str()))
-                    .collect();
-                if let Err(e) = crate::tmux::env::remove_hidden_env_batch(&batch_refs) {
-                    tracing::warn!(target: "tui.home", "Batch env unset failed: {}", e);
-                }
-            }
-        }
-
-        // Recover session IDs for pre-existing sessions via pollers.
-        for inst in view.instances.values_mut() {
-            let has_live_tmux = inst.has_live_tmux_pane();
-            if !has_live_tmux {
-                continue;
-            }
-
-            inst.repair_session_id_poller_if_needed();
-        }
-
-        // Startup auto-recovery: kick off a worker pool to restart any
-        // resume-capable sessions whose tmux pane is missing. The TUI defers
-        // to the daemon when one is running (the daemon owns recovery in
-        // that case); when the TUI is standalone, it acquires the
-        // cross-process recovery lock to keep a late-starting daemon from
-        // duplicating cascades. See `crate::session::recovery` for the full
-        // exclusion rationale.
-        view.maybe_start_startup_recovery();
+        // Defer hidden-env batch sync, session-ID poller repair, and startup
+        // recovery until right after Frame 1 (`run_post_frame1_startup` in
+        // `App::run`) so TUI launch paints Frame 1 in <15ms instead of blocking
+        // on O(N*M) IPCs, `batch_pane_metadata`, `ps`, or `warm_tmux_server`.
 
         view.refresh_registered_projects();
         view.flat_items = view.build_flat_items();
+        if let Some(ref target_id) = continuity.last_selected_session_id {
+            if let Some(pos) = view.flat_items.iter().position(|item| match item {
+                Item::Session { id, .. } => id == target_id,
+                Item::Group { .. } => false,
+            }) {
+                view.cursor = pos;
+            }
+        }
         view.update_selected();
+
+        if let Some(sel_id) = view.selected_session.clone() {
+            if let Some(term_mode) = restored_terminal_mode {
+                if view
+                    .get_instance(&sel_id)
+                    .is_some_and(|inst| inst.is_sandboxed())
+                {
+                    view.terminal_modes.insert(sel_id.clone(), term_mode);
+                }
+            }
+            // Pre-load the persisted last-screen snapshot (<32 KiB single file
+            // read) BEFORE Frame 1 so both stopped/rebooted and live sessions
+            // paint their last conversation immediately with zero blank flash.
+            if matches!(view.view_mode, ViewMode::Structured) {
+                let snap_dims = continuity.last_preview_size.unwrap_or((0, 0));
+                let _ = view.ensure_snapshot_loaded(&sel_id, snap_dims);
+            }
+
+            // Only auto-restore live-send when the exact previously selected
+            // session was restored (never jump into live-send on a fallback row).
+            if continuity.last_live_send_active
+                && continuity.last_selected_session_id.as_deref() == Some(sel_id.as_str())
+            {
+                view.pending_restore_live_send = Some(sel_id.clone());
+            }
+
+            // Pre-warm the off-thread capture worker + native VtChannel in
+            // parallel with Frame 1 so a live pane streams immediately without
+            // waiting for a lazy cold-start spawn inside `render_preview`.
+            #[cfg(not(test))]
+            {
+                let needs_worker = view.get_instance(&sel_id).is_some_and(|inst| {
+                    !inst.is_archived()
+                        && !inst.is_trashed()
+                        && !inst.is_structured()
+                        && inst.status != crate::session::Status::Creating
+                        && inst.status != crate::session::Status::Stopped
+                        && !(inst.status == crate::session::Status::Error
+                            && inst.last_error.is_none())
+                        && inst.last_error.as_deref()
+                            != Some(crate::session::TMUX_SESSION_GONE_ERROR)
+                });
+                if needs_worker {
+                    let desired = view.displayed_pane_tmux_name();
+                    view.sync_preview_capture_worker(desired);
+                }
+            }
+        }
+        // Keep `last_persisted_continuity` equal to what was actually loaded
+        // from disk (initialized to `continuity` above) so first-run launches,
+        // `--profile` overrides, or deleted-session fallbacks still persist on
+        // debounce/quit while unchanged reopens remain zero-write no-ops.
+        view.continuity_dirty_since = None;
         // Disk subscriptions stay scoped to the loaded storages: in
         // single-profile mode (`aoe --profile X`) the user opted into
         // exactly that profile's instance state, so we don't watch
@@ -4534,6 +4600,7 @@ impl HomeView {
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
             crate::session::recovery::STARTUP_RECOVERY_CONCURRENCY,
         ));
+        let recovery_target_size = self.live_send_boot_size();
 
         for inst in candidates {
             let tx = tx.clone();
@@ -4548,7 +4615,10 @@ impl HomeView {
                 let inst_pre_panic = inst.clone();
                 let mut working = inst;
                 let result = tokio::task::spawn_blocking(move || {
-                    let res = crate::session::recovery::run_recovery_for_instance(&mut working);
+                    let res = crate::session::recovery::run_recovery_for_instance_with_size(
+                        &mut working,
+                        recovery_target_size,
+                    );
                     (working, res)
                 })
                 .await;
@@ -6455,15 +6525,8 @@ impl HomeView {
         self.tool_preview_cache = PreviewCache::default();
         self.preview_scroll_offset = 0;
         self.preview_scroll_offsets.clear();
-        // Reset sidebar chat badge state so the new profile starts clean and
-        // any in-flight scan for the old profile is discarded.
-        self.chat_badges.clear();
-        self.last_chat_badge_sig = None;
-        self.last_chat_badge_extra_sigs.clear();
-        self.last_chat_badge_check = None;
-        self.last_chat_badge_refresh = None;
-        self.chat_badge_in_flight = false;
-        self.chat_badge_gen = self.chat_badge_gen.wrapping_add(1);
+        self.snapshot_miss_session_id = None;
+        self.mark_continuity_dirty();
         // Clear search since match indices are invalid with new flat_items
         if self.search_active {
             self.search_active = false;
@@ -9089,13 +9152,11 @@ impl HomeView {
         self.pending_status_toast.take()
     }
 
-    /// Drain completed background loads, sends, and sidebar chat badge scans
-    /// for [`AgentChatDialog`], [`AskAgentDialog`], and the sidebar. Runs on
-    /// periodic maintenance ticks (never inside `render()`).
+    /// Drain completed background loads and sends for [`AgentChatDialog`] and
+    /// [`AskAgentDialog`]. Runs on periodic maintenance ticks (never inside `render()`).
     pub(super) fn apply_agent_chat_results(&mut self) -> bool {
         let mut touched = false;
         let mut reload_after_send = false;
-        let mut nudge_badge_check = false;
         while let Ok(event) = self.agent_chat_rx.try_recv() {
             match event {
                 AgentChatEvent::Loaded {
@@ -9122,7 +9183,6 @@ impl HomeView {
                     summary,
                     draft_on_error,
                 } => {
-                    nudge_badge_check = true;
                     let Some(dialog) = self.agent_chat_dialog.as_mut() else {
                         continue;
                     };
@@ -9139,7 +9199,6 @@ impl HomeView {
                     summary,
                 } => {
                     touched = true;
-                    nudge_badge_check = true;
                     match summary {
                         Ok(msg) => {
                             self.stamp_last_accessed(&source_id);
@@ -9163,236 +9222,12 @@ impl HomeView {
                         }
                     }
                 }
-                AgentChatEvent::BadgesComputed { badge_gen, badges } => {
-                    if badge_gen != self.chat_badge_gen {
-                        continue;
-                    }
-                    self.chat_badge_in_flight = false;
-                    if let Some(next_badges) = badges {
-                        if self.chat_badges != next_badges {
-                            self.chat_badges = next_badges;
-                            touched = true;
-                        }
-                    }
-                }
             }
         }
         if reload_after_send {
             self.request_agent_chat_load();
         }
-        if nudge_badge_check {
-            self.last_chat_badge_check = None;
-        }
-        if self.poll_chat_badges_if_due() {
-            touched = true;
-        }
         touched
-    }
-
-    /// Periodically check `chat::chat_activity_signature` (metadata `stat()`
-    /// only, at most once every 1.5s, never inside `render()`) and dispatch a
-    /// background `spawn_blocking` call to `chat::compute_session_chat_badges`
-    /// only when the signature changed or >30s elapsed while `chat_badges` is
-    /// non-empty so `recently_active` decays naturally.
-    fn poll_chat_badges_if_due(&mut self) -> bool {
-        let now = Instant::now();
-        if self
-            .last_chat_badge_check
-            .is_some_and(|t| now.saturating_duration_since(t) < CHAT_BADGE_CHECK_INTERVAL)
-        {
-            return false;
-        }
-        self.last_chat_badge_check = Some(now);
-
-        if self.chat_badge_in_flight {
-            return false;
-        }
-
-        if self.instances.is_empty() {
-            if !self.chat_badges.is_empty() {
-                self.chat_badges.clear();
-                self.last_chat_badge_sig = None;
-                self.last_chat_badge_extra_sigs.clear();
-                self.last_chat_badge_refresh = None;
-                return true;
-            }
-            return false;
-        }
-
-        let decay_due = self.chat_badges.values().any(|b| b.recently_active)
-            && self
-                .last_chat_badge_refresh
-                .is_none_or(|t| now.saturating_duration_since(t) >= CHAT_BADGE_DECAY_INTERVAL);
-
-        let profiles: Vec<String> = if let Some(ref active) = self.active_profile {
-            vec![active.clone()]
-        } else if !self.storages.is_empty() {
-            let mut names: Vec<String> = self.storages.keys().cloned().collect();
-            names.sort();
-            names
-        } else {
-            vec![self.config_profile()]
-        };
-
-        let mut sigs: Vec<(String, Option<crate::session::chat::ChatActivitySignature>)> =
-            Vec::with_capacity(profiles.len());
-        let mut any_log = false;
-        let mut sig_changed = false;
-
-        if profiles.len() == 1 {
-            let sig = crate::session::chat::chat_activity_signature(&profiles[0]);
-            if sig.as_ref().is_some_and(|s| s.log.is_some()) {
-                any_log = true;
-            }
-            if sig != self.last_chat_badge_sig || !self.last_chat_badge_extra_sigs.is_empty() {
-                sig_changed = true;
-            }
-            sigs.push((profiles[0].clone(), sig));
-        } else {
-            for profile in &profiles {
-                let sig = crate::session::chat::chat_activity_signature(profile);
-                if sig.as_ref().is_some_and(|s| s.log.is_some()) {
-                    any_log = true;
-                }
-                if self.last_chat_badge_extra_sigs.get(profile) != Some(&sig) {
-                    sig_changed = true;
-                }
-                sigs.push((profile.clone(), sig));
-            }
-            if self.last_chat_badge_extra_sigs.len() != profiles.len() {
-                sig_changed = true;
-            }
-        }
-
-        // Fast zero-I/O exit when no profile has a `chat.jsonl` log on disk.
-        if !any_log {
-            if profiles.len() == 1 {
-                self.last_chat_badge_sig = sigs.into_iter().next().and_then(|(_, s)| s);
-                self.last_chat_badge_extra_sigs.clear();
-            } else {
-                self.last_chat_badge_sig = sigs.first().and_then(|(_, s)| s.clone());
-                self.last_chat_badge_extra_sigs = sigs.into_iter().collect();
-            }
-            if !self.chat_badges.is_empty() {
-                self.chat_badges.clear();
-                self.last_chat_badge_refresh = None;
-                return true;
-            }
-            return false;
-        }
-
-        if !sig_changed && !decay_due {
-            return false;
-        }
-
-        let profiles_with_logs: Vec<String> = sigs
-            .iter()
-            .filter_map(|(p, s)| {
-                s.as_ref()
-                    .and_then(|sig| sig.log.as_ref())
-                    .map(|_| p.clone())
-            })
-            .collect();
-        if profiles.len() == 1 {
-            self.last_chat_badge_sig = sigs.into_iter().next().and_then(|(_, s)| s);
-            self.last_chat_badge_extra_sigs.clear();
-        } else {
-            self.last_chat_badge_sig = sigs.first().and_then(|(_, s)| s.clone());
-            self.last_chat_badge_extra_sigs = sigs.into_iter().collect();
-        }
-
-        let mut work_items: Vec<(String, Vec<crate::session::chat::ChatBadgeTarget>)> =
-            Vec::with_capacity(profiles_with_logs.len());
-        if self.active_profile.is_some() {
-            if let Some(profile) = profiles_with_logs.into_iter().next() {
-                let targets: Vec<crate::session::chat::ChatBadgeTarget> = self
-                    .instances
-                    .values()
-                    .filter_map(crate::session::chat::ChatBadgeTarget::from_instance)
-                    .collect();
-                if !targets.is_empty() {
-                    work_items.push((profile, targets));
-                }
-            }
-        } else {
-            let default_profile = self.config_profile();
-            let mut buckets: HashMap<String, Vec<crate::session::chat::ChatBadgeTarget>> =
-                profiles_with_logs
-                    .into_iter()
-                    .map(|p| (p, Vec::new()))
-                    .collect();
-            for inst in self.instances.values() {
-                let inst_profile = if inst.source_profile.is_empty() {
-                    default_profile.as_str()
-                } else {
-                    inst.source_profile.as_str()
-                };
-                if let Some(bucket) = buckets.get_mut(inst_profile) {
-                    if let Some(target) = crate::session::chat::ChatBadgeTarget::from_instance(inst)
-                    {
-                        bucket.push(target);
-                    }
-                }
-            }
-            for (profile, targets) in buckets {
-                if !targets.is_empty() {
-                    work_items.push((profile, targets));
-                }
-            }
-        }
-
-        if work_items.is_empty() {
-            if !self.chat_badges.is_empty() {
-                self.chat_badges.clear();
-                self.last_chat_badge_refresh = None;
-                return true;
-            }
-            return false;
-        }
-
-        self.last_chat_badge_refresh = Some(now);
-        self.chat_badge_in_flight = true;
-        let badge_gen = self.chat_badge_gen;
-        let tx = self.agent_chat_tx.clone();
-        let wake = self.preview_wake.clone();
-
-        let work = move || {
-            let mut merged: HashMap<String, crate::session::chat::SessionChatBadge> =
-                HashMap::new();
-            let mut any_ok = false;
-            for (profile, targets) in work_items {
-                match crate::session::chat::compute_session_chat_badges_for_targets(
-                    &profile,
-                    &targets,
-                    crate::session::chat::DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
-                ) {
-                    Ok(map) => {
-                        any_ok = true;
-                        merged.extend(map);
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            target: "tui.chat",
-                            profile = %profile,
-                            ?err,
-                            "chat badge background scan failed"
-                        );
-                    }
-                }
-            }
-            let _ = tx.send(AgentChatEvent::BadgesComputed {
-                badge_gen,
-                badges: any_ok.then_some(merged),
-            });
-            wake.notify_one();
-        };
-
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(work);
-        } else {
-            std::thread::spawn(work);
-        }
-        false
     }
 
     pub fn set_instance_status(&mut self, id: &str, status: crate::session::Status) {
@@ -9731,27 +9566,276 @@ impl HomeView {
         self.target_pane_is_warm(session_id, &self.pending_live_send_target)
     }
 
+    /// Synchronize `pending_live_send_target` with the restored `view_mode` /
+    /// `terminal_mode` for `session_id` and return `true` iff the session is
+    /// eligible for live-send and its target pane is already warm.
+    pub(in crate::tui) fn prepare_restore_live_send_target(&mut self, session_id: &str) -> bool {
+        let Some(inst) = self.get_instance(session_id) else {
+            return false;
+        };
+        if matches!(inst.status, Status::Creating | Status::Deleting) || inst.is_structured() {
+            return false;
+        }
+        let target = match &self.view_mode {
+            ViewMode::Structured => live_send::LiveSendTarget::Agent,
+            ViewMode::Terminal => {
+                if inst.is_sandboxed()
+                    && self.get_terminal_mode(session_id) == TerminalMode::Container
+                {
+                    live_send::LiveSendTarget::ContainerTerminal
+                } else {
+                    live_send::LiveSendTarget::Terminal
+                }
+            }
+            ViewMode::Tool(name) => live_send::LiveSendTarget::Tool(name.clone()),
+        };
+        self.pending_live_send_target = target;
+        self.live_entry_is_warm(session_id)
+    }
+
     pub fn send_entry_is_warm(&self, session_id: &str) -> bool {
         self.target_pane_is_warm(session_id, &self.pending_send_target)
     }
 
     /// Size to boot a cold/dead pane at on live-send entry: the visible
-    /// preview output rect when known, else the full terminal. `preview_pane_area`
-    /// is the exact rect `finalize_live_send_resize` resizes to, so seeding the
-    /// boot here makes the post-boot resize a no-op for cold starts (no reflow,
-    /// no SIGWINCH race). Falls back to the terminal size for the rare entry
-    /// with no prior preview frame (e.g. attach-on-create), and to `None` if
-    /// neither is available so tmux keeps its default.
-    fn live_send_boot_size(&self) -> Option<(u16, u16)> {
+    /// preview output rect when known, else the persisted `last_preview_size`
+    /// from `state.toml`, else the full terminal. `preview_pane_area` is the
+    /// exact rect `finalize_live_send_resize` resizes to, so seeding the boot
+    /// here makes the post-boot resize a no-op for cold starts (no reflow, no
+    /// SIGWINCH race). Falls back to `None` if neither is available so tmux
+    /// keeps its default.
+    pub(in crate::tui) fn live_send_boot_size(&self) -> Option<(u16, u16)> {
         let pane = self.preview_pane_area;
         if pane.width > 0 && pane.height > 0 {
             Some((pane.width, pane.height))
         } else {
-            // A zero-dimension terminal size is as unusable as no size at all;
-            // drop it so the start path keeps tmux's default instead of being
-            // handed `-x 0`/`-y 0`.
-            crate::terminal::get_size().filter(|(cols, rows)| *cols > 0 && *rows > 0)
+            self.last_persisted_continuity
+                .last_preview_size
+                .filter(|&(cols, rows)| cols > 0 && rows > 0)
+                // A zero-dimension terminal size is as unusable as no size at all;
+                // drop it so the start path keeps tmux's default instead of being
+                // handed `-x 0`/`-y 0`.
+                .or_else(|| {
+                    crate::terminal::get_size().filter(|(cols, rows)| *cols > 0 && *rows > 0)
+                })
         }
+    }
+
+    /// Snapshot of the current TUI continuity state for persistence to `state.toml`.
+    pub(in crate::tui) fn current_continuity_state(&self) -> crate::session::TuiContinuityState {
+        let term_mode = self
+            .selected_session
+            .as_deref()
+            .map(|id| self.get_terminal_mode(id))
+            .unwrap_or(self.default_terminal_mode);
+        let preview_size = if self.preview_pane_area.width > 0 && self.preview_pane_area.height > 0
+        {
+            Some((self.preview_pane_area.width, self.preview_pane_area.height))
+        } else {
+            self.last_persisted_continuity.last_preview_size
+        };
+        crate::session::TuiContinuityState {
+            last_selected_session_id: self.selected_session.clone(),
+            last_active_profile: self.active_profile.clone(),
+            last_view_mode: Some(self.view_mode.to_persisted_string(term_mode)),
+            last_live_send_active: self.live_send.is_some(),
+            last_preview_size: preview_size,
+        }
+    }
+
+    /// Mark TUI continuity state as dirty so the debounced maintenance flusher
+    /// writes it off-thread without stalling navigation or typing.
+    pub(super) fn mark_continuity_dirty(&mut self) {
+        if self.current_continuity_state() != self.last_persisted_continuity {
+            self.continuity_dirty_since.get_or_insert_with(Instant::now);
+        } else {
+            self.continuity_dirty_since = None;
+        }
+    }
+
+    /// Debounced off-thread persistence of TUI continuity state (selection,
+    /// profile filter, view mode, live-send active, preview geometry). Called
+    /// from the `App::run` maintenance tick.
+    pub(in crate::tui) fn flush_continuity_if_due(&mut self) {
+        const CONTINUITY_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+        let current = self.current_continuity_state();
+        if current == self.last_persisted_continuity {
+            self.continuity_dirty_since = None;
+            return;
+        }
+        let dirty_since = *self.continuity_dirty_since.get_or_insert_with(Instant::now);
+        if dirty_since.elapsed() < CONTINUITY_SAVE_DEBOUNCE {
+            return;
+        }
+        self.last_persisted_continuity = current.clone();
+        self.continuity_dirty_since = None;
+        let save_task = move || {
+            if let Err(e) = crate::session::save_tui_continuity(&current) {
+                tracing::debug!(target: "tui.home", error = %e, "debounced continuity save failed");
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(save_task);
+        } else {
+            std::thread::spawn(save_task);
+        }
+    }
+
+    /// Synchronously flush TUI continuity state and a last-screen snapshot of
+    /// the active live preview on graceful exit / signals so quitting and
+    /// reopening lands right back on the same conversation even on the tmux
+    /// backend.
+    pub(in crate::tui) fn flush_continuity_on_quit(&mut self) {
+        let current = self.current_continuity_state();
+        if current != self.last_persisted_continuity {
+            if let Err(e) = crate::session::save_tui_continuity(&current) {
+                tracing::warn!(target: "tui.home", error = %e, "failed to save continuity on quit");
+            } else {
+                self.last_persisted_continuity = current;
+                self.continuity_dirty_since = None;
+            }
+        }
+        if !self.preview_cache.is_snapshot {
+            if let Some(id) = self.preview_cache.session_id.as_deref() {
+                if !self.preview_cache.content.is_empty() {
+                    let _ = crate::session::snapshots::save_session_snapshot(
+                        id,
+                        &self.preview_cache.content,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ensure `self.preview_cache` holds the persisted last-screen ANSI snapshot
+    /// for `id` when no live frame is cached yet. Caches lookup misses per
+    /// session ID so a stopped session with no snapshot never stats disk at
+    /// 60fps, and drops any stale cache belonging to a different session so
+    /// switching onto an unsnapshotted stopped session never leaks another
+    /// session's screen.
+    pub(super) fn ensure_snapshot_loaded(&mut self, id: &str, dims: (u16, u16)) -> bool {
+        if self.preview_cache.session_id.as_deref() == Some(id)
+            && crate::session::snapshots::has_visible_content(&self.preview_cache.content)
+        {
+            return true;
+        }
+        if self.snapshot_miss_session_id.as_deref() == Some(id) {
+            if self.preview_cache.session_id.as_deref() != Some(id) {
+                self.preview_cache = PreviewCache::default();
+            }
+            return false;
+        }
+        match crate::session::snapshots::load_session_snapshot(id) {
+            Some(content) => {
+                self.preview_cache
+                    .store_snapshot(content, id.to_string(), dims);
+                self.snapshot_miss_session_id = None;
+                true
+            }
+            None => {
+                self.snapshot_miss_session_id = Some(id.to_string());
+                if self.preview_cache.session_id.as_deref() != Some(id) {
+                    self.preview_cache = PreviewCache::default();
+                }
+                false
+            }
+        }
+    }
+
+    /// Deferred post-Frame-1 startup work: runs hidden-env batch sync off-thread
+    /// from a single metadata snapshot, repairs session-ID pollers for confirmed
+    /// live panes, and launches startup auto-recovery at the exact right-side
+    /// preview geometry.
+    pub(in crate::tui) fn run_post_frame1_startup(&mut self) {
+        if !self.startup_maintenance_pending {
+            return;
+        }
+        self.startup_maintenance_pending = false;
+
+        // Snapshot minimal instance descriptors for off-thread hidden-env sync
+        // using a single `batch_pane_metadata` query (eliminating the O(N*M)
+        // synchronous IPC / 2N subprocess storm from `HomeView::new`).
+        let env_sync_items: Vec<(String, String, Option<String>)> = self
+            .instances
+            .values()
+            .map(|inst| {
+                (
+                    inst.id.clone(),
+                    inst.title.clone(),
+                    inst.agent_session_id.clone(),
+                )
+            })
+            .collect();
+
+        // Repair session-ID pollers only for panes present in the freshly
+        // populated SESSION_CACHE (zero extra per-instance IPC/subprocesses).
+        for inst in self.instances.values_mut() {
+            if crate::tmux::cached_poller_agent_present(&inst.id) {
+                inst.repair_session_id_poller_if_needed();
+            }
+        }
+
+        if !env_sync_items.is_empty() {
+            let sync_work = move || {
+                let Ok(pane_meta) = crate::tmux::batch_pane_metadata() else {
+                    return;
+                };
+                let mut set_batch: Vec<(String, String, String)> = Vec::new();
+                let mut unset_batch: Vec<(String, String)> = Vec::new();
+                for (id, title, agent_session_id) in env_sync_items {
+                    let derived = crate::tmux::Session::generate_name(&id, &title);
+                    let resolved =
+                        crate::tmux::resolve_agent_session_name_in(&pane_meta, &id, &derived);
+                    if !pane_meta.contains_key(&resolved) {
+                        continue;
+                    }
+                    set_batch.push((
+                        resolved.clone(),
+                        crate::tmux::env::AOE_INSTANCE_ID_KEY.to_string(),
+                        id,
+                    ));
+                    if let Some(sid) = agent_session_id {
+                        set_batch.push((
+                            resolved,
+                            crate::tmux::env::AOE_CAPTURED_SESSION_ID_KEY.to_string(),
+                            sid,
+                        ));
+                    } else {
+                        unset_batch.push((
+                            resolved,
+                            crate::tmux::env::AOE_CAPTURED_SESSION_ID_KEY.to_string(),
+                        ));
+                    }
+                }
+                if !set_batch.is_empty() {
+                    let batch_refs: Vec<(&str, &str, &str)> = set_batch
+                        .iter()
+                        .map(|(s, k, v)| (s.as_str(), k.as_str(), v.as_str()))
+                        .collect();
+                    if let Err(e) = crate::tmux::env::set_hidden_env_batch(&batch_refs) {
+                        tracing::warn!(target: "tui.home", "Deferred batch env sync failed: {}", e);
+                    }
+                }
+                if !unset_batch.is_empty() {
+                    let batch_refs: Vec<(&str, &str)> = unset_batch
+                        .iter()
+                        .map(|(s, k)| (s.as_str(), k.as_str()))
+                        .collect();
+                    if let Err(e) = crate::tmux::env::remove_hidden_env_batch(&batch_refs) {
+                        tracing::warn!(target: "tui.home", "Deferred batch env unset failed: {}", e);
+                    }
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(sync_work);
+            } else {
+                std::thread::spawn(sync_work);
+            }
+        }
+
+        // Kick off startup auto-recovery now that Frame 1 is already painted
+        // and `preview_pane_area` / `last_preview_size` is known.
+        self.maybe_start_startup_recovery();
     }
 
     /// Stage live-send mode against `session_id`. Mirrors
@@ -9773,16 +9857,26 @@ impl HomeView {
     ///
     /// Returns `Err(())` if the pane could not be readied (`info_dialog` is
     /// set with the underlying error so the caller only has to clear its toast).
-    pub fn prepare_live_send(&mut self, session_id: &str) -> Result<(), ()> {
+    ///
+    /// Accepts an optional `boot_size_override` snapshotted BEFORE any
+    /// transient toast rendered (preventing J2 41->40->41 height bounces on
+    /// cold revival) and uses non-blocking interactive launch for Agent panes
+    /// so entering live-send on a stopped session returns in <20ms instead of
+    /// blocking 2-3s in `probe_settle`.
+    pub fn prepare_live_send(
+        &mut self,
+        session_id: &str,
+        boot_size_override: Option<(u16, u16)>,
+    ) -> Result<(), ()> {
         let target = std::mem::replace(
             &mut self.pending_live_send_target,
             live_send::LiveSendTarget::Agent,
         );
-        // Agent targets revive the agent pane via the full
-        // ensure_pane_ready cascade (Docker, splash, resume). Terminal
-        // targets are simpler: the paired terminal is a plain shell,
-        // so we just ensure the tmux session exists and re-spawn it if
-        // the pane has died (matches `attach_terminal`).
+        // Agent targets revive the agent pane via the interactive
+        // ensure_pane_ready_interactive cascade (Docker, resume, background
+        // crash probe). Terminal targets are simpler: the paired terminal is a
+        // plain shell, so we just ensure the tmux session exists and re-spawn
+        // it if the pane has died (matches `attach_terminal`).
         //
         // Boot every target at the size it will be shown at, not tmux's 80x24
         // default. A cold-started pane that boots narrow relies on
@@ -9790,11 +9884,14 @@ impl HomeView {
         // the live area, a resize that races the agent's startup and, when
         // lost, leaves the pane pinned at ~50% width until live mode is
         // re-entered. See `Instance::ensure_pane_ready_with_size`.
-        let boot_size = self.live_send_boot_size();
+        let boot_size = boot_size_override
+            .filter(|&(cols, rows)| cols > 0 && rows > 0)
+            .or_else(|| self.live_send_boot_size());
+        let mut cold_booted_at_size = None;
         match &target {
             live_send::LiveSendTarget::Agent => {
                 let outcome = self.try_mutate_instance_writeback_on_err(session_id, |inst| {
-                    inst.ensure_pane_ready_with_size(boot_size)
+                    inst.ensure_pane_ready_interactive(boot_size)
                         .map_err(Into::into)
                 });
                 match outcome {
@@ -9804,6 +9901,9 @@ impl HomeView {
                             &format!("Resume failed for sid {sid}; preserved for explicit retry"),
                         ));
                         return Err(());
+                    }
+                    Ok(Some(EnsureReadyOutcome::Started | EnsureReadyOutcome::Respawned)) => {
+                        cold_booted_at_size = boot_size;
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -9992,10 +10092,12 @@ impl HomeView {
         // issues its sync resize, even if the cached geometry from a
         // prior session happens to match the current preview_pane_area.
         self.live_send_last_resize = None;
+        self.live_send_cold_boot_size = cold_booted_at_size;
         // Live mode takes over the pane's size from here; drop the non-live
         // preview dedup so exiting re-asserts the preview geometry cleanly.
         self.preview_pane_synced = None;
         self.stamp_last_accessed(session_id);
+        self.mark_continuity_dirty();
         Ok(())
     }
 
@@ -10025,21 +10127,38 @@ impl HomeView {
         let tmux_name = state.tmux_name.clone();
         let pane = self.preview_pane_area;
         if pane.width == 0 || pane.height == 0 {
+            self.live_send_cold_boot_size = None;
             return;
         }
-        // Size through `Session::resize_window` so the pane lands at exactly
-        // `pane.height` after tmux's status-bar chrome (#2766), matching the
-        // worker's Resize arm and the passive preview sync. A raw
-        // `resize-window -y pane.height` leaves a `pane.height - chrome` pane
-        // one row shorter than the preview output area, desyncing the live
-        // preview by a row (#2742).
+        let already_booted_at_target =
+            self.live_send_cold_boot_size.take() == Some((pane.width, pane.height));
+        // Size through `Session::resize_window_with_owner` so the pane lands at
+        // exactly `pane.height` after tmux's status-bar chrome (#2766) and
+        // native mux carries the active process-local `@aoe_size_owner` lease
+        // instead of dropping resizes with `owner: None` (J1).
         let session = crate::tmux::Session::from_name(&tmux_name);
+        if already_booted_at_target && crate::mux::is_native() {
+            // Cold native-mux boot already spawned at the exact `(pane.width,
+            // pane.height)` rect: record synced and skip both a redundant
+            // SIGWINCH and the 50ms sleep.
+            self.live_send_last_resize = Some((pane.width, pane.height));
+            return;
+        }
         // Only register the dedup if the session still exists (so the resize was
         // actually attempted). If it died between our state install and now,
         // leaving `live_send_last_resize` as None lets the next
         // `refresh_preview_cache_if_needed` retry through the worker.
         if session.exists() {
-            session.resize_window(pane.width, pane.height);
+            let owner_id = self
+                .live_send_worker
+                .as_ref()
+                .map(|worker| worker.owner_id().to_string());
+            if crate::mux::is_native() {
+                if let Some(ref oid) = owner_id {
+                    let _ = session.steal_size_owner(oid);
+                }
+            }
+            session.resize_window_with_owner(owner_id.as_deref(), pane.width, pane.height);
             self.live_send_last_resize = Some((pane.width, pane.height));
         }
         // Give the agent ~50ms to handle SIGWINCH and re-lay out

@@ -1628,17 +1628,60 @@ fn agent_probe_output(
     }
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Pure-Rust `PATH` executable lookup (zero subprocess forks). Returns `true`
+/// when `binary` resolves to an existing executable file directly (if it
+/// contains a path separator) or in any directory listed in `path_var`.
+fn find_in_path_env(binary: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    if binary.is_empty() {
+        return false;
+    }
+    if binary.contains('/') || binary.contains('\\') {
+        return is_executable_file(std::path::Path::new(binary));
+    }
+    let Some(paths) = path_var else {
+        return false;
+    };
+    for dir in std::env::split_paths(paths) {
+        if is_executable_file(&dir.join(binary)) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if is_executable_file(&dir.join(format!("{binary}.exe"))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A direct miss or timeout permits a login-shell fallback; a missing explicit path does not.
 fn agent_available_direct(agent: &crate::agents::AgentDef) -> Option<bool> {
     use crate::agents::DetectionMethod;
     match &agent.detection {
         DetectionMethod::Which(binary) => {
             if binary.contains('/') || binary.contains('\\') {
-                return Some(std::path::Path::new(binary).exists());
+                return Some(is_executable_file(std::path::Path::new(binary)));
             }
-            let found = agent_probe_output(Command::new("which").arg(binary), AGENT_PROBE_TIMEOUT)
-                .is_some_and(|output| output.status.success());
-            if found {
+            if find_in_path_env(binary, std::env::var_os("PATH").as_deref()) {
                 Some(true)
             } else {
                 None
@@ -1855,6 +1898,40 @@ pub struct AvailableTools {
     available: Vec<String>,
 }
 
+fn append_custom_agents(available: &mut Vec<String>) {
+    // Append user-defined custom agents (always considered available since the
+    // command may target a remote host or a wrapper script).
+    if let Ok(config) = crate::session::config::Config::load() {
+        config.session.warn_custom_agent_issues();
+        let mut custom: Vec<_> = config
+            .session
+            .custom_agents
+            .keys()
+            .filter(|name| !name.is_empty() && !available.iter().any(|n| n == *name))
+            .cloned()
+            .collect();
+        custom.sort();
+        available.extend(custom);
+    }
+}
+
+fn detect_agents_in_path_fast(
+    agents: &[&crate::agents::AgentDef],
+    path_var: Option<&std::ffi::OsStr>,
+) -> HashSet<String> {
+    use crate::agents::DetectionMethod;
+    let (mut found, uncached) = partition_cached_agents(agents);
+    for agent in uncached {
+        let binary = match &agent.detection {
+            DetectionMethod::Which(bin) | DetectionMethod::RunWithArg(bin, _) => bin,
+        };
+        if find_in_path_env(binary, path_var) {
+            found.insert(agent.name.to_string());
+        }
+    }
+    found
+}
+
 impl AvailableTools {
     pub fn detect() -> Self {
         // One batched, memoized probe for the whole roster: at most one login
@@ -1870,22 +1947,45 @@ impl AvailableTools {
             .map(|a| a.name.to_string())
             .collect();
 
-        // Append user-defined custom agents (always considered available since the
-        // command may target a remote host or a wrapper script).
-        if let Ok(config) = crate::session::config::Config::load() {
-            config.session.warn_custom_agent_issues();
-            let mut custom: Vec<_> = config
-                .session
-                .custom_agents
-                .keys()
-                .filter(|name| !name.is_empty() && !available.iter().any(|n| n == *name))
-                .cloned()
-                .collect();
-            custom.sort();
-            available.extend(custom);
-        }
+        append_custom_agents(&mut available);
 
         Self { available }
+    }
+
+    /// Pure-Rust `PATH` fast-path (<1ms, zero subprocess forks, zero login
+    /// shell) for instant TUI Frame-1 launch.
+    ///
+    /// Reads any already-warm entries from `AGENT_AVAILABILITY` and checks the
+    /// rest directly against the inherited `PATH` without writing negative
+    /// entries into the memo, so [`Self::spawn_background_backfill`] still
+    /// resolves login-shell-only tools (nvm/rbenv/homebrew) and `RunWithArg`
+    /// probes authoritatively in the background.
+    pub fn detect_fast() -> Self {
+        let agents = crate::agents::AGENTS;
+        let refs: Vec<&crate::agents::AgentDef> = agents.iter().collect();
+        let path_var = std::env::var_os("PATH");
+        let found = detect_agents_in_path_fast(&refs, path_var.as_deref());
+        let mut available: Vec<String> = agents
+            .iter()
+            .filter(|a| found.contains(a.name))
+            .map(|a| a.name.to_string())
+            .collect();
+
+        append_custom_agents(&mut available);
+
+        Self { available }
+    }
+
+    /// Warm `AGENT_AVAILABILITY` with the full login-shell + `RunWithArg` probe
+    /// on a detached background thread so TUI startup never blocks on shell
+    /// init while Settings and dialog pickers still hit a warm authoritative
+    /// cache.
+    pub fn spawn_background_backfill() {
+        let _ = std::thread::Builder::new()
+            .name("agent-avail-backfill".to_string())
+            .spawn(|| {
+                let _ = Self::detect();
+            });
     }
 
     pub fn any_available(&self) -> bool {
@@ -3046,5 +3146,83 @@ other_session|0|0|33333\n\
         assert_eq!(pids.len(), 2);
         assert_eq!(pids.get(&format!("{SESSION_PREFIX}alive_1")), Some(&12345));
         assert_eq!(pids.get(&format!("{SESSION_PREFIX}alive_2")), Some(&44444));
+    }
+
+    #[test]
+    fn find_in_path_env_finds_executable_and_skips_non_executable_or_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // A directory with the binary name must not match.
+        std::fs::create_dir_all(bin_dir.join("dir_tool")).unwrap();
+        // A regular non-executable file must not match on Unix.
+        let non_exec = bin_dir.join("plain_tool");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // A real executable file must match both via PATH and via explicit path.
+        let exec = bin_dir.join("real_tool");
+        std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let joined = std::env::join_paths([&bin_dir]).unwrap();
+        assert!(find_in_path_env("real_tool", Some(joined.as_os_str())));
+        assert!(find_in_path_env(&exec.to_string_lossy(), None));
+        assert!(!find_in_path_env("dir_tool", Some(joined.as_os_str())));
+        assert!(!find_in_path_env("missing_tool", Some(joined.as_os_str())));
+        assert!(!find_in_path_env("", Some(joined.as_os_str())));
+        #[cfg(unix)]
+        assert!(!find_in_path_env("plain_tool", Some(joined.as_os_str())));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn detect_fast_finds_path_binary_without_poisoning_negative_memo() {
+        let memo = AgentAvailabilityGuard::capture();
+        memo.clear();
+
+        let dir = tempfile::tempdir().unwrap();
+        let claude = crate::agents::AGENTS
+            .iter()
+            .find(|a| a.name == "claude")
+            .expect("claude agent exists");
+        let codex = crate::agents::AGENTS
+            .iter()
+            .find(|a| a.name == "codex")
+            .expect("codex agent exists");
+
+        // Create only a fake `claude` executable in the synthetic PATH.
+        let fake_claude = dir.path().join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let synthetic_path = std::env::join_paths([dir.path()]).unwrap();
+
+        let found = detect_agents_in_path_fast(&[claude, codex], Some(synthetic_path.as_os_str()));
+        assert!(found.contains("claude"));
+        assert!(!found.contains("codex"));
+        assert!(
+            !memo.is_populated(),
+            "fast PATH scan must not poison AGENT_AVAILABILITY with negative entries"
+        );
+
+        // Once the authoritative memo reports codex available (e.g. from login shell),
+        // fast detection honors the warm memo immediately.
+        memo.seed("codex", true);
+        let found_after_memo =
+            detect_agents_in_path_fast(&[claude, codex], Some(synthetic_path.as_os_str()));
+        assert!(found_after_memo.contains("claude"));
+        assert!(found_after_memo.contains("codex"));
     }
 }

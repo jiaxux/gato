@@ -5,7 +5,11 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
 
-import { LAST_SESSION_KEY, useLastSessionRestore } from "./useLastSessionRestore";
+import {
+  EXPLICIT_DASHBOARD_KEY,
+  LAST_SESSION_KEY,
+  useLastSessionRestore,
+} from "./useLastSessionRestore";
 
 type Params = {
   activeSessionId: string | null;
@@ -28,8 +32,7 @@ function setup(initialEntry: string, initialProps: Params) {
   );
 }
 
-/** Drive the `(display-mode: standalone)` check `isStandalone()` reads.
- *  Defaults to not-standalone (a plain browser tab) when never called. */
+/** Drive the `(display-mode: standalone)` check for standalone PWA coverage. */
 function stubStandalone(standalone: boolean) {
   vi.stubGlobal(
     "matchMedia",
@@ -42,14 +45,17 @@ function stubStandalone(standalone: boolean) {
 
 afterEach(() => {
   localStorage.clear();
+  sessionStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 describe("useLastSessionRestore", () => {
-  it("persists the active session id", async () => {
+  it("persists the active session id and clears any explicit-dashboard marker", async () => {
+    sessionStorage.setItem(EXPLICIT_DASHBOARD_KEY, "1");
     setup("/session/s1", { activeSessionId: "s1", sessions: [{ id: "s1" }], sessionsLoaded: true });
     await waitFor(() => expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1"));
+    expect(sessionStorage.getItem(EXPLICIT_DASHBOARD_KEY)).toBeNull();
   });
 
   it("restores the stored session on a standalone PWA cold launch to the dashboard root", async () => {
@@ -63,7 +69,7 @@ describe("useLastSessionRestore", () => {
     await waitFor(() => expect(result.current.location.pathname).toBe("/session/s1"));
   });
 
-  it("stays on the dashboard on a plain browser tab cold launch, even with a stored session id", async () => {
+  it("restores the stored session on a regular browser tab cold launch to the dashboard root", async () => {
     stubStandalone(false);
     localStorage.setItem(LAST_SESSION_KEY, "s1");
     const { result } = setup("/", {
@@ -71,11 +77,23 @@ describe("useLastSessionRestore", () => {
       sessions: [{ id: "s1" }],
       sessionsLoaded: true,
     });
+    await waitFor(() => expect(result.current.location.pathname).toBe("/session/s1"));
+  });
+
+  it("stays on the dashboard when this tab explicitly navigated to the dashboard", async () => {
+    stubStandalone(false);
+    localStorage.setItem(LAST_SESSION_KEY, "s1");
+    sessionStorage.setItem(EXPLICIT_DASHBOARD_KEY, "1");
+    const { result } = setup("/", {
+      activeSessionId: null,
+      sessions: [{ id: "s1" }],
+      sessionsLoaded: true,
+    });
     await waitFor(() => expect(result.current.location.pathname).toBe("/"));
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1");
   });
 
   it("drops a stored id that no longer matches a loaded session", async () => {
-    stubStandalone(true);
     localStorage.setItem(LAST_SESSION_KEY, "gone");
     const { result } = setup("/", {
       activeSessionId: null,
@@ -98,7 +116,6 @@ describe("useLastSessionRestore", () => {
   });
 
   it("waits for the sessions list before restoring", async () => {
-    stubStandalone(true);
     localStorage.setItem(LAST_SESSION_KEY, "s1");
     const { result, rerender } = setup("/", {
       activeSessionId: null,
@@ -122,7 +139,7 @@ describe("useLastSessionRestore", () => {
     expect(result.current.location.pathname).toBe("/session/other");
   });
 
-  it("clears the stored session on an in-app return to the dashboard", async () => {
+  it("clears the stored session and marks explicit dashboard on an in-app return to /", async () => {
     const { result, rerender } = setup("/session/s1", {
       activeSessionId: "s1",
       sessions: [{ id: "s1" }],
@@ -134,6 +151,7 @@ describe("useLastSessionRestore", () => {
     rerender({ activeSessionId: null, sessions: [{ id: "s1" }], sessionsLoaded: true });
 
     await waitFor(() => expect(localStorage.getItem(LAST_SESSION_KEY)).toBeNull());
+    expect(sessionStorage.getItem(EXPLICIT_DASHBOARD_KEY)).toBe("1");
     expect(result.current.location.pathname).toBe("/");
   });
 });

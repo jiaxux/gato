@@ -501,8 +501,26 @@ pub fn drain_recovery_pending(
     unmark_recently_restarted(recently_restarted, id);
 }
 
-/// Run the recovery cascade for one instance. Wraps
-/// `restart_with_size_opts(None, false)` in a [`HookTimeoutScope`] so a
+/// Resolve the boot `(cols, rows)` for startup recovery: prefer an explicit
+/// caller-supplied `target_size` (e.g. live `preview_pane_area`), then the
+/// last persisted right-hand preview geometry in `state.toml`, else `None`
+/// (falling back to the multiplexer default).
+pub fn resolve_recovery_boot_size(target_size: Option<(u16, u16)>) -> Option<(u16, u16)> {
+    target_size
+        .filter(|&(cols, rows)| cols > 0 && rows > 0)
+        .or_else(|| {
+            super::config::AppStateConfig::load()
+                .ok()
+                .and_then(|s| s.last_preview_size)
+                .filter(|&(cols, rows)| cols > 0 && rows > 0)
+        })
+}
+
+/// Run the recovery cascade for one instance using the persisted right-hand
+/// preview geometry (if recorded in `state.toml`) so recovered sessions boot
+/// directly at the user's preview dimensions instead of `80x24`.
+///
+/// Wraps `restart_with_size_opts(size, false)` in a [`HookTimeoutScope`] so a
 /// hung `on_launch` hook cannot pin the recovery lock (#1265).
 ///
 /// `skip_on_launch=false` is mandatory: hooks must run on the first start
@@ -517,9 +535,21 @@ pub fn drain_recovery_pending(
 ///
 /// Blocks; callers must invoke it off the main event-loop thread. Worst
 /// case is `N_hooks * RECOVERY_HOOK_TIMEOUT + ~4 s` resume-probe latency.
+#[allow(dead_code)]
 pub fn run_recovery_for_instance(inst: &mut Instance) -> Result<StartOutcome> {
+    run_recovery_for_instance_with_size(inst, None)
+}
+
+/// Like [`run_recovery_for_instance`], but prefers an explicit `target_size`
+/// (such as the TUI's active `preview_pane_area`) before falling back to
+/// `state.toml`'s `last_preview_size`.
+pub fn run_recovery_for_instance_with_size(
+    inst: &mut Instance,
+    target_size: Option<(u16, u16)>,
+) -> Result<StartOutcome> {
     let _scope = HookTimeoutScope::new(recovery_hook_timeout());
-    let result = inst.restart_with_size_opts(None, false);
+    let boot_size = resolve_recovery_boot_size(target_size);
+    let result = inst.restart_with_size_opts(boot_size, false);
     if let Err(ref e) = result {
         stamp_recovery_error(inst, e);
     }
@@ -1137,5 +1167,26 @@ mod tests {
             format_recovery_last_error(&err),
             "on_launch hook timed out after 12s: echo hi && sleep 60",
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_recovery_boot_size_prefers_explicit_then_persisted_preview_size() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+
+        // Fresh state with no persisted preview size: explicit wins, zero/None -> None.
+        assert_eq!(resolve_recovery_boot_size(Some((130, 42))), Some((130, 42)));
+        assert_eq!(resolve_recovery_boot_size(Some((0, 42))), None);
+        assert_eq!(resolve_recovery_boot_size(None), None);
+
+        // Once state.toml records `last_preview_size`, recovery uses it by default,
+        // while a non-zero explicit target size still takes precedence.
+        crate::session::update_app_state(|s| {
+            s.last_preview_size = Some((127, 41));
+        })
+        .unwrap();
+        assert_eq!(resolve_recovery_boot_size(None), Some((127, 41)));
+        assert_eq!(resolve_recovery_boot_size(Some((0, 41))), Some((127, 41)));
+        assert_eq!(resolve_recovery_boot_size(Some((140, 45))), Some((140, 45)));
     }
 }

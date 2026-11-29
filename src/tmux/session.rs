@@ -1,10 +1,44 @@
 //! tmux session management
 
 use anyhow::{bail, Result};
+use std::collections::HashMap;
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Process-local record of `@aoe_size_owner` leases currently held by THIS
+/// process (`session_name -> owner_id`).
+///
+/// In native mux mode, `muxd`'s `resize_arbitrated` enforces that non-fullscreen
+/// resizes carry the active `owner_id` stored in `@aoe_size_owner`. Tracking
+/// this process's own leases lets callers like `finalize_live_send_resize` and
+/// `live_ws` pass the matching `owner_id` through `Session::resize_window`
+/// without stomping any other process's lease (a stale local id still fails
+/// `muxd`'s equality check if another process took over).
+static LOCAL_SIZE_OWNERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn remember_local_size_owner(name: &str, owner_id: &str) {
+    let map = LOCAL_SIZE_OWNERS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(name.to_string(), owner_id.to_string());
+    }
+}
+
+fn forget_local_size_owner(name: &str, owner_id: &str) {
+    if let Some(map) = LOCAL_SIZE_OWNERS.get() {
+        if let Ok(mut guard) = map.lock() {
+            if guard.get(name).map(String::as_str) == Some(owner_id) {
+                guard.remove(name);
+            }
+        }
+    }
+}
+
+fn local_size_owner_for(name: &str) -> Option<String> {
+    LOCAL_SIZE_OWNERS.get()?.lock().ok()?.get(name).cloned()
+}
 
 use super::{
     composite::{CapturedPane, PaneGeom, WindowLayout},
@@ -1728,19 +1762,33 @@ impl Session {
     /// [`reset_size_to_latest_client`](Self::reset_size_to_latest_client) first
     /// or the window stays pinned at these preview dimensions.
     pub fn resize_window(&self, cols: u16, rows: u16) {
+        self.resize_window_with_owner(None, cols, rows);
+    }
+
+    /// Resize the session's pane to `cols` x `rows`, supplying an optional
+    /// explicit `@aoe_size_owner` lease id for native mux arbitration. When
+    /// `owner_id` is `None` in native mode, falls back to any active lease
+    /// recorded for this process so live-send / web resize callers never lock
+    /// themselves out after claiming ownership.
+    pub fn resize_window_with_owner(&self, owner_id: Option<&str>, cols: u16, rows: u16) {
         if cols == 0 || rows == 0 {
             return;
         }
         if crate::mux::is_native() {
+            let effective_owner = owner_id
+                .map(str::to_string)
+                .or_else(|| local_size_owner_for(&self.name));
             let _ = super::with_native_existing(|client| {
                 client.resize(
                     &self.name,
                     cols,
                     rows,
                     crate::mux::protocol::ClientRole::Preview,
-                    None,
+                    effective_owner.clone(),
                 )
             });
+            #[cfg(unix)]
+            crate::tmux::vt::notify_resized(&self.name, cols, rows);
             return;
         }
         if !self.exists() {
@@ -1809,14 +1857,24 @@ impl Session {
     /// vacant lock and both write: the last write wins and only its author
     /// reads its own id back.
     pub fn claim_size_owner(&self, owner_id: &str, ttl: Duration) -> bool {
-        self.claim_owner_at(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, owner_id, ttl)
+        let claimed = self.claim_owner_at(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, owner_id, ttl);
+        if claimed {
+            remember_local_size_owner(&self.name, owner_id);
+        }
+        claimed
     }
 
     /// Bump the heartbeat iff we still own the lock. Returns false when
     /// ownership was lost (another client took over), so the caller can demote
     /// itself. Cheap enough to call on each capture/render tick.
     pub fn refresh_size_owner(&self, owner_id: &str) -> bool {
-        self.refresh_owner_at(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, owner_id)
+        let still = self.refresh_owner_at(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, owner_id);
+        if still {
+            remember_local_size_owner(&self.name, owner_id);
+        } else {
+            forget_local_size_owner(&self.name, owner_id);
+        }
+        still
     }
 
     /// The shared claim protocol behind the size- and VT-owner locks:
@@ -1922,7 +1980,11 @@ impl Session {
             SIZE_OWNER_HB_OPT,
             &now_ms().to_string(),
         );
-        self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id)
+        let owned = self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id);
+        if owned {
+            remember_local_size_owner(&self.name, owner_id);
+        }
+        owned
     }
 
     /// Resize the window iff `owner_id` still holds the size-owner lock,
@@ -1953,6 +2015,8 @@ impl Session {
                         crate::mux::protocol::ClientRole::Web,
                         Some(owner_id.to_string()),
                     );
+                    #[cfg(unix)]
+                    crate::tmux::vt::notify_resized(&self.name, cols, rows);
                 }
                 Ok(true)
             })
@@ -2031,6 +2095,7 @@ impl Session {
     /// lock is vacant so a later out-of-band `tmux attach` from a real terminal
     /// sizes the window to itself instead of staying pinned at our grid.
     pub fn release_size_owner(&self, owner_id: &str) {
+        forget_local_size_owner(&self.name, owner_id);
         if crate::mux::is_native() {
             let _ = super::with_native_existing(|client| {
                 let current = client
@@ -2293,7 +2358,7 @@ pub(crate) fn pane_cursor_from_mux(
         alternate_on: modes.alternate_screen,
         mouse_tracking: modes.mouse_any,
         mouse_sgr: modes.mouse_sgr,
-        mouse_all: false,
+        mouse_all: modes.mouse_all,
         position_reliable: true,
         composite_pane0: None,
     }

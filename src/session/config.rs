@@ -909,6 +909,106 @@ pub struct AppStateConfig {
     /// in the Remote (SSH) host autocomplete picker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_ssh_hosts: Vec<String>,
+
+    /// Session ID that was last selected in the TUI home view, restored on
+    /// launch before Frame 1 so quitting and reopening lands right back on the
+    /// same conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_selected_session_id: Option<String>,
+
+    /// Profile that was active when the user last exited the TUI (used when
+    /// launching without an explicit `--profile` flag).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_profile: Option<String>,
+
+    /// Active right-hand preview pane mode (`"agent"`, `"terminal"`,
+    /// `"container_terminal"`, or `"tool:<name>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_view_mode: Option<String>,
+
+    /// Whether live-send was active when the user last exited the TUI so
+    /// reopening can jump straight back into the live conversation.
+    #[serde(default)]
+    pub last_live_send_active: bool,
+
+    /// Last observed `(cols, rows)` of the right-hand preview output area,
+    /// used to boot startup-recovered and restarted sessions at the exact
+    /// right-hand pane geometry before Frame 1 renders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preview_size: Option<(u16, u16)>,
+}
+
+/// Snapshot of TUI continuity state persisted to `state.toml` so reopening
+/// returns immediately to the user's last conversation, view mode, and layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuiContinuityState {
+    pub last_selected_session_id: Option<String>,
+    pub last_active_profile: Option<String>,
+    pub last_view_mode: Option<String>,
+    pub last_live_send_active: bool,
+    pub last_preview_size: Option<(u16, u16)>,
+}
+
+impl AppStateConfig {
+    /// Extract the persisted TUI continuity fields from this state snapshot.
+    pub fn tui_continuity(&self) -> TuiContinuityState {
+        TuiContinuityState {
+            last_selected_session_id: self
+                .last_selected_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            last_active_profile: self
+                .last_active_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            last_view_mode: self
+                .last_view_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            last_live_send_active: self.last_live_send_active,
+            last_preview_size: self
+                .last_preview_size
+                .filter(|&(cols, rows)| cols > 0 && rows > 0),
+        }
+    }
+
+    /// Apply normalized TUI continuity fields onto this state snapshot.
+    pub fn apply_tui_continuity(&mut self, continuity: &TuiContinuityState) {
+        self.last_selected_session_id = continuity
+            .last_selected_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.last_active_profile = continuity
+            .last_active_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.last_view_mode = continuity
+            .last_view_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.last_live_send_active = continuity.last_live_send_active;
+        self.last_preview_size = continuity
+            .last_preview_size
+            .filter(|&(cols, rows)| cols > 0 && rows > 0);
+    }
+}
+
+/// Atomically persist the TUI continuity snapshot to `state.toml` without
+/// clobbering unrelated fields.
+pub fn save_tui_continuity(continuity: &TuiContinuityState) -> Result<()> {
+    update_app_state(|state| state.apply_tui_continuity(continuity))
 }
 
 const MAX_RECENT_SSH_HOSTS: usize = 20;
@@ -5654,5 +5754,68 @@ volume_ignores_strategy = "named"
             Some(n_threads as u16),
             "every concurrent update_app_state increment must be observed, none lost"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn save_tui_continuity_roundtrips_and_preserves_unrelated_fields() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+
+        update_app_state(|s| {
+            s.has_seen_welcome = true;
+            s.home_list_width = Some(34);
+        })
+        .unwrap();
+
+        let continuity = TuiContinuityState {
+            last_selected_session_id: Some("sess-42".to_string()),
+            last_active_profile: Some("work".to_string()),
+            last_view_mode: Some("terminal".to_string()),
+            last_live_send_active: true,
+            last_preview_size: Some((127, 41)),
+        };
+        save_tui_continuity(&continuity).unwrap();
+
+        let loaded = AppStateConfig::load().unwrap();
+        assert!(loaded.has_seen_welcome);
+        assert_eq!(loaded.home_list_width, Some(34));
+        assert_eq!(loaded.tui_continuity(), continuity);
+        assert_eq!(loaded.last_selected_session_id.as_deref(), Some("sess-42"));
+        assert_eq!(loaded.last_active_profile.as_deref(), Some("work"));
+        assert_eq!(loaded.last_view_mode.as_deref(), Some("terminal"));
+        assert!(loaded.last_live_send_active);
+        assert_eq!(loaded.last_preview_size, Some((127, 41)));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn save_tui_continuity_normalizes_empty_strings_and_zero_dimensions() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+
+        let raw = TuiContinuityState {
+            last_selected_session_id: Some("  ".to_string()),
+            last_active_profile: Some(" main ".to_string()),
+            last_view_mode: Some(String::new()),
+            last_live_send_active: false,
+            last_preview_size: Some((0, 41)),
+        };
+        save_tui_continuity(&raw).unwrap();
+
+        let loaded = AppStateConfig::load().unwrap();
+        assert_eq!(loaded.last_selected_session_id, None);
+        assert_eq!(loaded.last_active_profile.as_deref(), Some("main"));
+        assert_eq!(loaded.last_view_mode, None);
+        assert!(!loaded.last_live_send_active);
+        assert_eq!(loaded.last_preview_size, None);
+    }
+
+    #[test]
+    fn legacy_state_toml_without_continuity_fields_deserializes_to_defaults() {
+        let legacy = "has_seen_welcome = true\nhome_list_width = 32\n";
+        let table: toml::Table = toml::from_str(legacy).unwrap();
+        let state: AppStateConfig = table.try_into().unwrap();
+        assert!(state.has_seen_welcome);
+        assert_eq!(state.home_list_width, Some(32));
+        assert_eq!(state.tui_continuity(), TuiContinuityState::default());
     }
 }

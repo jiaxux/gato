@@ -1785,62 +1785,6 @@ fn activity_column_padding(
     }
 }
 
-/// Format a session's sidebar chat badge `(text, is_unread)` when it has
-/// unread chat messages (`✦{unread}`) or recent chat activity (`✦`).
-/// Archived/trashed rows stay quiet.
-///
-/// Uses borrowed static literals for `recently_active` and unread counts
-/// `1..=9` so the 60fps sidebar loop allocates zero heap strings on common rows.
-fn format_chat_badge(
-    badge: Option<&crate::session::chat::SessionChatBadge>,
-    archived_or_trashed: bool,
-    leading_space: bool,
-) -> Option<(Cow<'static, str>, bool)> {
-    const UNREAD_WITH_SPACE: [&str; 9] = [
-        " ✦1", " ✦2", " ✦3", " ✦4", " ✦5", " ✦6", " ✦7", " ✦8", " ✦9",
-    ];
-    const UNREAD_NO_SPACE: [&str; 9] = ["✦1", "✦2", "✦3", "✦4", "✦5", "✦6", "✦7", "✦8", "✦9"];
-
-    if archived_or_trashed {
-        return None;
-    }
-    let b = badge?;
-    if b.unread > 0 {
-        let text = if b.unread <= 9 {
-            let table = if leading_space {
-                &UNREAD_WITH_SPACE
-            } else {
-                &UNREAD_NO_SPACE
-            };
-            Cow::Borrowed(table[b.unread - 1])
-        } else if leading_space {
-            Cow::Owned(format!(" ✦{}", b.unread))
-        } else {
-            Cow::Owned(format!("✦{}", b.unread))
-        };
-        Some((text, true))
-    } else if b.recently_active {
-        Some((Cow::Borrowed(if leading_space { " ✦" } else { "✦" }), false))
-    } else {
-        None
-    }
-}
-
-/// Style for a sidebar chat badge: bold warm gold for unread counts, subtle
-/// accent for recently active sessions, preserving contrast on selected rows.
-fn chat_badge_style(is_unread: bool, is_selected: bool, theme: &Theme) -> Style {
-    let base = if is_unread {
-        Style::default().fg(theme.waiting).bold()
-    } else {
-        Style::default().fg(theme.accent)
-    };
-    if is_selected {
-        selected_row_style(base, theme)
-    } else {
-        base
-    }
-}
-
 /// Format a compact 1-line sidebar badge ` [ssh:<host>]` fitting within
 /// `max_badge_width` columns (capped so a long FQDN never eats the row).
 /// Returns `None` when not even a 1-cell truncated host fits.
@@ -1965,13 +1909,13 @@ impl HomeView {
             return;
         }
 
-        // Layout: full-height main panes + optional transient update/toast bar
-        // at bottom. The permanent 1-row status bar is intentionally omitted so
-        // the rounded dual-tone Kanagawa sidebar and preview fill 100% of the
-        // terminal height.
-        let has_update_bar =
-            update_info.is_some() || update_status.is_some() || image_update.is_some();
-        let (content_area, update_bar_area) = if has_update_bar {
+        // Layout: full-height main panes + optional persistent update banner at
+        // bottom. Transient `update_status` toasts ("Reviving session...",
+        // "Copied", etc.) are painted as a non-layout-shifting floating pill so
+        // they NEVER shrink `content_area` / `preview_pane_area` height by 1
+        // row (preventing 41->40->41 SIGWINCH bounces on the right-hand preview).
+        let has_persistent_banner = update_info.is_some() || image_update.is_some();
+        let (content_area, update_bar_area) = if has_persistent_banner {
             let main_chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(0), Constraint::Length(1)])
@@ -2123,6 +2067,8 @@ impl HomeView {
                 update_status,
                 image_update,
             );
+        } else if let Some(status) = update_status {
+            self.render_transient_toast_overlay(frame, area, theme, status);
         }
 
         // Render dialogs on top
@@ -3451,39 +3397,7 @@ impl HomeView {
                 // existing container/host badge in Structured view; the
                 // Terminal view keeps its existing badging because
                 // the host terminal still works against the worktree.
-                let mut used_width: usize = line_spans.iter().map(|s| s.width()).sum();
-
-                // Crisp single-width-safe live chat indicator (`✦{unread}` or `✦`),
-                // truncated/dropped cleanly on narrow sidebars without evicting
-                // an SSH host badge when `[ssh:<host>]` would otherwise fit.
-                if let Some((badge_str, is_unread)) = format_chat_badge(
-                    self.chat_badges.get(&inst.id),
-                    inst.is_archived() || inst.is_trashed(),
-                    true,
-                ) {
-                    let list_w = list_width as usize;
-                    let ssh_min_reserve = if inst.ssh_host().is_some()
-                        && used_width + 8 + LAST_ACTIVITY_RIGHT_MARGIN <= list_w
-                    {
-                        8 + LAST_ACTIVITY_RIGHT_MARGIN
-                    } else {
-                        0
-                    };
-                    let chat_budget = list_w.saturating_sub(used_width + ssh_min_reserve);
-                    let full_w = unicode_width::UnicodeWidthStr::width(badge_str.as_ref());
-                    let chosen: Option<(Cow<'static, str>, usize)> = if full_w <= chat_budget {
-                        Some((badge_str, full_w))
-                    } else if is_unread && 2 <= chat_budget {
-                        Some((Cow::Borrowed(" ✦"), 2))
-                    } else {
-                        None
-                    };
-                    if let Some((rendered, w)) = chosen {
-                        let style = chat_badge_style(is_unread, is_selected, theme);
-                        line_spans.push(Span::styled(rendered, style));
-                        used_width += w;
-                    }
-                }
+                let used_width: usize = line_spans.iter().map(|s| s.width()).sum();
 
                 let mut is_ssh_badge = false;
                 let badge_text: Option<Cow<'static, str>> =
@@ -3842,30 +3756,7 @@ impl HomeView {
         let status_w = unicode_width::UnicodeWidthStr::width(status_glyph);
         let trailing_status = status_w + 1; // glyph + 1-col right breathing room
         let used_prefix = indent.len() + logo_pad_cols;
-
-        // Optional live chat indicator (`✦{unread}` or `✦`) rendered flush
-        // before the right-edge status glyph when there is room alongside the
-        // title; coexists cleanly with SSH / branch subtitles on Row 2.
-        let raw_title_w = unicode_width::UnicodeWidthStr::width(raw_title.as_ref());
-        let min_title_keep = raw_title_w.min(4);
-        let card_chat_badge: Option<(Cow<'static, str>, bool, usize)> =
-            format_chat_badge(self.chat_badges.get(&inst.id), archived_or_trashed, false).and_then(
-                |(badge_str, is_unread)| {
-                    let full_w = unicode_width::UnicodeWidthStr::width(badge_str.as_ref());
-                    if used_prefix + min_title_keep + 1 + (full_w + 1) + trailing_status <= list_w {
-                        Some((badge_str, is_unread, full_w))
-                    } else if is_unread
-                        && used_prefix + min_title_keep + 1 + 2 + trailing_status <= list_w
-                    {
-                        Some((Cow::Borrowed("✦"), true, 1))
-                    } else {
-                        None
-                    }
-                },
-            );
-        let chat_reserve = card_chat_badge.as_ref().map_or(0, |(_, _, w)| w + 1);
-        let trailing_right = chat_reserve + trailing_status;
-        let max_title_cols = list_w.saturating_sub(used_prefix + trailing_right + 1);
+        let max_title_cols = list_w.saturating_sub(used_prefix + trailing_status + 1);
         let display_title = if max_title_cols > 0 {
             truncate_to_width(raw_title.as_ref(), max_title_cols)
         } else {
@@ -3892,21 +3783,7 @@ impl HomeView {
         }
 
         let used_row1 = used_prefix + title_w;
-        if used_row1 + trailing_right <= list_w {
-            let pad_to_right = list_w - used_row1 - trailing_right;
-            if pad_to_right > 0 {
-                row1.push(Span::raw(spaces_cow(pad_to_right)));
-            }
-            if let Some((badge_str, is_unread, _)) = card_chat_badge {
-                row1.push(Span::styled(
-                    badge_str,
-                    chat_badge_style(is_unread, is_selected, theme),
-                ));
-                row1.push(Span::raw(" "));
-            }
-            row1.push(Span::styled(status_glyph, status_style));
-            row1.push(Span::raw(" "));
-        } else if used_row1 + trailing_status <= list_w {
+        if used_row1 + trailing_status <= list_w {
             let pad_to_status = list_w - used_row1 - trailing_status;
             if pad_to_status > 0 {
                 row1.push(Span::raw(spaces_cow(pad_to_status)));
@@ -4492,6 +4369,15 @@ impl HomeView {
         };
         let animating = self.is_media_animating();
         let cache = select(self);
+        // While a cold-starting/resuming pane is showing a persisted last-screen
+        // snapshot, ignore blank/reset-only initial boot frames from the worker
+        // so the user never sees a blank flash before the agent draws frame 1.
+        if cache.is_snapshot
+            && cache.session_id.as_deref() == Some(id.as_str())
+            && !crate::session::snapshots::has_visible_content(&content)
+        {
+            return true;
+        }
         // Preserve the real tmux dimensions while sliding so intermediate
         // animation widths don't mask the post-settle dimension check.
         let store_dims = if animating && cache.session_id.as_deref() == Some(id.as_str()) {
@@ -4674,11 +4560,31 @@ impl HomeView {
                 let fork_capture = s
                     .get_instance(id)
                     .and_then(|inst| inst.capture_output_composited(capture_lines).ok());
-                if in_live {
+                let holding_snapshot = s.preview_cache.is_snapshot && same_session;
+                let is_starting = s
+                    .get_instance(id)
+                    .is_some_and(|inst| inst.status == Status::Starting);
+                if in_live || (holding_snapshot && is_starting) {
                     match fork_capture {
-                        Some(content) if !content.is_empty() => Some(content),
+                        Some(content)
+                            if crate::session::snapshots::has_visible_content(&content) =>
+                        {
+                            Some(content)
+                        }
                         _ if same_session => None,
                         _ => Some(String::new()),
+                    }
+                } else if holding_snapshot {
+                    // Frame-1 preloaded snapshot for a live session: keep it
+                    // visible until a non-blank capture arrives (prevents blank
+                    // Frame-1 flash before SESSION_CACHE / VtChannel warms).
+                    match fork_capture {
+                        Some(content)
+                            if crate::session::snapshots::has_visible_content(&content) =>
+                        {
+                            Some(content)
+                        }
+                        _ => None,
                     }
                 } else {
                     Some(fork_capture.unwrap_or_default())
@@ -5207,6 +5113,8 @@ impl HomeView {
             && is_structured_view
             && selected_inst.is_some_and(|inst| {
                 inst.last_error.as_deref() == Some(crate::session::TMUX_SESSION_GONE_ERROR)
+                    || inst.status == Status::Stopped
+                    || (inst.status == Status::Error && inst.last_error.is_none())
             });
         let selected_structured = !selected_archived
             && !selected_trashed
@@ -5240,7 +5148,7 @@ impl HomeView {
         }
 
         if selected_stopped {
-            self.render_stopped_preview(frame, inner, theme);
+            self.render_stopped_preview(frame, inner, theme, compact);
             self.paint_preview_selection(frame, theme);
             return;
         }
@@ -5361,8 +5269,25 @@ impl HomeView {
                     // means subsequent shared borrows on
                     // `parsed_text` and on `self.get_instance` can
                     // coexist in the actual render call.
+                    let selected_status = self
+                        .selected_session
+                        .as_deref()
+                        .and_then(|id| self.get_instance(id))
+                        .map(|inst| inst.status);
                     let cap_start = Instant::now();
                     self.refresh_preview_cache_if_needed(pane_area.width, pane_area.height);
+                    if selected_status == Some(Status::Starting)
+                        && (self.preview_cache.session_id.as_deref()
+                            != self.selected_session.as_deref()
+                            || !crate::session::snapshots::has_visible_content(
+                                &self.preview_cache.content,
+                            ))
+                    {
+                        if let Some(id) = self.selected_session.clone() {
+                            let _ = self
+                                .ensure_snapshot_loaded(&id, (pane_area.width, pane_area.height));
+                        }
+                    }
                     self.preview_timings.capture = cap_start.elapsed();
                     let parse_start = Instant::now();
                     self.preview_cache.ensure_parsed();
@@ -5372,21 +5297,58 @@ impl HomeView {
                         .parsed_text
                         .as_ref()
                         .map_or(0, |t| t.lines.len());
-                    self.set_preview_text_view(pane_area, total_lines);
+                    let snapshot_badge = if self.preview_cache.is_snapshot
+                        && self.preview_cache.session_id.as_deref()
+                            == self.selected_session.as_deref()
+                        && self.preview_cache.parsed_text.is_some()
+                    {
+                        match selected_status {
+                            Some(Status::Starting) => Some(preview::STARTING_SNAPSHOT_BADGE),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if snapshot_badge.is_some() {
+                        let (body_area, _) = preview::snapshot_pill_split(pane_area);
+                        self.preview_visible_rows = body_area.height as usize;
+                        self.set_preview_text_view(body_area, total_lines);
+                    } else {
+                        self.set_preview_text_view(pane_area, total_lines);
+                    }
 
                     if let Some(id) = self.selected_session.as_deref() {
                         if let Some(inst) = self.get_instance(id) {
-                            Preview::render_with_cache(
-                                frame,
-                                inner,
-                                inst,
-                                CachedPreview::from_text(self.preview_cache.parsed_text.as_ref()),
-                                self.preview_scroll_offset,
-                                theme,
-                                self.idle_decay_window,
-                                compact,
-                                self.show_preview_info,
-                            );
+                            if let Some(badge) = snapshot_badge {
+                                preview::render_snapshot_preview(
+                                    frame,
+                                    inner,
+                                    inst,
+                                    CachedPreview::from_text(
+                                        self.preview_cache.parsed_text.as_ref(),
+                                    ),
+                                    self.preview_scroll_offset,
+                                    badge,
+                                    theme,
+                                    self.idle_decay_window,
+                                    compact,
+                                    self.show_preview_info,
+                                );
+                            } else {
+                                Preview::render_with_cache(
+                                    frame,
+                                    inner,
+                                    inst,
+                                    CachedPreview::from_text(
+                                        self.preview_cache.parsed_text.as_ref(),
+                                    ),
+                                    self.preview_scroll_offset,
+                                    theme,
+                                    self.idle_decay_window,
+                                    compact,
+                                    self.show_preview_info,
+                                );
+                            }
                         }
                     } else {
                         self.render_empty_preview(
@@ -5774,11 +5736,13 @@ impl HomeView {
     /// scrolled mid-capture) to avoid painting on a row the cursor no longer
     /// indexes.
     fn live_preview_cursor_pos(&self) -> Option<Position> {
-        if !live_preview_cursor_enabled(
-            self.live_send.is_some(),
-            self.preview_scroll_offset,
-            self.preview_selection.is_some(),
-        ) {
+        if self.has_non_live_send_overlay()
+            || !live_preview_cursor_enabled(
+                self.live_send.is_some(),
+                self.preview_scroll_offset,
+                self.preview_selection.is_some(),
+            )
+        {
             return None;
         }
         let cursor = self.preview_capture_worker.as_ref()?.current_cursor()?;
@@ -6250,11 +6214,61 @@ impl HomeView {
         self.render_hero_card(frame, area, lines, theme, true);
     }
 
-    /// Calm placeholder shown when the selected session's pane is simply gone
-    /// (the generic gone-error, no diagnostic detail). Replaces the red crash
-    /// error with a "Stopped, enter to start" message; the row's real status
-    /// icon still signals the state in the sidebar.
-    fn render_stopped_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    /// Stopped-session preview: when a persisted last-screen ANSI snapshot
+    /// exists on disk (`<app_dir>/snapshots/<id>.ansi`), immediately render the
+    /// user's last conversation screen with a calm `"Last screen · Enter to
+    /// resume conversation"` pill. Falls back to the calm hero card when no
+    /// snapshot has been captured yet.
+    fn render_stopped_preview(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        compact: bool,
+    ) {
+        if let Some(id) = self.selected_session.clone() {
+            let pane_area = self
+                .get_instance(&id)
+                .map(|inst| {
+                    preview::PreviewLayout::compute(
+                        area,
+                        compact,
+                        self.show_preview_info,
+                        preview::agent_info_height(inst),
+                    )
+                    .output
+                })
+                .unwrap_or(area);
+            self.preview_pane_area = pane_area;
+            if self.ensure_snapshot_loaded(&id, (pane_area.width, pane_area.height)) {
+                self.preview_cache.ensure_parsed();
+                if self.preview_cache.parsed_text.is_some() {
+                    let total_lines = self
+                        .preview_cache
+                        .parsed_text
+                        .as_ref()
+                        .map_or(0, |t| t.lines.len());
+                    let (body_area, _) = preview::snapshot_pill_split(pane_area);
+                    self.preview_visible_rows = body_area.height as usize;
+                    self.set_preview_text_view(body_area, total_lines);
+                    if let Some(inst) = self.get_instance(&id) {
+                        preview::render_snapshot_preview(
+                            frame,
+                            area,
+                            inst,
+                            CachedPreview::from_text(self.preview_cache.parsed_text.as_ref()),
+                            self.preview_scroll_offset,
+                            preview::STOPPED_SNAPSHOT_BADGE,
+                            theme,
+                            self.idle_decay_window,
+                            compact,
+                            self.show_preview_info,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         let lines = vec![
             Line::from(Span::styled(
                 "Stopped",
@@ -7056,6 +7070,48 @@ impl HomeView {
         };
         let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.selection));
         frame.render_widget(bar, area);
+    }
+
+    /// Render a transient status toast as a floating 1-row pill anchored along
+    /// the bottom edge without altering `content_area` / `preview_pane_area`
+    /// height (fixes J2 41->40->41 preview jitter on transient toasts).
+    fn render_transient_toast_overlay(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        status: &str,
+    ) {
+        if area.width < 4 || area.height == 0 {
+            return;
+        }
+        let key_style = Style::default()
+            .fg(theme.help_key)
+            .bg(theme.selection)
+            .bold();
+        let text_style = Style::default().fg(theme.text).bg(theme.selection).bold();
+        let muted_style = Style::default()
+            .fg(theme.secondary_text())
+            .bg(theme.selection);
+        let spans = vec![
+            Span::styled(format!(" {status}  "), text_style),
+            Span::styled("[Ctrl+x]", key_style),
+            Span::styled(" dismiss ", muted_style),
+        ];
+        let line = Line::from(spans);
+        let pill_w = (line.width() as u16).min(area.width);
+        let x = area.x.saturating_add(area.width.saturating_sub(pill_w) / 2);
+        let pill_rect = Rect {
+            x,
+            y: area.bottom().saturating_sub(1),
+            width: pill_w,
+            height: 1,
+        };
+        frame.render_widget(ratatui::widgets::Clear, pill_rect);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(theme.selection)),
+            pill_rect,
+        );
     }
 }
 
@@ -8302,8 +8358,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn sidebar_rows_render_chat_badges_without_breaking_narrow_widths_or_ssh() {
-        use crate::session::chat::SessionChatBadge;
+    fn sidebar_rows_omit_chat_badges_without_breaking_narrow_widths_or_ssh() {
         use crate::session::{Instance, SshInfo, Storage};
         use crate::tmux::AvailableTools;
 
@@ -8338,31 +8393,6 @@ mod tests {
         view.instances.insert(active_id.clone(), active_inst);
         view.instances.insert(ssh_id.clone(), ssh_inst);
 
-        view.chat_badges.insert(
-            unread_id.clone(),
-            SessionChatBadge {
-                unread: 2,
-                recently_active: true,
-                latest_seq: 12,
-            },
-        );
-        view.chat_badges.insert(
-            active_id.clone(),
-            SessionChatBadge {
-                unread: 0,
-                recently_active: true,
-                latest_seq: 11,
-            },
-        );
-        view.chat_badges.insert(
-            ssh_id.clone(),
-            SessionChatBadge {
-                unread: 2,
-                recently_active: true,
-                latest_seq: 14,
-            },
-        );
-
         let theme = crate::tui::styles::load_theme_with_mode("kanagawa-wave", false);
         let now_ms = now_epoch_ms();
         let now_utc = Utc::now();
@@ -8383,11 +8413,11 @@ mod tests {
         let line_text =
             |line: &Line<'_>| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
 
-        // 1. Compact 1-line rows: unread shows `✦2`, recently active shows `✦`.
+        // 1. Compact 1-line rows omit `✦` / `✦N` chat badges cleanly.
         let compact_unread = view.render_item_line(&unread_item, false, false, &theme, 44);
         assert!(
-            line_text(&compact_unread).contains("✦2"),
-            "compact unread row should show ✦2: {:?}",
+            !line_text(&compact_unread).contains('✦'),
+            "compact unread row should not show ✦ badge: {:?}",
             line_text(&compact_unread)
         );
         assert!(compact_unread.width() <= 44);
@@ -8395,21 +8425,17 @@ mod tests {
         let compact_active = view.render_item_line(&active_item, false, false, &theme, 44);
         let active_txt = line_text(&compact_active);
         assert!(
-            active_txt.contains(" ✦"),
-            "compact active row should show ✦: {active_txt:?}"
-        );
-        assert!(
-            !active_txt.contains("✦0"),
-            "compact active row must not show zero count: {active_txt:?}"
+            !active_txt.contains('✦'),
+            "compact active row should not show ✦ badge: {active_txt:?}"
         );
         assert!(compact_active.width() <= 44);
 
-        // 2. Compact SSH row: `✦2` and `[ssh:gpu-box]` coexist cleanly without overflow.
+        // 2. Compact SSH row omits chat badge and keeps `[ssh:gpu-box]` without overflow.
         let compact_ssh = view.render_item_line(&ssh_item, false, false, &theme, 46);
         let ssh_txt = line_text(&compact_ssh);
         assert!(
-            ssh_txt.contains("✦2"),
-            "compact SSH row missing ✦2: {ssh_txt:?}"
+            !ssh_txt.contains('✦'),
+            "compact SSH row should not show ✦ badge: {ssh_txt:?}"
         );
         assert!(
             ssh_txt.contains("[ssh:gpu-box]"),
@@ -8426,7 +8452,7 @@ mod tests {
         );
         assert!(compact_ssh_narrow.width() <= 24);
 
-        // 3. Spacious 2-line cards: Row 1 shows `✦2` / `✦`, exact width, Row 2 preserves SSH.
+        // 3. Spacious 2-line cards omit `✦` / `✦N` chat badges, exact width, Row 2 preserves SSH.
         let (card_unread_r1, card_unread_r2) = view.render_card_lines(
             &unread_item,
             false,
@@ -8441,8 +8467,8 @@ mod tests {
         assert!(card_unread_r2.is_some());
         let card_unread_txt = line_text(&card_unread_r1);
         assert!(
-            card_unread_txt.contains("✦2"),
-            "spacious unread card should show ✦2: {card_unread_txt:?}"
+            !card_unread_txt.contains('✦'),
+            "spacious unread card should not show ✦ badge: {card_unread_txt:?}"
         );
         assert_eq!(card_unread_r1.width(), 32);
 
@@ -8459,16 +8485,15 @@ mod tests {
         );
         let card_active_txt = line_text(&card_active_r1);
         assert!(
-            card_active_txt.contains(" ✦ "),
-            "spacious active card should show ✦: {card_active_txt:?}"
+            !card_active_txt.contains('✦'),
+            "spacious active card should not show ✦ badge: {card_active_txt:?}"
         );
-        assert!(!card_active_txt.contains("✦0"));
         assert_eq!(card_active_r1.width(), 32);
 
         let (card_ssh_r1, card_ssh_r2) = view.render_card_lines(
             &ssh_item, false, false, &theme, 32, now_ms, now_utc, false, true,
         );
-        assert!(line_text(&card_ssh_r1).contains("✦2"));
+        assert!(!line_text(&card_ssh_r1).contains('✦'));
         assert_eq!(card_ssh_r1.width(), 32);
         let ssh_r2_txt = line_text(card_ssh_r2.as_ref().unwrap());
         assert!(
@@ -8499,5 +8524,359 @@ mod tests {
                 "card row 2 overflowed narrow width {narrow_w}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn transient_update_status_toast_does_not_shrink_preview_height() {
+        use crate::session::{Instance, Status, Storage};
+        use crate::tmux::AvailableTools;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("test").unwrap();
+        let mut inst = Instance::new("alpha", "/tmp/alpha");
+        inst.status = Status::Stopped;
+        storage
+            .update(|insts, _groups| {
+                *insts = vec![inst];
+                Ok(())
+            })
+            .unwrap();
+
+        let mut view = HomeView::new(
+            Some("test".to_string()),
+            AvailableTools::with_tools(&["claude"]),
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+
+        terminal
+            .draw(|f| {
+                view.render(f, f.area(), &theme, None, None, None);
+            })
+            .unwrap();
+        let height_without_toast = view.preview_pane_area.height;
+        assert!(height_without_toast > 0);
+
+        terminal
+            .draw(|f| {
+                view.render(f, f.area(), &theme, None, Some("Reviving session..."), None);
+            })
+            .unwrap();
+        let height_with_toast = view.preview_pane_area.height;
+        assert_eq!(
+            height_with_toast, height_without_toast,
+            "transient update_status toast must not shrink preview_pane_area height"
+        );
+
+        let buf = terminal.backend().buffer();
+        let bottom_row: String = (0..buf.area.width)
+            .map(|c| buf[(c, buf.area.height - 1)].symbol())
+            .collect();
+        assert!(
+            bottom_row.contains("Reviving session..."),
+            "transient toast pill should still render on bottom edge, got: {bottom_row:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stopped_session_renders_persisted_snapshot_and_resume_pill() {
+        use crate::session::{snapshots, Instance, Status, Storage, TMUX_SESSION_GONE_ERROR};
+        use crate::tmux::AvailableTools;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("test").unwrap();
+
+        let mut with_snap = Instance::new("with-snap", "/tmp/a");
+        with_snap.status = Status::Error;
+        with_snap.last_error = Some(TMUX_SESSION_GONE_ERROR.to_string());
+        let with_snap_id = with_snap.id.clone();
+
+        let mut no_snap = Instance::new("no-snap", "/tmp/b");
+        no_snap.status = Status::Error;
+        no_snap.last_error = Some(TMUX_SESSION_GONE_ERROR.to_string());
+        let no_snap_id = no_snap.id.clone();
+
+        storage
+            .update(|insts, _groups| {
+                *insts = vec![with_snap, no_snap];
+                Ok(())
+            })
+            .unwrap();
+        snapshots::save_session_snapshot(
+            &with_snap_id,
+            "\x1b[32mAgent:\x1b[0m Saved screen before reboot.\n",
+        )
+        .unwrap();
+
+        let mut view = HomeView::new(
+            Some("test".to_string()),
+            AvailableTools::with_tools(&["claude"]),
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let mut terminal = Terminal::new(TestBackend::new(140, 28)).unwrap();
+
+        // Stopped/gone session with disk snapshot shows last conversation + resume pill.
+        view.selected_session = Some(with_snap_id);
+        terminal
+            .draw(|f| {
+                view.render(f, f.area(), &theme, None, None, None);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..buf.area.height)
+            .map(|r| {
+                (0..buf.area.width)
+                    .map(|c| buf[(c, r)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Saved screen before reboot."),
+            "stopped session with snapshot should paint saved text, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Last screen · Enter to resume conversation"),
+            "stopped session with snapshot should paint resume pill, got:\n{rendered}"
+        );
+
+        // Stopped/gone session with no snapshot falls back to the calm hero card
+        // even without clearing `preview_cache` manually (proves no cross-session
+        // snapshot leak when switching from a snapshotted session to an unsnapshotted one).
+        view.selected_session = Some(no_snap_id);
+        view.snapshot_miss_session_id = None;
+        terminal
+            .draw(|f| {
+                view.render(f, f.area(), &theme, None, None, None);
+            })
+            .unwrap();
+        let buf2 = terminal.backend().buffer();
+        let rendered2: String = (0..buf2.area.height)
+            .map(|r| {
+                (0..buf2.area.width)
+                    .map(|c| buf2[(c, r)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered2.contains("This session isn't running."),
+            "stopped session without snapshot should keep fallback card, got:\n{rendered2}"
+        );
+        assert!(
+            !rendered2.contains("Saved screen before reboot."),
+            "unsnapshotted stopped session must never leak prior session snapshot, got:\n{rendered2}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cold_starting_session_renders_persisted_snapshot_with_resuming_pill() {
+        use crate::session::{snapshots, Instance, Status, Storage};
+        use crate::tmux::AvailableTools;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("test").unwrap();
+
+        let mut starting = Instance::new("resuming", "/tmp/resuming");
+        starting.status = Status::Starting;
+        let starting_id = starting.id.clone();
+
+        storage
+            .update(|insts, _groups| {
+                *insts = vec![starting];
+                Ok(())
+            })
+            .unwrap();
+        snapshots::save_session_snapshot(
+            &starting_id,
+            "\x1b[32mAgent:\x1b[0m Context from before restart.\n",
+        )
+        .unwrap();
+
+        let mut view = HomeView::new(
+            Some("test".to_string()),
+            AvailableTools::with_tools(&["claude"]),
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        view.selected_session = Some(starting_id);
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
+
+        terminal
+            .draw(|f| {
+                view.render(f, f.area(), &theme, None, None, None);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..buf.area.height)
+            .map(|r| {
+                (0..buf.area.width)
+                    .map(|c| buf[(c, r)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Context from before restart."),
+            "cold-starting session should keep persisted snapshot visible, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Resuming conversation…"),
+            "cold-starting session with snapshot should show resuming pill, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn home_view_does_not_arm_live_send_restore_for_deleted_session_and_flushes_on_quit() {
+        use crate::session::{
+            save_tui_continuity, snapshots, update_app_state, Config, GroupByMode, Instance,
+            Status, Storage, TuiContinuityState,
+        };
+        use crate::tmux::AvailableTools;
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("test").unwrap();
+
+        let mut only = Instance::new("only-session", "/tmp/only");
+        only.status = Status::Running;
+        let only_id = only.id.clone();
+
+        storage
+            .update(|insts, _groups| {
+                *insts = vec![only];
+                Ok(())
+            })
+            .unwrap();
+
+        // Use Manual grouping so `flat_items[0]` is `only` directly (no project
+        // header), exercising fallback selection onto a different session.
+        update_app_state(|state| {
+            state.group_by = Some(GroupByMode::Manual);
+        })
+        .unwrap();
+
+        // Persisted continuity points at a deleted session with live-send active.
+        save_tui_continuity(&TuiContinuityState {
+            last_selected_session_id: Some("deleted-session-id".to_string()),
+            last_active_profile: Some("test".to_string()),
+            last_view_mode: Some("agent".to_string()),
+            last_live_send_active: true,
+            last_preview_size: Some((120, 38)),
+        })
+        .unwrap();
+
+        let mut view = HomeView::new(
+            Some("test".to_string()),
+            AvailableTools::with_tools(&["claude"]),
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+
+        assert_eq!(view.selected_session.as_deref(), Some(only_id.as_str()));
+        assert_eq!(
+            view.pending_restore_live_send, None,
+            "live-send auto-restore must not fire on a fallback row when the saved session vanished"
+        );
+
+        // Populate a live preview capture and quit-flush: both continuity and snapshot must persist.
+        view.preview_pane_area = Rect::new(0, 0, 132, 42);
+        view.preview_cache.store_capture(
+            "\x1b[32mLive output:\x1b[0m Saved on TUI quit.\n".to_string(),
+            only_id.clone(),
+            (132, 42),
+        );
+        view.flush_continuity_on_quit();
+
+        let reloaded = Config::load().unwrap().app_state.tui_continuity();
+        assert_eq!(
+            reloaded.last_selected_session_id.as_deref(),
+            Some(only_id.as_str())
+        );
+        assert_eq!(reloaded.last_preview_size, Some((132, 42)));
+        assert_eq!(
+            snapshots::load_session_snapshot(&only_id).as_deref(),
+            Some("\x1b[32mLive output:\x1b[0m Saved on TUI quit.\n")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn home_view_restores_continuity_and_preloads_snapshot_before_frame1() {
+        use crate::session::{
+            save_tui_continuity, snapshots, Instance, Status, Storage, TuiContinuityState,
+        };
+        use crate::tmux::AvailableTools;
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("test").unwrap();
+
+        let mut first = Instance::new("aaa-first", "/tmp/first");
+        first.status = Status::Stopped;
+        let mut second = Instance::new("zzz-second", "/tmp/second");
+        second.status = Status::Stopped;
+        let second_id = second.id.clone();
+
+        storage
+            .update(|insts, _groups| {
+                *insts = vec![first, second];
+                Ok(())
+            })
+            .unwrap();
+        snapshots::save_session_snapshot(
+            &second_id,
+            "\x1b[36mPrevious turn:\x1b[0m Ready on Frame 1!\n",
+        )
+        .unwrap();
+        save_tui_continuity(&TuiContinuityState {
+            last_selected_session_id: Some(second_id.clone()),
+            last_active_profile: Some("test".to_string()),
+            last_view_mode: Some("agent".to_string()),
+            last_live_send_active: true,
+            last_preview_size: Some((127, 41)),
+        })
+        .unwrap();
+
+        let view = HomeView::new(
+            Some("test".to_string()),
+            AvailableTools::with_tools(&["claude"]),
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            view.selected_session.as_deref(),
+            Some(second_id.as_str()),
+            "HomeView::new must restore last_selected_session_id before Frame 1"
+        );
+        assert_eq!(
+            view.pending_restore_live_send.as_deref(),
+            Some(second_id.as_str()),
+            "HomeView::new must arm pending_restore_live_send when last_live_send_active was true"
+        );
+        assert!(
+            view.preview_cache.is_snapshot
+                && view.preview_cache.content.contains("Ready on Frame 1!"),
+            "HomeView::new must preload persisted last-screen snapshot before Frame 1"
+        );
+        assert_eq!(
+            view.live_send_boot_size(),
+            Some((127, 41)),
+            "live_send_boot_size before Frame 1 must fall back to persisted last_preview_size"
+        );
     }
 }

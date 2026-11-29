@@ -3,6 +3,7 @@
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 use tui_input::Input;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::tui::styles::Theme;
@@ -113,23 +114,43 @@ impl GroupGhostCompletion {
     }
 }
 
-fn char_width(c: char) -> usize {
-    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+/// Finds the first grapheme boundary at or after `scroll` display columns,
+/// returning `(char_index, byte_index, actual_skipped_cols)`.
+///
+/// Using grapheme-cluster widths (`UnicodeWidthStr::width`) keeps scrolling,
+/// software cursor spans, and hardware terminal cursor placement in exact
+/// lockstep with `tui_input::Input::visual_cursor()` and `ratatui` for CJK,
+/// combining marks, and VS16/ZWJ emoji.
+fn visible_grapheme_start(value: &str, scroll: usize) -> (usize, usize, usize) {
+    let mut col = 0usize;
+    let mut char_idx = 0usize;
+    for (byte_idx, g) in value.grapheme_indices(true) {
+        if col >= scroll {
+            return (char_idx, byte_idx, col);
+        }
+        col += g.width();
+        char_idx += g.chars().count();
+    }
+    (char_idx, value.len(), col)
 }
 
-/// Finds the first char index to render given a horizontal scroll offset
-/// measured in display columns.
+#[cfg(test)]
 fn visible_char_start(value: &str, scroll: usize) -> usize {
-    let mut col = 0;
-    let mut start = 0;
-    for (i, c) in value.chars().enumerate() {
-        if col >= scroll {
-            break;
+    visible_grapheme_start(value, scroll).0
+}
+
+/// Display width of the cursor cell (2 when sitting on a wide CJK/emoji
+/// grapheme, 1 otherwise or at end-of-input).
+fn cursor_grapheme_width(value: &str, cursor_pos: usize) -> usize {
+    let mut char_idx = 0usize;
+    for g in value.graphemes(true) {
+        let next = char_idx + g.chars().count();
+        if cursor_pos < next {
+            return g.width().max(1);
         }
-        col += char_width(c);
-        start = i + 1;
+        char_idx = next;
     }
-    start
+    1
 }
 
 /// Builds the spans for a focused, horizontally-scrolled text input: the text
@@ -137,8 +158,8 @@ fn visible_char_start(value: &str, scroll: usize) -> usize {
 ///
 /// Returns the spans plus whether the end of the input is within the viewport,
 /// which callers use to decide whether to append ghost (autocomplete) text.
-/// Pass `scroll` from `Input::visual_scroll(available_width.saturating_sub(1))`
-/// so the cursor cell always has a reserved column even at end of input.
+/// Pass `scroll` from [`input_scroll`] so the full cursor cell (including
+/// 2-column CJK/emoji graphemes) stays inside the viewport.
 pub(crate) fn focused_input_spans(
     value: &str,
     cursor_pos: usize,
@@ -147,36 +168,38 @@ pub(crate) fn focused_input_spans(
     value_style: Style,
     cursor_style: Style,
 ) -> (Vec<Span<'static>>, bool) {
-    let visible_start = visible_char_start(value, scroll);
+    let (mut char_idx, byte_start, _) = visible_grapheme_start(value, scroll);
 
-    let mut visible_col = 0;
+    let mut visible_col = 0usize;
     let mut before = String::new();
     let mut cursor_char = String::new();
     let mut after = String::new();
     let mut cursor_visible = false;
     let mut end_visible = true;
 
-    for (i, c) in value.chars().enumerate().skip(visible_start) {
-        let w = char_width(c);
+    for g in value[byte_start..].graphemes(true) {
+        let w = g.width();
+        let next_char_idx = char_idx + g.chars().count();
         if visible_col + w > available_width {
             end_visible = false;
             break;
         }
-        if i < cursor_pos {
-            before.push(c);
-        } else if i == cursor_pos {
-            cursor_char = c.to_string();
+        if next_char_idx <= cursor_pos {
+            before.push_str(g);
+        } else if !cursor_visible && char_idx <= cursor_pos && cursor_pos < next_char_idx {
+            cursor_char.push_str(g);
             cursor_visible = true;
         } else {
-            after.push(c);
+            after.push_str(g);
         }
         visible_col += w;
+        char_idx = next_char_idx;
     }
 
     // Cursor sitting past the last char renders as a blank cell. The reserved
-    // column (see `scroll` note above) guarantees room for it.
-    if cursor_pos >= value.chars().count() && !cursor_visible {
-        cursor_char = " ".to_string();
+    // column (see `input_scroll`) guarantees room for it whenever width > 0.
+    if cursor_pos >= value.chars().count() && !cursor_visible && visible_col < available_width {
+        cursor_char.push(' ');
         cursor_visible = true;
     }
 
@@ -197,26 +220,36 @@ pub(crate) fn focused_input_spans(
 /// input, clipped to `available_width` starting at `scroll`, plus whether the
 /// end of the input fit within the viewport.
 pub(crate) fn visible_slice(value: &str, scroll: usize, available_width: usize) -> (String, bool) {
-    let visible_start = visible_char_start(value, scroll);
-    let mut visible_col = 0;
+    let (_, byte_start, _) = visible_grapheme_start(value, scroll);
+    let mut visible_col = 0usize;
     let mut out = String::new();
     let mut end_visible = true;
-    for c in value.chars().skip(visible_start) {
-        let w = char_width(c);
+    for g in value[byte_start..].graphemes(true) {
+        let w = g.width();
         if visible_col + w > available_width {
             end_visible = false;
             break;
         }
-        out.push(c);
+        out.push_str(g);
         visible_col += w;
     }
     (out, end_visible)
 }
 
-/// Horizontal scroll offset (in display columns) that keeps the cursor visible,
-/// reserving one column for the cursor cell at end of input.
+/// Horizontal scroll offset (in grapheme-aligned display columns) that keeps
+/// the full cursor cell (1 column for ASCII/end-of-input, 2 columns for wide
+/// CJK/emoji graphemes) visible within `available_width`.
 pub(crate) fn input_scroll(input: &Input, available_width: usize) -> usize {
-    input.visual_scroll(available_width.saturating_sub(1))
+    if available_width == 0 {
+        return input.visual_cursor();
+    }
+    let value = input.value();
+    let cursor_col = input.visual_cursor();
+    let cursor_w = cursor_grapheme_width(value, input.cursor()).min(available_width);
+    let min_scroll = cursor_col
+        .saturating_add(cursor_w)
+        .saturating_sub(available_width);
+    visible_grapheme_start(value, min_scroll).2
 }
 
 /// Renders a text input field with a label and cursor.
@@ -331,8 +364,9 @@ pub fn set_input_cursor_position(
 
     let available_width = area.width.saturating_sub(prefix_width as u16) as usize;
     let scroll = input_scroll(input, available_width);
+    let (_, _, skipped_cols) = visible_grapheme_start(input.value(), scroll);
     let visual_cursor = input.visual_cursor();
-    let visible_cursor = visual_cursor.saturating_sub(scroll);
+    let visible_cursor = visual_cursor.saturating_sub(skipped_cols);
 
     let cursor_col = prefix_width.saturating_add(visible_cursor);
     let max_col = area.width.saturating_sub(1) as usize;
@@ -655,5 +689,86 @@ mod tests {
             pos.x,
             field.x + field.width
         );
+    }
+
+    #[test]
+    fn wide_cjk_cursor_at_right_edge_stays_aligned_between_software_and_hardware_cursor() {
+        use ratatui::backend::{Backend, TestBackend};
+        use ratatui::Terminal;
+
+        // Label "> " = 2 cols; field width 7 -> available_width = 5 cols.
+        // Cursor sits ON '世' (index 2, visual col 4); reserving 2 cols scrolls
+        // past '你' (2 cols) so '好' sits at cols 0..2 and '世' sits at cols 2..4.
+        let input = Input::new("你好世界、".to_string()).with_cursor(2);
+        let available_width = 5;
+        let scroll = input_scroll(&input, available_width);
+        assert_eq!(scroll, 2);
+
+        let cursor_style = Style::default().fg(Color::Black).bg(Color::Cyan);
+        let (spans, _) = focused_input_spans(
+            input.value(),
+            input.cursor(),
+            scroll,
+            available_width,
+            Style::default(),
+            cursor_style,
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content.as_ref() == "世" && s.style == cursor_style),
+            "wide cursor grapheme must stay visible with cursor style: {spans:?}"
+        );
+
+        let backend = TestBackend::new(12, 3);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = load_theme("empire");
+        let field = Rect::new(1, 1, 7, 1);
+        terminal
+            .draw(|f| {
+                render_text_field(f, field, ">", &input, true, None, &theme);
+            })
+            .unwrap();
+        // field.x (1) + "> " (2) + "好" (2) = 5; buf[(5, 1)] must hold "世".
+        let pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(pos, Position::new(5, 1));
+        assert_eq!(terminal.backend().buffer()[(5, 1)].symbol(), "世");
+    }
+
+    #[test]
+    fn multi_codepoint_grapheme_keeps_cursor_aligned_without_splitting_cluster() {
+        use ratatui::backend::{Backend, TestBackend};
+        use ratatui::Terminal;
+
+        // "⚠️ab": '⚠' + U+FE0F is one 2-col grapheme cluster (2 Rust chars).
+        let input_on_emoji = Input::new("⚠️ab".to_string()).with_cursor(0);
+        let cursor_style = Style::default().fg(Color::Black).bg(Color::Cyan);
+        let (spans, _) = focused_input_spans(
+            input_on_emoji.value(),
+            input_on_emoji.cursor(),
+            0,
+            10,
+            Style::default(),
+            cursor_style,
+        );
+        assert_eq!(spans[0].content.as_ref(), "⚠️");
+        assert_eq!(spans[0].style, cursor_style);
+        assert_eq!(spans[1].content.as_ref(), "ab");
+
+        // Cursor right after "⚠️" (char index 2) lands on 'a' at display col 2.
+        let input_after_emoji = Input::new("⚠️ab".to_string()).with_cursor(2);
+        let backend = TestBackend::new(20, 3);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = load_theme("empire");
+        let field = Rect::new(0, 0, 12, 1);
+        terminal
+            .draw(|f| {
+                render_text_field(f, field, ">", &input_after_emoji, true, None, &theme);
+            })
+            .unwrap();
+        let pos = terminal.backend_mut().get_cursor_position().unwrap();
+        // "> " (2) + "⚠️" (2) = 4
+        assert_eq!(pos, Position::new(4, 0));
+        assert_eq!(terminal.backend().buffer()[(4, 0)].symbol(), "a");
     }
 }

@@ -571,6 +571,120 @@ impl Preview {
     }
 }
 
+/// Default bottom pill badge shown over a persisted last-screen snapshot when a
+/// session is stopped or its backing pane is gone.
+pub const STOPPED_SNAPSHOT_BADGE: &str = " Last screen · Enter to resume conversation ";
+
+/// Subtle bottom pill badge shown over a persisted last-screen snapshot while a
+/// cold-starting or resuming pane is still booting its first live frame.
+pub const STARTING_SNAPSHOT_BADGE: &str = " Resuming conversation… ";
+
+/// Split an output rect into `(body, pill_row)` for snapshot previews. When the
+/// pane has at least 2 rows, the bottom row holds the calm resume pill while
+/// the rows above display the tail of the last conversation screen; a 1-row
+/// pane gives the single row to the pill so the user still gets the cue.
+pub(crate) fn snapshot_pill_split(output: Rect) -> (Rect, Option<Rect>) {
+    if output.width == 0 || output.height == 0 {
+        return (output, None);
+    }
+    if output.height == 1 {
+        return (
+            Rect {
+                x: output.x,
+                y: output.y,
+                width: output.width,
+                height: 0,
+            },
+            Some(output),
+        );
+    }
+    let body = Rect {
+        x: output.x,
+        y: output.y,
+        width: output.width,
+        height: output.height - 1,
+    };
+    let pill = Rect {
+        x: output.x,
+        y: output.y.saturating_add(output.height - 1),
+        width: output.width,
+        height: 1,
+    };
+    (body, Some(pill))
+}
+
+/// Render a persisted last-screen ANSI snapshot for a stopped or cold-starting
+/// session with a subtle status pill on the bottom row so the user immediately
+/// sees their last conversation instead of an empty placeholder box.
+#[allow(clippy::too_many_arguments)]
+pub fn render_snapshot_preview(
+    frame: &mut Frame,
+    area: Rect,
+    instance: &Instance,
+    cached_snapshot: CachedPreview<'_>,
+    scroll_offset: u16,
+    badge: &str,
+    theme: &Theme,
+    idle_decay_window: Duration,
+    compact: bool,
+    show_info: bool,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let layout = PreviewLayout::compute(area, compact, show_info, agent_info_height(instance));
+    if let Some(info_area) = layout.info {
+        Preview::render_info(frame, info_area, instance, theme, idle_decay_window);
+    }
+
+    let parsed_output = cached_snapshot.text;
+    let line_count = parsed_output.map_or(0, |t| t.lines.len());
+    let (body, pill_row) = snapshot_pill_split(layout.output);
+    let visible_height = body.height as usize;
+
+    if let Some(banner) = layout.banner {
+        let mut block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(theme.chrome_border()))
+            .title(" Last Screen ")
+            .title_style(Style::default().fg(theme.dimmed).bold());
+        if let Some(indicator) = format_scroll_indicator(line_count, visible_height, scroll_offset)
+        {
+            block = block.title_top(
+                Line::from(indicator).right_aligned().style(
+                    Style::default()
+                        .fg(theme.help_key)
+                        .bg(theme.pill_bg())
+                        .bold(),
+                ),
+            );
+        }
+        frame.render_widget(block, banner_block_area(layout.output, banner));
+    }
+
+    if body.width > 0 && body.height > 0 {
+        if let Some(output_text) = parsed_output {
+            render_scrolled_output(
+                frame,
+                body,
+                output_text,
+                line_count,
+                visible_height,
+                scroll_offset,
+                Style::default().fg(theme.secondary_text()),
+            );
+        }
+    }
+
+    if let Some(pill) = pill_row {
+        let label = Line::from(Span::styled(
+            badge,
+            Style::default().fg(theme.accent).bg(theme.pill_bg()).bold(),
+        ));
+        frame.render_widget(Paragraph::new(label).alignment(Alignment::Center), pill);
+    }
+}
+
 /// Render a calm single-line placeholder gently centered inside an output pane
 /// so empty states float cleanly instead of pinning against the top separator.
 fn render_centered_hint(frame: &mut Frame, area: Rect, line: Line<'_>) {
@@ -1364,6 +1478,70 @@ mod tests {
         assert!(
             text.contains(&remote_path),
             "SSH preview info must display raw remote path '{remote_path}' without local shorten_path, got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn snapshot_pill_split_reserves_bottom_row_without_underflow() {
+        let (body, pill) = snapshot_pill_split(Rect::new(4, 2, 80, 20));
+        assert_eq!(body, Rect::new(4, 2, 80, 19));
+        assert_eq!(pill, Some(Rect::new(4, 21, 80, 1)));
+
+        let (tiny_body, tiny_pill) = snapshot_pill_split(Rect::new(0, 0, 40, 1));
+        assert_eq!(tiny_body.height, 0);
+        assert_eq!(tiny_pill, Some(Rect::new(0, 0, 40, 1)));
+
+        let (empty_body, empty_pill) = snapshot_pill_split(Rect::new(0, 0, 0, 0));
+        assert_eq!(empty_body.width, 0);
+        assert_eq!(empty_pill, None);
+    }
+
+    #[test]
+    fn render_snapshot_preview_paints_last_screen_and_resume_pill() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut inst = Instance::new("resume-demo", "/tmp/demo");
+        inst.status = crate::session::Status::Stopped;
+        let snapshot = parse_output_text(
+            "\x1b[32mAssistant:\x1b[0m Finished refactoring auth.\nReady for next step.\n",
+        );
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
+        terminal
+            .draw(|f| {
+                render_snapshot_preview(
+                    f,
+                    f.area(),
+                    &inst,
+                    CachedPreview::from_text(Some(&snapshot)),
+                    0,
+                    STOPPED_SNAPSHOT_BADGE,
+                    &theme,
+                    Duration::from_secs(60),
+                    false,
+                    false,
+                );
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|r| {
+                (0..buf.area.width)
+                    .map(|c| buf[(c, r)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            text.contains("Finished refactoring auth."),
+            "snapshot preview must render saved conversation text, got:\n{text}"
+        );
+        assert!(
+            text.contains("Last screen · Enter to resume conversation"),
+            "snapshot preview must render resume pill on bottom row, got:\n{text}"
         );
     }
 }

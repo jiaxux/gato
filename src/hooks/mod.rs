@@ -371,7 +371,7 @@ fn hook_command_waiting_tools_with_base(
     let write = format!(
         "IN=$(cat 2>/dev/null); S={default_status}; \
          case \"$IN\" in {patterns}) S=waiting ;; esac; \
-         printf %s \"$S\" > \"$D/status\" 2>/dev/null; ",
+         printf %s \"$S\" > \"$D/.status.$$.tmp\" 2>/dev/null && mv \"$D/.status.$$.tmp\" \"$D/status\" 2>/dev/null; ",
         patterns = patterns.join("|")
     );
     hook_command_with_write(&write, base, target)
@@ -379,7 +379,9 @@ fn hook_command_waiting_tools_with_base(
 
 fn hook_command_with_base(status: &str, base: &str, target: HookInstallTarget) -> String {
     hook_command_with_write(
-        &format!("printf {status} > \"$D/status\" 2>/dev/null; "),
+        &format!(
+            "printf {status} > \"$D/.status.$$.tmp\" 2>/dev/null && mv \"$D/.status.$$.tmp\" \"$D/status\" 2>/dev/null; "
+        ),
         base,
         target,
     )
@@ -485,6 +487,22 @@ fn hook_command_session_id_host() -> String {
     )
 }
 
+/// Shared `jq` filter for sandbox session-ID extraction.
+///
+/// Mirrors `src/cli/extract_session_id.rs`:
+/// - Claude/standard hooks carry top-level `session_id` (isolated from
+///   Antigravity env metadata).
+/// - Antigravity subagents and swarm workers prefer `rootConversationId`
+///   (from stdin or `ANTIGRAVITY_SOURCE_METADATA`) / `parentConversationId`
+///   over their worker `conversationId`.
+const SANDBOX_JQ_SID_FILTER: &str = "if (.session_id|type)==\"string\" then .session_id \
+elif (.rootConversationId|type)==\"string\" then .rootConversationId \
+else ((if (env.ANTIGRAVITY_SOURCE_METADATA|type)==\"string\" and (env.ANTIGRAVITY_SOURCE_METADATA|length)>0 then (try (env.ANTIGRAVITY_SOURCE_METADATA|fromjson|.rootConversationId) catch null) else null end) as $r | \
+if ((.conversationId|type)==\"string\" or (.parentConversationId|type)==\"string\") and ($r|type)==\"string\" then $r \
+elif (.parentConversationId|type)==\"string\" then .parentConversationId \
+elif (.conversationId|type)==\"string\" then .conversationId \
+else empty end) end";
+
 fn hook_command_session_id_sandbox(base: &str) -> String {
     // `jq -r` does the structural top-level extraction symmetric with the
     // host's `serde_json` path. POSIX `case` enforces the UUID shape after
@@ -502,7 +520,7 @@ fn hook_command_session_id_sandbox(base: &str) -> String {
          set -- $LS; M=\"$1\"; \
          case \"$M\" in drwx------|drwx------.|drwx------+|drwx------@) ;; *) exit 0 ;; esac; \
          command -v jq >/dev/null 2>&1 || exit 0; \
-         SID=$(jq -r '\\''if (.session_id|type)==\"string\" then .session_id elif (.conversationId|type)==\"string\" then .conversationId else empty end'\\'' 2>/dev/null); \
+         SID=$(jq -r '\\''{SANDBOX_JQ_SID_FILTER}'\\'' 2>/dev/null); \
          H=[0-9a-fA-F]; \
          case \"$SID\" in $H$H$H$H$H$H$H$H-$H$H$H$H-$H$H$H$H-$H$H$H$H-$H$H$H$H$H$H$H$H$H$H$H$H) ;; *) exit 0 ;; esac; \
          printf \"%s\" \"$SID\" > \"$D/.session_id.$$.tmp\" 2>/dev/null && mv \"$D/.session_id.$$.tmp\" \"$D/session_id\" 2>/dev/null; \
@@ -1724,13 +1742,48 @@ pub fn uninstall_kimi_hooks(config_path: &Path) -> Result<bool> {
 /// Top-level hook group name AoE owns inside Antigravity's `hooks.json`.
 const ANTIGRAVITY_AOE_HOOK_GROUP: &str = "aoe-status";
 
+/// POSIX shell guard that exits 0 (after `{}` was already printed) when the
+/// hook is executing inside an Antigravity child subagent or swarm worker
+/// whose `ANTIGRAVITY_SOURCE_METADATA` reports a top-level `rootConversationId`
+/// different from `ANTIGRAVITY_CONVERSATION_ID` (or the metadata's
+/// `conversationId`). Prevents a worker's `Stop` hook from falsely flipping
+/// the parent session's status to `idle`.
+const ANTIGRAVITY_SUBAGENT_IDLE_GUARD: &str = "\
+case \"$ANTIGRAVITY_SOURCE_METADATA\" in *\\\"rootConversationId\\\"*) \
+R=${ANTIGRAVITY_SOURCE_METADATA##*\\\"rootConversationId\\\"}; \
+case \"$R\" in :\\\"*|:\\ \\\"*) \
+R=${R#*\\\"}; R=${R%%\\\"*}; \
+C=\"$ANTIGRAVITY_CONVERSATION_ID\"; \
+if [ -z \"$C\" ]; then case \"$ANTIGRAVITY_SOURCE_METADATA\" in *\\\"conversationId\\\"*) \
+C=${ANTIGRAVITY_SOURCE_METADATA##*\\\"conversationId\\\"}; C=${C#*\\\"}; C=${C%%\\\"*} ;; esac; fi; \
+if [ -n \"$R\" ] && [ -n \"$C\" ] && [ \"$R\" != \"$C\" ]; then exit 0; fi ;; esac ;; esac; ";
+
 /// Antigravity hook command for status-only events (`PostToolUse`, `Stop`).
 /// Always prints `{}` to stdout before exiting 0 to satisfy Antigravity's
 /// protojson hook contract, even when `AOE_INSTANCE_ID` is unset or a guard
 /// exits early.
+///
+/// For `idle` (`Stop`), guards against child subagent/swarm-worker `Stop`
+/// hooks clobbering the parent session's `running` status.
 fn antigravity_status_hook_command(status: &str, target: HookInstallTarget) -> String {
     let base = hook_base_for_target(target);
-    let inner = hook_command_with_base(status, &base, target);
+    antigravity_status_hook_command_with_base(status, &base, target)
+}
+
+fn antigravity_status_hook_command_with_base(
+    status: &str,
+    base: &str,
+    target: HookInstallTarget,
+) -> String {
+    let inner = if status == "idle" {
+        let write = format!(
+            "{ANTIGRAVITY_SUBAGENT_IDLE_GUARD}\
+             printf {status} > \"$D/.status.$$.tmp\" 2>/dev/null && mv \"$D/.status.$$.tmp\" \"$D/status\" 2>/dev/null; "
+        );
+        hook_command_with_write(&write, base, target)
+    } else {
+        hook_command_with_base(status, base, target)
+    };
     // Inject `printf {}; ` immediately inside `sh -c '...'` so every exit path
     // emits valid JSON `{}` to stdout.
     inner.replacen("sh -c '", "sh -c 'printf {}; ", 1)
@@ -1766,12 +1819,14 @@ fn antigravity_status_and_session_id_hook_command(
     let write = match target {
         HookInstallTarget::Host => {
             let extract = host_extract_session_id_snippet(true);
-            format!("printf {status} > \"$D/status\" 2>/dev/null; {extract}; ")
+            format!(
+                "printf {status} > \"$D/.status.$$.tmp\" 2>/dev/null && mv \"$D/.status.$$.tmp\" \"$D/status\" 2>/dev/null; {extract}; "
+            )
         }
         HookInstallTarget::Sandbox => format!(
-            "printf {status} > \"$D/status\" 2>/dev/null; \
+            "printf {status} > \"$D/.status.$$.tmp\" 2>/dev/null && mv \"$D/.status.$$.tmp\" \"$D/status\" 2>/dev/null; \
              if command -v jq >/dev/null 2>&1; then \
-               SID=$(jq -r '\\''if (.session_id|type)==\"string\" then .session_id elif (.conversationId|type)==\"string\" then .conversationId else empty end'\\'' 2>/dev/null); \
+               SID=$(jq -r '\\''{SANDBOX_JQ_SID_FILTER}'\\'' 2>/dev/null); \
                H=[0-9a-fA-F]; \
                case \"$SID\" in $H$H$H$H$H$H$H$H-$H$H$H$H-$H$H$H$H-$H$H$H$H-$H$H$H$H$H$H$H$H$H$H$H$H) \
                  printf \"%s\" \"$SID\" > \"$D/.session_id.$$.tmp\" 2>/dev/null && mv \"$D/.session_id.$$.tmp\" \"$D/session_id\" 2>/dev/null ;; \
@@ -5084,7 +5139,9 @@ hooks_auto_accept: false
         let pre_out = tmp.path().join("pre_out.txt");
         let pre_bin = make_fake_bin("gato-pre", "gato", &pre_out);
         let extract = host_extract_session_id_snippet(true);
-        let pre_write = format!("printf running > \"$D/status\" 2>/dev/null; {extract}; ");
+        let pre_write = format!(
+            "printf running > \"$D/.status.$$.tmp\" 2>/dev/null && mv \"$D/.status.$$.tmp\" \"$D/status\" 2>/dev/null; {extract}; "
+        );
         let pre_cmd = hook_command_with_write(
             &pre_write,
             pre_base.to_str().unwrap(),
@@ -5219,8 +5276,10 @@ hooks_auto_accept: false
             "instance dir must be baked under base: {cmd}"
         );
         assert!(
-            cmd.contains("printf running > \"$D/status\""),
-            "status writer must target the per-instance subdir: {cmd}"
+            cmd.contains(
+                "printf running > \"$D/.status.$$.tmp\" 2>/dev/null && mv \"$D/.status.$$.tmp\" \"$D/status\""
+            ),
+            "status writer must atomically write and rename into the per-instance subdir: {cmd}"
         );
         assert!(
             cmd.contains(&format!("# {AOE_HOOK_MARKER}")),
@@ -6039,6 +6098,183 @@ hooks_auto_accept: false
         assert!(after.get(ANTIGRAVITY_AOE_HOOK_GROUP).is_none());
         assert!(after.get("user-linter").is_some());
         assert!(!uninstall_antigravity_hooks(&config_path).unwrap());
+    }
+
+    #[test]
+    fn test_antigravity_idle_hook_skips_child_subagents_and_writes_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("aoe-hooks");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let inst = "inst-subagent-test";
+        let inst_dir = base.join(inst);
+        std::fs::create_dir_all(&inst_dir).unwrap();
+        std::fs::set_permissions(&inst_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status_path = inst_dir.join("status");
+
+        let idle_cmd = antigravity_status_hook_command_with_base(
+            "idle",
+            base.to_str().unwrap(),
+            HookInstallTarget::Host,
+        );
+
+        let run_stop = |meta: Option<&str>, cid: Option<&str>| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", &idle_cmd]).env("AOE_INSTANCE_ID", inst);
+            match meta {
+                Some(v) => {
+                    cmd.env("ANTIGRAVITY_SOURCE_METADATA", v);
+                }
+                None => {
+                    cmd.env_remove("ANTIGRAVITY_SOURCE_METADATA");
+                }
+            }
+            match cid {
+                Some(v) => {
+                    cmd.env("ANTIGRAVITY_CONVERSATION_ID", v);
+                }
+                None => {
+                    cmd.env_remove("ANTIGRAVITY_CONVERSATION_ID");
+                }
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "hook must exit 0");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "{}",
+                "hook must always emit empty JSON object"
+            );
+        };
+
+        let root = "2b513164-5cde-4f52-8bbb-c3b873ef662e";
+        let worker = "25d03310-6768-4ebe-b84a-4bb032d19c1c";
+
+        // 1. Child subagent with ANTIGRAVITY_CONVERSATION_ID != rootConversationId must NOT overwrite `running`.
+        std::fs::write(&status_path, "running").unwrap();
+        let worker_meta = format!(
+            r#"{{"tool":{{"conversationId":"{worker}"}}, "conversationId":"{worker}", "rootConversationId":"{root}"}}"#
+        );
+        run_stop(Some(&worker_meta), Some(worker));
+        assert_eq!(
+            std::fs::read_to_string(&status_path).unwrap(),
+            "running",
+            "child subagent Stop must not flip parent status to idle"
+        );
+
+        // 2. Child subagent with ANTIGRAVITY_CONVERSATION_ID unset falls back to metadata's conversationId.
+        let worker_meta_spaced =
+            format!(r#"{{"conversationId": "{worker}", "rootConversationId": "{root}"}}"#);
+        run_stop(Some(&worker_meta_spaced), None);
+        assert_eq!(
+            std::fs::read_to_string(&status_path).unwrap(),
+            "running",
+            "child subagent Stop without ANTIGRAVITY_CONVERSATION_ID must still be skipped"
+        );
+
+        // 3. Root conversation (rootConversationId == conversationId) DOES write `idle` atomically.
+        let root_meta = format!(r#"{{"conversationId":"{root}","rootConversationId":"{root}"}}"#);
+        run_stop(Some(&root_meta), Some(root));
+        assert_eq!(std::fs::read_to_string(&status_path).unwrap(), "idle");
+
+        // 4. Escaped "rootConversationId" inside tool argumentsJson on a root session must not false-skip.
+        std::fs::write(&status_path, "running").unwrap();
+        let escaped_arg_meta = format!(
+            r#"{{"tool":{{"argumentsJson":"{{\"rootConversationId\":\"{worker}\"}}"}},"conversationId":"{root}"}}"#
+        );
+        run_stop(Some(&escaped_arg_meta), Some(root));
+        assert_eq!(
+            std::fs::read_to_string(&status_path).unwrap(),
+            "idle",
+            "escaped rootConversationId inside argumentsJson must not block root Stop"
+        );
+
+        // 5. No metadata at all writes `idle` cleanly and leaves no .status.*.tmp files behind.
+        std::fs::write(&status_path, "running").unwrap();
+        run_stop(None, None);
+        assert_eq!(std::fs::read_to_string(&status_path).unwrap(), "idle");
+        let leftovers: Vec<_> = std::fs::read_dir(&inst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".status."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn test_sandbox_jq_extracts_antigravity_root_conversation_id() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::process::Command::new("jq")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("aoe-hooks");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cmd = hook_command_session_id_sandbox(base.to_str().unwrap());
+        let root = "2b513164-5cde-4f52-8bbb-c3b873ef662e";
+        let worker = "25d03310-6768-4ebe-b84a-4bb032d19c1c";
+
+        let run_sandbox = |inst: &str, stdin_json: &str, meta: Option<&str>| -> Option<String> {
+            let mut child_cmd = std::process::Command::new("sh");
+            child_cmd
+                .args(["-c", &cmd])
+                .env("AOE_INSTANCE_ID", inst)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            match meta {
+                Some(v) => {
+                    child_cmd.env("ANTIGRAVITY_SOURCE_METADATA", v);
+                }
+                None => {
+                    child_cmd.env_remove("ANTIGRAVITY_SOURCE_METADATA");
+                }
+            }
+            let mut child = child_cmd.spawn().unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(stdin_json.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            std::fs::read_to_string(base.join(inst).join("session_id")).ok()
+        };
+
+        // Worker payload with ANTIGRAVITY_SOURCE_METADATA resolves to rootConversationId.
+        let meta = format!(r#"{{"conversationId":"{worker}","rootConversationId":"{root}"}}"#);
+        let payload = format!(r#"{{"conversationId":"{worker}","hookEventName":"PreInvocation"}}"#);
+        assert_eq!(
+            run_sandbox("sb-worker", &payload, Some(&meta)).as_deref(),
+            Some(root)
+        );
+
+        // Normal Antigravity payload without metadata resolves to conversationId.
+        assert_eq!(
+            run_sandbox("sb-plain", &payload, None).as_deref(),
+            Some(worker)
+        );
+
+        // Claude payload ignores ANTIGRAVITY_SOURCE_METADATA.
+        let claude_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let claude_payload = format!(r#"{{"session_id":"{claude_sid}"}}"#);
+        assert_eq!(
+            run_sandbox("sb-claude", &claude_payload, Some(&meta)).as_deref(),
+            Some(claude_sid)
+        );
     }
 
     #[test]

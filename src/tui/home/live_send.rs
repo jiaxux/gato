@@ -456,6 +456,10 @@ pub(super) enum WorkerMsg {
 /// keypress, which we accept as the cost of reliability.
 pub(in crate::tui) struct LiveSendWorker {
     tx: Sender<WorkerMsg>,
+    /// `@aoe_size_owner` lease id claimed by this worker so synchronous
+    /// entry-time resizes (`finalize_live_send_resize`) pass the exact owner
+    /// instead of racing or falling back to `None`.
+    owner_id: String,
     /// Set (sticky) by the worker thread when the size-owner lock is
     /// observed held by another surface. The UI loop polls this each tick
     /// and exits live mode; the worker itself never steals the lock back
@@ -464,6 +468,11 @@ pub(in crate::tui) struct LiveSendWorker {
 }
 
 impl LiveSendWorker {
+    /// Return the `@aoe_size_owner` lease identifier owned by this worker.
+    pub(super) fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
     /// `capture_wake`, when present, nudges the preview capture worker out
     /// of its inter-capture wait right after each dispatched keystroke
     /// batch, so the typed echo is captured immediately instead of waiting
@@ -473,6 +482,12 @@ impl LiveSendWorker {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
+        let owner_id = format!(
+            "tui-{}-{}",
+            std::process::id(),
+            LIVE_SEND_WORKER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let thread_owner_id = owner_id.clone();
         std::thread::spawn(move || {
             use std::sync::atomic::Ordering;
             use std::sync::mpsc::RecvTimeoutError;
@@ -490,11 +505,7 @@ impl LiveSendWorker {
             // Released (and `window-size latest` restored) when live mode
             // exits and the channel closes; on a lost lock the release is a
             // no-op and the new owner's sizing stands.
-            let owner_id = format!(
-                "tui-{}-{}",
-                std::process::id(),
-                LIVE_SEND_WORKER_COUNTER.fetch_add(1, Ordering::Relaxed)
-            );
+            let owner_id = thread_owner_id;
             let session = crate::tmux::Session::from_name(&tmux_name);
             // Entering live mode is explicit user intent, so entry forces the
             // lock even over a live holder. False means either the tmux
@@ -572,7 +583,7 @@ impl LiveSendWorker {
                             batch.retain(|m| !matches!(m, WorkerMsg::Resize { .. }));
                         }
                         if !batch.is_empty() {
-                            dispatch_batch(&tmux_name, batch);
+                            dispatch_batch(&tmux_name, Some(&owner_id), batch);
                             if let Some(wake) = &capture_wake {
                                 wake.wake();
                             }
@@ -597,7 +608,11 @@ impl LiveSendWorker {
             }
             session.release_size_owner(&owner_id);
         });
-        Self { tx, lock_lost }
+        Self {
+            tx,
+            owner_id,
+            lock_lost,
+        }
     }
 
     /// True once the worker observed the size-owner lock held by another
@@ -801,6 +816,26 @@ const LIVE_CAPTURE_INTERVAL_IDLE_MS: u64 = 250;
 /// the capture fallback until a retarget; a permanently un-armable pane costs
 /// one cheap failed attempt per interval rather than one per 25ms tick.
 const VT_REARM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Retry backoff after a failed `VtChannel::acquire` attempt.
+///
+/// Legacy tmux `pipe-pane` forks a subprocess, so it keeps a conservative 3s
+/// throttle. Native mux attaches over a local Unix socket (~1ms), so during a
+/// session start/restart it retries rapidly (`50ms -> 150ms -> 500ms -> 2s`)
+/// instead of stranding the preview on a 3s capture fallback that jumps when
+/// the stream finally arms.
+#[cfg(unix)]
+fn vt_rearm_backoff(native: bool, failures: u32) -> std::time::Duration {
+    if !native {
+        return VT_REARM_INTERVAL;
+    }
+    match failures {
+        0 | 1 => std::time::Duration::from_millis(50),
+        2 => std::time::Duration::from_millis(150),
+        3 => std::time::Duration::from_millis(500),
+        _ => std::time::Duration::from_secs(2),
+    }
+}
 
 /// How long the VT grid stands as the sole source of truth, and how long the
 /// pane must have been quiet, before the worker re-seeds it from
@@ -1170,6 +1205,8 @@ impl LiveCaptureWorker {
             #[cfg(unix)]
             let mut last_vt_arm: Option<std::time::Instant> = None;
             #[cfg(unix)]
+            let mut vt_arm_failures: u32 = 0;
+            #[cfg(unix)]
             let mut next_vt_resync: Option<std::time::Instant> = None;
             #[cfg(unix)]
             let mut last_osc52_arm: Option<std::time::Instant> = None;
@@ -1222,6 +1259,7 @@ impl LiveCaptureWorker {
                     {
                         vt_source = None;
                         last_vt_arm = None;
+                        vt_arm_failures = 0;
                         next_vt_resync = None;
                         osc52_source = None;
                         osc52_seen = 0;
@@ -1246,6 +1284,7 @@ impl LiveCaptureWorker {
                 if !vt_enabled {
                     vt_source = None;
                     last_vt_arm = None;
+                    vt_arm_failures = 0;
                 }
                 #[cfg(unix)]
                 if !clipboard_capture_enabled {
@@ -1324,8 +1363,9 @@ impl LiveCaptureWorker {
                     // (terminals) surface empty so stale text clears.
                     #[cfg(unix)]
                     let (capture, cursor_now) = if vt_enabled {
+                        let rearm_wait = vt_rearm_backoff(crate::mux::is_native(), vt_arm_failures);
                         if vt_source.is_none()
-                            && last_vt_arm.is_none_or(|t| t.elapsed() >= VT_REARM_INTERVAL)
+                            && last_vt_arm.is_none_or(|t| t.elapsed() >= rearm_wait)
                         {
                             last_vt_arm = Some(std::time::Instant::now());
                             vt_source = crate::tmux::vt::VtChannel::acquire(&name);
@@ -1334,8 +1374,11 @@ impl LiveCaptureWorker {
                             // ends the moment output lands instead of after
                             // the remainder of a poll interval.
                             if let Some(v) = vt_source.as_ref() {
+                                vt_arm_failures = 0;
                                 v.set_change_wakeup(nudge_thread.clone());
                                 next_vt_resync = last_vt_arm.map(|t| t + VT_RESYNC_INTERVAL);
+                            } else {
+                                vt_arm_failures = vt_arm_failures.saturating_add(1);
                             }
                         }
                         // A channel whose forwarder has disconnected stops
@@ -1428,20 +1471,6 @@ impl LiveCaptureWorker {
                         let still_current =
                             target_cell.lock().ok().map(|g| *g == name).unwrap_or(false);
                         if still_current {
-                            // Cursor refreshes every cycle, independent of the
-                            // content dedup. Report whether it moved so a bare
-                            // cursor change can wake live-send now that its
-                            // renderer is event-driven rather than repainting
-                            // unchanged cells at 30fps. Passive preview still
-                            // stores the cursor for wheel/mouse routing but does
-                            // not need a frame for it.
-                            let cursor_changed = if let Ok(mut guard) = cursor_cell.lock() {
-                                let changed = *guard != cursor_now;
-                                *guard = cursor_now;
-                                changed
-                            } else {
-                                false
-                            };
                             // Publish an agent clipboard write and wake the
                             // render loop even if the frame itself dedups: a
                             // copy must reach the host clipboard promptly
@@ -1452,14 +1481,9 @@ impl LiveCaptureWorker {
                                 }
                                 wake.notify_one();
                             }
-                            if cursor_changed
-                                && !changed
-                                && interval_cell.load(Ordering::Relaxed)
-                                    == LIVE_CAPTURE_INTERVAL_FAST_MS
-                            {
-                                wake.notify_one();
-                            }
-                            if (forward_empty || !content.is_empty()) && changed {
+                            let will_publish_content =
+                                (forward_empty || !content.is_empty()) && changed;
+                            if will_publish_content {
                                 let since =
                                     last_published_at.map(|t| t.elapsed().as_millis() as u64);
                                 let floor = publish_floor_wait_ms(since);
@@ -1481,8 +1505,14 @@ impl LiveCaptureWorker {
                                     None => 0,
                                 };
                                 if floor == 0 && debounce == 0 {
+                                    // Publish content and cursor together so the
+                                    // render thread never paints a new cursor over
+                                    // a deferred pre-echo snapshot.
                                     if let Ok(mut guard) = slot.lock() {
                                         *guard = Some(content.clone());
+                                    }
+                                    if let Ok(mut guard) = cursor_cell.lock() {
+                                        *guard = cursor_now;
                                     }
                                     last_captured = Some(content);
                                     last_published_at = Some(std::time::Instant::now());
@@ -1490,9 +1520,10 @@ impl LiveCaptureWorker {
                                     wake.notify_one();
                                 } else {
                                     // Held by the floor and/or the debounce:
-                                    // defer, don't drop. `last_captured` stays
-                                    // stale so the next cycle re-detects this
-                                    // frame and publishes it once both reopen.
+                                    // defer BOTH content and cursor so they stay
+                                    // paired. `last_captured` stays stale so the
+                                    // next cycle re-detects and publishes once
+                                    // both reopen.
                                     if pending_since.is_none() {
                                         pending_since = Some(std::time::Instant::now());
                                     }
@@ -1502,6 +1533,23 @@ impl LiveCaptureWorker {
                                         (f, d) => f.min(d),
                                     };
                                     defer_wait_ms = Some(wait.max(1));
+                                }
+                            } else {
+                                // Unchanged content (e.g. bare cursor move with
+                                // arrow keys): refresh cursor immediately and wake
+                                // live-send so the hardware cursor moves promptly.
+                                let cursor_changed = if let Ok(mut guard) = cursor_cell.lock() {
+                                    let c_changed = *guard != cursor_now;
+                                    *guard = cursor_now;
+                                    c_changed
+                                } else {
+                                    false
+                                };
+                                if cursor_changed
+                                    && interval_cell.load(Ordering::Relaxed)
+                                        == LIVE_CAPTURE_INTERVAL_FAST_MS
+                                {
+                                    wake.notify_one();
                                 }
                             }
                         }
@@ -1539,11 +1587,19 @@ impl LiveCaptureWorker {
                 #[cfg(not(unix))]
                 let vt_active = false;
                 vt_active_cell.store(vt_active, Ordering::Relaxed);
-                let ms = if vt_active {
+                let mut ms = if vt_active {
                     LIVE_CAPTURE_INTERVAL_FAST_MS
                 } else {
                     interval_cell.load(Ordering::Relaxed)
                 };
+                // In native mode, wake on the fast re-arm backoff when a
+                // newly-started/restarting pane is not yet armed so we don't
+                // wait out the full idle poll interval.
+                #[cfg(unix)]
+                if !vt_active && vt_enabled && !name.is_empty() && crate::mux::is_native() {
+                    let backoff_ms = vt_rearm_backoff(true, vt_arm_failures).as_millis() as u64;
+                    ms = ms.min(backoff_ms.max(1));
+                }
                 // A deferred frame goes out as soon as its blockers (publish
                 // floor and/or debounce) reopen, not after a full interval.
                 let ms = match defer_wait_ms {
@@ -1751,7 +1807,7 @@ impl LiveCaptureWorker {
 /// named keys and resizes dispatch individually. Tests verify the
 /// coalescing ordering via `coalesce` directly without needing a real
 /// session.
-fn dispatch_batch(tmux_name: &str, batch: Vec<WorkerMsg>) {
+fn dispatch_batch(tmux_name: &str, owner_id: Option<&str>, batch: Vec<WorkerMsg>) {
     let actions = coalesce(batch);
     // A `Paste` can only go through tmux (`paste-buffer -p` is what decides
     // whether the pane gets bracketed-paste markers), so a batch holding one
@@ -1763,7 +1819,7 @@ fn dispatch_batch(tmux_name: &str, batch: Vec<WorkerMsg>) {
     // keep the single-writer invariant in `tmux::vt::input_mode` intact.
     let force_tmux = actions.iter().any(|a| matches!(a, TmuxAction::Paste(_)));
     for action in actions {
-        if let Err(err) = dispatch_via_fork(tmux_name, &action, force_tmux) {
+        if let Err(err) = dispatch_via_fork(tmux_name, owner_id, &action, force_tmux) {
             tracing::warn!(
                 target: "tui.live_send",
                 error = %err,
@@ -1777,7 +1833,12 @@ fn dispatch_batch(tmux_name: &str, batch: Vec<WorkerMsg>) {
 /// Execute one `TmuxAction` as a one-shot `tmux` subprocess. Module-
 /// level fn (rather than a method on the worker) so it stays callable
 /// from the spawned thread without holding a worker reference.
-fn dispatch_via_fork(tmux_name: &str, action: &TmuxAction, force_tmux: bool) -> anyhow::Result<()> {
+fn dispatch_via_fork(
+    tmux_name: &str,
+    owner_id: Option<&str>,
+    action: &TmuxAction,
+    force_tmux: bool,
+) -> anyhow::Result<()> {
     use std::process::Stdio;
 
     // Fast path (`[tmux] vt_live`): when a *live* input channel is armed for this
@@ -1824,7 +1885,8 @@ fn dispatch_via_fork(tmux_name: &str, action: &TmuxAction, force_tmux: bool) -> 
 
     if crate::mux::is_native() {
         if let TmuxAction::Resize { cols, rows } = action {
-            crate::tmux::Session::from_name(tmux_name).resize_window(*cols, *rows);
+            crate::tmux::Session::from_name(tmux_name)
+                .resize_window_with_owner(owner_id, *cols, *rows);
             return Ok(());
         }
         return crate::mux::client::with_pooled_client(|client| match action {
@@ -2224,7 +2286,7 @@ pub(super) fn send_key_oneshot(tmux_name: &str, key: TmuxKey) {
         .spawn(move || {
             let _slot = OneshotSlot;
             // A wheel notch is never a paste, so the vt fast path stays open.
-            if let Err(err) = dispatch_via_fork(&tmux_name, &action, false) {
+            if let Err(err) = dispatch_via_fork(&tmux_name, None, &action, false) {
                 tracing::warn!(
                     target: "tui.live_send",
                     error = %err,
@@ -3585,5 +3647,29 @@ mod tests {
             matches!(session.size_owner(), Some((id, _)) if id.starts_with("tui-")),
             "vacant lock must still be claimed on the retry path"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_vt_rearm_backoff_ramps_fast_while_tmux_keeps_3s_throttle() {
+        assert_eq!(
+            vt_rearm_backoff(true, 0),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            vt_rearm_backoff(true, 1),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            vt_rearm_backoff(true, 2),
+            std::time::Duration::from_millis(150)
+        );
+        assert_eq!(
+            vt_rearm_backoff(true, 3),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(vt_rearm_backoff(true, 4), std::time::Duration::from_secs(2));
+        assert_eq!(vt_rearm_backoff(false, 0), VT_REARM_INTERVAL);
+        assert_eq!(vt_rearm_backoff(false, 2), VT_REARM_INTERVAL);
     }
 }

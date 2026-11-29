@@ -1333,351 +1333,9 @@ struct ReaderCtx {
     seed_epoch: Arc<AtomicU64>,
 }
 
-/// Compute tmux's target 0-based column for `CSI Ps Z` (CBT: Cursor Backward
-/// Tabulation) from 0-based `col` on a `cols`-wide grid.
-///
-/// Matches tmux's `screen_write_backtab` (verified empirically against tmux
-/// 3.x): a pending-wrap column (`col == cols`) clamps to `cols - 1` before
-/// stepping back to the preceding 8-column tab stop, and each additional count
-/// steps back another 8 columns, saturating at column 0.
-fn cbt_target_col(col: u16, cols: u16, count: u16) -> u16 {
-    let clamped = col.min(cols.saturating_sub(1));
-    if clamped == 0 {
-        return 0;
-    }
-    let steps = count.max(1);
-    let first_stop = ((clamped - 1) / 8) * 8;
-    first_stop.saturating_sub(steps.saturating_sub(1).saturating_mul(8))
-}
-
-/// Parse up to two decimal `;`-separated CSI parameters (defaulting empty or
-/// `0` entries to `1`). Returns `(p1, p2, is_empty)`.
-fn parse_csi_params(params: &[u8]) -> (u16, u16, bool) {
-    if params.is_empty() {
-        return (1, 1, true);
-    }
-    let mut parts = params.split(|&b| b == b';');
-    let parse_one = |slice: Option<&[u8]>| -> u16 {
-        let Some(s) = slice else { return 1 };
-        if s.is_empty() {
-            return 1;
-        }
-        let mut val: u16 = 0;
-        for &b in s {
-            val = val.saturating_mul(10).saturating_add(u16::from(b - b'0'));
-        }
-        if val == 0 {
-            1
-        } else {
-            val
-        }
-    };
-    let p1 = parse_one(parts.next());
-    let p2 = parse_one(parts.next());
-    (p1, p2, false)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum NormState {
-    #[default]
-    Normal,
-    Esc,
-    Csi,
-    CsiPassthrough,
-    StringPayload,
-    StringEsc,
-}
-
-/// Maximum buffered length of a partial escape sequence split across reads
-/// before falling back to verbatim pass-through.
-const NORM_MAX_PENDING: usize = 64;
-
-/// Streaming adapter sitting in front of `vt100::Parser::process`.
-///
-/// `vt100` omits several cursor and edit sequences that tmux executes and
-/// terminfo-driven TUIs emit, most notably `CSI Ps Z` (CBT, cursor backward
-/// tabulation, which Antigravity CLI emits mid-typing whenever moving left
-/// across 8-column tab stops is shorter than `CSI Ps D`), `CSI Ps b` (REP),
-/// `CSI Ps \`` (HPA), `CSI Ps ; Ps f` (HVP), `CSI s` / `CSI u` (SCOSC/SCORC),
-/// `ESC D` (IND), and `ESC E` (NEL). Dropping a single `CSI Ps Z` in an app
-/// that uses relative cursor positioning permanently shifts every subsequent
-/// typed character to the wrong column.
-///
-/// Fast path: chunks containing none of these sequences pass straight through
-/// to `vt100::Parser::process` as a single slice with zero allocations.
-#[derive(Debug, Default)]
-struct VtSequenceNormalizer {
-    state: NormState,
-    pending: Vec<u8>,
-    last_graphic: Option<char>,
-    utf8_buf: [u8; 4],
-    utf8_len: u8,
-}
-
-impl VtSequenceNormalizer {
-    fn reset(&mut self) {
-        self.state = NormState::Normal;
-        self.pending.clear();
-        self.last_graphic = None;
-        self.utf8_len = 0;
-    }
-
-    fn record_normal_byte(&mut self, b: u8) {
-        if (0x20..=0x7e).contains(&b) {
-            self.utf8_len = 0;
-            self.last_graphic = Some(b as char);
-        } else if b >= 0x80 {
-            let len = usize::from(self.utf8_len);
-            if len < self.utf8_buf.len() {
-                self.utf8_buf[len] = b;
-                self.utf8_len += 1;
-                if let Ok(s) = std::str::from_utf8(&self.utf8_buf[..usize::from(self.utf8_len)]) {
-                    if let Some(ch) = s.chars().next() {
-                        self.last_graphic = Some(ch);
-                    }
-                    self.utf8_len = 0;
-                } else if self.utf8_len == 4 {
-                    self.utf8_len = 0;
-                }
-            } else {
-                self.utf8_len = 0;
-            }
-        } else {
-            self.utf8_len = 0;
-        }
-    }
-
-    fn emit_csi_translation(&self, parser: &mut vt100::Parser, final_byte: u8, params: &[u8]) {
-        let (p1, p2, empty) = parse_csi_params(params);
-        match final_byte {
-            b'Z' => {
-                let (_, col) = parser.screen().cursor_position();
-                let (_, cols) = parser.screen().size();
-                let target_col = cbt_target_col(col, cols, p1);
-                let seq = format!("\x1b[{}G", target_col + 1);
-                parser.process(seq.as_bytes());
-            }
-            b'b' => {
-                if let Some(ch) = self.last_graphic {
-                    let (_, cols) = parser.screen().size();
-                    let count = usize::from(p1.min(cols));
-                    if count > 0 {
-                        let mut encoded = [0u8; 4];
-                        let s = ch.encode_utf8(&mut encoded);
-                        let mut repeated = Vec::with_capacity(s.len() * count);
-                        for _ in 0..count {
-                            repeated.extend_from_slice(s.as_bytes());
-                        }
-                        parser.process(&repeated);
-                    }
-                }
-            }
-            b'`' => {
-                let seq = format!("\x1b[{p1}G");
-                parser.process(seq.as_bytes());
-            }
-            b'f' => {
-                let seq = format!("\x1b[{p1};{p2}H");
-                parser.process(seq.as_bytes());
-            }
-            b's' if empty => parser.process(b"\x1b7"),
-            b'u' if empty => parser.process(b"\x1b8"),
-            _ => {}
-        }
-    }
-
-    fn process(&mut self, parser: &mut vt100::Parser, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let mut flush_from: usize = 0;
-        let mut esc_start: Option<usize> = None;
-
-        for (i, &b) in bytes.iter().enumerate() {
-            match self.state {
-                NormState::Normal => {
-                    if b == 0x1b {
-                        self.utf8_len = 0;
-                        esc_start = Some(i);
-                        self.state = NormState::Esc;
-                    } else {
-                        self.record_normal_byte(b);
-                    }
-                }
-                NormState::CsiPassthrough => {
-                    if b == 0x1b {
-                        esc_start = Some(i);
-                        self.state = NormState::Esc;
-                    } else if (0x40..=0x7e).contains(&b) || b < 0x20 {
-                        self.state = NormState::Normal;
-                    }
-                }
-                NormState::StringPayload => {
-                    if b == 0x07 || b == 0x18 || b == 0x1a {
-                        self.state = NormState::Normal;
-                    } else if b == 0x1b {
-                        self.state = NormState::StringEsc;
-                    }
-                }
-                NormState::StringEsc => {
-                    if b == b'\\' {
-                        self.state = NormState::Normal;
-                    } else if b == 0x1b {
-                        self.state = NormState::StringEsc;
-                    } else if matches!(b, b'D' | b'E') {
-                        // A bare ESC inside a string aborts it and runs this ESC.
-                        let seq_start = i.saturating_sub(1);
-                        if seq_start > flush_from {
-                            parser.process(&bytes[flush_from..seq_start]);
-                        }
-                        if b == b'D' {
-                            parser.process(b"\n");
-                        } else {
-                            parser.process(b"\r\n");
-                        }
-                        flush_from = i + 1;
-                        self.state = NormState::Normal;
-                    } else if b == b'[' {
-                        esc_start = i.checked_sub(1);
-                        if esc_start.is_none() {
-                            // ESC was the final byte of the previous chunk;
-                            // `parser` already saw that ESC in StringPayload,
-                            // so fall back to passthrough.
-                            self.state = NormState::CsiPassthrough;
-                        } else {
-                            self.state = NormState::Csi;
-                        }
-                    } else {
-                        self.state = NormState::Normal;
-                    }
-                }
-                NormState::Esc => match b {
-                    b'[' => {
-                        if esc_start.is_none() {
-                            self.pending.push(b);
-                        }
-                        self.state = NormState::Csi;
-                    }
-                    b'D' | b'E' => {
-                        if let Some(s) = esc_start.take() {
-                            if s > flush_from {
-                                parser.process(&bytes[flush_from..s]);
-                            }
-                        } else {
-                            self.pending.clear();
-                        }
-                        if b == b'D' {
-                            parser.process(b"\n");
-                        } else {
-                            parser.process(b"\r\n");
-                        }
-                        flush_from = i + 1;
-                        self.state = NormState::Normal;
-                    }
-                    0x1b => {
-                        if esc_start.is_none() {
-                            parser.process(&self.pending);
-                            self.pending.clear();
-                            flush_from = i;
-                        }
-                        esc_start = Some(i);
-                    }
-                    b']' | b'P' | b'_' | b'^' | b'X' => {
-                        if esc_start.is_none() {
-                            self.pending.push(b);
-                            parser.process(&self.pending);
-                            self.pending.clear();
-                            flush_from = i + 1;
-                        } else {
-                            esc_start = None;
-                        }
-                        self.state = NormState::StringPayload;
-                    }
-                    _ => {
-                        if esc_start.is_none() {
-                            self.pending.push(b);
-                            parser.process(&self.pending);
-                            self.pending.clear();
-                            flush_from = i + 1;
-                        } else {
-                            esc_start = None;
-                        }
-                        self.state = NormState::Normal;
-                    }
-                },
-                NormState::Csi => {
-                    if b.is_ascii_digit() || b == b';' {
-                        if esc_start.is_none() {
-                            self.pending.push(b);
-                            if self.pending.len() >= NORM_MAX_PENDING {
-                                parser.process(&self.pending);
-                                self.pending.clear();
-                                flush_from = i + 1;
-                                self.state = NormState::CsiPassthrough;
-                            }
-                        } else if let Some(s) = esc_start {
-                            if i - s >= NORM_MAX_PENDING {
-                                esc_start = None;
-                                self.state = NormState::CsiPassthrough;
-                            }
-                        }
-                    } else if b == 0x1b {
-                        if esc_start.is_none() {
-                            parser.process(&self.pending);
-                            self.pending.clear();
-                            flush_from = i;
-                        }
-                        esc_start = Some(i);
-                        self.state = NormState::Esc;
-                    } else {
-                        let params_empty = match esc_start {
-                            Some(s) => i == s + 2,
-                            None => self.pending.len() <= 2,
-                        };
-                        let should_translate = matches!(b, b'Z' | b'b' | b'`' | b'f')
-                            || (matches!(b, b's' | b'u') && params_empty);
-                        if should_translate {
-                            if let Some(s) = esc_start.take() {
-                                if s > flush_from {
-                                    parser.process(&bytes[flush_from..s]);
-                                }
-                                self.emit_csi_translation(parser, b, &bytes[s + 2..i]);
-                            } else {
-                                let params = std::mem::take(&mut self.pending);
-                                self.emit_csi_translation(parser, b, &params[2..]);
-                            }
-                            flush_from = i + 1;
-                            self.state = NormState::Normal;
-                        } else {
-                            if esc_start.is_none() {
-                                self.pending.push(b);
-                                parser.process(&self.pending);
-                                self.pending.clear();
-                                flush_from = i + 1;
-                            } else {
-                                esc_start = None;
-                            }
-                            self.state = if (0x40..=0x7e).contains(&b) || b < 0x20 {
-                                NormState::Normal
-                            } else {
-                                NormState::CsiPassthrough
-                            };
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(s) = esc_start {
-            if s > flush_from {
-                parser.process(&bytes[flush_from..s]);
-            }
-            self.pending.extend_from_slice(&bytes[s..]);
-        } else if self.pending.is_empty() && flush_from < bytes.len() {
-            parser.process(&bytes[flush_from..]);
-        }
-    }
-}
+#[cfg(test)]
+use crate::mux::vt_backend::cbt_target_col;
+use crate::mux::vt_backend::VtSequenceNormalizer;
 
 /// Prefix shared by DEC synchronized-update begin/end markers. The final byte
 /// is `h` (begin) or `l` (end).
@@ -1856,7 +1514,7 @@ fn run_reader(listener: UnixListener, ctx: ReaderCtx) {
                         normalizer.reset();
                         seen_seed_epoch = epoch;
                     }
-                    normalizer.process(&mut p, &buf[..n]);
+                    normalizer.process_with_scrollback(&mut p, Some(SCROLLBACK_LINES), &buf[..n]);
                     ctx.app_cursor
                         .store(p.screen().application_cursor(), Ordering::Relaxed);
                     // Bump `grid_gen` while still holding the parser lock so a
@@ -2426,7 +2084,9 @@ impl VtChannel {
             if let Ok(mut cache) = self.sample_cache.lock() {
                 *cache = None;
             }
-            let _ = native.resize(cols, rows);
+            if native.size() != (cols, rows) {
+                let _ = native.resize(cols, rows);
+            }
             return;
         }
         if !self.is_alive() || cols == 0 || rows == 0 {
@@ -2535,17 +2195,21 @@ impl VtChannel {
                 }
             }
             let (content, cols, rows, cursor) = native.with_vt(|vt| {
+                let modes = vt.modes();
+                if modes.synchronized_update {
+                    return None;
+                }
                 let (c, r) = vt.size();
                 let (ansi, _total) = vt.render_ansi_rows(Some(max_lines));
                 let cur = crate::tmux::session::pane_cursor_from_mux(
                     vt.cursor(),
-                    vt.modes(),
+                    modes,
                     c,
                     r,
                     vt.history_size(),
                 );
-                (ansi, c, r, cur)
-            })?;
+                Some((ansi, c, r, cur))
+            })??;
             if let Ok(mut guard) = self.sample_cache.lock() {
                 *guard = Some(SampleCache {
                     grid_gen,
@@ -2625,17 +2289,18 @@ impl VtChannel {
             let want_cols = want_cols.max(1);
             let want_rows = want_rows.max(1);
             let (ansi, cursor) = native.with_vt(|vt| {
+                let modes = vt.modes();
+                if modes.synchronized_update {
+                    return None;
+                }
                 let (cols, rows) = vt.size();
                 let (ansi, _) = vt.render_ansi_rows(Some(rows.max(1) as usize));
-                let cursor = crate::tmux::session::pane_cursor_from_mux(
-                    vt.cursor(),
-                    vt.modes(),
-                    cols,
-                    rows,
-                    vt.history_size(),
-                );
-                (ansi, cursor)
-            })?;
+                // Visible screen only (no scrollback), matching the tmux path's
+                // `history_size: 0` on composited samples.
+                let cursor =
+                    crate::tmux::session::pane_cursor_from_mux(vt.cursor(), modes, cols, rows, 0);
+                Some((ansi, cursor))
+            })??;
             let out = capture_rows_padded(ansi.as_bytes(), want_cols, want_rows);
             return Some((out, cursor));
         }

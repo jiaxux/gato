@@ -29,19 +29,75 @@ pub async fn run(_args: ExtractSessionIdArgs) -> Result<()> {
         );
         return Ok(());
     }
-    if let Err(e) = run_inner(std::io::stdin().lock(), &instance_id) {
+    let source_metadata = std::env::var("ANTIGRAVITY_SOURCE_METADATA").ok();
+    if let Err(e) = run_inner_with_metadata(
+        std::io::stdin().lock(),
+        &instance_id,
+        source_metadata.as_deref(),
+    ) {
         tracing::debug!(target: "hooks.session_id", "extract failed: {e}");
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn run_inner<R: Read>(stdin: R, instance_id: &str) -> Result<()> {
+    run_inner_with_metadata(stdin, instance_id, None)
+}
+
+fn parse_valid_uuid_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    let raw = value.get(key)?.as_str()?;
+    uuid::Uuid::parse_str(raw).ok()?;
+    Some(raw)
+}
+
+fn extract_root_conversation_id_from_metadata(source_metadata: Option<&str>) -> Option<String> {
+    let raw = source_metadata?;
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    parse_valid_uuid_field(&parsed, "rootConversationId").map(str::to_string)
+}
+
+fn run_inner_with_metadata<R: Read>(
+    stdin: R,
+    instance_id: &str,
+    source_metadata: Option<&str>,
+) -> Result<()> {
     let mut buf = String::new();
     stdin.take(STDIN_BYTE_CAP).read_to_string(&mut buf)?;
     let value: serde_json::Value = serde_json::from_str(&buf)?;
+
+    // Claude/standard hooks carry top-level `session_id`; keep that path isolated
+    // from Antigravity's `ANTIGRAVITY_SOURCE_METADATA` env.
+    if let Some(session_id_val) = value.get("session_id") {
+        let sid = session_id_val
+            .as_str()
+            .ok_or_else(|| anyhow!("payload top-level `session_id` is not a string"))?;
+        uuid::Uuid::parse_str(sid)?;
+        return crate::hooks::write_session_id_via_guard(instance_id, sid);
+    }
+
+    // Antigravity subagents and swarm workers inherit `AOE_INSTANCE_ID` from the
+    // parent `agy` process while executing with a child `conversationId`. Prefer
+    // the main conversation's `rootConversationId` (from stdin or
+    // `ANTIGRAVITY_SOURCE_METADATA`) so worker hooks never clobber the parent
+    // session's resume target.
+    if let Some(root_cid) = parse_valid_uuid_field(&value, "rootConversationId") {
+        return crate::hooks::write_session_id_via_guard(instance_id, root_cid);
+    }
+
+    let has_antigravity_cid =
+        value.get("conversationId").is_some() || value.get("parentConversationId").is_some();
+    if has_antigravity_cid {
+        if let Some(root_cid) = extract_root_conversation_id_from_metadata(source_metadata) {
+            return crate::hooks::write_session_id_via_guard(instance_id, &root_cid);
+        }
+        if let Some(parent_cid) = parse_valid_uuid_field(&value, "parentConversationId") {
+            return crate::hooks::write_session_id_via_guard(instance_id, parent_cid);
+        }
+    }
+
     let sid = value
-        .get("session_id")
-        .or_else(|| value.get("conversationId"))
+        .get("conversationId")
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
             anyhow!("payload has no top-level string `session_id` or `conversationId`")
@@ -200,6 +256,89 @@ mod tests {
         let result = run_inner(InfiniteReader, "infinite");
         assert!(result.is_err(), "should reject after the 1 MiB cap");
         assert!(read_sidecar(&base, "infinite").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn antigravity_subagent_prefers_root_conversation_id_from_metadata() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        let root = "2b513164-5cde-4f52-8bbb-c3b873ef662e";
+        let worker = "25d03310-6768-4ebe-b84a-4bb032d19c1c";
+        let payload = format!(r#"{{"conversationId":"{worker}","hookEventName":"PreInvocation"}}"#);
+        let meta = format!(
+            r#"{{"tool":{{"conversationId":"{worker}"}},"conversationId":"{worker}","rootConversationId":"{root}","contentKind":"CONTENT_KIND_CONVERSATION"}}"#
+        );
+        run_inner_with_metadata(payload.as_bytes(), "agy_worker_meta", Some(&meta)).unwrap();
+        assert_eq!(
+            read_sidecar(&base, "agy_worker_meta").as_deref(),
+            Some(root),
+            "subagent hook must persist rootConversationId rather than clobbering with worker UUID"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn antigravity_subagent_prefers_stdin_root_conversation_id() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        let root = "2b513164-5cde-4f52-8bbb-c3b873ef662e";
+        let worker = "2535a1f7-5e87-40cb-abfa-928d7533aecf";
+        let payload = format!(
+            r#"{{"conversationId":"{worker}","rootConversationId":"{root}","hookEventName":"SessionStart"}}"#
+        );
+        extract(&payload, "agy_worker_stdin").unwrap();
+        assert_eq!(
+            read_sidecar(&base, "agy_worker_stdin").as_deref(),
+            Some(root)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn antigravity_subagent_falls_back_to_parent_conversation_id() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        let parent = "2b513164-5cde-4f52-8bbb-c3b873ef662e";
+        let worker = "2535a1f7-5e87-40cb-abfa-928d7533aecf";
+        let payload = format!(
+            r#"{{"conversationId":"{worker}","parentConversationId":"{parent}","hookEventName":"PreInvocation"}}"#
+        );
+        extract(&payload, "agy_worker_parent").unwrap();
+        assert_eq!(
+            read_sidecar(&base, "agy_worker_parent").as_deref(),
+            Some(parent)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn antigravity_malformed_metadata_falls_back_to_conversation_id() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        let cid = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+        let payload = format!(r#"{{"conversationId":"{cid}","hookEventName":"SessionStart"}}"#);
+        run_inner_with_metadata(payload.as_bytes(), "agy_bad_meta", Some("{broken json")).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_bad_meta").as_deref(), Some(cid));
+
+        let bad_uuid_meta = r#"{"rootConversationId":"not-a-uuid"}"#;
+        run_inner_with_metadata(payload.as_bytes(), "agy_bad_uuid_meta", Some(bad_uuid_meta))
+            .unwrap();
+        assert_eq!(
+            read_sidecar(&base, "agy_bad_uuid_meta").as_deref(),
+            Some(cid)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn claude_session_id_ignores_antigravity_source_metadata() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        let claude_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let agy_root = "2b513164-5cde-4f52-8bbb-c3b873ef662e";
+        let payload = format!(r#"{{"session_id":"{claude_sid}"}}"#);
+        let meta = format!(r#"{{"rootConversationId":"{agy_root}"}}"#);
+        run_inner_with_metadata(payload.as_bytes(), "claude_isolated", Some(&meta)).unwrap();
+        assert_eq!(
+            read_sidecar(&base, "claude_isolated").as_deref(),
+            Some(claude_sid)
+        );
     }
 
     #[test]

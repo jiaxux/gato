@@ -4915,6 +4915,8 @@ impl HomeView {
                 if self.show_help {
                     self.help_live_on_enter_cached = self.help_live_on_enter();
                 }
+                self.snapshot_miss_session_id = None;
+                self.mark_continuity_dirty();
             }
         }
     }
@@ -7368,6 +7370,8 @@ impl HomeView {
         // Drop the selection so the highlight can't survive into a
         // pane it no longer points at.
         self.clear_preview_selection();
+        self.live_send_cold_boot_size = None;
+        self.mark_continuity_dirty();
     }
 
     /// Returns `Some(reason)` if the live-send target has drifted out

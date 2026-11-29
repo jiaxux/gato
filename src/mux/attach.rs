@@ -803,14 +803,29 @@ fn write_rehydration<W: Write>(
     alternate_screen: bool,
     alt_tracker: &mut AltScreenTracker,
 ) -> Result<()> {
-    if alternate_screen {
-        // Enter alt screen first so clearing does not wipe the caller's primary
-        // scrollback when attached directly from a shell (`gato attach`).
-        stdout.write_all(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H")?;
+    // `VtBackend::rehydrate_vt()` already emits its own `\x1b[?1049h\x1b[2J\x1b[H`
+    // (or `\x1b[?1049l\x1b[2J\x1b[H`) preamble; avoid issuing a redundant screen
+    // clear ahead of it that causes a visible double-flash on attach.
+    if vt_bytes.is_empty() {
+        if alternate_screen {
+            stdout.write_all(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H")?;
+        } else {
+            stdout.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
+        }
     } else {
-        stdout.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
-    }
-    if !vt_bytes.is_empty() {
+        if alternate_screen {
+            let has_alt_enter = vt_bytes.windows(8).any(|w| w == b"\x1b[?1049h");
+            if !has_alt_enter {
+                // Enter alt screen first so clearing does not wipe the caller's
+                // primary scrollback when attached directly from a shell.
+                stdout.write_all(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H")?;
+            }
+        } else {
+            let has_clear = vt_bytes.windows(4).any(|w| w == b"\x1b[2J");
+            if !has_clear {
+                stdout.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
+            }
+        }
         alt_tracker.feed(vt_bytes);
         stdout.write_all(vt_bytes)?;
     }
@@ -1391,5 +1406,36 @@ mod tests {
             rendered.contains("[Process exited with code 42 — press any key to detach]"),
             "missing exit banner: {rendered:?}"
         );
+    }
+
+    #[test]
+    fn write_rehydration_avoids_redundant_double_clear() {
+        // Standard alt-screen rehydrate_vt payload already includes \x1b[?1049h\x1b[2J\x1b[H.
+        let alt_vt = b"\x1b[0m\x1b[?25l\x1b[?1049h\x1b[2J\x1b[Hhello\x1b[?25h";
+        let mut out = Vec::new();
+        let mut tracker = AltScreenTracker::new(true);
+        write_rehydration(&mut out, alt_vt, true, &mut tracker).unwrap();
+        assert_eq!(
+            out, alt_vt,
+            "alt-screen rehydration must not emit redundant pre-clear"
+        );
+        assert!(tracker.is_active());
+
+        // Standard normal-screen rehydrate_vt payload already includes \x1b[2J\x1b[H.
+        let norm_vt = b"\x1b[0m\x1b[?25l\x1b[?1049l\x1b[2J\x1b[Hworld\x1b[?25h";
+        let mut out = Vec::new();
+        let mut tracker = AltScreenTracker::new(false);
+        write_rehydration(&mut out, norm_vt, false, &mut tracker).unwrap();
+        assert_eq!(
+            out, norm_vt,
+            "normal-screen rehydration must not emit redundant pre-clear"
+        );
+        assert!(!tracker.is_active());
+
+        // Empty payload still clears (and enters alt screen when alternate_screen=true).
+        let mut out = Vec::new();
+        let mut tracker = AltScreenTracker::new(true);
+        write_rehydration(&mut out, b"", true, &mut tracker).unwrap();
+        assert_eq!(out, b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H");
     }
 }

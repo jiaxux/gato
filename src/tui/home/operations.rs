@@ -580,7 +580,11 @@ impl HomeView {
         // feedback, then let the restart worker reserve and persist Starting.
         // The post-cascade snapshot (and the wake-up) is handled via
         // `apply_restart_results`.
-        let size = crate::terminal::get_size();
+        // Boot the restarted pane directly at the right-hand preview geometry
+        // (falling back to the persisted `last_preview_size`, then the full
+        // terminal) so it does not spawn at fullscreen dimensions and bounce
+        // with a SIGWINCH mid-replay when viewed in the preview pane.
+        let size = self.restart_boot_size();
 
         // Status::Starting plus a fresh last_start_time keeps the StatusPoller
         // from flipping the row to Error before the worker finishes. The
@@ -610,6 +614,19 @@ impl HomeView {
             skip_on_launch: false,
         });
         Ok(())
+    }
+
+    /// Target `(cols, rows)` for restarting a session in-place: prefer the
+    /// active right-hand preview output area, then the persisted
+    /// `last_preview_size` from `state.toml`, then the full terminal size.
+    pub(super) fn restart_boot_size(&self) -> Option<(u16, u16)> {
+        resolve_restart_boot_size(
+            self.preview_pane_area,
+            crate::session::config::AppStateConfig::load()
+                .ok()
+                .and_then(|s| s.last_preview_size),
+            crate::terminal::get_size,
+        )
     }
 
     /// Land an engine swap's session bookkeeping on the disk row.
@@ -2354,6 +2371,25 @@ fn restore_from_trash_with_storage(
     }
 }
 
+/// Pure boot-size resolver for session restarts: prefer the live right-hand
+/// preview pane rect, then a non-zero persisted `last_preview_size`, and only
+/// fall back to the full terminal size when neither is known.
+fn resolve_restart_boot_size(
+    preview_pane_area: ratatui::layout::Rect,
+    persisted_preview_size: Option<(u16, u16)>,
+    fallback_terminal_size: impl FnOnce() -> Option<(u16, u16)>,
+) -> Option<(u16, u16)> {
+    if preview_pane_area.width > 0 && preview_pane_area.height > 0 {
+        return Some((preview_pane_area.width, preview_pane_area.height));
+    }
+    if let Some((cols, rows)) = persisted_preview_size {
+        if cols > 0 && rows > 0 {
+            return Some((cols, rows));
+        }
+    }
+    fallback_terminal_size()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2407,6 +2443,31 @@ mod tests {
         assert_eq!(
             worktree_rename_block(Status::Running, true, true),
             Some(WorktreeRenameBlock::ActiveAgent)
+        );
+    }
+
+    #[test]
+    fn restart_boot_size_prefers_preview_pane_over_persisted_and_terminal() {
+        use ratatui::layout::Rect;
+
+        let pane = Rect::new(36, 1, 127, 41);
+        assert_eq!(
+            resolve_restart_boot_size(pane, Some((100, 30)), || Some((166, 44))),
+            Some((127, 41))
+        );
+        // Zero-sized preview pane (before first layout) uses persisted size.
+        assert_eq!(
+            resolve_restart_boot_size(Rect::default(), Some((127, 41)), || Some((166, 44))),
+            Some((127, 41))
+        );
+        // Zero persisted dimension falls back to terminal size.
+        assert_eq!(
+            resolve_restart_boot_size(Rect::default(), Some((0, 41)), || Some((166, 44))),
+            Some((166, 44))
+        );
+        assert_eq!(
+            resolve_restart_boot_size(Rect::default(), None, || Some((166, 44))),
+            Some((166, 44))
         );
     }
 }

@@ -864,6 +864,9 @@ mod unix_ffi {
                 (None, None, None) => fallback.mouse_any,
                 (a, b, c) => a.unwrap_or(false) || b.unwrap_or(false) || c.unwrap_or(false),
             };
+            let mouse_all = self
+                .query_mode(MODE_MOUSE_ANY)
+                .unwrap_or(fallback.mouse_all);
             let mouse_sgr = self
                 .query_mode(MODE_MOUSE_SGR)
                 .unwrap_or(fallback.mouse_sgr);
@@ -879,6 +882,7 @@ mod unix_ffi {
                 application_cursor: app_cursor,
                 bracketed_paste: bp,
                 mouse_any,
+                mouse_all,
                 mouse_sgr,
                 synchronized_update: sync_update,
                 cursor_visible,

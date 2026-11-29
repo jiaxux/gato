@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::io::{IoSlice, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
@@ -48,6 +48,19 @@ const SUBSCRIBER_QUEUE_FULLSCREEN: usize = 1024;
 const SUBSCRIBER_QUEUE_PREVIEW: usize = 256;
 const PTY_WRITER_QUEUE_CAP: usize = 256;
 const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time `ManagedPane::capture` waits for an active DEC 2026
+/// synchronized-update frame (`CSI ? 2026 h` .. `CSI ? 2026 l`) to finish
+/// before failing open and capturing the current grid.
+const CAPTURE_SYNC_WAIT_MAX: Duration = Duration::from_millis(80);
+/// Maximum lines rendered from the VT grid when persisting a last-screen
+/// ANSI snapshot (bounded further by `snapshots::MAX_SNAPSHOT_BYTES`).
+const SNAPSHOT_MAX_LINES: usize = 200;
+/// Quiet period after the most recent PTY output before idle snapshot persistence fires.
+const IDLE_SNAPSHOT_QUIET_MS: i64 = 5_000;
+/// Minimum interval between periodic idle snapshot writes for the same pane.
+const IDLE_SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_secs(30);
+/// Cadence of the daemon's background idle-snapshot sweep.
+const IDLE_SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Host desktop/session environment variables stripped when a pane requests
 /// `exclude_desktop_env` (e.g. container terminals, #3075).
@@ -118,6 +131,12 @@ impl Drop for ChildCleanupGuard {
     }
 }
 
+#[derive(Default)]
+struct SnapshotTrack {
+    last_saved_gen: u64,
+    last_saved_at: Option<Instant>,
+}
+
 struct ManagedPane {
     name: Mutex<String>,
     vt: Mutex<Box<dyn VtBackend>>,
@@ -138,6 +157,18 @@ struct ManagedPane {
     exited_notify: Notify,
     created_at_ms: i64,
     last_activity_secs: AtomicI64,
+    /// Monotonic counter incremented on every non-empty PTY output chunk.
+    output_gen: AtomicU64,
+    /// Wall-clock timestamp (ms since epoch) of the most recent PTY output chunk.
+    last_output_ms: AtomicI64,
+    /// Fast-path atomic mirror of `vt.modes().synchronized_update` (DEC 2026).
+    sync_update_active: AtomicBool,
+    /// Condition variable notified when DEC 2026 synchronized output ends or pane exits.
+    sync_update_cv: (Mutex<bool>, Condvar),
+    /// Optional snapshot directory override (used by unit tests; `None` uses `<app_dir>/snapshots`).
+    snapshot_dir: Option<PathBuf>,
+    /// Bookkeeping for idle/exit/kill/shutdown last-screen snapshot persistence.
+    snapshot_track: Mutex<SnapshotTrack>,
     cols: AtomicU16,
     rows: AtomicU16,
     scrollback_lines: usize,
@@ -155,6 +186,7 @@ impl ManagedPane {
         rows: u16,
         scrollback_lines: usize,
         vt_mode: VtEngineMode,
+        snapshot_dir: Option<PathBuf>,
     ) -> Self {
         let cols = if cols == 0 { DEFAULT_COLS } else { cols };
         let rows = if rows == 0 { DEFAULT_ROWS } else { rows };
@@ -179,6 +211,12 @@ impl ManagedPane {
             exited_notify: Notify::new(),
             created_at_ms: created,
             last_activity_secs: AtomicI64::new(activity),
+            output_gen: AtomicU64::new(0),
+            last_output_ms: AtomicI64::new(0),
+            sync_update_active: AtomicBool::new(false),
+            sync_update_cv: (Mutex::new(false), Condvar::new()),
+            snapshot_dir,
+            snapshot_track: Mutex::new(SnapshotTrack::default()),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
             scrollback_lines,
@@ -289,6 +327,7 @@ impl ManagedPane {
         if reset_vt {
             let fresh_vt = create_vt_backend(cols, rows, self.scrollback_lines, self.vt_mode);
             *self.vt.lock().unwrap_or_else(|p| p.into_inner()) = fresh_vt;
+            self.set_sync_update_active(false);
         }
         *self.master.lock().unwrap_or_else(|p| p.into_inner()) = Some(pair.master);
         *self.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(writer_tx);
@@ -443,13 +482,13 @@ impl ManagedPane {
             .any(|s| s.role == ClientRole::Preview && s.want_snapshot)
     }
 
-    fn broadcast_preview_snapshot(&self, snap: DaemonResp) {
+    fn broadcast_preview_control(&self, resp: DaemonResp) {
         let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
         subs.retain(|sub| {
             if sub.role != ClientRole::Preview || !sub.want_snapshot {
                 return !sub.tx.is_closed();
             }
-            match sub.tx.try_send(SubscriberMsg::Control(snap.clone())) {
+            match sub.tx.try_send(SubscriberMsg::Control(resp.clone())) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     sub.lagged.store(true, Ordering::Release);
@@ -458,6 +497,159 @@ impl ManagedPane {
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
         });
+    }
+
+    fn set_sync_update_active(&self, active: bool) {
+        let prev = self.sync_update_active.swap(active, Ordering::AcqRel);
+        if prev != active {
+            let (lock, cv) = &self.sync_update_cv;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = active;
+            if !active {
+                cv.notify_all();
+            }
+        }
+    }
+
+    /// Wait briefly while the child application holds DEC 2026 synchronized
+    /// output (`CSI ? 2026 h` .. `CSI ? 2026 l`) so one-shot `capture` never
+    /// snapshots an Ink/Antigravity frame mid-clear (which otherwise flashes
+    /// blank or jumps to stale scrollback). Fails open after `max_wait`.
+    fn wait_for_sync_update_end(&self, max_wait: Duration) {
+        if !self.sync_update_active.load(Ordering::Acquire) || self.dead.load(Ordering::Acquire) {
+            return;
+        }
+        let deadline = Instant::now() + max_wait;
+        let (lock, cv) = &self.sync_update_cv;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while *guard && !self.dead.load(Ordering::Acquire) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (g, res) = cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|p| p.into_inner());
+            guard = g;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    /// Resolve the AoE session ID (`AOE_INSTANCE_ID`) for agent panes so
+    /// last-screen snapshots persist under `<app_dir>/snapshots/<id>.ansi`.
+    /// Auxiliary terminal/tool panes return `None` so they never overwrite the
+    /// agent conversation snapshot.
+    fn snapshot_session_id(&self) -> Option<String> {
+        let name = self.current_name();
+        if name.starts_with(crate::tmux::TERMINAL_PREFIX)
+            || name.starts_with(crate::tmux::CONTAINER_TERMINAL_PREFIX)
+            || name.starts_with(crate::tmux::TOOL_PREFIX)
+            || name.starts_with("aoe_term_")
+            || name.starts_with("aoe_cterm_")
+            || name.starts_with("aoe_tool_")
+            || name.starts_with("aoe_dev_term_")
+            || name.starts_with("aoe_dev_cterm_")
+            || name.starts_with("aoe_dev_tool_")
+        {
+            return None;
+        }
+        let from_hidden = self
+            .hidden_env
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(crate::tmux::env::AOE_INSTANCE_ID_KEY)
+            .cloned();
+        let id = from_hidden.or_else(|| {
+            self.spawn_env
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(crate::tmux::env::AOE_INSTANCE_ID_KEY)
+                .cloned()
+        })?;
+        crate::session::snapshots::is_valid_snapshot_session_id(&id).then_some(id)
+    }
+
+    /// Persist the pane's current VT screen as a `<session_id>.ansi` snapshot.
+    /// When `force` is `false` (periodic idle sweep), enforces quiet time,
+    /// throttle interval, and skips active DEC 2026 synchronized frames.
+    fn persist_snapshot_blocking(
+        &self,
+        force: bool,
+        quiet_ms: i64,
+        min_interval: Duration,
+    ) -> bool {
+        let Some(session_id) = self.snapshot_session_id() else {
+            return false;
+        };
+        let gen = self.output_gen.load(Ordering::Acquire);
+        if !force {
+            if gen == 0 || self.dead.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.sync_update_active.load(Ordering::Acquire) {
+                return false;
+            }
+            let last_out = self.last_output_ms.load(Ordering::Acquire);
+            if last_out == 0 || now_ms().saturating_sub(last_out) < quiet_ms {
+                return false;
+            }
+        }
+        {
+            let track = self
+                .snapshot_track
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if track.last_saved_at.is_some() && track.last_saved_gen == gen {
+                return false;
+            }
+            if !force
+                && track
+                    .last_saved_at
+                    .is_some_and(|t| t.elapsed() < min_interval)
+            {
+                return false;
+            }
+        }
+
+        let ansi = {
+            let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+            if !force && vt.modes().synchronized_update {
+                return false;
+            }
+            vt.render_ansi_rows(Some(SNAPSHOT_MAX_LINES)).0
+        };
+
+        let result = match self.snapshot_dir.as_deref() {
+            Some(dir) => {
+                crate::session::snapshots::save_session_snapshot_in_dir(dir, &session_id, &ansi)
+            }
+            None => crate::session::snapshots::save_session_snapshot(&session_id, &ansi),
+        };
+
+        match result {
+            Ok(written) => {
+                let mut track = self
+                    .snapshot_track
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                track.last_saved_gen = gen;
+                track.last_saved_at = Some(Instant::now());
+                written
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "mux.daemon",
+                    session = %session_id,
+                    error = %e,
+                    "failed to persist last-screen snapshot"
+                );
+                false
+            }
+        }
     }
 
     fn add_subscriber(
@@ -561,11 +753,13 @@ impl ManagedPane {
         self.cols.store(cols, Ordering::Release);
         self.rows.store(rows, Ordering::Release);
 
-        // Push the authoritative post-reflow snapshot to preview subscribers so
-        // their local VT grids never drift out of sync with the daemon geometry.
+        // Notify preview subscribers with a lightweight in-place `Resized`
+        // control frame instead of a premature full `Snapshot`: the child has
+        // just received `SIGWINCH` and has not redrawn yet, so tearing down
+        // the client's local VT grid and replaying pre-reflow scrollback causes
+        // a visible jump before the child's real redraw arrives over FRAME_RAW.
         if self.has_preview_snapshot_subscribers() {
-            let snap = self.snapshot();
-            self.broadcast_preview_snapshot(snap);
+            self.broadcast_preview_control(DaemonResp::Resized { cols, rows });
         }
 
         Ok(true)
@@ -692,6 +886,10 @@ impl ManagedPane {
         format: CaptureFormat,
         include_scrollback: bool,
     ) -> DaemonResp {
+        // Avoid capturing Ink/Antigravity mid-clear while DEC 2026 synchronized
+        // output is open; wait briefly until the frame closes (fail-open cap).
+        self.wait_for_sync_update_end(CAPTURE_SYNC_WAIT_MAX);
+
         let dead = self.dead.load(Ordering::Acquire);
         let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
         let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
@@ -797,10 +995,10 @@ fn build_command(
         if env.contains_key(&key) {
             continue;
         }
-        if key.starts_with("AOE_") || key.starts_with("AGENT_OF_EMPIRES_") {
-            cmd.env_remove(&key);
-        } else if exclude_desktop_env
-            && (key.starts_with("XDG_") || EXCLUDED_DESKTOP_VARS.contains(&key.as_str()))
+        if key.starts_with("AOE_")
+            || key.starts_with("AGENT_OF_EMPIRES_")
+            || (exclude_desktop_env
+                && (key.starts_with("XDG_") || EXCLUDED_DESKTOP_VARS.contains(&key.as_str())))
         {
             cmd.env_remove(&key);
         }
@@ -842,11 +1040,16 @@ fn pty_reader_loop(
                 }
                 let chunk = &buf[..n];
                 pane.last_activity_secs.store(now_secs(), Ordering::Release);
+                pane.last_output_ms.store(now_ms(), Ordering::Release);
+                pane.output_gen.fetch_add(1, Ordering::Release);
 
-                let effects = {
+                let (effects, sync_active) = {
                     let mut vt = pane.vt.lock().unwrap_or_else(|p| p.into_inner());
-                    vt.process(chunk)
+                    let effects = vt.process(chunk);
+                    let sync_active = vt.modes().synchronized_update;
+                    (effects, sync_active)
                 };
+                pane.set_sync_update_active(sync_active);
 
                 for reply in effects.write_pty {
                     pane.try_write_pty(reply);
@@ -874,8 +1077,12 @@ fn pty_reader_loop(
     if pane.generation.load(Ordering::Acquire) == my_gen {
         *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit_code;
         pane.dead.store(true, Ordering::Release);
+        pane.set_sync_update_active(false);
         *pane.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *pane.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // Persist the final drained screen so reopening or restarting restores
+        // the exact conversation tail immediately.
+        pane.persist_snapshot_blocking(true, 0, Duration::ZERO);
         pane.broadcast_control(DaemonResp::Exited {
             name: pane.current_name(),
             exit_code,
@@ -966,6 +1173,10 @@ struct DaemonState {
     panes: RwLock<HashMap<String, Arc<ManagedPane>>>,
     next_sub_id: AtomicU64,
     vt_mode: VtEngineMode,
+    snapshot_dir: Option<PathBuf>,
+    idle_snapshot_quiet_ms: i64,
+    idle_snapshot_min_interval: Duration,
+    idle_snapshot_poll_interval: Duration,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
@@ -975,6 +1186,10 @@ impl DaemonState {
             panes: RwLock::new(HashMap::new()),
             next_sub_id: AtomicU64::new(1),
             vt_mode,
+            snapshot_dir: None,
+            idle_snapshot_quiet_ms: IDLE_SNAPSHOT_QUIET_MS,
+            idle_snapshot_min_interval: IDLE_SNAPSHOT_MIN_INTERVAL,
+            idle_snapshot_poll_interval: IDLE_SNAPSHOT_POLL_INTERVAL,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
         }
     }
@@ -998,6 +1213,24 @@ impl DaemonState {
         }
     }
 
+    async fn persist_idle_snapshots(&self) {
+        let panes: Vec<Arc<ManagedPane>> = {
+            let map = self.panes.read().unwrap_or_else(|p| p.into_inner());
+            map.values().cloned().collect()
+        };
+        if panes.is_empty() {
+            return;
+        }
+        let quiet_ms = self.idle_snapshot_quiet_ms;
+        let min_interval = self.idle_snapshot_min_interval;
+        let _ = tokio::task::spawn_blocking(move || {
+            for pane in panes {
+                pane.persist_snapshot_blocking(false, quiet_ms, min_interval);
+            }
+        })
+        .await;
+    }
+
     async fn kill_all_panes(&self) {
         let panes: Vec<Arc<ManagedPane>> = {
             let mut map = self.panes.write().unwrap_or_else(|p| p.into_inner());
@@ -1008,6 +1241,7 @@ impl DaemonState {
         }
         let _ = tokio::task::spawn_blocking(move || {
             for pane in panes {
+                pane.persist_snapshot_blocking(true, 0, Duration::ZERO);
                 pane.kill_live_child_blocking();
             }
         })
@@ -1199,6 +1433,11 @@ async fn serve_listener_with_state(
     let term_fut = wait_termination_signal(handle_signals);
     tokio::pin!(term_fut);
 
+    let mut idle_snapshot_tick = tokio::time::interval(state.idle_snapshot_poll_interval);
+    idle_snapshot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume immediate first tick so idle sweep runs after one full interval.
+    idle_snapshot_tick.tick().await;
+
     loop {
         tokio::select! {
             accept_res = listener.accept() => {
@@ -1216,6 +1455,9 @@ async fn serve_listener_with_state(
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
+            }
+            _ = idle_snapshot_tick.tick() => {
+                state.persist_idle_snapshots().await;
             }
             _ = &mut shutdown_rx => {
                 tracing::info!(target: "mux.daemon", "shutdown requested; terminating managed panes");
@@ -1808,6 +2050,7 @@ async fn handle_spawn(state: &Arc<DaemonState>, req: SpawnRequest) -> DaemonResp
         req.rows,
         scrollback,
         state.vt_mode,
+        state.snapshot_dir.clone(),
     ));
 
     let p = Arc::clone(&pane);
@@ -1898,7 +2141,7 @@ async fn handle_respawn(
         )?;
         if p.has_preview_snapshot_subscribers() {
             let snap = p.snapshot();
-            p.broadcast_preview_snapshot(snap);
+            p.broadcast_preview_control(snap);
         }
         Ok::<(), anyhow::Error>(())
     })
@@ -1922,7 +2165,11 @@ async fn handle_kill(state: &Arc<DaemonState>, name: &str) -> DaemonResp {
         .unwrap_or_else(|p| p.into_inner())
         .remove(name);
     if let Some(pane) = removed {
-        let _ = tokio::task::spawn_blocking(move || pane.kill_live_child_blocking()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            pane.persist_snapshot_blocking(true, 0, Duration::ZERO);
+            pane.kill_live_child_blocking();
+        })
+        .await;
     }
     DaemonResp::Ok
 }
@@ -1944,6 +2191,7 @@ async fn handle_kill_all(state: &Arc<DaemonState>, prefix: &str) -> DaemonResp {
     if !to_kill.is_empty() {
         let _ = tokio::task::spawn_blocking(move || {
             for pane in to_kill {
+                pane.persist_snapshot_blocking(true, 0, Duration::ZERO);
                 pane.kill_live_child_blocking();
             }
         })
@@ -2088,6 +2336,21 @@ mod tests {
 
     impl TestDaemon {
         async fn start() -> Self {
+            Self::start_with_snapshot_config(
+                None,
+                IDLE_SNAPSHOT_QUIET_MS,
+                IDLE_SNAPSHOT_MIN_INTERVAL,
+                IDLE_SNAPSHOT_POLL_INTERVAL,
+            )
+            .await
+        }
+
+        async fn start_with_snapshot_config(
+            snapshot_dir: Option<PathBuf>,
+            idle_quiet_ms: i64,
+            idle_min_interval: Duration,
+            idle_poll_interval: Duration,
+        ) -> Self {
             // Keep socket path short (< 96 bytes) for macOS sun_path safety.
             let dir = tempfile::Builder::new()
                 .prefix("gmux-")
@@ -2098,7 +2361,12 @@ mod tests {
             std_listener.set_nonblocking(true).expect("nonblocking");
             let listener = UnixListener::from_std(std_listener).expect("tokio listener");
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
-            let state = Arc::new(DaemonState::new(VtEngineMode::Vt100, shutdown_tx));
+            let mut daemon_state = DaemonState::new(VtEngineMode::Vt100, shutdown_tx);
+            daemon_state.snapshot_dir = snapshot_dir;
+            daemon_state.idle_snapshot_quiet_ms = idle_quiet_ms;
+            daemon_state.idle_snapshot_min_interval = idle_min_interval;
+            daemon_state.idle_snapshot_poll_interval = idle_poll_interval;
+            let state = Arc::new(daemon_state);
             let state_bg = Arc::clone(&state);
             let handle = tokio::spawn(async move {
                 serve_listener_with_state(listener, state_bg, shutdown_rx, false).await
@@ -2702,8 +2970,9 @@ mod tests {
         });
         assert!(is_dead, "pane should exit with code 3");
 
-        // Trigger a resize and respawn; preview subscriber must receive fresh
-        // Snapshot frames reflecting the new size and revived state.
+        // Trigger a resize and respawn; preview subscriber must receive a
+        // lightweight `Resized` frame on resize (no premature torn Snapshot)
+        // and a fresh live `Snapshot` after respawn.
         assert_eq!(
             daemon.rpc(&ClientReq::Resize {
                 name: "aoe_test_prev_77777777".to_string(),
@@ -2724,29 +2993,29 @@ mod tests {
             DaemonResp::Ok
         );
 
-        let mut saw_resized_snap = false;
+        let mut saw_resized = false;
         let mut saw_respawned_snap = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while std::time::Instant::now() < deadline && (!saw_resized_snap || !saw_respawned_snap) {
+        while std::time::Instant::now() < deadline && (!saw_resized || !saw_respawned_snap) {
             if let Some((tag, payload)) = read_frame_sync(&mut prev_stream).unwrap() {
                 if tag == FRAME_CONTROL {
-                    if let Ok(DaemonResp::Snapshot {
-                        cols, rows, dead, ..
-                    }) = decode_control::<DaemonResp>(&payload)
-                    {
-                        if (cols, rows) == (110, 32) {
-                            saw_resized_snap = true;
-                            if !dead {
-                                saw_respawned_snap = true;
-                            }
+                    match decode_control::<DaemonResp>(&payload) {
+                        Ok(DaemonResp::Resized { cols, rows }) if (cols, rows) == (110, 32) => {
+                            saw_resized = true;
                         }
+                        Ok(DaemonResp::Snapshot {
+                            cols, rows, dead, ..
+                        }) if (cols, rows) == (110, 32) && !dead => {
+                            saw_respawned_snap = true;
+                        }
+                        _ => {}
                     }
                 }
             }
         }
         assert!(
-            saw_resized_snap,
-            "preview subscriber must receive Snapshot with resized 110x32 geometry"
+            saw_resized,
+            "preview subscriber must receive lightweight Resized(110, 32) frame on resize"
         );
         assert!(
             saw_respawned_snap,
@@ -2754,5 +3023,211 @@ mod tests {
         );
 
         daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_capture_waits_for_dec_2026_synchronized_update_end() {
+        let daemon = TestDaemon::start().await;
+        let name = "aoe_test_sync2026_88888888";
+
+        // Emit baseline text, then open DEC 2026 + clear screen, hold 35ms,
+        // and paint FINAL_SYNC_FRAME + close DEC 2026.
+        let script = concat!(
+            "printf 'BEFORE_SYNC\\n'; ",
+            "sleep 0.05; ",
+            "printf '\\033[?2026h\\033[2J\\033[H'; ",
+            "sleep 0.04; ",
+            "printf 'FINAL_SYNC_FRAME\\033[?2026l\\n'; ",
+            "sleep 30"
+        );
+        assert_eq!(
+            daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                name: name.to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some(script.to_string()),
+                env: HashMap::new(),
+                unset_env: Vec::new(),
+                exclude_desktop_env: false,
+                cols: 80,
+                rows: 24,
+                scrollback_lines: Some(200),
+            })),
+            DaemonResp::Ok
+        );
+
+        let pane = daemon.state.get_pane(name).expect("pane registered");
+        // Wait until the pane enters the DEC 2026 synchronized update window.
+        let entered_sync = poll_until(Duration::from_secs(3), || {
+            pane.sync_update_active.load(Ordering::Acquire)
+        });
+        assert!(
+            entered_sync,
+            "pane should observe DEC 2026 begin marker from child"
+        );
+
+        // Capture while DEC 2026 is open: daemon must wait for CSI ? 2026 l
+        // instead of returning the blank mid-clear grid.
+        match daemon.rpc(&ClientReq::Capture {
+            name: name.to_string(),
+            lines: Some(24),
+            format: CaptureFormat::Plain,
+            include_scrollback: false,
+        }) {
+            DaemonResp::Captured { text, .. } => {
+                assert!(
+                    text.contains("FINAL_SYNC_FRAME"),
+                    "capture during DEC 2026 should wait for completed frame, got: {text:?}"
+                );
+            }
+            other => panic!("expected Captured, got {other:?}"),
+        }
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_persists_snapshots_on_exit_idle_kill_and_shutdown() {
+        let snap_tmp = tempfile::Builder::new()
+            .prefix("gsnap-")
+            .tempdir_in("/tmp")
+            .expect("snap tempdir");
+        let snap_dir = snap_tmp.path().to_path_buf();
+        let daemon = TestDaemon::start_with_snapshot_config(
+            Some(snap_dir.clone()),
+            80,
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+        )
+        .await;
+
+        let spawn_with_id = |name: &str, id: &str, cmd: &str| {
+            let mut env = HashMap::new();
+            env.insert(
+                crate::tmux::env::AOE_INSTANCE_ID_KEY.to_string(),
+                id.to_string(),
+            );
+            assert_eq!(
+                daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                    name: name.to_string(),
+                    working_dir: "/tmp".to_string(),
+                    command: Some(cmd.to_string()),
+                    env,
+                    unset_env: Vec::new(),
+                    exclude_desktop_env: false,
+                    cols: 80,
+                    rows: 24,
+                    scrollback_lines: Some(200),
+                })),
+                DaemonResp::Ok
+            );
+        };
+
+        // 1. Exit trigger
+        spawn_with_id(
+            "aoe_exit_11111111",
+            "sess_exit_1111",
+            "printf 'EXIT_SNAP_BODY\\n'; exit 0",
+        );
+        let exit_saved = poll_until(Duration::from_secs(3), || {
+            crate::session::snapshots::load_session_snapshot_in_dir(&snap_dir, "sess_exit_1111")
+                .is_some_and(|s| s.contains("EXIT_SNAP_BODY"))
+        });
+        assert!(exit_saved, "pane exit must persist last-screen snapshot");
+
+        // 2. Idle trigger
+        spawn_with_id(
+            "aoe_idle_22222222",
+            "sess_idle_2222",
+            "printf 'IDLE_SNAP_BODY\\n'; sleep 30",
+        );
+        let idle_saved = poll_until(Duration::from_secs(3), || {
+            crate::session::snapshots::load_session_snapshot_in_dir(&snap_dir, "sess_idle_2222")
+                .is_some_and(|s| s.contains("IDLE_SNAP_BODY"))
+        });
+        assert!(idle_saved, "idle sweep must persist last-screen snapshot");
+
+        // 3. Auxiliary terminal pane must NOT overwrite agent snapshot
+        spawn_with_id(
+            "aoe_term_idle_22222222",
+            "sess_idle_2222",
+            "printf 'TERM_SHOULD_NOT_OVERWRITE\\n'; exit 0",
+        );
+        let term_dead = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Metadata {
+                names: Some(vec!["aoe_term_idle_22222222".to_string()]),
+            }) {
+                DaemonResp::MetadataBatch(m) => m.first().is_some_and(|x| x.dead),
+                _ => false,
+            }
+        });
+        assert!(term_dead);
+        let after_term =
+            crate::session::snapshots::load_session_snapshot_in_dir(&snap_dir, "sess_idle_2222")
+                .unwrap_or_default();
+        assert!(
+            after_term.contains("IDLE_SNAP_BODY")
+                && !after_term.contains("TERM_SHOULD_NOT_OVERWRITE"),
+            "terminal pane must not overwrite agent snapshot: {after_term:?}"
+        );
+
+        // 4. Kill trigger
+        spawn_with_id(
+            "aoe_kill_33333333",
+            "sess_kill_3333",
+            "printf 'KILL_SNAP_BODY\\n'; sleep 30",
+        );
+        let kill_ready = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Capture {
+                name: "aoe_kill_33333333".to_string(),
+                lines: Some(24),
+                format: CaptureFormat::Plain,
+                include_scrollback: false,
+            }) {
+                DaemonResp::Captured { text, .. } => text.contains("KILL_SNAP_BODY"),
+                _ => false,
+            }
+        });
+        assert!(kill_ready);
+        assert_eq!(
+            daemon.rpc(&ClientReq::Kill {
+                name: "aoe_kill_33333333".to_string(),
+            }),
+            DaemonResp::Ok
+        );
+        let kill_snap =
+            crate::session::snapshots::load_session_snapshot_in_dir(&snap_dir, "sess_kill_3333")
+                .unwrap_or_default();
+        assert!(
+            kill_snap.contains("KILL_SNAP_BODY"),
+            "handle_kill must persist last-screen snapshot: {kill_snap:?}"
+        );
+
+        // 5. Daemon shutdown trigger
+        spawn_with_id(
+            "aoe_shut_44444444",
+            "sess_shut_4444",
+            "printf 'SHUTDOWN_SNAP_BODY\\n'; sleep 30",
+        );
+        let shut_ready = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Capture {
+                name: "aoe_shut_44444444".to_string(),
+                lines: Some(24),
+                format: CaptureFormat::Plain,
+                include_scrollback: false,
+            }) {
+                DaemonResp::Captured { text, .. } => text.contains("SHUTDOWN_SNAP_BODY"),
+                _ => false,
+            }
+        });
+        assert!(shut_ready);
+        daemon.shutdown().await;
+
+        let shut_snap =
+            crate::session::snapshots::load_session_snapshot_in_dir(&snap_dir, "sess_shut_4444")
+                .unwrap_or_default();
+        assert!(
+            shut_snap.contains("SHUTDOWN_SNAP_BODY"),
+            "daemon shutdown must persist last-screen snapshot: {shut_snap:?}"
+        );
     }
 }
