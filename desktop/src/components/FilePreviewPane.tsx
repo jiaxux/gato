@@ -25,7 +25,9 @@ import {
   type SessionFileContentResponse,
   type ThemePalette,
 } from "../lib/ipc";
-import type { ToastTone } from "../lib/uiTypes";
+import { detectMediaKind, type LocalMediaInfo } from "../lib/mediaUrl";
+import type { NotifyFn } from "../lib/uiTypes";
+import { InlineMediaCard } from "./InlineMediaCard";
 
 export interface FilePreviewPaneProps {
   session: GatoSession;
@@ -34,7 +36,13 @@ export interface FilePreviewPaneProps {
   compact?: boolean;
   onSelectFile: (path: string | null) => void;
   onInsertPathToAgent: (mention: string) => void;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
+  /** Optional local media resolver override (primarily for tests). */
+  resolveMedia?: (
+    path: string,
+    root?: string,
+    artifactDir?: string,
+  ) => Promise<LocalMediaInfo>;
 }
 
 export const INITIAL_PREVIEW_LINES = 1500;
@@ -137,6 +145,10 @@ function renderSyntaxTintedLine(line: string): React.ReactNode {
 }
 
 function extensionDotColor(path: string): string {
+  const mediaKind = detectMediaKind(path);
+  if (mediaKind === "image") return "var(--gato-fresh-idle)";
+  if (mediaKind === "pdf") return "var(--gato-error)";
+  if (mediaKind === "video") return "var(--gato-branch)";
   const lower = path.toLowerCase();
   if (lower.endsWith(".rs")) return "var(--gato-unread)";
   if (lower.endsWith(".ts") || lower.endsWith(".tsx")) return "var(--gato-accent)";
@@ -288,6 +300,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
   onSelectFile,
   onInsertPathToAgent,
   onNotify,
+  resolveMedia,
 }) => {
   const [files, setFiles] = useState<string[]>([]);
   const [truncatedList, setTruncatedList] = useState(false);
@@ -359,9 +372,16 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     }
   }, [compact, selectedFilePath]);
 
+  const selectedMediaKind = useMemo(
+    () => (selectedFilePath ? detectMediaKind(selectedFilePath) : null),
+    [selectedFilePath]
+  );
+
   useEffect(() => {
-    if (!selectedFilePath || session.ssh_host) {
+    if (!selectedFilePath || session.ssh_host || selectedMediaKind !== null) {
       setFileData(null);
+      setFileError(null);
+      setLoadingFile(false);
       return;
     }
     let cancelled = false;
@@ -383,7 +403,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     return () => {
       cancelled = true;
     };
-  }, [session.id, session.ssh_host, selectedFilePath]);
+  }, [session.id, session.ssh_host, selectedFilePath, selectedMediaKind]);
 
   const filteredFiles = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -450,6 +470,27 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
       }
     }
   }, [selectedFilePath, session.project_path, onNotify]);
+
+  const handleOpenMediaExternally = useCallback(
+    (path: string) => {
+      const full = joinWorkspacePath(session.project_path, path);
+      void gatoIpc.openExternal(full, "finder").catch((err) => {
+        onNotify(
+          `Could not open media externally: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          session.tool
+        );
+      });
+    },
+    [session.project_path, session.tool, onNotify]
+  );
+
+  const handleMediaNotify = useCallback(
+    (message: string, tone?: "info" | "success" | "error") => {
+      onNotify(message, tone, session.tool);
+    },
+    [onNotify, session.tool]
+  );
 
   if (session.ssh_host) {
     return (
@@ -653,7 +694,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
           </div>
         )}
 
-        {/* Code Preview Surface */}
+        {/* Code / Rich Media Preview Surface */}
         <div className="flex-1 min-w-0 overflow-auto">
           {!selectedFilePath ? (
             <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-2">
@@ -666,6 +707,21 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
                 line number to insert <span className="font-mono">@path:line</span> into your
                 agent.
               </p>
+            </div>
+          ) : selectedMediaKind !== null ? (
+            <div
+              data-testid="file-preview-media"
+              className="mx-auto max-w-4xl p-4 sm:p-6"
+            >
+              <InlineMediaCard
+                src={selectedFilePath}
+                kind={selectedMediaKind}
+                sessionRoot={session.project_path}
+                artifactDir={session.artifact_dir || undefined}
+                onOpenFile={handleOpenMediaExternally}
+                onNotify={handleMediaNotify}
+                resolveMedia={resolveMedia}
+              />
             </div>
           ) : loadingFile ? (
             <div className="p-6 flex items-center gap-2 text-xs" style={{ color: "var(--gato-dimmed)" }}>

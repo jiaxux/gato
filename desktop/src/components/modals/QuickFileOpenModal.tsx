@@ -202,17 +202,26 @@ function QuickFileOpenModalInner({
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     event.stopPropagation();
+    const ctrlOnly =
+      event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+    const lowerKey = event.key.toLowerCase();
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
       return;
     }
-    if (event.key === "ArrowDown") {
+    if (
+      event.key === "ArrowDown" ||
+      (ctrlOnly && (lowerKey === "j" || lowerKey === "n"))
+    ) {
       event.preventDefault();
       if (results.length > 0) setActiveIndex((i) => (i + 1) % results.length);
       return;
     }
-    if (event.key === "ArrowUp") {
+    if (
+      event.key === "ArrowUp" ||
+      (ctrlOnly && (lowerKey === "k" || lowerKey === "p"))
+    ) {
       event.preventDefault();
       if (results.length > 0) {
         setActiveIndex((i) => (i - 1 + results.length) % results.length);

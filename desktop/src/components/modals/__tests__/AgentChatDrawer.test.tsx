@@ -14,6 +14,7 @@ import {
   MAX_RETAINED_MESSAGES,
   buildThreadIndex,
   mergeMessages,
+  resolveChatFilePath,
   tokenizeMessageBody,
 } from "../AgentChatDrawer";
 import {
@@ -21,7 +22,9 @@ import {
   type ChatChangedEvent,
   type ChatMessage,
   type ChatPeerSummary,
+  type GatoSession,
 } from "../../../lib/ipc";
+import { clearMediaResolveCache } from "../../../lib/mediaUrl";
 
 const PEERS: ChatPeerSummary[] = [
   {
@@ -194,6 +197,7 @@ describe("AgentChatDrawer component", () => {
 
   afterEach(() => {
     cleanup();
+    clearMediaResolveCache();
   });
 
   it("renders pure React token spans, highlights active thread on hover/click, and pins on #ref click", async () => {
@@ -450,5 +454,236 @@ describe("AgentChatDrawer component", () => {
     // Wrong-peer message #99 must be discarded, while #20 remains visible
     expect(queryByTestId("chat-message-99")).toBeNull();
     expect(getByTestId("chat-message-20")).toBeTruthy();
+  });
+
+  it("renders GFM tables and inline image, PDF, and video cards inside chat messages and opens file chips externally", async () => {
+    const openExternalSpy = vi
+      .spyOn(gatoIpc, "openExternal")
+      .mockResolvedValue(undefined);
+
+    const richMessages: ChatMessage[] = [
+      {
+        seq: 10,
+        ts: "2026-11-29T10:10:00Z",
+        from_id: "peer-backend",
+        from_title: "backend",
+        from_tool: "claude",
+        to_id: "peer-frontend",
+        to_group: null,
+        to_title: "frontend",
+        reply_to: null,
+        kind: "message",
+        body: [
+          "Benchmark summary (see src/bench.rs:18):",
+          "",
+          "| Stage | Latency | Status |",
+          "| :--- | ---: | :---: |",
+          "| Parse | 4.2ms | **OK** |",
+          "| Render | 6.1ms | **OK** |",
+          "",
+          "![Flamegraph](/tmp/flame.png)",
+          "",
+          "./report.pdf",
+          "",
+          "/tmp/demo.mp4",
+        ].join("\n"),
+        delivered: true,
+      },
+    ];
+
+    vi.spyOn(gatoIpc, "listChatMessages").mockResolvedValue({
+      profile: "main",
+      messages: richMessages,
+      latest_seq: 10,
+    });
+
+    const { container, getByRole, getByTestId } = render(
+      <AgentChatDrawer
+        open={true}
+        profile="main"
+        sessions={[]}
+        activeSessionId={null}
+        chatVersion={0}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-10")).toBeTruthy();
+    });
+
+    // GFM table rendered with sticky header, alignments, and Copy MD/CSV toolbar
+    const tableCard = container.querySelector('[data-rich-table="true"]');
+    expect(tableCard).toBeTruthy();
+    expect(container.querySelectorAll("th")).toHaveLength(3);
+    expect(getByRole("button", { name: "Copy table as Markdown" })).toBeTruthy();
+    expect(getByRole("button", { name: "Copy table as CSV" })).toBeTruthy();
+
+    // Inline image, PDF iframe, and HTML5 video rendered with gato-media:// URLs
+    await waitFor(() => {
+      expect(container.querySelector('[data-media-card="image"] img')).toBeTruthy();
+      expect(container.querySelector('[data-media-card="pdf"] iframe')).toBeTruthy();
+      expect(container.querySelector('[data-media-card="video"] video')).toBeTruthy();
+    });
+
+    expect(
+      container
+        .querySelector('[data-media-card="image"] img')
+        ?.getAttribute("src"),
+    ).toContain("gato-media://localhost/file?path=%2Ftmp%2Fflame.png");
+    expect(
+      container
+        .querySelector('[data-media-card="pdf"] iframe')
+        ?.getAttribute("src"),
+    ).toContain("gato-media://localhost/file?path=.%2Freport.pdf");
+    expect(
+      container
+        .querySelector('[data-media-card="video"] video')
+        ?.getAttribute("src"),
+    ).toContain("gato-media://localhost/file?path=%2Ftmp%2Fdemo.mp4");
+
+    // Clicking workspace file chip opens resolved path against sender peer root
+    const pathChip = container.querySelector(
+      'button[data-chat-token="path"]',
+    ) as HTMLButtonElement;
+    expect(pathChip?.textContent).toBe("src/bench.rs:18");
+    fireEvent.click(pathChip);
+    expect(openExternalSpy).toHaveBeenCalledWith(
+      "/repo/backend/src/bench.rs",
+      "finder",
+    );
+    expect(resolveChatFilePath("src/a.ts:12:4", "/repo/app")).toBe(
+      "/repo/app/src/a.ts",
+    );
+  });
+
+  it("toggles wide drawer mode, scrolls on #seq jump, and renders avatar fallback badges", async () => {
+    const scrollSpy = vi.fn();
+
+    const { container, getByRole, getByTestId } = render(
+      <AgentChatDrawer
+        open={true}
+        profile="main"
+        sessions={[]}
+        activeSessionId={null}
+        chatVersion={0}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-1")).toBeTruthy();
+      expect(getByTestId("chat-message-3")).toBeTruthy();
+    });
+
+    // AI brand avatar for claude (#1) and initial fallback badge ("U") for human (#3)
+    expect(getByTestId("chat-avatar-1").querySelector("img")).toBeTruthy();
+    expect(getByTestId("chat-avatar-3").textContent).toBe("U");
+
+    // Wide drawer toggle (660px <-> 980px)
+    const drawer = getByTestId("agent-chat-drawer");
+    expect(drawer.getAttribute("data-drawer-wide")).toBe("false");
+    fireEvent.click(getByRole("button", { name: "Expand drawer width" }));
+    expect(drawer.getAttribute("data-drawer-wide")).toBe("true");
+    expect(drawer.className).toContain("w-[min(94vw,980px)]");
+    fireEvent.click(getByRole("button", { name: "Compact drawer width" }));
+    expect(drawer.getAttribute("data-drawer-wide")).toBe("false");
+    expect(drawer.className).toContain("w-[min(92vw,660px)]");
+
+    // Clicking #1 jump button invokes scrollIntoView on target card #1
+    const card1 = getByTestId("chat-message-1");
+    card1.scrollIntoView = scrollSpy;
+    const refBtn = container.querySelector(
+      '[data-chat-token="ref"][data-chat-ref="1"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(refBtn);
+    expect(scrollSpy).toHaveBeenCalledWith({
+      behavior: "smooth",
+      block: "center",
+    });
+  });
+
+  it("supports Enter to send, Shift+Enter for newline, and workspace file/media attachment picker", async () => {
+    const activeSession = {
+      id: "peer-backend",
+      title: "backend",
+      project_path: "/repo/backend",
+      artifact_dir: "/repo/artifacts",
+      tool: "claude",
+      status: "Running",
+    } as GatoSession;
+
+    const listFilesSpy = vi.spyOn(gatoIpc, "listSessionFiles").mockResolvedValue({
+      files: ["src/main.rs", "docs/report.pdf", "assets/chart.png"],
+      truncated: false,
+    });
+    const sendSpy = vi.spyOn(gatoIpc, "sendChatMessage").mockResolvedValue({
+      profile: "main",
+      message: {
+        seq: 6,
+        ts: "2026-11-29T10:05:00Z",
+        from_id: "human",
+        from_title: "user",
+        from_tool: "desktop",
+        to_id: "peer-backend",
+        to_group: null,
+        to_title: "backend",
+        reply_to: null,
+        kind: "message",
+        body: "Please check docs/report.pdf",
+        delivered: true,
+      },
+      delivery: { delivered: true, woke_waiter: false, note: null },
+      recipients: null,
+    });
+
+    const { getByLabelText, getByRole, getByTestId } = render(
+      <AgentChatDrawer
+        open={true}
+        profile="main"
+        sessions={[activeSession]}
+        activeSessionId="peer-backend"
+        chatVersion={0}
+        onClose={vi.fn()}
+        onSelectSession={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-1")).toBeTruthy();
+    });
+
+    const textarea = getByLabelText("Chat message") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Please check" } });
+
+    // Shift+Enter does NOT send
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Open Attach file/media popover -> lists workspace files and inserts selected path
+    fireEvent.click(getByRole("button", { name: "Attach file or media path" }));
+    await waitFor(() => {
+      expect(listFilesSpy).toHaveBeenCalledWith("peer-backend");
+      expect(getByTestId("agent-chat-attach-popover")).toBeTruthy();
+    });
+
+    fireEvent.click(getByRole("button", { name: /docs\/report\.pdf/i }));
+    expect(textarea.value).toBe("Please check docs/report.pdf");
+
+    // Plain Enter sends the message
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: "peer-backend",
+          body: "Please check docs/report.pdf",
+        }),
+      );
+    });
   });
 });

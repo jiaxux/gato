@@ -5,11 +5,18 @@
 //! filesystem watcher, and cleanly detaches attach clients (without touching
 //! `gato __muxd` / `tmux` sessions) while reaping owned direct PTYs on exit.
 
+pub mod antigravity_swarm;
 pub mod bridge;
 pub mod config_reader;
+pub mod env_path;
+pub mod fonts;
+pub mod media_protocol;
 pub mod models;
 pub mod mux_native;
+pub mod notif_icons;
 pub mod pty_pool;
+pub mod session_snapshots;
+pub mod transcript_reader;
 pub mod watcher;
 pub mod workspace_ops;
 
@@ -20,13 +27,14 @@ use tauri::{Manager, RunEvent, State};
 
 use crate::bridge::{GatoBridge, SharedBridge};
 use crate::models::{
-    AgentInfo, AppBootstrapInfo, ChatMessagesResponse, ChatPeersResponse, CreateSessionPayload,
-    DeleteSessionOptions, DiffFileContent, DiffFilesResponse, GatoSession, InstructChatPayload,
-    InstructChatResponse, ProfileInfo, PtyAttachResult, PtyEvent, PtyPaneKind, SendChatPayload,
-    SendChatResponse, SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse,
-    SessionsEnvelope, SshHostEntry, ThemePalette, ThemeSummary,
+    AcpPromptImage, AgentInfo, AppBootstrapInfo, ChatMessagesResponse, ChatPeersResponse,
+    CreateSessionPayload, DeleteSessionOptions, DiffFileContent, DiffFilesResponse, GatoSession,
+    InstructChatPayload, InstructChatResponse, LocalMediaInfo, ProfileInfo, PtyAttachResult,
+    PtyEvent, PtyPaneKind, SendChatPayload, SendChatResponse, SessionChatTimeline,
+    SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse, SessionsEnvelope,
+    SshHostEntry, ThemePalette, ThemeSummary,
 };
-use crate::pty_pool::{AttachRequest, PtyPool, SharedPtyPool};
+use crate::pty_pool::{AttachMode, AttachRequest, PtyPool, SharedPtyPool};
 use crate::workspace_ops::{GitQuickStatus, ProjectAction};
 
 pub struct DesktopState {
@@ -44,33 +52,55 @@ async fn bootstrap(state: State<'_, DesktopState>) -> Result<AppBootstrapInfo, S
     let app_dir = state.bridge.app_dir().to_path_buf();
     let pool = Arc::clone(&state.pty_pool);
 
-    // Run all local TOML/theme/binary/mux-socket probes off the Tokio worker
-    // thread in a single pass (parses `config.toml` + `state.toml` once!).
+    // Run all local disk/theme/binary/mux-metadata/session-hydration probes off the
+    // Tokio worker thread in ONE single pass (< 3 ms total!) — NEVER blocking first
+    // frame on `gato serve` HTTP discovery or daemon spawning!
     let local_dir = app_dir.clone();
-    let local_handle = tokio::task::spawn_blocking(move || {
-        let cfg = config_reader::load_config_snapshot(&local_dir);
-        let active_theme = config_reader::load_active_theme_from_snapshot(&local_dir, &cfg);
-        let available_themes = config_reader::list_available_themes(&local_dir);
-        let gato_binary = GatoBridge::find_gato_binary().map(|p| p.to_string_lossy().into_owned());
-        let mux_status = pool.mux_status_snapshot(&cfg);
-        (cfg, active_theme, available_themes, gato_binary, mux_status)
-    });
+    let (cfg, active_theme, available_themes, gato_binary, mux_status, disk_env, initial_profiles) =
+        tokio::task::spawn_blocking(move || {
+            let cfg = config_reader::load_config_snapshot(&local_dir);
+            let active_theme = config_reader::load_active_theme_from_snapshot(&local_dir, &cfg);
+            let available_themes = config_reader::list_available_themes(&local_dir);
+            let gato_binary =
+                GatoBridge::find_gato_binary().map(|p| p.to_string_lossy().into_owned());
+            // Single-round-trip `Metadata(all)` (~0.14 ms) simultaneously primes PtyPool's
+            // 500ms attach cache, determines muxd liveness, and overlays live status on disk sessions.
+            let mux_panes = pool.list_native_panes_cached(true);
+            let mux_status =
+                pool.mux_status_snapshot_with_known_running(&cfg, Some(mux_panes.is_some()));
+            let disk_env =
+                bridge::read_sessions_from_disk_with_live_overlay(&local_dir, mux_panes.as_deref());
+            let initial_profiles = bridge::read_local_profiles(&local_dir, &cfg);
+            (
+                cfg,
+                active_theme,
+                available_themes,
+                gato_binary,
+                mux_status,
+                disk_env,
+                initial_profiles,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let daemon_res = state.bridge.ensure_daemon().await;
-    let (cfg, active_theme, available_themes, gato_binary, mux_status) =
-        local_handle.await.map_err(|e| e.to_string())?;
-
-    let (daemon_url, daemon_running, daemon_error) = match daemon_res {
-        Ok(ep) => (Some(ep.base_url), true, None),
-        Err(e) => (None, false, Some(e.to_string())),
-    };
+    // Check whether background daemon pre-warming already connected (0 ms read).
+    // If not yet ready, trigger background `ensure_daemon()` without blocking bootstrap!
+    let cached_url = state.bridge.cached_daemon_url().await;
+    let daemon_running = cached_url.is_some();
+    if !daemon_running {
+        let bg_bridge = Arc::clone(&state.bridge);
+        tokio::spawn(async move {
+            let _ = bg_bridge.ensure_daemon().await;
+        });
+    }
 
     Ok(AppBootstrapInfo {
         app_dir: app_dir.to_string_lossy().into_owned(),
         platform: std::env::consts::OS.to_string(),
-        daemon_url,
+        daemon_url: cached_url,
         daemon_running,
-        daemon_error,
+        daemon_error: None,
         gato_binary,
         default_profile: cfg.default_profile.clone(),
         tmux_socket: mux_status.tmux_socket,
@@ -86,6 +116,9 @@ async fn bootstrap(state: State<'_, DesktopState>) -> Result<AppBootstrapInfo, S
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        initial_sessions: disk_env.sessions,
+        initial_workspace_ordering: disk_env.workspace_ordering,
+        initial_profiles,
     })
 }
 
@@ -143,7 +176,16 @@ async fn list_sessions(
         Ok(env) => Ok(env),
         Err(err) => {
             tracing::warn!(error = %err, "Daemon list_sessions failed; falling back to disk read");
-            let fallback = state.bridge.fallback_read_sessions_from_disk_async().await;
+            let pool = Arc::clone(&state.pty_pool);
+            let mux_panes =
+                tokio::task::spawn_blocking(move || pool.list_native_panes_cached(false))
+                    .await
+                    .ok()
+                    .flatten();
+            let fallback = state
+                .bridge
+                .fallback_read_sessions_from_disk_async(mux_panes)
+                .await;
             if !fallback.sessions.is_empty() {
                 Ok(fallback)
             } else {
@@ -176,6 +218,15 @@ async fn start_session(state: State<'_, DesktopState>, id: String) -> Result<Gat
 
 #[tauri::command]
 async fn stop_session(state: State<'_, DesktopState>, id: String) -> Result<GatoSession, String> {
+    // Capture the live terminal screen/scrollback BEFORE stopping so clicking the
+    // stopped session immediately recalls where the dialogue left off.
+    let pool_for_snap = Arc::clone(&state.pty_pool);
+    let sid_for_snap = id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        pool_for_snap.capture_and_save_live_snapshot(&sid_for_snap, PtyPaneKind::Agent);
+    })
+    .await;
+
     state
         .pty_pool
         .terminate_direct_for_session(&id, &[PtyPaneKind::Agent]);
@@ -218,15 +269,17 @@ async fn delete_session(
     id: String,
     options: Option<DeleteSessionOptions>,
 ) -> Result<serde_json::Value, String> {
-    state.pty_pool.terminate_direct_for_session(
-        &id,
-        &[
-            PtyPaneKind::Agent,
-            PtyPaneKind::Terminal,
-            PtyPaneKind::ContainerTerminal,
-            PtyPaneKind::Lazygit,
-        ],
-    );
+    state
+        .pty_pool
+        .terminate_direct_for_session_discard_snapshots(
+            &id,
+            &[
+                PtyPaneKind::Agent,
+                PtyPaneKind::Terminal,
+                PtyPaneKind::ContainerTerminal,
+                PtyPaneKind::Lazygit,
+            ],
+        );
     state
         .bridge
         .delete_session(&id, &options.unwrap_or_default())
@@ -242,19 +295,25 @@ async fn trash_session(
 ) -> Result<GatoSession, String> {
     let kill = kill_pane.unwrap_or(true);
     if kill {
-        state.pty_pool.terminate_direct_for_session(
-            &id,
-            &[
-                PtyPaneKind::Agent,
-                PtyPaneKind::Terminal,
-                PtyPaneKind::ContainerTerminal,
-                PtyPaneKind::Lazygit,
-            ],
-        );
+        state
+            .pty_pool
+            .terminate_direct_for_session_discard_snapshots(
+                &id,
+                &[
+                    PtyPaneKind::Agent,
+                    PtyPaneKind::Terminal,
+                    PtyPaneKind::ContainerTerminal,
+                    PtyPaneKind::Lazygit,
+                ],
+            );
     } else {
         state
             .pty_pool
             .detach(&pty_pool::make_pty_key(&id, PtyPaneKind::Agent));
+        session_snapshots::delete_snapshots_for_session_async(
+            state.bridge.app_dir().to_path_buf(),
+            id.clone(),
+        );
     }
     state
         .bridge
@@ -457,11 +516,17 @@ async fn detect_project_actions(project_path: String) -> Result<Vec<ProjectActio
 }
 
 #[tauri::command]
-async fn send_native_notification(title: String, body: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || workspace_ops::send_native_notification(&title, &body))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+async fn send_native_notification(
+    title: String,
+    body: String,
+    tool: Option<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        workspace_ops::send_native_notification(&title, &body, tool.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -657,8 +722,93 @@ async fn instruct_chat_agent(
 }
 
 // ============================================================================
+// Local Media Resolution & Session Chat Timeline / ACP Commands
+// ============================================================================
+
+#[tauri::command]
+async fn resolve_local_media(
+    path: String,
+    root: Option<String>,
+    artifact_dir: Option<String>,
+) -> Result<LocalMediaInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        media_protocol::resolve_local_media(&path, root.as_deref(), artifact_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_session_chat_timeline(
+    state: State<'_, DesktopState>,
+    id: String,
+    since_fingerprint: Option<String>,
+    limit: Option<usize>,
+) -> Result<SessionChatTimeline, String> {
+    Ok(transcript_reader::load_session_chat_timeline(
+        &state.bridge,
+        &id,
+        since_fingerprint.as_deref(),
+        limit,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn send_acp_prompt(
+    state: State<'_, DesktopState>,
+    id: String,
+    prompt: String,
+    images: Option<Vec<AcpPromptImage>>,
+) -> Result<serde_json::Value, String> {
+    state
+        .bridge
+        .send_acp_prompt(&id, &prompt, images.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_acp_turn(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .bridge
+        .cancel_acp_turn(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn switch_session_view(
+    state: State<'_, DesktopState>,
+    id: String,
+    view: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .bridge
+        .switch_session_view(&id, &view)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ============================================================================
 // Zero-Lag 3-Backend Native PTY Commands (`NativeMux` / `Tmux` / `DirectPty`)
 // ============================================================================
+
+async fn ensure_pane_via_daemon(
+    bridge: &GatoBridge,
+    session_id: &str,
+    kind: PtyPaneKind,
+) -> Option<anyhow::Result<serde_json::Value>> {
+    match kind {
+        PtyPaneKind::Terminal => Some(bridge.open_terminal(session_id, 0).await),
+        PtyPaneKind::ContainerTerminal => Some(bridge.open_container_terminal(session_id, 0).await),
+        PtyPaneKind::Agent => Some(bridge.ensure_session(session_id).await),
+        PtyPaneKind::Lazygit => None,
+    }
+}
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -681,48 +831,23 @@ async fn pty_attach(
     let key = pty_pool::make_pty_key(&session_id, kind);
     let rt_handle = tokio::runtime::Handle::current();
 
-    // Fast path: if already warm & alive in the pool, skip HTTP `ensure_session` /
-    // `open_terminal` completely (zero HTTP round-trips on warm re-attach!).
     let already_warm = state.pty_pool.is_warm_alive(&key);
-    let direct_mode = if already_warm {
-        false
-    } else {
-        let pool_for_pref = Arc::clone(&state.pty_pool);
-        tokio::task::spawn_blocking(move || pool_for_pref.prefers_direct_mode())
-            .await
-            .unwrap_or(false)
-    };
 
-    if !already_warm && !direct_mode {
-        match kind {
-            PtyPaneKind::Terminal => {
-                let _ = state.bridge.open_terminal(&session_id, 0).await;
-            }
-            PtyPaneKind::ContainerTerminal => {
-                let _ = state.bridge.open_container_terminal(&session_id, 0).await;
-            }
-            PtyPaneKind::Agent => {
-                let _ = state.bridge.ensure_session(&session_id).await;
-            }
-            PtyPaneKind::Lazygit => {}
-        }
-    }
+    // Avoid spawning a blocking task just to construct `AttachRequest` when the
+    // frontend already supplied `tool` (the 99% common case) or the slot is warm.
+    let req = if !already_warm && kind == PtyPaneKind::Agent && tool.is_none() {
+        let bridge_for_req = Arc::clone(&state.bridge);
+        let sid_for_req = session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut resolved_tool = tool;
+            let mut resolved_yolo = yolo_mode.unwrap_or(false);
+            let mut resolved_ssh_host = ssh_host;
+            let mut resolved_ssh_remote_tmux = ssh_remote_tmux.unwrap_or(false);
+            let mut resolved_profile = profile;
+            let mut resolved_title = title.unwrap_or_default();
+            let mut resolved_workdir = working_dir.unwrap_or_default();
 
-    let pool = Arc::clone(&state.pty_pool);
-    let bridge = Arc::clone(&state.bridge);
-
-    tokio::task::spawn_blocking(move || {
-        // Fill missing tool/ssh metadata from disk only if needed for DirectPty fallback.
-        let mut resolved_tool = tool;
-        let mut resolved_yolo = yolo_mode.unwrap_or(false);
-        let mut resolved_ssh_host = ssh_host;
-        let mut resolved_ssh_remote_tmux = ssh_remote_tmux.unwrap_or(false);
-        let mut resolved_profile = profile;
-        let mut resolved_title = title.unwrap_or_default();
-        let mut resolved_workdir = working_dir.unwrap_or_default();
-
-        if !already_warm && kind == PtyPaneKind::Agent && resolved_tool.is_none() {
-            if let Some(disk) = bridge.lookup_session_from_disk(&session_id) {
+            if let Some(disk) = bridge_for_req.lookup_session_from_disk(&sid_for_req) {
                 if !disk.tool.is_empty() {
                     resolved_tool = Some(disk.tool);
                 }
@@ -745,26 +870,107 @@ async fn pty_attach(
                     resolved_workdir = disk.project_path;
                 }
             }
-        }
 
-        let req = AttachRequest {
-            session_id,
-            title: resolved_title,
-            working_dir: resolved_workdir,
+            AttachRequest {
+                session_id: sid_for_req,
+                title: resolved_title,
+                working_dir: resolved_workdir,
+                pane_kind: kind,
+                cols,
+                rows,
+                tool: resolved_tool,
+                yolo_mode: resolved_yolo,
+                ssh_host: resolved_ssh_host,
+                ssh_remote_tmux: resolved_ssh_remote_tmux,
+                profile: resolved_profile,
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        AttachRequest {
+            session_id: session_id.clone(),
+            title: title.unwrap_or_default(),
+            working_dir: working_dir.unwrap_or_default(),
             pane_kind: kind,
             cols,
             rows,
-            tool: resolved_tool,
-            yolo_mode: resolved_yolo,
-            ssh_host: resolved_ssh_host,
-            ssh_remote_tmux: resolved_ssh_remote_tmux,
-            profile: resolved_profile,
-        };
-        pool.attach(req, on_event, Some(rt_handle))
+            tool,
+            yolo_mode: yolo_mode.unwrap_or(false),
+            ssh_host,
+            ssh_remote_tmux: ssh_remote_tmux.unwrap_or(false),
+            profile,
+        }
+    };
+
+    // Single-pass live fast path: attach directly to warm pool OR any already-live
+    // `gato __muxd` / `tmux` pane using cached single-round-trip `Metadata(all)`
+    // (~0.2 ms total, ZERO `has_live_pane` pre-probe and ZERO HTTP `ensure_session`!).
+    let pool = Arc::clone(&state.pty_pool);
+    let req_fast = req.clone();
+    let on_event_fast = on_event.clone();
+    let rt_fast = rt_handle.clone();
+    let fast_res = tokio::task::spawn_blocking(move || {
+        pool.attach_with_mode(req_fast, on_event_fast, Some(rt_fast), AttachMode::LiveOnly)
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+
+    let mut ensure_err: Option<String> = None;
+    let final_res = match fast_res {
+        Ok(res) => Ok(res),
+        Err(first_err) if first_err.to_string().contains("No live ") => {
+            // No live pane exists yet (e.g. Stopped/dead session or unstarted aux shell):
+            // ask `gato serve` to start/revive it, then perform a fresh Full attach.
+            let mut ensured_ok = false;
+            if let Some(res) = ensure_pane_via_daemon(&state.bridge, &session_id, kind).await {
+                match res {
+                    Ok(_) => ensured_ok = true,
+                    Err(e) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            pane_kind = kind.as_str(),
+                            error = %e,
+                            "Daemon ensure/open before PTY attach failed; attempting full fallback attach"
+                        );
+                        ensure_err = Some(e.to_string());
+                    }
+                }
+            }
+
+            let pool_full = Arc::clone(&state.pty_pool);
+            tokio::task::spawn_blocking(move || {
+                match pool_full.attach_with_mode(
+                    req.clone(),
+                    on_event.clone(),
+                    Some(rt_handle.clone()),
+                    AttachMode::Full,
+                ) {
+                    Ok(res) => Ok(res),
+                    Err(err) if ensured_ok && err.to_string().contains("No live ") => {
+                        // Newly ensured muxd/tmux panes can take a brief moment to register.
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        pool_full.attach_with_mode(req, on_event, Some(rt_handle), AttachMode::Full)
+                    }
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        Err(err) => Err(err),
+    };
+
+    match final_res {
+        Ok(res) => Ok(res),
+        Err(attach_err) => {
+            if let Some(daemon_err) = ensure_err {
+                Err(format!("{attach_err} (daemon ensure failed: {daemon_err})"))
+            } else {
+                Err(attach_err.to_string())
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -802,6 +1008,48 @@ async fn pty_detach(state: State<'_, DesktopState>, key: String) -> Result<(), S
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn pty_get_snapshot(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    pane_kind: Option<PtyPaneKind>,
+) -> Result<Option<session_snapshots::TerminalSnapshot>, String> {
+    let pool = Arc::clone(&state.pty_pool);
+    let kind = pane_kind.unwrap_or(PtyPaneKind::Agent);
+    tokio::task::spawn_blocking(move || pool.load_snapshot(&session_id, kind))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Native OS Font Discovery & WKWebView FontFace Bridge
+// ============================================================================
+
+#[tauri::command]
+async fn list_installed_fonts(
+    force_refresh: Option<bool>,
+) -> Result<Vec<fonts::InstalledFontFamily>, String> {
+    let refresh = force_refresh.unwrap_or(false);
+    tokio::task::spawn_blocking(move || fonts::list_installed_fonts(refresh))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn load_font_family_faces(family: String) -> Result<Vec<fonts::FontFaceDescriptor>, String> {
+    tokio::task::spawn_blocking(move || fonts::get_font_family_faces(&family))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn load_font_face_bytes(id: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tokio::task::spawn_blocking(move || fonts::read_font_face_bytes(&id))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 // ============================================================================
 // Window Chrome & App Entrypoint
 // ============================================================================
@@ -833,6 +1081,11 @@ fn apply_platform_window_effects(_window: &tauri::WebviewWindow) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Enrich GUI bundle `PATH` (macOS LaunchServices / Linux desktop launchers
+    // strip Homebrew & `~/.local/bin`) BEFORE initializing logging, OnceLocks,
+    // daemon bridge, or worker threads.
+    env_path::enrich_process_path_once();
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -847,6 +1100,7 @@ pub fn run() {
     });
 
     let bridge = Arc::new(GatoBridge::new(app_dir.clone()));
+    let bridge_for_warmup = Arc::clone(&bridge);
     let pty_pool = Arc::new(PtyPool::new(app_dir.clone()));
     let pty_pool_for_watcher = Arc::clone(&pty_pool);
     let pty_pool_for_exit = Arc::clone(&pty_pool);
@@ -859,10 +1113,16 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(state)
+        .register_uri_scheme_protocol("gato-media", media_protocol::handle_request)
         .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 apply_platform_window_effects(&window);
             }
+            // Pre-warm `gato serve` discovery/adoption in parallel while WKWebView is
+            // still loading HTML/JS so the daemon is already warm by first live sync!
+            tauri::async_runtime::spawn(async move {
+                let _ = bridge_for_warmup.ensure_daemon().await;
+            });
             let guard =
                 watcher::start_watcher(app.handle().clone(), app_dir.clone(), pty_pool_for_watcher);
             if let Ok(mut slot) = app.state::<DesktopState>()._watcher.lock() {
@@ -913,18 +1173,33 @@ pub fn run() {
             list_chat_messages,
             send_chat_message,
             instruct_chat_agent,
+            resolve_local_media,
+            get_session_chat_timeline,
+            send_acp_prompt,
+            cancel_acp_turn,
+            switch_session_view,
             pty_attach,
             pty_write,
             pty_resize,
             pty_detach,
+            pty_get_snapshot,
+            list_installed_fonts,
+            load_font_family_faces,
+            load_font_face_bytes,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Gato Desktop");
 
-    app.run(move |_app_handle, event| {
-        if let RunEvent::Exit = event {
-            tracing::info!("Detaching all warm PTY clients before exit");
+    app.run(move |_app_handle, event| match event {
+        RunEvent::ExitRequested { .. } => {
+            tracing::debug!("Flushing terminal snapshots before exit request");
+            pty_pool_for_exit.flush_all_snapshots_on_exit();
+        }
+        RunEvent::Exit => {
+            tracing::info!("Flushing snapshots and detaching all warm PTY clients before exit");
+            pty_pool_for_exit.flush_all_snapshots_on_exit();
             pty_pool_for_exit.detach_all();
         }
+        _ => {}
     });
 }

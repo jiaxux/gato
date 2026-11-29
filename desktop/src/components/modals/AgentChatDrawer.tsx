@@ -6,14 +6,21 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 import {
   ChevronDown,
   ExternalLink,
+  FileCode2,
+  FileText,
+  Film,
+  Image as ImageIcon,
+  Maximize2,
   MessageSquare,
+  Minimize2,
+  Paperclip,
   RefreshCw,
   Reply,
+  Search,
   Send,
   Sparkles,
   X,
@@ -24,7 +31,9 @@ import {
   type ChatMessage,
   type ChatPeerSummary,
 } from "../../lib/ipc";
+import { detectMediaKind, stripFileScheme } from "../../lib/mediaUrl";
 import { getToolIconPath, type AgentChatDrawerProps } from "../../lib/uiTypes";
+import { RichMessageContent } from "../RichMessageContent";
 
 export const MAX_RETAINED_MESSAGES = 250;
 const MESSAGE_LIMIT = 80;
@@ -264,83 +273,68 @@ export function tokenizeMessageBody(body: string): ChatBodyToken[] {
   return tokens;
 }
 
+/**
+ * Resolve a workspace-relative or `:line(:col)`-suffixed chat path into an
+ * openable local path (or pass through `http(s)://` URLs untouched).
+ */
+export function resolveChatFilePath(
+  rawPath: string,
+  sessionRoot?: string,
+): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+
+  const stripped = stripFileScheme(trimmed).replace(/:\d+(?::\d+)?$/, "");
+  if (
+    stripped.startsWith("/") ||
+    stripped.startsWith("~/") ||
+    /^[A-Za-z]:[\\/]/.test(stripped)
+  ) {
+    return stripped;
+  }
+
+  if (sessionRoot && sessionRoot.trim().length > 0) {
+    const cleanRoot = sessionRoot.trim().replace(/[\\/]+$/, "");
+    const cleanRel = stripped.replace(/^\.\//, "");
+    return `${cleanRoot}/${cleanRel}`;
+  }
+
+  return stripped;
+}
+
+function senderInitial(title: string, tool: string, fromId: string): string {
+  if (fromId === "human") return "U";
+  const candidate = (title || tool || "A").trim();
+  return candidate.length > 0 ? candidate[0]!.toUpperCase() : "A";
+}
+
 export const ChatMessageBody = memo(function ChatMessageBody({
   body,
+  sessionRoot,
+  artifactDir,
   onJumpToMessage,
+  onOpenFile,
+  onNotify,
 }: {
   body: string;
+  sessionRoot?: string;
+  artifactDir?: string;
   onJumpToMessage: (seq: number) => void;
+  onOpenFile?: (path: string) => void;
+  onNotify?: (message: string, tone?: "info" | "success" | "error") => void;
 }) {
-  const tokens = useMemo(() => tokenizeMessageBody(body), [body]);
-  const nodes: ReactNode[] = tokens.map((tok, index) => {
-    switch (tok.kind) {
-      case "text":
-        return tok.value;
-      case "code":
-        return (
-          <code
-            key={index}
-            data-chat-token="code"
-            className="rounded-md border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.75)] px-1.5 py-0.5 font-mono text-[0.86em] text-[var(--gato-accent)]"
-          >
-            {tok.value}
-          </code>
-        );
-      case "command":
-        return (
-          <span
-            key={index}
-            data-chat-token="command"
-            className="inline-flex items-baseline rounded-md border border-[rgb(var(--gato-accent-rgb)/0.35)] bg-[rgb(var(--gato-accent-rgb)/0.12)] px-1.5 py-0.5 font-mono text-[0.85em] font-medium text-[var(--gato-accent)]"
-          >
-            {tok.value}
-          </span>
-        );
-      case "path":
-        return (
-          <span
-            key={index}
-            data-chat-token="path"
-            className="font-mono text-[0.88em] text-[var(--gato-fresh-idle)] underline decoration-[var(--gato-fresh-idle)]/45 underline-offset-2"
-          >
-            {tok.value}
-          </span>
-        );
-      case "mention":
-        return (
-          <span
-            key={index}
-            data-chat-token="mention"
-            className="inline-flex items-baseline rounded-md border border-[rgb(var(--gato-accent-rgb)/0.36)] bg-[rgb(var(--gato-accent-rgb)/0.14)] px-1 py-0 font-mono text-[0.88em] font-medium text-[var(--gato-branch)]"
-          >
-            {tok.value}
-          </span>
-        );
-      case "ref":
-        return (
-          <button
-            key={index}
-            type="button"
-            data-chat-token="ref"
-            data-chat-ref={tok.seq}
-            onClick={(event) => {
-              event.stopPropagation();
-              onJumpToMessage(tok.seq);
-            }}
-            title={`Jump to #${tok.seq}`}
-            aria-label={`Jump to message #${tok.seq}`}
-            className="inline-flex items-baseline rounded-md border border-[rgb(var(--gato-waiting-rgb)/0.45)] bg-[rgb(var(--gato-waiting-rgb)/0.16)] px-1 py-0 font-mono text-[0.86em] font-semibold text-[var(--gato-waiting)] transition-colors hover:bg-[rgb(var(--gato-waiting-rgb)/0.28)] cursor-pointer"
-          >
-            {tok.value}
-          </button>
-        );
-    }
-  });
-
   return (
-    <p className="mt-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--gato-text)]">
-      {nodes}
-    </p>
+    <RichMessageContent
+      content={body}
+      chatTokens
+      sessionRoot={sessionRoot}
+      artifactDir={artifactDir}
+      onJumpToMessage={onJumpToMessage}
+      onOpenFile={onOpenFile}
+      onNotify={onNotify}
+      className="mt-2"
+    />
   );
 });
 
@@ -348,6 +342,9 @@ export type ThreadCardState = "idle" | "active" | "dimmed";
 
 interface ChatMessageCardProps {
   msg: ChatMessage;
+  senderPeerTool?: string;
+  sessionRoot?: string;
+  artifactDir?: string;
   threadState: ThreadCardState;
   isFocusCard: boolean;
   isPinned: boolean;
@@ -357,12 +354,17 @@ interface ChatMessageCardProps {
   onHoverLeave: (seq: number) => void;
   onCardClick: (seq: number) => void;
   onJumpToMessage: (seq: number) => void;
+  onOpenFile: (path: string, sessionRoot?: string) => void;
+  onNotify: (message: string, tone?: "info" | "success" | "error") => void;
   onStartReply: (msg: ChatMessage) => void;
   onSelectSession: (id: string) => void;
 }
 
 export const ChatMessageCard = memo(function ChatMessageCard({
   msg,
+  senderPeerTool,
+  sessionRoot,
+  artifactDir,
   threadState,
   isFocusCard,
   isPinned,
@@ -372,18 +374,33 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   onHoverLeave,
   onCardClick,
   onJumpToMessage,
+  onOpenFile,
+  onNotify,
   onStartReply,
   onSelectSession,
 }: ChatMessageCardProps) {
   const badge = kindBadge(msg);
   const railClass = senderRailClass(msg.from_id);
   const formattedTs = useMemo(() => formatTimestamp(msg.ts), [msg.ts]);
-  const senderIcon = useMemo(() => getToolIconPath(msg.from_tool), [msg.from_tool]);
+  const senderIcon = useMemo(
+    () => getToolIconPath(msg.from_tool || senderPeerTool),
+    [msg.from_tool, senderPeerTool],
+  );
+  const initial = useMemo(
+    () => senderInitial(msg.from_title, msg.from_tool, msg.from_id),
+    [msg.from_title, msg.from_tool, msg.from_id],
+  );
   const cardRef = useCallback(
     (node: HTMLElement | null) => {
       onRegisterRef(msg.seq, node);
     },
     [onRegisterRef, msg.seq],
+  );
+  const handleOpenCardFile = useCallback(
+    (path: string) => {
+      onOpenFile(path, sessionRoot);
+    },
+    [onOpenFile, sessionRoot],
   );
   const inActiveThread = threadState === "active";
   const isDimmed = threadState === "dimmed";
@@ -397,7 +414,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       data-testid={`chat-message-${msg.seq}`}
       data-thread-state={threadState}
       data-thread-pinned={isPinned ? "true" : undefined}
-      className={`rounded-xl border border-l-2 px-3 py-2.5 transition-[opacity,border-color,background-color,box-shadow] duration-150 ${railClass} ${
+      className={`rounded-xl border border-l-2 px-3.5 py-2.5 transition-[opacity,border-color,background-color,box-shadow] duration-150 ${railClass} ${
         inActiveThread
           ? isFocusCard
             ? "border-[rgb(var(--gato-accent-rgb)/0.75)] bg-[rgb(var(--gato-surface-rgb)/0.85)] ring-1 ring-[rgb(var(--gato-accent-rgb)/0.45)] shadow-[0_0_18px_rgb(var(--gato-accent-rgb)/0.16)]"
@@ -408,38 +425,54 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       }`}
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-        <span className="font-mono text-[11px] text-[var(--gato-hint)]">
-          #{msg.seq}
-        </span>
-        {senderIcon && (
-          <img
-            src={senderIcon}
-            alt=""
-            className="h-3.5 w-3.5 shrink-0 rounded-sm object-contain"
-          />
-        )}
-        {canSelectSender ? (
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              onSelectSession(msg.from_id);
-            }}
-            title={`Switch to session ${msg.from_title}`}
-            className="max-w-[150px] truncate font-medium text-[var(--gato-text)] hover:text-[var(--gato-accent)] hover:underline cursor-pointer"
+        {senderIcon ? (
+          <span
+            data-testid={`chat-avatar-${msg.seq}`}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[rgb(var(--gato-border-rgb)/0.32)] bg-[rgb(var(--gato-bg-rgb)/0.65)]"
           >
-            {msg.from_title}
-          </button>
+            <img
+              src={senderIcon}
+              alt=""
+              className="h-3.5 w-3.5 shrink-0 rounded-sm object-contain"
+            />
+          </span>
         ) : (
           <span
-            className="max-w-[150px] truncate font-medium text-[var(--gato-text)]"
-            title={msg.from_title}
+            data-testid={`chat-avatar-${msg.seq}`}
+            aria-hidden="true"
+            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border font-mono text-[10px] font-semibold ${
+              msg.from_id === "human"
+                ? "border-[rgb(var(--gato-accent-rgb)/0.4)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
+                : "border-[rgb(var(--gato-border-rgb)/0.36)] bg-[rgb(var(--gato-bg-rgb)/0.68)] text-[var(--gato-dimmed)]"
+            }`}
           >
-            {msg.from_title}
+            {initial}
           </span>
         )}
-        <span className="font-mono text-[10px] text-[var(--gato-hint)]">
-          ({msg.from_tool})
+        <span className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-bg-rgb)/0.42)] px-2 py-0.5">
+          {canSelectSender ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                onSelectSession(msg.from_id);
+              }}
+              title={`Switch to session ${msg.from_title}`}
+              className="max-w-[160px] truncate font-medium text-[var(--gato-text)] hover:text-[var(--gato-accent)] hover:underline cursor-pointer"
+            >
+              {msg.from_title}
+            </button>
+          ) : (
+            <span
+              className="max-w-[160px] truncate font-medium text-[var(--gato-text)]"
+              title={msg.from_title}
+            >
+              {msg.from_title}
+            </span>
+          )}
+          <span className="font-mono text-[10px] text-[var(--gato-hint)]">
+            {msg.from_tool}
+          </span>
         </span>
         <span className="text-[var(--gato-hint)]" aria-hidden="true">
           →
@@ -449,6 +482,9 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           title={msg.to_title}
         >
           {msg.to_title}
+        </span>
+        <span className="font-mono text-[10.5px] text-[var(--gato-hint)]">
+          #{msg.seq}
         </span>
         {badge &&
           (msg.kind === "reply" && msg.reply_to != null ? (
@@ -498,7 +534,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           <time
             dateTime={msg.ts}
             title={msg.ts}
-            className="font-mono text-[10px] text-[var(--gato-hint)]"
+            className="font-mono text-[10px] tabular-nums text-[var(--gato-hint)]"
           >
             {formattedTs}
           </time>
@@ -516,7 +552,14 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           </button>
         </span>
       </div>
-      <ChatMessageBody body={msg.body} onJumpToMessage={onJumpToMessage} />
+      <ChatMessageBody
+        body={msg.body}
+        sessionRoot={sessionRoot}
+        artifactDir={artifactDir}
+        onJumpToMessage={onJumpToMessage}
+        onOpenFile={handleOpenCardFile}
+        onNotify={onNotify}
+      />
     </article>
   );
 });
@@ -565,6 +608,7 @@ function AgentChatDrawerInner({
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [hoveredThreadSeq, setHoveredThreadSeq] = useState<number | null>(null);
   const [pinnedThreadSeq, setPinnedThreadSeq] = useState<number | null>(null);
+  const [wideDrawer, setWideDrawer] = useState(false);
 
   const [composerTarget, setComposerTarget] = useState<string>(
     activeSessionId ?? BROADCAST_TARGET,
@@ -575,12 +619,29 @@ function AgentChatDrawerInner({
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState<ComposerFeedback | null>(null);
 
+  // Attach file / media path popover state
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [attachQuery, setAttachQuery] = useState("");
+  const [attachFiles, setAttachFiles] = useState<string[]>([]);
+  const [attachLoading, setAttachLoading] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [manualPath, setManualPath] = useState("");
+
   const dialogRef = useRef<HTMLDivElement>(null);
   const feedRef = useRef<HTMLDivElement>(null);
+  const feedContentRef = useRef<HTMLDivElement>(null);
   const messageRefs = useRef<Map<number, HTMLElement>>(new Map());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const attachSearchRef = useRef<HTMLInputElement>(null);
+  const attachPopoverRef = useRef<HTMLDivElement>(null);
+  const filesCacheRef = useRef<Map<string, string[]>>(new Map());
   const latestSeqRef = useRef(0);
   const stickToBottomRef = useRef(true);
+  const distFromBottomRef = useRef(0);
+  const programmaticScrollRef = useRef(false);
+  const programmaticClearRafRef = useRef<number | null>(null);
+  const lastUserScrollInputAtRef = useRef(0);
+  const lastFeedDimsRef = useRef({ clientWidth: 0, clientHeight: 0, scrollHeight: 0 });
   const peersFpRef = useRef("[]");
   const peersRef = useRef<ChatPeerSummary[]>([]);
   const pinnedThreadSeqRef = useRef<number | null>(null);
@@ -594,6 +655,149 @@ function AgentChatDrawerInner({
     [sessions],
   );
 
+  const sessionById = useMemo(() => {
+    const map = new Map<string, (typeof sessions)[number]>();
+    for (const s of sessions) map.set(s.id, s);
+    return map;
+  }, [sessions]);
+
+  const peerById = useMemo(() => {
+    const map = new Map<string, ChatPeerSummary>();
+    for (const p of peers) map.set(p.id, p);
+    return map;
+  }, [peers]);
+
+  const activeSession = useMemo(
+    () => (activeSessionId ? sessionById.get(activeSessionId) ?? null : null),
+    [activeSessionId, sessionById],
+  );
+
+  // Auto-grow composer textarea height smoothly between 40px and 160px.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.min(160, Math.max(40, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
+  }, [draft]);
+
+  // Load workspace files lazily when the attach popover opens for an active session.
+  useEffect(() => {
+    if (!attachOpen) return;
+    const focusTimer = window.setTimeout(() => {
+      attachSearchRef.current?.focus();
+    }, 0);
+
+    const sid = activeSession?.id;
+    if (!sid) {
+      setAttachFiles([]);
+      setAttachLoading(false);
+      setAttachError(null);
+      return () => window.clearTimeout(focusTimer);
+    }
+
+    const cached = filesCacheRef.current.get(sid);
+    if (cached) {
+      setAttachFiles(cached);
+      setAttachLoading(false);
+      setAttachError(null);
+      return () => window.clearTimeout(focusTimer);
+    }
+
+    let cancelled = false;
+    setAttachLoading(true);
+    setAttachError(null);
+    void gatoIpc
+      .listSessionFiles(sid)
+      .then((res) => {
+        if (cancelled || !mountedRef.current) return;
+        const files = Array.isArray(res?.files) ? res.files : [];
+        filesCacheRef.current.set(sid, files);
+        setAttachFiles(files);
+        setAttachLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled || !mountedRef.current) return;
+        setAttachFiles([]);
+        setAttachLoading(false);
+        setAttachError(
+          err instanceof Error ? err.message : "Could not list workspace files",
+        );
+      });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(focusTimer);
+    };
+  }, [attachOpen, activeSession?.id]);
+
+  // Close attach popover on outside pointer clicks inside the drawer.
+  useEffect(() => {
+    if (!attachOpen) return;
+    const handleOutsideMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (
+        attachPopoverRef.current &&
+        target &&
+        !attachPopoverRef.current.contains(target)
+      ) {
+        setAttachOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideMouseDown);
+    return () => document.removeEventListener("mousedown", handleOutsideMouseDown);
+  }, [attachOpen]);
+
+  const filteredAttachFiles = useMemo(() => {
+    if (!attachOpen || attachFiles.length === 0) return [];
+    const q = attachQuery.trim().toLowerCase();
+    const matched = q
+      ? attachFiles.filter((f) => f.toLowerCase().includes(q))
+      : attachFiles;
+    // Prioritize media files (images/PDFs/videos) at top for quick inline embedding
+    const media: string[] = [];
+    const other: string[] = [];
+    for (const file of matched) {
+      if (detectMediaKind(file)) media.push(file);
+      else other.push(file);
+      if (media.length + other.length >= 200) break;
+    }
+    return [...media, ...other].slice(0, 40);
+  }, [attachOpen, attachFiles, attachQuery]);
+
+  const handleInsertAttachmentPath = useCallback((rawPath: string) => {
+    const clean = rawPath.trim();
+    if (!clean) return;
+    setDraft((prev) => {
+      if (!prev) return clean;
+      const needsSep = !/\s$/.test(prev);
+      return needsSep ? `${prev} ${clean}` : `${prev}${clean}`;
+    });
+    setAttachOpen(false);
+    setAttachQuery("");
+    setManualPath("");
+    window.setTimeout(() => {
+      textareaRef.current?.focus();
+    }, 0);
+  }, []);
+
+  const handleOpenFileFromMessage = useCallback(
+    (rawPath: string, messageRoot?: string) => {
+      const resolved = resolveChatFilePath(
+        rawPath,
+        messageRoot ?? activeSession?.project_path,
+      );
+      if (!resolved) return;
+      const isWebUrl = /^https?:\/\//i.test(resolved);
+      void gatoIpc
+        .openExternal(resolved, isWebUrl ? "browser" : "finder")
+        .catch(() => {
+          onNotify(`Could not open ${rawPath}`, "error");
+        });
+    },
+    [activeSession?.project_path, onNotify],
+  );
+
   const applyPeers = useCallback((nextPeers: ChatPeerSummary[]) => {
     const fp = JSON.stringify(nextPeers);
     if (fp === peersFpRef.current) return;
@@ -602,22 +806,90 @@ function AgentChatDrawerInner({
     setPeers(nextPeers);
   }, []);
 
+  const applyProgrammaticFeedScroll = useCallback((el: HTMLElement, targetTop: number) => {
+    programmaticScrollRef.current = true;
+    el.scrollTop = targetTop;
+    lastFeedDimsRef.current = {
+      clientWidth: el.clientWidth,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      if (programmaticClearRafRef.current !== null) {
+        window.cancelAnimationFrame(programmaticClearRafRef.current);
+      }
+      programmaticClearRafRef.current = window.requestAnimationFrame(() => {
+        programmaticClearRafRef.current = null;
+        programmaticScrollRef.current = false;
+      });
+    } else {
+      programmaticScrollRef.current = false;
+    }
+  }, []);
+
   const scheduleScrollToBottom = useCallback(() => {
     window.requestAnimationFrame(() => {
       const el = feedRef.current;
       if (el && stickToBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
+        applyProgrammaticFeedScroll(el, el.scrollHeight);
       }
     });
-  }, []);
+  }, [applyProgrammaticFeedScroll]);
 
   useEffect(() => {
     mountedRef.current = true;
     dialogRef.current?.focus();
     return () => {
       mountedRef.current = false;
+      if (
+        programmaticClearRafRef.current !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(programmaticClearRafRef.current);
+        programmaticClearRafRef.current = null;
+      }
     };
   }, []);
+
+  // Preserve bottom pinning (or reading offset when scrolled up) across window/drawer resizes
+  useEffect(() => {
+    const feedEl = feedRef.current;
+    const contentEl = feedContentRef.current;
+    if ((!feedEl && !contentEl) || typeof ResizeObserver === "undefined") return;
+
+    const syncAfterResize = () => {
+      const el = feedRef.current;
+      if (!el || el.clientWidth === 0 || el.clientHeight === 0) return;
+      const prev = lastFeedDimsRef.current;
+      const viewportResized =
+        (prev.clientWidth > 0 && el.clientWidth !== prev.clientWidth) ||
+        (prev.clientHeight > 0 && el.clientHeight !== prev.clientHeight);
+
+      if (stickToBottomRef.current) {
+        applyProgrammaticFeedScroll(el, el.scrollHeight);
+        return;
+      }
+      if (viewportResized) {
+        const preservedTop = Math.max(
+          0,
+          el.scrollHeight - el.clientHeight - distFromBottomRef.current,
+        );
+        applyProgrammaticFeedScroll(el, preservedTop);
+      } else {
+        lastFeedDimsRef.current = {
+          clientWidth: el.clientWidth,
+          clientHeight: el.clientHeight,
+          scrollHeight: el.scrollHeight,
+        };
+      }
+    };
+
+    const observer = new ResizeObserver(syncAfterResize);
+    if (feedEl) observer.observe(feedEl);
+    if (contentEl) observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [applyProgrammaticFeedScroll]);
 
   const runIncrementalRefresh = useCallback(
     async (includePeers = true) => {
@@ -883,10 +1155,50 @@ function AgentChatDrawerInner({
   }, []);
 
   const handleFeedScroll = () => {
+    if (programmaticScrollRef.current) return;
     const el = feedRef.current;
-    if (!el) return;
-    stickToBottomRef.current =
-      el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!el || el.clientHeight === 0) return;
+
+    const prev = lastFeedDimsRef.current;
+    const userScrolling = Date.now() - lastUserScrollInputAtRef.current < 250;
+    const viewportResized =
+      (prev.clientWidth > 0 && el.clientWidth !== prev.clientWidth) ||
+      (prev.clientHeight > 0 && el.clientHeight !== prev.clientHeight);
+    const contentChanged = prev.scrollHeight > 0 && el.scrollHeight !== prev.scrollHeight;
+
+    if ((viewportResized || contentChanged) && !userScrolling) {
+      if (stickToBottomRef.current) {
+        applyProgrammaticFeedScroll(el, el.scrollHeight);
+        return;
+      }
+      if (viewportResized) {
+        const preservedTop = Math.max(
+          0,
+          el.scrollHeight - el.clientHeight - distFromBottomRef.current,
+        );
+        applyProgrammaticFeedScroll(el, preservedTop);
+        return;
+      }
+      lastFeedDimsRef.current = {
+        clientWidth: el.clientWidth,
+        clientHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+      };
+      distFromBottomRef.current = Math.max(
+        0,
+        el.scrollHeight - el.scrollTop - el.clientHeight,
+      );
+      return;
+    }
+
+    lastFeedDimsRef.current = {
+      clientWidth: el.clientWidth,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    };
+    const distFromBottom = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+    distFromBottomRef.current = distFromBottom;
+    stickToBottomRef.current = distFromBottom < 80;
   };
 
   const handleRefresh = () => {
@@ -1036,7 +1348,11 @@ function AgentChatDrawerInner({
       const msg =
         err instanceof Error ? err.message : "Failed to send chat message";
       setFeedback({ tone: "error", text: msg });
-      onNotify(msg, "error");
+      const targetTool =
+        effectiveTarget !== BROADCAST_TARGET
+          ? peersRef.current.find((p) => p.id === effectiveTarget)?.tool
+          : undefined;
+      onNotify(msg, "error", targetTool);
     }
   };
 
@@ -1044,6 +1360,11 @@ function AgentChatDrawerInner({
     event.stopPropagation();
     if (event.key === "Escape") {
       event.preventDefault();
+      if (attachOpen) {
+        setAttachOpen(false);
+        textareaRef.current?.focus();
+        return;
+      }
       if (pinnedThreadSeqRef.current !== null) {
         pinnedThreadSeqRef.current = null;
         setPinnedThreadSeq(null);
@@ -1055,7 +1376,8 @@ function AgentChatDrawerInner({
   };
 
   const onTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void handleSend();
     }
@@ -1083,7 +1405,10 @@ function AgentChatDrawerInner({
         tabIndex={-1}
         onKeyDown={onDialogKeyDown}
         onMouseDown={(event) => event.stopPropagation()}
-        className="liquid-glass-menu my-2 mr-2 flex h-[calc(100%-16px)] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl outline-none"
+        data-drawer-wide={wideDrawer ? "true" : "false"}
+        className={`liquid-glass-menu my-2 mr-2 flex h-[calc(100%-16px)] flex-col overflow-hidden rounded-2xl outline-none transition-[width,max-width] duration-200 ${
+          wideDrawer ? "w-[min(94vw,980px)]" : "w-[min(92vw,660px)]"
+        }`}
         data-testid="agent-chat-drawer"
       >
         {/* Header */}
@@ -1128,6 +1453,30 @@ function AgentChatDrawerInner({
                 : `${activePeerCount} active peer${activePeerCount === 1 ? "" : "s"}`}
             </p>
           </div>
+          <button
+            type="button"
+            onClick={() => setWideDrawer((w) => !w)}
+            aria-pressed={wideDrawer}
+            aria-label={wideDrawer ? "Compact drawer width" : "Expand drawer width"}
+            title={wideDrawer ? "Compact width (660px)" : "Expand wide (980px)"}
+            className={`liquid-glass-pill inline-flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-[11px] font-medium cursor-pointer ${
+              wideDrawer
+                ? "!border-[rgb(var(--gato-accent-rgb)/0.45)] !bg-[rgb(var(--gato-accent-rgb)/0.16)] !text-[var(--gato-accent)]"
+                : "text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+            }`}
+          >
+            {wideDrawer ? (
+              <>
+                <Minimize2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Compact</span>
+              </>
+            ) : (
+              <>
+                <Maximize2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Wide</span>
+              </>
+            )}
+          </button>
           <button
             type="button"
             onClick={handleRefresh}
@@ -1239,9 +1588,19 @@ function AgentChatDrawerInner({
         <main
           ref={feedRef}
           onScroll={handleFeedScroll}
+          onWheel={() => {
+            lastUserScrollInputAtRef.current = Date.now();
+          }}
+          onTouchStart={() => {
+            lastUserScrollInputAtRef.current = Date.now();
+          }}
+          onPointerDown={() => {
+            lastUserScrollInputAtRef.current = Date.now();
+          }}
           onClick={(event) => {
             if (
-              event.target === event.currentTarget &&
+              (event.target === event.currentTarget ||
+                event.target === feedContentRef.current) &&
               pinnedThreadSeqRef.current !== null
             ) {
               pinnedThreadSeqRef.current = null;
@@ -1249,9 +1608,10 @@ function AgentChatDrawerInner({
               setHoveredThreadSeq(null);
             }
           }}
-          className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 py-3"
+          className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
           aria-label="Agent chat messages"
         >
+          <div ref={feedContentRef} className="space-y-2.5">
           {loading && messages.length === 0 ? (
             <div className="py-12 text-center text-sm text-[var(--gato-dimmed)]">
               Loading chat history…
@@ -1281,10 +1641,24 @@ function AgentChatDrawerInner({
                   : inActiveThread
                     ? "active"
                     : "dimmed";
+              const senderSession = sessionById.get(msg.from_id);
+              const senderPeer = peerById.get(msg.from_id);
+              const messageRoot =
+                senderSession?.project_path ||
+                senderPeer?.path ||
+                activeSession?.project_path ||
+                undefined;
+              const messageArtifactDir =
+                senderSession?.artifact_dir ||
+                activeSession?.artifact_dir ||
+                undefined;
               return (
                 <ChatMessageCard
                   key={msg.seq}
                   msg={msg}
+                  senderPeerTool={senderPeer?.tool}
+                  sessionRoot={messageRoot}
+                  artifactDir={messageArtifactDir}
                   threadState={threadState}
                   isFocusCard={activeThreadSeq === msg.seq}
                   isPinned={pinnedThreadSeq === msg.seq}
@@ -1294,12 +1668,15 @@ function AgentChatDrawerInner({
                   onHoverLeave={handleCardMouseLeave}
                   onCardClick={handleCardClick}
                   onJumpToMessage={handleJumpToMessage}
+                  onOpenFile={handleOpenFileFromMessage}
+                  onNotify={onNotify}
                   onStartReply={handleStartReply}
                   onSelectSession={handleSelectSession}
                 />
               );
             })
           )}
+          </div>
         </main>
 
         {/* Composer */}
@@ -1403,7 +1780,146 @@ function AgentChatDrawerInner({
               )}
             </div>
 
-            <div className="flex items-end gap-2">
+            <div className="relative flex items-end gap-2">
+              <div ref={attachPopoverRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setAttachOpen((prev) => !prev)}
+                  aria-label="Attach file or media path"
+                  aria-expanded={attachOpen}
+                  title="Insert workspace file or media path (image, PDF, video, code)"
+                  className={`flex h-[40px] w-[40px] items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+                    attachOpen
+                      ? "border-[rgb(var(--gato-accent-rgb)/0.55)] bg-[rgb(var(--gato-accent-rgb)/0.16)] text-[var(--gato-accent)]"
+                      : "border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] text-[var(--gato-dimmed)] hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:text-[var(--gato-text)]"
+                  }`}
+                >
+                  <Paperclip className="h-4 w-4" />
+                </button>
+
+                {attachOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Attach file or media path"
+                    data-testid="agent-chat-attach-popover"
+                    className="liquid-glass-menu absolute bottom-full left-0 z-30 mb-2 w-[min(84vw,360px)] overflow-hidden rounded-xl"
+                  >
+                    {activeSession ? (
+                      <>
+                        <div className="flex items-center gap-2 border-b border-[var(--glass-edge)] px-3 py-2">
+                          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--gato-dimmed)]" />
+                          <input
+                            ref={attachSearchRef}
+                            type="text"
+                            value={attachQuery}
+                            onChange={(e) => setAttachQuery(e.target.value)}
+                            placeholder={`Filter files in ${activeSession.title}…`}
+                            aria-label="Filter workspace files"
+                            className="min-w-0 flex-1 bg-transparent font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setAttachOpen(false)}
+                            aria-label="Close file picker"
+                            className="rounded p-0.5 text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="max-h-52 overflow-y-auto p-1.5">
+                          {attachLoading ? (
+                            <p className="px-2.5 py-4 text-center font-mono text-[11px] text-[var(--gato-dimmed)]">
+                              Listing workspace files…
+                            </p>
+                          ) : attachError ? (
+                            <p className="px-2.5 py-3 font-mono text-[11px] text-[var(--gato-error)]">
+                              {attachError}
+                            </p>
+                          ) : filteredAttachFiles.length === 0 ? (
+                            <p className="px-2.5 py-4 text-center font-mono text-[11px] text-[var(--gato-hint)]">
+                              {attachQuery
+                                ? "No matching workspace files."
+                                : "No workspace files found."}
+                            </p>
+                          ) : (
+                            filteredAttachFiles.map((filePath) => {
+                              const mediaKind = detectMediaKind(filePath);
+                              const FileIcon =
+                                mediaKind === "image"
+                                  ? ImageIcon
+                                  : mediaKind === "pdf"
+                                    ? FileText
+                                    : mediaKind === "video"
+                                      ? Film
+                                      : FileCode2;
+                              return (
+                                <button
+                                  key={filePath}
+                                  type="button"
+                                  onClick={() => handleInsertAttachmentPath(filePath)}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-[11.5px] text-[var(--gato-text)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.14)] cursor-pointer"
+                                >
+                                  <FileIcon className="h-3.5 w-3.5 shrink-0 text-[var(--gato-accent)] opacity-85" />
+                                  <span className="min-w-0 flex-1 truncate">
+                                    {filePath}
+                                  </span>
+                                  {mediaKind && (
+                                    <span className="shrink-0 rounded border border-[rgb(var(--gato-accent-rgb)/0.32)] bg-[rgb(var(--gato-accent-rgb)/0.12)] px-1 py-0 text-[9px] uppercase text-[var(--gato-accent)]">
+                                      {mediaKind}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex items-center justify-between border-b border-[var(--glass-edge)] px-3 py-2">
+                        <span className="font-mono text-[11px] font-medium text-[var(--gato-dimmed)]">
+                          Insert file or media path
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setAttachOpen(false)}
+                          aria-label="Close file picker"
+                          className="rounded p-0.5 text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1.5 border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.5)] p-2">
+                      <input
+                        ref={activeSession ? undefined : attachSearchRef}
+                        type="text"
+                        value={manualPath}
+                        onChange={(e) => setManualPath(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && manualPath.trim()) {
+                            e.preventDefault();
+                            handleInsertAttachmentPath(manualPath);
+                          }
+                        }}
+                        placeholder="/path/to/image.png, report.pdf, demo.mp4…"
+                        aria-label="Manual file or media path"
+                        className="min-w-0 flex-1 rounded-lg border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.7)] px-2 py-1 font-mono text-[11px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!manualPath.trim()}
+                        onClick={() => handleInsertAttachmentPath(manualPath)}
+                        className="shrink-0 rounded-lg bg-[rgb(var(--gato-accent-rgb)/0.2)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--gato-accent)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.32)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Insert
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <textarea
                 ref={textareaRef}
                 value={draft}
@@ -1412,17 +1928,17 @@ function AgentChatDrawerInner({
                   if (feedback?.tone === "error") setFeedback(null);
                 }}
                 onKeyDown={onTextareaKeyDown}
-                rows={2}
+                rows={1}
                 placeholder={composerPlaceholder}
                 aria-label="Chat message"
                 disabled={sending}
-                className="min-h-[44px] max-h-36 flex-1 resize-y rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-3 py-2 text-sm text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)] disabled:opacity-60"
+                className="min-h-[40px] max-h-40 flex-1 resize-none overflow-y-auto rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-3 py-2 text-sm leading-snug text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)] disabled:opacity-60"
               />
               <button
                 type="button"
                 onClick={() => void handleSend()}
                 disabled={sending || !draft.trim()}
-                className="inline-flex h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-[var(--gato-accent)] px-3.5 text-xs font-semibold text-[var(--gato-bg)] shadow-sm transition-opacity hover:opacity-90 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-[var(--gato-accent)] px-3.5 text-xs font-semibold text-[var(--gato-bg)] shadow-sm transition-opacity hover:opacity-90 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
                 aria-label="Send message"
               >
                 <Send className="h-3.5 w-3.5" />
@@ -1432,10 +1948,13 @@ function AgentChatDrawerInner({
 
             <div className="flex items-center justify-between gap-2 text-[11px]">
               <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--gato-hint)]">
-                <kbd className="gato-kbd">⌘↵</kbd>
+                <kbd className="gato-kbd">↵</kbd>
                 <span>send</span>
                 <span className="opacity-50">·</span>
-                <span>Click card to pin thread</span>
+                <kbd className="gato-kbd">⇧↵</kbd>
+                <span>newline</span>
+                <span className="opacity-50">·</span>
+                <span>Click card to pin</span>
                 <span className="opacity-50">·</span>
                 <kbd className="gato-kbd">Esc</kbd>
               </span>

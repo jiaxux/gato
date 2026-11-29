@@ -150,6 +150,8 @@ pub struct GatoSession {
     pub chat_unread: usize,
     #[serde(default)]
     pub chat_active: bool,
+    #[serde(default)]
+    pub swarm_active: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -627,6 +629,16 @@ pub struct AppBootstrapInfo {
     pub available_themes: Vec<ThemeSummary>,
     pub config: GatoConfigSnapshot,
     pub remote_ssh_tools: Vec<String>,
+    /// Instant disk-hydrated sessions (overlaid with live `muxd` + hook statuses)
+    /// bundled directly in `bootstrap()` for <10ms first-frame sidebar & terminal paint.
+    #[serde(default)]
+    pub initial_sessions: Vec<GatoSession>,
+    /// Persisted `<app_dir>/workspace-ordering.json` order bundled with `initial_sessions`.
+    #[serde(default)]
+    pub initial_workspace_ordering: Vec<String>,
+    /// Local profile metadata bundled directly in `bootstrap()`.
+    #[serde(default)]
+    pub initial_profiles: Vec<ProfileInfo>,
 }
 
 // ============================================================================
@@ -691,6 +703,81 @@ pub enum PtyEvent {
     Data { data: String },
     /// The attached terminal stream or child process exited/detached.
     Exited { reason: String },
+}
+
+// ============================================================================
+// Local Media Resolution & Session Chat Timeline (Orca-style Rich Chat)
+// ============================================================================
+
+/// Stat/metadata result for `resolve_local_media`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMediaInfo {
+    pub exists: bool,
+    pub kind: Option<String>,
+    pub mime: Option<String>,
+    pub size_bytes: u64,
+    pub resolved_path: Option<String>,
+    pub filename: String,
+}
+
+/// Normalized tool call card attached to a [`ChatTimelineItem`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTimelineToolCall {
+    pub id: String,
+    pub name: String,
+    /// `"running"` | `"done"` | `"error"`
+    pub status: String,
+    pub input_summary: Option<String>,
+    pub output_preview: Option<String>,
+    pub file_path: Option<String>,
+}
+
+/// Single renderable message or status item in a session chat timeline.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTimelineItem {
+    pub id: String,
+    /// `"user"` | `"assistant"` | `"system"` | `"status"`
+    pub role: String,
+    pub markdown: String,
+    pub thinking: Option<String>,
+    pub tool_calls: Vec<ChatTimelineToolCall>,
+    pub timestamp: Option<String>,
+    pub turn_id: Option<String>,
+    pub streaming: bool,
+}
+
+/// Unified session chat timeline returned by `get_session_chat_timeline`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionChatTimeline {
+    pub session_id: String,
+    /// `"acp"` | `"jsonl"` | `"terminal_mirror"` | `"empty"`
+    pub source: String,
+    /// `"structured"` | `"terminal"`
+    pub view_mode: String,
+    pub fingerprint: String,
+    pub unchanged: bool,
+    pub items: Vec<ChatTimelineItem>,
+    pub can_send_acp: bool,
+    pub can_cancel: bool,
+    pub agent_running: bool,
+    pub artifact_dir: Option<String>,
+    pub transcript_path: Option<String>,
+}
+
+/// Base64 image attachment uploaded via `send_acp_prompt`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPromptImage {
+    #[serde(alias = "data_base64", alias = "data")]
+    pub data_base64: String,
+    #[serde(alias = "mime_type")]
+    pub mime_type: String,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[cfg(test)]
@@ -770,5 +857,61 @@ mod tests {
         assert_eq!(resp.messages[0].kind, ChatKind::Reply);
         assert_eq!(resp.messages[0].reply_to, Some(41));
         assert!(resp.messages[0].delivered);
+    }
+
+    #[test]
+    fn serializes_local_media_and_chat_timeline_in_camel_case() {
+        let info = LocalMediaInfo {
+            exists: true,
+            kind: Some("pdf".into()),
+            mime: Some("application/pdf".into()),
+            size_bytes: 1234,
+            resolved_path: Some("/tmp/report.pdf".into()),
+            filename: "report.pdf".into(),
+        };
+        let v = serde_json::to_value(&info).expect("serialize LocalMediaInfo");
+        assert_eq!(v["exists"], true);
+        assert_eq!(v["sizeBytes"], 1234);
+        assert_eq!(v["resolvedPath"], "/tmp/report.pdf");
+        assert!(v.get("size_bytes").is_none());
+
+        let tl = SessionChatTimeline {
+            session_id: "s1".into(),
+            source: "jsonl".into(),
+            view_mode: "terminal".into(),
+            fingerprint: "fp1".into(),
+            unchanged: false,
+            items: vec![ChatTimelineItem {
+                id: "i1".into(),
+                role: "assistant".into(),
+                markdown: "hello".into(),
+                thinking: None,
+                tool_calls: vec![ChatTimelineToolCall {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    status: "done".into(),
+                    input_summary: Some("a.rs".into()),
+                    output_preview: Some("fn main() {}".into()),
+                    file_path: Some("a.rs".into()),
+                }],
+                timestamp: None,
+                turn_id: Some("turn-1".into()),
+                streaming: false,
+            }],
+            can_send_acp: false,
+            can_cancel: false,
+            agent_running: true,
+            artifact_dir: Some("/brain/1".into()),
+            transcript_path: Some("/brain/1/transcript.jsonl".into()),
+        };
+        let tv = serde_json::to_value(&tl).expect("serialize SessionChatTimeline");
+        assert_eq!(tv["sessionId"], "s1");
+        assert_eq!(tv["viewMode"], "terminal");
+        assert_eq!(tv["canSendAcp"], false);
+        assert_eq!(tv["agentRunning"], true);
+        assert_eq!(tv["artifactDir"], "/brain/1");
+        assert_eq!(tv["transcriptPath"], "/brain/1/transcript.jsonl");
+        assert_eq!(tv["items"][0]["toolCalls"][0]["inputSummary"], "a.rs");
+        assert_eq!(tv["items"][0]["toolCalls"][0]["filePath"], "a.rs");
     }
 }

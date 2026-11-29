@@ -95,6 +95,18 @@ pub struct SpawnRequest {
     pub scrollback_lines: Option<usize>,
 }
 
+/// Minimal subset of `gato __muxd` `PaneMeta` needed to tell whether a pane is
+/// live vs exited (`remain-on-exit`), matching `src/mux/protocol.rs::PaneMeta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneStatusMeta {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub dead: bool,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+}
+
 /// Control request sent to `gato __muxd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -105,6 +117,9 @@ pub enum ClientReq {
         name: String,
     },
     List,
+    Metadata {
+        names: Option<Vec<String>>,
+    },
     Capture {
         name: String,
         lines: Option<usize>,
@@ -147,6 +162,7 @@ pub enum DaemonResp {
         message: String,
     },
     Sessions(Vec<String>),
+    MetadataBatch(Vec<PaneStatusMeta>),
     Captured {
         #[serde(default)]
         text: String,
@@ -166,6 +182,12 @@ pub enum DaemonResp {
         dead: bool,
         #[serde(default)]
         exit_code: Option<i32>,
+    },
+    Resized {
+        #[serde(default)]
+        cols: u16,
+        #[serde(default)]
+        rows: u16,
     },
     Clipboard {
         #[serde(default)]
@@ -361,6 +383,19 @@ pub fn decode_daemon_resp(payload: &[u8]) -> Result<DaemonResp> {
 // Unix Domain Socket RPC & Streaming Attach Client
 // ============================================================================
 
+/// Read and tolerantly decode the next daemon control response synchronously.
+/// Recognizes all known `DaemonResp` variants while treating unknown future
+/// variants (even with a `"data"` payload) as `DaemonResp::Unknown`.
+pub fn read_daemon_resp_sync<R: Read>(reader: &mut R) -> Result<DaemonResp> {
+    let Some((tag, payload)) = read_frame_sync(reader)? else {
+        bail!("unexpected EOF waiting for mux control frame");
+    };
+    if tag != FRAME_CONTROL {
+        bail!("expected mux control frame (0x{FRAME_CONTROL:02x}), got 0x{tag:02x}");
+    }
+    decode_daemon_resp(&payload)
+}
+
 #[cfg(unix)]
 pub struct NativeAttachedStream {
     pub snapshot: AttachSnapshot,
@@ -373,7 +408,7 @@ fn probe_daemon_stream(stream: &mut std::os::unix::net::UnixStream) -> Result<Po
     let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
     write_control_sync(stream, &ClientReq::Ping)?;
-    match read_control_sync::<_, DaemonResp>(stream)? {
+    match read_daemon_resp_sync(stream)? {
         DaemonResp::Pong {
             pid,
             vt_backend,
@@ -419,7 +454,7 @@ fn list_sessions_stream(stream: &mut std::os::unix::net::UnixStream) -> Result<V
     let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
     write_control_sync(stream, &ClientReq::List)?;
-    match read_control_sync::<_, DaemonResp>(stream)? {
+    match read_daemon_resp_sync(stream)? {
         DaemonResp::Sessions(list) => Ok(list),
         DaemonResp::Err { message } => bail!("mux list error: {message}"),
         other => bail!("unexpected response to mux List: {other:?}"),
@@ -454,6 +489,99 @@ pub fn list_sessions(_sock: &Path) -> Result<Vec<String>> {
 }
 
 #[cfg(unix)]
+fn is_pane_alive_stream(stream: &mut std::os::unix::net::UnixStream, name: &str) -> Result<bool> {
+    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+    write_control_sync(
+        stream,
+        &ClientReq::Metadata {
+            names: Some(vec![name.to_string()]),
+        },
+    )?;
+    match read_daemon_resp_sync(stream)? {
+        DaemonResp::MetadataBatch(metas) => Ok(metas
+            .into_iter()
+            .find(|m| m.name == name)
+            .is_some_and(|m| !m.dead)),
+        DaemonResp::Err { message } => bail!("mux metadata error: {message}"),
+        other => bail!("unexpected response to mux Metadata: {other:?}"),
+    }
+}
+
+/// Check whether `name` exists and is currently alive (`dead == false`) in
+/// `gato __muxd` on `sock`. Returns `Ok(false)` if missing, dead (`remain-on-exit`),
+/// or if the daemon socket is unavailable.
+#[cfg(unix)]
+pub fn is_pane_alive(sock: &Path, name: &str) -> Result<bool> {
+    if !sock.exists() {
+        return Ok(false);
+    }
+    let mut stream = match std::os::unix::net::UnixStream::connect(sock) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e).with_context(|| format!("connect mux socket {}", sock.display())),
+    };
+    is_pane_alive_stream(&mut stream, name)
+}
+
+#[cfg(not(unix))]
+pub fn is_pane_alive(_sock: &Path, _name: &str) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn list_pane_metadata_stream(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> Result<Vec<PaneStatusMeta>> {
+    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+    write_control_sync(stream, &ClientReq::Metadata { names: None })?;
+    match read_daemon_resp_sync(stream)? {
+        DaemonResp::MetadataBatch(metas) => Ok(metas),
+        DaemonResp::Err { message } => bail!("mux metadata error: {message}"),
+        other => bail!("unexpected response to mux Metadata(all): {other:?}"),
+    }
+}
+
+/// Fetch metadata (`name`, `dead`, `exit_code`) for EVERY pane hosted by
+/// `gato __muxd` in a single Unix-socket round-trip (~0.14 ms).
+///
+/// Returns `Ok(None)` when the daemon socket is absent or refused (so callers
+/// simultaneously learn whether `gato __muxd` is running without an extra `Ping`
+/// or `List` round-trip!).
+#[cfg(unix)]
+pub fn list_pane_metadata(sock: &Path) -> Result<Option<Vec<PaneStatusMeta>>> {
+    if !sock.exists() {
+        return Ok(None);
+    }
+    let mut stream = match std::os::unix::net::UnixStream::connect(sock) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).with_context(|| format!("connect mux socket {}", sock.display())),
+    };
+    list_pane_metadata_stream(&mut stream).map(Some)
+}
+
+#[cfg(not(unix))]
+pub fn list_pane_metadata(_sock: &Path) -> Result<Option<Vec<PaneStatusMeta>>> {
+    Ok(None)
+}
+
+#[cfg(unix)]
 fn spawn_session_stream(
     stream: &mut std::os::unix::net::UnixStream,
     req: SpawnRequest,
@@ -461,7 +589,7 @@ fn spawn_session_stream(
     let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
     write_control_sync(stream, &ClientReq::Spawn(req))?;
-    match read_control_sync::<_, DaemonResp>(stream)? {
+    match read_daemon_resp_sync(stream)? {
         DaemonResp::Ok => Ok(()),
         DaemonResp::Err { message } => bail!("mux spawn error: {message}"),
         other => bail!("unexpected response to mux Spawn: {other:?}"),
@@ -482,7 +610,7 @@ pub fn spawn_session(_sock: &Path, _req: SpawnRequest) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn attach_on_stream(
+pub(crate) fn attach_on_stream(
     mut stream: std::os::unix::net::UnixStream,
     name: &str,
     cols: u16,
@@ -501,22 +629,36 @@ fn attach_on_stream(
     write_control_sync(&mut stream, &req)
         .with_context(|| format!("send Attach for mux session '{name}'"))?;
 
-    let snapshot = match read_control_sync::<_, DaemonResp>(&mut stream)
-        .with_context(|| format!("read initial Snapshot for mux session '{name}'"))?
-    {
-        DaemonResp::Snapshot {
-            vt_bytes,
-            modes,
-            dead,
-            exit_code,
-        } => AttachSnapshot {
-            vt_bytes,
-            alternate_screen: modes.alternate_screen,
-            dead,
-            exit_code,
-        },
-        DaemonResp::Err { message } => bail!("mux attach '{name}' failed: {message}"),
-        other => bail!("unexpected response attaching to mux session '{name}': {other:?}"),
+    let snapshot = {
+        let mut awaited = None;
+        for _ in 0..8 {
+            match read_daemon_resp_sync(&mut stream)
+                .with_context(|| format!("read initial Snapshot for mux session '{name}'"))?
+            {
+                DaemonResp::Snapshot {
+                    vt_bytes,
+                    modes,
+                    dead,
+                    exit_code,
+                } => {
+                    awaited = Some(AttachSnapshot {
+                        vt_bytes,
+                        alternate_screen: modes.alternate_screen,
+                        dead,
+                        exit_code,
+                    });
+                    break;
+                }
+                DaemonResp::Err { message } => bail!("mux attach '{name}' failed: {message}"),
+                DaemonResp::Resized { .. }
+                | DaemonResp::Clipboard { .. }
+                | DaemonResp::Ok
+                | DaemonResp::Unknown => continue,
+                other => bail!("unexpected response attaching to mux session '{name}': {other:?}"),
+            }
+        }
+        awaited
+            .with_context(|| format!("did not receive initial Snapshot for mux session '{name}'"))?
     };
 
     // Blocking reads on dedicated reader thread; bounded writes on writer clone.
@@ -564,7 +706,7 @@ fn capture_vt_snapshot_stream(
         },
     )
     .with_context(|| format!("send Capture(Vt) for mux session '{name}'"))?;
-    match read_control_sync::<_, DaemonResp>(stream)
+    match read_daemon_resp_sync(stream)
         .with_context(|| format!("read Captured(Vt) for mux session '{name}'"))?
     {
         DaemonResp::Captured {
@@ -879,5 +1021,212 @@ mod tests {
                 "capture:aoe_demo_12345678"
             ]
         );
+    }
+
+    #[test]
+    fn decodes_live_gato_muxd_snapshot_captured_and_resized_wire_payloads() {
+        let live_snapshot = br#"{
+            "type": "snapshot",
+            "data": {
+                "vt_bytes": [27, 91, 50, 74, 104, 105],
+                "ansi_rows": "",
+                "total_lines": 2042,
+                "cursor": {"row": 3, "col": 2, "visible": true},
+                "modes": {
+                    "alternate_screen": false,
+                    "application_cursor": false,
+                    "bracketed_paste": true,
+                    "mouse_any": false,
+                    "mouse_sgr": false,
+                    "synchronized_update": false,
+                    "cursor_visible": true
+                },
+                "cols": 149,
+                "rows": 42,
+                "history_size": 2000,
+                "dead": false,
+                "exit_code": null
+            }
+        }"#;
+        let snap = decode_daemon_resp(live_snapshot).expect("decode live snapshot");
+        assert!(matches!(
+            snap,
+            DaemonResp::Snapshot {
+                ref vt_bytes,
+                dead: false,
+                exit_code: None,
+                ..
+            } if vt_bytes == b"\x1b[2Jhi"
+        ));
+
+        let live_captured = br#"{
+            "type": "captured",
+            "data": {
+                "text": "ok",
+                "total_lines": 42,
+                "cursor": {"row": 0, "col": 2, "visible": true},
+                "modes": {
+                    "alternate_screen": true,
+                    "application_cursor": false,
+                    "bracketed_paste": false,
+                    "mouse_any": false,
+                    "mouse_sgr": false,
+                    "synchronized_update": false,
+                    "cursor_visible": true
+                },
+                "cols": 120,
+                "rows": 42,
+                "history_size": 0,
+                "dead": false,
+                "exit_code": null
+            }
+        }"#;
+        let cap = decode_daemon_resp(live_captured).expect("decode live captured");
+        assert!(matches!(
+            cap,
+            DaemonResp::Captured {
+                ref text,
+                modes: VtModes { alternate_screen: true, .. },
+                dead: false,
+                exit_code: None,
+            } if text == "ok"
+        ));
+
+        let resized = br#"{"type":"resized","data":{"cols":120,"rows":40}}"#;
+        assert_eq!(
+            decode_daemon_resp(resized).expect("decode resized"),
+            DaemonResp::Resized {
+                cols: 120,
+                rows: 40
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_handshake_tolerates_leading_async_control_frames() {
+        use std::os::unix::net::UnixStream;
+        use std::thread;
+
+        let (c1, mut s1) = UnixStream::pair().unwrap();
+        let t1 = thread::spawn(move || {
+            let _req: ClientReq = read_control_sync(&mut s1).unwrap();
+            write_control_sync(
+                &mut s1,
+                &DaemonResp::Resized {
+                    cols: 120,
+                    rows: 36,
+                },
+            )
+            .unwrap();
+            write_frame_sync(
+                &mut s1,
+                FRAME_CONTROL,
+                br#"{"type":"future_event","data":{"seq":1}}"#,
+            )
+            .unwrap();
+            write_control_sync(
+                &mut s1,
+                &DaemonResp::Snapshot {
+                    vt_bytes: b"ready".to_vec(),
+                    modes: VtModes::default(),
+                    dead: false,
+                    exit_code: None,
+                },
+            )
+            .unwrap();
+        });
+        let attached = attach_on_stream(c1, "aoe_demo_12345678", 120, 36).expect("attach");
+        t1.join().unwrap();
+        assert_eq!(attached.snapshot.vt_bytes, b"ready");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_batch_distinguishes_live_and_dead_muxd_panes() {
+        use std::os::unix::net::UnixStream;
+        use std::thread;
+
+        let live_wire = br#"{
+            "type": "metadata_batch",
+            "data": [{
+                "name": "aoe_app_814ea3c4",
+                "dead": false,
+                "exit_code": null,
+                "current_command": "agy",
+                "pid": 12345,
+                "slave_tty": "/dev/ttys004",
+                "title": "aoe-app",
+                "created_at_ms": 1700000000000,
+                "last_activity_secs": 1700000005,
+                "cols": 130,
+                "rows": 38,
+                "attached_clients": 0,
+                "modes": {"alternate_screen": false, "cursor_visible": true},
+                "cursor": {"row": 5, "col": 0, "visible": true},
+                "history_size": 100,
+                "start_command_protected": false
+            }]
+        }"#;
+        let dead_wire = br#"{
+            "type": "metadata_batch",
+            "data": [{
+                "name": "aoe_dead_deadbeef",
+                "dead": true,
+                "exit_code": 0,
+                "current_command": "zsh",
+                "pid": null,
+                "slave_tty": null,
+                "title": "dead",
+                "created_at_ms": 1700000000000,
+                "last_activity_secs": 1700000005,
+                "cols": 80,
+                "rows": 24,
+                "attached_clients": 0,
+                "modes": {},
+                "cursor": {"row": 0, "col": 0, "visible": true},
+                "history_size": 0,
+                "start_command_protected": false
+            }]
+        }"#;
+
+        let (mut c1, mut s1) = UnixStream::pair().unwrap();
+        let t1 = thread::spawn(move || {
+            let req: ClientReq = read_control_sync(&mut s1).unwrap();
+            assert_eq!(
+                req,
+                ClientReq::Metadata {
+                    names: Some(vec!["aoe_app_814ea3c4".into()])
+                }
+            );
+            write_frame_sync(&mut s1, FRAME_CONTROL, live_wire).unwrap();
+        });
+        assert!(is_pane_alive_stream(&mut c1, "aoe_app_814ea3c4").unwrap());
+        t1.join().unwrap();
+
+        let (mut c2, mut s2) = UnixStream::pair().unwrap();
+        let t2 = thread::spawn(move || {
+            let _req: ClientReq = read_control_sync(&mut s2).unwrap();
+            write_frame_sync(&mut s2, FRAME_CONTROL, dead_wire).unwrap();
+        });
+        assert!(!is_pane_alive_stream(&mut c2, "aoe_dead_deadbeef").unwrap());
+        t2.join().unwrap();
+
+        // Single-round-trip `list_pane_metadata_stream` sends `Metadata { names: None }`.
+        let (mut c3, mut s3) = UnixStream::pair().unwrap();
+        let t3 = thread::spawn(move || {
+            let req: ClientReq = read_control_sync(&mut s3).unwrap();
+            assert_eq!(req, ClientReq::Metadata { names: None });
+            write_frame_sync(&mut s3, FRAME_CONTROL, live_wire).unwrap();
+        });
+        let metas = list_pane_metadata_stream(&mut c3).unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].name, "aoe_app_814ea3c4");
+        assert!(!metas[0].dead);
+        t3.join().unwrap();
+
+        // Missing socket returns Ok(None) immediately with zero error.
+        let missing = PathBuf::from("/tmp/gato-nonexistent-mux-meta-test.sock");
+        assert_eq!(list_pane_metadata(&missing).unwrap(), None);
     }
 }

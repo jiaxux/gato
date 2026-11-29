@@ -9,12 +9,36 @@ import React, {
 } from "react";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import type { ExternalOpenTarget, GatoSession } from "./lib/ipc";
-import type { SplitRightTab, StageTab } from "./lib/uiTypes";
+import {
+  getToolIconPath,
+  type SplitRightTab,
+  type StageTab,
+  type ToastMessage,
+} from "./lib/uiTypes";
+import {
+  clampSidebarWidth,
+  DEFAULT_SIDEBAR_WIDTH,
+  getSessionViewState,
+  loadWorkspaceState,
+  patchGlobalLayout,
+  patchSessionViewState,
+  type SessionViewPatch,
+  type WorkspaceState,
+} from "./lib/workspaceState";
+import {
+  classifyVimNavShortcut,
+  focusGatoPane,
+  getActiveFocusPane,
+  getOrderedSidebarSessionIds,
+  isEditableElement,
+  resolveHorizontalTarget,
+  stepSessionId,
+} from "./lib/vimNavigation";
 import { useGatoStore } from "./state/useGatoStore";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { MainStage } from "./components/MainStage";
 
-// Lazy-load all 7 modals directly (bypassing eager Modals.tsx barrel) for fast cold paint
+// Lazy-load all modals directly (bypassing eager Modals.tsx barrel) for fast cold paint
 const NewSessionModal = lazy(() =>
   import("./components/modals/NewSessionModal").then((m) => ({
     default: m.NewSessionModal,
@@ -50,18 +74,60 @@ const SessionContextModal = lazy(() =>
     default: m.SessionContextModal,
   }))
 );
+const FontSettingsModal = lazy(() =>
+  import("./components/modals/FontSettingsModal").then((m) => ({
+    default: m.FontSettingsModal,
+  }))
+);
 
-const SIDEBAR_WIDTH_KEY = "gato.desktop.sidebarWidth";
-const SIDEBAR_COLLAPSED_KEY = "gato.desktop.sidebarCollapsed";
-const SPLIT_OPEN_KEY = "gato.desktop.splitOpen";
-const MIN_SIDEBAR_WIDTH = 224;
-const MAX_SIDEBAR_WIDTH = 440;
-const DEFAULT_SIDEBAR_WIDTH = 276;
-const EMPTY_PORTS: number[] = [];
+export function ToastLeadingIcon({ toast }: { toast: Pick<ToastMessage, "tone" | "tool"> }) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const iconPath = getToolIconPath(toast.tool);
 
-function clampSidebarWidth(w: number): number {
-  return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, w));
+  useEffect(() => {
+    setImgFailed(false);
+  }, [iconPath]);
+
+  if (iconPath && !imgFailed) {
+    return (
+      <img
+        src={iconPath}
+        alt={toast.tool ?? "Agent"}
+        width={18}
+        height={18}
+        onError={() => setImgFailed(true)}
+        draggable={false}
+        data-testid="toast-brand-icon"
+        className="h-[18px] w-[18px] shrink-0 rounded-[4px] object-contain"
+      />
+    );
+  }
+
+  if (toast.tone === "error") {
+    return (
+      <AlertCircle
+        className="h-4 w-4 shrink-0"
+        style={{ color: "var(--gato-error)" }}
+      />
+    );
+  }
+  if (toast.tone === "success") {
+    return (
+      <CheckCircle2
+        className="h-4 w-4 shrink-0"
+        style={{ color: "var(--gato-running)" }}
+      />
+    );
+  }
+  return (
+    <Info
+      className="h-4 w-4 shrink-0"
+      style={{ color: "var(--gato-accent)" }}
+    />
+  );
 }
+
+const EMPTY_PORTS: number[] = [];
 
 export default function App() {
   const {
@@ -108,6 +174,7 @@ export default function App() {
     toggleUnread,
     pinSession,
     setSessionColor,
+    forkingSessionId,
     forkSession,
     trashSession,
     restoreSession,
@@ -119,45 +186,53 @@ export default function App() {
 
   const isMac = platform === "macos";
 
-  // Resizable & collapsible sidebar state
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
-    try {
-      const raw = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
-      if (Number.isFinite(raw) && raw >= MIN_SIDEBAR_WIDTH) {
-        return clampSidebarWidth(raw);
-      }
-    } catch {
-      // ignore
-    }
-    return DEFAULT_SIDEBAR_WIDTH;
-  });
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
-    } catch {
-      return false;
-    }
-  });
+  // Hydrate persisted workspace layout & per-session stage state once on boot
+  const initialWorkspaceRef = useRef<WorkspaceState | null>(null);
+  if (initialWorkspaceRef.current === null) {
+    initialWorkspaceRef.current = loadWorkspaceState();
+  }
+  const initialView = getSessionViewState(
+    initialWorkspaceRef.current,
+    selectedSessionId
+  );
+
+  // Resizable & collapsible sidebar state (global layout)
+  const [sidebarWidth, setSidebarWidth] = useState<number>(
+    () => initialWorkspaceRef.current!.layout.sidebarWidth
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => initialWorkspaceRef.current!.layout.sidebarCollapsed
+  );
   const [resizingSidebar, setResizingSidebar] = useState(false);
 
-  // Stage tab & split view state
-  const [activeTab, setActiveTab] = useState<StageTab>("agent");
-  const [splitOpen, setSplitOpen] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(SPLIT_OPEN_KEY) === "true";
-    } catch {
-      return false;
-    }
-  });
-  const [rightTab, setRightTab] = useState<SplitRightTab>("terminal");
-  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+  // Per-session stage tab, split pane, ratio, file preview & localhost URL state
+  const [activeTab, setActiveTabState] = useState<StageTab>(
+    () => initialView.primaryTab
+  );
+  const [splitOpen, setSplitOpenState] = useState<boolean>(
+    () => initialView.splitOpen
+  );
+  const [rightTab, setRightTabState] = useState<SplitRightTab>(
+    () => initialView.secondaryTab
+  );
+  const [splitRatio, setSplitRatioState] = useState<number>(
+    () => initialView.splitRatio
+  );
+  const [selectedFilePath, setSelectedFilePathState] = useState<string | null>(
+    () => initialView.previewFilePath
+  );
+  const [localhostUrl, setLocalhostUrlState] = useState<string | null>(
+    () => initialView.localhostUrl
+  );
 
   // Modals & Drawers state
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionRemote, setNewSessionRemote] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [quickFileOpen, setQuickFileOpen] = useState(false);
-  const [chatOpen, setChatOpen] = useState(false);
+  const [chatOpen, setChatOpenState] = useState<boolean>(
+    () => initialWorkspaceRef.current!.layout.chatDrawerOpen
+  );
   const [askAgentSession, setAskAgentSession] = useState<GatoSession | null>(
     null
   );
@@ -165,6 +240,7 @@ export default function App() {
     useState<GatoSession | null>(null);
   const [contextSessionTarget, setContextSessionTarget] =
     useState<GatoSession | null>(null);
+  const [fontSettingsOpen, setFontSettingsOpen] = useState(false);
 
   const dragStartRef = useRef<{ x: number; width: number } | null>(null);
   const latestSidebarWidthRef = useRef<number>(sidebarWidth);
@@ -175,36 +251,133 @@ export default function App() {
   splitOpenRef.current = splitOpen;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
+  const rightTabRef = useRef(rightTab);
+  rightTabRef.current = rightTab;
   const selectedSessionRef = useRef<GatoSession | null>(selectedSession);
   selectedSessionRef.current = selectedSession;
+  const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
+  selectedSessionIdRef.current = selectedSessionId;
+  const lastAppliedSessionIdRef = useRef<string | null>(selectedSessionId);
+  const sidebarCollapsedRef = useRef(sidebarCollapsed);
+  sidebarCollapsedRef.current = sidebarCollapsed;
+  const profileSessionsRef = useRef<GatoSession[]>(profileSessions);
+  profileSessionsRef.current = profileSessions;
+  const anyModalOpenRef = useRef(false);
+  anyModalOpenRef.current =
+    newSessionOpen ||
+    paletteOpen ||
+    quickFileOpen ||
+    chatOpen ||
+    askAgentSession !== null ||
+    renameSessionTarget !== null ||
+    contextSessionTarget !== null ||
+    fontSettingsOpen;
+
+  const handleFocusPrimaryPane = useCallback(() => {
+    focusGatoPane("primary", selectedSessionIdRef.current);
+  }, []);
+
+  const commitSessionView = useCallback(
+    (targetSessionId: string | null, patch: SessionViewPatch) => {
+      if (!targetSessionId) return;
+      patchSessionViewState(targetSessionId, patch);
+    },
+    []
+  );
+
+  const setActiveTab = useCallback(
+    (nextOrUpdater: StageTab | ((prev: StageTab) => StageTab)) => {
+      setActiveTabState((prev) => {
+        const next =
+          typeof nextOrUpdater === "function"
+            ? nextOrUpdater(prev)
+            : nextOrUpdater;
+        if (next !== prev) {
+          commitSessionView(selectedSessionIdRef.current, { primaryTab: next });
+        }
+        return next;
+      });
+    },
+    [commitSessionView]
+  );
+
+  const setRightTab = useCallback(
+    (next: SplitRightTab) => {
+      setRightTabState(next);
+      commitSessionView(selectedSessionIdRef.current, { secondaryTab: next });
+    },
+    [commitSessionView]
+  );
+
+  const setSplitRatio = useCallback(
+    (ratio: number) => {
+      setSplitRatioState(ratio);
+      commitSessionView(selectedSessionIdRef.current, { splitRatio: ratio });
+    },
+    [commitSessionView]
+  );
+
+  const setSelectedFilePath = useCallback(
+    (path: string | null) => {
+      setSelectedFilePathState(path);
+      commitSessionView(selectedSessionIdRef.current, {
+        previewFilePath: path,
+      });
+    },
+    [commitSessionView]
+  );
+
+  const setLocalhostUrl = useCallback(
+    (url: string | null) => {
+      setLocalhostUrlState(url);
+      commitSessionView(selectedSessionIdRef.current, { localhostUrl: url });
+    },
+    [commitSessionView]
+  );
+
+  const setChatOpen = useCallback(
+    (nextOrUpdater: boolean | ((prev: boolean) => boolean)) => {
+      setChatOpenState((prev) => {
+        const next =
+          typeof nextOrUpdater === "function"
+            ? nextOrUpdater(prev)
+            : nextOrUpdater;
+        if (next !== prev) {
+          patchGlobalLayout({ chatDrawerOpen: next });
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
-      } catch {
-        // ignore
-      }
+      patchGlobalLayout({ sidebarCollapsed: next });
       return next;
     });
   }, []);
 
   const handleToggleSplit = useCallback(() => {
-    setSplitOpen((prev) => {
+    setSplitOpenState((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem(SPLIT_OPEN_KEY, String(next));
-      } catch {
-        // ignore
+      const patch: SessionViewPatch = { splitOpen: next };
+      if (next) {
+        if (activeTabRef.current !== "chat") {
+          setRightTabState(activeTabRef.current);
+          setActiveTabState("chat");
+          patch.secondaryTab = activeTabRef.current;
+          patch.primaryTab = "chat";
+        } else if (rightTabRef.current === "chat") {
+          setRightTabState("agent");
+          patch.secondaryTab = "agent";
+        }
       }
-      if (next && activeTabRef.current !== "agent") {
-        setRightTab(activeTabRef.current);
-        setActiveTab("agent");
-      }
+      commitSessionView(selectedSessionIdRef.current, patch);
       return next;
     });
-  }, []);
+  }, [commitSessionView]);
 
   // rAF-throttled sidebar drag resize handlers
   const handleResizeStart = useCallback((e: React.MouseEvent) => {
@@ -251,14 +424,7 @@ export default function App() {
       }
       setResizingSidebar(false);
       dragStartRef.current = null;
-      try {
-        localStorage.setItem(
-          SIDEBAR_WIDTH_KEY,
-          String(latestSidebarWidthRef.current)
-        );
-      } catch {
-        // ignore
-      }
+      patchGlobalLayout({ sidebarWidth: latestSidebarWidthRef.current });
     };
 
     window.addEventListener("mousemove", onMove);
@@ -272,9 +438,24 @@ export default function App() {
     };
   }, [resizingSidebar]);
 
-  // Reset selectedFilePath when switching sessions
+  // Restore exact per-session stage state when switching sessions
   useEffect(() => {
-    setSelectedFilePath(null);
+    if (selectedSessionId === lastAppliedSessionIdRef.current) return;
+    lastAppliedSessionIdRef.current = selectedSessionId;
+
+    if (!selectedSessionId) {
+      setSelectedFilePathState(null);
+      setLocalhostUrlState(null);
+      return;
+    }
+
+    const view = getSessionViewState(loadWorkspaceState(), selectedSessionId);
+    setActiveTabState(view.primaryTab);
+    setRightTabState(view.secondaryTab);
+    setSplitOpenState(view.splitOpen);
+    setSplitRatioState(view.splitRatio);
+    setSelectedFilePathState(view.previewFilePath);
+    setLocalhostUrlState(view.localhostUrl);
   }, [selectedSessionId]);
 
   const openNewSession = useCallback(
@@ -296,48 +477,127 @@ export default function App() {
   const handleJumpToNextAttention = useCallback(() => {
     const target = jumpToNextAttention();
     if (target) {
-      setActiveTab("agent");
+      commitSessionView(target.id, { primaryTab: "chat" });
+      setActiveTabState("chat");
     }
-  }, [jumpToNextAttention]);
+  }, [commitSessionView, jumpToNextAttention]);
 
-  const handleOpenStageTab = useCallback((tab: StageTab) => {
-    if (splitOpenRef.current && tab !== "agent") {
-      setRightTab(tab);
+  const handleOpenStageTab = useCallback(
+    (tab: StageTab) => {
+      if (tab === "chat") {
+        if (
+          splitOpenRef.current &&
+          activeTabRef.current === "agent" &&
+          rightTabRef.current !== "chat"
+        ) {
+          setActiveTab("chat");
+        } else {
+          if (splitOpenRef.current) {
+            setSplitOpenState(false);
+          }
+          setActiveTabState("chat");
+          commitSessionView(selectedSessionIdRef.current, {
+            splitOpen: false,
+            primaryTab: "chat",
+          });
+        }
+        return;
+      }
+      if (splitOpenRef.current) {
+        if (activeTabRef.current === tab) {
+          setSplitOpenState(false);
+          commitSessionView(selectedSessionIdRef.current, { splitOpen: false });
+        } else {
+          setRightTab(tab);
+        }
+      } else {
+        setActiveTab(tab);
+      }
+    },
+    [commitSessionView, setActiveTab, setRightTab]
+  );
+
+  const handleOpenSplitTab = useCallback(
+    (tab: SplitRightTab) => {
+      const primary: StageTab = tab === "chat" ? "agent" : "chat";
+      setRightTabState(tab);
+      setSplitOpenState(true);
+      setActiveTabState(primary);
+      commitSessionView(selectedSessionIdRef.current, {
+        primaryTab: primary,
+        secondaryTab: tab,
+        splitOpen: true,
+      });
+    },
+    [commitSessionView]
+  );
+
+  const handleToggleRawTerminal = useCallback(() => {
+    if (!selectedSessionRef.current) return;
+    if (splitOpenRef.current) {
+      if (activeTabRef.current === "agent") {
+        if (rightTabRef.current === "chat") {
+          setSplitOpenState(false);
+          setActiveTabState("chat");
+          commitSessionView(selectedSessionIdRef.current, {
+            splitOpen: false,
+            primaryTab: "chat",
+          });
+        } else {
+          setActiveTab("chat");
+        }
+      } else if (rightTabRef.current === "agent") {
+        setSplitOpenState(false);
+        commitSessionView(selectedSessionIdRef.current, { splitOpen: false });
+      } else {
+        setRightTab("agent");
+      }
     } else {
-      setActiveTab(tab);
+      setActiveTab((cur) => (cur === "agent" ? "chat" : "agent"));
     }
-  }, []);
+  }, [commitSessionView, setActiveTab, setRightTab]);
 
   const handleOpenLazygit = useCallback(
     (session: GatoSession) => {
-      selectSession(session.id);
-      if (splitOpenRef.current) {
-        setRightTab("lazygit");
+      const targetView = getSessionViewState(loadWorkspaceState(), session.id);
+      if (targetView.splitOpen) {
+        commitSessionView(session.id, { secondaryTab: "lazygit" });
+        if (selectedSessionIdRef.current === session.id) {
+          setRightTabState("lazygit");
+        }
       } else {
-        setActiveTab("lazygit");
+        commitSessionView(session.id, { primaryTab: "lazygit" });
+        if (selectedSessionIdRef.current === session.id) {
+          setActiveTabState("lazygit");
+        }
       }
+      selectSession(session.id);
     },
-    [selectSession]
+    [commitSessionView, selectSession]
   );
 
-  const handleOpenFileInSplit = useCallback((path: string) => {
-    setSelectedFilePath(path);
-    setRightTab("files");
-    setSplitOpen(true);
-    setActiveTab("agent");
-    try {
-      localStorage.setItem(SPLIT_OPEN_KEY, "true");
-    } catch {
-      // ignore
-    }
-  }, []);
+  const handleOpenFileInSplit = useCallback(
+    (path: string) => {
+      setSelectedFilePathState(path);
+      setRightTabState("files");
+      setSplitOpenState(true);
+      setActiveTabState("chat");
+      commitSessionView(selectedSessionIdRef.current, {
+        primaryTab: "chat",
+        secondaryTab: "files",
+        splitOpen: true,
+        previewFilePath: path,
+      });
+    },
+    [commitSessionView]
+  );
 
   const handleMentionFileInAgent = useCallback(
     (path: string) => {
       const target = selectedSessionRef.current;
       if (!target) return;
       void sendSessionInput(target.id, `@${path} `, true);
-      notify(`Inserted @${path} into ${target.title}`, "success");
+      notify(`Inserted @${path} into ${target.title}`, "success", target.tool);
     },
     [notify, sendSessionInput]
   );
@@ -346,19 +606,21 @@ export default function App() {
     (created: GatoSession[]) => {
       setNewSessionOpen(false);
       if (created.length > 0) {
+        commitSessionView(created[0].id, { primaryTab: "chat" });
         selectSession(created[0].id);
-        setActiveTab("agent");
+        setActiveTabState("chat");
       }
       void refreshSessions();
       void refreshSshHosts();
     },
-    [refreshSessions, refreshSshHosts, selectSession]
+    [commitSessionView, refreshSessions, refreshSshHosts, selectSession]
   );
 
   // Stable void-returning wrappers so memo(WorkspaceSidebar) & memo(MainStage) never invalidate
-  const handleOpenChat = useCallback(() => setChatOpen(true), []);
+  const handleOpenChat = useCallback(() => setChatOpen(true), [setChatOpen]);
   const handleOpenQuickFile = useCallback(() => setQuickFileOpen(true), []);
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleOpenFontSettings = useCallback(() => setFontSettingsOpen(true), []);
   const handleRefreshAll = useCallback(() => {
     void refreshSessions();
     void refreshGitStatusForSelected(true);
@@ -408,9 +670,15 @@ export default function App() {
   );
   const handleForkSession = useCallback(
     (id: string) => {
-      void forkSession(id);
+      void forkSession(id).then((forked) => {
+        if (forked) {
+          commitSessionView(forked.id, { primaryTab: "chat", splitOpen: false });
+          setSplitOpenState(false);
+          setActiveTabState("chat");
+        }
+      });
     },
-    [forkSession]
+    [commitSessionView, forkSession]
   );
   const handleTrashSession = useCallback(
     (id: string) => {
@@ -440,6 +708,72 @@ export default function App() {
   // Global keyboard shortcuts (bound once per platform; reads refs for live state)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Vim-style pane & session navigation (`Ctrl+H/J/K/L` on macOS;
+      // `Ctrl+H/J/L` + `Alt+H/J/K/L` on Linux/Windows) works globally across
+      // Sidebar, Primary Agent/Chat, and Split panes whenever no modal is open.
+      const vimAction = classifyVimNavShortcut(e, isMac);
+      if (vimAction && !anyModalOpenRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+
+        const currentPane = getActiveFocusPane(
+          document.activeElement,
+          Boolean(selectedSessionIdRef.current)
+        );
+
+        if (vimAction === "focus-left") {
+          // If inside the sidebar filter input, Ctrl+H returns focus to the session list
+          if (currentPane === "sidebar" && isEditableElement(document.activeElement)) {
+            (document.activeElement as HTMLElement).blur();
+            focusGatoPane("sidebar", selectedSessionIdRef.current);
+            return;
+          }
+          const target = resolveHorizontalTarget(
+            currentPane,
+            "left",
+            splitOpenRef.current
+          );
+          if (target === "sidebar" && sidebarCollapsedRef.current) {
+            setSidebarCollapsed(false);
+            patchGlobalLayout({ sidebarCollapsed: false });
+            window.requestAnimationFrame(() => {
+              focusGatoPane("sidebar", selectedSessionIdRef.current);
+            });
+          } else {
+            focusGatoPane(target, selectedSessionIdRef.current);
+          }
+          return;
+        }
+
+        if (vimAction === "focus-right") {
+          const target = resolveHorizontalTarget(
+            currentPane,
+            "right",
+            splitOpenRef.current
+          );
+          focusGatoPane(target, selectedSessionIdRef.current);
+          return;
+        }
+
+        // Ctrl+J (next) / Ctrl+K (prev): step through visible sessions in sidebar order
+        const orderedIds = getOrderedSidebarSessionIds(profileSessionsRef.current);
+        const delta: 1 | -1 = vimAction === "next-session" ? 1 : -1;
+        const nextId = stepSessionId(
+          orderedIds,
+          selectedSessionIdRef.current,
+          delta
+        );
+        if (nextId) {
+          if (nextId !== selectedSessionIdRef.current) {
+            handleSelectSession(nextId);
+          }
+          window.requestAnimationFrame(() => {
+            focusGatoPane(currentPane, nextId);
+          });
+        }
+        return;
+      }
+
       const mod = isMac
         ? e.metaKey && !e.ctrlKey && !e.altKey
         : e.ctrlKey && !e.metaKey && !e.altKey;
@@ -474,12 +808,31 @@ export default function App() {
         handleToggleSplit();
         return;
       }
+      if (key === "1" && !e.shiftKey) {
+        e.preventDefault();
+        if (selectedSessionRef.current) {
+          if (splitOpenRef.current) {
+            setSplitOpenState(false);
+          }
+          setActiveTabState("chat");
+          commitSessionView(selectedSessionIdRef.current, {
+            splitOpen: false,
+            primaryTab: "chat",
+          });
+        }
+        return;
+      }
+      if ((key === "2" && !e.shiftKey) || (key === "t" && e.shiftKey)) {
+        e.preventDefault();
+        handleToggleRawTerminal();
+        return;
+      }
       if (key === "g" && !e.shiftKey) {
         e.preventDefault();
         if (splitOpenRef.current) {
           setRightTab("diff");
         } else {
-          setActiveTab((cur) => (cur === "diff" ? "agent" : "diff"));
+          setActiveTab((cur) => (cur === "diff" ? "chat" : "diff"));
         }
         return;
       }
@@ -491,16 +844,27 @@ export default function App() {
       if (key === "b" && !e.shiftKey) {
         e.preventDefault();
         toggleSidebar();
+        return;
+      }
+      if (key === "," && !e.shiftKey) {
+        e.preventDefault();
+        setFontSettingsOpen((v) => !v);
       }
     };
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
+    commitSessionView,
     handleJumpToNextAttention,
+    handleSelectSession,
+    handleToggleRawTerminal,
     handleToggleSplit,
     isMac,
     openNewSession,
+    setActiveTab,
+    setChatOpen,
+    setRightTab,
     toggleSidebar,
   ]);
 
@@ -534,7 +898,9 @@ export default function App() {
       {/* Resizable Liquid Glass Workspace Sidebar (directly over native macOS vibrancy) */}
       {!sidebarCollapsed && (
         <div
-          className="relative flex h-full shrink-0"
+          data-gato-pane="sidebar"
+          tabIndex={-1}
+          className="relative flex h-full shrink-0 outline-none"
           style={{ width: sidebarWidth }}
         >
           <WorkspaceSidebar
@@ -545,8 +911,6 @@ export default function App() {
             onSelectProfile={setSelectedProfile}
             selectedSessionId={selectedSessionId}
             onSelectSession={handleSelectSession}
-            attentionCount={attentionSessions.length}
-            onJumpToNextAttention={handleJumpToNextAttention}
             runningSinceById={runningSinceById}
             gitStatusBySessionId={gitStatusBySessionId}
             isMac={isMac}
@@ -564,6 +928,7 @@ export default function App() {
               bootstrapInfo?.config.archived_section_collapsed ?? true
             }
             onToggleSidebar={toggleSidebar}
+            onFocusPrimaryPane={handleFocusPrimaryPane}
             onOpenNewSession={openNewSession}
             onOpenRename={setRenameSessionTarget}
             onOpenAskAgent={setAskAgentSession}
@@ -577,6 +942,7 @@ export default function App() {
             onToggleUnread={handleToggleUnread}
             onPinSession={handlePinSession}
             onSetSessionColor={handleSetSessionColor}
+            forkingSessionId={forkingSessionId}
             onForkSession={handleForkSession}
             onTrashSession={handleTrashSession}
             onRestoreSession={handleRestoreSession}
@@ -592,14 +958,7 @@ export default function App() {
             onMouseDown={handleResizeStart}
             onDoubleClick={() => {
               setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
-              try {
-                localStorage.setItem(
-                  SIDEBAR_WIDTH_KEY,
-                  String(DEFAULT_SIDEBAR_WIDTH)
-                );
-              } catch {
-                // ignore
-              }
+              patchGlobalLayout({ sidebarWidth: DEFAULT_SIDEBAR_WIDTH });
             }}
             className="group absolute top-0 -right-1 bottom-0 z-20 w-2 cursor-col-resize"
           >
@@ -653,20 +1012,27 @@ export default function App() {
             activeTab={activeTab}
             splitOpen={splitOpen}
             rightTab={rightTab}
+            splitRatio={splitRatio}
             selectedFilePath={selectedFilePath}
+            localhostUrl={localhostUrl}
             detectedPorts={activeDetectedPorts}
             sidebarCollapsed={sidebarCollapsed}
             isMac={isMac}
+            forkingSessionId={forkingSessionId}
             onToggleSidebar={toggleSidebar}
             onPortDetected={recordDetectedPort}
             onChangeTab={setActiveTab}
             onToggleSplit={handleToggleSplit}
             onChangeRightTab={setRightTab}
+            onChangeSplitRatio={setSplitRatio}
             onSelectFile={setSelectedFilePath}
+            onChangeLocalhostUrl={setLocalhostUrl}
             onOpenChat={handleOpenChat}
             onOpenAskAgent={setAskAgentSession}
+            onForkSession={handleForkSession}
             onOpenQuickFile={handleOpenQuickFile}
             onOpenCommandPalette={handleOpenCommandPalette}
+            onOpenFontSettings={handleOpenFontSettings}
             onOpenNewSession={openNewSession}
             onRefreshSessions={handleRefreshAll}
             onNotify={notify}
@@ -711,6 +1077,8 @@ export default function App() {
             themes={availableThemes}
             activeThemeName={theme.name}
             attentionCount={attentionSessions.length}
+            isMac={isMac}
+            forkingSessionId={forkingSessionId}
             onClose={() => setPaletteOpen(false)}
             onSelectSession={handleSelectSession}
             onSelectProfile={setSelectedProfile}
@@ -718,11 +1086,15 @@ export default function App() {
               void setThemePreview(name, persist ?? true);
             }}
             onOpenNewSession={openNewSession}
+            onForkSession={handleForkSession}
             onJumpToNextAttention={handleJumpToNextAttention}
             onToggleSplit={handleToggleSplit}
             onOpenStageTab={handleOpenStageTab}
+            onOpenSplitTab={handleOpenSplitTab}
+            onToggleRawTerminal={handleToggleRawTerminal}
             onOpenQuickFile={handleOpenQuickFile}
             onOpenChat={handleOpenChat}
+            onOpenFontSettings={handleOpenFontSettings}
             onOpenExternal={handleOpenExternal}
           />
         </Suspense>
@@ -799,6 +1171,16 @@ export default function App() {
         </Suspense>
       )}
 
+      {fontSettingsOpen && (
+        <Suspense fallback={null}>
+          <FontSettingsModal
+            open={fontSettingsOpen}
+            isMac={isMac}
+            onClose={() => setFontSettingsOpen(false)}
+          />
+        </Suspense>
+      )}
+
       {/* Floating Liquid Glass Toast Stack */}
       {toasts.length > 0 && (
         <div
@@ -818,22 +1200,7 @@ export default function App() {
                       : "var(--glass-edge)",
               }}
             >
-              {toast.tone === "error" ? (
-                <AlertCircle
-                  className="h-4 w-4 shrink-0"
-                  style={{ color: "var(--gato-error)" }}
-                />
-              ) : toast.tone === "success" ? (
-                <CheckCircle2
-                  className="h-4 w-4 shrink-0"
-                  style={{ color: "var(--gato-running)" }}
-                />
-              ) : (
-                <Info
-                  className="h-4 w-4 shrink-0"
-                  style={{ color: "var(--gato-accent)" }}
-                />
-              )}
+              <ToastLeadingIcon toast={toast} />
               <span className="min-w-0 flex-1 leading-snug">
                 {toast.message}
               </span>

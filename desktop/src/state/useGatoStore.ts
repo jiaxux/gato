@@ -23,14 +23,19 @@ import {
   type ThemeSummary,
 } from "../lib/ipc";
 import { applyThemeToDocument, DEFAULT_THEME } from "../lib/theme";
-import type { ToastMessage, ToastTone } from "../lib/uiTypes";
+import type { NotifyFn, ToastMessage, ToastTone } from "../lib/uiTypes";
+import {
+  loadWorkspaceState,
+  persistSelectedProfile,
+  persistSelectedSessionId,
+  removeSessionViewState,
+  resolveHydratedSelectedSessionId,
+} from "../lib/workspaceState";
 
 const POLL_INTERVAL_MS = 2500;
 const GIT_CACHE_TTL_MS = 15_000;
 const BACKGROUND_GIT_CACHE_TTL_MS = 25_000;
 const MAX_DETECTED_PORTS_PER_SESSION = 6;
-const SELECTED_SESSION_STORAGE_KEY = "gato.desktop.selectedSessionId";
-const SELECTED_PROFILE_STORAGE_KEY = "gato.desktop.selectedProfile";
 
 /** Detect whether we are executing inside a live Tauri v2 WebView. */
 export function isTauriRuntime(): boolean {
@@ -114,8 +119,84 @@ function stringArrayEqual(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+export interface SessionNotifyState {
+  status: SessionStatus;
+  swarmActive: boolean;
+}
+
+export interface NativeNotificationPayload {
+  title: string;
+  body: string;
+  tool: string;
+}
+
+/**
+ * Pure transition rule for native OS notifications:
+ * - Suppresses `Idle` completion notifications while an Antigravity `/swarm` is
+ *   still active (`next.swarm_active === true`).
+ * - Still notifies on `Running -> Waiting` (approval/input prompts) and
+ *   `Running -> Error` (failures) even mid-swarm.
+ * - Fires `"<title> finished"` on `Running -> Idle` when `!next.swarm_active`,
+ *   OR on `swarm_active: true -> false` when the session is already `Idle` so
+ *   post-swarm completion is never missed.
+ */
+export function decideNativeNotification(
+  prev: SessionNotifyState | undefined,
+  next: Pick<
+    GatoSession,
+    | "title"
+    | "tool"
+    | "status"
+    | "swarm_active"
+    | "ssh_host"
+    | "branch"
+    | "project_path"
+    | "last_error"
+  >
+): NativeNotificationPayload | null {
+  if (!prev) return null;
+  const nextSwarmActive = Boolean(next.swarm_active);
+
+  if (next.status === "Idle" && nextSwarmActive) {
+    return null;
+  }
+
+  let kind: "waiting" | "error" | "finished" | null = null;
+  if (prev.status === "Running" && next.status === "Waiting") {
+    kind = "waiting";
+  } else if (prev.status === "Running" && next.status === "Error") {
+    kind = "error";
+  } else if (
+    prev.status === "Running" &&
+    next.status === "Idle" &&
+    !nextSwarmActive
+  ) {
+    kind = "finished";
+  } else if (prev.swarmActive && !nextSwarmActive && next.status === "Idle") {
+    kind = "finished";
+  }
+
+  if (!kind) return null;
+
+  const loc = next.ssh_host
+    ? `ssh:${next.ssh_host}`
+    : next.branch || basename(next.project_path);
+  const title =
+    kind === "waiting"
+      ? `${next.title} is waiting for input`
+      : kind === "error"
+        ? `${next.title} encountered an error`
+        : `${next.title} finished`;
+  const body =
+    kind === "error" && next.last_error
+      ? next.last_error
+      : `${next.tool} · ${loc}`;
+
+  return { title, body, tool: next.tool };
+}
+
 /** Allocation-free structural equality check so unchanged 2.5s polls reuse object identity. */
-function sessionEqual(a: GatoSession, b: GatoSession): boolean {
+export function sessionEqual(a: GatoSession, b: GatoSession): boolean {
   if (a === b) return true;
   if (
     a.id !== b.id ||
@@ -162,7 +243,8 @@ function sessionEqual(a: GatoSession, b: GatoSession): boolean {
     a.acp_agent !== b.acp_agent ||
     a.claude_fullscreen !== b.claude_fullscreen ||
     a.chat_unread !== b.chat_unread ||
-    a.chat_active !== b.chat_active
+    a.chat_active !== b.chat_active ||
+    Boolean(a.swarm_active) !== Boolean(b.swarm_active)
   ) {
     return false;
   }
@@ -300,7 +382,7 @@ export interface GatoStore {
 
   // Toasts
   toasts: ToastMessage[];
-  notify: (message: string, tone?: ToastTone) => void;
+  notify: NotifyFn;
   dismissToast: (id: number) => void;
 
   // Refresh & lifecycle operations
@@ -320,6 +402,7 @@ export interface GatoStore {
   toggleUnread: (id: string, unread: boolean) => Promise<void>;
   pinSession: (id: string, pinned: boolean) => Promise<void>;
   setSessionColor: (id: string, color: string | null) => Promise<void>;
+  forkingSessionId: string | null;
   forkSession: (sourceId: string, title?: string) => Promise<GatoSession | null>;
   trashSession: (id: string) => Promise<void>;
   restoreSession: (id: string) => Promise<void>;
@@ -349,6 +432,8 @@ export function useGatoStore(): GatoStore {
   });
   const [daemonRunning, setDaemonRunning] = useState(false);
   const [daemonError, setDaemonError] = useState<string | null>(null);
+  const [forkingSessionId, setForkingSessionId] = useState<string | null>(null);
+  const forkingSessionIdRef = useRef<string | null>(null);
 
   const [theme, setTheme] = useState<ThemePalette>(DEFAULT_THEME);
   const [availableThemes, setAvailableThemes] = useState<ThemeSummary[]>([]);
@@ -365,22 +450,19 @@ export function useGatoStore(): GatoStore {
 
   const [sessions, setSessions] = useState<GatoSession[]>([]);
   const [workspaceOrdering, setWorkspaceOrdering] = useState<string[]>([]);
-  const [selectedProfile, setSelectedProfileState] = useState<string>(() => {
-    try {
-      return localStorage.getItem(SELECTED_PROFILE_STORAGE_KEY) ?? "all";
-    } catch {
-      return "all";
-    }
-  });
-  const [selectedSessionId, setSelectedSessionIdState] = useState<
-    string | null
-  >(() => {
-    try {
-      return localStorage.getItem(SELECTED_SESSION_STORAGE_KEY);
-    } catch {
-      return null;
-    }
-  });
+  const initialWorkspaceRef = useRef<ReturnType<typeof loadWorkspaceState> | null>(null);
+  if (initialWorkspaceRef.current === null) {
+    initialWorkspaceRef.current = loadWorkspaceState();
+  }
+  const [selectedProfile, setSelectedProfileState] = useState<string>(
+    () => initialWorkspaceRef.current!.selectedProfile
+  );
+  const [selectedSessionId, setSelectedSessionIdState] = useState<string | null>(
+    () => initialWorkspaceRef.current!.selectedSessionId
+  );
+  const persistedSessionIdRef = useRef<string | null>(
+    initialWorkspaceRef.current.selectedSessionId
+  );
 
   const [runningSinceById, setRunningSinceById] = useState<
     Record<string, number>
@@ -395,7 +477,9 @@ export function useGatoStore(): GatoStore {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const toastSeqRef = useRef(1);
-  const prevStatusByIdRef = useRef<Map<string, SessionStatus>>(new Map());
+  const prevSessionNotifyStateRef = useRef<Map<string, SessionNotifyState>>(
+    new Map()
+  );
   const prevSessionsRef = useRef<GatoSession[]>([]);
   const prevOrderingRef = useRef<string[]>([]);
   const hasHydratedSessionsRef = useRef(false);
@@ -415,9 +499,9 @@ export function useGatoStore(): GatoStore {
   }, []);
 
   const notify = useCallback(
-    (message: string, tone: ToastTone = "info") => {
+    (message: string, tone: ToastTone = "info", tool?: string) => {
       const id = toastSeqRef.current++;
-      setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+      setToasts((prev) => [...prev.slice(-3), { id, message, tone, tool }]);
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, tone === "error" ? 4800 : 2800);
@@ -427,23 +511,14 @@ export function useGatoStore(): GatoStore {
 
   const setSelectedProfile = useCallback((profile: string) => {
     setSelectedProfileState(profile);
-    try {
-      localStorage.setItem(SELECTED_PROFILE_STORAGE_KEY, profile);
-    } catch {
-      // ignore storage errors
-    }
+    persistSelectedProfile(profile);
   }, []);
 
   const selectSession = useCallback((id: string | null) => {
     setSelectedSessionIdState(id);
-    try {
-      if (id) {
-        localStorage.setItem(SELECTED_SESSION_STORAGE_KEY, id);
-      } else {
-        localStorage.removeItem(SELECTED_SESSION_STORAGE_KEY);
-      }
-    } catch {
-      // ignore storage errors
+    if (id) {
+      persistedSessionIdRef.current = id;
+      persistSelectedSessionId(id);
     }
   }, []);
 
@@ -464,9 +539,13 @@ export function useGatoStore(): GatoStore {
    * - Tracks running turn start times & fires native OS transition alerts
    */
   const ingestSessions = useCallback(
-    (nextSessions: GatoSession[], ordering: string[]) => {
+    (
+      nextSessions: GatoSession[],
+      ordering: string[],
+      opts?: { silent?: boolean }
+    ) => {
       const now = Date.now();
-      const prevMap = prevStatusByIdRef.current;
+      const prevMap = prevSessionNotifyStateRef.current;
       const hydrated = hasHydratedSessionsRef.current;
 
       // Reconcile against previous sessions so unchanged items keep exact object identity
@@ -524,45 +603,34 @@ export function useGatoStore(): GatoStore {
         return changed ? next : prev;
       });
 
-      // Detect Running -> Waiting | Idle | Error transitions while window is unfocused
+      // Detect Running -> Waiting | Idle | Error and swarm completion transitions
+      // while window is unfocused (suppressing Idle while an Antigravity swarm is active).
       if (
+        !opts?.silent &&
         hydrated &&
         tauri &&
         typeof document !== "undefined" &&
         !document.hasFocus()
       ) {
         for (const s of reconciled) {
-          const prevStatus = prevMap.get(s.id);
-          if (
-            prevStatus === "Running" &&
-            (s.status === "Waiting" ||
-              s.status === "Idle" ||
-              s.status === "Error")
-          ) {
-            const loc = s.ssh_host
-              ? `ssh:${s.ssh_host}`
-              : s.branch || basename(s.project_path);
-            const title =
-              s.status === "Waiting"
-                ? `${s.title} is waiting for input`
-                : s.status === "Error"
-                  ? `${s.title} encountered an error`
-                  : `${s.title} finished`;
-            const body =
-              s.status === "Error" && s.last_error
-                ? s.last_error
-                : `${s.tool} · ${loc}`;
-            void gatoIpc.sendNativeNotification(title, body).catch(() => {});
+          const notif = decideNativeNotification(prevMap.get(s.id), s);
+          if (notif) {
+            void gatoIpc
+              .sendNativeNotification(notif.title, notif.body, notif.tool)
+              .catch(() => {});
           }
         }
       }
 
       if (sessionsChanged || !hydrated) {
-        const nextStatusMap = new Map<string, SessionStatus>();
+        const nextNotifyMap = new Map<string, SessionNotifyState>();
         for (const s of reconciled) {
-          nextStatusMap.set(s.id, s.status);
+          nextNotifyMap.set(s.id, {
+            status: s.status,
+            swarmActive: Boolean(s.swarm_active),
+          });
         }
-        prevStatusByIdRef.current = nextStatusMap;
+        prevSessionNotifyStateRef.current = nextNotifyMap;
         prevSessionsRef.current = reconciled;
         hasHydratedSessionsRef.current = true;
         setSessions(reconciled);
@@ -573,15 +641,21 @@ export function useGatoStore(): GatoStore {
         setWorkspaceOrdering(ordering);
       }
 
-      // Keep selection valid; auto-pick first live session if saved selection vanished
+      // Hydration-safe selection reconciliation:
+      // Never overwrites a persisted `selectedSessionId` while sessions are empty;
+      // restores exact saved session once disk/daemon sessions arrive; only falls
+      // back to the first live session when the saved session genuinely vanished.
       setSelectedSessionIdState((current) => {
-        if (current && reconciled.some((s) => s.id === current)) {
-          return current;
+        const { nextId, shouldPersist } = resolveHydratedSelectedSessionId({
+          currentId: current,
+          persistedId: persistedSessionIdRef.current,
+          sessions: reconciled,
+        });
+        if (shouldPersist && nextId) {
+          persistedSessionIdRef.current = nextId;
+          persistSelectedSessionId(nextId);
         }
-        const firstLive = reconciled.find(
-          (s) => !s.trashed_at && !s.archived_at
-        );
-        return firstLive?.id ?? reconciled[0]?.id ?? null;
+        return nextId;
       });
     },
     [tauri]
@@ -643,7 +717,7 @@ export function useGatoStore(): GatoStore {
     return task;
   }, [tauri]);
 
-  // Initial bootstrap & lean catalog hydration (agents & SSH hosts deferred)
+  // Initial single-IPC disk-first bootstrap (< 5ms first paint) + background live reconciliation
   useEffect(() => {
     let cancelled = false;
     async function init() {
@@ -668,7 +742,20 @@ export function useGatoStore(): GatoStore {
         if (boot.remote_ssh_tools?.length) {
           setRemoteSshTools(boot.remote_ssh_tools);
         }
+        if (boot.initial_profiles?.length) {
+          setProfiles(boot.initial_profiles);
+        }
+        // Hydrate sidebar + active terminal immediately from disk+muxd snapshot on frame 1!
+        if (boot.initial_sessions && boot.initial_sessions.length > 0) {
+          ingestSessions(
+            boot.initial_sessions,
+            boot.initial_workspace_ordering ?? [],
+            { silent: true }
+          );
+          setLoading(false);
+        }
 
+        // Reconcile against live `gato serve` in parallel without blocking first paint.
         const [sessionsRes, profilesRes] = await Promise.allSettled([
           gatoIpc.listSessions("all"),
           gatoIpc.listProfiles(),
@@ -678,8 +765,14 @@ export function useGatoStore(): GatoStore {
         if (sessionsRes.status === "fulfilled") {
           ingestSessions(
             sessionsRes.value.sessions ?? [],
-            sessionsRes.value.workspace_ordering ?? []
+            sessionsRes.value.workspace_ordering ?? [],
+            { silent: true }
           );
+          setDaemonRunning(true);
+          setDaemonError(null);
+        } else if (sessionsRes.status === "rejected") {
+          setDaemonRunning(false);
+          setDaemonError(formatError(sessionsRes.reason));
         }
         if (profilesRes.status === "fulfilled") {
           setProfiles(profilesRes.value);
@@ -868,7 +961,11 @@ export function useGatoStore(): GatoStore {
 
   useEffect(() => {
     if (!selId || selSsh || !selPath) return;
-    void fetchGitStatusByParams(selId, selPath, selBase, true, GIT_CACHE_TTL_MS);
+    // Defer initial git/PR lookup slightly so cold start & rapid session switches
+    // keep 100% uncontested IPC/CPU bandwidth for `pty_attach` and first paint.
+    const kickoffTimer = window.setTimeout(() => {
+      void fetchGitStatusByParams(selId, selPath, selBase, true, GIT_CACHE_TTL_MS);
+    }, 140);
     const interval = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void fetchGitStatusByParams(
@@ -880,7 +977,10 @@ export function useGatoStore(): GatoStore {
         );
       }
     }, GIT_CACHE_TTL_MS);
-    return () => window.clearInterval(interval);
+    return () => {
+      window.clearTimeout(kickoffTimer);
+      window.clearInterval(interval);
+    };
   }, [fetchGitStatusByParams, selBase, selId, selPath, selSsh]);
 
   // Lightly warm git stats (no PR lookup) for up to 6 active non-SSH sessions,
@@ -926,7 +1026,7 @@ export function useGatoStore(): GatoStore {
           );
         }
       })();
-    }, 350);
+    }, 1200);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -981,7 +1081,10 @@ export function useGatoStore(): GatoStore {
         next[idx] = updated;
       }
       prevSessionsRef.current = next;
-      prevStatusByIdRef.current.set(updated.id, updated.status);
+      prevSessionNotifyStateRef.current.set(updated.id, {
+        status: updated.status,
+        swarmActive: Boolean(updated.swarm_active),
+      });
       return next;
     });
   }, []);
@@ -990,20 +1093,24 @@ export function useGatoStore(): GatoStore {
   // Session & Workspace Actions (all referentially stable)
   // ==========================================================================
 
+  const toolForSessionId = useCallback((id: string): string | undefined => {
+    return prevSessionsRef.current.find((s) => s.id === id)?.tool;
+  }, []);
+
   const createSession = useCallback(
     async (payload: CreateSessionPayload): Promise<GatoSession | null> => {
       try {
         const created = await gatoIpc.createSession(payload);
         upsertSession(created);
         selectSession(created.id);
-        notify(`Created "${created.title}"`, "success");
+        notify(`Created "${created.title}"`, "success", created.tool);
         void refreshSessions();
         if (payload.ssh_host) {
           void refreshSshHosts();
         }
         return created;
       } catch (err) {
-        notify(`Failed to create session: ${formatError(err)}`, "error");
+        notify(`Failed to create session: ${formatError(err)}`, "error", payload.tool);
         return null;
       }
     },
@@ -1015,12 +1122,16 @@ export function useGatoStore(): GatoStore {
       try {
         const updated = await gatoIpc.startSession(id);
         upsertSession(updated);
-        notify(`Started "${updated.title}"`, "success");
+        notify(`Started "${updated.title}"`, "success", updated.tool);
       } catch (err) {
-        notify(`Failed to start session: ${formatError(err)}`, "error");
+        notify(
+          `Failed to start session: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const stopSession = useCallback(
@@ -1028,12 +1139,16 @@ export function useGatoStore(): GatoStore {
       try {
         const updated = await gatoIpc.stopSession(id);
         upsertSession(updated);
-        notify(`Stopped "${updated.title}"`, "info");
+        notify(`Stopped "${updated.title}"`, "info", updated.tool);
       } catch (err) {
-        notify(`Failed to stop session: ${formatError(err)}`, "error");
+        notify(
+          `Failed to stop session: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const renameSession = useCallback(
@@ -1041,13 +1156,13 @@ export function useGatoStore(): GatoStore {
       try {
         const updated = await gatoIpc.renameSession(id, title, renameBranch);
         upsertSession(updated);
-        notify(`Renamed to "${updated.title}"`, "success");
+        notify(`Renamed to "${updated.title}"`, "success", updated.tool);
       } catch (err) {
-        notify(`Rename failed: ${formatError(err)}`, "error");
+        notify(`Rename failed: ${formatError(err)}`, "error", toolForSessionId(id));
         throw err;
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const archiveSession = useCallback(
@@ -1059,13 +1174,18 @@ export function useGatoStore(): GatoStore {
           archived
             ? `Archived "${updated.title}"`
             : `Restored "${updated.title}" from archive`,
-          "info"
+          "info",
+          updated.tool
         );
       } catch (err) {
-        notify(`Archive update failed: ${formatError(err)}`, "error");
+        notify(
+          `Archive update failed: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const snoozeSession = useCallback(
@@ -1077,13 +1197,14 @@ export function useGatoStore(): GatoStore {
           minutes == null
             ? `Unsnoozed "${updated.title}"`
             : `Snoozed "${updated.title}" for ${minutes}m`,
-          "info"
+          "info",
+          updated.tool
         );
       } catch (err) {
-        notify(`Snooze failed: ${formatError(err)}`, "error");
+        notify(`Snooze failed: ${formatError(err)}`, "error", toolForSessionId(id));
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const toggleUnread = useCallback(
@@ -1092,10 +1213,14 @@ export function useGatoStore(): GatoStore {
         const updated = await gatoIpc.toggleUnread(id, unread);
         upsertSession(updated);
       } catch (err) {
-        notify(`Failed to update unread status: ${formatError(err)}`, "error");
+        notify(
+          `Failed to update unread status: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const pinSession = useCallback(
@@ -1105,13 +1230,18 @@ export function useGatoStore(): GatoStore {
         upsertSession(updated);
         notify(
           pinned ? `Pinned "${updated.title}"` : `Unpinned "${updated.title}"`,
-          "info"
+          "info",
+          updated.tool
         );
       } catch (err) {
-        notify(`Failed to update pin: ${formatError(err)}`, "error");
+        notify(
+          `Failed to update pin: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const setSessionColor = useCallback(
@@ -1120,27 +1250,44 @@ export function useGatoStore(): GatoStore {
         const updated = await gatoIpc.setSessionColor(id, color);
         upsertSession(updated);
       } catch (err) {
-        notify(`Failed to set color label: ${formatError(err)}`, "error");
+        notify(
+          `Failed to set color label: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const forkSession = useCallback(
     async (sourceId: string, title?: string): Promise<GatoSession | null> => {
+      if (forkingSessionIdRef.current !== null) {
+        return null;
+      }
+      forkingSessionIdRef.current = sourceId;
+      setForkingSessionId(sourceId);
       try {
         const forked = await gatoIpc.forkSession(sourceId, title);
         upsertSession(forked);
         selectSession(forked.id);
-        notify(`Forked into "${forked.title}"`, "success");
+        notify(`Forked into "${forked.title}"`, "success", forked.tool);
         void refreshSessions();
         return forked;
       } catch (err) {
-        notify(`Fork failed: ${formatError(err)}`, "error");
+        const detail = formatError(err).replace(/^Fork failed:\s*/i, "");
+        notify(
+          `Fork failed: ${detail}`,
+          "error",
+          toolForSessionId(sourceId)
+        );
         return null;
+      } finally {
+        forkingSessionIdRef.current = null;
+        setForkingSessionId(null);
       }
     },
-    [notify, refreshSessions, selectSession, upsertSession]
+    [notify, refreshSessions, selectSession, toolForSessionId, upsertSession]
   );
 
   const trashSession = useCallback(
@@ -1148,12 +1295,16 @@ export function useGatoStore(): GatoStore {
       try {
         const updated = await gatoIpc.trashSession(id, true);
         upsertSession(updated);
-        notify(`Moved "${updated.title}" to Trash`, "info");
+        notify(`Moved "${updated.title}" to Trash`, "info", updated.tool);
       } catch (err) {
-        notify(`Failed to trash session: ${formatError(err)}`, "error");
+        notify(
+          `Failed to trash session: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify, upsertSession]
+    [notify, toolForSessionId, upsertSession]
   );
 
   const restoreSession = useCallback(
@@ -1162,16 +1313,17 @@ export function useGatoStore(): GatoStore {
         const updated = await gatoIpc.restoreSession(id);
         upsertSession(updated);
         selectSession(updated.id);
-        notify(`Restored "${updated.title}"`, "success");
+        notify(`Restored "${updated.title}"`, "success", updated.tool);
       } catch (err) {
-        notify(`Restore failed: ${formatError(err)}`, "error");
+        notify(`Restore failed: ${formatError(err)}`, "error", toolForSessionId(id));
       }
     },
-    [notify, selectSession, upsertSession]
+    [notify, selectSession, toolForSessionId, upsertSession]
   );
 
   const deleteSession = useCallback(
     async (id: string, options?: DeleteSessionOptions) => {
+      const tool = toolForSessionId(id);
       try {
         await gatoIpc.deleteSession(id, options);
         setSessions((prev) => {
@@ -1179,14 +1331,18 @@ export function useGatoStore(): GatoStore {
           prevSessionsRef.current = next;
           return next;
         });
+        removeSessionViewState(id);
+        if (persistedSessionIdRef.current === id) {
+          persistedSessionIdRef.current = null;
+        }
         setSelectedSessionIdState((cur) => (cur === id ? null : cur));
-        notify("Deleted session", "info");
+        notify("Deleted session", "info", tool);
         void refreshSessions();
       } catch (err) {
-        notify(`Delete failed: ${formatError(err)}`, "error");
+        notify(`Delete failed: ${formatError(err)}`, "error", tool);
       }
     },
-    [notify, refreshSessions]
+    [notify, refreshSessions, toolForSessionId]
   );
 
   const openExternal = useCallback(
@@ -1222,10 +1378,14 @@ export function useGatoStore(): GatoStore {
       try {
         await gatoIpc.sendSessionInput(id, message, revive);
       } catch (err) {
-        notify(`Failed to send input: ${formatError(err)}`, "error");
+        notify(
+          `Failed to send input: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify]
+    [notify, toolForSessionId]
   );
 
   const openTerminal = useCallback(
@@ -1233,10 +1393,14 @@ export function useGatoStore(): GatoStore {
       try {
         await gatoIpc.openTerminal(id, 0);
       } catch (err) {
-        notify(`Failed to open terminal: ${formatError(err)}`, "error");
+        notify(
+          `Failed to open terminal: ${formatError(err)}`,
+          "error",
+          toolForSessionId(id)
+        );
       }
     },
-    [notify]
+    [notify, toolForSessionId]
   );
 
   return {
@@ -1284,6 +1448,7 @@ export function useGatoStore(): GatoStore {
     toggleUnread,
     pinSession,
     setSessionColor,
+    forkingSessionId,
     forkSession,
     trashSession,
     restoreSession,

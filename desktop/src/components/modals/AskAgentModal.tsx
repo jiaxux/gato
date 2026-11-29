@@ -286,6 +286,7 @@ function AskAgentModalInner({
       onNotify(
         `Told ${source.title} to ask ${target.title}${seqSuffix}`,
         "success",
+        source.tool,
       );
       onClose();
     } catch (err) {

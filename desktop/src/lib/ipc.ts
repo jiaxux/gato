@@ -91,6 +91,7 @@ export interface GatoSession {
   plan_summary: PlanSummary | null;
   chat_unread: number;
   chat_active: boolean;
+  swarm_active?: boolean;
 }
 
 export interface SessionsEnvelope {
@@ -416,6 +417,9 @@ export interface AppBootstrapInfo {
   available_themes: ThemeSummary[];
   config: GatoConfigSnapshot;
   remote_ssh_tools: string[];
+  initial_sessions?: GatoSession[];
+  initial_workspace_ordering?: string[];
+  initial_profiles?: ProfileInfo[];
 }
 
 export type MuxBackendKind = "native" | "tmux" | "direct";
@@ -427,6 +431,15 @@ export interface PtyAttachResult {
   tmux_session: string;
   reused_warm: boolean;
   backend?: MuxBackendKind;
+}
+
+export interface TerminalSnapshot {
+  /** Base64-encoded raw VT/ANSI terminal output bytes. */
+  data: string;
+  /** Unix epoch timestamp in milliseconds when the snapshot was last saved. */
+  saved_at_ms: number;
+  /** Raw byte length of the saved terminal snapshot. */
+  byte_len: number;
 }
 
 export type PtyEvent =
@@ -444,6 +457,55 @@ export interface ChatChangedEvent {
 export interface ConfigChangedEvent {
   theme: ThemePalette;
   default_profile: string;
+}
+
+export interface LocalMediaInfo {
+  exists: boolean;
+  kind: "image" | "pdf" | "video" | string | null;
+  mime: string | null;
+  sizeBytes: number;
+  resolvedPath: string | null;
+  filename: string;
+}
+
+export interface ChatTimelineToolCall {
+  id: string;
+  name: string;
+  status: "running" | "done" | "error" | string;
+  inputSummary: string | null;
+  outputPreview: string | null;
+  filePath: string | null;
+}
+
+export interface ChatTimelineItem {
+  id: string;
+  role: "user" | "assistant" | "system" | "status" | string;
+  markdown: string;
+  thinking: string | null;
+  toolCalls: ChatTimelineToolCall[];
+  timestamp: string | null;
+  turnId: string | null;
+  streaming: boolean;
+}
+
+export interface SessionChatTimeline {
+  sessionId: string;
+  source: "acp" | "jsonl" | "terminal_mirror" | "empty" | string;
+  viewMode: "structured" | "terminal" | string;
+  fingerprint: string;
+  unchanged: boolean;
+  items: ChatTimelineItem[];
+  canSendAcp: boolean;
+  canCancel: boolean;
+  agentRunning: boolean;
+  artifactDir: string | null;
+  transcriptPath: string | null;
+}
+
+export interface AcpPromptImage {
+  dataBase64: string;
+  mimeType: string;
+  name?: string;
 }
 
 // ============================================================================
@@ -498,8 +560,8 @@ export const gatoIpc = {
     invoke<GitQuickStatus>("get_git_quick_status", { projectPath, baseBranch, includePr }),
   detectProjectActions: (projectPath: string) =>
     invoke<ProjectAction[]>("detect_project_actions", { projectPath }),
-  sendNativeNotification: (title: string, body: string) =>
-    invoke<void>("send_native_notification", { title, body }),
+  sendNativeNotification: (title: string, body: string, tool?: string) =>
+    invoke<void>("send_native_notification", { title, body, tool }),
   forkSession: (sourceId: string, title?: string) =>
     invoke<GatoSession>("fork_session", { sourceId, title }),
   openTerminal: (id: string, index = 0) =>
@@ -538,6 +600,24 @@ export const gatoIpc = {
   instructChatAgent: (payload: InstructChatPayload) =>
     invoke<InstructChatResponse>("instruct_chat_agent", { payload }),
 
+  resolveLocalMedia: (path: string, root?: string, artifactDir?: string) =>
+    invoke<LocalMediaInfo>("resolve_local_media", { path, root, artifactDir }),
+  getSessionChatTimeline: (
+    id: string,
+    sinceFingerprint?: string,
+    limit?: number
+  ) =>
+    invoke<SessionChatTimeline>("get_session_chat_timeline", {
+      id,
+      sinceFingerprint,
+      limit,
+    }),
+  sendAcpPrompt: (id: string, prompt: string, images?: AcpPromptImage[]) =>
+    invoke<unknown>("send_acp_prompt", { id, prompt, images }),
+  cancelAcpTurn: (id: string) => invoke<unknown>("cancel_acp_turn", { id }),
+  switchSessionView: (id: string, view: "structured" | "terminal") =>
+    invoke<unknown>("switch_session_view", { id, view }),
+
   ptyAttach: (
     params: {
       sessionId: string;
@@ -575,6 +655,19 @@ export const gatoIpc = {
   ptyResize: (key: string, cols: number, rows: number) =>
     invoke<void>("pty_resize", { key, cols, rows }),
   ptyDetach: (key: string) => invoke<void>("pty_detach", { key }),
+  ptyGetSnapshot: (sessionId: string, paneKind: PtyPaneKind = "agent") =>
+    invoke<TerminalSnapshot | null>("pty_get_snapshot", { sessionId, paneKind }),
+
+  listInstalledFonts: (forceRefresh = false) =>
+    invoke<import("./fonts").InstalledFontInfo[]>("list_installed_fonts", {
+      forceRefresh,
+    }),
+  loadFontFamilyFaces: (family: string) =>
+    invoke<import("./fonts").FontFaceDescriptor[]>("load_font_family_faces", {
+      family,
+    }),
+  loadFontFaceBytes: (id: string) =>
+    invoke<ArrayBuffer>("load_font_face_bytes", { id }),
 
   onSessionsChanged: (cb: (ev: SessionsChangedEvent) => void): Promise<UnlistenFn> =>
     listen<SessionsChangedEvent>("gato:sessions-changed", (e) => cb(e.payload)),

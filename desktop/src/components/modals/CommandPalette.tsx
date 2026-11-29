@@ -16,17 +16,24 @@ import {
   FolderOpen,
   GitBranch,
   GitCompareArrows,
+  GitFork,
   Globe,
   MessageSquare,
+  MessageSquareText,
   Palette,
   Plus,
   Search,
   Server,
   Terminal,
+  Type,
   UserCircle2,
 } from "lucide-react";
 import type { GatoSession, ThemeSummary } from "../../lib/ipc";
-import { getToolIconPath, type CommandPaletteProps } from "../../lib/uiTypes";
+import {
+  canForkSession,
+  getToolIconPath,
+  type CommandPaletteProps,
+} from "../../lib/uiTypes";
 
 type PaletteSection = "Sessions" | "Actions" | "Profiles" | "Themes";
 
@@ -97,16 +104,22 @@ function CommandPaletteInner({
   themes,
   activeThemeName,
   attentionCount,
+  isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform),
+  forkingSessionId = null,
   onClose,
   onSelectSession,
   onSelectProfile,
   onSelectTheme,
   onOpenNewSession,
+  onForkSession,
   onJumpToNextAttention,
   onToggleSplit,
   onOpenStageTab,
+  onOpenSplitTab,
+  onToggleRawTerminal,
   onOpenQuickFile,
   onOpenChat,
+  onOpenFontSettings,
   onOpenExternal,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -288,6 +301,25 @@ function CommandPaletteInner({
           onOpenNewSession(true);
         },
       },
+      ...(activeSession && onForkSession && canForkSession(activeSession)
+        ? [
+            {
+              id: "action:fork-session",
+              label:
+                forkingSessionId === activeSession.id
+                  ? "Forking Session…"
+                  : "Fork Session",
+              subtitle: `Branch conversation from "${activeSession.title}" into a new session`,
+              keywords: `fork branch clone duplicate conversation ${activeSession.title} ${activeSession.tool}`,
+              icon: <GitFork className="h-4 w-4 text-[var(--gato-accent)]" />,
+              onSelect: () => {
+                if (forkingSessionId !== null) return;
+                onForkSession(activeSession.id);
+                onClose();
+              },
+            },
+          ]
+        : []),
       {
         id: "action:next-attention",
         label: "Jump to next waiting agent",
@@ -310,9 +342,69 @@ function CommandPaletteInner({
         },
       },
       {
+        id: "action:session-chat",
+        label: "Switch to Session Chat",
+        subtitle: "Unified Agent chat with GFM tables, activity timeline & inline media",
+        keywords: "agent session chat modern orca transcript markdown conversation view",
+        shortcut: isMac ? "⌘1" : "Ctrl+1",
+        icon: <MessageSquareText className="h-4 w-4 text-[var(--gato-accent)]" />,
+        onSelect: () => {
+          onOpenStageTab("chat");
+          onClose();
+        },
+      },
+      {
+        id: "action:toggle-raw-terminal",
+        label: "Toggle Raw Terminal",
+        subtitle: "Flip between unified Agent Chat and the raw Agent PTY terminal",
+        keywords: "raw agent terminal pty toggle console xterm switch",
+        shortcut: isMac ? "⌘2" : "Ctrl+2",
+        icon: <Terminal className="h-4 w-4 text-[var(--gato-terminal-active)]" />,
+        onSelect: () => {
+          if (onToggleRawTerminal) {
+            onToggleRawTerminal();
+          } else {
+            onOpenStageTab("agent");
+          }
+          onClose();
+        },
+      },
+      {
+        id: "action:split-raw-terminal",
+        label: "Split Raw Terminal Side-by-Side",
+        subtitle: "View Raw Agent PTY alongside the unified Agent Chat",
+        keywords: "split raw terminal pty side by side dual view agent chat",
+        icon: <Columns2 className="h-4 w-4 text-[var(--gato-accent)]" />,
+        onSelect: () => {
+          if (onOpenSplitTab) {
+            onOpenSplitTab("agent");
+          } else {
+            onToggleSplit();
+            onOpenStageTab("agent");
+          }
+          onClose();
+        },
+      },
+      {
+        id: "action:split-chat",
+        label: "Split Chat Side-by-Side",
+        subtitle: "View Agent Chat alongside the Raw Agent PTY terminal",
+        keywords: "split chat side by side dual view terminal orca",
+        icon: <Columns2 className="h-4 w-4 text-[var(--gato-accent)]" />,
+        onSelect: () => {
+          if (onOpenSplitTab) {
+            onOpenSplitTab("chat");
+          } else {
+            onToggleSplit();
+            onOpenStageTab("chat");
+          }
+          onClose();
+        },
+      },
+      {
         id: "action:toggle-split",
         label: "Toggle Split Pane",
-        subtitle: "Show or hide right-hand split view alongside Agent PTY",
+        subtitle: "Show or hide right-hand split view alongside Agent Chat",
         keywords: "split pane side by side",
         shortcut: "⌘\\",
         icon: <Columns2 className="h-4 w-4 text-[var(--gato-dimmed)]" />,
@@ -381,6 +473,23 @@ function CommandPaletteInner({
         ),
         onSelect: enterThemePicker,
       },
+      ...(onOpenFontSettings
+        ? [
+            {
+              id: "action:font-settings",
+              label: "Configure Fonts & Typography",
+              subtitle: "Terminal font family, size, line height & UI font",
+              keywords:
+                "font fonts typography typeface monospace nerd terminal ui size line height",
+              shortcut: isMac ? "⌘," : "Ctrl+,",
+              icon: <Type className="h-4 w-4 text-[var(--gato-accent)]" />,
+              onSelect: () => {
+                onClose();
+                onOpenFontSettings();
+              },
+            },
+          ]
+        : []),
     ];
 
     if (activeSession && !activeSession.ssh_host && activeSession.project_path) {
@@ -491,16 +600,22 @@ function CommandPaletteInner({
     themes,
     activeThemeName,
     attentionCount,
+    isMac,
+    forkingSessionId,
     hasQuery,
     onClose,
     onSelectSession,
     onSelectProfile,
     onOpenNewSession,
+    onForkSession,
     onJumpToNextAttention,
     onToggleSplit,
     onOpenStageTab,
+    onOpenSplitTab,
+    onToggleRawTerminal,
     onOpenQuickFile,
     onOpenChat,
+    onOpenFontSettings,
     onOpenExternal,
   ]);
 
@@ -559,6 +674,9 @@ function CommandPaletteInner({
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     event.stopPropagation();
+    const ctrlOnly =
+      event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+    const lowerKey = event.key.toLowerCase();
     if (event.key === "Escape") {
       event.preventDefault();
       if (subMode === "themes") {
@@ -568,17 +686,27 @@ function CommandPaletteInner({
       }
       return;
     }
-    if (event.key === "Backspace" && subMode === "themes" && query === "") {
+    if (
+      (event.key === "Backspace" || (ctrlOnly && lowerKey === "h")) &&
+      subMode === "themes" &&
+      query === ""
+    ) {
       event.preventDefault();
       exitThemePicker();
       return;
     }
-    if (event.key === "ArrowDown") {
+    if (
+      event.key === "ArrowDown" ||
+      (ctrlOnly && (lowerKey === "j" || lowerKey === "n"))
+    ) {
       event.preventDefault();
       if (listLength > 0) setActiveIndex((i) => (i + 1) % listLength);
       return;
     }
-    if (event.key === "ArrowUp") {
+    if (
+      event.key === "ArrowUp" ||
+      (ctrlOnly && (lowerKey === "k" || lowerKey === "p"))
+    ) {
       event.preventDefault();
       if (listLength > 0)
         setActiveIndex((i) => (i - 1 + listLength) % listLength);
@@ -642,6 +770,20 @@ function CommandPaletteInner({
             aria-label="Spotlight search"
             className="min-w-0 flex-1 bg-transparent text-sm text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none"
           />
+          {subMode === "all" && onOpenFontSettings && (
+            <button
+              type="button"
+              onClick={() => {
+                handleClose();
+                onOpenFontSettings();
+              }}
+              title={`Configure Fonts & Typography (${isMac ? "⌘," : "Ctrl+,"})`}
+              aria-label="Configure Fonts & Typography"
+              className="liquid-glass-pill hidden items-center rounded-lg px-2 py-1 text-[10.5px] font-semibold text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] sm:inline-flex cursor-pointer"
+            >
+              <span className="text-[var(--gato-accent)]">Aa</span>
+            </button>
+          )}
           {subMode === "all" && (
             <button
               type="button"

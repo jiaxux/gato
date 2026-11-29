@@ -14,14 +14,18 @@ import {
   Smartphone,
 } from "lucide-react";
 import { gatoIpc, type GatoSession } from "../lib/ipc";
-import type { ToastTone } from "../lib/uiTypes";
+import type { NotifyFn } from "../lib/uiTypes";
 
 export interface LocalhostPreviewPaneProps {
   session: GatoSession;
   detectedPorts: number[];
+  /** Previously saved localhost URL for this session (restored across restarts). */
+  savedUrl?: string | null;
+  /** Notify parent when the user navigates or auto-selects a preview URL. */
+  onUrlChange?: (url: string | null) => void;
   /** Disable iframe pointer capture while dragging the split handle. */
   isDraggingSplit?: boolean;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
 }
 
 const COMMON_PORTS = [5173, 3000, 8000, 8080, 4321];
@@ -41,12 +45,17 @@ function normalizeUrlInput(raw: string): string {
 export const LocalhostPreviewPane: React.FC<LocalhostPreviewPaneProps> = memo(({
   session,
   detectedPorts,
+  savedUrl = null,
+  onUrlChange,
   isDraggingSplit = false,
   onNotify,
 }) => {
-  const [activeUrl, setActiveUrl] = useState<string>(() =>
-    detectedPorts.length > 0 ? `http://localhost:${detectedPorts[0]}` : ""
-  );
+  const [activeUrl, setActiveUrl] = useState<string>(() => {
+    if (savedUrl && /^https?:\/\//i.test(savedUrl.trim())) {
+      return savedUrl.trim();
+    }
+    return detectedPorts.length > 0 ? `http://localhost:${detectedPorts[0]}` : "";
+  });
   const [urlDraft, setUrlDraft] = useState<string>(activeUrl);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [viewportMode, setViewportMode] = useState<"desktop" | "mobile">("desktop");
@@ -57,12 +66,18 @@ export const LocalhostPreviewPane: React.FC<LocalhostPreviewPaneProps> = memo(({
       const next = `http://localhost:${detectedPorts[0]}`;
       setActiveUrl(next);
       setUrlDraft(next);
+      onUrlChange?.(next);
     }
-  }, [activeUrl, detectedPorts]);
+  }, [activeUrl, detectedPorts, onUrlChange]);
 
-  // Reset URL if switching to a different session that has its own detected ports
+  // Restore saved URL (or fall back to session's detected port) on session switch
   useEffect(() => {
-    if (detectedPorts.length > 0) {
+    const cleanSaved =
+      savedUrl && /^https?:\/\//i.test(savedUrl.trim()) ? savedUrl.trim() : "";
+    if (cleanSaved) {
+      setActiveUrl(cleanSaved);
+      setUrlDraft(cleanSaved);
+    } else if (detectedPorts.length > 0) {
       const next = `http://localhost:${detectedPorts[0]}`;
       setActiveUrl(next);
       setUrlDraft(next);
@@ -73,13 +88,17 @@ export const LocalhostPreviewPane: React.FC<LocalhostPreviewPaneProps> = memo(({
     setReloadNonce((n) => n + 1);
   }, [session.id]);
 
-  const navigateTo = useCallback((url: string) => {
-    const normalized = normalizeUrlInput(url);
-    if (!normalized) return;
-    setActiveUrl(normalized);
-    setUrlDraft(normalized);
-    setReloadNonce((n) => n + 1);
-  }, []);
+  const navigateTo = useCallback(
+    (url: string) => {
+      const normalized = normalizeUrlInput(url);
+      if (!normalized) return;
+      setActiveUrl(normalized);
+      setUrlDraft(normalized);
+      onUrlChange?.(normalized);
+      setReloadNonce((n) => n + 1);
+    },
+    [onUrlChange]
+  );
 
   const handleOpenExternal = useCallback(async () => {
     const target = normalizeUrlInput(urlDraft || activeUrl);

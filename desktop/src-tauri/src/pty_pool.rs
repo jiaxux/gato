@@ -25,7 +25,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,14 +38,18 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot as tokio_oneshot};
 
 use crate::config_reader;
+use crate::env_path;
 use crate::models::{GatoConfigSnapshot, MuxBackendKind, PtyAttachResult, PtyEvent, PtyPaneKind};
 use crate::mux_native;
+use crate::session_snapshots;
 
 pub const MAX_WARM_PTYS: usize = 8;
 const REPLAY_RING_CAP: usize = 96 * 1024;
 const COALESCE_WINDOW: Duration = Duration::from_millis(6);
 const COALESCE_MAX_BYTES: usize = 64 * 1024;
 const INTERACTIVE_IDLE_THRESHOLD: Duration = Duration::from_millis(16);
+const CONFIG_CACHE_TTL: Duration = Duration::from_secs(5);
+const MUX_META_CACHE_TTL: Duration = Duration::from_millis(500);
 const TMUX_SOCKET_CACHE_TTL: Duration = Duration::from_secs(30);
 const TMUX_LIST_CACHE_TTL: Duration = Duration::from_millis(1500);
 
@@ -106,28 +110,40 @@ pub fn resolve_mux_preference(cfg: &GatoConfigSnapshot) -> MuxPreference {
     )
 }
 
+/// Resolve the absolute executable path to `tmux`, searching both current `PATH`
+/// and standard macOS/Linux user & Homebrew directories so LaunchServices GUI
+/// bundles (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`) still locate `/opt/homebrew/bin/tmux`.
+/// Avoids permanently caching `None` before the async login-shell PATH probe completes.
+pub fn resolve_tmux_binary() -> Option<PathBuf> {
+    static TMUX_BIN: RwLock<Option<Option<PathBuf>>> = RwLock::new(None);
+    if let Ok(guard) = TMUX_BIN.read() {
+        if let Some(ref cached) = *guard {
+            if cached.is_some() || env_path::is_login_shell_probe_complete() {
+                return cached.clone();
+            }
+        }
+    }
+    let resolved = env_path::resolve_binary("tmux");
+    if resolved.is_some() || env_path::is_login_shell_probe_complete() {
+        if let Ok(mut guard) = TMUX_BIN.write() {
+            *guard = Some(resolved.clone());
+        }
+    }
+    resolved
+}
+
+/// Controls whether [`PtyPool::attach_with_mode`] only attaches already-live
+/// backend panes (fast path before `ensure_session` HTTP) or falls back to dead
+/// `remain-on-exit` panes / standalone `DirectPty`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachMode {
+    LiveOnly,
+    Full,
+}
+
 /// Cached once-per-process check for whether `tmux` exists on this machine.
 pub fn tmux_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        for fixed in [
-            "/opt/homebrew/bin/tmux",
-            "/usr/local/bin/tmux",
-            "/usr/bin/tmux",
-        ] {
-            if Path::new(fixed).is_file() {
-                return true;
-            }
-        }
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                if dir.join("tmux").is_file() {
-                    return true;
-                }
-            }
-        }
-        false
-    })
+    resolve_tmux_binary().is_some()
 }
 
 /// Status summary surfaced during `bootstrap()`.
@@ -228,12 +244,29 @@ pub fn resolve_socket_choice(
     }
 }
 
+/// When neither `AOE_TMUX_SOCKET` nor `[tmux] socket_name` is explicitly set,
+/// return the alternate standard Gato tmux socket (`default` <-> `-L aoe`) so
+/// attaching never misses a live session hosted on the other standard server.
+pub fn alternate_standard_socket(
+    primary: &TmuxSocket,
+    has_explicit_override: bool,
+) -> Option<TmuxSocket> {
+    if has_explicit_override {
+        return None;
+    }
+    match primary {
+        TmuxSocket::Default => Some(TmuxSocket::Name(DEFAULT_ISOLATED_SOCKET_NAME.to_string())),
+        TmuxSocket::Name(name) if name == DEFAULT_ISOLATED_SOCKET_NAME => Some(TmuxSocket::Default),
+        _ => None,
+    }
+}
+
 /// Probe tmux's default socket (with `TMUX` unset) for any live `aoe_*` session.
 fn default_socket_has_aoe_sessions() -> bool {
-    if !tmux_available() {
+    let Some(tmux_bin) = resolve_tmux_binary() else {
         return false;
-    }
-    let Ok(output) = Command::new("tmux")
+    };
+    let Ok(output) = Command::new(&tmux_bin)
         .env_remove("TMUX")
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
@@ -331,10 +364,10 @@ pub fn match_live_tmux_session<'a>(
 }
 
 fn list_live_tmux_sessions_uncached(socket: &TmuxSocket) -> Vec<String> {
-    if !tmux_available() {
+    let Some(tmux_bin) = resolve_tmux_binary() else {
         return Vec::new();
-    }
-    let mut cmd = Command::new("tmux");
+    };
+    let mut cmd = Command::new(&tmux_bin);
     socket.apply_to_command(&mut cmd);
     cmd.env_remove("TMUX")
         .args(["list-sessions", "-F", "#{session_name}"]);
@@ -351,12 +384,38 @@ fn list_live_tmux_sessions_uncached(socket: &TmuxSocket) -> Vec<String> {
         .collect()
 }
 
+fn tmux_session_has_live_pane(socket: &TmuxSocket, tmux_session: &str) -> bool {
+    let Some(tmux_bin) = resolve_tmux_binary() else {
+        return false;
+    };
+    let mut cmd = Command::new(&tmux_bin);
+    socket.apply_to_command(&mut cmd);
+    cmd.env_remove("TMUX").args([
+        "list-panes",
+        "-t",
+        &format!("={tmux_session}"),
+        "-F",
+        "#{pane_dead}",
+    ]);
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.trim() == "0")
+}
+
 fn ensure_lazygit_tmux_session(
     socket: &TmuxSocket,
     session_id: &str,
     title: &str,
     working_dir: &str,
 ) -> Result<String> {
+    let tmux_bin =
+        resolve_tmux_binary().ok_or_else(|| anyhow!("tmux binary not found on this machine"))?;
     let live = list_live_tmux_sessions_uncached(socket);
     if let Some(existing) = match_live_tmux_session(
         live.iter().map(String::as_str),
@@ -369,22 +428,25 @@ fn ensure_lazygit_tmux_session(
     let safe_title = sanitize_session_name(title);
     let short_id: String = session_id.chars().take(8).collect();
     let name = format!("{TOOL_PREFIX}lazygit_{safe_title}_{short_id}");
+    let lazygit_prog = resolve_cmd_program("lazygit");
 
-    let mut cmd = Command::new("tmux");
+    let mut cmd = Command::new(&tmux_bin);
     socket.apply_to_command(&mut cmd);
-    cmd.env_remove("TMUX").args([
-        "new-session",
-        "-d",
-        "-s",
-        &name,
-        "-c",
-        if working_dir.trim().is_empty() {
-            "."
-        } else {
-            working_dir
-        },
-        "lazygit",
-    ]);
+    cmd.env("PATH", env_path::enriched_path_os())
+        .env_remove("TMUX")
+        .args([
+            "new-session",
+            "-d",
+            "-s",
+            &name,
+            "-c",
+            if working_dir.trim().is_empty() {
+                "."
+            } else {
+                working_dir
+            },
+            &lazygit_prog,
+        ]);
     let out = cmd
         .output()
         .context("failed to spawn lazygit tmux session")?;
@@ -392,7 +454,7 @@ fn ensure_lazygit_tmux_session(
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!("Failed to start lazygit session: {}", stderr.trim());
     }
-    let mut opt = Command::new("tmux");
+    let mut opt = Command::new(&tmux_bin);
     socket.apply_to_command(&mut opt);
     let _ = opt
         .env_remove("TMUX")
@@ -403,8 +465,11 @@ fn ensure_lazygit_tmux_session(
 }
 
 fn send_tmux_refresh_client_async(socket: TmuxSocket, tmux_session: String) {
+    let Some(tmux_bin) = resolve_tmux_binary() else {
+        return;
+    };
     thread::spawn(move || {
-        let mut cmd = Command::new("tmux");
+        let mut cmd = Command::new(&tmux_bin);
         socket.apply_to_command(&mut cmd);
         let _ = cmd
             .env_remove("TMUX")
@@ -415,6 +480,10 @@ fn send_tmux_refresh_client_async(socket: TmuxSocket, tmux_session: String) {
 
 pub fn make_pty_key(session_id: &str, pane_kind: PtyPaneKind) -> String {
     format!("{session_id}:{}", pane_kind.as_str())
+}
+
+pub fn parse_pty_key(key: &str) -> Option<(&str, &str)> {
+    key.rsplit_once(':')
 }
 
 // ============================================================================
@@ -860,6 +929,7 @@ impl WarmTransport {
 }
 
 struct WarmPty {
+    key: String,
     backend: MuxBackendKind,
     session_name: String,
     transport: Arc<WarmTransport>,
@@ -867,9 +937,39 @@ struct WarmPty {
     active_channel: Arc<Mutex<Option<Channel<PtyEvent>>>>,
     replay_ring: Arc<Mutex<VecDeque<u8>>>,
     alive: Arc<AtomicBool>,
+    suppress_snapshot_save: Arc<AtomicBool>,
 }
 
 impl WarmPty {
+    fn snapshot_bytes(&self, prefer_native_rehydration: bool) -> Vec<u8> {
+        if prefer_native_rehydration {
+            if let Some(rehyd) = self.transport.capture_native_rehydration() {
+                if !rehyd.is_empty() {
+                    return rehyd;
+                }
+            }
+        }
+        snapshot_replay_ring(&self.replay_ring)
+    }
+
+    fn save_snapshot_async_if_enabled(&self, app_dir: &Path, prefer_native_rehydration: bool) {
+        if self.suppress_snapshot_save.load(Ordering::Acquire) {
+            return;
+        }
+        let Some((sid, kind)) = parse_pty_key(&self.key) else {
+            return;
+        };
+        let bytes = self.snapshot_bytes(prefer_native_rehydration);
+        if !bytes.is_empty() {
+            session_snapshots::save_snapshot_async(
+                app_dir.to_path_buf(),
+                sid.to_string(),
+                kind,
+                bytes,
+            );
+        }
+    }
+
     fn detach_client(self) {
         if let Ok(mut ch) = self.active_channel.lock() {
             *ch = None;
@@ -902,14 +1002,18 @@ impl PoolState {
         self.lru.push_back(key.to_string());
     }
 
-    fn evict_if_needed(&mut self) {
+    fn evict_if_needed(&mut self, app_dir: &Path) {
         while self.entries.len() >= MAX_WARM_PTYS {
             let Some(oldest) = self.lru.pop_front() else {
                 break;
             };
             if let Some(pty) = self.entries.remove(&oldest) {
                 tracing::debug!(key = %oldest, "Evicting oldest warm attach client from LRU pool");
-                thread::spawn(move || pty.detach_client());
+                let app_dir_owned = app_dir.to_path_buf();
+                thread::spawn(move || {
+                    pty.save_snapshot_async_if_enabled(&app_dir_owned, true);
+                    pty.detach_client();
+                });
             }
         }
     }
@@ -929,11 +1033,15 @@ impl PoolState {
     }
 }
 
+type CachedMuxMeta = (Instant, PathBuf, Option<Vec<mux_native::PaneStatusMeta>>);
+
 pub struct PtyPool {
     app_dir: PathBuf,
     state: Mutex<PoolState>,
+    config_cache: Mutex<Option<(Instant, GatoConfigSnapshot)>>,
+    mux_meta_cache: Mutex<Option<CachedMuxMeta>>,
     tmux_socket_cache: Mutex<Option<(Instant, TmuxSocket)>>,
-    tmux_sessions_cache: Mutex<Option<(Instant, Vec<String>)>>,
+    tmux_sessions_cache: Mutex<Option<(Instant, TmuxSocket, Vec<String>)>>,
 }
 
 impl PtyPool {
@@ -945,19 +1053,68 @@ impl PtyPool {
                 lru: VecDeque::new(),
                 direct_entries: HashMap::new(),
             }),
+            config_cache: Mutex::new(None),
+            mux_meta_cache: Mutex::new(None),
             tmux_socket_cache: Mutex::new(None),
             tmux_sessions_cache: Mutex::new(None),
         }
     }
 
-    /// Clear cached socket & session-list probes (called when `config.toml` changes).
+    /// Clear cached config, muxd metadata, and tmux probes (called when `config.toml` changes).
     pub fn invalidate_caches(&self) {
+        if let Ok(mut g) = self.config_cache.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.mux_meta_cache.lock() {
+            *g = None;
+        }
         if let Ok(mut g) = self.tmux_socket_cache.lock() {
             *g = None;
         }
         if let Ok(mut g) = self.tmux_sessions_cache.lock() {
             *g = None;
         }
+    }
+
+    fn load_config_cached(&self) -> GatoConfigSnapshot {
+        if let Ok(guard) = self.config_cache.lock() {
+            if let Some((ts, ref cfg)) = *guard {
+                if ts.elapsed() < CONFIG_CACHE_TTL {
+                    return cfg.clone();
+                }
+            }
+        }
+        let fresh = config_reader::load_config_snapshot(&self.app_dir);
+        if let Ok(mut guard) = self.config_cache.lock() {
+            *guard = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
+    /// Fetch every `gato __muxd` pane's `(name, dead, exit_code)` in ONE Unix-socket
+    /// round-trip (~0.14 ms), cached for 500ms so rapid session clicks & cold-boot
+    /// `bootstrap()` -> `pty_attach()` share the exact same probe with zero extra RPCs.
+    ///
+    /// Returns `Some(panes)` when `gato __muxd` is running, or `None` when absent.
+    pub fn list_native_panes_cached(
+        &self,
+        bypass_cache: bool,
+    ) -> Option<Vec<mux_native::PaneStatusMeta>> {
+        let native_sock = mux_native::resolve_native_mux_socket(&self.app_dir);
+        if !bypass_cache {
+            if let Ok(guard) = self.mux_meta_cache.lock() {
+                if let Some((ts, ref cached_sock, ref cached)) = *guard {
+                    if *cached_sock == native_sock && ts.elapsed() < MUX_META_CACHE_TTL {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+        let fresh = mux_native::list_pane_metadata(&native_sock).ok().flatten();
+        if let Ok(mut guard) = self.mux_meta_cache.lock() {
+            *guard = Some((Instant::now(), native_sock, fresh.clone()));
+        }
+        fresh
     }
 
     pub fn is_warm_alive(&self, key: &str) -> bool {
@@ -967,8 +1124,96 @@ impl PtyPool {
     }
 
     pub fn prefers_direct_mode(&self) -> bool {
-        let cfg = config_reader::load_config_snapshot(&self.app_dir);
+        let cfg = self.load_config_cached();
         resolve_mux_preference(&cfg) == MuxPreference::Direct
+    }
+
+    /// Return `true` when `gato __muxd` or `tmux` already hosts a live,
+    /// non-dead pane for `(session_id, pane_kind)`.
+    ///
+    /// Uses single-round-trip `Metadata(all)` for `muxd` (1 socket call instead of
+    /// `List` + `Metadata`).
+    pub fn has_live_pane(&self, session_id: &str, pane_kind: PtyPaneKind) -> bool {
+        if pane_kind == PtyPaneKind::Lazygit {
+            return false;
+        }
+        let cfg = self.load_config_cached();
+        let pref = resolve_mux_preference(&cfg);
+        if pref == MuxPreference::Direct {
+            return false;
+        }
+
+        let check_native = || -> bool {
+            #[cfg(not(unix))]
+            {
+                false
+            }
+            #[cfg(unix)]
+            {
+                let Some(panes) = self.list_native_panes_cached(false) else {
+                    return false;
+                };
+                if panes.iter().any(|p| {
+                    !p.dead
+                        && match_live_tmux_session([p.name.as_str()], session_id, pane_kind)
+                            .is_some()
+                }) {
+                    return true;
+                }
+                let Some(fresh) = self.list_native_panes_cached(true) else {
+                    return false;
+                };
+                fresh.iter().any(|p| {
+                    !p.dead
+                        && match_live_tmux_session([p.name.as_str()], session_id, pane_kind)
+                            .is_some()
+                })
+            }
+        };
+
+        let check_tmux = || -> bool {
+            if !tmux_available() {
+                return false;
+            }
+            let socket = self.resolve_tmux_socket_cached(Some(&cfg));
+            let live = self.list_live_tmux_sessions_cached(&socket, false);
+            if let Some(matched) =
+                match_live_tmux_session(live.iter().map(String::as_str), session_id, pane_kind)
+            {
+                if tmux_session_has_live_pane(&socket, &matched) {
+                    return true;
+                }
+            }
+            let has_explicit_override = std::env::var(TMUX_SOCKET_ENV)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+                || cfg.tmux_socket_name.is_some();
+            if let Some(alt_socket) = alternate_standard_socket(&socket, has_explicit_override) {
+                let alt_live = list_live_tmux_sessions_uncached(&alt_socket);
+                if let Some(matched) = match_live_tmux_session(
+                    alt_live.iter().map(String::as_str),
+                    session_id,
+                    pane_kind,
+                ) {
+                    if tmux_session_has_live_pane(&alt_socket, &matched) {
+                        if let Ok(mut guard) = self.tmux_socket_cache.lock() {
+                            *guard = Some((Instant::now(), alt_socket.clone()));
+                        }
+                        if let Ok(mut guard) = self.tmux_sessions_cache.lock() {
+                            *guard = Some((Instant::now(), alt_socket, alt_live));
+                        }
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        match pref {
+            MuxPreference::Tmux => check_tmux() || check_native(),
+            MuxPreference::Auto | MuxPreference::Native => check_native() || check_tmux(),
+            MuxPreference::Direct => false,
+        }
     }
 
     fn resolve_tmux_socket_cached(&self, cfg: Option<&GatoConfigSnapshot>) -> TmuxSocket {
@@ -999,8 +1244,8 @@ impl PtyPool {
         }
         if !bypass_cache {
             if let Ok(guard) = self.tmux_sessions_cache.lock() {
-                if let Some((ts, ref list)) = *guard {
-                    if ts.elapsed() < TMUX_LIST_CACHE_TTL {
+                if let Some((ts, ref cached_sock, ref list)) = *guard {
+                    if cached_sock == socket && ts.elapsed() < TMUX_LIST_CACHE_TTL {
                         return list.clone();
                     }
                 }
@@ -1008,7 +1253,7 @@ impl PtyPool {
         }
         let fresh = list_live_tmux_sessions_uncached(socket);
         if let Ok(mut guard) = self.tmux_sessions_cache.lock() {
-            *guard = Some((Instant::now(), fresh.clone()));
+            *guard = Some((Instant::now(), socket.clone(), fresh.clone()));
         }
         fresh
     }
@@ -1024,22 +1269,41 @@ impl PtyPool {
     /// Compute full multiplexer status snapshot using an already-loaded config
     /// (zero extra TOML parses in `bootstrap()`).
     pub fn mux_status_snapshot(&self, cfg: &GatoConfigSnapshot) -> MuxStatusSnapshot {
+        self.mux_status_snapshot_with_known_running(cfg, None)
+    }
+
+    /// Fast-path variant for `bootstrap()` when `list_native_panes_cached()` has
+    /// already probed `gato __muxd` in the same pass (zero duplicate socket connects
+    /// and skips spawning `tmux list-sessions` when `gato __muxd` is active!).
+    pub fn mux_status_snapshot_with_known_running(
+        &self,
+        cfg: &GatoConfigSnapshot,
+        known_native_running: Option<bool>,
+    ) -> MuxStatusSnapshot {
         let pref = resolve_mux_preference(cfg);
         let native_sock = mux_native::resolve_native_mux_socket(&self.app_dir);
-        let pong = if pref != MuxPreference::Direct {
-            mux_native::probe_daemon(&native_sock)
-        } else {
-            None
-        };
-        let mux_daemon_running = pong.is_some();
-        let mux_vt_engine = pong
-            .as_ref()
-            .map(|p| p.vt_backend.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| cfg.mux_vt_engine.clone());
+        let (mux_daemon_running, mux_vt_engine) =
+            if pref == MuxPreference::Direct || known_native_running == Some(false) {
+                (false, cfg.mux_vt_engine.clone())
+            } else if known_native_running == Some(true) {
+                (true, cfg.mux_vt_engine.clone())
+            } else {
+                let pong = mux_native::probe_daemon(&native_sock);
+                let running = pong.is_some();
+                let vt = pong
+                    .as_ref()
+                    .map(|p| p.vt_backend.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| cfg.mux_vt_engine.clone());
+                (running, vt)
+            };
 
         let has_tmux = tmux_available();
-        let tmux_socket = if has_tmux {
+        // Avoid spawning a synchronous `tmux list-sessions` subprocess during cold
+        // bootstrap when `gato __muxd` is already running and preferred.
+        let skip_tmux_socket_probe =
+            mux_daemon_running && matches!(pref, MuxPreference::Auto | MuxPreference::Native);
+        let tmux_socket = if has_tmux && !skip_tmux_socket_probe {
             Some(self.resolve_tmux_socket_cached(Some(cfg)).display_label())
         } else {
             None
@@ -1125,6 +1389,24 @@ impl PtyPool {
         on_event: Channel<PtyEvent>,
         rt_handle: Option<TokioHandle>,
     ) -> Result<PtyAttachResult> {
+        self.attach_with_mode(req, on_event, rt_handle, AttachMode::Full)
+    }
+
+    /// Attach with explicit [`AttachMode`]:
+    /// - [`AttachMode::LiveOnly`]: single-pass fast path that attaches directly to
+    ///   warm slots or already-live `muxd`/`tmux` panes (using single-round-trip
+    ///   cached `Metadata(all)` — zero redundant `has_live_pane` / `List` / `Ping`
+    ///   round-trips!), returning `"No live ..."` without touching dead panes so
+    ///   `pty_attach` can trigger `ensure_session` only when genuinely needed.
+    /// - [`AttachMode::Full`]: refreshes live caches, allows dead `remain-on-exit`
+    ///   `muxd` fallback, and falls back to standalone `DirectPty` when appropriate.
+    pub fn attach_with_mode(
+        &self,
+        req: AttachRequest,
+        on_event: Channel<PtyEvent>,
+        rt_handle: Option<TokioHandle>,
+        mode: AttachMode,
+    ) -> Result<PtyAttachResult> {
         let key = make_pty_key(&req.session_id, req.pane_kind);
         let cols = req.cols.max(20);
         let rows = req.rows.max(5);
@@ -1190,7 +1472,7 @@ impl PtyPool {
         }
 
         // 2. Cold attach: resolve preference and probe live backends cleanly.
-        let cfg = config_reader::load_config_snapshot(&self.app_dir);
+        let cfg = self.load_config_cached();
         let pref = resolve_mux_preference(&cfg);
         let native_sock = mux_native::resolve_native_mux_socket(&self.app_dir);
 
@@ -1198,26 +1480,64 @@ impl PtyPool {
             return self.spawn_direct_pty(&req, &key, cols, rows, on_event, rt_handle);
         }
 
-        let try_native = |pool: &Self| -> Result<Option<PtyAttachResult>> {
+        let live_only = mode == AttachMode::LiveOnly;
+        let force_fresh_caches = mode == AttachMode::Full;
+        let mut native_daemon_present = false;
+
+        let try_native = |pool: &Self,
+                          allow_dead: bool,
+                          skipped_dead: Option<&mut bool>,
+                          daemon_present: &mut bool|
+         -> Result<Option<PtyAttachResult>> {
             #[cfg(not(unix))]
             {
-                let _ = pool;
+                let _ = (pool, allow_dead, skipped_dead, daemon_present);
                 return Ok(None);
             }
             #[cfg(unix)]
             {
-                let Ok(live) = mux_native::list_sessions(&native_sock) else {
-                    return Ok(None);
+                let find_match = |panes: &[mux_native::PaneStatusMeta]| {
+                    panes
+                        .iter()
+                        .find(|p| {
+                            match_live_tmux_session(
+                                [p.name.as_str()],
+                                &req.session_id,
+                                req.pane_kind,
+                            )
+                            .is_some()
+                        })
+                        .cloned()
                 };
-                if let Some(existing) = match_live_tmux_session(
-                    live.iter().map(String::as_str),
-                    &req.session_id,
-                    req.pane_kind,
-                ) {
+
+                let panes = match pool.list_native_panes_cached(force_fresh_caches) {
+                    Some(p) => {
+                        *daemon_present = true;
+                        p
+                    }
+                    None => return Ok(None),
+                };
+
+                let mut matched = find_match(&panes);
+                if matched.is_none() && !force_fresh_caches {
+                    // Cache miss bypass: refresh once (~0.14 ms) in case pane just started.
+                    if let Some(fresh) = pool.list_native_panes_cached(true) {
+                        *daemon_present = true;
+                        matched = find_match(&fresh);
+                    }
+                }
+
+                if let Some(pane) = matched {
+                    if !allow_dead && pane.dead {
+                        if let Some(flag) = skipped_dead {
+                            *flag = true;
+                        }
+                        return Ok(None);
+                    }
                     return pool
                         .attach_native_mux(
                             &native_sock,
-                            &existing,
+                            &pane.name,
                             &key,
                             cols,
                             rows,
@@ -1226,21 +1546,28 @@ impl PtyPool {
                         )
                         .map(Some);
                 }
+
                 // For Lazygit when `gato __muxd` is running, host it in muxd so TUI & Desktop share it.
-                if req.pane_kind == PtyPaneKind::Lazygit
-                    && mux_native::probe_daemon(&native_sock).is_some()
-                {
+                if req.pane_kind == PtyPaneKind::Lazygit {
                     let safe_title = sanitize_session_name(&req.title);
                     let short_id: String = req.session_id.chars().take(8).collect();
                     let name = format!("{TOOL_PREFIX}lazygit_{safe_title}_{short_id}");
                     let wd = resolve_local_working_dir(&req.working_dir);
+                    let lazygit_cmd = env_path::resolve_binary("lazygit")
+                        .map(|p| shell_quote(&p.to_string_lossy()))
+                        .unwrap_or_else(|| "lazygit".to_string());
+                    let mut spawn_env = HashMap::new();
+                    spawn_env.insert(
+                        "PATH".to_string(),
+                        env_path::enriched_path_os().to_string_lossy().into_owned(),
+                    );
                     let spawn_res = mux_native::spawn_session(
                         &native_sock,
                         mux_native::SpawnRequest {
                             name: name.clone(),
                             working_dir: wd,
-                            command: Some("lazygit".to_string()),
-                            env: HashMap::new(),
+                            command: Some(lazygit_cmd),
+                            env: spawn_env,
                             cols,
                             rows,
                             scrollback_lines: cfg.mux_scrollback_lines,
@@ -1268,49 +1595,54 @@ impl PtyPool {
             }
         };
 
-        let try_tmux =
-            |pool: &Self, allow_create_lazygit: bool| -> Result<Option<PtyAttachResult>> {
-                if !tmux_available() {
-                    return Ok(None);
-                }
-                let socket = pool.resolve_tmux_socket_cached(Some(&cfg));
-                if req.pane_kind == PtyPaneKind::Lazygit && allow_create_lazygit {
-                    let name = ensure_lazygit_tmux_session(
-                        &socket,
-                        &req.session_id,
-                        &req.title,
-                        &req.working_dir,
-                    )?;
-                    return pool
-                        .attach_tmux(
-                            socket,
-                            &name,
-                            &key,
-                            cols,
-                            rows,
-                            on_event.clone(),
-                            rt_handle.clone(),
-                        )
-                        .map(Some);
-                }
+        let try_tmux = |pool: &Self,
+                        allow_create_lazygit: bool|
+         -> Result<Option<PtyAttachResult>> {
+            if !tmux_available() {
+                return Ok(None);
+            }
+            let socket = pool.resolve_tmux_socket_cached(Some(&cfg));
+            if req.pane_kind == PtyPaneKind::Lazygit && allow_create_lazygit {
+                let name = ensure_lazygit_tmux_session(
+                    &socket,
+                    &req.session_id,
+                    &req.title,
+                    &req.working_dir,
+                )?;
+                return pool
+                    .attach_tmux(
+                        socket,
+                        &name,
+                        &key,
+                        cols,
+                        rows,
+                        on_event.clone(),
+                        rt_handle.clone(),
+                    )
+                    .map(Some);
+            }
 
-                let live = pool.list_live_tmux_sessions_cached(&socket, false);
-                let matched = match_live_tmux_session(
-                    live.iter().map(String::as_str),
+            let live = pool.list_live_tmux_sessions_cached(&socket, force_fresh_caches);
+            let matched = match_live_tmux_session(
+                live.iter().map(String::as_str),
+                &req.session_id,
+                req.pane_kind,
+            )
+            .or_else(|| {
+                if force_fresh_caches {
+                    return None;
+                }
+                // Cache miss bypass: re-query live tmux once in case the session just started.
+                let fresh = pool.list_live_tmux_sessions_cached(&socket, true);
+                match_live_tmux_session(
+                    fresh.iter().map(String::as_str),
                     &req.session_id,
                     req.pane_kind,
                 )
-                .or_else(|| {
-                    // Cache miss bypass: re-query live tmux once in case the session just started.
-                    let fresh = pool.list_live_tmux_sessions_cached(&socket, true);
-                    match_live_tmux_session(
-                        fresh.iter().map(String::as_str),
-                        &req.session_id,
-                        req.pane_kind,
-                    )
-                });
+            });
 
-                if let Some(tmux_session) = matched {
+            if let Some(tmux_session) = matched {
+                if !live_only || tmux_session_has_live_pane(&socket, &tmux_session) {
                     return pool
                         .attach_tmux(
                             socket,
@@ -1323,43 +1655,119 @@ impl PtyPool {
                         )
                         .map(Some);
                 }
-                Ok(None)
-            };
+            }
 
+            // If no explicit tmux socket override is configured, also probe the alternate
+            // standard Gato socket (`default` <-> `-L aoe`) so a cached socket choice never
+            // misses a live session hosted on the other standard server.
+            let has_explicit_override = std::env::var(TMUX_SOCKET_ENV)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+                || cfg.tmux_socket_name.is_some();
+            if let Some(alt_socket) = alternate_standard_socket(&socket, has_explicit_override) {
+                let alt_live = list_live_tmux_sessions_uncached(&alt_socket);
+                if let Some(tmux_session) = match_live_tmux_session(
+                    alt_live.iter().map(String::as_str),
+                    &req.session_id,
+                    req.pane_kind,
+                ) {
+                    if !live_only || tmux_session_has_live_pane(&alt_socket, &tmux_session) {
+                        if let Ok(mut guard) = pool.tmux_socket_cache.lock() {
+                            *guard = Some((Instant::now(), alt_socket.clone()));
+                        }
+                        if let Ok(mut guard) = pool.tmux_sessions_cache.lock() {
+                            *guard = Some((Instant::now(), alt_socket.clone(), alt_live));
+                        }
+                        return pool
+                            .attach_tmux(
+                                alt_socket,
+                                &tmux_session,
+                                &key,
+                                cols,
+                                rows,
+                                on_event.clone(),
+                                rt_handle.clone(),
+                            )
+                            .map(Some);
+                    }
+                }
+            }
+            Ok(None)
+        };
+
+        let mut backend_errors: Vec<String> = Vec::new();
         match pref {
             MuxPreference::Tmux => {
-                if let Some(res) = try_tmux(self, true)? {
-                    return Ok(res);
+                match try_tmux(self, true) {
+                    Ok(Some(res)) => return Ok(res),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(key = %key, error = %e, "tmux attach attempt failed; trying fallback");
+                        backend_errors.push(format!("tmux: {e}"));
+                    }
                 }
-                if let Some(res) = try_native(self)? {
-                    return Ok(res);
+                match try_native(self, !live_only, None, &mut native_daemon_present) {
+                    Ok(Some(res)) => return Ok(res),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(key = %key, error = %e, "native mux fallback failed");
+                        backend_errors.push(format!("native mux: {e}"));
+                    }
                 }
-                // Fallback to DirectPty when tmux isn't installed at all.
-                if !tmux_available() {
+                // Fallback to DirectPty when tmux isn't installed at all (only in Full mode
+                // or for Lazygit, so LiveOnly still lets daemon ensure start muxd first).
+                if !tmux_available() && (!live_only || req.pane_kind == PtyPaneKind::Lazygit) {
                     return self.spawn_direct_pty(&req, &key, cols, rows, on_event, rt_handle);
                 }
             }
             MuxPreference::Auto | MuxPreference::Native => {
-                if let Some(res) = try_native(self)? {
-                    return Ok(res);
+                // First prefer live (non-dead) native mux panes so a `remain-on-exit`
+                // dead muxd pane never shadows a live tmux session for the same ID.
+                let mut native_skipped_dead = false;
+                match try_native(
+                    self,
+                    false,
+                    Some(&mut native_skipped_dead),
+                    &mut native_daemon_present,
+                ) {
+                    Ok(Some(res)) => return Ok(res),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(key = %key, error = %e, "native mux attach attempt failed; trying tmux/direct fallback");
+                        backend_errors.push(format!("native mux: {e}"));
+                    }
                 }
                 // For Lazygit under Auto/Native: attach to existing tmux lazygit if already live,
                 // otherwise spawn directly in `DirectPty` (ZERO tmux required!).
-                if let Some(res) = try_tmux(self, false)? {
-                    return Ok(res);
+                match try_tmux(self, false) {
+                    Ok(Some(res)) => return Ok(res),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(key = %key, error = %e, "tmux attach attempt failed");
+                        backend_errors.push(format!("tmux: {e}"));
+                    }
                 }
-                if req.pane_kind == PtyPaneKind::Lazygit || !tmux_available() {
+                // If neither muxd nor tmux had a live pane, still attach a dead
+                // `remain-on-exit` muxd pane in Full mode so its final output & exit code display.
+                if !live_only && native_skipped_dead {
+                    match try_native(self, true, None, &mut native_daemon_present) {
+                        Ok(Some(res)) => return Ok(res),
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(key = %key, error = %e, "native mux dead-pane attach failed");
+                            backend_errors.push(format!("native mux: {e}"));
+                        }
+                    }
+                }
+                if req.pane_kind == PtyPaneKind::Lazygit || (!live_only && !tmux_available()) {
                     return self.spawn_direct_pty(&req, &key, cols, rows, on_event, rt_handle);
                 }
             }
             MuxPreference::Direct => unreachable!(),
         }
 
-        // Neither muxd nor tmux had a live pane. If `tmux` IS installed and a daemon
-        // is expected to own this pane, return a descriptive "No live ..." error so
-        // `TerminalPane.tsx` can trigger `ensureSession`/`openTerminal` retry; if the
-        // retry still finds no mux/tmux pane, callers can use DirectPty when tmux is absent.
-        let sock_desc = if mux_native::probe_daemon(&native_sock).is_some() {
+        // Neither muxd nor tmux had a live pane (or every attempted backend errored).
+        let sock_desc = if native_daemon_present {
             format!("native mux: {}", native_sock.display())
         } else if tmux_available() {
             format!(
@@ -1369,6 +1777,15 @@ impl PtyPool {
         } else {
             "direct-pty".to_string()
         };
+        if !backend_errors.is_empty() {
+            bail!(
+                "Could not attach {} session '{}' ({}): {}",
+                req.pane_kind.as_str(),
+                req.session_id,
+                sock_desc,
+                backend_errors.join("; ")
+            );
+        }
         bail!(
             "No live {} session found for '{}' ({}). Start or ensure the session first.",
             req.pane_kind.as_str(),
@@ -1389,8 +1806,20 @@ impl PtyPool {
         on_event: Channel<PtyEvent>,
         rt_handle: Option<TokioHandle>,
     ) -> Result<PtyAttachResult> {
-        let mut attached = mux_native::attach_stream(sock, session_name, cols, rows)?;
+        let attached = mux_native::attach_stream(sock, session_name, cols, rows)?;
+        self.attach_native_mux_stream(sock, session_name, key, attached, on_event, rt_handle)
+    }
 
+    #[cfg(unix)]
+    fn attach_native_mux_stream(
+        &self,
+        sock: &Path,
+        session_name: &str,
+        key: &str,
+        mut attached: mux_native::NativeAttachedStream,
+        on_event: Channel<PtyEvent>,
+        rt_handle: Option<TokioHandle>,
+    ) -> Result<PtyAttachResult> {
         // Deliver initial VT snapshot immediately for crisp zero-flicker rehydration.
         let rehydration = mux_native::build_rehydration_bytes(
             &attached.snapshot.vt_bytes,
@@ -1402,6 +1831,14 @@ impl PtyPool {
         // `gato __muxd` drops its subscriber), and never pollute/evict the 8-slot LRU.
         if attached.snapshot.dead {
             if !rehydration.is_empty() {
+                if let Some((sid, kind)) = parse_pty_key(key) {
+                    session_snapshots::save_snapshot_async(
+                        self.app_dir.clone(),
+                        sid.to_string(),
+                        kind,
+                        rehydration.clone(),
+                    );
+                }
                 let _ = on_event.send(PtyEvent::Data {
                     data: BASE64.encode(&rehydration),
                 });
@@ -1423,6 +1860,7 @@ impl PtyPool {
         let active_channel = Arc::new(Mutex::new(Some(on_event.clone())));
         let replay_ring = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_RING_CAP)));
         let alive = Arc::new(AtomicBool::new(true));
+        let suppress_snapshot_save = Arc::new(AtomicBool::new(false));
 
         if !rehydration.is_empty() {
             push_replay_ring(&replay_ring, &rehydration);
@@ -1436,6 +1874,8 @@ impl PtyPool {
         let ch_ref = Arc::clone(&active_channel);
         let ring_ref = Arc::clone(&replay_ring);
         let alive_ref = Arc::clone(&alive);
+        let suppress_ref = Arc::clone(&suppress_snapshot_save);
+        let app_dir_for_thread = self.app_dir.clone();
         let key_for_thread = key.to_string();
 
         let thread_tag: String = key.chars().take(12).collect();
@@ -1490,6 +1930,21 @@ impl PtyPool {
                         }
                     }
                 }
+                // Persist last visible output asynchronously so stopped/restarted sessions
+                // recall where the dialogue paused without blocking reader cleanup.
+                if !suppress_ref.load(Ordering::Acquire) {
+                    if let Some((sid, kind)) = parse_pty_key(&key_for_thread) {
+                        let snap_bytes = snapshot_replay_ring(&ring_ref);
+                        if !snap_bytes.is_empty() {
+                            session_snapshots::save_snapshot_async(
+                                app_dir_for_thread,
+                                sid.to_string(),
+                                kind,
+                                snap_bytes,
+                            );
+                        }
+                    }
+                }
                 // Shut down the shared kernel socket immediately so `gato __muxd`
                 // drops this connection's `SubGuard` subscriber right away even
                 // while `WarmTransport::NativeMux.writer` awaits pool cleanup.
@@ -1506,6 +1961,7 @@ impl PtyPool {
         });
 
         let warm = WarmPty {
+            key: key.to_string(),
             backend: MuxBackendKind::Native,
             session_name: session_name.to_string(),
             transport,
@@ -1513,6 +1969,7 @@ impl PtyPool {
             active_channel,
             replay_ring,
             alive,
+            suppress_snapshot_save,
         };
 
         self.insert_attach_client(key.to_string(), warm);
@@ -1546,11 +2003,15 @@ impl PtyPool {
             })
             .context("openpty failed")?;
 
-        let mut cmd = CommandBuilder::new("tmux");
+        let tmux_bin = resolve_tmux_binary()
+            .ok_or_else(|| anyhow!("tmux binary not found in PATH or standard directories"))?;
+        let mut cmd = CommandBuilder::new(&tmux_bin);
         socket.apply_to_pty_command(&mut cmd);
         cmd.arg("attach-session");
         cmd.arg("-t");
         cmd.arg(format!("={tmux_session}"));
+        cmd.env("PATH", env_path::enriched_path_os());
+        ensure_utf8_locale(&mut cmd);
         cmd.env_remove("TMUX");
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -1573,6 +2034,7 @@ impl PtyPool {
         let active_channel = Arc::new(Mutex::new(Some(on_event)));
         let replay_ring = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_RING_CAP)));
         let alive = Arc::new(AtomicBool::new(true));
+        let suppress_snapshot_save = Arc::new(AtomicBool::new(false));
         let sink = OutputSink::new(rt_handle, Arc::clone(&active_channel));
 
         let transport = Arc::new(WarmTransport::Tmux {
@@ -1585,16 +2047,19 @@ impl PtyPool {
 
         spawn_pty_reader_thread(
             key.to_string(),
+            self.app_dir.clone(),
             reader,
             Arc::clone(&active_channel),
             Arc::clone(&replay_ring),
             Arc::clone(&alive),
+            Arc::clone(&suppress_snapshot_save),
             sink.clone(),
             Arc::clone(&transport),
             "tmux client detached or session exited",
         )?;
 
         let warm = WarmPty {
+            key: key.to_string(),
             backend: MuxBackendKind::Tmux,
             session_name: tmux_session.to_string(),
             transport,
@@ -1602,6 +2067,7 @@ impl PtyPool {
             active_channel,
             replay_ring,
             alive,
+            suppress_snapshot_save,
         };
 
         self.insert_attach_client(key.to_string(), warm);
@@ -1654,6 +2120,7 @@ impl PtyPool {
         let active_channel = Arc::new(Mutex::new(Some(on_event)));
         let replay_ring = Arc::new(Mutex::new(VecDeque::with_capacity(REPLAY_RING_CAP)));
         let alive = Arc::new(AtomicBool::new(true));
+        let suppress_snapshot_save = Arc::new(AtomicBool::new(false));
         let sink = OutputSink::new(rt_handle, Arc::clone(&active_channel));
 
         let transport = Arc::new(WarmTransport::DirectPty {
@@ -1664,16 +2131,19 @@ impl PtyPool {
 
         spawn_pty_reader_thread(
             key.to_string(),
+            self.app_dir.clone(),
             reader,
             Arc::clone(&active_channel),
             Arc::clone(&replay_ring),
             Arc::clone(&alive),
+            Arc::clone(&suppress_snapshot_save),
             sink.clone(),
             Arc::clone(&transport),
             "direct native PTY session exited",
         )?;
 
         let warm = WarmPty {
+            key: key.to_string(),
             backend: MuxBackendKind::Direct,
             session_name: label.clone(),
             transport,
@@ -1681,6 +2151,7 @@ impl PtyPool {
             active_channel,
             replay_ring,
             alive,
+            suppress_snapshot_save,
         };
 
         // Insert into `direct_entries` (immune to LRU eviction) and clean up any
@@ -1690,7 +2161,11 @@ impl PtyPool {
             pool.direct_entries.insert(key.to_string(), warm)
         };
         if let Some(old) = replaced {
-            thread::spawn(move || old.terminate_owned());
+            let app_dir_owned = self.app_dir.clone();
+            thread::spawn(move || {
+                old.save_snapshot_async_if_enabled(&app_dir_owned, false);
+                old.terminate_owned();
+            });
         }
 
         Ok(PtyAttachResult {
@@ -1705,14 +2180,18 @@ impl PtyPool {
         let replaced = {
             let mut pool = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !pool.entries.contains_key(&key) {
-                pool.evict_if_needed();
+                pool.evict_if_needed(&self.app_dir);
             }
             let prev = pool.entries.insert(key.clone(), warm);
             pool.touch(&key);
             prev
         };
         if let Some(old) = replaced {
-            thread::spawn(move || old.detach_client());
+            let app_dir_owned = self.app_dir.clone();
+            thread::spawn(move || {
+                old.save_snapshot_async_if_enabled(&app_dir_owned, false);
+                old.detach_client();
+            });
         }
     }
 
@@ -1745,15 +2224,26 @@ impl PtyPool {
     }
 
     /// Detach a single warm client:
-    /// - For `NativeMux` / `Tmux`: closes attach client ONLY (backing session stays live).
-    /// - For `DirectPty`: disconnects UI channel ONLY while alive (owned process keeps running!),
-    ///   or removes & cleans up already-exited `DirectPty` entries so dead FDs/rings never leak.
+    /// - For `NativeMux` / `Tmux`: saves terminal snapshot asynchronously, then closes attach
+    ///   client ONLY (backing session stays live).
+    /// - For `DirectPty`: snapshots ring buffer asynchronously, disconnects UI channel ONLY while
+    ///   alive (owned process keeps running!), or removes & cleans up already-exited `DirectPty`
+    ///   entries so dead FDs/rings never leak.
     pub fn detach(&self, key: &str) {
+        let mut live_direct_snap: Option<(String, String, Vec<u8>)> = None;
         let (removed_attach, removed_dead_direct) = {
             let mut pool = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(direct) = pool.direct_entries.get(key) {
                 if let Ok(mut ch) = direct.active_channel.lock() {
                     *ch = None;
+                }
+                if !direct.suppress_snapshot_save.load(Ordering::Acquire) {
+                    if let Some((sid, kind)) = parse_pty_key(key) {
+                        let bytes = snapshot_replay_ring(&direct.replay_ring);
+                        if !bytes.is_empty() {
+                            live_direct_snap = Some((sid.to_string(), kind.to_string(), bytes));
+                        }
+                    }
                 }
                 let dead = if !direct.alive.load(Ordering::Acquire) {
                     pool.direct_entries.remove(key)
@@ -1766,18 +2256,90 @@ impl PtyPool {
                 (pool.entries.remove(key), None)
             }
         };
+        if let Some((sid, kind, bytes)) = live_direct_snap {
+            session_snapshots::save_snapshot_async(self.app_dir.clone(), sid, &kind, bytes);
+        }
         if let Some(pty) = removed_attach {
-            thread::spawn(move || pty.detach_client());
+            let app_dir_owned = self.app_dir.clone();
+            thread::spawn(move || {
+                pty.save_snapshot_async_if_enabled(&app_dir_owned, true);
+                pty.detach_client();
+            });
         }
         if let Some(dead) = removed_dead_direct {
-            thread::spawn(move || dead.terminate_owned());
+            let app_dir_owned = self.app_dir.clone();
+            thread::spawn(move || {
+                dead.save_snapshot_async_if_enabled(&app_dir_owned, false);
+                dead.terminate_owned();
+            });
         }
     }
 
-    /// Explicitly detach attach clients AND terminate any Desktop-owned `DirectPty`
-    /// processes for `session_id` across `pane_kinds` (invoked by `stop_session`,
-    /// `delete_session`, `trash_session`, and `archive_session(kill_pane=true)`).
-    pub fn terminate_direct_for_session(&self, session_id: &str, pane_kinds: &[PtyPaneKind]) {
+    /// Capture and synchronously persist the current terminal screen/scrollback
+    /// for `(session_id, pane_kind)` BEFORE stopping a session — works BOTH when
+    /// the pane is warm in `PtyPool` AND when it is running unattached in `gato __muxd`.
+    pub fn capture_and_save_live_snapshot(&self, session_id: &str, pane_kind: PtyPaneKind) {
+        let key = make_pty_key(session_id, pane_kind);
+        let warm_snapshot_handle = {
+            let pool = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            pool.get(&key).map(|p| {
+                (
+                    Arc::clone(&p.transport),
+                    Arc::clone(&p.replay_ring),
+                    p.suppress_snapshot_save.load(Ordering::Acquire),
+                )
+            })
+        };
+
+        if let Some((transport, ring, suppressed)) = warm_snapshot_handle {
+            if suppressed {
+                return;
+            }
+            let bytes = transport
+                .capture_native_rehydration()
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| snapshot_replay_ring(&ring));
+            if !bytes.is_empty() {
+                let _ = session_snapshots::save_snapshot_sync(
+                    &self.app_dir,
+                    session_id,
+                    pane_kind.as_str(),
+                    &bytes,
+                );
+                return;
+            }
+        }
+
+        // Fallback for an unattached live `gato __muxd` pane (e.g. stopped directly
+        // from the sidebar before the user opened it in this app launch).
+        #[cfg(unix)]
+        if let Some(panes) = self.list_native_panes_cached(false) {
+            if let Some(pane) = panes.iter().find(|p| {
+                match_live_tmux_session([p.name.as_str()], session_id, pane_kind).is_some()
+            }) {
+                let native_sock = mux_native::resolve_native_mux_socket(&self.app_dir);
+                if let Ok(snap) = mux_native::capture_vt_snapshot(&native_sock, &pane.name) {
+                    let rehyd =
+                        mux_native::build_rehydration_bytes(&snap.vt_bytes, snap.alternate_screen);
+                    if !rehyd.is_empty() {
+                        let _ = session_snapshots::save_snapshot_sync(
+                            &self.app_dir,
+                            session_id,
+                            pane_kind.as_str(),
+                            &rehyd,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn terminate_for_session_inner(
+        &self,
+        session_id: &str,
+        pane_kinds: &[PtyPaneKind],
+        save_snapshots: bool,
+    ) {
         let mut to_detach = Vec::new();
         let mut to_terminate = Vec::new();
         {
@@ -1786,23 +2348,105 @@ impl PtyPool {
                 let key = make_pty_key(session_id, kind);
                 pool.lru.retain(|k| k != &key);
                 if let Some(pty) = pool.entries.remove(&key) {
+                    if !save_snapshots {
+                        pty.suppress_snapshot_save.store(true, Ordering::Release);
+                    }
                     to_detach.push(pty);
                 }
                 if let Some(direct) = pool.direct_entries.remove(&key) {
+                    if !save_snapshots {
+                        direct.suppress_snapshot_save.store(true, Ordering::Release);
+                    }
                     to_terminate.push(direct);
                 }
             }
         }
         if !to_detach.is_empty() || !to_terminate.is_empty() {
+            let app_dir_owned = self.app_dir.clone();
             thread::spawn(move || {
                 for pty in to_detach {
+                    if save_snapshots {
+                        pty.save_snapshot_async_if_enabled(&app_dir_owned, true);
+                    }
                     pty.detach_client();
                 }
                 for direct in to_terminate {
+                    if save_snapshots {
+                        direct.save_snapshot_async_if_enabled(&app_dir_owned, false);
+                    }
                     direct.terminate_owned();
                 }
             });
         }
+    }
+
+    /// Explicitly detach attach clients AND terminate any Desktop-owned `DirectPty`
+    /// processes for `session_id` across `pane_kinds`, flushing snapshots first
+    /// (invoked by `stop_session` and `archive_session(kill_pane=true)`).
+    pub fn terminate_direct_for_session(&self, session_id: &str, pane_kinds: &[PtyPaneKind]) {
+        self.terminate_for_session_inner(session_id, pane_kinds, true);
+    }
+
+    /// Explicitly detach/terminate panes for a deleted or trashed session WITHOUT
+    /// writing snapshots, and asynchronously delete any persisted snapshot files.
+    pub fn terminate_direct_for_session_discard_snapshots(
+        &self,
+        session_id: &str,
+        pane_kinds: &[PtyPaneKind],
+    ) {
+        self.terminate_for_session_inner(session_id, pane_kinds, false);
+        session_snapshots::delete_snapshots_for_session_async(
+            self.app_dir.clone(),
+            session_id.to_string(),
+        );
+    }
+
+    /// Synchronously flush terminal snapshots for EVERY warm entry (both attach
+    /// clients and owned `DirectPty` panes) to `<app_dir>/desktop-state/snapshots/`
+    /// before app exit, and wait briefly for any in-flight async saves to settle.
+    pub fn flush_all_snapshots_on_exit(&self) {
+        let targets: Vec<_> = {
+            let pool = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            pool.entries
+                .values()
+                .chain(pool.direct_entries.values())
+                .map(|p| {
+                    (
+                        p.key.clone(),
+                        Arc::clone(&p.transport),
+                        Arc::clone(&p.replay_ring),
+                        p.suppress_snapshot_save.load(Ordering::Acquire),
+                    )
+                })
+                .collect()
+        };
+
+        for (key, transport, ring, suppressed) in targets {
+            if suppressed {
+                continue;
+            }
+            let Some((sid, kind)) = parse_pty_key(&key) else {
+                continue;
+            };
+            let bytes = transport
+                .capture_native_rehydration()
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| snapshot_replay_ring(&ring));
+            if !bytes.is_empty() {
+                let _ = session_snapshots::save_snapshot_sync(&self.app_dir, sid, kind, &bytes);
+            }
+        }
+
+        let _ = session_snapshots::flush_pending_async_saves(Duration::from_millis(400));
+    }
+
+    /// Load a previously persisted terminal snapshot for `(session_id, pane_kind)`.
+    pub fn load_snapshot(
+        &self,
+        session_id: &str,
+        pane_kind: PtyPaneKind,
+    ) -> Option<session_snapshots::TerminalSnapshot> {
+        session_snapshots::load_snapshot(&self.app_dir, session_id, pane_kind.as_str())
     }
 
     /// Detach ALL attach clients (never touching `muxd` / `tmux` sessions) and
@@ -1829,10 +2473,12 @@ pub type SharedPtyPool = Arc<PtyPool>;
 #[allow(clippy::too_many_arguments)]
 fn spawn_pty_reader_thread(
     key: String,
+    app_dir: PathBuf,
     mut reader: Box<dyn Read + Send>,
     active_channel: Arc<Mutex<Option<Channel<PtyEvent>>>>,
     replay_ring: Arc<Mutex<VecDeque<u8>>>,
     alive: Arc<AtomicBool>,
+    suppress_snapshot_save: Arc<AtomicBool>,
     sink: OutputSink,
     transport: Arc<WarmTransport>,
     exit_reason: &'static str,
@@ -1855,6 +2501,19 @@ fn spawn_pty_reader_thread(
                     Err(e) => {
                         tracing::debug!(key = %key, error = %e, "PTY reader ended");
                         break;
+                    }
+                }
+            }
+            if !suppress_snapshot_save.load(Ordering::Acquire) {
+                if let Some((sid, kind)) = parse_pty_key(&key) {
+                    let snap_bytes = snapshot_replay_ring(&replay_ring);
+                    if !snap_bytes.is_empty() {
+                        session_snapshots::save_snapshot_async(
+                            app_dir,
+                            sid.to_string(),
+                            kind,
+                            snap_bytes,
+                        );
                     }
                 }
             }
@@ -1962,10 +2621,25 @@ fn parse_ssh_destination(raw: &str) -> Result<(String, Option<u16>)> {
     Ok((dest, port))
 }
 
+fn ensure_utf8_locale(cmd: &mut CommandBuilder) {
+    let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    if !has_locale {
+        cmd.env("LANG", "en_US.UTF-8");
+    }
+}
+
+fn resolve_cmd_program(name: &str) -> String {
+    env_path::resolve_binary(name)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string())
+}
+
 fn build_direct_command(req: &AttachRequest) -> Result<CommandBuilder> {
     let local_cwd = resolve_local_working_dir(&req.working_dir);
     let mut cmd = match req.pane_kind {
-        PtyPaneKind::Lazygit => CommandBuilder::new("lazygit"),
+        PtyPaneKind::Lazygit => CommandBuilder::new(resolve_cmd_program("lazygit")),
         PtyPaneKind::Terminal | PtyPaneKind::ContainerTerminal => {
             let shell = user_shell();
             let mut b = CommandBuilder::new(shell);
@@ -2011,6 +2685,8 @@ fn build_direct_command(req: &AttachRequest) -> Result<CommandBuilder> {
     };
 
     cmd.cwd(local_cwd);
+    cmd.env("PATH", env_path::enriched_path_os());
+    ensure_utf8_locale(&mut cmd);
     cmd.env_remove("TMUX");
     cmd.env_remove("TMUX_PANE");
     cmd.env("TERM", "xterm-256color");
@@ -2051,29 +2727,29 @@ fn build_local_tool_command(tool: &str, yolo: bool) -> CommandBuilder {
             b
         }
         "claude" => {
-            let mut b = CommandBuilder::new("claude");
+            let mut b = CommandBuilder::new(resolve_cmd_program("claude"));
             if yolo {
                 b.arg("--dangerously-skip-permissions");
             }
             b
         }
         "codex" => {
-            let mut b = CommandBuilder::new("codex");
+            let mut b = CommandBuilder::new(resolve_cmd_program("codex"));
             if yolo {
                 b.arg("--yolo");
             }
             b
         }
         "gemini" => {
-            let mut b = CommandBuilder::new("gemini");
+            let mut b = CommandBuilder::new(resolve_cmd_program("gemini"));
             if yolo {
                 b.arg("--yolo");
             }
             b
         }
-        "antigravity" => CommandBuilder::new("agy"),
-        "cursor" => CommandBuilder::new("cursor-agent"),
-        other => CommandBuilder::new(other),
+        "antigravity" => CommandBuilder::new(resolve_cmd_program("agy")),
+        "cursor" => CommandBuilder::new(resolve_cmd_program("cursor-agent")),
+        other => CommandBuilder::new(resolve_cmd_program(other)),
     }
 }
 
@@ -2257,7 +2933,9 @@ mod tests {
             for i in 0..10 {
                 let (c, _s) = std::os::unix::net::UnixStream::pair().unwrap();
                 let ch = Arc::new(Mutex::new(None));
+                let dkey = format!("dummy-{i}:agent");
                 let dummy = WarmPty {
+                    key: dkey.clone(),
                     backend: MuxBackendKind::Native,
                     session_name: format!("aoe_dummy_{i:08}"),
                     transport: Arc::new(WarmTransport::NativeMux {
@@ -2269,9 +2947,9 @@ mod tests {
                     active_channel: ch,
                     replay_ring: Arc::new(Mutex::new(VecDeque::new())),
                     alive: Arc::new(AtomicBool::new(true)),
+                    suppress_snapshot_save: Arc::new(AtomicBool::new(false)),
                 };
-                let dkey = format!("dummy-{i}:agent");
-                guard.evict_if_needed();
+                guard.evict_if_needed(tmp.path());
                 guard.entries.insert(dkey.clone(), dummy);
                 guard.touch(&dkey);
             }
@@ -2452,5 +3130,427 @@ mod tests {
         );
         assert_eq!(log[0], "REPLAY_FIRST");
         assert!(log[1..].iter().any(|s| s.contains("LIVE_AFTER")));
+    }
+
+    #[test]
+    fn alternate_standard_socket_switches_default_and_aoe_unless_overridden() {
+        assert_eq!(
+            alternate_standard_socket(&TmuxSocket::Default, false),
+            Some(TmuxSocket::Name("aoe".to_string()))
+        );
+        assert_eq!(
+            alternate_standard_socket(&TmuxSocket::Name("aoe".to_string()), false),
+            Some(TmuxSocket::Default)
+        );
+        assert_eq!(
+            alternate_standard_socket(&TmuxSocket::Name("custom".to_string()), false),
+            None
+        );
+        assert_eq!(
+            alternate_standard_socket(&TmuxSocket::Path(PathBuf::from("/tmp/x.sock")), false),
+            None
+        );
+        assert_eq!(alternate_standard_socket(&TmuxSocket::Default, true), None);
+        assert_eq!(
+            alternate_standard_socket(&TmuxSocket::Name("aoe".to_string()), true),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_command_injects_enriched_path_for_gui_launches() {
+        let req = AttachRequest {
+            session_id: "path01".into(),
+            title: "demo".into(),
+            working_dir: ".".into(),
+            pane_kind: PtyPaneKind::Terminal,
+            cols: 80,
+            rows: 24,
+            tool: Some("shell".into()),
+            yolo_mode: false,
+            ssh_host: None,
+            ssh_remote_tmux: false,
+            profile: None,
+        };
+        let cmd = build_direct_command(&req).expect("direct command");
+        let path_val = cmd
+            .get_env("PATH")
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(!path_val.is_empty(), "PATH must be set on direct commands");
+    }
+
+    #[test]
+    fn tmux_available_matches_resolved_executable_binary() {
+        let resolved = resolve_tmux_binary();
+        assert_eq!(tmux_available(), resolved.is_some());
+        if let Some(bin) = resolved {
+            assert!(
+                env_path::is_executable_file(&bin),
+                "resolved tmux path {} must be executable",
+                bin.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_mux_stream_attach_delivers_snapshot_raw_io_warm_reattach_and_dead_pane_exit() {
+        use std::os::unix::net::UnixStream;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sock_path = tmp.path().join("mux.sock");
+        let pool = PtyPool::new(tmp.path().to_path_buf());
+
+        // 1. Live NativeMux stream over kernel UnixStream::pair() (works in strict sandboxes).
+        let (client_live, mut server_live) = UnixStream::pair().expect("unix pair live");
+        let srv_live = thread::spawn(move || {
+            let req: mux_native::ClientReq =
+                mux_native::read_control_sync(&mut server_live).unwrap();
+            assert!(matches!(
+                req,
+                mux_native::ClientReq::Attach {
+                    ref name,
+                    role: mux_native::ClientRole::Fullscreen,
+                    cols: 100,
+                    rows: 30,
+                    want_snapshot: true,
+                } if name == "aoe_live_11112222"
+            ));
+            mux_native::write_control_sync(
+                &mut server_live,
+                &mux_native::DaemonResp::Snapshot {
+                    vt_bytes: b"SNAP_LIVE_OK".to_vec(),
+                    modes: mux_native::VtModes {
+                        alternate_screen: false,
+                        cursor_visible: true,
+                        ..mux_native::VtModes::default()
+                    },
+                    dead: false,
+                    exit_code: None,
+                },
+            )
+            .unwrap();
+            mux_native::write_raw_sync(&mut server_live, b"RAW_CHUNK").unwrap();
+
+            // Expect client write -> echo back, then Resize, then Detach.
+            let (tag, bytes) = mux_native::read_frame_sync(&mut server_live)
+                .unwrap()
+                .unwrap();
+            assert_eq!(tag, mux_native::FRAME_RAW);
+            assert_eq!(bytes, b"echo ok\r");
+            mux_native::write_raw_sync(&mut server_live, b"ECHO_OK").unwrap();
+
+            let resize_req: mux_native::ClientReq =
+                mux_native::read_control_sync(&mut server_live).unwrap();
+            assert!(matches!(
+                resize_req,
+                mux_native::ClientReq::Resize {
+                    cols: 120,
+                    rows: 40,
+                    role: mux_native::ClientRole::Fullscreen,
+                    ..
+                }
+            ));
+            mux_native::write_control_sync(&mut server_live, &mux_native::DaemonResp::Ok).unwrap();
+
+            // Drain any extra resize on warm re-attach until Detach arrives.
+            while let Ok(Some((ftag, payload))) = mux_native::read_frame_sync(&mut server_live) {
+                if ftag == mux_native::FRAME_CONTROL {
+                    match mux_native::decode_control::<mux_native::ClientReq>(&payload) {
+                        Ok(mux_native::ClientReq::Detach) => {
+                            let _ = mux_native::write_control_sync(
+                                &mut server_live,
+                                &mux_native::DaemonResp::Ok,
+                            );
+                            break;
+                        }
+                        Ok(mux_native::ClientReq::Resize { .. }) => {
+                            let _ = mux_native::write_control_sync(
+                                &mut server_live,
+                                &mux_native::DaemonResp::Ok,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let attached_stream =
+            mux_native::attach_on_stream(client_live, "aoe_live_11112222", 100, 30)
+                .expect("handshake on stream");
+        let received = Arc::new(Mutex::new(String::new()));
+        let rx_log = Arc::clone(&received);
+        let ch = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                if let Ok(PtyEvent::Data { data }) = serde_json::from_str::<PtyEvent>(&s) {
+                    if let Ok(bytes) = BASE64.decode(data) {
+                        rx_log
+                            .lock()
+                            .unwrap()
+                            .push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let key = make_pty_key("11112222deadbeef", PtyPaneKind::Agent);
+        let res = pool
+            .attach_native_mux_stream(
+                &sock_path,
+                "aoe_live_11112222",
+                &key,
+                attached_stream,
+                ch,
+                None,
+            )
+            .expect("attach native mux stream");
+        assert_eq!(res.backend, MuxBackendKind::Native);
+        assert_eq!(res.tmux_session, "aoe_live_11112222");
+        assert!(!res.reused_warm);
+        assert!(pool.is_warm_alive(&key));
+
+        pool.write(&key, b"echo ok\r").expect("write native mux");
+        pool.resize(&key, 120, 40).expect("resize native mux");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if received.lock().unwrap().contains("ECHO_OK") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let log = received.lock().unwrap().clone();
+        assert!(log.contains("SNAP_LIVE_OK"), "missing snapshot in {log:?}");
+        assert!(log.contains("RAW_CHUNK"), "missing raw chunk in {log:?}");
+        assert!(log.contains("ECHO_OK"), "missing echoed bytes in {log:?}");
+
+        // Warm re-attach reuses the live NativeMux pool slot and replays ring fallback when
+        // no live socket file exists for Capture(Vt).
+        let warm_rx = Arc::new(Mutex::new(String::new()));
+        let warm_log = Arc::clone(&warm_rx);
+        let ch2 = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                if let Ok(PtyEvent::Data { data }) = serde_json::from_str::<PtyEvent>(&s) {
+                    if let Ok(bytes) = BASE64.decode(data) {
+                        warm_log
+                            .lock()
+                            .unwrap()
+                            .push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+            }
+            Ok(())
+        });
+        let warm_req = AttachRequest {
+            session_id: "11112222deadbeef".into(),
+            title: "live".into(),
+            working_dir: tmp.path().to_string_lossy().into_owned(),
+            pane_kind: PtyPaneKind::Agent,
+            cols: 120,
+            rows: 40,
+            tool: Some("antigravity".into()),
+            yolo_mode: false,
+            ssh_host: None,
+            ssh_remote_tmux: false,
+            profile: None,
+        };
+        let reattached = pool.attach(warm_req, ch2, None).expect("warm re-attach");
+        assert!(reattached.reused_warm);
+        assert_eq!(reattached.backend, MuxBackendKind::Native);
+        assert!(warm_rx.lock().unwrap().contains("SNAP_LIVE_OK"));
+
+        pool.detach_all();
+        srv_live.join().expect("mock live muxd finished");
+
+        // 2. Dead (`remain-on-exit`) pane delivers final snapshot + Exited and does NOT enter LRU.
+        let (client_dead, mut server_dead) = UnixStream::pair().expect("unix pair dead");
+        let srv_dead = thread::spawn(move || {
+            let _req: mux_native::ClientReq =
+                mux_native::read_control_sync(&mut server_dead).unwrap();
+            mux_native::write_control_sync(
+                &mut server_dead,
+                &mux_native::DaemonResp::Snapshot {
+                    vt_bytes: b"FINAL_CRASH_LOG".to_vec(),
+                    modes: mux_native::VtModes::default(),
+                    dead: true,
+                    exit_code: Some(42),
+                },
+            )
+            .unwrap();
+        });
+        let dead_stream =
+            mux_native::attach_on_stream(client_dead, "aoe_dead_33334444", 80, 24).unwrap();
+        let dead_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let dead_log = Arc::clone(&dead_events);
+        let ch_dead = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                match serde_json::from_str::<PtyEvent>(&s) {
+                    Ok(PtyEvent::Data { data }) => {
+                        if let Ok(bytes) = BASE64.decode(data) {
+                            dead_log
+                                .lock()
+                                .unwrap()
+                                .push(format!("data:{}", String::from_utf8_lossy(&bytes)));
+                        }
+                    }
+                    Ok(PtyEvent::Exited { reason }) => {
+                        dead_log.lock().unwrap().push(format!("exited:{reason}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        });
+        let dead_key = make_pty_key("33334444deadbeef", PtyPaneKind::Agent);
+        let dead_res = pool
+            .attach_native_mux_stream(
+                &sock_path,
+                "aoe_dead_33334444",
+                &dead_key,
+                dead_stream,
+                ch_dead,
+                None,
+            )
+            .expect("attach dead pane");
+        assert_eq!(dead_res.backend, MuxBackendKind::Native);
+        assert!(
+            !pool.is_warm_alive(&dead_key),
+            "dead remain-on-exit pane must not occupy warm LRU pool"
+        );
+        srv_dead.join().unwrap();
+        let evs = dead_events.lock().unwrap();
+        assert!(evs.iter().any(|e| e.contains("FINAL_CRASH_LOG")));
+        assert!(evs.iter().any(|e| e == "exited:session exited (code 42)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_direct_mode_and_missing_session_error_behave_cleanly_without_muxd_or_tmux() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // 1. Explicit `direct` config routes `pool.attach` straight to `DirectPty`.
+        std::fs::write(
+            tmp.path().join("config.toml"),
+            "[mux]\nbackend = \"direct\"\n",
+        )
+        .unwrap();
+        let direct_pool = PtyPool::new(tmp.path().to_path_buf());
+        assert!(direct_pool.prefers_direct_mode());
+        assert!(!direct_pool.has_live_pane("direct99deadbeef", PtyPaneKind::Agent));
+
+        let direct_req = AttachRequest {
+            session_id: "direct99deadbeef".into(),
+            title: "direct".into(),
+            working_dir: tmp.path().to_string_lossy().into_owned(),
+            pane_kind: PtyPaneKind::Terminal,
+            cols: 80,
+            rows: 24,
+            tool: Some("shell".into()),
+            yolo_mode: false,
+            ssh_host: None,
+            ssh_remote_tmux: false,
+            profile: None,
+        };
+        let attached = direct_pool
+            .attach(direct_req, Channel::new(|_| Ok(())), None)
+            .expect("attach in direct mode");
+        assert_eq!(attached.backend, MuxBackendKind::Direct);
+        direct_pool.detach_all();
+
+        // 2. Missing session under `auto` with no muxd socket reports a descriptive error.
+        let empty_dir = tempfile::TempDir::new().unwrap();
+        let auto_pool = PtyPool::new(empty_dir.path().to_path_buf());
+        assert!(!auto_pool.has_live_pane("0000ffffdeadbeef", PtyPaneKind::Agent));
+        if tmux_available() {
+            let missing_req = AttachRequest {
+                session_id: "0000ffffdeadbeef".into(),
+                title: "missing".into(),
+                working_dir: empty_dir.path().to_string_lossy().into_owned(),
+                pane_kind: PtyPaneKind::Agent,
+                cols: 80,
+                rows: 24,
+                tool: Some("shell".into()),
+                yolo_mode: false,
+                ssh_host: None,
+                ssh_remote_tmux: false,
+                profile: None,
+            };
+            let err = auto_pool
+                .attach(missing_req, Channel::new(|_| Ok(())), None)
+                .expect_err("missing agent pane should return clear error when tmux is installed");
+            assert!(
+                err.to_string().contains("No live agent session found"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_all_snapshots_on_exit_and_discard_on_delete_work_end_to_end() {
+        use std::os::unix::net::UnixStream;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pool = PtyPool::new(tmp.path().to_path_buf());
+        let sock_path = tmp.path().join("mux.sock");
+
+        // Attach a live synthetic NativeMux stream that emits dialogue output.
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let server_thread = thread::spawn(move || {
+            let _: mux_native::ClientReq = mux_native::read_control_sync(&mut server).unwrap();
+            mux_native::write_control_sync(
+                &mut server,
+                &mux_native::DaemonResp::Snapshot {
+                    vt_bytes: b"\x1b[32mclaude>\x1b[0m Last dialogue turn before quit\r\n".to_vec(),
+                    modes: mux_native::VtModes::default(),
+                    dead: false,
+                    exit_code: None,
+                },
+            )
+            .unwrap();
+            // Keep socket open until client detaches.
+            let _ = mux_native::read_frame_sync(&mut server);
+        });
+
+        let stream = mux_native::attach_on_stream(client, "aoe_snap_aaaabbbb", 80, 24).unwrap();
+        let key = make_pty_key("aaaabbbb11112222", PtyPaneKind::Agent);
+        pool.attach_native_mux_stream(
+            &sock_path,
+            "aoe_snap_aaaabbbb",
+            &key,
+            stream,
+            Channel::new(|_| Ok(())),
+            None,
+        )
+        .expect("attach native stream");
+
+        // Flushing on app exit synchronously persists the ring buffer snapshot.
+        pool.flush_all_snapshots_on_exit();
+        let loaded = pool
+            .load_snapshot("aaaabbbb11112222", PtyPaneKind::Agent)
+            .expect("snapshot persisted on exit flush");
+        let decoded = BASE64.decode(&loaded.data).expect("valid base64");
+        assert!(
+            String::from_utf8_lossy(&decoded).contains("Last dialogue turn before quit"),
+            "unexpected decoded snapshot: {:?}",
+            String::from_utf8_lossy(&decoded)
+        );
+
+        // Deleting/discarding a session removes its snapshot and suppresses EOF re-save.
+        pool.terminate_direct_for_session_discard_snapshots(
+            "aaaabbbb11112222",
+            &[PtyPaneKind::Agent],
+        );
+        let _ = server_thread.join();
+        assert!(session_snapshots::flush_pending_async_saves(
+            Duration::from_secs(3)
+        ));
+        assert!(
+            pool.load_snapshot("aaaabbbb11112222", PtyPaneKind::Agent)
+                .is_none(),
+            "discarded session snapshot must be removed and not re-saved on EOF"
+        );
     }
 }

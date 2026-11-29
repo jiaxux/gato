@@ -26,17 +26,31 @@ import {
   type PtyPaneKind,
   type ThemePalette,
 } from "../lib/ipc";
+import {
+  buildTerminalFontStack,
+  clampTerminalFontSize,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  FONT_FACE_LOADED_EVENT,
+  type DesktopFontSettings,
+} from "../lib/fonts";
+import { classifyVimNavShortcut } from "../lib/vimNavigation";
+import { useFontSettings } from "../hooks/useFontSettings";
 import { themeToXterm } from "../lib/theme";
-import type { ToastTone } from "../lib/uiTypes";
+import type { NotifyFn } from "../lib/uiTypes";
 
 const MAX_WARM_SLOTS = 8;
 const MAX_DETECTED_PORTS_PER_SLOT = 6;
 const HIDDEN_WRITE_FLUSH_MS = 100;
 const WRITE_BURST_FLUSH_BYTES = 256 * 1024;
-const DEFAULT_FONT_SIZE = 13.5;
-const MIN_FONT_SIZE = 10;
-const MAX_FONT_SIZE = 24;
-const FONT_STORAGE_KEY = "gato-desktop:terminal-font-size";
+const CONNECTING_SPINNER_DELAY_MS = 180;
+
+/** Resolve a Retina-crisp, Light-weight-capable monospace stack for the current platform. */
+export function resolveTerminalFontFamily(
+  isMac: boolean,
+  customFontFamily = ""
+): string {
+  return buildTerminalFontStack(customFontFamily, isMac);
+}
 
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
@@ -71,7 +85,7 @@ export interface TerminalPaneProps {
   /** Fires once per newly detected localhost port emitted in terminal output. */
   onPortDetected?: (sessionId: string, port: number) => void;
   /** Toast notification callback. */
-  onNotify?: (message: string, tone?: ToastTone) => void;
+  onNotify?: NotifyFn;
   /** Notify parent when a stopped session was started from the pane overlay. */
   onRefreshSessions?: () => void;
   /** Optional command queued by `▶ Run` or `@path` insert to write once attached. */
@@ -79,7 +93,7 @@ export interface TerminalPaneProps {
   onPendingCommandConsumed?: (id: number) => void;
 }
 
-type SlotConnectionState = "connecting" | "connected" | "exited" | "error";
+type SlotConnectionState = "connecting" | "connected" | "paused" | "exited" | "error";
 
 interface WarmSlotMeta {
   slotKey: string;
@@ -96,6 +110,7 @@ interface WarmSlotMeta {
 }
 
 interface LiveSlotRuntime {
+  runtimeId: symbol;
   slotKey: string;
   sessionId: string;
   paneKind: PtyPaneKind;
@@ -108,6 +123,16 @@ interface LiveSlotRuntime {
   container: HTMLDivElement;
   resizeObserver: ResizeObserver;
   resizeTimer: number | null;
+  resizeBurstScroll: TerminalScrollSnapshot | null;
+  resizeBurstResetTimer: number | null;
+  postResizePinUntilMs: number;
+  scrollAtBottom: boolean;
+  scrollLinesFromBottom: number;
+  isRestoringScroll: boolean;
+  needsFitOnShow: boolean;
+  scrollSyncRafId: number | null;
+  scrollReleaseRafId: number | null;
+  cleanupListeners: () => void;
   pendingChunks: Uint8Array[];
   pendingBytes: number;
   flushRafId: number | null;
@@ -116,15 +141,140 @@ interface LiveSlotRuntime {
   detectedPorts: Set<number>;
   connected: boolean;
   attaching: boolean;
+  resuming: boolean;
+  hasRenderedFirstChunk: boolean;
+  hasTerminalOutput: boolean;
+  pausedSnapshotLoaded: boolean;
   stale: boolean;
   lastCols: number;
   lastRows: number;
   disposed: boolean;
 }
 
+function upsertWarmSlot(
+  prev: WarmSlotMeta[],
+  updatedMeta: WarmSlotMeta,
+  activeSlotKey: string
+): WarmSlotMeta[] {
+  const idx = prev.findIndex((s) => s.slotKey === activeSlotKey);
+  if (idx >= 0) {
+    const cur = prev[idx];
+    if (
+      cur.title === updatedMeta.title &&
+      cur.workingDir === updatedMeta.workingDir &&
+      cur.tool === updatedMeta.tool &&
+      cur.yoloMode === updatedMeta.yoloMode &&
+      cur.sshHost === updatedMeta.sshHost &&
+      cur.sshRemoteTmux === updatedMeta.sshRemoteTmux &&
+      cur.profile === updatedMeta.profile
+    ) {
+      cur.lastUsed = updatedMeta.lastUsed;
+      return prev;
+    }
+    const copy = [...prev];
+    copy[idx] = updatedMeta;
+    return copy;
+  }
+  const next = [...prev, updatedMeta];
+  if (next.length > MAX_WARM_SLOTS) {
+    let evictIdx = -1;
+    let oldest = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < next.length; i += 1) {
+      if (next[i].slotKey === activeSlotKey) continue;
+      if (next[i].lastUsed < oldest) {
+        oldest = next[i].lastUsed;
+        evictIdx = i;
+      }
+    }
+    if (evictIdx >= 0) {
+      next.splice(evictIdx, 1);
+    }
+  }
+  return next;
+}
+
 interface SlotStatusInfo {
   state: SlotConnectionState;
   detail?: string;
+  savedAtMs?: number | null;
+  hasSnapshot?: boolean;
+}
+
+/** Format a snapshot's `saved_at_ms` epoch timestamp into a calm relative label. */
+export function formatRelativeSavedTime(
+  savedAtMs: number | null | undefined,
+  nowMs: number = Date.now()
+): string {
+  if (!savedAtMs || !Number.isFinite(savedAtMs) || savedAtMs <= 0) {
+    return "";
+  }
+  const diffSec = Math.max(0, Math.floor((nowMs - savedAtMs) / 1000));
+  if (diffSec < 45) return "just now";
+  if (diffSec < 3600) return `${Math.max(1, Math.round(diffSec / 60))}m ago`;
+  if (diffSec < 86_400) return `${Math.round(diffSec / 3600)}h ago`;
+  if (diffSec < 86_400 * 7) return `${Math.round(diffSec / 86_400)}d ago`;
+  try {
+    return new Date(savedAtMs).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Guard the `Enter`-to-resume shortcut so typing in search inputs, modals, or
+ * clicking buttons never accidentally triggers a resume, while pressing `Enter`
+ * anywhere on the stage or inside xterm's helper textarea resumes cleanly.
+ */
+export function isResumeEnterShortcutTarget(target: EventTarget | null): boolean {
+  if (!target || typeof HTMLElement === "undefined") return true;
+  if (!(target instanceof HTMLElement)) return true;
+  if (target.closest('[role="dialog"]')) return false;
+  if (target.classList.contains("xterm-helper-textarea")) return true;
+  const tag = target.tagName.toLowerCase();
+  if (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    tag === "button" ||
+    tag === "a" ||
+    target.isContentEditable
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Format any Tauri IPC / JS rejection into a readable single-line message. */
+export function formatAttachError(err: unknown): string {
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    return trimmed || "Unexpected terminal attach error";
+  }
+  if (err instanceof Error) {
+    return err.message.trim() || "Unexpected terminal attach error";
+  }
+  if (err && typeof err === "object") {
+    const obj = err as Record<string, unknown>;
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      return obj.message.trim();
+    }
+    if (typeof obj.error === "string" && obj.error.trim()) {
+      return obj.error.trim();
+    }
+    try {
+      const serialized = JSON.stringify(err);
+      if (serialized && serialized !== "{}") return serialized;
+    } catch {
+      // fall through
+    }
+  }
+  const fallback = String(err ?? "").trim();
+  return fallback && fallback !== "[object Object]"
+    ? fallback
+    : "Unexpected terminal attach error";
 }
 
 function isTauriRuntime(): boolean {
@@ -159,22 +309,28 @@ export type TerminalShortcutAction =
   | null;
 
 /**
- * Match App.tsx's exact platform modifier guard so macOS `Ctrl+P/N/K/B/Y/\` and
+ * Match App.tsx's exact platform modifier guard so macOS `Ctrl+P/N/B/Y/\` and
  * `Ctrl+-` reach the terminal/readline/tmux cleanly while `Cmd+*` (macOS) /
- * `Ctrl+*` (Linux) handle zoom & app-level shortcuts.
+ * `Ctrl+*` (Linux) handle zoom & app-level shortcuts and Vim `Ctrl+H/J/K/L`
+ * navigation bubbles out to switch panes and sessions cleanly.
  */
 export function classifyTerminalShortcut(
   ev: {
     type: string;
     key: string;
+    code?: string;
     metaKey: boolean;
     ctrlKey: boolean;
     altKey: boolean;
     shiftKey: boolean;
+    isComposing?: boolean;
   },
   isMac: boolean
 ): TerminalShortcutAction {
   if (ev.type !== "keydown") return null;
+  if (classifyVimNavShortcut(ev, isMac) !== null) {
+    return "passthrough";
+  }
   const mod = isMac
     ? ev.metaKey && !ev.ctrlKey && !ev.altKey
     : ev.ctrlKey && !ev.metaKey && !ev.altKey;
@@ -193,11 +349,83 @@ export function classifyTerminalShortcut(
     k === "y" ||
     (!ev.shiftKey && k === "b") ||
     (!ev.shiftKey && k === "g") ||
+    (!ev.shiftKey && k === ",") ||
     (ev.shiftKey && k === "u")
   ) {
     return "passthrough";
   }
   return null;
+}
+
+export interface TerminalScrollSnapshot {
+  atBottom: boolean;
+  linesFromBottom: number;
+}
+
+/**
+ * Snapshot whether an xterm.js instance is pinned at the bottom of scrollback
+ * or scrolled up `linesFromBottom` lines above `baseY`.
+ */
+export function captureTerminalScrollState(
+  term: { buffer?: { active?: { baseY?: number; viewportY?: number } } } | null | undefined
+): TerminalScrollSnapshot {
+  const buf = term?.buffer?.active;
+  if (!buf) {
+    return { atBottom: true, linesFromBottom: 0 };
+  }
+  const baseY = Math.max(0, buf.baseY ?? 0);
+  const viewportY = Math.max(0, buf.viewportY ?? 0);
+  if (baseY === 0 || viewportY >= baseY - 1) {
+    return { atBottom: true, linesFromBottom: 0 };
+  }
+  return {
+    atBottom: false,
+    linesFromBottom: Math.max(0, baseY - viewportY),
+  };
+}
+
+/**
+ * Restore an xterm.js instance's scroll position after `fit()`, renderer swap,
+ * or WebKit visibility restore (`Chat -> Agent`), also syncing `.xterm-viewport`
+ * if WebKit reset DOM `scrollTop` to `0` while hidden or reflowing.
+ */
+export function applyTerminalScrollState(
+  term: {
+    buffer?: { active?: { baseY?: number; viewportY?: number } };
+    scrollToBottom?: () => void;
+    scrollToLine?: (line: number) => void;
+  },
+  container: HTMLElement | null | undefined,
+  state: TerminalScrollSnapshot
+): void {
+  const buf = term.buffer?.active;
+  const baseY = Math.max(0, buf?.baseY ?? 0);
+  const vp = container?.querySelector(".xterm-viewport") as HTMLElement | null;
+
+  if (state.atBottom || baseY === 0) {
+    if (typeof term.scrollToBottom === "function") {
+      term.scrollToBottom();
+    }
+    if (vp && vp.scrollHeight > vp.clientHeight) {
+      const maxTop = vp.scrollHeight - vp.clientHeight;
+      if (vp.scrollTop < maxTop - 2) {
+        vp.scrollTop = vp.scrollHeight;
+      }
+    }
+    return;
+  }
+
+  const targetLine = Math.max(0, Math.min(baseY, baseY - Math.max(0, state.linesFromBottom)));
+  if (typeof term.scrollToLine === "function") {
+    term.scrollToLine(targetLine);
+  }
+  if (vp && vp.scrollHeight > vp.clientHeight && baseY > 0) {
+    const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    const expectedTop = Math.round((targetLine / baseY) * maxTop);
+    if (Math.abs(vp.scrollTop - expectedTop) > 8) {
+      vp.scrollTop = expectedTop;
+    }
+  }
 }
 
 /** Coalesce queued PTY output byte chunks into a single contiguous Uint8Array. */
@@ -229,20 +457,6 @@ function shellQuote(value: string): string {
     return value;
   }
   return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-function loadSavedFontSize(): number {
-  try {
-    const raw = window.localStorage.getItem(FONT_STORAGE_KEY);
-    if (!raw) return DEFAULT_FONT_SIZE;
-    const parsed = Number.parseFloat(raw);
-    if (Number.isFinite(parsed)) {
-      return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, parsed));
-    }
-  } catch {
-    // Ignore storage access errors in private contexts
-  }
-  return DEFAULT_FONT_SIZE;
 }
 
 function scanChunkForLocalhostPorts(
@@ -325,11 +539,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   pendingCommand,
   onPendingCommandConsumed,
 }) => {
-  const ownerIdRef = useRef<symbol>(Symbol("terminal-pane"));
+  const prevSessionStatusRef = useRef<{ slotKey: string; status: string }>({
+    slotKey: `${session.id}:${paneKind}`,
+    status: session.status,
+  });
   const activeSlotKey = `${session.id}:${paneKind}`;
 
-  const [warmSlots, setWarmSlots] = useState<WarmSlotMeta[]>(() => [
-    {
+  const currentSlotMeta: WarmSlotMeta = useMemo(
+    () => ({
       slotKey: activeSlotKey,
       sessionId: session.id,
       paneKind,
@@ -341,38 +558,74 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       sshRemoteTmux: session.ssh_remote_tmux,
       profile: session.profile,
       lastUsed: Date.now(),
-    },
+    }),
+    [
+      activeSlotKey,
+      session.id,
+      paneKind,
+      session.title,
+      session.project_path,
+      session.tool,
+      session.yolo_mode,
+      session.ssh_host,
+      session.ssh_remote_tmux,
+      session.profile,
+    ]
+  );
+
+  const [warmSlots, setWarmSlots] = useState<WarmSlotMeta[]>(() => [
+    currentSlotMeta,
   ]);
 
+  // Adjust warmSlots during render when switching to a cold slot so React mounts
+  // its container <div> and fires `ptyAttach` on the VERY FIRST commit (zero extra paint cycle).
+  if (!warmSlots.some((s) => s.slotKey === activeSlotKey)) {
+    setWarmSlots((prev) => upsertWarmSlot(prev, currentSlotMeta, activeSlotKey));
+  }
+
+  const { settings: fontSettings, updateSettings: updateFontSettings } =
+    useFontSettings();
   const [slotStatuses, setSlotStatuses] = useState<Record<string, SlotStatusInfo>>({});
-  const [fontSize, setFontSize] = useState<number>(loadSavedFontSize);
+  const [showConnectingOverlay, setShowConnectingOverlay] = useState(false);
   const [zoomToast, setZoomToast] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
   const runtimesRef = useRef<Map<string, LiveSlotRuntime>>(new Map());
   const containerNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const themeRef = useRef<ThemePalette>(theme);
-  const fontSizeRef = useRef<number>(fontSize);
+  const fontSettingsRef = useRef<DesktopFontSettings>(fontSettings);
   const activeSlotKeyRef = useRef<string>(activeSlotKey);
   const isMacRef = useRef<boolean>(isMac);
   const isActiveRef = useRef<boolean>(isActive);
   const onPortDetectedRef = useRef(onPortDetected);
   const onNotifyRef = useRef(onNotify);
+  const sessionToolRef = useRef(session.tool);
+  const sessionStatusRef = useRef(session.status);
+  const slotStatusesRef = useRef(slotStatuses);
   const zoomTimerRef = useRef<number | null>(null);
   const dragDepthRef = useRef(0);
 
   themeRef.current = theme;
-  fontSizeRef.current = fontSize;
+  fontSettingsRef.current = fontSettings;
   activeSlotKeyRef.current = activeSlotKey;
   isMacRef.current = isMac;
   isActiveRef.current = isActive;
   onPortDetectedRef.current = onPortDetected;
   onNotifyRef.current = onNotify;
+  sessionToolRef.current = session.tool;
+  sessionStatusRef.current = session.status;
+  slotStatusesRef.current = slotStatuses;
 
   const setSlotStatus = useCallback((slotKey: string, info: SlotStatusInfo) => {
     setSlotStatuses((prev) => {
       const existing = prev[slotKey];
-      if (existing && existing.state === info.state && existing.detail === info.detail) {
+      if (
+        existing &&
+        existing.state === info.state &&
+        existing.detail === info.detail &&
+        existing.savedAtMs === info.savedAtMs &&
+        existing.hasSnapshot === info.hasSnapshot
+      ) {
         return prev;
       }
       return { ...prev, [slotKey]: info };
@@ -380,7 +633,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   }, []);
 
   const flashZoomPill = useCallback((size: number) => {
-    const pct = Math.round((size / DEFAULT_FONT_SIZE) * 100);
+    const pct = Math.round((size / DEFAULT_TERMINAL_FONT_SIZE) * 100);
     setZoomToast(`${pct}% · ${size}px`);
     if (zoomTimerRef.current !== null) {
       window.clearTimeout(zoomTimerRef.current);
@@ -393,96 +646,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
   const adjustFontSize = useCallback(
     (updater: (prev: number) => number) => {
-      setFontSize((prev) => {
-        const next = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, updater(prev)));
-        if (next !== prev) {
-          try {
-            window.localStorage.setItem(FONT_STORAGE_KEY, String(next));
-          } catch {
-            // ignore
-          }
-        }
-        flashZoomPill(next);
-        return next;
-      });
+      const next = updateFontSettings((prev) => ({
+        terminalFontSize: clampTerminalFontSize(updater(prev.terminalFontSize)),
+      }));
+      flashZoomPill(next.terminalFontSize);
     },
-    [flashZoomPill]
+    [flashZoomPill, updateFontSettings]
   );
 
-  // Maintain warm LRU list up to MAX_WARM_SLOTS (8)
+  // Pre-warm WebGL addon chunk once on mount so the GPU renderer attaches without import lag
   useEffect(() => {
-    setWarmSlots((prev) => {
-      const now = Date.now();
-      const idx = prev.findIndex((s) => s.slotKey === activeSlotKey);
-      const updatedMeta: WarmSlotMeta = {
-        slotKey: activeSlotKey,
-        sessionId: session.id,
-        paneKind,
-        title: session.title,
-        workingDir: session.project_path,
-        tool: session.tool,
-        yoloMode: session.yolo_mode,
-        sshHost: session.ssh_host,
-        sshRemoteTmux: session.ssh_remote_tmux,
-        profile: session.profile,
-        lastUsed: now,
-      };
-      if (idx >= 0) {
-        const cur = prev[idx];
-        if (
-          cur.title === updatedMeta.title &&
-          cur.workingDir === updatedMeta.workingDir &&
-          cur.tool === updatedMeta.tool &&
-          cur.yoloMode === updatedMeta.yoloMode &&
-          cur.sshHost === updatedMeta.sshHost &&
-          cur.sshRemoteTmux === updatedMeta.sshRemoteTmux &&
-          cur.profile === updatedMeta.profile
-        ) {
-          cur.lastUsed = now;
-          return prev;
-        }
-        const copy = [...prev];
-        copy[idx] = updatedMeta;
-        return copy;
-      }
-      const next = [...prev, updatedMeta];
-      if (next.length > MAX_WARM_SLOTS) {
-        // Evict least-recently used non-active slot
-        let evictIdx = -1;
-        let oldest = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < next.length; i += 1) {
-          if (next[i].slotKey === activeSlotKey) continue;
-          if (next[i].lastUsed < oldest) {
-            oldest = next[i].lastUsed;
-            evictIdx = i;
-          }
-        }
-        if (evictIdx >= 0) {
-          next.splice(evictIdx, 1);
-        }
-      }
-      return next;
-    });
-  }, [
-    activeSlotKey,
-    session.id,
-    session.title,
-    session.project_path,
-    session.tool,
-    session.yolo_mode,
-    session.ssh_host,
-    session.ssh_remote_tmux,
-    session.profile,
-    paneKind,
-  ]);
+    void loadWebglAddonCtor();
+  }, []);
+
+  // Keep existing warm slot metadata & LRU timestamp synchronized on prop updates
+  useEffect(() => {
+    setWarmSlots((prev) => upsertWarmSlot(prev, currentSlotMeta, activeSlotKey));
+  }, [activeSlotKey, currentSlotMeta]);
 
   const detachSlotWebgl = useCallback((rt: LiveSlotRuntime) => {
     rt.webglDesired = false;
     if (rt.webglAddon) {
+      const prevRestoring = rt.isRestoringScroll;
+      rt.isRestoringScroll = true;
       try {
         rt.webglAddon.dispose();
       } catch {
         // ignore
+      } finally {
+        rt.isRestoringScroll = prevRestoring;
       }
       rt.webglAddon = null;
     }
@@ -504,6 +696,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       ) {
         return;
       }
+      const savedScroll: TerminalScrollSnapshot =
+        rt.resizeBurstScroll ?? {
+          atBottom: rt.scrollAtBottom,
+          linesFromBottom: rt.scrollLinesFromBottom,
+        };
+      const prevRestoring = rt.isRestoringScroll;
+      rt.isRestoringScroll = true;
       try {
         const addon = new Ctor();
         addon.onContextLoss(() => {
@@ -521,11 +720,119 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         if (rt.term.rows > 0) {
           rt.term.refresh(0, rt.term.rows - 1);
         }
+        applyTerminalScrollState(rt.term, rt.container, savedScroll);
+        window.requestAnimationFrame(() => {
+          if (!rt.disposed && isActiveRef.current && activeSlotKeyRef.current === rt.slotKey) {
+            applyTerminalScrollState(rt.term, rt.container, savedScroll);
+          }
+          if (!rt.disposed && !prevRestoring && rt.scrollSyncRafId === null) {
+            rt.isRestoringScroll = false;
+          }
+        });
       } catch {
         rt.webglAddon = null;
+        rt.isRestoringScroll = prevRestoring;
       }
     });
   }, []);
+
+  const fitAndPreserveScroll = useCallback(
+    (
+      rt: LiveSlotRuntime,
+      opts?: {
+        sendPtyResize?: boolean;
+        focus?: boolean;
+        overrideTarget?: TerminalScrollSnapshot;
+        clearAtlas?: boolean;
+      }
+    ) => {
+      if (rt.disposed) return;
+      if (!isActiveRef.current || activeSlotKeyRef.current !== rt.slotKey) {
+        rt.needsFitOnShow = true;
+        return;
+      }
+      if (rt.container.clientWidth < 40 || rt.container.clientHeight < 40) {
+        rt.needsFitOnShow = true;
+        return;
+      }
+      rt.needsFitOnShow = false;
+
+      const target: TerminalScrollSnapshot =
+        opts?.overrideTarget ??
+        rt.resizeBurstScroll ?? {
+          atBottom: rt.scrollAtBottom,
+          linesFromBottom: rt.scrollLinesFromBottom,
+        };
+
+      rt.isRestoringScroll = true;
+      try {
+        rt.fitAddon.fit();
+        if (opts?.clearAtlas) {
+          try {
+            rt.term.clearTextureAtlas();
+          } catch {
+            // ignore
+          }
+          rt.webglAddon?.clearTextureAtlas();
+        }
+        applyTerminalScrollState(rt.term, rt.container, target);
+
+        const cols = rt.term.cols;
+        const rows = rt.term.rows;
+        if (
+          opts?.sendPtyResize &&
+          rt.ptyKey &&
+          rt.connected &&
+          (cols !== rt.lastCols || rows !== rt.lastRows)
+        ) {
+          rt.lastCols = cols;
+          rt.lastRows = rows;
+          if (target.atBottom) {
+            rt.postResizePinUntilMs = Date.now() + 450;
+          }
+          void gatoIpc.ptyResize(rt.ptyKey, cols, rows);
+        }
+
+        if (opts?.focus && isActiveRef.current) {
+          rt.term.focus();
+          applyTerminalScrollState(rt.term, rt.container, target);
+        }
+      } catch {
+        // ignore transient layout errors
+      }
+
+      if (rt.scrollSyncRafId !== null) {
+        window.cancelAnimationFrame(rt.scrollSyncRafId);
+        rt.scrollSyncRafId = null;
+      }
+      if (rt.scrollReleaseRafId !== null) {
+        window.cancelAnimationFrame(rt.scrollReleaseRafId);
+        rt.scrollReleaseRafId = null;
+      }
+
+      rt.scrollSyncRafId = window.requestAnimationFrame(() => {
+        rt.scrollSyncRafId = null;
+        if (rt.disposed) return;
+        try {
+          if (isActiveRef.current && activeSlotKeyRef.current === rt.slotKey) {
+            applyTerminalScrollState(rt.term, rt.container, target);
+            rt.scrollAtBottom = target.atBottom;
+            rt.scrollLinesFromBottom = target.linesFromBottom;
+          }
+        } catch {
+          // ignore
+        } finally {
+          rt.scrollReleaseRafId = window.requestAnimationFrame(() => {
+            rt.scrollReleaseRafId = null;
+            if (!rt.disposed) {
+              rt.isRestoringScroll = false;
+            }
+          });
+        }
+      });
+    },
+    []
+  );
 
   const clearPendingWrites = useCallback((rt: LiveSlotRuntime) => {
     if (rt.flushRafId !== null) {
@@ -560,7 +867,33 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     rt.pendingBytes = 0;
 
     const merged = concatUint8Arrays(chunks, totalBytes);
-    rt.term.write(merged);
+    if (merged.length > 0) {
+      rt.hasTerminalOutput = true;
+    }
+    const shouldPinAfterWrite =
+      rt.scrollAtBottom &&
+      (rt.isRestoringScroll ||
+        rt.resizeBurstScroll?.atBottom === true ||
+        Date.now() < rt.postResizePinUntilMs);
+
+    if (shouldPinAfterWrite) {
+      rt.term.write(merged, () => {
+        if (
+          rt.disposed ||
+          !rt.scrollAtBottom ||
+          !isActiveRef.current ||
+          activeSlotKeyRef.current !== rt.slotKey
+        ) {
+          return;
+        }
+        applyTerminalScrollState(rt.term, rt.container, {
+          atBottom: true,
+          linesFromBottom: 0,
+        });
+      });
+    } else {
+      rt.term.write(merged);
+    }
     if (onPortDetectedRef.current && rt.paneKind !== "lazygit") {
       scanChunkForLocalhostPorts(merged, rt.decoder, rt.detectedPorts, (port) => {
         onPortDetectedRef.current?.(rt.sessionId, port);
@@ -583,6 +916,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         isActiveRef.current &&
         activeSlotKeyRef.current === rt.slotKey &&
         (typeof document === "undefined" || document.visibilityState !== "hidden");
+
+      // Paint the initial attach snapshot immediately (zero 16ms rAF wait!)
+      // while keeping subsequent streaming chunks rAF-coalesced at 60fps.
+      if (isVisibleActive && !rt.hasRenderedFirstChunk) {
+        rt.hasRenderedFirstChunk = true;
+        flushPendingWrites(rt);
+        return;
+      }
 
       if (isVisibleActive) {
         if (rt.flushTimerId !== null) {
@@ -613,6 +954,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       window.clearTimeout(rt.resizeTimer);
       rt.resizeTimer = null;
     }
+    if (rt.resizeBurstResetTimer !== null) {
+      window.clearTimeout(rt.resizeBurstResetTimer);
+      rt.resizeBurstResetTimer = null;
+    }
+    if (rt.scrollSyncRafId !== null) {
+      window.cancelAnimationFrame(rt.scrollSyncRafId);
+      rt.scrollSyncRafId = null;
+    }
+    if (rt.scrollReleaseRafId !== null) {
+      window.cancelAnimationFrame(rt.scrollReleaseRafId);
+      rt.scrollReleaseRafId = null;
+    }
+    try {
+      rt.cleanupListeners();
+    } catch {
+      // ignore
+    }
     try {
       rt.resizeObserver.disconnect();
     } catch {
@@ -624,7 +982,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     } catch {
       // ignore
     }
-    if (activeSlotOwners.get(rt.slotKey) === ownerIdRef.current) {
+    if (activeSlotOwners.get(rt.slotKey) === rt.runtimeId) {
       activeSlotOwners.delete(rt.slotKey);
       if (rt.ptyKey && isTauriRuntime()) {
         void gatoIpc.ptyDetach(rt.ptyKey).catch(() => {});
@@ -642,6 +1000,56 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       }
     }
   }, [warmSlots, disposeSlotRuntime]);
+
+  // Load & render a saved VT snapshot directly into xterm when a session is stopped/paused
+  const loadPausedSnapshot = useCallback(
+    async (rt: LiveSlotRuntime, meta: WarmSlotMeta, detail?: string): Promise<boolean> => {
+      if (rt.disposed || !isTauriRuntime()) return false;
+      try {
+        const snap = await gatoIpc.ptyGetSnapshot(meta.sessionId, meta.paneKind);
+        if (rt.disposed || rt.connected || rt.resuming) return false;
+        if (snap && snap.data) {
+          const bytes = decodeBase64ToBytes(snap.data);
+          if (bytes.length > 0) {
+            clearPendingWrites(rt);
+            rt.scrollAtBottom = true;
+            rt.scrollLinesFromBottom = 0;
+            rt.term.reset();
+            rt.term.write(bytes, () => {
+              if (rt.disposed || !rt.scrollAtBottom) return;
+              if (isActiveRef.current && activeSlotKeyRef.current === rt.slotKey) {
+                applyTerminalScrollState(rt.term, rt.container, {
+                  atBottom: true,
+                  linesFromBottom: 0,
+                });
+              }
+            });
+            rt.hasTerminalOutput = true;
+            rt.pausedSnapshotLoaded = true;
+            setSlotStatus(rt.slotKey, {
+              state: "paused",
+              detail,
+              savedAtMs: snap.saved_at_ms > 0 ? snap.saved_at_ms : null,
+              hasSnapshot: true,
+            });
+            requestAnimationFrame(() => {
+              if (rt.disposed || activeSlotKeyRef.current !== rt.slotKey || !isActiveRef.current) {
+                return;
+              }
+              fitAndPreserveScroll(rt, {
+                overrideTarget: { atBottom: true, linesFromBottom: 0 },
+              });
+            });
+            return true;
+          }
+        }
+      } catch {
+        // Snapshot missing or unreadable — fall through cleanly
+      }
+      return false;
+    },
+    [clearPendingWrites, fitAndPreserveScroll, setSlotStatus]
+  );
 
   // Attach (or re-attach) a live slot runtime to the Rust portable-pty bridge
   const attachSlotPty = useCallback(
@@ -663,22 +1071,60 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         return;
       }
 
+      // Stopped agent session: immediately display saved terminal snapshot + calm
+      // "Resume" pill instead of auto-starting or showing an attach error!
+      const isStoppedAgent =
+        !forceEnsure &&
+        !rt.resuming &&
+        meta.paneKind === "agent" &&
+        sessionStatusRef.current === "Stopped";
+      if (isStoppedAgent) {
+        rt.attaching = true;
+        rt.stale = false;
+        try {
+          if (rt.pausedSnapshotLoaded && rt.hasTerminalOutput) {
+            setSlotStatus(rt.slotKey, {
+              state: "paused",
+              savedAtMs: slotStatusesRef.current[rt.slotKey]?.savedAtMs ?? null,
+              hasSnapshot: true,
+            });
+            return;
+          }
+          const loaded = await loadPausedSnapshot(rt, meta);
+          if (!rt.disposed && !loaded && !rt.connected && !rt.resuming) {
+            rt.pausedSnapshotLoaded = true;
+            setSlotStatus(rt.slotKey, {
+              state: "paused",
+              savedAtMs: null,
+              hasSnapshot: rt.hasTerminalOutput,
+            });
+          }
+        } finally {
+          rt.attaching = false;
+        }
+        return;
+      }
+
       rt.attaching = true;
+      rt.hasRenderedFirstChunk = false;
       rt.stale = false;
-      activeSlotOwners.set(rt.slotKey, ownerIdRef.current);
+      activeSlotOwners.set(rt.slotKey, rt.runtimeId);
       setSlotStatus(rt.slotKey, { state: "connecting" });
 
       try {
         try {
-          rt.fitAddon.fit();
+          if (rt.container.clientWidth >= 40 && rt.container.clientHeight >= 40) {
+            rt.fitAddon.fit();
+          }
         } catch {
           // container might still be settling
         }
-        const cols = Math.max(20, rt.term.cols || 100);
-        const rows = Math.max(5, rt.term.rows || 30);
+        const cols = Math.max(20, Math.floor(rt.term.cols || 100));
+        const rows = Math.max(5, Math.floor(rt.term.rows || 30));
         rt.lastCols = cols;
         rt.lastRows = rows;
 
+        let exitedDuringAttach = false;
         const handleEvent = (ev: PtyEvent) => {
           if (rt.disposed) return;
           if (ev.event === "data") {
@@ -690,12 +1136,30 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
               // ignore malformed frame
             }
           } else if (ev.event === "exited") {
+            exitedDuringAttach = true;
             flushPendingWrites(rt);
             rt.connected = false;
-            setSlotStatus(rt.slotKey, {
-              state: "exited",
-              detail: ev.reason || "Terminal session disconnected",
-            });
+            if (rt.hasTerminalOutput) {
+              // Keep the visible terminal scrollback unobstructed with a calm Resume pill
+              rt.pausedSnapshotLoaded = true;
+              setSlotStatus(rt.slotKey, {
+                state: "paused",
+                detail: ev.reason || "Dialogue paused",
+                savedAtMs: Date.now(),
+                hasSnapshot: true,
+              });
+            } else {
+              void loadPausedSnapshot(rt, meta, ev.reason).then((loaded) => {
+                if (!loaded && !rt.disposed && !rt.connected) {
+                  setSlotStatus(rt.slotKey, {
+                    state: "paused",
+                    detail: ev.reason || "Terminal session disconnected",
+                    savedAtMs: null,
+                    hasSnapshot: false,
+                  });
+                }
+              });
+            }
           }
         };
 
@@ -724,29 +1188,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           }
         }
 
-        let res;
-        try {
-          res = await runAttach();
-        } catch (firstErr) {
-          const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-          const isMissingPane =
-            msg.includes("No live") || msg.toLowerCase().includes("not found");
-          if (isMissingPane && (meta.paneKind === "agent" || meta.paneKind === "terminal")) {
-            if (meta.paneKind === "agent") {
-              await gatoIpc.ensureSession(meta.sessionId);
-            } else {
-              await gatoIpc.openTerminal(meta.sessionId, 0);
-            }
-            res = await runAttach();
-          } else {
-            throw firstErr;
-          }
-        }
+        const res = await runAttach();
 
         if (rt.disposed) {
           const currentOwner = activeSlotOwners.get(rt.slotKey);
-          if (currentOwner === undefined || currentOwner === ownerIdRef.current) {
-            if (currentOwner === ownerIdRef.current) {
+          if (currentOwner === undefined || currentOwner === rt.runtimeId) {
+            if (currentOwner === rt.runtimeId) {
               activeSlotOwners.delete(rt.slotKey);
             }
             void gatoIpc.ptyDetach(res.key).catch(() => {});
@@ -754,34 +1201,49 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           return;
         }
         rt.ptyKey = res.key;
-        rt.connected = true;
-        setSlotStatus(rt.slotKey, { state: "connected" });
+        if (!exitedDuringAttach) {
+          rt.connected = true;
+          rt.pausedSnapshotLoaded = false;
+          rt.resuming = false;
+          setSlotStatus(rt.slotKey, { state: "connected" });
+        }
 
-        // Fit once more after attach to align exact viewport geometry
+        // Fit once more after attach to align exact viewport geometry while preserving scroll
         requestAnimationFrame(() => {
-          if (rt.disposed || activeSlotKeyRef.current !== rt.slotKey) return;
-          try {
-            rt.fitAddon.fit();
-            if (rt.ptyKey && (rt.term.cols !== rt.lastCols || rt.term.rows !== rt.lastRows)) {
-              rt.lastCols = rt.term.cols;
-              rt.lastRows = rt.term.rows;
-              void gatoIpc.ptyResize(rt.ptyKey, rt.term.cols, rt.term.rows);
-            }
-            rt.term.focus();
-          } catch {
-            // ignore
+          if (rt.disposed || activeSlotKeyRef.current !== rt.slotKey || !isActiveRef.current) {
+            rt.needsFitOnShow = true;
+            return;
           }
+          fitAndPreserveScroll(rt, {
+            sendPtyResize: true,
+            focus: isActiveRef.current,
+          });
         });
       } catch (err) {
         if (rt.disposed) return;
         rt.connected = false;
-        const msg = err instanceof Error ? err.message : String(err);
-        setSlotStatus(rt.slotKey, { state: "error", detail: msg });
+        const detail = formatAttachError(err);
+        // Recall saved terminal snapshot when no live pane is available
+        if (!forceEnsure) {
+          const loaded = await loadPausedSnapshot(rt, meta, detail);
+          if (loaded || rt.disposed || rt.connected) return;
+        }
+        if (meta.paneKind === "agent" && sessionStatusRef.current === "Stopped") {
+          setSlotStatus(rt.slotKey, {
+            state: "paused",
+            detail,
+            savedAtMs: null,
+            hasSnapshot: rt.hasTerminalOutput,
+          });
+          return;
+        }
+        setSlotStatus(rt.slotKey, { state: "error", detail });
       } finally {
         rt.attaching = false;
+        rt.resuming = false;
       }
     },
-    [enqueueSlotWrite, flushPendingWrites, setSlotStatus]
+    [enqueueSlotWrite, fitAndPreserveScroll, flushPendingWrites, loadPausedSnapshot, setSlotStatus]
   );
 
   // Ensure active slot has a mounted xterm instance and is attached
@@ -794,20 +1256,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     let rt = runtimesRef.current.get(activeSlotKey);
     if (!rt) {
       const term = new Terminal({
-        fontFamily:
-          '"SF Mono", "JetBrains Mono", "Fira Code", Menlo, Monaco, Consolas, monospace',
-        fontSize: fontSizeRef.current,
-        lineHeight: 1.32,
-        fontWeight: "400",
-        fontWeightBold: "600",
+        fontFamily: resolveTerminalFontFamily(
+          isMacRef.current,
+          fontSettingsRef.current.terminalFontFamily
+        ),
+        fontSize: fontSettingsRef.current.terminalFontSize,
+        lineHeight: fontSettingsRef.current.terminalLineHeight,
+        fontWeight: "300",
+        fontWeightBold: "500",
         letterSpacing: 0,
+        customGlyphs: true,
+        rescaleOverlappingGlyphs: true,
         cursorBlink: isActiveRef.current,
-        cursorStyle: "block",
+        cursorStyle: "bar",
+        cursorWidth: 2,
         cursorInactiveStyle: "outline",
         allowProposedApi: true,
         allowTransparency: false,
         scrollback: 10000,
         macOptionIsMeta: true,
+        macOptionClickForcesSelection: true,
         theme: themeToXterm(themeRef.current),
       });
 
@@ -832,6 +1300,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
       // Let global Gato Desktop shortcuts bubble out of xterm + support font zoom
       term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+        if (
+          ev.type === "keydown" &&
+          ev.key === "Enter" &&
+          !ev.metaKey &&
+          !ev.ctrlKey &&
+          !ev.altKey &&
+          !ev.shiftKey &&
+          slotStatusesRef.current[activeSlotKey]?.state === "paused"
+        ) {
+          return false;
+        }
         const action = classifyTerminalShortcut(ev, isMacRef.current);
         if (action === "zoom-in") {
           ev.preventDefault();
@@ -845,7 +1324,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         }
         if (action === "zoom-reset") {
           ev.preventDefault();
-          adjustFontSize(() => DEFAULT_FONT_SIZE);
+          adjustFontSize(() => DEFAULT_TERMINAL_FONT_SIZE);
           return false;
         }
         if (action === "passthrough") {
@@ -856,40 +1335,49 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
       const resizeObserver = new ResizeObserver(() => {
         const current = runtimesRef.current.get(activeSlotKey);
-        if (!current || current.disposed || activeSlotKeyRef.current !== current.slotKey) {
+        if (!current || current.disposed) {
           return;
         }
+        if (
+          !isActiveRef.current ||
+          activeSlotKeyRef.current !== current.slotKey ||
+          current.container.clientWidth < 40 ||
+          current.container.clientHeight < 40
+        ) {
+          current.needsFitOnShow = true;
+          return;
+        }
+        // Latch pre-resize scroll state on the very first tick of a resize burst
+        // so any mid-drag WebKit/xterm reflow jump cannot poison subsequent ticks.
+        if (current.resizeBurstScroll === null) {
+          current.resizeBurstScroll = {
+            atBottom: current.scrollAtBottom,
+            linesFromBottom: current.scrollLinesFromBottom,
+          };
+        }
+        if (current.resizeBurstResetTimer !== null) {
+          window.clearTimeout(current.resizeBurstResetTimer);
+        }
+        current.resizeBurstResetTimer = window.setTimeout(() => {
+          current.resizeBurstResetTimer = null;
+          if (!current.disposed) {
+            current.resizeBurstScroll = null;
+          }
+        }, 450);
+
         if (current.resizeTimer !== null) {
           window.clearTimeout(current.resizeTimer);
         }
         current.resizeTimer = window.setTimeout(() => {
           current.resizeTimer = null;
-          if (current.disposed || activeSlotKeyRef.current !== current.slotKey) return;
-          if (current.container.clientWidth < 40 || current.container.clientHeight < 40) {
-            return;
-          }
-          try {
-            current.fitAddon.fit();
-            const cols = current.term.cols;
-            const rows = current.term.rows;
-            if (
-              current.ptyKey &&
-              current.connected &&
-              (cols !== current.lastCols || rows !== current.lastRows)
-            ) {
-              current.lastCols = cols;
-              current.lastRows = rows;
-              void gatoIpc.ptyResize(current.ptyKey, cols, rows);
-            }
-          } catch {
-            // ignore
-          }
+          fitAndPreserveScroll(current, { sendPtyResize: true });
         }, 45);
       });
 
       resizeObserver.observe(container);
 
       const newRuntime: LiveSlotRuntime = {
+        runtimeId: Symbol(activeSlotKey),
         slotKey: activeSlotKey,
         sessionId: meta.sessionId,
         paneKind: meta.paneKind,
@@ -902,6 +1390,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         container,
         resizeObserver,
         resizeTimer: null,
+        resizeBurstScroll: null,
+        resizeBurstResetTimer: null,
+        postResizePinUntilMs: 0,
+        scrollAtBottom: true,
+        scrollLinesFromBottom: 0,
+        isRestoringScroll: false,
+        needsFitOnShow: false,
+        scrollSyncRafId: null,
+        scrollReleaseRafId: null,
+        cleanupListeners: () => {},
         pendingChunks: [],
         pendingBytes: 0,
         flushRafId: null,
@@ -910,10 +1408,74 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         detectedPorts: new Set<number>(),
         connected: false,
         attaching: false,
+        resuming: false,
+        hasRenderedFirstChunk: false,
+        hasTerminalOutput: false,
+        pausedSnapshotLoaded: false,
         stale: false,
         lastCols: 100,
         lastRows: 30,
         disposed: false,
+      };
+
+      const onUserScrollIntent = () => {
+        if (newRuntime.disposed) return;
+        newRuntime.resizeBurstScroll = null;
+        newRuntime.postResizePinUntilMs = 0;
+        if (newRuntime.resizeBurstResetTimer !== null) {
+          window.clearTimeout(newRuntime.resizeBurstResetTimer);
+          newRuntime.resizeBurstResetTimer = null;
+        }
+        if (newRuntime.scrollSyncRafId !== null) {
+          window.cancelAnimationFrame(newRuntime.scrollSyncRafId);
+          newRuntime.scrollSyncRafId = null;
+        }
+        if (newRuntime.scrollReleaseRafId !== null) {
+          window.cancelAnimationFrame(newRuntime.scrollReleaseRafId);
+          newRuntime.scrollReleaseRafId = null;
+        }
+        newRuntime.isRestoringScroll = false;
+      };
+
+      const onKeyDownScrollIntent = (ev: KeyboardEvent) => {
+        if (
+          ev.shiftKey &&
+          (ev.key === "PageUp" || ev.key === "PageDown" || ev.key === "Home" || ev.key === "End")
+        ) {
+          onUserScrollIntent();
+        }
+      };
+
+      container.addEventListener("wheel", onUserScrollIntent, { passive: true });
+      container.addEventListener("touchmove", onUserScrollIntent, { passive: true });
+      container.addEventListener("keydown", onKeyDownScrollIntent);
+
+      const scrollDisposable =
+        typeof term.onScroll === "function"
+          ? term.onScroll(() => {
+              if (newRuntime.disposed) return;
+              if (newRuntime.isRestoringScroll || newRuntime.resizeBurstScroll !== null) {
+                return;
+              }
+              if (
+                !isActiveRef.current ||
+                activeSlotKeyRef.current !== newRuntime.slotKey ||
+                newRuntime.container.clientWidth < 40 ||
+                newRuntime.container.clientHeight < 40
+              ) {
+                return;
+              }
+              const snap = captureTerminalScrollState(newRuntime.term);
+              newRuntime.scrollAtBottom = snap.atBottom;
+              newRuntime.scrollLinesFromBottom = snap.linesFromBottom;
+            })
+          : null;
+
+      newRuntime.cleanupListeners = () => {
+        container.removeEventListener("wheel", onUserScrollIntent);
+        container.removeEventListener("touchmove", onUserScrollIntent);
+        container.removeEventListener("keydown", onKeyDownScrollIntent);
+        scrollDisposable?.dispose();
       };
 
       term.onData((data) => {
@@ -928,40 +1490,57 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       rt = newRuntime;
       void attachSlotPty(newRuntime, meta, false);
     } else {
-      // Warm 0ms switch! Re-attach if another split pane stole or released ownership, or it exited.
+      // Warm 0ms switch! Preserve already-rendered paused snapshot for Stopped
+      // sessions; otherwise re-attach if another split pane stole ownership or it exited.
+      const isWarmStoppedSnapshot =
+        meta.paneKind === "agent" &&
+        sessionStatusRef.current === "Stopped" &&
+        rt.pausedSnapshotLoaded &&
+        !rt.connected &&
+        !rt.stale;
+
       const lostOwnership =
         isTauriRuntime() &&
-        activeSlotOwners.get(activeSlotKey) !== ownerIdRef.current;
+        activeSlotOwners.get(activeSlotKey) !== rt.runtimeId;
 
-      if (!rt.connected || rt.stale || lostOwnership) {
+      if (isWarmStoppedSnapshot) {
+        if (isActive) {
+          const targetSlot = rt;
+          requestAnimationFrame(() => {
+            if (targetSlot.disposed || activeSlotKeyRef.current !== targetSlot.slotKey || !isActiveRef.current) {
+              return;
+            }
+            fitAndPreserveScroll(targetSlot);
+          });
+        }
+      } else if (!rt.connected || rt.stale || lostOwnership) {
         // Clear pending chunks & reset buffer before warm replay from Rust ring so content never duplicates
         if (lostOwnership) {
           clearPendingWrites(rt);
+          rt.scrollAtBottom = true;
+          rt.scrollLinesFromBottom = 0;
           rt.term.reset();
+          rt.hasTerminalOutput = false;
+          rt.pausedSnapshotLoaded = false;
         }
         void attachSlotPty(rt, meta, false);
-      } else {
+      } else if (isActive) {
         // Flush any output throttled while this warm slot was hidden immediately on switch-in
-        flushPendingWrites(rt);
+        // and restore exact scroll position (guarding against WebKit hidden-viewport scrollTop=0 reset)
+        const targetSlot = rt;
+        flushPendingWrites(targetSlot);
         requestAnimationFrame(() => {
-          if (!rt || rt.disposed || activeSlotKeyRef.current !== rt.slotKey) return;
-          try {
-            rt.fitAddon.fit();
-            if (rt.ptyKey && (rt.term.cols !== rt.lastCols || rt.term.rows !== rt.lastRows)) {
-              rt.lastCols = rt.term.cols;
-              rt.lastRows = rt.term.rows;
-              void gatoIpc.ptyResize(rt.ptyKey, rt.term.cols, rt.term.rows);
-            }
-            if (isActive) {
-              rt.term.focus();
-            }
-          } catch {
-            // ignore
+          if (targetSlot.disposed || activeSlotKeyRef.current !== targetSlot.slotKey || !isActiveRef.current) {
+            return;
           }
+          fitAndPreserveScroll(targetSlot, {
+            sendPtyResize: true,
+            focus: true,
+          });
         });
       }
     }
-  }, [activeSlotKey, warmSlots, isActive, adjustFontSize, attachSlotPty, clearPendingWrites, flushPendingWrites]);
+  }, [activeSlotKey, warmSlots, isActive, adjustFontSize, attachSlotPty, clearPendingWrites, fitAndPreserveScroll, flushPendingWrites]);
 
   // Attach WebGL strictly to the visible active slot and dispose it on hidden warm slots
   // so WKWebView never hits its WebGL context limit (max 1-2 contexts app-wide!).
@@ -986,40 +1565,148 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     }
   }, [activeSlotKey, isActive, warmSlots, detachSlotWebgl, ensureSlotWebgl]);
 
-  // Live theme propagation across all warm xterm instances
+  // Live theme propagation across all warm xterm instances (with crisp WebGL atlas rebuild)
   useEffect(() => {
     const xtermTheme = themeToXterm(theme);
     for (const rt of runtimesRef.current.values()) {
       if (!rt.disposed) {
         rt.term.options.theme = xtermTheme;
+        rt.webglAddon?.clearTextureAtlas();
       }
     }
   }, [theme]);
 
-  // Live font size propagation across all warm xterm instances
+  // Live typography propagation (fontFamily, fontSize, lineHeight) across all warm
+  // xterm LRU slots in every mounted TerminalPane (primary + split right)
   useEffect(() => {
+    const resolvedFamily = resolveTerminalFontFamily(
+      isMac,
+      fontSettings.terminalFontFamily
+    );
+    const activeKey = activeSlotKeyRef.current;
+    let anyChanged = false;
+
     for (const rt of runtimesRef.current.values()) {
-      if (!rt.disposed) {
-        rt.term.options.fontSize = fontSize;
+      if (rt.disposed) continue;
+      const familyChanged = rt.term.options.fontFamily !== resolvedFamily;
+      const sizeChanged = rt.term.options.fontSize !== fontSettings.terminalFontSize;
+      const lhChanged = rt.term.options.lineHeight !== fontSettings.terminalLineHeight;
+      if (!familyChanged && !sizeChanged && !lhChanged) continue;
+
+      anyChanged = true;
+      if (familyChanged) rt.term.options.fontFamily = resolvedFamily;
+      if (sizeChanged) rt.term.options.fontSize = fontSettings.terminalFontSize;
+      if (lhChanged) rt.term.options.lineHeight = fontSettings.terminalLineHeight;
+      try {
+        rt.term.clearTextureAtlas();
+      } catch {
+        // ignore if renderer not yet attached
       }
+      rt.webglAddon?.clearTextureAtlas();
     }
-    const active = runtimesRef.current.get(activeSlotKeyRef.current);
+
+    if (!anyChanged) return;
+
+    const active = runtimesRef.current.get(activeKey);
     if (active && !active.disposed) {
       requestAnimationFrame(() => {
         if (active.disposed) return;
+        fitAndPreserveScroll(active, {
+          sendPtyResize: true,
+          clearAtlas: true,
+        });
+      });
+    }
+  }, [
+    isMac,
+    fontSettings.terminalFontFamily,
+    fontSettings.terminalFontSize,
+    fontSettings.terminalLineHeight,
+    fitAndPreserveScroll,
+  ]);
+
+  // Rebuild WebGL glyph atlas once web/system fonts settle or display DPR changes
+  // (e.g. moving window between Retina MacBook display and an external monitor).
+  useEffect(() => {
+    let cancelled = false;
+    const refreshActiveAtlas = () => {
+      if (cancelled) return;
+      const active = runtimesRef.current.get(activeSlotKeyRef.current);
+      if (!active || active.disposed) return;
+      fitAndPreserveScroll(active, {
+        sendPtyResize: true,
+        clearAtlas: true,
+      });
+    };
+
+    const refreshAllAtlases = () => {
+      if (cancelled) return;
+      for (const rt of runtimesRef.current.values()) {
+        if (rt.disposed) continue;
         try {
-          active.fitAddon.fit();
-          if (active.ptyKey && active.connected) {
-            active.lastCols = active.term.cols;
-            active.lastRows = active.term.rows;
-            void gatoIpc.ptyResize(active.ptyKey, active.term.cols, active.term.rows);
-          }
+          rt.term.clearTextureAtlas();
         } catch {
           // ignore
         }
-      });
+        try {
+          rt.webglAddon?.clearTextureAtlas();
+        } catch {
+          // ignore
+        }
+      }
+      refreshActiveAtlas();
+    };
+
+    const fontSet = typeof document !== "undefined" ? document.fonts : undefined;
+    if (fontSet?.ready) {
+      void fontSet.ready.then(refreshActiveAtlas).catch(() => {});
     }
-  }, [fontSize]);
+    const onFontsLoadingDone = () => {
+      refreshAllAtlases();
+    };
+    if (fontSet && typeof fontSet.addEventListener === "function") {
+      fontSet.addEventListener("loadingdone", onFontsLoadingDone);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener(FONT_FACE_LOADED_EVENT, onFontsLoadingDone);
+    }
+
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return () => {
+        cancelled = true;
+        if (fontSet && typeof fontSet.removeEventListener === "function") {
+          fontSet.removeEventListener("loadingdone", onFontsLoadingDone);
+        }
+        if (typeof window !== "undefined") {
+          window.removeEventListener(FONT_FACE_LOADED_EVENT, onFontsLoadingDone);
+        }
+      };
+    }
+
+    let mediaQuery: MediaQueryList | null = null;
+    const listenDpr = () => {
+      if (cancelled) return;
+      const dpr = window.devicePixelRatio || 1;
+      mediaQuery = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      mediaQuery.addEventListener("change", onDprChange, { once: true });
+    };
+    const onDprChange = () => {
+      refreshActiveAtlas();
+      listenDpr();
+    };
+    listenDpr();
+
+    return () => {
+      cancelled = true;
+      if (fontSet && typeof fontSet.removeEventListener === "function") {
+        fontSet.removeEventListener("loadingdone", onFontsLoadingDone);
+      }
+      window.removeEventListener(FONT_FACE_LOADED_EVENT, onFontsLoadingDone);
+      if (mediaQuery) {
+        mediaQuery.removeEventListener("change", onDprChange);
+      }
+    };
+  }, []);
 
   // Execute pending command queued by MainStage (`▶ Run` or `@path` injection)
   useEffect(() => {
@@ -1045,7 +1732,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
             if (!cancelled) {
               onNotifyRef.current?.(
                 `Failed to send command: ${err instanceof Error ? err.message : String(err)}`,
-                "error"
+                "error",
+                sessionToolRef.current
               );
               onPendingCommandConsumed?.(pendingCommand.id);
             }
@@ -1083,26 +1771,80 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     };
   }, [disposeSlotRuntime]);
 
-  const handleReconnect = useCallback(async () => {
+  // Auto-recover from a paused/error/exited view when the session externally transitions
+  // from Stopped/Error/Starting/Creating back to Running/Waiting/Idle (e.g. started in CLI).
+  useEffect(() => {
+    const prev = prevSessionStatusRef.current;
+    prevSessionStatusRef.current = { slotKey: activeSlotKey, status: session.status };
+    if (prev.slotKey !== activeSlotKey) return;
+    const wasInactive =
+      prev.status === "Stopped" ||
+      prev.status === "Error" ||
+      prev.status === "Starting" ||
+      prev.status === "Creating";
+    const isNowLive =
+      session.status === "Running" ||
+      session.status === "Waiting" ||
+      session.status === "Idle";
+    if (!wasInactive || !isNowLive) return;
+
+    const rt = runtimesRef.current.get(activeSlotKey);
+    const meta = warmSlots.find((s) => s.slotKey === activeSlotKey);
+    if (rt && meta && !rt.disposed && !rt.connected && !rt.attaching && !rt.resuming) {
+      if (rt.pausedSnapshotLoaded) {
+        clearPendingWrites(rt);
+        rt.scrollAtBottom = true;
+        rt.scrollLinesFromBottom = 0;
+        rt.term.reset();
+        rt.hasTerminalOutput = false;
+        rt.pausedSnapshotLoaded = false;
+      }
+      void attachSlotPty(rt, meta, false);
+    }
+  }, [activeSlotKey, session.status, warmSlots, attachSlotPty, clearPendingWrites]);
+
+  const handleResume = useCallback(async () => {
     const meta = warmSlots.find((s) => s.slotKey === activeSlotKey);
     const rt = runtimesRef.current.get(activeSlotKey);
-    if (!meta || !rt) return;
+    if (!meta || !rt || rt.attaching) return;
 
+    rt.resuming = true;
     try {
-      if (meta.paneKind === "agent" && session.status === "Stopped") {
+      setSlotStatus(rt.slotKey, { state: "connecting" });
+      if (
+        meta.paneKind === "agent" &&
+        (sessionStatusRef.current === "Stopped" ||
+          slotStatusesRef.current[rt.slotKey]?.state === "paused")
+      ) {
         await gatoIpc.startSession(session.id);
         onRefreshSessions?.();
       }
       clearPendingWrites(rt);
+      rt.scrollAtBottom = true;
+      rt.scrollLinesFromBottom = 0;
       rt.term.reset();
+      rt.hasTerminalOutput = false;
+      rt.pausedSnapshotLoaded = false;
       await attachSlotPty(rt, meta, true);
     } catch (err) {
+      rt.resuming = false;
+      const detail = formatAttachError(err);
+      setSlotStatus(rt.slotKey, { state: "error", detail });
       onNotifyRef.current?.(
-        `Could not start terminal: ${err instanceof Error ? err.message : String(err)}`,
-        "error"
+        `Could not resume terminal: ${detail}`,
+        "error",
+        sessionToolRef.current
       );
     }
-  }, [activeSlotKey, warmSlots, session.id, session.status, attachSlotPty, clearPendingWrites, onRefreshSessions]);
+  }, [
+    activeSlotKey,
+    warmSlots,
+    session.id,
+    attachSlotPty,
+    clearPendingWrites,
+    onRefreshSessions,
+    setSlotStatus,
+  ]);
 
   // Orca-style drag-and-drop images (pasteSessionImage) & files (shell-quoted path)
   const handleDragEnter = useCallback((e: React.DragEvent<HTMLDivElement>) => {
@@ -1145,7 +1887,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           if (session.ssh_host) {
             onNotifyRef.current?.(
               "Image attachment is not available for Remote SSH sessions",
-              "error"
+              "error",
+              sessionToolRef.current
             );
             continue;
           }
@@ -1156,7 +1899,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           } catch (err) {
             onNotifyRef.current?.(
               `Image attach failed: ${err instanceof Error ? err.message : String(err)}`,
-              "error"
+              "error",
+              sessionToolRef.current
             );
           }
         } else {
@@ -1170,7 +1914,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       if (imageCount > 0) {
         onNotifyRef.current?.(
           `Attached ${imageCount} ${imageCount === 1 ? "image" : "images"} to ${session.title}`,
-          "success"
+          "success",
+          sessionToolRef.current
         );
       }
 
@@ -1181,12 +1926,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           rt.term.focus();
           onNotifyRef.current?.(
             `Inserted ${injectedPaths.length} file ${injectedPaths.length === 1 ? "path" : "paths"}`,
-            "info"
+            "info",
+            sessionToolRef.current
           );
         } catch (err) {
           onNotifyRef.current?.(
             `Failed to insert path: ${err instanceof Error ? err.message : String(err)}`,
-            "error"
+            "error",
+            sessionToolRef.current
           );
         }
       }
@@ -1207,18 +1954,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       if (session.ssh_host) {
         onNotifyRef.current?.(
           "Clipboard image paste is not available for Remote SSH sessions",
-          "error"
+          "error",
+          sessionToolRef.current
         );
         return;
       }
       try {
         const b64 = await readFileAsBase64(file);
         await gatoIpc.pasteSessionImage(session.id, b64, file.type || "image/png");
-        onNotifyRef.current?.(`Pasted screenshot to ${session.title}`, "success");
+        onNotifyRef.current?.(
+          `Pasted screenshot to ${session.title}`,
+          "success",
+          sessionToolRef.current
+        );
       } catch (err) {
         onNotifyRef.current?.(
           `Screenshot paste failed: ${err instanceof Error ? err.message : String(err)}`,
-          "error"
+          "error",
+          sessionToolRef.current
         );
       }
     },
@@ -1229,6 +1982,47 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     () => slotStatuses[activeSlotKey] ?? { state: "connecting" },
     [slotStatuses, activeSlotKey]
   );
+
+  // Allow pressing `Enter` when viewing a paused/stopped dialogue to resume immediately
+  useEffect(() => {
+    if (!isActive || currentStatus.state !== "paused") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key !== "Enter" ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.shiftKey ||
+        e.isComposing
+      ) {
+        return;
+      }
+      if (!isResumeEnterShortcutTarget(e.target)) return;
+      e.preventDefault();
+      void handleResume();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isActive, currentStatus.state, handleResume]);
+
+  const savedAgoLabel = useMemo(
+    () => formatRelativeSavedTime(currentStatus.savedAtMs),
+    [currentStatus.savedAtMs]
+  );
+
+  // Delay the connecting spinner by 180ms so fast (< 2ms) muxd attaches feel
+  // genuinely instantaneous with zero dimmed overlay flash.
+  useEffect(() => {
+    if (currentStatus.state !== "connecting") {
+      setShowConnectingOverlay(false);
+      return;
+    }
+    setShowConnectingOverlay(false);
+    const timer = window.setTimeout(() => {
+      setShowConnectingOverlay(true);
+    }, CONNECTING_SPINNER_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeSlotKey, currentStatus.state]);
 
   return (
     <div
@@ -1252,11 +2046,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         return (
           <div
             key={slot.slotKey}
-            className="w-full h-full box-border flex px-[14px] py-[10px]"
+            className="w-full h-full box-border flex px-4 py-3"
             style={
               visible
                 ? {
-                    position: "relative",
+                    position: "absolute",
+                    inset: 0,
                     visibility: "visible",
                     zIndex: 1,
                   }
@@ -1283,8 +2078,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         );
       })}
 
-      {/* Cold attach connecting overlay (never shown on warm 0ms switches) */}
-      {currentStatus.state === "connecting" && (
+      {/* Cold attach connecting overlay (only shown if attach exceeds 180ms; never flashes on fast muxd/warm switches) */}
+      {currentStatus.state === "connecting" && showConnectingOverlay && (
         <div
           className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"
           style={{ backgroundColor: "rgb(var(--gato-bg-rgb) / 0.55)" }}
@@ -1301,7 +2096,88 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         </div>
       )}
 
-      {/* Disconnected / error overlay with 1-click start & reconnect */}
+      {/* Calm, unobtrusive Apple Liquid Glass bottom pill when displaying saved/paused dialogue */}
+      {currentStatus.state === "paused" && currentStatus.hasSnapshot && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
+          <div
+            data-testid="terminal-paused-pill"
+            className="liquid-glass-composer pointer-events-auto inline-flex max-w-full items-center gap-3 rounded-full py-1.5 pl-3.5 pr-1.5 text-xs"
+          >
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: "var(--gato-dimmed)" }}
+                aria-hidden="true"
+              />
+              <span
+                className="truncate font-medium"
+                style={{ color: "var(--gato-text)" }}
+              >
+                Dialogue paused
+              </span>
+              {savedAgoLabel && (
+                <span
+                  className="hidden sm:inline shrink-0 text-[11px]"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  · Saved {savedAgoLabel}
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleResume()}
+              className="liquid-glass-pill inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium cursor-pointer transition-opacity hover:opacity-90"
+              style={{
+                backgroundColor: "rgb(var(--gato-accent-rgb) / 0.24)",
+                borderColor: "rgb(var(--gato-accent-rgb) / 0.5)",
+                color: "var(--gato-text)",
+              }}
+            >
+              <Play className="w-3 h-3 fill-current" />
+              <span>Resume</span>
+              <kbd className="gato-kbd ml-0.5 text-[9.5px]">↵</kbd>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Calm paused prompt when stopped session has no saved snapshot yet */}
+      {currentStatus.state === "paused" && !currentStatus.hasSnapshot && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-6">
+          <div
+            data-testid="terminal-paused-empty"
+            className="liquid-glass-composer pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-2xl px-6 py-5 text-center"
+          >
+            <div className="space-y-1">
+              <h3 className="text-[13px] font-semibold" style={{ color: "var(--gato-text)" }}>
+                Dialogue paused
+              </h3>
+              <p className="text-xs leading-relaxed" style={{ color: "var(--gato-dimmed)" }}>
+                {paneKind === "agent"
+                  ? "Resume to pick up right where this session left off."
+                  : `${paneKind} is currently stopped.`}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleResume()}
+              className="liquid-glass-pill inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
+              style={{
+                backgroundColor: "rgb(var(--gato-accent-rgb) / 0.24)",
+                borderColor: "rgb(var(--gato-accent-rgb) / 0.5)",
+                color: "var(--gato-text)",
+              }}
+            >
+              <Play className="w-3 h-3 fill-current" />
+              <span>Resume</span>
+              <kbd className="gato-kbd ml-0.5 text-[9.5px]">↵</kbd>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Disconnected / error overlay with 1-click resume & reconnect */}
       {(currentStatus.state === "exited" || currentStatus.state === "error") && (
         <div
           className="absolute inset-0 z-20 flex items-center justify-center p-6"
@@ -1340,7 +2216,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
             </div>
             <button
               type="button"
-              onClick={handleReconnect}
+              onClick={() => void handleResume()}
               className="liquid-glass-pill inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
               style={{
                 backgroundColor: "rgb(var(--gato-accent-rgb) / 0.22)",
@@ -1349,7 +2225,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
               }}
             >
               <Play className="w-3.5 h-3.5" />
-              <span>{session.status === "Stopped" ? "Start & Attach" : "Reconnect"}</span>
+              <span>{session.status === "Stopped" ? "Resume" : "Reconnect"}</span>
             </button>
           </div>
         </div>

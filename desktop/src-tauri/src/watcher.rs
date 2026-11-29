@@ -155,11 +155,21 @@ fn is_ignored_sidecar(file_name: &str) -> bool {
     file_name.ends_with(".lock")
         || file_name.ends_with(".lock.start")
         || file_name.ends_with(".tmp")
+        || file_name.ends_with(".vt")
         || file_name.ends_with("-wal")
         || file_name.ends_with("-shm")
+        || file_name == crate::session_snapshots::DESKTOP_STATE_DIR
         || file_name.starts_with("debug.log")
         || file_name.starts_with("mux.sock")
         || file_name.starts_with("muxd.log")
+}
+
+fn is_desktop_state_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s == crate::session_snapshots::DESKTOP_STATE_DIR)
+    })
 }
 
 fn classify_event(
@@ -175,6 +185,9 @@ fn classify_event(
 
     let now = Instant::now();
     for path in &event.paths {
+        if is_desktop_state_path(path) {
+            continue;
+        }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -510,5 +523,39 @@ mod tests {
         };
         classify_event(&themes_dir, Some(&hooks_dir), &theme_ev, &mut dirty);
         assert!(dirty.config);
+    }
+
+    #[test]
+    fn ignores_desktop_state_snapshots_completely() {
+        let themes_dir = WatchedDir::with_canonical(
+            PathBuf::from("/tmp/gato/themes"),
+            Some(PathBuf::from("/private/tmp/gato/themes")),
+        );
+        let hooks_dir = WatchedDir::with_canonical(
+            PathBuf::from("/tmp/aoe-hooks-501"),
+            Some(PathBuf::from("/private/tmp/aoe-hooks-501")),
+        );
+        let mut dirty = DirtyFlags::default();
+
+        let snap_events = [
+            PathBuf::from("/tmp/gato/desktop-state"),
+            PathBuf::from("/tmp/gato/desktop-state/snapshots"),
+            PathBuf::from("/tmp/gato/desktop-state/snapshots/sess1234-agent.vt"),
+            PathBuf::from("/tmp/gato/desktop-state/snapshots/.sess1234-agent.vt.123.1.tmp"),
+            PathBuf::from("/tmp/gato/desktop-state/sessions.json"),
+        ];
+
+        for path in snap_events {
+            let ev = Event {
+                kind: EventKind::Modify(ModifyKind::Any),
+                paths: vec![path],
+                attrs: Default::default(),
+            };
+            classify_event(&themes_dir, Some(&hooks_dir), &ev, &mut dirty);
+            assert!(
+                !dirty.is_dirty(),
+                "desktop-state writes must never mark watcher dirty"
+            );
+        }
     }
 }

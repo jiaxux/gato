@@ -446,7 +446,7 @@ function NewSessionModalInner({
         };
         const created = await gatoIpc.createSession(payload);
         onCreated([created]);
-        onNotify(`Created SSH session "${created.title}" on ${host}`, "success");
+        onNotify(`Created SSH session "${created.title}" on ${host}`, "success", created.tool);
         onClose();
       } catch (err) {
         setSubmitting(false);
@@ -521,7 +521,11 @@ function NewSessionModalInner({
           errors.length === 0
             ? `Launched ${createdSessions.length} isolated worktree sessions in parallel`
             : `Launched ${createdSessions.length}/${compareAgents.length} sessions (${errors.length} failed)`;
-        onNotify(msg, errors.length === 0 ? "success" : "info");
+        onNotify(
+          msg,
+          errors.length === 0 ? "success" : "info",
+          createdSessions.length === 1 ? createdSessions[0]?.tool : undefined,
+        );
         onClose();
       } else {
         setSubmitting(false);
@@ -554,7 +558,7 @@ function NewSessionModalInner({
       };
       const created = await gatoIpc.createSession(payload);
       onCreated([created]);
-      onNotify(`Created session "${created.title}"`, "success");
+      onNotify(`Created session "${created.title}"`, "success", created.tool);
       onClose();
     } catch (err) {
       setSubmitting(false);

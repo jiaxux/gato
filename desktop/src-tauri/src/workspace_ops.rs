@@ -2,18 +2,20 @@
 //! - `open_external`: Finder/Files, Terminal, Cursor, VS Code, Zed, Browser
 //! - `get_git_quick_status`: fast non-locking git stats + optional short-timeout `gh pr view`
 //! - `detect_project_actions`: auto-detects runnable commands from package.json, Cargo.toml, Makefile, orca.yaml, .agent-of-empires/config.toml
-//! - `send_native_notification`: argv-safe OS notifications (macOS `osascript` / Linux `notify-send`)
+//! - `send_native_notification`: argv-safe OS notifications with AI agent brand icons (macOS `UNUserNotificationCenter` / `alerter` / `terminal-notifier` / `osascript`; Linux `notify-send`)
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::env_path;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitPrSummary {
@@ -107,19 +109,34 @@ fn spawn_detached(cmd: &mut Command) -> Result<()> {
 }
 
 fn binary_in_path(name: &str) -> bool {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.join(name).is_file() {
-                return true;
+    env_path::resolve_binary(name).is_some()
+}
+
+fn resolve_gh_binary() -> Option<std::path::PathBuf> {
+    static GH_BIN: RwLock<Option<Option<std::path::PathBuf>>> = RwLock::new(None);
+    if let Ok(guard) = GH_BIN.read() {
+        if let Some(ref cached) = *guard {
+            if cached.is_some() || env_path::is_login_shell_probe_complete() {
+                return cached.clone();
             }
         }
     }
-    false
+    let resolved = env_path::resolve_binary("gh");
+    if resolved.is_some() || env_path::is_login_shell_probe_complete() {
+        if let Ok(mut guard) = GH_BIN.write() {
+            *guard = Some(resolved.clone());
+        }
+    }
+    resolved
 }
 
-fn has_gh_binary() -> bool {
-    static HAS_GH: OnceLock<bool> = OnceLock::new();
-    *HAS_GH.get_or_init(|| binary_in_path("gh"))
+fn resolve_git_binary() -> std::path::PathBuf {
+    static GIT_BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
+    GIT_BIN
+        .get_or_init(|| {
+            env_path::resolve_binary("git").unwrap_or_else(|| std::path::PathBuf::from("git"))
+        })
+        .clone()
 }
 
 pub fn open_external(path_or_url: &str, target: &str) -> Result<()> {
@@ -155,15 +172,15 @@ pub fn open_external(path_or_url: &str, target: &str) -> Result<()> {
                 }
             }
             "cursor" => {
-                if binary_in_path("cursor") {
-                    spawn_detached(Command::new("cursor").args(["--", &arg]))
+                if let Some(bin) = env_path::resolve_binary("cursor") {
+                    spawn_detached(Command::new(bin).args(["--", &arg]))
                 } else {
                     spawn_detached(Command::new("open").args(["-a", "Cursor", "--", &arg]))
                 }
             }
             "vscode" => {
-                if binary_in_path("code") {
-                    spawn_detached(Command::new("code").args(["--", &arg]))
+                if let Some(bin) = env_path::resolve_binary("code") {
+                    spawn_detached(Command::new(bin).args(["--", &arg]))
                 } else {
                     spawn_detached(Command::new("open").args([
                         "-a",
@@ -174,8 +191,8 @@ pub fn open_external(path_or_url: &str, target: &str) -> Result<()> {
                 }
             }
             "zed" => {
-                if binary_in_path("zed") {
-                    spawn_detached(Command::new("zed").args(["--", &arg]))
+                if let Some(bin) = env_path::resolve_binary("zed") {
+                    spawn_detached(Command::new(bin).args(["--", &arg]))
                 } else {
                     spawn_detached(Command::new("open").args(["-a", "Zed", "--", &arg]))
                 }
@@ -208,27 +225,35 @@ pub fn open_external(path_or_url: &str, target: &str) -> Result<()> {
                 } else {
                     arg
                 };
-                if binary_in_path("ghostty") {
-                    spawn_detached(
-                        Command::new("ghostty").arg(format!("--working-directory={dir}")),
-                    )
-                } else if binary_in_path("kitty") {
-                    spawn_detached(Command::new("kitty").args(["--directory", &dir]))
-                } else if binary_in_path("alacritty") {
-                    spawn_detached(Command::new("alacritty").args(["--working-directory", &dir]))
-                } else if binary_in_path("gnome-terminal") {
-                    spawn_detached(
-                        Command::new("gnome-terminal").arg(format!("--working-directory={dir}")),
-                    )
-                } else if binary_in_path("konsole") {
-                    spawn_detached(Command::new("konsole").args(["--workdir", &dir]))
+                if let Some(bin) = env_path::resolve_binary("ghostty") {
+                    spawn_detached(Command::new(bin).arg(format!("--working-directory={dir}")))
+                } else if let Some(bin) = env_path::resolve_binary("kitty") {
+                    spawn_detached(Command::new(bin).args(["--directory", &dir]))
+                } else if let Some(bin) = env_path::resolve_binary("alacritty") {
+                    spawn_detached(Command::new(bin).args(["--working-directory", &dir]))
+                } else if let Some(bin) = env_path::resolve_binary("gnome-terminal") {
+                    spawn_detached(Command::new(bin).arg(format!("--working-directory={dir}")))
+                } else if let Some(bin) = env_path::resolve_binary("konsole") {
+                    spawn_detached(Command::new(bin).args(["--workdir", &dir]))
                 } else {
                     spawn_detached(Command::new("x-terminal-emulator").current_dir(&dir))
                 }
             }
-            "cursor" => spawn_detached(Command::new("cursor").args(["--", &arg])),
-            "vscode" => spawn_detached(Command::new("code").args(["--", &arg])),
-            "zed" => spawn_detached(Command::new("zed").args(["--", &arg])),
+            "cursor" => {
+                let bin = env_path::resolve_binary("cursor")
+                    .unwrap_or_else(|| std::path::PathBuf::from("cursor"));
+                spawn_detached(Command::new(bin).args(["--", &arg]))
+            }
+            "vscode" => {
+                let bin = env_path::resolve_binary("code")
+                    .unwrap_or_else(|| std::path::PathBuf::from("code"));
+                spawn_detached(Command::new(bin).args(["--", &arg]))
+            }
+            "zed" => {
+                let bin = env_path::resolve_binary("zed")
+                    .unwrap_or_else(|| std::path::PathBuf::from("zed"));
+                spawn_detached(Command::new(bin).args(["--", &arg]))
+            }
             other => bail!("Unsupported external target: '{other}'"),
         }
     }
@@ -321,8 +346,9 @@ fn run_command_stdout_with_timeout(cmd: &mut Command, timeout: Duration) -> Opti
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-optional-locks")
+    let mut cmd = Command::new(resolve_git_binary());
+    cmd.env("PATH", env_path::enriched_path_os())
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo)
         .args(args);
@@ -418,16 +444,16 @@ fn parse_numstat(output: &str) -> (usize, usize) {
 }
 
 fn fetch_gh_pr_with_timeout(repo: &Path, timeout: Duration) -> Option<GitPrSummary> {
-    if !has_gh_binary() {
-        return None;
-    }
-    let mut cmd = Command::new("gh");
-    cmd.current_dir(repo).args([
-        "pr",
-        "view",
-        "--json",
-        "number,title,url,state,isDraft,reviewDecision,statusCheckRollup",
-    ]);
+    let gh_bin = resolve_gh_binary()?;
+    let mut cmd = Command::new(&gh_bin);
+    cmd.env("PATH", env_path::enriched_path_os())
+        .current_dir(repo)
+        .args([
+            "pr",
+            "view",
+            "--json",
+            "number,title,url,state,isDraft,reviewDecision,statusCheckRollup",
+        ]);
     let stdout = run_command_stdout_with_timeout(&mut cmd, timeout)?;
     let v: serde_json::Value = serde_json::from_slice(&stdout).ok()?;
     let number = v.get("number")?.as_u64()?;
@@ -862,10 +888,301 @@ fn detect_project_actions_uncached(repo: &Path) -> Vec<ProjectAction> {
 }
 
 // ============================================================================
-// 4. Argv-Safe Native OS Notifications
+// 4. Argv-Safe Native OS Notifications (with AI Agent Brand Icons)
 // ============================================================================
 
-pub fn send_native_notification(title: &str, body: &str) -> Result<()> {
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn sanitize_notification_subtitle(tool: Option<&str>) -> Option<String> {
+    let trimmed = tool.map(str::trim).filter(|t| !t.is_empty())?;
+    let cleaned: String = crate::notif_icons::tool_display_name(trimmed)
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(80)
+        .collect();
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Guard against `NSUserDefaults` treating a leading `-` value as a CLI option
+/// in `alerter` / `terminal-notifier`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn guard_leading_dash(value: &str) -> String {
+    if value.starts_with('-') {
+        format!(" {value}")
+    } else {
+        value.to_string()
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn build_notify_send_args(
+    title: &str,
+    body: &str,
+    icon_path: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::with_capacity(6);
+    args.push("--app-name=Gato".into());
+    if let Some(path) = icon_path {
+        args.push("-i".into());
+        args.push(path.as_os_str().to_os_string());
+    }
+    args.push("--".into());
+    args.push(title.into());
+    args.push(body.into());
+    args
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn build_macos_helper_args(
+    helper: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    body: &str,
+    icon_path: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
+    // Both `alerter` and `terminal-notifier` require a non-empty `-message`.
+    let (resolved_title, resolved_body) = if body.trim().is_empty() {
+        ("Gato", title)
+    } else if title.trim().is_empty() {
+        ("Gato", body)
+    } else {
+        (title, body)
+    };
+
+    let mut args: Vec<std::ffi::OsString> = Vec::with_capacity(10);
+    args.push("-title".into());
+    args.push(guard_leading_dash(resolved_title).into());
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        args.push("-subtitle".into());
+        args.push(guard_leading_dash(sub).into());
+    }
+    args.push("-message".into());
+    args.push(guard_leading_dash(resolved_body).into());
+    if let Some(path) = icon_path {
+        args.push("-contentImage".into());
+        args.push(path.as_os_str().to_os_string());
+    }
+    if helper == "alerter" {
+        // Ensure detached `alerter` exits cleanly if the user never clicks it.
+        args.push("-timeout".into());
+        args.push("10".into());
+    }
+    args
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn build_osascript_notification_args(
+    title: &str,
+    subtitle: Option<&str>,
+    body: &str,
+) -> Vec<String> {
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        vec![
+            "-e".into(),
+            "on run argv".into(),
+            "-e".into(),
+            "display notification (item 2 of argv) with title (item 1 of argv) subtitle (item 3 of argv)".into(),
+            "-e".into(),
+            "end run".into(),
+            "--".into(),
+            title.into(),
+            body.into(),
+            sub.into(),
+        ]
+    } else {
+        vec![
+            "-e".into(),
+            "on run argv".into(),
+            "-e".into(),
+            "display notification (item 2 of argv) with title (item 1 of argv)".into(),
+            "-e".into(),
+            "end run".into(),
+            "--".into(),
+            title.into(),
+            body.into(),
+        ]
+    }
+}
+
+/// Returns `true` ONLY when running inside a real macOS `.app` bundle with a
+/// non-empty `CFBundleIdentifier` and a `bundleURL` ending in `.app`.
+///
+/// CRITICAL: Calling `UNUserNotificationCenter::currentNotificationCenter()`
+/// from an unbundled binary (`cargo tauri dev` or `cargo test`) aborts the
+/// process with `NSInternalInconsistencyException`.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_bundled_macos_app() -> bool {
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::NSBundle;
+
+    autoreleasepool(|_| {
+        let bundle = NSBundle::mainBundle();
+        let has_bundle_id = bundle
+            .bundleIdentifier()
+            .is_some_and(|id| !id.to_string().trim().is_empty());
+        if !has_bundle_id {
+            return false;
+        }
+        bundle.bundleURL().path().is_some_and(|path| {
+            let p = path.to_string();
+            p.trim_end_matches('/').ends_with(".app")
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn schedule_macos_un_request(
+    title: &str,
+    subtitle: Option<&str>,
+    body: &str,
+    ephemeral_icon: Option<std::path::PathBuf>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use block2::RcBlock;
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+    use objc2_user_notifications::{
+        UNMutableNotificationContent, UNNotificationAttachment, UNNotificationRequest,
+        UNNotificationSound, UNUserNotificationCenter,
+    };
+
+    static NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    autoreleasepool(|_| {
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(title));
+        if let Some(sub) = subtitle {
+            content.setSubtitle(&NSString::from_str(sub));
+        }
+        content.setBody(&NSString::from_str(body));
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+
+        let mut attached_path: Option<std::path::PathBuf> = None;
+        if let Some(icon_path) = ephemeral_icon {
+            let path_str = icon_path.to_string_lossy();
+            let file_url = NSURL::fileURLWithPath(&NSString::from_str(&path_str));
+            let attach_id = NSString::from_str("agent-icon");
+            // SAFETY: `options` is `None`; macOS infers `public.png` from the `.png`
+            // extension and moves the ephemeral file into its attachment store.
+            match unsafe {
+                UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
+                    &attach_id, &file_url, None,
+                )
+            } {
+                Ok(attachment) => {
+                    let attachments = NSArray::from_retained_slice(&[attachment]);
+                    content.setAttachments(&attachments);
+                    attached_path = Some(icon_path);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err.localizedDescription(),
+                        "Failed to attach brand icon to macOS notification"
+                    );
+                    let _ = fs::remove_file(&icon_path);
+                }
+            }
+        }
+
+        let seq = NOTIF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let req_id = NSString::from_str(&format!("gato-notif-{}-{seq}", std::process::id()));
+        let request =
+            UNNotificationRequest::requestWithIdentifier_content_trigger(&req_id, &content, None);
+
+        let cleanup_path = Mutex::new(attached_path);
+        let completion = RcBlock::new(move |err: *mut NSError| {
+            if !err.is_null() {
+                autoreleasepool(|_| {
+                    // SAFETY: macOS passes a valid non-null `NSError` pointer when scheduling fails.
+                    let err_ref = unsafe { &*err };
+                    tracing::warn!(
+                        error = %err_ref.localizedDescription(),
+                        "UNUserNotificationCenter failed to schedule notification"
+                    );
+                });
+                if let Ok(mut guard) = cleanup_path.lock() {
+                    if let Some(path) = guard.take() {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        });
+        center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn send_macos_un_notification(title: &str, subtitle: Option<&str>, body: &str, tool: Option<&str>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use block2::RcBlock;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::Bool;
+    use objc2_foundation::NSError;
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+
+    static AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    let ephemeral_icon = crate::notif_icons::write_ephemeral_icon_file(tool);
+
+    if !AUTH_REQUESTED.swap(true, Ordering::AcqRel) {
+        let title_owned = title.to_string();
+        let subtitle_owned = subtitle.map(str::to_string);
+        let body_owned = body.to_string();
+        let icon_slot = Mutex::new(ephemeral_icon);
+
+        autoreleasepool(|_| {
+            let center = UNUserNotificationCenter::currentNotificationCenter();
+            let options = UNAuthorizationOptions::Alert
+                | UNAuthorizationOptions::Sound
+                | UNAuthorizationOptions::Badge;
+            let completion = RcBlock::new(move |granted: Bool, err: *mut NSError| {
+                let icon = icon_slot.lock().ok().and_then(|mut g| g.take());
+                if !err.is_null() {
+                    autoreleasepool(|_| {
+                        // SAFETY: macOS passes a valid non-null `NSError` pointer on error.
+                        let err_ref = unsafe { &*err };
+                        tracing::warn!(
+                            error = %err_ref.localizedDescription(),
+                            "UNUserNotificationCenter authorization failed"
+                        );
+                    });
+                }
+                if granted.as_bool() {
+                    schedule_macos_un_request(
+                        &title_owned,
+                        subtitle_owned.as_deref(),
+                        &body_owned,
+                        icon,
+                    );
+                } else if let Some(path) = icon {
+                    let _ = fs::remove_file(path);
+                }
+            });
+            center.requestAuthorizationWithOptions_completionHandler(options, &completion);
+        });
+    } else {
+        schedule_macos_un_request(title, subtitle, body, ephemeral_icon);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_notif_helper() -> Option<&'static str> {
+    if binary_in_path("alerter") {
+        Some("alerter")
+    } else if binary_in_path("terminal-notifier") {
+        Some("terminal-notifier")
+    } else {
+        None
+    }
+}
+
+pub fn send_native_notification(title: &str, body: &str, tool: Option<&str>) -> Result<()> {
     let clean_title: String = title
         .chars()
         .filter(|c| !c.is_control() || *c == ' ')
@@ -883,30 +1200,41 @@ pub fn send_native_notification(title: &str, body: &str) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        // Pass title & body via `argv` to AppleScript — zero string interpolation,
-        // mathematically immune to quoting / shell injection.
-        spawn_detached(Command::new("osascript").args([
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 2 of argv) with title (item 1 of argv)",
-            "-e",
-            "end run",
-            "--",
-            &clean_title,
-            &clean_body,
-        ]))
+        let subtitle = sanitize_notification_subtitle(tool);
+
+        // Tier 1: Bundled `.app` — native `UNUserNotificationCenter` + ephemeral brand PNG attachment.
+        if is_bundled_macos_app() {
+            send_macos_un_notification(&clean_title, subtitle.as_deref(), &clean_body, tool);
+            return Ok(());
+        }
+
+        // Tier 2: Unbundled dev mode with optional `alerter` or `terminal-notifier` on `$PATH`.
+        if let Some(helper) = detect_macos_notif_helper() {
+            let icon_path = crate::notif_icons::ensure_cached_icon_file(tool);
+            let args = build_macos_helper_args(
+                helper,
+                &clean_title,
+                subtitle.as_deref(),
+                &clean_body,
+                icon_path.as_deref(),
+            );
+            let bin = env_path::resolve_binary(helper)
+                .unwrap_or_else(|| std::path::PathBuf::from(helper));
+            return spawn_detached(Command::new(bin).args(args));
+        }
+
+        // Tier 3: Unbundled fallback — argv-safe `osascript` with brand display name in `subtitle`.
+        let args =
+            build_osascript_notification_args(&clean_title, subtitle.as_deref(), &clean_body);
+        spawn_detached(Command::new("osascript").args(args))
     }
 
     #[cfg(target_os = "linux")]
     {
-        if binary_in_path("notify-send") {
-            spawn_detached(Command::new("notify-send").args([
-                "--app-name=Gato",
-                "--",
-                &clean_title,
-                &clean_body,
-            ]))
+        if let Some(bin) = env_path::resolve_binary("notify-send") {
+            let icon_path = crate::notif_icons::ensure_cached_icon_file(tool);
+            let args = build_notify_send_args(&clean_title, &clean_body, icon_path.as_deref());
+            spawn_detached(Command::new(bin).args(args))
         } else {
             Ok(())
         }
@@ -914,6 +1242,7 @@ pub fn send_native_notification(title: &str, body: &str) -> Result<()> {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
+        let _ = tool;
         Ok(())
     }
 }
@@ -1036,5 +1365,112 @@ mod tests {
         fs::write(dir.path().join("Makefile"), big).unwrap();
         assert!(read_bounded_utf8(&dir.path().join("Makefile"), MAX_ACTION_FILE_BYTES).is_none());
         assert!(detect_project_actions_uncached(dir.path()).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_bundled_macos_app_is_false_under_cargo_test_without_crashing() {
+        assert!(!is_bundled_macos_app());
+    }
+
+    #[test]
+    fn builds_argv_safe_notification_arguments_for_all_tiers() {
+        let icon = Path::new("/tmp/gato-notif-icons/claude.png");
+
+        // Linux `notify-send`
+        let linux_args = build_notify_send_args("-weird title", "Ready for review", Some(icon));
+        let linux_strs: Vec<String> = linux_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            linux_strs,
+            vec![
+                "--app-name=Gato",
+                "-i",
+                "/tmp/gato-notif-icons/claude.png",
+                "--",
+                "-weird title",
+                "Ready for review",
+            ]
+        );
+
+        // macOS `alerter` (includes `-contentImage`, `-subtitle`, `-timeout`, NO `-sender`)
+        let alerter_args = build_macos_helper_args(
+            "alerter",
+            "Build finished",
+            Some("Claude"),
+            "-dashed body",
+            Some(icon),
+        );
+        let alerter_strs: Vec<String> = alerter_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            alerter_strs,
+            vec![
+                "-title",
+                "Build finished",
+                "-subtitle",
+                "Claude",
+                "-message",
+                " -dashed body",
+                "-contentImage",
+                "/tmp/gato-notif-icons/claude.png",
+                "-timeout",
+                "10",
+            ]
+        );
+        assert!(!alerter_strs.iter().any(|a| a == "-sender"));
+
+        // macOS `terminal-notifier` (omits `-timeout` and `-sender`)
+        let tn_args = build_macos_helper_args(
+            "terminal-notifier",
+            "Waiting",
+            Some("Antigravity"),
+            "Needs approval",
+            Some(icon),
+        );
+        let tn_strs: Vec<String> = tn_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!tn_strs.iter().any(|a| a == "-timeout" || a == "-sender"));
+        assert!(tn_strs
+            .windows(2)
+            .any(|w| w == ["-subtitle", "Antigravity"]));
+        assert!(tn_strs
+            .windows(2)
+            .any(|w| w == ["-contentImage", "/tmp/gato-notif-icons/claude.png"]));
+
+        // macOS `osascript` with & without subtitle
+        let with_sub = build_osascript_notification_args("Session \"A\"", Some("OpenCode"), "Done");
+        assert!(with_sub
+            .iter()
+            .any(|a| a.contains("subtitle (item 3 of argv)")));
+        assert_eq!(
+            &with_sub[with_sub.len() - 4..],
+            &["--", "Session \"A\"", "Done", "OpenCode"]
+        );
+
+        let without_sub = build_osascript_notification_args("System", None, "Daemon started");
+        assert!(!without_sub.iter().any(|a| a.contains("subtitle")));
+        assert_eq!(
+            &without_sub[without_sub.len() - 3..],
+            &["--", "System", "Daemon started"]
+        );
+
+        // Subtitle sanitization
+        assert_eq!(
+            sanitize_notification_subtitle(Some("agy")),
+            Some("Antigravity".to_string())
+        );
+        assert_eq!(
+            sanitize_notification_subtitle(Some("github-copilot")),
+            Some("Copilot".to_string())
+        );
+        assert_eq!(sanitize_notification_subtitle(Some("   ")), None);
+        assert_eq!(sanitize_notification_subtitle(None), None);
     }
 }

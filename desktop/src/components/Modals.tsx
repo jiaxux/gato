@@ -1,5 +1,5 @@
 /**
- * Clean barrel exporting all 7 Gato Desktop Liquid Glass modals & drawers,
+ * Clean barrel exporting all Gato Desktop Liquid Glass modals & drawers,
  * plus the composite `<Modals {...props} />` renderer matching `uiTypes.ts`.
  */
 
@@ -7,6 +7,7 @@ import type { ModalProps } from "../lib/uiTypes";
 import { AgentChatDrawer } from "./modals/AgentChatDrawer";
 import { AskAgentModal } from "./modals/AskAgentModal";
 import { CommandPalette } from "./modals/CommandPalette";
+import { FontSettingsModal } from "./modals/FontSettingsModal";
 import { NewSessionModal } from "./modals/NewSessionModal";
 import { QuickFileOpenModal } from "./modals/QuickFileOpenModal";
 import { RenameSessionModal } from "./modals/RenameSessionModal";
@@ -16,6 +17,7 @@ export {
   AgentChatDrawer,
   AskAgentModal,
   CommandPalette,
+  FontSettingsModal,
   NewSessionModal,
   QuickFileOpenModal,
   RenameSessionModal,
@@ -30,6 +32,7 @@ export function Modals({
   agentChatDrawer,
   renameSession,
   sessionContext,
+  fontSettings,
 }: ModalProps) {
   return (
     <>
@@ -40,6 +43,7 @@ export function Modals({
       <AgentChatDrawer {...agentChatDrawer} />
       <RenameSessionModal {...renameSession} />
       <SessionContextModal {...sessionContext} />
+      {fontSettings && <FontSettingsModal {...fontSettings} />}
     </>
   );
 }

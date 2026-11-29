@@ -28,14 +28,14 @@ import {
   type GatoSession,
   type ThemePalette,
 } from "../lib/ipc";
-import type { ToastTone } from "../lib/uiTypes";
+import type { NotifyFn } from "../lib/uiTypes";
 
 export interface DiffReviewPaneProps {
   session: GatoSession;
   theme: ThemePalette;
   /** Compact mode when mounted inside the right-hand split pane. */
   compact?: boolean;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
   onSentToAgent?: () => void;
 }
 
@@ -651,18 +651,20 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
         await loadDiffFiles();
         onNotify(
           branch ? `Diff base set to ${branch}` : "Diff base reset to auto",
-          "info"
+          "info",
+          session.tool
         );
       } catch (err) {
         onNotify(
           `Failed to change diff base: ${err instanceof Error ? err.message : String(err)}`,
-          "error"
+          "error",
+          session.tool
         );
       } finally {
         setChangingBase(false);
       }
     },
-    [session.id, primaryRepo?.repo_name, loadDiffFiles, onNotify]
+    [session.id, session.tool, primaryRepo?.repo_name, loadDiffFiles, onNotify]
   );
 
   const parsedLines = useMemo(
@@ -782,18 +784,20 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
       setActiveComposer(null);
       onNotify(
         `Sent ${count} review ${count === 1 ? "comment" : "comments"} to ${session.title}`,
-        "success"
+        "success",
+        session.tool
       );
       onSentToAgent?.();
     } catch (err) {
       onNotify(
         `Failed to send review to agent: ${err instanceof Error ? err.message : String(err)}`,
-        "error"
+        "error",
+        session.tool
       );
     } finally {
       setSendingReview(false);
     }
-  }, [comments, sendingReview, session.id, session.title, onNotify, onSentToAgent]);
+  }, [comments, sendingReview, session.id, session.title, session.tool, onNotify, onSentToAgent]);
 
   if (session.ssh_host) {
     return (

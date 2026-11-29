@@ -19,6 +19,7 @@ import type {
 // ============================================================================
 
 export type StageTab =
+  | "chat"
   | "agent"
   | "terminal"
   | "lazygit"
@@ -27,6 +28,8 @@ export type StageTab =
   | "preview";
 
 export type SplitRightTab =
+  | "agent"
+  | "chat"
   | "terminal"
   | "lazygit"
   | "diff"
@@ -39,10 +42,43 @@ export type SidebarSortMode = "attention" | "newest" | "alphabetical";
 
 export type ToastTone = "info" | "success" | "error";
 
+export type NotifyFn = (message: string, tone?: ToastTone, tool?: string) => void;
+
 export interface ToastMessage {
   id: number;
   message: string;
   tone: ToastTone;
+  tool?: string;
+}
+
+/**
+ * Resolve session title CSS color token to match its live status indicator:
+ * - `running` / `starting` / `creating` -> `var(--gato-running)`
+ * - `waiting` -> `var(--gato-waiting)`
+ * - `error` -> `var(--gato-error)`
+ * - archived / trashed -> `var(--gato-dimmed)` (or `var(--gato-text)` when selected for crisp readability)
+ * - `idle` / `stopped` / other -> `var(--gato-text)`
+ */
+export function getSessionTitleColor(
+  session: Pick<GatoSession, "status" | "archived_at" | "trashed_at">,
+  options?: { selected?: boolean }
+): string {
+  const normalized = session.status.trim().toLowerCase();
+  if (session.trashed_at || session.archived_at || normalized === "archived") {
+    return options?.selected ? "var(--gato-text)" : "var(--gato-dimmed)";
+  }
+  switch (normalized) {
+    case "running":
+    case "starting":
+    case "creating":
+      return "var(--gato-running)";
+    case "waiting":
+      return "var(--gato-waiting)";
+    case "error":
+      return "var(--gato-error)";
+    default:
+      return "var(--gato-text)";
+  }
 }
 
 /** Valid Gato backend session color labels (`src/session/instance.rs::SESSION_COLORS`). */
@@ -82,12 +118,56 @@ export function getToolIconPath(tool: string | null | undefined): string | null 
   if (normalized.startsWith("antigravity") || normalized === "agy") {
     return "/icons/antigravity.png";
   }
-  if (normalized.startsWith("opencode")) return "/icons/opencode.png";
-  if (normalized.startsWith("copilot")) return "/icons/copilot.png";
-  if (normalized.startsWith("cursor")) return "/icons/cursor.png";
-  if (normalized.startsWith("kimi")) return "/icons/kimi.png";
+  if (normalized.startsWith("opencode") || normalized.startsWith("open-code")) {
+    return "/icons/opencode.png";
+  }
+  if (normalized.startsWith("copilot") || normalized.startsWith("github-copilot")) {
+    return "/icons/copilot.png";
+  }
+  if (normalized.startsWith("cursor") || normalized === "agent") {
+    return "/icons/cursor.png";
+  }
+  if (normalized.startsWith("kimi") || normalized === "kimi-code") {
+    return "/icons/kimi.png";
+  }
   if (normalized.startsWith("qwen")) return "/icons/qwen.png";
   return null;
+}
+
+/** Agents whose CLI supports terminal session forking (`src/agents.rs`). */
+export const FORKABLE_TERMINAL_TOOLS: ReadonlySet<string> = new Set([
+  "claude",
+  "codex",
+  "opencode",
+  "antigravity",
+]);
+
+/**
+ * Whether a session can be forked in Gato Desktop (mirrors TUI `can_fork`):
+ * - Trashed and Remote SSH sessions cannot be forked.
+ * - Structured (ACP) sessions require `acp_can_fork && acp_session_id`.
+ * - Terminal sessions require a fork-capable agent (`claude`, `codex`, `opencode`, `antigravity`).
+ */
+export function canForkSession(
+  session:
+    | Pick<
+        GatoSession,
+        | "tool"
+        | "view"
+        | "ssh_host"
+        | "trashed_at"
+        | "acp_can_fork"
+        | "acp_session_id"
+      >
+    | null
+    | undefined
+): boolean {
+  if (!session || session.trashed_at || session.ssh_host) return false;
+  if (session.view === "structured") {
+    return Boolean(session.acp_can_fork && session.acp_session_id);
+  }
+  const normalized = session.tool.trim().toLowerCase();
+  return FORKABLE_TERMINAL_TOOLS.has(normalized);
 }
 
 // ============================================================================
@@ -102,28 +182,41 @@ export interface MainStageProps {
   activeTab: StageTab;
   splitOpen: boolean;
   rightTab: SplitRightTab;
+  splitRatio?: number;
   selectedFilePath: string | null;
+  localhostUrl?: string | null;
   detectedPorts: number[];
   sidebarCollapsed: boolean;
   isMac: boolean;
+  forkingSessionId?: string | null;
   onToggleSidebar: () => void;
   onPortDetected: (sessionId: string, port: number) => void;
   onChangeTab: (tab: StageTab) => void;
   onToggleSplit: () => void;
   onChangeRightTab: (tab: SplitRightTab) => void;
+  onChangeSplitRatio?: (ratio: number) => void;
   onSelectFile: (path: string | null) => void;
+  onChangeLocalhostUrl?: (url: string | null) => void;
   onOpenChat: () => void;
   onOpenAskAgent: (session: GatoSession) => void;
+  onForkSession?: (sourceId: string) => void;
   onOpenQuickFile: () => void;
   onOpenCommandPalette: () => void;
+  onOpenFontSettings?: () => void;
   onOpenNewSession: (remote?: boolean) => void;
   onRefreshSessions: () => void;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
 }
 
 // ============================================================================
 // Modal & Drawer Props Contracts
 // ============================================================================
+
+export interface FontSettingsModalProps {
+  open: boolean;
+  isMac?: boolean;
+  onClose: () => void;
+}
 
 export interface NewSessionModalProps {
   open: boolean;
@@ -138,7 +231,7 @@ export interface NewSessionModalProps {
   existingGroups: string[];
   onClose: () => void;
   onCreated: (sessions: GatoSession[]) => void;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
 }
 
 export interface CommandPaletteProps {
@@ -151,16 +244,22 @@ export interface CommandPaletteProps {
   themes: ThemeSummary[];
   activeThemeName: string;
   attentionCount: number;
+  isMac?: boolean;
+  forkingSessionId?: string | null;
   onClose: () => void;
   onSelectSession: (id: string) => void;
   onSelectProfile: (profile: string) => void;
   onSelectTheme: (name: string, persist?: boolean) => void;
   onOpenNewSession: (remote?: boolean) => void;
+  onForkSession?: (sourceId: string) => void;
   onJumpToNextAttention: () => void;
   onToggleSplit: () => void;
   onOpenStageTab: (tab: StageTab) => void;
+  onOpenSplitTab?: (tab: SplitRightTab) => void;
+  onToggleRawTerminal?: () => void;
   onOpenQuickFile: () => void;
   onOpenChat: () => void;
+  onOpenFontSettings?: () => void;
   onOpenExternal: (pathOrUrl: string, target: ExternalOpenTarget) => void;
 }
 
@@ -170,7 +269,7 @@ export interface QuickFileOpenModalProps {
   onClose: () => void;
   onSelectFile: (path: string) => void;
   onMentionInAgent: (path: string) => void;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
 }
 
 export interface AskAgentModalProps {
@@ -180,7 +279,7 @@ export interface AskAgentModalProps {
   profile: string;
   onClose: () => void;
   onOpenChatDrawer: () => void;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
 }
 
 export interface AgentChatDrawerProps {
@@ -191,7 +290,7 @@ export interface AgentChatDrawerProps {
   chatVersion: number;
   onClose: () => void;
   onSelectSession: (id: string) => void;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
 }
 
 export interface RenameSessionModalProps {
@@ -206,7 +305,7 @@ export interface SessionContextModalProps {
   session: GatoSession | null;
   onClose: () => void;
   onOpenExternal: (pathOrUrl: string, target: ExternalOpenTarget) => void;
-  onNotify: (message: string, tone?: ToastTone) => void;
+  onNotify: NotifyFn;
 }
 
 export interface ModalProps {
@@ -217,4 +316,5 @@ export interface ModalProps {
   agentChatDrawer: AgentChatDrawerProps;
   renameSession: RenameSessionModalProps;
   sessionContext: SessionContextModalProps;
+  fontSettings?: FontSettingsModalProps;
 }

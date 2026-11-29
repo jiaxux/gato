@@ -62,12 +62,20 @@ import type {
   ProfileInfo,
 } from "../lib/ipc";
 import {
+  canForkSession,
+  getSessionTitleColor,
   getToolIconPath,
   SESSION_COLORS,
   type SessionColor,
   type SidebarGroupMode,
   type SidebarSortMode,
 } from "../lib/uiTypes";
+import {
+  focusGatoPane,
+  getOrderedSidebarSessionIds,
+  isEditableElement,
+  stepSessionId,
+} from "../lib/vimNavigation";
 import { isSessionSnoozed } from "../state/useGatoStore";
 
 const GROUP_MODE_STORAGE_KEY = "gato.desktop.sidebarGroupMode";
@@ -185,8 +193,6 @@ export interface WorkspaceSidebarProps {
   onSelectProfile: (profile: string) => void;
   selectedSessionId: string | null;
   onSelectSession: (id: string) => void;
-  attentionCount: number;
-  onJumpToNextAttention: () => void;
   runningSinceById: Record<string, number>;
   gitStatusBySessionId: Record<string, GitQuickStatus>;
   isMac: boolean;
@@ -198,6 +204,7 @@ export interface WorkspaceSidebarProps {
   initialInactiveCollapsed: boolean;
   initialArchivedCollapsed: boolean;
   onToggleSidebar: () => void;
+  onFocusPrimaryPane?: () => void;
   // Actions
   onOpenNewSession: (remote?: boolean) => void;
   onOpenRename: (session: GatoSession) => void;
@@ -212,6 +219,7 @@ export interface WorkspaceSidebarProps {
   onToggleUnread: (id: string, unread: boolean) => void;
   onPinSession: (id: string, pinned: boolean) => void;
   onSetSessionColor: (id: string, color: string | null) => void;
+  forkingSessionId?: string | null;
   onForkSession: (sourceId: string) => void;
   onTrashSession: (id: string) => void;
   onRestoreSession: (id: string) => void;
@@ -404,7 +412,7 @@ const StatusIndicator = memo(function StatusIndicator({
     return (
       <span
         className="inline-flex shrink-0 items-center"
-        style={{ color: "var(--gato-accent)" }}
+        style={{ color: "var(--gato-running)" }}
         title={session.status}
       >
         <Loader2 className="h-3 w-3 animate-spin" />
@@ -459,6 +467,7 @@ interface SessionCardProps {
   snoozed: boolean;
   shelfVariant?: ShelfVariant;
   onSelect: (id: string) => void;
+  onActivate?: (id: string) => void;
   onContextMenu: (e: React.MouseEvent, session: GatoSession) => void;
   onOpenChat: () => void;
   onShelfQuickAction: (session: GatoSession, variant: ShelfVariant) => void;
@@ -476,6 +485,7 @@ const SessionCard = memo(function SessionCard({
   snoozed,
   shelfVariant,
   onSelect,
+  onActivate,
   onContextMenu,
   onOpenChat,
   onShelfQuickAction,
@@ -504,15 +514,23 @@ const SessionCard = memo(function SessionCard({
     <div
       role="button"
       tabIndex={0}
+      data-session-id={session.id}
       onClick={() => onSelect(session.id)}
       onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (onActivate) {
+            onActivate(session.id);
+          } else {
+            onSelect(session.id);
+          }
+        } else if (e.key === " ") {
           e.preventDefault();
           onSelect(session.id);
         }
       }}
       onContextMenu={(e) => onContextMenu(e, session)}
-      className={`group relative mx-1.5 my-[2px] flex cursor-pointer items-center gap-2.5 rounded-[11px] px-2.5 py-[7px] text-left outline-none transition-colors duration-100 ${
+      className={`group relative mx-1.5 my-[2px] flex cursor-pointer items-center gap-2.5 rounded-[11px] px-2.5 py-[7px] text-left outline-none transition-colors duration-100 focus:ring-1 focus:ring-inset focus:ring-[rgb(var(--gato-accent-rgb)/0.65)] ${
         selected ? "" : "hover:bg-[var(--glass-hover)]"
       } ${shelfVariant ? "opacity-75 hover:opacity-100" : ""}`}
       style={
@@ -566,11 +584,11 @@ const SessionCard = memo(function SessionCard({
         {/* Line 1: Title + Pin/Unread/Chat + Status */}
         <div className="flex min-w-0 items-center gap-1.5">
           <span
+            data-testid={`session-title-${session.id}`}
             className={`min-w-0 flex-1 truncate text-[12.5px] leading-tight ${
-              selected || session.unread
-                ? "font-semibold text-[var(--gato-text)]"
-                : "font-medium text-[var(--gato-text)]/90"
+              selected || session.unread ? "font-semibold" : "font-medium"
             }`}
+            style={{ color: getSessionTitleColor(session, { selected }) }}
           >
             {session.title}
           </span>
@@ -747,8 +765,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onSelectProfile,
   selectedSessionId,
   onSelectSession,
-  attentionCount,
-  onJumpToNextAttention,
   runningSinceById,
   gitStatusBySessionId,
   isMac,
@@ -760,6 +776,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   initialInactiveCollapsed,
   initialArchivedCollapsed,
   onToggleSidebar,
+  onFocusPrimaryPane,
   onOpenNewSession,
   onOpenRename,
   onOpenAskAgent,
@@ -773,6 +790,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onToggleUnread,
   onPinSession,
   onSetSessionColor,
+  forkingSessionId = null,
   onForkSession,
   onTrashSession,
   onRestoreSession,
@@ -827,6 +845,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   });
   const menuRef = useRef<HTMLDivElement | null>(null);
   const viewMenuRef = useRef<HTMLDivElement | null>(null);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync initial collapsed preferences once bootstrap config loads
   const syncedInitRef = useRef(false);
@@ -1084,12 +1104,102 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     setCollapsedGroups((prev) => ({ ...prev, [name]: !prev[name] }));
   }, []);
 
-  const shortcutHint = isMac ? "⌘⇧U" : "Ctrl+Shift+U";
   const hasMultipleProfiles = profiles.length > 1;
   const hasCustomView =
     groupMode !== "project" ||
     sortMode !== "attention" ||
     (hasMultipleProfiles && selectedProfile !== "all");
+
+  const handleActivateSession = useCallback(
+    (id: string) => {
+      onSelectSession(id);
+      if (onFocusPrimaryPane) {
+        window.requestAnimationFrame(() => onFocusPrimaryPane());
+      }
+    },
+    [onFocusPrimaryPane, onSelectSession]
+  );
+
+  const selectAndFocusSidebarSession = useCallback(
+    (nextId: string | null) => {
+      if (!nextId) return;
+      if (nextId !== selectedSessionId) {
+        onSelectSession(nextId);
+      }
+      window.requestAnimationFrame(() => {
+        focusGatoPane("sidebar", nextId);
+      });
+    },
+    [onSelectSession, selectedSessionId]
+  );
+
+  // Vim-style sidebar navigation when sidebar holds focus (j/k, ↑/↓, l/→, g/G, /)
+  const handleSidebarKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLElement>) => {
+      if (ctxMenu || viewMenuOpen) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableElement(e.target as Element | null)) return;
+
+      const key = e.key;
+      if (key === "j" || key === "ArrowDown") {
+        e.preventDefault();
+        const ordered = getOrderedSidebarSessionIds(sessions);
+        const focusedId =
+          (e.target as HTMLElement | null)?.closest?.("[data-session-id]")?.getAttribute("data-session-id") ??
+          selectedSessionId;
+        selectAndFocusSidebarSession(stepSessionId(ordered, focusedId, 1));
+        return;
+      }
+      if (key === "k" || key === "ArrowUp") {
+        e.preventDefault();
+        const ordered = getOrderedSidebarSessionIds(sessions);
+        const focusedId =
+          (e.target as HTMLElement | null)?.closest?.("[data-session-id]")?.getAttribute("data-session-id") ??
+          selectedSessionId;
+        selectAndFocusSidebarSession(stepSessionId(ordered, focusedId, -1));
+        return;
+      }
+      if (key === "g" && !e.shiftKey) {
+        e.preventDefault();
+        const ordered = getOrderedSidebarSessionIds(sessions);
+        selectAndFocusSidebarSession(ordered[0] ?? null);
+        return;
+      }
+      if (key === "G") {
+        e.preventDefault();
+        const ordered = getOrderedSidebarSessionIds(sessions);
+        selectAndFocusSidebarSession(ordered[ordered.length - 1] ?? null);
+        return;
+      }
+      if (key === "l" || key === "ArrowRight") {
+        e.preventDefault();
+        const focusedId =
+          (e.target as HTMLElement | null)?.closest?.("[data-session-id]")?.getAttribute("data-session-id") ??
+          selectedSessionId;
+        if (focusedId && focusedId !== selectedSessionId) {
+          onSelectSession(focusedId);
+        }
+        if (onFocusPrimaryPane) {
+          window.requestAnimationFrame(() => onFocusPrimaryPane());
+        }
+        return;
+      }
+      if (key === "/") {
+        e.preventDefault();
+        e.stopPropagation();
+        searchInputRef.current?.focus();
+      }
+    },
+    [
+      ctxMenu,
+      onFocusPrimaryPane,
+      onSelectSession,
+      selectAndFocusSidebarSession,
+      selectedSessionId,
+      sessions,
+      viewMenuOpen,
+    ]
+  );
 
   const renderCard = (s: GatoSession, shelfVariant?: ShelfVariant) => {
     const runningSince =
@@ -1106,6 +1216,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         snoozed={snoozed}
         shelfVariant={shelfVariant}
         onSelect={onSelectSession}
+        onActivate={handleActivateSession}
         onContextMenu={openContextMenu}
         onOpenChat={onOpenChatDrawer}
         onShelfQuickAction={handleShelfQuickAction}
@@ -1114,8 +1225,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   };
 
   return (
-    <aside className="liquid-glass-sidebar flex h-full w-full flex-col select-none">
-      {/* Compact h-10 Top Drag Strip & Brand Header (dead-centers macOS traffic lights) */}
+    <aside
+      ref={sidebarRef}
+      onKeyDown={handleSidebarKeyDown}
+      className="liquid-glass-sidebar flex h-full w-full flex-col select-none"
+    >
+      {/* Compact h-10 Top Drag Strip (dead-centers macOS traffic lights) */}
       <div
         data-tauri-drag-region
         className={`flex h-10 shrink-0 items-center gap-1.5 pr-2 ${
@@ -1124,20 +1239,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       >
         <div
           data-tauri-drag-region
-          className="flex min-w-0 flex-1 items-center gap-2"
+          className="flex h-full min-w-0 flex-1 items-center gap-2"
         >
-          <img
-            src="/icons/rico-icon.png"
-            alt="Gato"
-            className="h-5 w-5 shrink-0 rounded-[6px] ring-1 ring-[var(--glass-rim-subtle)] shadow-sm"
-            draggable={false}
-          />
-          <span
-            data-tauri-drag-region
-            className="text-[13px] font-semibold tracking-[-0.015em] text-[var(--gato-text)]"
-          >
-            Gato
-          </span>
           {hasMultipleProfiles && selectedProfile !== "all" && (
             <button
               type="button"
@@ -1182,15 +1285,35 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         </button>
       </div>
 
-      {/* Single-Row Search + View Options Popover + Optional Attention Pill */}
+      {/* Single-Row Search + View Options Popover */}
       <div className="flex shrink-0 flex-col gap-1.5 px-2.5 pb-2">
         <div className="flex items-center gap-1.5">
           <div className="relative flex min-w-0 flex-1 items-center">
             <Search className="pointer-events-none absolute left-2.5 h-3 w-3 text-[var(--gato-hint)]" />
             <input
+              ref={searchInputRef}
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  if (search) {
+                    setSearch("");
+                  } else {
+                    searchInputRef.current?.blur();
+                    focusGatoPane("sidebar", selectedSessionId);
+                  }
+                } else if (e.key === "ArrowDown" || e.key === "Enter") {
+                  e.preventDefault();
+                  const ordered = getOrderedSidebarSessionIds(sessions);
+                  const target =
+                    selectedSessionId && ordered.includes(selectedSessionId)
+                      ? selectedSessionId
+                      : ordered[0] ?? null;
+                  selectAndFocusSidebarSession(target);
+                }
+              }}
               placeholder="Filter sessions…"
               className="h-7 w-full rounded-lg border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.4)] pr-6 pl-7 text-[11.5px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[rgb(var(--gato-accent-rgb)/0.5)] focus:bg-[rgb(var(--gato-surface-rgb)/0.72)]"
             />
@@ -1349,34 +1472,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             )}
           </div>
         </div>
-
-        {/* Unobtrusive Orca Attention Queue Pill */}
-        {attentionCount > 0 && (
-          <button
-            type="button"
-            onClick={onJumpToNextAttention}
-            className="flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-opacity hover:opacity-95 cursor-pointer"
-            style={{
-              borderColor: "rgb(var(--gato-waiting-rgb) / 0.34)",
-              backgroundColor: "rgb(var(--gato-waiting-rgb) / 0.12)",
-              boxShadow: "inset 0 1px 0 rgb(var(--gato-waiting-rgb) / 0.22)",
-              color: "var(--gato-waiting)",
-            }}
-            title={`Jump to next session needing attention (${shortcutHint})`}
-          >
-            <span className="flex items-center gap-2">
-              <span
-                className="gato-pulse-ring h-[7px] w-[7px] rounded-full"
-                style={{
-                  backgroundColor: "var(--gato-waiting)",
-                  color: "var(--gato-waiting)",
-                }}
-              />
-              <span>{attentionCount} waiting</span>
-            </span>
-            <kbd className="gato-kbd">{shortcutHint}</kbd>
-          </button>
-        )}
       </div>
 
       {/* Scrollable Active Sessions List */}
@@ -1472,7 +1567,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             {/* Header badge */}
             <div className="mb-1 flex items-center gap-2 border-b border-[var(--glass-edge)] px-2.5 py-1.5">
               <ToolBadge tool={ctxMenu.session.tool} size={15} />
-              <span className="truncate text-[11.5px] font-semibold">
+              <span
+                className="truncate text-[11.5px] font-semibold"
+                style={{
+                  color: getSessionTitleColor(ctxMenu.session, { selected: true }),
+                }}
+              >
                 {ctxMenu.session.title}
               </span>
             </div>
@@ -1639,14 +1739,28 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   </div>
                 </div>
 
-                <MenuItem
-                  icon={<GitFork className="h-3.5 w-3.5" />}
-                  label="Fork"
-                  onClick={() => {
-                    closeMenu();
-                    onForkSession(ctxMenu.session.id);
-                  }}
-                />
+                {canForkSession(ctxMenu.session) && (
+                  <MenuItem
+                    icon={
+                      forkingSessionId === ctxMenu.session.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <GitFork className="h-3.5 w-3.5" />
+                      )
+                    }
+                    label={
+                      forkingSessionId === ctxMenu.session.id
+                        ? "Forking…"
+                        : "Fork"
+                    }
+                    disabled={forkingSessionId !== null}
+                    onClick={() => {
+                      if (forkingSessionId !== null) return;
+                      closeMenu();
+                      onForkSession(ctxMenu.session.id);
+                    }}
+                  />
+                )}
 
                 <MenuDivider />
 
@@ -1829,19 +1943,24 @@ function MenuItem({
   onClick,
   danger = false,
   accent = false,
+  disabled = false,
 }: {
   icon: React.ReactNode;
   label: string;
   onClick: () => void;
   danger?: boolean;
   accent?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <button
       type="button"
       role="menuitem"
+      disabled={disabled}
       onClick={onClick}
-      className={`flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+      className={`flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors ${
+        disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+      } ${
         danger
           ? "text-[var(--gato-error)] hover:bg-[rgb(var(--gato-error-rgb)/0.16)]"
           : accent
