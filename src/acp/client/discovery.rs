@@ -30,9 +30,12 @@ pub struct DaemonEndpoint {
     /// Bare base URL (`http://127.0.0.1:8080`). No trailing slash, no
     /// query string.
     pub base_url: String,
-    /// Bearer token captured during discovery. Loopback clients re-read the
-    /// owner-only `serve.token` before each request because remote daemons
-    /// rotate it while a TUI can remain open.
+    /// Precomputed loopback check for `base_url` so hot-path token lookups
+    /// never re-parse the URL.
+    is_loopback: bool,
+    /// Bearer token captured during discovery (and refreshed via
+    /// [`Self::refresh_token`] on 401 or WS reconnect when a remote daemon
+    /// rotates `serve.token`).
     ///
     /// `None` when the daemon was started with `--no-auth`, or when
     /// `AOE_DAEMON_URL` is set without `AOE_DAEMON_TOKEN`.
@@ -43,8 +46,10 @@ pub struct DaemonEndpoint {
 
 impl DaemonEndpoint {
     pub(crate) fn new(base_url: String, token: Option<String>, source: Source) -> Self {
+        let is_loopback = is_loopback(&base_url);
         Self {
             base_url,
+            is_loopback,
             token: Arc::new(RwLock::new(token)),
             local_token_path: None,
             source,
@@ -53,6 +58,11 @@ impl DaemonEndpoint {
 
     pub(crate) fn with_local_token_path(mut self, token_path: PathBuf) -> Self {
         self.local_token_path = Some(token_path);
+        // Seed the cache once from disk in case `serve.token` has already
+        // rotated past the snapshot recorded in `serve.url`. Subsequent
+        // per-request reads stay on the zero-I/O cached fast path until a 401
+        // or WS reconnect calls `refresh_token()`.
+        let _ = self.refresh_token();
         self
     }
 
@@ -62,31 +72,41 @@ impl DaemonEndpoint {
         http_to_ws(&self.base_url)
     }
 
-    /// Resolve the credential to send now rather than relying forever on the
-    /// discovery-time snapshot. Only loopback local-daemon discovery may
-    /// consult the app directory; explicit env and legacy public endpoints
-    /// must never receive a token read for some other local daemon.
+    /// Fast-path token lookup for per-request auth headers: returns the cached
+    /// token directly under a read lock with zero disk I/O, zero URL parsing,
+    /// and zero write-lock contention. Call [`Self::refresh_token`] on 401
+    /// retry (or WS connect/reconnect) to pick up a rotated local `serve.token`.
     pub(crate) fn resolved_token(&self) -> Option<String> {
+        self.cached_token()
+    }
+
+    /// Re-read the owner-only local `serve.token` from disk and update the
+    /// cached token when it changed. Only loopback local-daemon discovery may
+    /// consult the app directory; explicit env and legacy public endpoints
+    /// never read local daemon token files.
+    pub(crate) fn refresh_token(&self) -> Option<String> {
         let cached = self.cached_token();
-        if self.source != Source::LocalDaemon || !is_loopback(&self.base_url) {
+        if self.source != Source::LocalDaemon || !self.is_loopback {
             return cached;
         }
         let Some(token_path) = self.local_token_path.as_deref() else {
             return cached;
         };
-        self.resolved_token_from_path(token_path)
+        self.refresh_token_from_path(token_path)
     }
 
-    fn resolved_token_from_path(&self, token_path: &Path) -> Option<String> {
+    fn refresh_token_from_path(&self, token_path: &Path) -> Option<String> {
         let cached = self.cached_token();
         cached.as_ref()?;
-        if self.source != Source::LocalDaemon || !is_loopback(&self.base_url) {
+        if self.source != Source::LocalDaemon || !self.is_loopback {
             return cached;
         }
         let Some(current) = read_valid_token(token_path) else {
             return cached;
         };
-        *self.token.write().unwrap_or_else(|e| e.into_inner()) = Some(current.clone());
+        if cached.as_deref() != Some(current.as_str()) {
+            *self.token.write().unwrap_or_else(|e| e.into_inner()) = Some(current.clone());
+        }
         Some(current)
     }
 
@@ -161,7 +181,7 @@ pub fn discover_local() -> Result<DaemonEndpoint, DiscoveryError> {
         return Err(DiscoveryError::Malformed);
     }
     let endpoint = DaemonEndpoint::new(base_url, token, Source::LocalDaemon);
-    let endpoint = if is_loopback(&endpoint.base_url) {
+    let endpoint = if endpoint.is_loopback {
         match crate::session::get_app_dir() {
             Ok(app_dir) => endpoint.with_local_token_path(app_dir.join("serve.token")),
             Err(_) => endpoint,
@@ -294,15 +314,25 @@ mod tests {
     }
 
     #[test]
-    fn local_endpoint_resolves_rotated_token_at_use_time() {
+    fn local_endpoint_resolves_rotated_token_on_refresh_not_fast_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("serve.token");
         let old = "a".repeat(64);
         let new = "b".repeat(64);
-        std::fs::write(&path, &new).unwrap();
+        std::fs::write(&path, &old).unwrap();
 
-        let endpoint = endpoint(Some(&old), Source::LocalDaemon);
-        assert_eq!(endpoint.resolved_token_from_path(&path), Some(new));
+        let endpoint =
+            endpoint(Some(&old), Source::LocalDaemon).with_local_token_path(path.clone());
+        assert!(endpoint.is_loopback);
+        assert_eq!(endpoint.resolved_token(), Some(old.clone()));
+
+        // Rotate on disk: fast path returns cached token without reading disk.
+        std::fs::write(&path, &new).unwrap();
+        assert_eq!(endpoint.resolved_token(), Some(old));
+
+        // Explicit refresh (e.g. after 401 or WS reconnect) picks up the rotation.
+        assert_eq!(endpoint.refresh_token(), Some(new.clone()));
+        assert_eq!(endpoint.resolved_token(), Some(new));
     }
 
     #[test]
@@ -313,7 +343,7 @@ mod tests {
         std::fs::write(&path, "partial").unwrap();
 
         let endpoint = endpoint(Some(&old), Source::LocalDaemon);
-        assert_eq!(endpoint.resolved_token_from_path(&path), Some(old));
+        assert_eq!(endpoint.refresh_token_from_path(&path), Some(old));
     }
 
     #[test]
@@ -325,7 +355,7 @@ mod tests {
 
         for invalid in ["A".repeat(64), "g".repeat(64)] {
             std::fs::write(&path, invalid).unwrap();
-            assert_eq!(endpoint.resolved_token_from_path(&path), Some(old.clone()));
+            assert_eq!(endpoint.refresh_token_from_path(&path), Some(old.clone()));
         }
     }
 
@@ -338,9 +368,9 @@ mod tests {
         let endpoint = endpoint(Some(&old), Source::LocalDaemon);
 
         std::fs::write(&path, &new).unwrap();
-        assert_eq!(endpoint.resolved_token_from_path(&path), Some(new.clone()));
+        assert_eq!(endpoint.refresh_token_from_path(&path), Some(new.clone()));
         std::fs::write(&path, "partial").unwrap();
-        assert_eq!(endpoint.resolved_token_from_path(&path), Some(new));
+        assert_eq!(endpoint.refresh_token_from_path(&path), Some(new));
     }
 
     #[test]
@@ -354,8 +384,8 @@ mod tests {
             Some(captured.clone()),
             Source::LocalDaemon,
         );
-
-        assert_eq!(endpoint.resolved_token_from_path(&path), Some(captured));
+        assert!(!endpoint.is_loopback);
+        assert_eq!(endpoint.refresh_token_from_path(&path), Some(captured));
     }
 
     #[test]
@@ -366,7 +396,7 @@ mod tests {
         std::fs::write(&path, "b".repeat(64)).unwrap();
 
         let endpoint = endpoint(Some(&explicit), Source::Env);
-        assert_eq!(endpoint.resolved_token_from_path(&path), Some(explicit));
+        assert_eq!(endpoint.refresh_token_from_path(&path), Some(explicit));
     }
 
     #[test]
@@ -376,7 +406,7 @@ mod tests {
         std::fs::write(&path, "b".repeat(64)).unwrap();
 
         let endpoint = endpoint(None, Source::LocalDaemon);
-        assert_eq!(endpoint.resolved_token_from_path(&path), None);
+        assert_eq!(endpoint.refresh_token_from_path(&path), None);
     }
 
     #[test]

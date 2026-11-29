@@ -185,6 +185,219 @@ type RawTargetTuple = (
     String,
 );
 
+/// Snapshot of all on-disk worker registry entries paired with whether each
+/// record passed `worker_registry::is_record_live` at scan time. Collected once
+/// per tick inside `status_poll_loop`'s blocking task and threaded into both
+/// `reload_state_instances_from_disk` and `reconcile_acp_workers`, eliminating
+/// duplicate `worker_registry::list()` and per-session `worker_registry::load`
+/// disk reads on Tokio workers.
+pub type WorkerRegistrySnapshot = Vec<(crate::process::worker_registry::WorkerRecord, bool)>;
+
+/// Scan `<app_dir>/acp-workers` once (blocking I/O — call from
+/// `spawn_blocking`) and evaluate `is_record_live` for every record.
+pub fn capture_worker_registry_snapshot() -> WorkerRegistrySnapshot {
+    use crate::process::worker_registry::{self, is_record_live};
+    match worker_registry::list() {
+        Ok(records) => records
+            .into_iter()
+            .map(|record| {
+                let live = is_record_live(&record);
+                (record, live)
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!(
+                target: "acp.supervisor",
+                error = %e,
+                "worker registry list failed"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Persistent pool of in-flight ACP worker resume tasks owned by
+/// `status_poll_loop`. Running resumes on a background `JoinSet` bounded by a
+/// shared `Semaphore` keeps the 2s status poll loop snappy across slow
+/// multi-second worker spawns while harvesting completed outcomes each tick.
+pub struct ResumePool {
+    tasks: JoinSet<(String, ResumeOutcome)>,
+    semaphore: Arc<Semaphore>,
+    limit: u32,
+}
+
+impl Default for ResumePool {
+    fn default() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RESUMES as usize)),
+            limit: MAX_CONCURRENT_RESUMES,
+        }
+    }
+}
+
+impl ResumePool {
+    fn configure_limit(&mut self, limit: u32) {
+        let limit = limit.max(1);
+        if self.limit != limit && self.tasks.is_empty() {
+            self.semaphore = Arc::new(Semaphore::new(limit as usize));
+            self.limit = limit;
+        }
+    }
+
+    fn spawn_target(&mut self, state: Arc<AppState>, target: ResumeTarget) {
+        let sem = Arc::clone(&self.semaphore);
+        self.tasks.spawn(async move {
+            // Permit acquire is the only thing keeping us under the cap; on
+            // shutdown the semaphore is dropped and acquire returns Err, which
+            // we treat as "nothing to do".
+            let _permit = match sem.acquire().await {
+                Ok(p) => p,
+                Err(_) => return (target.id, ResumeOutcome::SpawnFinished),
+            };
+            let id = target.id.clone();
+            let outcome = resume_one(state, target).await;
+            (id, outcome)
+        });
+    }
+
+    /// Abort any still-pending resume tasks (called on daemon shutdown).
+    pub fn abort_all(&mut self) {
+        self.tasks.abort_all();
+    }
+
+    #[cfg(test)]
+    fn in_flight_len(&self) -> usize {
+        self.tasks.len()
+    }
+}
+
+/// Apply one completed `resume_one` task result to the reconciler's persistent
+/// per-session tracking maps.
+fn apply_resume_result(
+    state: &Arc<AppState>,
+    result: Result<(String, ResumeOutcome), tokio::task::JoinError>,
+    attempted: &mut HashSet<String>,
+    respawn_history: &mut HashMap<String, Vec<Instant>>,
+    parked: &mut HashSet<String>,
+    capacity_deferred: &mut HashSet<String>,
+) {
+    match result {
+        Ok((id, ResumeOutcome::RetryAfterAttachTimeout)) => {
+            // Only re-arm a retry while the session is under budget; a
+            // parked session keeps its `attempted` guard so the loop
+            // can't restart. The budget gate already counted this
+            // attempt before the task ran. See #1945.
+            if !parked.contains(&id) {
+                attempted.remove(&id);
+            }
+        }
+        Ok((id, ResumeOutcome::CapacityDeferred { message })) => {
+            // Refund the single budget entry this tick recorded at the
+            // decision gate (`record_and_check_respawn_budget`, above):
+            // CapacityFull is not a crash, so it must not burn the #1945
+            // budget. POP the last entry (this tick's), not `remove(&id)`,
+            // which would wipe genuine prior-crash history and let a
+            // crashing session escape the park budget.
+            if let Some(entries) = respawn_history.get_mut(&id) {
+                entries.pop();
+                if entries.is_empty() {
+                    respawn_history.remove(&id);
+                }
+            }
+            // Re-arm the retry so the next tick can try again once a slot
+            // frees. NEVER `attempted.insert`: `attempted` is persistent
+            // (only the live-set retain drops it), so keeping the id there
+            // would skip the session forever and the self-heal would never
+            // fire. Unlike `RetryAfterAttachTimeout` this needs no
+            // `!parked` guard: an id only reaches a spawn (and thus
+            // CapacityFull) after passing the parked check, so it is never
+            // parked here.
+            attempted.remove(&id);
+            // Publish the capacity banner once per transition; the gate
+            // returns true only on the first insert (mirrors
+            // `parked.insert`), because `publish_startup_error` does not
+            // dedup and per-tick publishing would spam the event store.
+            if capacity_deferred.insert(id.clone()) {
+                state.acp_supervisor.publish_startup_error(&id, message);
+            }
+        }
+        Ok((id, ResumeOutcome::Attached)) | Ok((id, ResumeOutcome::SpawnFinished)) => {
+            // Clear the capacity marker on the successful-respawn path.
+            // This is the ONLY clear the reconciler-dispatched capacity
+            // case reaches: a successful respawn returns SpawnFinished and
+            // leaves the id in `attempted`, so the `is_running` branch is
+            // unreachable next tick. Without this clear the marker sticks
+            // for the worker's life and a second capacity transition would
+            // not re-publish the banner.
+            capacity_deferred.remove(&id);
+        }
+        Err(e) => {
+            // Task panicked or was cancelled. Don't keep retrying
+            // the same id every tick if the task panics on every
+            // run; the `attempted` insert above already protects
+            // us. Log so operators see it.
+            tracing::error!(
+                target: "acp.supervisor",
+                "resume task panicked: {e}"
+            );
+        }
+    }
+}
+
+/// Harvest all already-completed resume tasks without blocking the tick.
+fn harvest_ready_resumes(
+    state: &Arc<AppState>,
+    resume_pool: &mut ResumePool,
+    attempted: &mut HashSet<String>,
+    respawn_history: &mut HashMap<String, Vec<Instant>>,
+    parked: &mut HashSet<String>,
+    capacity_deferred: &mut HashSet<String>,
+) {
+    while let Some(result) = resume_pool.tasks.try_join_next() {
+        apply_resume_result(
+            state,
+            result,
+            attempted,
+            respawn_history,
+            parked,
+            capacity_deferred,
+        );
+    }
+}
+
+/// Scan `<app_dir>/acp-workers` once on a blocking thread and consume any
+/// `<session_id>.restart` marker whose session id is in `candidates`. Replaces
+/// N per-session synchronous `take_restart_marker` calls on Tokio workers.
+fn take_restart_markers_batch(candidates: &HashSet<String>) -> HashSet<String> {
+    let mut found = HashSet::new();
+    if candidates.is_empty() {
+        return found;
+    }
+    let Ok(dir) = crate::process::worker_registry::workers_dir() else {
+        return found;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(session_id) = name_str.strip_suffix(".restart") else {
+            continue;
+        };
+        if !candidates.contains(session_id) {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            found.insert(session_id.to_string());
+        }
+    }
+    found
+}
+
 /// When each cadence-gated pass last ran. Grouped rather than passed as
 /// three more `&mut Option<Instant>` parameters: the passes are gated on the
 /// same 2s tick and the count was already at clippy's argument limit, so the
@@ -196,6 +409,7 @@ pub struct ReapCadence {
     pub terminal_repair: Option<Instant>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn reconcile_acp_workers(
     state: &Arc<AppState>,
     attempted: &mut HashSet<String>,
@@ -203,7 +417,22 @@ pub async fn reconcile_acp_workers(
     respawn_history: &mut HashMap<String, Vec<Instant>>,
     parked: &mut HashSet<String>,
     capacity_deferred: &mut HashSet<String>,
+    resume_pool: &mut ResumePool,
+    registry_snapshot: Option<&WorkerRegistrySnapshot>,
 ) {
+    // Non-blockingly harvest any resume tasks that finished since the last
+    // tick BEFORE running the reapers and work-list loop, so re-armed retries
+    // (`RetryAfterAttachTimeout` / `CapacityDeferred`) can be scheduled on
+    // this very tick.
+    harvest_ready_resumes(
+        state,
+        resume_pool,
+        attempted,
+        respawn_history,
+        parked,
+        capacity_deferred,
+    );
+
     // Respawn build-stale workers that were adopted to drain an in-flight
     // turn (see #1754) and have since gone idle. Runs BEFORE
     // `reap_user_stopped` so the marker + registry-delete this writes is
@@ -328,6 +557,19 @@ pub async fn reconcile_acp_workers(
     respawn_history.retain(|id, _| live.contains(id));
     capacity_deferred.retain(|id| live.contains(id));
 
+    // Resolve the worker registry snapshot once off-thread when the caller
+    // (e.g. a unit test) did not pass one from `status_poll_loop`.
+    let fallback_snapshot;
+    let snapshot: &WorkerRegistrySnapshot = match registry_snapshot {
+        Some(s) => s,
+        None => {
+            fallback_snapshot = tokio::task::spawn_blocking(capture_worker_registry_snapshot)
+                .await
+                .unwrap_or_default();
+            &fallback_snapshot
+        }
+    };
+
     // ORDERING INVARIANT: this orphan sweep MUST run before the
     // resume scheduling pass below. The capacity check counts both
     // in-memory workers AND on-disk registry entries (so a fresh
@@ -335,11 +577,11 @@ pub async fn reconcile_acp_workers(
     // ran after, dead-PID entries from a previous unclean shutdown
     // would still count toward `max_concurrent_workers` and could
     // block legitimate spawns until the next tick. Do not reorder.
-    sweep_orphan_workers(state, &live).await;
+    sweep_orphan_workers(state, &live, snapshot).await;
 
     // Re-adopt live orphan runners (#1890) before the work-list loop, which
     // skips every `attempted` id. See `readopt_orphan_runners`.
-    readopt_orphan_runners(state, attempted).await;
+    readopt_orphan_runners(state, attempted, snapshot).await;
 
     // Retry owner for undelivered initial turns (#2897): a session persisted
     // with `pending_initial_turn` whose create fast path did not deliver it
@@ -351,6 +593,24 @@ pub async fn reconcile_acp_workers(
     // Drain each session's server-owned prompt queue when its turn has ended,
     // with no client tab open. Same shape as the pending-turn drain above.
     drain_queued_prompts(state).await;
+
+    // Batch-check late `*.restart` markers (#3103) for all currently-attempted
+    // targets in ONE `spawn_blocking` `read_dir` instead of N synchronous
+    // `take_restart_marker` syscalls on Tokio workers.
+    let late_restart_markers: HashSet<String> = {
+        let attempted_targets: HashSet<String> = raw_targets
+            .iter()
+            .filter(|t| attempted.contains(&t.0))
+            .map(|t| t.0.clone())
+            .collect();
+        if attempted_targets.is_empty() {
+            HashSet::new()
+        } else {
+            tokio::task::spawn_blocking(move || take_restart_markers_batch(&attempted_targets))
+                .await
+                .unwrap_or_default()
+        }
+    };
 
     // Build the work list. Skip ids already in `attempted` (a
     // permanently-failing spawn shouldn't loop every tick) and ids the
@@ -377,7 +637,7 @@ pub async fn reconcile_acp_workers(
             // a respawn cannot land in the directory it is moving; that ordering
             // means its marker routinely misses `reap_user_stopped`. Without
             // this the session would sit stopped until the next daemon start.
-            if !crate::process::worker_registry::take_restart_marker(&id) {
+            if !late_restart_markers.contains(&id) {
                 continue;
             }
             forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
@@ -448,9 +708,11 @@ pub async fn reconcile_acp_workers(
                 "structured-view worker respawn budget exhausted; parking session"
             );
             if parked.insert(id.clone()) {
-                state
-                    .acp_supervisor
-                    .publish_startup_error(&id, park_message(&project_path));
+                let path_for_msg = project_path.clone();
+                let message = tokio::task::spawn_blocking(move || park_message(&path_for_msg))
+                    .await
+                    .unwrap_or_else(|_| park_message(&project_path));
+                state.acp_supervisor.publish_startup_error(&id, message);
             }
             attempted.insert(id);
             continue;
@@ -476,7 +738,8 @@ pub async fn reconcile_acp_workers(
             };
         // Mark before spawning so the next 2s tick doesn't double-poke
         // while the parallel resume task is still in flight. A task
-        // that returns RetryAfterAttachTimeout will clear itself below.
+        // that returns RetryAfterAttachTimeout will clear itself when
+        // harvested on the next tick.
         attempted.insert(id.clone());
         tasks.push(ResumeTarget {
             id,
@@ -498,94 +761,35 @@ pub async fn reconcile_acp_workers(
 
     // Resume concurrency cap. Bounded by total worker capacity so it can
     // never exceed `max_concurrent_workers`. Floor at 1 so a misconfigured
-    // zero doesn't deadlock the reconciler.
-    let cfg = crate::session::profile_config::resolve_config_or_warn(&state.profile);
-    let resume_limit = MAX_CONCURRENT_RESUMES
-        .min(cfg.acp.max_concurrent_workers)
-        .max(1);
-    let semaphore = Arc::new(Semaphore::new(resume_limit as usize));
+    // zero doesn't deadlock the reconciler. Config reads touch disk, so
+    // resolve off-thread.
+    let profile = state.profile.clone();
+    let max_concurrent_workers = tokio::task::spawn_blocking(move || {
+        crate::session::profile_config::resolve_config_or_warn(&profile)
+            .acp
+            .max_concurrent_workers
+    })
+    .await
+    .unwrap_or(MAX_CONCURRENT_RESUMES);
+    let resume_limit = MAX_CONCURRENT_RESUMES.min(max_concurrent_workers).max(1);
+    resume_pool.configure_limit(resume_limit);
 
-    let mut set: JoinSet<(String, ResumeOutcome)> = JoinSet::new();
+    // Spawn resume tasks into the persistent background pool without awaiting
+    // their multi-second handshakes inline, so `status_poll_loop` keeps ticking
+    // every 2s. Completed outcomes are harvested at the top of the next tick
+    // (and opportunistically right below for fast-failing tasks).
     for target in tasks {
-        let state = Arc::clone(state);
-        let sem = Arc::clone(&semaphore);
-        set.spawn(async move {
-            // Permit acquire is the only thing keeping us under the
-            // cap; on shutdown the semaphore is dropped and acquire
-            // returns Err, which we treat as "nothing to do".
-            let _permit = match sem.acquire().await {
-                Ok(p) => p,
-                Err(_) => return (target.id, ResumeOutcome::SpawnFinished),
-            };
-            let id = target.id.clone();
-            let outcome = resume_one(state, target).await;
-            (id, outcome)
-        });
+        resume_pool.spawn_target(Arc::clone(state), target);
     }
 
-    while let Some(result) = set.join_next().await {
-        match result {
-            Ok((id, ResumeOutcome::RetryAfterAttachTimeout)) => {
-                // Only re-arm a retry while the session is under budget; a
-                // parked session keeps its `attempted` guard so the loop
-                // can't restart. The budget gate already counted this
-                // attempt before the task ran. See #1945.
-                if !parked.contains(&id) {
-                    attempted.remove(&id);
-                }
-            }
-            Ok((id, ResumeOutcome::CapacityDeferred { message })) => {
-                // Refund the single budget entry this tick recorded at the
-                // decision gate (`record_and_check_respawn_budget`, above):
-                // CapacityFull is not a crash, so it must not burn the #1945
-                // budget. POP the last entry (this tick's), not `remove(&id)`,
-                // which would wipe genuine prior-crash history and let a
-                // crashing session escape the park budget.
-                if let Some(entries) = respawn_history.get_mut(&id) {
-                    entries.pop();
-                    if entries.is_empty() {
-                        respawn_history.remove(&id);
-                    }
-                }
-                // Re-arm the retry so the next tick can try again once a slot
-                // frees. NEVER `attempted.insert`: `attempted` is persistent
-                // (only the live-set retain drops it), so keeping the id there
-                // would skip the session forever and the self-heal would never
-                // fire. Unlike `RetryAfterAttachTimeout` this needs no
-                // `!parked` guard: an id only reaches a spawn (and thus
-                // CapacityFull) after passing the parked check, so it is never
-                // parked here.
-                attempted.remove(&id);
-                // Publish the capacity banner once per transition; the gate
-                // returns true only on the first insert (mirrors
-                // `parked.insert`), because `publish_startup_error` does not
-                // dedup and per-tick publishing would spam the event store.
-                if capacity_deferred.insert(id.clone()) {
-                    state.acp_supervisor.publish_startup_error(&id, message);
-                }
-            }
-            Ok((id, ResumeOutcome::Attached)) | Ok((id, ResumeOutcome::SpawnFinished)) => {
-                // Clear the capacity marker on the successful-respawn path.
-                // This is the ONLY clear the reconciler-dispatched capacity
-                // case reaches: a successful respawn returns SpawnFinished and
-                // leaves the id in `attempted`, so the `is_running` branch is
-                // unreachable next tick. Without this clear the marker sticks
-                // for the worker's life and a second capacity transition would
-                // not re-publish the banner.
-                capacity_deferred.remove(&id);
-            }
-            Err(e) => {
-                // Task panicked or was cancelled. Don't keep retrying
-                // the same id every tick if the task panics on every
-                // run; the `attempted` insert above already protects
-                // us. Log so operators see it.
-                tracing::error!(
-                    target: "acp.supervisor",
-                    "resume task panicked: {e}"
-                );
-            }
-        }
-    }
+    harvest_ready_resumes(
+        state,
+        resume_pool,
+        attempted,
+        respawn_history,
+        parked,
+        capacity_deferred,
+    );
 }
 
 /// How often the idle-reap pass actually runs. The reconciler ticks
@@ -1039,8 +1243,12 @@ async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
             session = %id,
             "build-stale structured view worker drained; respawning on current binary"
         );
-        crate::process::worker_registry::mark_restart_pending(&id);
-        crate::process::worker_registry::terminate(&id);
+        let id_for_term = id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::process::worker_registry::mark_restart_pending(&id_for_term);
+            crate::process::worker_registry::terminate(&id_for_term);
+        })
+        .await;
         state.acp_supervisor.clear_build_respawn_pending(&id);
     }
 }
@@ -1318,115 +1526,148 @@ async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> ResumeOutcome
     // Reattach path: if a previous daemon detached a runner for this
     // session and the runner is still alive, dial its socket instead
     // of spawning a fresh agent. Bounded by the registry probe — no
-    // network IO unless we have a live PID + socket on disk.
-    if let Ok(Some(record)) = crate::process::worker_registry::load(&id) {
-        let decision = adopt_decision(
-            crate::process::worker_registry::is_record_live(&record),
-            crate::process::worker_registry::is_build_current(&record),
-            in_flight_turn,
-        );
-        if decision == AdoptDecision::FreshSpawn {
-            // Dead PID or missing socket: sweep the orphan registry entry
-            // so the fall-through below is a clean fresh spawn.
-            crate::process::worker_registry::delete(&id).ok();
-        } else if decision == AdoptDecision::RespawnStaleIdle {
-            // The runner survived a daemon restart but is executing an
-            // older binary (e.g. after `aoe update`) and has no in-flight
-            // turn. Replace it now: SIGTERM the stale runner group (which
-            // also deletes the registry entry) and fall through to a
-            // fresh spawn on the current binary. See #1754.
+    // network IO unless we have a live PID + socket on disk. All sync
+    // registry/process checks run off the Tokio runtime.
+    let attach_probe = {
+        let id_probe = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(Some(record)) = crate::process::worker_registry::load(&id_probe) else {
+                return None;
+            };
+            let decision = adopt_decision(
+                crate::process::worker_registry::is_record_live(&record),
+                crate::process::worker_registry::is_build_current(&record),
+                in_flight_turn,
+            );
+            match decision {
+                AdoptDecision::FreshSpawn => {
+                    // Dead PID or missing socket: sweep the orphan registry entry
+                    // so the fall-through below is a clean fresh spawn.
+                    crate::process::worker_registry::delete(&id_probe).ok();
+                    None
+                }
+                AdoptDecision::RespawnStaleIdle => {
+                    // The runner survived a daemon restart but is executing an
+                    // older binary (e.g. after `aoe update`) and has no in-flight
+                    // turn. Replace it now: SIGTERM the stale runner group (which
+                    // also deletes the registry entry) and fall through to a
+                    // fresh spawn on the current binary. See #1754.
+                    tracing::info!(
+                        target: "acp.supervisor",
+                        session = %id_probe,
+                        old_build = %record.build_version,
+                        new_build = crate::build_info::BUILD_VERSION,
+                        "respawning idle build-stale structured view worker on current binary"
+                    );
+                    crate::process::worker_registry::terminate(&id_probe);
+                    None
+                }
+                AdoptDecision::Attach | AdoptDecision::AdoptStaleForDrain => {
+                    Some((record.pid, record.build_version, decision))
+                }
+            }
+        })
+        .await
+        .unwrap_or(None)
+    };
+    if let Some((record_pid, record_build_version, decision)) = attach_probe {
+        // Attach or AdoptStaleForDrain: dial the live runner.
+        if decision == AdoptDecision::AdoptStaleForDrain {
+            // Build-stale but mid-turn: adopt now so the in-flight
+            // turn keeps streaming, and flag the session so the next
+            // idle boundary respawns it on the current binary instead
+            // of hard-killing the turn. Preserves the #1037
+            // survive-restart contract. See #1754.
             tracing::info!(
                 target: "acp.supervisor",
                 session = %id,
-                old_build = %record.build_version,
+                old_build = %record_build_version,
                 new_build = crate::build_info::BUILD_VERSION,
-                "respawning idle build-stale structured view worker on current binary"
+                "adopting build-stale structured view worker to drain in-flight turn before respawn"
             );
-            crate::process::worker_registry::terminate(&id);
-        } else {
-            // Attach or AdoptStaleForDrain: dial the live runner.
-            if decision == AdoptDecision::AdoptStaleForDrain {
-                // Build-stale but mid-turn: adopt now so the in-flight
-                // turn keeps streaming, and flag the session so the next
-                // idle boundary respawns it on the current binary instead
-                // of hard-killing the turn. Preserves the #1037
-                // survive-restart contract. See #1754.
+            state.acp_supervisor.mark_build_respawn_pending(&id);
+        }
+        let supervisor = Arc::clone(&state.acp_supervisor);
+        let cwd = PathBuf::from(&project_path);
+        // Reconstruct sandbox context from the live instance state
+        // so the reattached session's fs/terminal handlers can
+        // still route across the container boundary.
+        let sandbox_for_attach = {
+            let instances = state.instances.read().await;
+            instances
+                .iter()
+                .find(|i| i.id == id)
+                .and_then(|i| i.sandbox_info.clone())
+        };
+        let attach_res = timeout(
+            Duration::from_secs(3),
+            supervisor.attach(id.clone(), cwd, vec![], in_flight_turn, sandbox_for_attach),
+        )
+        .await;
+        match attach_res {
+            Ok(Ok(())) => {
                 tracing::info!(
                     target: "acp.supervisor",
                     session = %id,
-                    old_build = %record.build_version,
-                    new_build = crate::build_info::BUILD_VERSION,
-                    "adopting build-stale structured view worker to drain in-flight turn before respawn"
+                    pid = record_pid,
+                    in_flight_turn,
+                    "reattached to existing structured view runner"
                 );
-                state.acp_supervisor.mark_build_respawn_pending(&id);
-            }
-            let supervisor = Arc::clone(&state.acp_supervisor);
-            let cwd = PathBuf::from(&project_path);
-            // Reconstruct sandbox context from the live instance state
-            // so the reattached session's fs/terminal handlers can
-            // still route across the container boundary.
-            let sandbox_for_attach = {
-                let instances = state.instances.read().await;
-                instances
-                    .iter()
-                    .find(|i| i.id == id)
-                    .and_then(|i| i.sandbox_info.clone())
-            };
-            let attach_res = timeout(
-                Duration::from_secs(3),
-                supervisor.attach(id.clone(), cwd, vec![], in_flight_turn, sandbox_for_attach),
-            )
-            .await;
-            match attach_res {
-                Ok(Ok(())) => {
-                    tracing::info!(
-                        target: "acp.supervisor",
-                        session = %id,
-                        pid = record.pid,
-                        in_flight_turn,
-                        "reattached to existing structured view runner"
-                    );
-                    // The startup pass in `seed_acp_statuses`
-                    // covers the cold-start case. Anything attached
-                    // later (e.g. a session created after the daemon
-                    // started) also needs its status seeded; the
-                    // attach path's only sidebar-moving signal is the
-                    // next live event, which can be many seconds
-                    // away. Re-derive from history here too so the
-                    // dot turns green immediately. See #1103 (A).
-                    if in_flight_turn {
-                        if let Some(event) = state.acp_event_store.latest_seed_status_event(&id) {
-                            if let Some(intent) = crate::server::derive_acp_status(&event) {
-                                let mut instances = state.instances.write().await;
-                                if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                                    crate::server::apply_status_intent(
-                                        inst,
-                                        Some(intent),
-                                        &state.status_tx,
-                                    );
-                                }
+                // The startup pass in `seed_acp_statuses`
+                // covers the cold-start case. Anything attached
+                // later (e.g. a session created after the daemon
+                // started) also needs its status seeded; the
+                // attach path's only sidebar-moving signal is the
+                // next live event, which can be many seconds
+                // away. Re-derive from history here too so the
+                // dot turns green immediately. See #1103 (A).
+                if in_flight_turn {
+                    let store = Arc::clone(&state.acp_event_store);
+                    let id_for_seed = id.clone();
+                    let seed_event = tokio::task::spawn_blocking(move || {
+                        store.latest_seed_status_event(&id_for_seed)
+                    })
+                    .await
+                    .unwrap_or(None);
+                    if let Some(event) = seed_event {
+                        if let Some(intent) = crate::server::derive_acp_status(&event) {
+                            let mut instances = state.instances.write().await;
+                            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                                crate::server::apply_status_intent(
+                                    inst,
+                                    Some(intent),
+                                    &state.status_tx,
+                                );
                             }
                         }
                     }
-                    return ResumeOutcome::Attached;
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        target: "acp.supervisor",
-                        session = %id,
-                        "attach failed; falling back to fresh spawn: {e}"
-                    );
-                    crate::process::worker_registry::delete(&id).ok();
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        target: "acp.supervisor",
-                        session = %id,
-                        "attach timed out after 3s; falling back to fresh spawn"
-                    );
-                    crate::process::worker_registry::delete(&id).ok();
-                    return ResumeOutcome::RetryAfterAttachTimeout;
-                }
+                return ResumeOutcome::Attached;
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    target: "acp.supervisor",
+                    session = %id,
+                    "attach failed; falling back to fresh spawn: {e}"
+                );
+                let id_del = id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::process::worker_registry::delete(&id_del).ok();
+                })
+                .await;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "acp.supervisor",
+                    session = %id,
+                    "attach timed out after 3s; falling back to fresh spawn"
+                );
+                let id_del = id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::process::worker_registry::delete(&id_del).ok();
+                })
+                .await;
+                return ResumeOutcome::RetryAfterAttachTimeout;
             }
         }
     }
@@ -1901,19 +2142,29 @@ pub(crate) async fn trigger_resume_background(
 /// cap rather than looping. A worker that is in-memory or mid-spawn reports
 /// `is_running`, so the healthy and in-flight cases are left untouched. See
 /// #1890.
-async fn readopt_orphan_runners(state: &Arc<AppState>, attempted: &mut HashSet<String>) {
+async fn readopt_orphan_runners(
+    state: &Arc<AppState>,
+    attempted: &mut HashSet<String>,
+    snapshot: &WorkerRegistrySnapshot,
+) {
+    // Fast O(1) lookup of live runner session ids from the already-collected
+    // registry snapshot, avoiding N per-session `worker_registry::load` calls
+    // on Tokio workers.
+    let live_runners: HashSet<&str> = snapshot
+        .iter()
+        .filter(|(_, live)| *live)
+        .map(|(record, _)| record.session_id.as_str())
+        .collect();
+    if live_runners.is_empty() {
+        return;
+    }
     let mut readopt: Vec<String> = Vec::new();
     for id in attempted.iter() {
-        let running = state.acp_supervisor.is_running(id).await;
-        // Skip the registry disk read on the hot path: only a non-running
-        // session can possibly be a readopt candidate.
-        if running {
+        let has_live_runner = live_runners.contains(id.as_str());
+        if !has_live_runner {
             continue;
         }
-        let has_live_runner = matches!(
-            crate::process::worker_registry::load(id),
-            Ok(Some(record)) if crate::process::worker_registry::is_record_live(&record)
-        );
+        let running = state.acp_supervisor.is_running(id).await;
         if should_readopt_orphan_runner(running, has_live_runner) {
             readopt.push(id.clone());
         }
@@ -1923,15 +2174,17 @@ async fn readopt_orphan_runners(state: &Arc<AppState>, attempted: &mut HashSet<S
     }
 }
 
-async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
+async fn sweep_orphan_workers(
+    state: &Arc<AppState>,
+    live: &HashSet<&String>,
+    snapshot: &WorkerRegistrySnapshot,
+) {
     // Sweep registry entries whose session no longer exists (deleted
     // while serve was down) and SIGTERM the orphan runner so the user
     // doesn't see a phantom in `aoe acp ps`. Only runs against
     // entries that aren't currently in our `workers` map.
-    let Ok(records) = crate::process::worker_registry::list() else {
-        return;
-    };
-    for record in records {
+    let mut to_delete: Vec<String> = Vec::new();
+    for (record, _) in snapshot {
         if live.contains(&record.session_id) {
             continue;
         }
@@ -1959,7 +2212,15 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
             record.pid,
             std::time::Duration::from_secs(2),
         ));
-        crate::process::worker_registry::delete(&record.session_id).ok();
+        to_delete.push(record.session_id.clone());
+    }
+    if !to_delete.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for session_id in to_delete {
+                crate::process::worker_registry::delete(&session_id).ok();
+            }
+        })
+        .await;
     }
 }
 
@@ -2579,6 +2840,7 @@ mod tests {
             rate_limit: Some(Instant::now()),
             terminal_repair: Some(Instant::now()),
         };
+        let mut resume_pool = super::ResumePool::default();
         super::reconcile_acp_workers(
             state,
             attempted,
@@ -2586,8 +2848,22 @@ mod tests {
             respawn_history,
             parked,
             capacity_deferred,
+            &mut resume_pool,
+            None,
         )
         .await;
+        // Drain background resume tasks deterministically so each single-tick
+        // unit test observes the outcome of the batch it scheduled.
+        while let Some(result) = resume_pool.tasks.join_next().await {
+            super::apply_resume_result(
+                state,
+                result,
+                attempted,
+                respawn_history,
+                parked,
+                capacity_deferred,
+            );
+        }
     }
 
     fn capacity_startup_errors(state: &Arc<crate::server::AppState>, id: &str) -> usize {
@@ -2986,5 +3262,84 @@ mod tests {
             woken,
             "a dormant session with a queue must be woken so the resume pass respawns it"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn take_restart_markers_batch_consumes_only_candidate_markers() {
+        let home = tempfile::TempDir::new().unwrap();
+        // SAFETY: serialized test isolating process HOME/XDG_CONFIG_HOME.
+        unsafe {
+            std::env::set_var("HOME", home.path());
+            std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+        }
+        crate::process::worker_registry::mark_restart_pending("s-cand-1");
+        crate::process::worker_registry::mark_restart_pending("s-other-2");
+
+        let mut candidates = HashSet::new();
+        candidates.insert("s-cand-1".to_string());
+        candidates.insert("s-missing-3".to_string());
+
+        let taken = super::take_restart_markers_batch(&candidates);
+        assert_eq!(taken.len(), 1);
+        assert!(taken.contains("s-cand-1"));
+        // Candidate marker was consumed; non-candidate marker stays untouched.
+        assert!(!crate::process::worker_registry::take_restart_marker(
+            "s-cand-1"
+        ));
+        assert!(crate::process::worker_registry::take_restart_marker(
+            "s-other-2"
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reconcile_schedules_resumes_in_background_and_harvests_next_tick() {
+        let (state, _home, _project) = capacity_test_state("s-bg").await;
+        state.acp_supervisor.test_insert_worker("occupant").await;
+
+        let mut attempted = HashSet::new();
+        let mut respawn_history: HashMap<String, Vec<Instant>> = HashMap::new();
+        let mut parked = HashSet::new();
+        let mut capacity_deferred = HashSet::new();
+        let mut cadence = super::ReapCadence {
+            idle: Some(Instant::now()),
+            rate_limit: Some(Instant::now()),
+            terminal_repair: Some(Instant::now()),
+        };
+        let mut resume_pool = super::ResumePool::default();
+
+        // First tick schedules the resume on `resume_pool` without blocking on
+        // `join_next().await`; wait briefly for the background task to finish.
+        super::reconcile_acp_workers(
+            &state,
+            &mut attempted,
+            &mut cadence,
+            &mut respawn_history,
+            &mut parked,
+            &mut capacity_deferred,
+            &mut resume_pool,
+            None,
+        )
+        .await;
+        // Let the background task complete, then run a second tick to harvest
+        // the `CapacityDeferred` result on the persistent pool.
+        for _ in 0..50 {
+            if resume_pool.in_flight_len() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            super::harvest_ready_resumes(
+                &state,
+                &mut resume_pool,
+                &mut attempted,
+                &mut respawn_history,
+                &mut parked,
+                &mut capacity_deferred,
+            );
+        }
+        assert_eq!(resume_pool.in_flight_len(), 0);
+        assert!(capacity_deferred.contains("s-bg"));
+        assert!(!attempted.contains("s-bg"));
     }
 }

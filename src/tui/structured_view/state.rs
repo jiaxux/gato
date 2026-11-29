@@ -4,15 +4,19 @@
 //! happen from [`super::mod`]'s async loop; this struct stays a plain
 //! POD so the render layer can borrow it freely.
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
 use ratatui::layout::Rect;
 use ratatui_textarea::TextArea;
 
 use super::input::Focus;
+use super::mention::IndexedFile;
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
+use super::render::{PaneRenderCache, TranscriptRenderCache};
 use super::slash;
+use super::BgResult;
 use crate::acp::client::{DaemonEndpoint, HttpClient, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::AvailableCommand;
@@ -33,7 +37,7 @@ pub struct StructuredViewState {
     pub transcript: AcpTranscript,
     pub composer: TextArea<'static>,
     pub focus: Focus,
-    pub scroll_offset: u16,
+    pub scroll_offset: usize,
     /// Nonce of the approval currently holding the modal action shelf. Identity
     /// is used instead of a list index so historical resolved rows can never
     /// make the highlighted request diverge from the request the keys resolve.
@@ -68,9 +72,9 @@ pub struct StructuredViewState {
     /// Session roots used to shorten tool-call paths in the transcript.
     /// Fetched best-effort from the daemon; `None` keeps raw paths.
     pub path_roots: Option<SessionPathRoots>,
-    /// `Some` while the `@`-mention picker is open. Holds only the
-    /// highlighted-row index; the query and token range are always
-    /// recomputed from the composer via [`super::mention::active_mention`]
+    /// `Some` while the `@`-mention picker is open. Holds the highlighted-row
+    /// index plus the query-keyed filter cache; the query and token range are
+    /// always recomputed from the composer via [`super::mention::active_mention`]
     /// so there is a single source of truth for the typed text.
     pub mention: Option<MentionSession>,
     /// Anchor `(row, col)` of an `@`-token the user dismissed with Esc.
@@ -85,6 +89,8 @@ pub struct StructuredViewState {
     /// TUI-applicable slots (global `StatusBar`, this session's
     /// `DetailBadge`) from it.
     pub plugin_ui: UiSnapshot,
+    /// Monotonic counter bumped whenever `ingest_plugin_ui` stores a snapshot.
+    pub(crate) plugin_ui_version: u64,
     /// The daemon's active plugin commands (fqid, keybinds, client action),
     /// polled alongside `plugin_ui`. Plugin chords resolve against this, not the
     /// TUI's local registry, so a session on a remote daemon can drive plugins
@@ -102,7 +108,7 @@ pub struct StructuredViewState {
     /// concrete row before moving. Same role `last_scroll_max` plays for the
     /// transcript, and interior-mutable for the same reason: the render borrows
     /// the state immutably. See `apply_pane_scroll`.
-    pub last_pane_scroll_max: std::cell::Cell<u16>,
+    pub last_pane_scroll_max: Cell<u16>,
     /// Pane rectangles of the most recent draw, so mouse events can be
     /// hit-tested against what is actually on screen. `None` until the
     /// first frame renders.
@@ -118,16 +124,29 @@ pub struct StructuredViewState {
     pub auto_presented_elicitation: Option<String>,
     /// The maximum scroll offset (wrapped rows minus visible rows) from
     /// the last render, stashed so a wheel/PageUp step can resolve the
-    /// `u16::MAX` "stick to bottom" sentinel to a concrete position
+    /// `usize::MAX` "stick to bottom" sentinel to a concrete position
     /// before moving. Interior-mutable so the render (which borrows the
     /// state immutably) can record it. See `apply_scroll`.
-    pub last_scroll_max: std::cell::Cell<u16>,
+    pub last_scroll_max: Cell<usize>,
     /// Context-window percentage at which the status line nudges the user
     /// to run `/compact`, or `None` when the daemon has the reminder off
     /// (the default) or its config fetch failed. Read from the daemon's
     /// `/api/about`, not local config, so a view attached to a remote
     /// daemon honours that daemon's setting. See #3253.
     pub compaction_reminder_percent: Option<u8>,
+    /// Block-level logical + wrapped render cache for the transcript.
+    /// Interior-mutable so `render` and `EmbeddedView` selection/media helpers
+    /// share the exact cached wrapped rows without rebuilding.
+    pub(crate) render_cache: RefCell<TranscriptRenderCache>,
+    /// Wrapped line cache for the modal plugin pane panel (#2467).
+    pub(crate) pane_render_cache: RefCell<PaneRenderCache>,
+    /// Sender for non-blocking background ops (file index fetch, queue
+    /// refresh, lagged reseed, WS reconnect). Receivers are owned by the
+    /// full-screen loop or `EmbeddedView`.
+    pub(crate) bg_tx: tokio::sync::mpsc::Sender<BgResult>,
+    pub(crate) bg_rx: Option<tokio::sync::mpsc::Receiver<BgResult>>,
+    /// Guard so a dropped WS spawns at most one background reconnect task.
+    pub(crate) reconnecting: bool,
 }
 
 /// One open choice-picker: a titled option list plus what accepting the
@@ -232,14 +251,42 @@ fn new_composer_textarea() -> TextArea<'static> {
 pub enum FileIndex {
     Unloaded,
     Loading,
-    Loaded { files: Vec<String>, truncated: bool },
+    Loaded {
+        files: Vec<IndexedFile>,
+        truncated: bool,
+    },
     Failed(String),
 }
 
-/// Open-picker UI state. Selection only; see [`StructuredViewState::mention`].
+/// Cached filtered indices for the open `@`-mention picker so arrow keys and
+/// redraws never re-scan up to 5,000 files for an unchanged query.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MentionFilterCache {
+    pub query: String,
+    pub file_count: usize,
+    pub valid: bool,
+    pub indices: Vec<usize>,
+}
+
+/// Open-picker UI state: highlighted row plus query-keyed filter cache;
+/// see [`StructuredViewState::mention`].
 #[derive(Debug, Clone, Default)]
 pub struct MentionSession {
     pub selected: usize,
+    pub(crate) filter_cache: RefCell<MentionFilterCache>,
+}
+
+impl MentionSession {
+    pub fn new(selected: usize) -> Self {
+        Self {
+            selected,
+            filter_cache: RefCell::new(MentionFilterCache::default()),
+        }
+    }
+
+    pub(crate) fn invalidate_cache(&self) {
+        self.filter_cache.borrow_mut().valid = false;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +308,7 @@ impl StructuredViewState {
         http: HttpClient,
         ws: Option<WsHandle>,
     ) -> Self {
+        let (bg_tx, bg_rx) = tokio::sync::mpsc::channel(32);
         Self {
             transcript: AcpTranscript::new(session_id.clone()),
             session_id,
@@ -268,7 +316,7 @@ impl StructuredViewState {
             http,
             composer: new_composer_textarea(),
             focus: Focus::Composer,
-            scroll_offset: u16::MAX, // stick to bottom by default; render clamps to last row
+            scroll_offset: usize::MAX, // stick to bottom by default; render clamps to last row
             selected_approval: None,
             ws,
             toast: None,
@@ -286,15 +334,21 @@ impl StructuredViewState {
                 notifications: Vec::new(),
                 revisions: Default::default(),
             },
+            plugin_ui_version: 0,
             plugin_commands: Vec::new(),
             plugin_notify: PluginNotifyState::default(),
             pane_scroll: 0,
-            last_pane_scroll_max: std::cell::Cell::new(0),
+            last_pane_scroll_max: Cell::new(0),
             layout: None,
             choice: None,
             auto_presented_elicitation: None,
-            last_scroll_max: std::cell::Cell::new(0),
+            last_scroll_max: Cell::new(0),
             compaction_reminder_percent: None,
+            render_cache: RefCell::new(TranscriptRenderCache::default()),
+            pane_render_cache: RefCell::new(PaneRenderCache::default()),
+            bg_tx,
+            bg_rx: Some(bg_rx),
+            reconnecting: false,
         }
     }
 
@@ -333,6 +387,7 @@ impl StructuredViewState {
             self.plugin_notify.last_seen_seq = max_seq;
         }
         self.plugin_ui = snapshot;
+        self.plugin_ui_version = self.plugin_ui_version.wrapping_add(1);
     }
 
     /// Pop the next buffered plugin notification to show, if any.
@@ -482,17 +537,20 @@ impl StructuredViewState {
     }
 
     /// The current single-line slash query (without the leading slash),
-    /// or `None` when the composer doesn't hold one.
-    pub fn slash_query(&self) -> Option<String> {
-        let line = self.composer.lines().join("\n");
-        slash::slash_query(&line).map(str::to_string)
+    /// or `None` when the composer doesn't hold one. Zero-allocation: borrows
+    /// directly from the single composer line.
+    pub fn slash_query(&self) -> Option<&str> {
+        let [line] = self.composer.lines() else {
+            return None;
+        };
+        slash::slash_query(line)
     }
 
     /// Commands matching the current slash query, ranked. Empty when
     /// the composer isn't a slash query.
     pub fn slash_matches(&self) -> Vec<&AvailableCommand> {
         match self.slash_query() {
-            Some(q) => slash::filter_commands(&q, &self.transcript.available_commands),
+            Some(q) => slash::filter_commands(q, &self.transcript.available_commands),
             None => Vec::new(),
         }
     }
@@ -503,10 +561,21 @@ impl StructuredViewState {
         let Some(query) = self.slash_query() else {
             return false;
         };
-        if self.dismissed_slash_query.as_deref() == Some(query.as_str()) {
+        if self.dismissed_slash_query.as_deref() == Some(query) {
             return false;
         }
-        !self.slash_matches().is_empty()
+        slash::has_any_match(query, &self.transcript.available_commands)
+    }
+
+    /// Return the ranked slash matches if the picker should currently render,
+    /// combining the open check and filtering into a single pass per frame.
+    pub fn open_slash_matches(&self) -> Option<Vec<&AvailableCommand>> {
+        let query = self.slash_query()?;
+        if self.dismissed_slash_query.as_deref() == Some(query) {
+            return None;
+        }
+        let matches = slash::filter_commands(query, &self.transcript.available_commands);
+        (!matches.is_empty()).then_some(matches)
     }
 
     /// Move the picker highlight by `delta` rows, saturating at both
@@ -525,7 +594,7 @@ impl StructuredViewState {
     /// Latch the current query as dismissed so the picker closes until
     /// the query text changes.
     pub fn dismiss_slash(&mut self) {
-        self.dismissed_slash_query = self.slash_query();
+        self.dismissed_slash_query = self.slash_query().map(str::to_string);
     }
 
     /// Replace the composer with `/{name} ` (trailing space, ready for
@@ -551,9 +620,13 @@ impl StructuredViewState {
         // A query change clears the dismissal so a freshly-typed query
         // reopens the picker even if its text once matched a dismissed
         // one earlier in the session.
-        let query = self.slash_query();
-        if self.dismissed_slash_query.is_some() && self.dismissed_slash_query != query {
+        let query_matches_dismissed = self.dismissed_slash_query.as_deref() == self.slash_query();
+        if self.dismissed_slash_query.is_some() && !query_matches_dismissed {
             self.dismissed_slash_query = None;
+        }
+        if self.slash_query().is_none() {
+            self.slash_selected = 0;
+            return;
         }
         let len = self.slash_matches().len();
         if len == 0 {

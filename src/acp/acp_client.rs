@@ -1949,16 +1949,30 @@ fn take_injected_fresh_handshake_failure() -> bool {
 /// floor was raised from 10s to 120s in #1360 alongside the default
 /// bump from 60 to 120; users who explicitly want a shorter grace
 /// must set `0` to disable instead.
-fn silent_orphan_grace(profile: Option<&str>) -> std::time::Duration {
+/// TTL for cached `silent_orphan_grace` config lookups per connection so
+/// prompts do not pay a synchronous TOML/Lua config read on every turn while
+/// still picking up Settings TUI edits within 30s.
+const SILENT_ORPHAN_CONFIG_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Debug-only env override for the silent-orphan grace. Always checked
+/// synchronously (no disk I/O) so tests can flip it between turns.
+fn silent_orphan_grace_env() -> Option<std::time::Duration> {
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var("AOE_SILENT_ORPHAN_GRACE_MS") {
         if let Ok(ms) = raw.parse::<u64>() {
             if ms == 0 {
-                return std::time::Duration::ZERO;
+                return Some(std::time::Duration::ZERO);
             }
-            return std::time::Duration::from_millis(ms);
+            return Some(std::time::Duration::from_millis(ms));
         }
     }
+    None
+}
+
+/// Read `acp.silent_orphan_grace_secs` from the profile-resolved config on
+/// disk (blocking). Callers on the async runtime should run this in
+/// `spawn_blocking` and cache the result across turns.
+fn silent_orphan_grace_from_config(profile: Option<&str>) -> std::time::Duration {
     match resolved_acp_config(profile) {
         Some(acp) => {
             let secs = acp.silent_orphan_grace_secs;
@@ -2132,26 +2146,57 @@ fn raw_input_has_no_user_context(raw_input: &serde_json::Value) -> bool {
     }
 }
 
+/// Extract `(tool_call_id, raw_input)` ONLY for `ToolCall` / `ToolCallUpdate`
+/// notifications that carry a non-null `raw_input`, avoiding a full
+/// `SessionUpdate::clone()` on every inbound notification (text/thought chunks,
+/// usage updates, plans, etc.).
+fn extract_tool_raw_input(update: &SessionUpdate) -> Option<(String, serde_json::Value)> {
+    match update {
+        SessionUpdate::ToolCall(tool_call) => tool_call
+            .raw_input
+            .as_ref()
+            .filter(|v| !v.is_null())
+            .map(|v| (tool_call.tool_call_id.0.to_string(), v.clone())),
+        SessionUpdate::ToolCallUpdate(update) => update
+            .fields
+            .raw_input
+            .as_ref()
+            .filter(|v| !v.is_null())
+            .map(|v| (update.tool_call_id.0.to_string(), v.clone())),
+        _ => None,
+    }
+}
+
 fn update_tool_context_cache(
     cache: &ToolContextCache,
     event: &Event,
-    source_update: &SessionUpdate,
+    tool_raw_input: &mut Option<(String, serde_json::Value)>,
 ) {
     match event {
         Event::ToolCallStarted { tool_call } => {
-            if let Some(raw_input) = raw_input_for_tool_event(source_update, &tool_call.id) {
-                cache
-                    .lock()
-                    .expect("tool context cache mutex poisoned")
-                    .record(tool_call.id.clone(), raw_input);
+            if tool_raw_input
+                .as_ref()
+                .is_some_and(|(id, _)| id == &tool_call.id)
+            {
+                if let Some((id, raw_input)) = tool_raw_input.take() {
+                    cache
+                        .lock()
+                        .expect("tool context cache mutex poisoned")
+                        .record(id, raw_input);
+                }
             }
         }
         Event::ToolCallUpdated { tool_call_id, .. } => {
-            if let Some(raw_input) = raw_input_for_tool_event(source_update, tool_call_id) {
-                cache
-                    .lock()
-                    .expect("tool context cache mutex poisoned")
-                    .record(tool_call_id.clone(), raw_input);
+            if tool_raw_input
+                .as_ref()
+                .is_some_and(|(id, _)| id == tool_call_id)
+            {
+                if let Some((id, raw_input)) = tool_raw_input.take() {
+                    cache
+                        .lock()
+                        .expect("tool context cache mutex poisoned")
+                        .record(id, raw_input);
+                }
             }
         }
         Event::ToolCallCompleted { tool_call_id, .. } => {
@@ -2164,22 +2209,25 @@ fn update_tool_context_cache(
     }
 }
 
-fn raw_input_for_tool_event(
-    source_update: &SessionUpdate,
-    tool_call_id: &str,
-) -> Option<serde_json::Value> {
-    match source_update {
-        SessionUpdate::ToolCall(tool_call)
-            if tool_call.tool_call_id.0.to_string() == tool_call_id =>
-        {
-            tool_call.raw_input.clone()
+/// Deduplicate `Event::ThinkingStarted` so it is emitted only on a
+/// `false -> true` transition of `thinking_active`, resetting to `false` on
+/// assistant message chunks, tool events, and `Stopped`.
+fn should_emit_thinking_event(
+    thinking_active: &std::sync::atomic::AtomicBool,
+    event: &Event,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    match event {
+        Event::ThinkingStarted => !thinking_active.swap(true, Ordering::Relaxed),
+        Event::AgentMessageChunk { .. }
+        | Event::ToolCallStarted { .. }
+        | Event::ToolCallUpdated { .. }
+        | Event::ToolCallCompleted { .. }
+        | Event::Stopped { .. } => {
+            thinking_active.store(false, Ordering::Relaxed);
+            true
         }
-        SessionUpdate::ToolCallUpdate(update)
-            if update.tool_call_id.0.to_string() == tool_call_id =>
-        {
-            update.fields.raw_input.clone()
-        }
-        _ => None,
+        _ => true,
     }
 }
 
@@ -2530,8 +2578,23 @@ impl AcpClient {
             // runner's whole process group and clear its stale entry/socket
             // before binding the replacement. No-op when there is no live
             // prior runner. See #1689.
-            crate::process::worker_registry::terminate(&session_id.0);
-            spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)?;
+            // Both `terminate` and `spawn_runner_detached` perform sync disk
+            // I/O + PATH/version probing; run them off the async executor.
+            let config_for_spawn = config.clone();
+            let socket_for_spawn = socket_path.clone();
+            let session_for_spawn = session_id.0.clone();
+            let sandbox_for_spawn = runner_sandbox.cloned();
+            tokio::task::spawn_blocking(move || {
+                crate::process::worker_registry::terminate(&session_for_spawn);
+                spawn_runner_detached(
+                    &config_for_spawn,
+                    &socket_for_spawn,
+                    session_for_spawn,
+                    sandbox_for_spawn.as_ref(),
+                )
+            })
+            .await
+            .map_err(|e| AcpError::Spawn(format!("runner spawn task panicked: {e}")))??;
             return Self::connect_via_socket(
                 socket_path,
                 config.cwd,
@@ -2554,7 +2617,7 @@ impl AcpClient {
             .await;
         }
 
-        let child = spawn_subprocess(&config)?;
+        let child = spawn_subprocess(&config).await?;
         let child = Arc::new(Mutex::new(child));
         Self::start_with_stdio(
             config.cwd,
@@ -3420,6 +3483,27 @@ fn path_copy_below_floor(command: &str, path: &std::path::Path) -> bool {
     crate::acp::version_probe::whitespace_token_below_floor(&raw, min)
 }
 
+/// Cache key for `probe_version_bounded`: path plus `(mtime, size)` so
+/// upgrading an adapter binary on disk invalidates the cache immediately even
+/// within the 30s TTL.
+#[cfg(feature = "serve")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VersionProbeCacheKey {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+}
+
+#[cfg(feature = "serve")]
+fn version_probe_cache(
+) -> &'static std::sync::Mutex<HashMap<VersionProbeCacheKey, (std::time::Instant, Option<String>)>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<VersionProbeCacheKey, (std::time::Instant, Option<String>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 /// Run `<path> --version` with a deadline and return its stdout.
 ///
 /// This runs on the synchronous spawn path, so it cannot reuse
@@ -3427,47 +3511,77 @@ fn path_copy_below_floor(command: &str, path: &std::path::Path) -> bool {
 /// bound matters: an adapter that waits on stdin or a network login would
 /// otherwise block session spawn forever. It mirrors `version_probe`'s 2s
 /// budget; any failure or timeout yields `None` so the caller keeps the
-/// user's own copy.
+/// user's own copy. Results are cached by `(path, mtime, size)` for 30s.
 #[cfg(feature = "serve")]
 fn probe_version_bounded(path: &std::path::Path) -> Option<String> {
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
     const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+    const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-    let mut child = std::process::Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
+    let cache_key = std::fs::metadata(path)
+        .ok()
+        .map(|meta| VersionProbeCacheKey {
+            path: path.to_path_buf(),
+            modified: meta.modified().ok(),
+            size: meta.len(),
+        });
+    if let Some(ref key) = cache_key {
+        if let Ok(cache) = version_probe_cache().lock() {
+            if let Some((cached_at, cached)) = cache.get(key) {
+                if cached_at.elapsed() < CACHE_TTL {
+                    return cached.clone();
                 }
-                let out = child.wait_with_output().ok()?;
-                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
             }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    // Reap it so the probe never leaves a zombie behind.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    warn!(
-                        target: "acp.adapters",
-                        path = %path.display(),
-                        "version probe timed out; keeping the PATH copy"
-                    );
-                    return None;
-                }
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            Err(_) => return None,
         }
     }
+
+    let result = (|| {
+        let mut child = std::process::Command::new(path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let out = child.wait_with_output().ok()?;
+                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        // Reap it so the probe never leaves a zombie behind.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        warn!(
+                            target: "acp.adapters",
+                            path = %path.display(),
+                            "version probe timed out; keeping the PATH copy"
+                        );
+                        return None;
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(_) => return None,
+            }
+        }
+    })();
+
+    if let Some(key) = cache_key {
+        if let Ok(mut cache) = version_probe_cache().lock() {
+            if cache.len() >= 64 {
+                cache.retain(|_, (cached_at, _)| cached_at.elapsed() < CACHE_TTL);
+            }
+            cache.insert(key, (std::time::Instant::now(), result.clone()));
+        }
+    }
+    result
 }
 
 #[cfg(not(feature = "serve"))]
@@ -3763,17 +3877,39 @@ fn spawn_runner_detached(
         "spawning detached structured view runner"
     );
 
-    cmd.spawn().map_err(|e| {
-        warn!(
-            target: "acp.protocol.spawn",
-            session = %session_id,
-            "runner spawn failed: {e}"
-        );
-        AcpError::Spawn(format!("spawn runner: {e}"))
-    })?;
-    // Drop the std::process::Child here. std::process::Command doesn't
-    // wait on drop, so the runner stays alive. setsid + nohup-equivalent
-    // make this an actual detach.
+    // Spawn via `tokio::process::Command` with `kill_on_drop(false)` (preserving
+    // `pre_exec(setsid)` detach semantics so live runners survive daemon exit)
+    // and attach a lightweight reaper task (`child.wait().await`) so exited
+    // runners never linger as `<defunct>` zombies while the daemon stays up.
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mut tokio_cmd = tokio::process::Command::from(cmd);
+        tokio_cmd.kill_on_drop(false);
+        let mut child = tokio_cmd.spawn().map_err(|e| {
+            warn!(
+                target: "acp.protocol.spawn",
+                session = %session_id,
+                "runner spawn failed: {e}"
+            );
+            AcpError::Spawn(format!("spawn runner: {e}"))
+        })?;
+        handle.spawn(async move {
+            let _ = child.wait().await;
+        });
+    } else {
+        let mut child = cmd.spawn().map_err(|e| {
+            warn!(
+                target: "acp.protocol.spawn",
+                session = %session_id,
+                "runner spawn failed: {e}"
+            );
+            AcpError::Spawn(format!("spawn runner: {e}"))
+        })?;
+        let _ = std::thread::Builder::new()
+            .name("acp-runner-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
     Ok(())
 }
 
@@ -4419,13 +4555,19 @@ fn prompt_outcome_to_response(
     }
 }
 
-fn spawn_subprocess(config: &SpawnConfig) -> Result<tokio::process::Child, AcpError> {
-    // Resolve bare command names against PATH + known node-manager dirs.
+async fn spawn_subprocess(config: &SpawnConfig) -> Result<tokio::process::Child, AcpError> {
+    // Resolve bare command names against PATH + known node-manager dirs off
+    // the async executor (may stat dirs and run bounded `--version` probes).
     // `aoe serve` captures PATH at daemon-launch time and freezes it for
     // its lifetime; without this, a `nvm use` after launch leaves the
     // adapter installed but unreachable. See #1048.
-    let app_dir = crate::session::get_app_dir().ok();
-    let resolved = resolve_agent_command(&config.spec.command, app_dir.as_deref());
+    let command_for_resolve = config.spec.command.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let app_dir = crate::session::get_app_dir().ok();
+        resolve_agent_command(&command_for_resolve, app_dir.as_deref())
+    })
+    .await
+    .map_err(|e| AcpError::Spawn(format!("resolve agent command task panicked: {e}")))?;
     let (spawn_command, extra_path_dirs): (String, Vec<std::path::PathBuf>) = match &resolved {
         Some(r) => (
             r.path.to_string_lossy().into_owned(),
@@ -4439,7 +4581,8 @@ fn spawn_subprocess(config: &SpawnConfig) -> Result<tokio::process::Child, AcpEr
         .current_dir(&config.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     // Env: clear, then forward shared infrastructure plus the selected
     // adapter's provider allowlist. AOE_TOKEN must NEVER reach the agent. The
@@ -6629,6 +6772,13 @@ async fn run_connection_task<W, R>(
     // new turn that legitimately reuses the prior turn's trailing text under a
     // fresh message_id would be misclassified as a restatement. See #2281.
     let agent_msg_dedup_for_block = agent_msg_dedup.clone();
+    // Deduplicate `AgentThoughtChunk` -> `Event::ThinkingStarted` so the
+    // event is emitted only on a `false -> true` transition while keeping
+    // `LifecycleSignal::Progress` firing on every thought chunk. Reset on
+    // `AgentMessageChunk`, tool events, `Stopped`, and new `Prompt`.
+    let thinking_active = Arc::new(AtomicBool::new(false));
+    let thinking_active_for_notif = thinking_active.clone();
+    let thinking_active_for_block = thinking_active.clone();
     let control_on_close = control_client.clone();
 
     let result = Client
@@ -6672,6 +6822,7 @@ async fn run_connection_task<W, R>(
                 let adopted_turn_active = adopted_turn_active_for_notif.clone();
                 let prompt_in_flight = prompt_in_flight_for_notif.clone();
                 let tool_context_cache = tool_context_cache_for_notif.clone();
+                let thinking_active = thinking_active_for_notif.clone();
                 async move {
                     last_event_at
                         .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
@@ -6872,7 +7023,7 @@ async fn run_connection_task<W, R>(
                             }
                         }
                     }
-                    let update_for_tool_context = notification.update.clone();
+                    let mut tool_raw_input = extract_tool_raw_input(&notification.update);
                     let mapped_events = map_update_to_events(notification.update, profile);
                     // Deliver lifecycle signals BEFORE publishing the
                     // user-visible event vector. The watchdog uses
@@ -6941,10 +7092,13 @@ async fn run_connection_task<W, R>(
                             );
                             continue;
                         }
+                        if !should_emit_thinking_event(&thinking_active, &event) {
+                            continue;
+                        }
                         update_tool_context_cache(
                             &tool_context_cache,
                             &event,
-                            &update_for_tool_context,
+                            &mut tool_raw_input,
                         );
                         if event_tx.send(event).await.is_err() {
                             break;
@@ -7757,6 +7911,7 @@ async fn run_connection_task<W, R>(
                 let first_event_after_attach = first_event_after_attach.clone();
                 let prompt_sent_since_attach = prompt_sent_since_attach.clone();
                 let terminal_claim = terminal_claim.clone();
+                let thinking_active_for_watchdog = thinking_active_for_block.clone();
                 let session_label_for_watchdog = session_label.clone();
                 let grace = resume_idle_grace();
                 tokio::spawn(async move {
@@ -7808,6 +7963,7 @@ async fn run_connection_task<W, R>(
                                 idle_ms = now - last,
                                 "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn"
                             );
+                            thinking_active_for_watchdog.store(false, Ordering::Relaxed);
                             let _ = event_tx_for_watchdog
                                 .send(Event::Stopped {
                                     reason: "reattach_idle".into(),
@@ -7838,6 +7994,11 @@ async fn run_connection_task<W, R>(
             // receiver, and sending into the bounded channel it is the
             // sole consumer of deadlocks once that channel fills.
             let mut pending_prompts: VecDeque<Vec<ContentBlock>> = VecDeque::new();
+            // Cache `silent_orphan_grace` per connection (refreshed off-thread
+            // every 30s) so prompts avoid a synchronous TOML/Lua disk read on
+            // every turn.
+            let mut cached_silent_orphan_grace: Option<(std::time::Instant, std::time::Duration)> =
+                None;
             loop {
                 // Drain the fallback queue ahead of the channel so a
                 // message the user sent first cannot be overtaken by one
@@ -7910,6 +8071,7 @@ async fn run_connection_task<W, R>(
                                     reason,
                                     "between-prompt idle watchdog: synthesizing Stopped for completed turn"
                                 );
+                                thinking_active_for_block.store(false, Ordering::Relaxed);
                                 let _ = event_tx_for_block
                                     .send(Event::Stopped {
                                         reason: reason.into(),
@@ -7923,6 +8085,10 @@ async fn run_connection_task<W, R>(
                 };
                 match cmd {
                     Some(ClientCmd::Prompt(blocks)) => {
+                        // Reset the thinking-chunk dedupe latch at every new
+                        // prompt boundary so the first thought chunk of the
+                        // new turn emits `Event::ThinkingStarted`.
+                        thinking_active_for_block.store(false, Ordering::Relaxed);
                         // Scope the agent-message deduper to one turn: a new
                         // prompt starts a fresh assistant block, so forget any
                         // block left open by the prior turn. See #2281.
@@ -8016,7 +8182,22 @@ async fn run_connection_task<W, R>(
                         let mut prompt_orphaned = false;
 
                         let silent_orphan_grace_default =
-                            silent_orphan_grace(source_profile.as_deref());
+                            if let Some(env_grace) = silent_orphan_grace_env() {
+                                env_grace
+                            } else if let Some((_, grace)) = cached_silent_orphan_grace
+                                .filter(|(at, _)| at.elapsed() < SILENT_ORPHAN_CONFIG_CACHE_TTL)
+                            {
+                                grace
+                            } else {
+                                let profile_for_cfg = source_profile.clone();
+                                let loaded = tokio::task::spawn_blocking(move || {
+                                    silent_orphan_grace_from_config(profile_for_cfg.as_deref())
+                                })
+                                .await
+                                .unwrap_or(SILENT_ORPHAN_GRACE_DEFAULT);
+                                cached_silent_orphan_grace = Some((std::time::Instant::now(), loaded));
+                                loaded
+                            };
                         let silent_orphan_grace_fast = silent_orphan_fast_grace();
                         let silent_orphan_enabled =
                             silent_orphan_grace_default > std::time::Duration::ZERO;
@@ -8769,10 +8950,14 @@ async fn run_connection_task<W, R>(
                             && !watchdog.saw_progress()
                             && watchdog.off_protocol_work_seen().is_none()
                         {
-                            if let Some(message) = recover_opencode_prompt_error(
-                                &acp_session_id.0,
-                                prompt_started_at_ms,
-                            ) {
+                            let sid = acp_session_id.0.to_string();
+                            let recovered = tokio::task::spawn_blocking(move || {
+                                recover_opencode_prompt_error(&sid, prompt_started_at_ms)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(message) = recovered {
                                 let _ = event_tx_for_block
                                     .send(Event::PromptRuntimeError { message })
                                     .await;
@@ -8787,6 +8972,7 @@ async fn run_connection_task<W, R>(
                             prompt_cancelled,
                             finished_after_orphan_cancel,
                         );
+                        thinking_active_for_block.store(false, Ordering::Relaxed);
                         let _ = event_tx_for_block
                             .send(Event::Stopped {
                                 reason: reason.into(),
@@ -8856,6 +9042,7 @@ async fn run_connection_task<W, R>(
                         terminal_claim.claim();
                         adopted_turn_active.store(false, Ordering::Relaxed);
                         between_prompt_active.store(false, Ordering::Relaxed);
+                        thinking_active_for_block.store(false, Ordering::Relaxed);
                         let _ = event_tx_for_block
                             .send(Event::Stopped {
                                 reason: "cancelled".into(),
@@ -9114,6 +9301,7 @@ async fn run_connection_task<W, R>(
                                         }
                                     }
                                 }
+                                thinking_active_for_block.store(false, Ordering::Relaxed);
                                 let _ = event_tx_for_block
                                     .send(Event::Stopped {
                                         reason: "session_reset".into(),
@@ -9143,6 +9331,7 @@ async fn run_connection_task<W, R>(
                                         message: message.clone(),
                                     })
                                     .await;
+                                thinking_active_for_block.store(false, Ordering::Relaxed);
                                 let _ = event_tx_for_block
                                     .send(Event::Stopped {
                                         reason: "session_reset_failed".into(),
@@ -9163,6 +9352,7 @@ async fn run_connection_task<W, R>(
                                         message: message.clone(),
                                     })
                                     .await;
+                                thinking_active_for_block.store(false, Ordering::Relaxed);
                                 let _ = event_tx_for_block
                                     .send(Event::Stopped {
                                         reason: "session_reset_failed".into(),
@@ -9185,6 +9375,7 @@ async fn run_connection_task<W, R>(
                                         message: message.clone(),
                                     })
                                     .await;
+                                thinking_active_for_block.store(false, Ordering::Relaxed);
                                 let _ = event_tx_for_block
                                     .send(Event::Stopped {
                                         reason: "session_reset_failed".into(),
@@ -9503,28 +9694,52 @@ async fn handle_create_terminal(
         "ACP request handler entered"
     );
     let cwd = request.cwd.clone().unwrap_or_else(|| res.cwd.clone());
-    // Sandbox the cwd: must be inside session roots.
-    if let Err(e) = res.fs_policy.resolve_inside(&cwd) {
-        let r = responder.respond_with_error(agent_client_protocol::util::internal_error(format!(
-            "terminal cwd outside session roots: {e}"
-        )));
-        trace!(
-            target: "acp.protocol.tool_dispatch",
-            handler = "create_terminal",
-            enter_ns,
-            elapsed_ns = enter_timestamp_ns() - enter_ns,
-            outcome = "cwd_outside_roots",
-            "ACP request handler exited"
-        );
-        return r;
-    }
-    let terminal_sandbox = res
-        .sandbox
-        .as_ref()
-        .map(|s| super::terminal_handler::TerminalSandbox {
+    // Offload synchronous filesystem canonicalization (`resolve_inside`) and
+    // sandbox config/env resolution (`current_env_entries`) to the blocking
+    // pool so `terminal/create` never stalls the async executor.
+    let fs_policy = Arc::clone(&res.fs_policy);
+    let cwd_for_check = cwd.clone();
+    let sandbox_for_env = res.sandbox.clone();
+    let preflight = tokio::task::spawn_blocking(move || {
+        fs_policy.resolve_inside(&cwd_for_check)?;
+        let terminal_sandbox = sandbox_for_env.map(|s| super::terminal_handler::TerminalSandbox {
             container_name: s.container_name.clone(),
             env_entries: s.current_env_entries(),
         });
+        Ok::<_, fs_handler::FsError>(terminal_sandbox)
+    })
+    .await;
+    let terminal_sandbox = match preflight {
+        Ok(Ok(ts)) => ts,
+        Ok(Err(e)) => {
+            let r = responder.respond_with_error(agent_client_protocol::util::internal_error(
+                format!("terminal cwd outside session roots: {e}"),
+            ));
+            trace!(
+                target: "acp.protocol.tool_dispatch",
+                handler = "create_terminal",
+                enter_ns,
+                elapsed_ns = enter_timestamp_ns() - enter_ns,
+                outcome = "cwd_outside_roots",
+                "ACP request handler exited"
+            );
+            return r;
+        }
+        Err(e) => {
+            let r = responder.respond_with_error(agent_client_protocol::util::internal_error(
+                format!("terminal preflight task failed: {e}"),
+            ));
+            trace!(
+                target: "acp.protocol.tool_dispatch",
+                handler = "create_terminal",
+                enter_ns,
+                elapsed_ns = enter_timestamp_ns() - enter_ns,
+                outcome = "preflight_panicked",
+                "ACP request handler exited"
+            );
+            return r;
+        }
+    };
     let result = match res
         .terminals
         .create_and_run(
@@ -13504,6 +13719,118 @@ done
 
         let out = probe_version_bounded(&script).expect("should capture stdout");
         assert_eq!(out.trim(), "0.61.0");
+    }
+
+    #[cfg(all(unix, feature = "serve"))]
+    #[test]
+    fn probe_version_bounded_caches_and_invalidates_on_file_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let counter = dir.path().join("runs");
+        let script = dir.path().join("cached-probe");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho x >> {}\necho 0.61.0\n", counter.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(probe_version_bounded(&script).unwrap().trim(), "0.61.0");
+        assert_eq!(probe_version_bounded(&script).unwrap().trim(), "0.61.0");
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().lines().count(),
+            1,
+            "second probe within TTL should hit cache"
+        );
+
+        // Changing size invalidates the (path, mtime, size) cache key immediately.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> {}\necho 0.62.0-upgraded\n",
+                counter.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            probe_version_bounded(&script).unwrap().trim(),
+            "0.62.0-upgraded"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().lines().count(),
+            2,
+            "file change must invalidate version probe cache"
+        );
+    }
+
+    #[test]
+    fn should_emit_thinking_event_dedupes_and_resets() {
+        let active = std::sync::atomic::AtomicBool::new(false);
+        assert!(should_emit_thinking_event(&active, &Event::ThinkingStarted));
+        assert!(!should_emit_thinking_event(
+            &active,
+            &Event::ThinkingStarted
+        ));
+        assert!(!should_emit_thinking_event(
+            &active,
+            &Event::ThinkingStarted
+        ));
+
+        // AgentMessageChunk resets the latch.
+        assert!(should_emit_thinking_event(
+            &active,
+            &Event::AgentMessageChunk { text: "hi".into() }
+        ));
+        assert!(should_emit_thinking_event(&active, &Event::ThinkingStarted));
+        assert!(!should_emit_thinking_event(
+            &active,
+            &Event::ThinkingStarted
+        ));
+
+        // Tool event resets the latch.
+        assert!(should_emit_thinking_event(
+            &active,
+            &Event::ToolCallCompleted {
+                tool_call_id: "t-1".into(),
+                is_error: false,
+                content: String::new(),
+                output: Vec::new(),
+                completed_at: chrono::Utc::now(),
+                async_subagent: false,
+            }
+        ));
+        assert!(should_emit_thinking_event(&active, &Event::ThinkingStarted));
+
+        // Stopped resets the latch.
+        assert!(should_emit_thinking_event(
+            &active,
+            &Event::Stopped {
+                reason: "prompt_complete".into(),
+            }
+        ));
+        assert!(should_emit_thinking_event(&active, &Event::ThinkingStarted));
+    }
+
+    #[test]
+    fn extract_tool_raw_input_skips_non_tools_and_nulls() {
+        use agent_client_protocol::schema::v1::{
+            ContentChunk, ToolCall as AcpToolCall, ToolCallId,
+        };
+        let msg = SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from("hello")));
+        assert!(extract_tool_raw_input(&msg).is_none());
+
+        let null_tc = SessionUpdate::ToolCall(
+            AcpToolCall::new(ToolCallId::new("t-null"), "Read").raw_input(serde_json::Value::Null),
+        );
+        assert!(extract_tool_raw_input(&null_tc).is_none());
+
+        let real_tc = SessionUpdate::ToolCall(
+            AcpToolCall::new(ToolCallId::new("t-real"), "Bash")
+                .raw_input(serde_json::json!({"command": "ls"})),
+        );
+        let (id, val) = extract_tool_raw_input(&real_tc).expect("non-null raw_input extracted");
+        assert_eq!(id, "t-real");
+        assert_eq!(val["command"], "ls");
     }
 
     /// Without an app dir (a `get_app_dir` failure) resolution must still

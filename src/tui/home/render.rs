@@ -4973,7 +4973,8 @@ impl HomeView {
             block = block.title(title_line);
 
             #[cfg(feature = "serve")]
-            let structured_mounted = self.structured_preview.is_some();
+            let structured_mounted =
+                matches!(self.view_mode, ViewMode::Structured) && self.structured_preview.is_some();
             #[cfg(not(feature = "serve"))]
             let structured_mounted = false;
             let scroll_indicator = if !self.show_preview_info && !structured_mounted {
@@ -5591,35 +5592,22 @@ impl HomeView {
         let project_path = inst.project_path.as_str();
 
         #[cfg(feature = "serve")]
-        let structured_lines = self
-            .structured_preview
-            .as_ref()
-            .filter(|v| v.session_id() == session_id)
-            .map(|v| v.selection_text(view.pane.width));
+        let structured_meta = matches!(self.view_mode, ViewMode::Structured)
+            .then(|| {
+                self.structured_preview
+                    .as_ref()
+                    .filter(|v| v.session_id() == session_id)
+                    .map(|v| v.wrapped_cache_meta(view.pane.width))
+            })
+            .flatten();
         #[cfg(not(feature = "serve"))]
-        let structured_lines: Option<ratatui::text::Text<'static>> = None;
+        let structured_meta: Option<(u64, usize)> = None;
 
         let (cache_generation, parsed_ptr, parsed_len, max_rows, structured_hash) =
-            if let Some(text) = structured_lines.as_ref() {
-                use std::hash::{Hash, Hasher};
-                let max_rows = (view.pane.height as usize)
-                    .min(text.lines.len().saturating_sub(view.first_line));
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                for rel_row in 0..max_rows {
-                    if let Some(line) = text.lines.get(view.first_line + rel_row) {
-                        rel_row.hash(&mut hasher);
-                        for s in &line.spans {
-                            s.content.as_ref().hash(&mut hasher);
-                        }
-                    }
-                }
-                (
-                    0u64,
-                    0usize,
-                    text.lines.len(),
-                    max_rows,
-                    Some(hasher.finish()),
-                )
+            if let Some((gen, total_lines)) = structured_meta {
+                let max_rows =
+                    (view.pane.height as usize).min(total_lines.saturating_sub(view.first_line));
+                (gen, 0usize, total_lines, max_rows, Some(gen))
             } else {
                 let cache = self.active_preview_cache();
                 let Some(text) = cache.parsed_text.as_ref() else {
@@ -5668,28 +5656,45 @@ impl HomeView {
             let mut computed = std::mem::take(&mut self.media_link_cache.spans);
             computed.clear();
             let mut plain = String::new();
-            let lines_ref = match structured_lines.as_ref() {
-                Some(text) => Some(text),
-                None => self.active_preview_cache().parsed_text.as_ref(),
+            let mut scan_line = |rel_row: usize, line: &ratatui::text::Line<'_>| {
+                if !line.spans.iter().any(|s| s.content.contains('.')) {
+                    return;
+                }
+                plain.clear();
+                for s in &line.spans {
+                    plain.push_str(s.content.as_ref());
+                }
+                for (start_col, end_col) in
+                    crate::tui::media_preview::extract_media_token_col_spans(&plain, root)
+                {
+                    computed.push((rel_row, start_col, end_col));
+                }
             };
-            if let Some(lines) = lines_ref {
+            #[cfg(feature = "serve")]
+            if structured_meta.is_some() {
+                if let Some(sv) = self.structured_preview.as_ref() {
+                    sv.for_each_wrapped_line(
+                        view.pane.width,
+                        view.first_line,
+                        view.first_line.saturating_add(max_rows),
+                        |abs_idx, line| scan_line(abs_idx - view.first_line, line),
+                    );
+                }
+            } else if let Some(lines) = self.active_preview_cache().parsed_text.as_ref() {
                 for rel_row in 0..max_rows {
-                    let line_idx = view.first_line + rel_row;
-                    let Some(line) = lines.lines.get(line_idx) else {
+                    let Some(line) = lines.lines.get(view.first_line + rel_row) else {
                         break;
                     };
-                    if !line.spans.iter().any(|s| s.content.contains('.')) {
-                        continue;
-                    }
-                    plain.clear();
-                    for s in &line.spans {
-                        plain.push_str(s.content.as_ref());
-                    }
-                    for (start_col, end_col) in
-                        crate::tui::media_preview::extract_media_token_col_spans(&plain, root)
-                    {
-                        computed.push((rel_row, start_col, end_col));
-                    }
+                    scan_line(rel_row, line);
+                }
+            }
+            #[cfg(not(feature = "serve"))]
+            if let Some(lines) = self.active_preview_cache().parsed_text.as_ref() {
+                for rel_row in 0..max_rows {
+                    let Some(line) = lines.lines.get(view.first_line + rel_row) else {
+                        break;
+                    };
+                    scan_line(rel_row, line);
                 }
             }
             self.media_link_cache.key = Some(cache_key);

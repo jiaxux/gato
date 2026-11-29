@@ -116,9 +116,9 @@ pub async fn queue_enqueue(
         }
     }
 
-    // Decode + validate + capability-gate the attachments exactly as the live
-    // prompt path does (size / MIME / count caps, image magic-byte sniff).
-    let blobs = match validate_attachments(&state, &id, &req.attachments) {
+    // Decode + validate + capability-gate the attachments off-thread exactly as
+    // the live prompt path does (size / MIME / count caps, image magic-byte sniff).
+    let blobs = match validate_attachments(&state, &id, req.attachments).await {
         Ok(b) => b,
         Err((status, msg)) => return (status, msg).into_response(),
     };
@@ -130,7 +130,7 @@ pub async fn queue_enqueue(
         &id,
         &req.id,
         req.text,
-        &blobs,
+        blobs,
         req.origin_device,
         created_at,
     )
@@ -154,37 +154,12 @@ pub(super) async fn buffer_and_enqueue(
     id: &str,
     prompt_id: &str,
     text: String,
-    blobs: &[crate::acp::event_store::AttachmentBlob],
+    blobs: Vec<crate::acp::event_store::AttachmentBlob>,
     origin_device: Option<String>,
     created_at: String,
 ) -> Result<crate::acp::state::QueuedPromptEntry, (StatusCode, String)> {
-    // Per-session buffer cap: reject rather than let an undrained queue grow
-    // without bound. Re-enqueuing the same id replaces its blobs, so subtract
-    // what this prompt already holds before checking headroom.
-    if !blobs.is_empty() {
-        let incoming: u64 = blobs.iter().map(|b| b.data.len() as u64).sum();
-        let existing_for_prompt: u64 = state
-            .acp_event_store
-            .load_pending_attachments_for_ref(id, prompt_id)
-            .iter()
-            .map(|b| b.data.len() as u64)
-            .sum();
-        let session_total = state.acp_event_store.pending_attachment_bytes(id);
-        let projected = session_total.saturating_sub(existing_for_prompt) + incoming;
-        if projected > MAX_QUEUED_ATTACHMENT_BYTES_PER_SESSION {
-            return Err((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "queued attachments exceed the {} MiB per-session limit",
-                    MAX_QUEUED_ATTACHMENT_BYTES_PER_SESSION / (1024 * 1024)
-                ),
-            ));
-        }
-    }
-
-    // Buffer the bytes keyed by the prompt id, then hand the metadata-only refs
-    // to the store. Re-enqueue is idempotent: clear any prior blobs for this id
-    // first so a re-post with a different attachment set replaces cleanly.
+    // Build metadata-only refs before moving the blob bytes into the blocking
+    // SQLite write task (avoids cloning up to 20 MiB of attachment bytes).
     let refs: Vec<PromptAttachmentRef> = blobs
         .iter()
         .map(|b| PromptAttachmentRef {
@@ -195,18 +170,59 @@ pub(super) async fn buffer_and_enqueue(
             size: b.data.len() as u64,
         })
         .collect();
-    // Unconditional, not gated on whether this request carried attachments:
-    // `enqueue_prompt` replaces the row's refs with whatever came in, so a
-    // re-enqueue that drops the attachments would otherwise orphan the prior
-    // blobs, holding bytes against the per-session cap that nothing can ever
-    // deliver or reclaim before the 24h sweep.
-    state
-        .acp_event_store
-        .delete_pending_attachments_for_ref(id, prompt_id);
-    for blob in blobs {
-        state
-            .acp_event_store
-            .record_pending_attachment(id, prompt_id, blob);
+
+    // Offload the per-session byte-cap check, prior-blob replacement, and
+    // BLOB inserts onto the blocking pool in one task so multi-megabyte SQLite
+    // I/O never stalls Tokio worker threads.
+    let store = Arc::clone(&state.acp_event_store);
+    let sid = id.to_string();
+    let pid = prompt_id.to_string();
+    let buffer_res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
+        if !blobs.is_empty() {
+            let incoming: u64 = blobs.iter().map(|b| b.data.len() as u64).sum();
+            let existing_for_prompt: u64 = store
+                .load_pending_attachments_for_ref(&sid, &pid)
+                .iter()
+                .map(|b| b.data.len() as u64)
+                .sum();
+            let session_total = store.pending_attachment_bytes(&sid);
+            let projected = session_total.saturating_sub(existing_for_prompt) + incoming;
+            if projected > MAX_QUEUED_ATTACHMENT_BYTES_PER_SESSION {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "queued attachments exceed the {} MiB per-session limit",
+                        MAX_QUEUED_ATTACHMENT_BYTES_PER_SESSION / (1024 * 1024)
+                    ),
+                ));
+            }
+        }
+        // Unconditional, not gated on whether this request carried attachments:
+        // `enqueue_prompt` replaces the row's refs with whatever came in, so a
+        // re-enqueue that drops the attachments would otherwise orphan the prior
+        // blobs, holding bytes against the per-session cap that nothing can ever
+        // deliver or reclaim before the 24h sweep.
+        store.delete_pending_attachments_for_ref(&sid, &pid);
+        for blob in &blobs {
+            store.record_pending_attachment(&sid, &pid, blob);
+        }
+        Ok(())
+    })
+    .await;
+    match buffer_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err),
+        Err(e) => {
+            tracing::error!(
+                target: "http.api.acp",
+                session = %id,
+                "pending-attachment buffer task failed: {e}"
+            );
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to buffer queued attachments".to_string(),
+            ));
+        }
     }
 
     match state
@@ -225,9 +241,13 @@ pub(super) async fn buffer_and_enqueue(
         None => {
             // Session vanished between the existence check and the enqueue;
             // drop any blobs we just buffered so they don't leak.
-            state
-                .acp_event_store
-                .delete_pending_attachments_for_ref(id, prompt_id);
+            let store = Arc::clone(&state.acp_event_store);
+            let sid = id.to_string();
+            let pid = prompt_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                store.delete_pending_attachments_for_ref(&sid, &pid);
+            })
+            .await;
             Err((StatusCode::NOT_FOUND, "session not found".to_string()))
         }
     }
@@ -311,4 +331,86 @@ pub async fn queue_clear(
     }
     state.session_service.clear_queued_prompts(&id).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::event_store::AttachmentBlob;
+    use crate::acp::state::PromptAttachmentKind;
+    use crate::server::test_support::build_test_app_state;
+    use crate::session::Instance;
+
+    fn sample_blob(id: &str, bytes: &[u8]) -> AttachmentBlob {
+        AttachmentBlob {
+            id: id.to_string(),
+            kind: PromptAttachmentKind::Image,
+            mime_type: "image/png".to_string(),
+            name: Some("pic.png".to_string()),
+            data: bytes.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn buffer_and_enqueue_stores_blobs_and_replaces_on_reenqueue() {
+        let mut inst = Instance::new("q-test", "/tmp/aoe-queue-test");
+        inst.id = "sess-q1".to_string();
+        let state = build_test_app_state(vec![inst]);
+
+        let entry = buffer_and_enqueue(
+            &state,
+            "sess-q1",
+            "p-1",
+            "hello".to_string(),
+            vec![sample_blob("a1", b"png-bytes")],
+            None,
+            "2026-01-01T00:00:00Z".to_string(),
+        )
+        .await
+        .expect("enqueue succeeds");
+        assert_eq!(entry.attachments.len(), 1);
+        assert_eq!(entry.attachments[0].size, 9);
+        assert_eq!(state.acp_event_store.pending_attachment_bytes("sess-q1"), 9);
+
+        // Re-enqueuing the same prompt id without attachments must drop the
+        // prior pending blobs rather than leaking bytes against the cap.
+        let entry2 = buffer_and_enqueue(
+            &state,
+            "sess-q1",
+            "p-1",
+            "hello without image".to_string(),
+            Vec::new(),
+            None,
+            "2026-01-01T00:00:01Z".to_string(),
+        )
+        .await
+        .expect("re-enqueue succeeds");
+        assert!(entry2.attachments.is_empty());
+        assert_eq!(state.acp_event_store.pending_attachment_bytes("sess-q1"), 0);
+    }
+
+    #[tokio::test]
+    async fn buffer_and_enqueue_rolls_back_blobs_when_session_missing() {
+        let state = build_test_app_state(Vec::new());
+
+        let err = buffer_and_enqueue(
+            &state,
+            "missing-sess",
+            "p-1",
+            "hello".to_string(),
+            vec![sample_blob("a1", b"some-bytes")],
+            None,
+            "2026-01-01T00:00:00Z".to_string(),
+        )
+        .await
+        .expect_err("missing session returns 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            state
+                .acp_event_store
+                .pending_attachment_bytes("missing-sess"),
+            0,
+            "buffered blobs must be cleaned up on rollback"
+        );
+    }
 }

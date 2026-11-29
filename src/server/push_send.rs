@@ -92,6 +92,19 @@ pub fn build_client() -> Result<reqwest::Client> {
         .context("build reqwest client for push")
 }
 
+/// Shared, lazily-initialized `reqwest::Client` for Web Push delivery so
+/// notification fan-out reuses TLS roots and HTTP connection pools instead of
+/// rebuilding a client on every push. Fallible construction runs before
+/// populating the `OnceLock` so a transient init failure is not cached forever.
+pub fn shared_client() -> Result<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = build_client()?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
 /// Construct the VAPID `Authorization: vapid t=<jwt>, k=<pub_b64url>`
 /// header value for a given endpoint's origin (aud).
 pub fn vapid_auth_header(state: &PushState, endpoint: &str) -> Result<String> {

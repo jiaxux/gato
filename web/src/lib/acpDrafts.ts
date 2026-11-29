@@ -3,7 +3,7 @@
 // shape and exposes a tiny pub/sub so non-composer UI (e.g. the sidebar
 // "unsent draft" dot) can react to writes from any tab.
 
-import { useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 import type { PromptAttachmentInput } from "./acpTypes";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
@@ -203,27 +203,41 @@ export function hasDraft(sessionId: string): boolean {
   return hasDraftAttachments(sessionId);
 }
 
+// Single module-level cross-tab `storage` listener shared across all draft
+// subscribers so N sidebar rows do not register N separate window listeners.
+let draftStorageListenerAttached = false;
+
+function handleDraftStorageEvent(e: StorageEvent): void {
+  // e.key is null when localStorage.clear() is called from another
+  // tab; treat that as "everything changed" and unconditionally fire.
+  if (e.key === null) {
+    notify(null);
+    return;
+  }
+  const sid = sessionIdFromKey(e.key);
+  if (sid === null) return;
+  notify(sid);
+}
+
+const getServerHasDraft = () => false;
+
 // Subscribe to draft changes. `filter` scopes the listener to a specific
 // set of session ids; pass null/undefined to receive every draft change.
 // Fires for writes in the current tab (manually emitted) and for writes
-// in other tabs (storage event). Returns an unsubscribe function.
+// in other tabs (shared module-level storage event). Returns an unsubscribe
+// function.
 export function subscribeDrafts(cb: Listener, filter: ReadonlySet<string> | null = null): () => void {
+  if (!draftStorageListenerAttached && typeof window !== "undefined") {
+    window.addEventListener("storage", handleDraftStorageEvent);
+    draftStorageListenerAttached = true;
+  }
   localListeners.set(cb, filter);
-  const onStorage = (e: StorageEvent) => {
-    // e.key is null when localStorage.clear() is called from another
-    // tab; treat that as "everything changed" and unconditionally fire.
-    if (e.key === null) {
-      cb();
-      return;
-    }
-    const sid = sessionIdFromKey(e.key);
-    if (sid === null) return;
-    if (filter === null || filter.has(sid)) cb();
-  };
-  window.addEventListener("storage", onStorage);
   return () => {
     localListeners.delete(cb);
-    window.removeEventListener("storage", onStorage);
+    if (localListeners.size === 0 && draftStorageListenerAttached && typeof window !== "undefined") {
+      window.removeEventListener("storage", handleDraftStorageEvent);
+      draftStorageListenerAttached = false;
+    }
   };
 }
 
@@ -239,14 +253,11 @@ export function useHasDraftForSessions(sessionIds: readonly string[]): boolean {
     const filter = new Set(ids ? ids.split("|").filter(Boolean) : []);
     return (cb: Listener) => subscribeDrafts(cb, filter);
   }, [ids]);
-  return useSyncExternalStore(
-    subscribe,
-    () => {
-      for (const id of ids ? ids.split("|") : []) {
-        if (id && hasDraft(id)) return true;
-      }
-      return false;
-    },
-    () => false,
-  );
+  const getSnapshot = useCallback(() => {
+    for (const id of ids ? ids.split("|") : []) {
+      if (id && hasDraft(id)) return true;
+    }
+    return false;
+  }, [ids]);
+  return useSyncExternalStore(subscribe, getSnapshot, getServerHasDraft);
 }

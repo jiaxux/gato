@@ -14,6 +14,7 @@
 //! same store backs `GET /api/sessions/{id}/acp/replay`. The
 //! channel is the fast path; the store is the truth.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use axum::extract::{
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use tokio::select;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -34,8 +35,23 @@ use tracing::{debug, warn};
 /// cycle. See #1198.
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 
+/// Maximum consecutive `AgentMessageChunk` frames coalesced from already-queued
+/// broadcast entries in a single live-loop turn. Purely opportunistic
+/// (`try_recv()`): adds zero idle latency on single tokens while collapsing
+/// bursts into a single raw frame + single `transcript_delta`.
+const MAX_COALESCE_CHUNKS: usize = 32;
+
+/// Cap on total `try_recv()` probes during chunk coalescing so noisy sibling
+/// sessions on the shared broadcast channel cannot starve this socket's
+/// `select!` loop (shutdown / ping / client close).
+const MAX_COALESCE_PROBES: usize = 128;
+
 use super::{AcpBroadcastFrame, AppState};
-use crate::acp::state::{AcpSessionId, AcpState, AgentName, Event};
+use crate::acp::state::{
+    AcpSessionId, AcpState, AgentName, AvailableCommand, BackgroundAgentRecord,
+    BackgroundAgentStatus, BackgroundAgentTool, ConfigOptionCategory, ConfigOptionChoice,
+    ConfigOptionDescriptor, DiffPreview, Event, ModeInfo,
+};
 use crate::acp::transcript::TranscriptModel;
 
 /// Cadence at which the server emits an application-level Ping. The
@@ -180,6 +196,7 @@ async fn handle(
         &session_id,
         since,
         forward_frames,
+        &seed,
         &mut folds,
     )
     .await;
@@ -202,164 +219,146 @@ async fn handle(
     let mut last_pong_at = Instant::now();
 
     let mut shutting_down = false;
+    let mut pending_next = PendingNext::None;
     loop {
-        select! {
-            _ = shutdown.cancelled() => {
-                debug!(target: "acp.ws", session = %session_id, "shutdown signaled, closing");
-                shutting_down = true;
-                break;
+        let next_event = match std::mem::replace(&mut pending_next, PendingNext::None) {
+            PendingNext::Frame(frame) => {
+                if shutdown.is_cancelled() {
+                    debug!(target: "acp.ws", session = %session_id, "shutdown signaled, closing");
+                    shutting_down = true;
+                    break;
+                }
+                Ok(frame)
             }
-            client_msg = socket.recv() => {
-                match client_msg {
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Pong(_))) => {
-                        // Browser ack of our keepalive Ping. Refresh the
-                        // pong watchdog; otherwise a quiet but live
-                        // session would get reaped at PONG_IDLE_TIMEOUT.
-                        last_pong_at = Instant::now();
+            PendingNext::Lagged(skipped) => {
+                if shutdown.is_cancelled() {
+                    debug!(target: "acp.ws", session = %session_id, "shutdown signaled, closing");
+                    shutting_down = true;
+                    break;
+                }
+                Err(RecvError::Lagged(skipped))
+            }
+            PendingNext::Closed => break,
+            PendingNext::None => {
+                select! {
+                    _ = shutdown.cancelled() => {
+                        debug!(target: "acp.ws", session = %session_id, "shutdown signaled, closing");
+                        shutting_down = true;
+                        break;
+                    }
+                    client_msg = socket.recv() => {
+                        match client_msg {
+                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Ok(Message::Pong(_))) => {
+                                // Browser ack of our keepalive Ping. Refresh the
+                                // pong watchdog; otherwise a quiet but live
+                                // session would get reaped at PONG_IDLE_TIMEOUT.
+                                last_pong_at = Instant::now();
+                                continue;
+                            }
+                            // Inbound messages from the client are not used today.
+                            // Clients post approval resolutions via REST, not the
+                            // WebSocket. Ignore everything else we receive.
+                            Some(Ok(_)) => continue,
+                            Some(Err(e)) => {
+                                warn!(target: "acp.ws", "client recv error: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        if last_pong_at.elapsed() > PONG_IDLE_TIMEOUT {
+                            warn!(
+                                target: "acp.ws",
+                                session = %session_id,
+                                idle_secs = last_pong_at.elapsed().as_secs(),
+                                "agent ws idle reaper fired (no Pong from peer)"
+                            );
+                            break;
+                        }
+                        // App-level heartbeat the browser can actually see. The WS
+                        // Ping below keeps the server-side pong reaper honest, but
+                        // browser JavaScript cannot observe Ping/Pong frames, so a
+                        // quiet-but-live session gives the client no liveness signal
+                        // and it cannot tell a healthy idle socket from a half-open
+                        // (zombie) one a proxy reset without the browser noticing.
+                        // This Text frame is that signal; the client's staleness
+                        // watchdog reconnects when it stops arriving. See #2287.
+                        if socket
+                            .send(Message::Text(heartbeat_frame().into()))
+                            .await
+                            .is_err()
+                        {
+                            debug!(target: "acp.ws", session = %session_id, "ws heartbeat send failed, peer gone");
+                            break;
+                        }
+                        if socket
+                            .send(Message::Ping(Vec::new().into()))
+                            .await
+                            .is_err()
+                        {
+                            debug!(target: "acp.ws", session = %session_id, "ws Ping send failed, peer gone");
+                            break;
+                        }
                         continue;
                     }
-                    // Inbound messages from the client are not used today.
-                    // Clients post approval resolutions via REST, not the
-                    // WebSocket. Ignore everything else we receive.
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => {
-                        warn!(target: "acp.ws", "client recv error: {e}");
+                    event = rx.recv() => event,
+                }
+            }
+        };
+
+        match next_event {
+            Ok(frame) => {
+                if frame.session_id != session_id {
+                    continue;
+                }
+                // Opportunistically drain already-queued consecutive
+                // `AgentMessageChunk` frames for this session so streaming
+                // bursts collapse into one raw frame + one `transcript_delta`
+                // without adding idle latency on single tokens.
+                let (frame, chunk_count) = if frame.seq > last_applied_seq
+                    && matches!(frame.event.as_ref(), Event::AgentMessageChunk { .. })
+                {
+                    let (coalesced, count, after) =
+                        drain_coalesced_chunks(frame, &session_id, &mut rx);
+                    pending_next = after;
+                    (coalesced, count)
+                } else {
+                    (frame, 1)
+                };
+
+                if forward_frames {
+                    let payload = match serde_json::to_string(&frame) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!(target: "acp.ws", "serialise frame: {e}");
+                            continue;
+                        }
+                    };
+                    if socket.send(Message::Text(payload.into())).await.is_err() {
                         break;
                     }
                 }
-            }
-            _ = ping_interval.tick() => {
-                if last_pong_at.elapsed() > PONG_IDLE_TIMEOUT {
-                    warn!(
-                        target: "acp.ws",
-                        session = %session_id,
-                        idle_secs = last_pong_at.elapsed().as_secs(),
-                        "agent ws idle reaper fired (no Pong from peer)"
-                    );
-                    break;
-                }
-                // App-level heartbeat the browser can actually see. The WS
-                // Ping below keeps the server-side pong reaper honest, but
-                // browser JavaScript cannot observe Ping/Pong frames, so a
-                // quiet-but-live session gives the client no liveness signal
-                // and it cannot tell a healthy idle socket from a half-open
-                // (zombie) one a proxy reset without the browser noticing.
-                // This Text frame is that signal; the client's staleness
-                // watchdog reconnects when it stops arriving. See #2287.
-                if socket
-                    .send(Message::Text(heartbeat_frame().into()))
-                    .await
-                    .is_err()
-                {
-                    debug!(target: "acp.ws", session = %session_id, "ws heartbeat send failed, peer gone");
-                    break;
-                }
-                if socket
-                    .send(Message::Ping(Vec::new().into()))
-                    .await
-                    .is_err()
-                {
-                    debug!(target: "acp.ws", session = %session_id, "ws Ping send failed, peer gone");
-                    break;
-                }
-            }
-            event = rx.recv() => {
-                match event {
-                    Ok(frame) => {
-                        if frame.session_id != session_id {
-                            continue;
-                        }
-                        if forward_frames {
-                            let payload = match serde_json::to_string(&frame) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    warn!(target: "acp.ws", "serialise frame: {e}");
-                                    continue;
-                                }
-                            };
-                            if socket.send(Message::Text(payload.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        // Reduce this event into the connection's control state
-                        // and push the updated snapshot. Reduction errors
-                        // (e.g. a resolve for an approval pruned from history)
-                        // are lenient no-ops, matching the client reducers.
-                        // The drain deliberately overlaps this channel, so skip
-                        // anything already folded: `AcpState::apply_event` is
-                        // not idempotent (a duplicate `ApprovalRequested` would
-                        // leave a second, unresolvable card in the shelf).
-                        if frame.seq > last_applied_seq {
-                            last_applied_seq = frame.seq;
-                            let _ = reduced.apply_event((*frame.event).clone());
-                        }
-                        if !send_reduced_state(&mut socket, &session_id, frame.seq, &reduced, &mut cold).await {
-                            break;
-                        }
-                        // Fold the same event into the transcript render model and
-                        // push each resulting row change as a `transcript_delta`.
-                        // Per-event emission is correctness-first; coalescing bursts
-                        // into fewer frames is a later optimization.
-                        let deltas = transcript.apply_event(frame.seq, &frame.event);
-                        let mut socket_dead = false;
-                        for delta in &deltas {
-                            if !send_transcript_delta(&mut socket, &session_id, frame.seq, delta)
-                                .await
-                            {
-                                socket_dead = true;
-                                break;
-                            }
-                        }
-                        if socket_dead {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(skipped)) => {
-                        // Tell the client they missed events so they can
-                        // request a snapshot+replay rather than silently
-                        // diverging.
-                        let gap = serde_json::json!({
-                            "kind": "lagged",
-                            "skipped": skipped,
-                        });
-                        let _ = socket
-                            .send(Message::Text(gap.to_string().into()))
-                            .await;
-                        // The skipped events never reached this connection's
-                        // control fold, and nothing else would ever repair it:
-                        // a missed `Stopped` leaves `turn_active` stuck true
-                        // (so the composer parks every later prompt) and a
-                        // missed `ApprovalRequested` never surfaces a card.
-                        // Rebuild from the store, which is the truth, and push
-                        // the repaired snapshot. The client's transcript half
-                        // self-heals over `?view=rows`; this is the half that
-                        // cannot.
-                        let mut rebuilt = AcpState::new(
-                            AcpSessionId(session_id.clone()),
-                            seed.0.clone(),
-                            seed.1.clone(),
-                        );
-                        let store = Arc::clone(&state.acp_event_store);
-                        let session_for_read = session_id.clone();
-                        let entries = tokio::task::spawn_blocking(move || {
-                            store.replay_from(&session_for_read, 0)
-                        })
-                        .await
-                        .unwrap_or_default();
-                        let mut highest = 0;
-                        for (seq, event) in entries {
-                            let _ = rebuilt.apply_event(event);
-                            highest = seq;
-                        }
-                        reduced = rebuilt;
-                        last_applied_seq = highest;
-                        // The cold-field cache still describes what this socket
-                        // holds, so an unchanged command list stays omitted.
+                // Reduce control-mutating events into the connection's control
+                // state and push the updated snapshot. Streaming-only events
+                // (`AgentMessageChunk`, `ToolCallContent`, `RawAgentUpdate`)
+                // leave every control field untouched, so skipping
+                // `apply_event` + `send_reduced_state` eliminates the
+                // per-token clone and redundant control frame fan-out.
+                // Reduction errors (e.g. a resolve for an approval pruned from
+                // history) are lenient no-ops, matching the client reducers.
+                // The drain deliberately overlaps this channel, so skip
+                // anything already folded: `AcpState::apply_event` is not
+                // idempotent (a duplicate `ApprovalRequested` would leave a
+                // second, unresolvable card in the shelf).
+                if frame.seq > last_applied_seq {
+                    last_applied_seq = frame.seq;
+                    if event_affects_reduced_state(frame.event.as_ref()) {
+                        let _ = reduced.apply_event((*frame.event).clone());
                         if !send_reduced_state(
                             &mut socket,
                             &session_id,
-                            highest,
+                            frame.seq,
                             &reduced,
                             &mut cold,
                         )
@@ -367,10 +366,86 @@ async fn handle(
                         {
                             break;
                         }
+                    } else {
+                        reduced.last_seq = reduced.last_seq.saturating_add(chunk_count);
                     }
-                    Err(RecvError::Closed) => break,
+                }
+                // Fold the same event into the transcript render model and
+                // push each resulting row change as a `transcript_delta`.
+                let deltas = transcript.apply_event(frame.seq, &frame.event);
+                let mut socket_dead = false;
+                for delta in &deltas {
+                    if !send_transcript_delta(&mut socket, &session_id, frame.seq, delta).await {
+                        socket_dead = true;
+                        break;
+                    }
+                }
+                if socket_dead {
+                    break;
                 }
             }
+            Err(RecvError::Lagged(skipped)) => {
+                // Tell the client they missed events so they can
+                // request a snapshot+replay rather than silently
+                // diverging.
+                if let Ok(gap) = serde_json::to_string(&LaggedEnvelope {
+                    kind: "lagged",
+                    skipped,
+                }) {
+                    let _ = socket.send(Message::Text(gap.into())).await;
+                }
+                // The skipped events never reached this connection's
+                // control fold, and nothing else would ever repair it:
+                // a missed `Stopped` leaves `turn_active` stuck true
+                // (so the composer parks every later prompt) and a
+                // missed `ApprovalRequested` never surfaces a card.
+                // Seed control state in O(1) from `acp_control_cache`
+                // and read only events newer than `last_applied_seq`
+                // instead of scanning the full event log from seq 0.
+                let (rebuilt, missed_entries, highest) = snapshot_control_state_and_tail(
+                    &state,
+                    &session_id,
+                    last_applied_seq,
+                    seed.0.clone(),
+                    seed.1.clone(),
+                )
+                .await;
+                reduced = rebuilt;
+                last_applied_seq = highest.max(last_applied_seq);
+                // The cold-field cache still describes what this socket
+                // holds, so an unchanged command list stays omitted.
+                if !send_reduced_state(
+                    &mut socket,
+                    &session_id,
+                    last_applied_seq,
+                    &reduced,
+                    &mut cold,
+                )
+                .await
+                {
+                    break;
+                }
+                // If this session actually missed events (rather than lagging
+                // solely due to sibling sessions on the shared broadcast
+                // channel), fold them into the transcript model and push a
+                // fresh `transcript_snapshot` so both projections stay synced.
+                if !missed_entries.is_empty() {
+                    for (seq, event) in &missed_entries {
+                        transcript.apply_event(*seq, event);
+                    }
+                    if !send_transcript_snapshot(
+                        &mut socket,
+                        &session_id,
+                        last_applied_seq,
+                        &transcript,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(RecvError::Closed) => break,
         }
     }
 
@@ -384,6 +459,238 @@ async fn handle(
         None
     };
     let _ = socket.send(Message::Close(close_frame)).await;
+}
+
+/// What `drain_coalesced_chunks` observed immediately after the chunk burst,
+/// queued for the next loop iteration so no event or channel state is lost.
+#[derive(Debug)]
+enum PendingNext {
+    None,
+    Frame(AcpBroadcastFrame),
+    Lagged(u64),
+    Closed,
+}
+
+/// Whether `event` can mutate any control-state field in [`AcpState::apply_event`].
+///
+/// Exhaustive over [`Event`] so adding a new control-mutating variant forces an
+/// explicit classification here rather than silently skipping `reduced_state`.
+/// High-frequency streaming events (`AgentMessageChunk`, `ToolCallContent`,
+/// `RawAgentUpdate`) are pure no-ops in `AcpState::apply_event` (beyond
+/// bumping `last_seq` / `updated_at`), so the WS live loop skips cloning them,
+/// reducing them, and emitting a `reduced_state` frame for them.
+fn event_affects_reduced_state(event: &Event) -> bool {
+    match event {
+        Event::AgentMessageChunk { .. }
+        | Event::ToolCallContent { .. }
+        | Event::RawAgentUpdate { .. } => false,
+        Event::PlanUpdated { .. }
+        | Event::TodoListUpdated { .. }
+        | Event::SessionTitleSuggested { .. }
+        | Event::ToolCallStarted { .. }
+        | Event::ToolCallCompleted { .. }
+        | Event::ToolCallUpdated { .. }
+        | Event::ApprovalRequested { .. }
+        | Event::ApprovalResolved { .. }
+        | Event::ElicitationRequested { .. }
+        | Event::ElicitationResolved { .. }
+        | Event::DiffEmitted { .. }
+        | Event::ThinkingStarted
+        | Event::ThinkingEnded
+        | Event::RateLimit { .. }
+        | Event::RateLimitAutoResumed { .. }
+        | Event::UsageUpdated { .. }
+        | Event::ModeChanged { .. }
+        | Event::ModesAvailable { .. }
+        | Event::CurrentModeChanged { .. }
+        | Event::ModeSwitchFailed { .. }
+        | Event::AvailableCommandsUpdated { .. }
+        | Event::ConfigOptionsUpdated { .. }
+        | Event::ConfigOptionSwitchFailed { .. }
+        | Event::BackgroundAgentLaunched { .. }
+        | Event::BackgroundAgentProgress { .. }
+        | Event::BackgroundAgentCompleted { .. }
+        | Event::PromptRuntimeError { .. }
+        | Event::CancelRequested { .. }
+        | Event::Stopped { .. }
+        | Event::AgentStartupError { .. }
+        | Event::IncompatibleAgent { .. }
+        | Event::UserPromptSent { .. }
+        | Event::PromptCapabilities { .. }
+        | Event::UserDiffCommentsPrompt { .. }
+        | Event::PromptRejected { .. }
+        | Event::AcpSessionAssigned { .. }
+        | Event::SessionContextReset { .. }
+        | Event::WakeupScheduled { .. }
+        | Event::MonitorArmed { .. }
+        | Event::SessionCleared
+        | Event::ConversationCompactionStarted
+        | Event::ConversationCompacted
+        | Event::AgentSwitched { .. }
+        | Event::ConversationSummary { .. } => true,
+    }
+}
+
+/// Opportunistically drain already-queued consecutive `AgentMessageChunk`
+/// frames for `session_id` from `rx` (up to [`MAX_COALESCE_CHUNKS`]) and merge
+/// their text into a single frame carrying the burst's highest `seq`.
+///
+/// Zero extra allocations when no follow-up chunk is ready in `rx` (the single
+/// non-burst token case). Any non-chunk event or `Lagged`/`Closed` observed
+/// while probing is returned in [`PendingNext`] so the live loop handles it
+/// immediately in order.
+fn drain_coalesced_chunks(
+    first: AcpBroadcastFrame,
+    session_id: &str,
+    rx: &mut tokio::sync::broadcast::Receiver<AcpBroadcastFrame>,
+) -> (AcpBroadcastFrame, u64, PendingNext) {
+    let mut current_seq = first.seq;
+    let mut chunks: usize = 1;
+    let mut probes: usize = 0;
+    let mut merged_text: Option<String> = None;
+    let mut pending = PendingNext::None;
+
+    while chunks < MAX_COALESCE_CHUNKS && probes < MAX_COALESCE_PROBES {
+        match rx.try_recv() {
+            Ok(next) => {
+                probes += 1;
+                if next.session_id != session_id {
+                    continue;
+                }
+                if next.seq <= current_seq {
+                    continue;
+                }
+                if let Event::AgentMessageChunk { text } = next.event.as_ref() {
+                    let buf = merged_text.get_or_insert_with(|| {
+                        let initial = match first.event.as_ref() {
+                            Event::AgentMessageChunk { text } => text.as_str(),
+                            _ => "",
+                        };
+                        let mut s = String::with_capacity(initial.len() + text.len());
+                        s.push_str(initial);
+                        s
+                    });
+                    buf.push_str(text);
+                    current_seq = next.seq;
+                    chunks += 1;
+                } else {
+                    pending = PendingNext::Frame(next);
+                    break;
+                }
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Lagged(skipped)) => {
+                pending = PendingNext::Lagged(skipped);
+                break;
+            }
+            Err(TryRecvError::Closed) => {
+                pending = PendingNext::Closed;
+                break;
+            }
+        }
+    }
+
+    let frame = match merged_text {
+        Some(text) => AcpBroadcastFrame {
+            session_id: first.session_id,
+            seq: current_seq,
+            event: Arc::new(Event::AgentMessageChunk { text }),
+        },
+        None => first,
+    };
+    (frame, chunks as u64, pending)
+}
+
+/// Seed `AcpState` in O(1) from `state.acp_control_cache` and read only the
+/// stored tail events newer than `since` (`store.replay_from(&sid, since)`).
+///
+/// Uses a seq-lock double-check around `get_or_hydrate` + `replay_from(since)`
+/// so the returned `AcpState` and tail slice describe the exact same
+/// `highest_seq` (preventing both missed events and double-applied
+/// non-idempotent events like `ApprovalRequested`). Falls back to a single
+/// full-log scan only if concurrent publishes race all three attempts.
+async fn snapshot_control_state_and_tail(
+    state: &AppState,
+    session_id: &str,
+    since: u64,
+    agent: AgentName,
+    model: Option<String>,
+) -> (AcpState, Vec<(u64, Event)>, u64) {
+    let store = Arc::clone(&state.acp_event_store);
+    let cache = Arc::clone(&state.acp_control_cache);
+    let sid = session_id.to_string();
+    let fallback_agent = agent.clone();
+    let fallback_model = model.clone();
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..3 {
+            let seq_before = store.highest_seq(&sid);
+            let agent_for_hydrate = agent.clone();
+            let model_for_hydrate = model.clone();
+            let reduced = cache.get_or_hydrate(&sid, || {
+                let mut state = AcpState::new(
+                    AcpSessionId(sid.clone()),
+                    agent_for_hydrate,
+                    model_for_hydrate,
+                );
+                let mut last_seq = 0;
+                for (seq, event) in store.replay_from(&sid, 0) {
+                    if event_affects_reduced_state(&event) {
+                        let _ = state.apply_event(event);
+                    } else {
+                        state.last_seq = state.last_seq.saturating_add(1);
+                    }
+                    last_seq = seq;
+                }
+                (state, last_seq)
+            });
+            let tail = store.replay_from(&sid, since);
+            let seq_after = store.highest_seq(&sid);
+            if seq_before == seq_after {
+                return (reduced, tail, seq_after);
+            }
+        }
+        // Events streamed continuously across all three probes; fall back to a
+        // single consistent full read so control state and tail stay aligned.
+        let mut reduced = AcpState::new(AcpSessionId(sid.clone()), agent, model);
+        let mut tail = Vec::new();
+        let mut highest = 0;
+        for (seq, event) in store.replay_from(&sid, 0) {
+            highest = seq;
+            if seq <= since {
+                if event_affects_reduced_state(&event) {
+                    let _ = reduced.apply_event(event);
+                } else {
+                    reduced.last_seq = reduced.last_seq.saturating_add(1);
+                }
+            } else {
+                if event_affects_reduced_state(&event) {
+                    let _ = reduced.apply_event(event.clone());
+                } else {
+                    reduced.last_seq = reduced.last_seq.saturating_add(1);
+                }
+                tail.push((seq, event));
+            }
+        }
+        (reduced, tail, highest)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        warn!(
+            target: "acp.ws",
+            session_id = %session_id,
+            error = %e,
+            "control-state snapshot blocking task failed; using empty seed"
+        );
+        (
+            AcpState::new(
+                AcpSessionId(session_id.to_string()),
+                fallback_agent,
+                fallback_model,
+            ),
+            Vec::new(),
+            since,
+        )
+    })
 }
 
 /// Read every stored event for `session_id` with `seq > since` out of
@@ -402,23 +709,39 @@ async fn drain_replay_into_socket(
     session_id: &str,
     since: u64,
     forward_frames: bool,
+    seed: &(AgentName, Option<String>),
     folds: &mut ConnectionFolds<'_>,
 ) -> usize {
-    // Offload the rusqlite read to the blocking pool. A session with
-    // a large retained history may iterate thousands of rows; running
-    // that on the runtime worker stalls every other concurrent task on
-    // the same worker for the duration of the read.
-    let store = Arc::clone(&state.acp_event_store);
-    let session_id_owned = session_id.to_string();
-    // Read from seq 0, not from `since`. The connect `reduced_state` snapshot
-    // is a WHOLE-state frame that clients adopt verbatim, so it has to be
-    // folded over the whole session: a fold that starts at the client's cursor
-    // produces an empty control state (no commands, no modes, no pending
-    // approvals, turn_active false) and blanks the client on every reconnect.
-    // Only the raw-frame forwarding and the transcript fold are scoped to
-    // `since`; the transcript is additionally reconciled by row id client-side.
-    let entries =
-        match tokio::task::spawn_blocking(move || store.replay_from(&session_id_owned, 0)).await {
+    let to_forward = if since > 0 {
+        // Reconnect fast path: seed whole-session control state in O(1) from
+        // `acp_control_cache` and query only `seq > since` from SQLite instead
+        // of scanning the entire retained history from seq 0.
+        let (rebuilt_reduced, tail_entries, highest_seq) = snapshot_control_state_and_tail(
+            state,
+            session_id,
+            since,
+            seed.0.clone(),
+            seed.1.clone(),
+        )
+        .await;
+        *folds.reduced = rebuilt_reduced;
+        folds.last_applied_seq = highest_seq;
+        for (seq, event) in &tail_entries {
+            folds.transcript.apply_event(*seq, event);
+        }
+        tail_entries
+    } else {
+        // Cold connect (`since == 0`): we need the full history to build the
+        // initial transcript snapshot (and forward raw frames when requested).
+        // Offload the rusqlite read to the blocking pool so it never stalls
+        // other concurrent tasks on the Tokio runtime worker.
+        let store = Arc::clone(&state.acp_event_store);
+        let session_id_owned = session_id.to_string();
+        let entries = match tokio::task::spawn_blocking(move || {
+            store.replay_from(&session_id_owned, 0)
+        })
+        .await
+        {
             Ok(rows) => rows,
             Err(e) => {
                 // Blocking task panicked or was cancelled. Live broadcast still
@@ -433,8 +756,9 @@ async fn drain_replay_into_socket(
                 Vec::new()
             }
         };
+        fold_connect_history(entries, 0, folds)
+    };
     let mut sent = 0usize;
-    let to_forward = fold_connect_history(entries, since, folds);
     let snapshot_seq = folds.last_applied_seq.max(since);
     for (seq, event) in to_forward {
         if !forward_frames {
@@ -578,11 +902,19 @@ fn fold_connect_history(
         if seq <= since {
             // Avoid cloning events that will not be forwarded to the client:
             // on reconnect most of the history sits at or below `since`.
-            let _ = folds.reduced.apply_event(event);
+            if event_affects_reduced_state(&event) {
+                let _ = folds.reduced.apply_event(event);
+            } else {
+                folds.reduced.last_seq = folds.reduced.last_seq.saturating_add(1);
+            }
             continue;
         }
         folds.transcript.apply_event(seq, &event);
-        let _ = folds.reduced.apply_event(event.clone());
+        if event_affects_reduced_state(&event) {
+            let _ = folds.reduced.apply_event(event.clone());
+        } else {
+            folds.reduced.last_seq = folds.reduced.last_seq.saturating_add(1);
+        }
         to_forward.push((seq, event));
     }
     to_forward
@@ -604,88 +936,374 @@ struct ConnectionFolds<'a> {
     last_applied_seq: u64,
 }
 
+/// Bitmask of the five cold `AcpState` fields omitted from a serialized
+/// `reduced_state` frame because this socket already holds an identical copy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ColdFieldMask {
+    available_commands: bool,
+    available_modes: bool,
+    config_options: bool,
+    recent_diffs: bool,
+    background_agents: bool,
+}
+
+/// Stack-allocated list of omitted cold field names (at most 5), avoiding a
+/// per-frame `Vec` allocation on every `reduced_state` emission.
+struct UnchangedFields {
+    names: [&'static str; 5],
+    len: usize,
+}
+
+impl UnchangedFields {
+    fn new() -> Self {
+        Self {
+            names: [""; 5],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, name: &'static str) {
+        self.names[self.len] = name;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[&'static str] {
+        &self.names[..self.len]
+    }
+}
+
 /// Per-connection memory of the cold fields already sent, so an unchanged one
-/// can be omitted. Keyed by field name, valued by a hash of the serialized
-/// field. Lives for the life of the socket: a reconnect starts empty and
+/// can be omitted without building a `serde_json::Value` DOM of `AcpState`.
+/// Lives for the life of the socket: a reconnect starts empty (`None`) and
 /// therefore re-sends everything, which is what makes the omission safe.
 #[derive(Default)]
 struct ColdFieldCache {
-    hashes: std::collections::HashMap<&'static str, u64>,
+    hashes: [Option<u64>; 5],
 }
 
-/// Hash a `serde_json::Value` directly in-place without allocating an
-/// intermediate JSON string. Used by [`ColdFieldCache::strip_unchanged`] on
-/// every live event so 30 KB+ cold fields (`available_commands`, `recent_diffs`)
-/// don't allocate and copy on every streaming chunk.
-fn hash_json_value<H: std::hash::Hasher>(value: &serde_json::Value, state: &mut H) {
-    use std::hash::Hash;
-    match value {
-        serde_json::Value::Null => 0u8.hash(state),
-        serde_json::Value::Bool(b) => {
-            1u8.hash(state);
-            b.hash(state);
-        }
-        serde_json::Value::Number(n) => {
-            2u8.hash(state);
-            if let Some(i) = n.as_i64() {
-                0u8.hash(state);
-                i.hash(state);
-            } else if let Some(u) = n.as_u64() {
-                1u8.hash(state);
-                u.hash(state);
-            } else if let Some(f) = n.as_f64() {
-                2u8.hash(state);
-                f.to_bits().hash(state);
+fn hash_datetime<H: Hasher>(dt: &chrono::DateTime<chrono::Utc>, h: &mut H) {
+    dt.timestamp().hash(h);
+    dt.timestamp_subsec_nanos().hash(h);
+}
+
+fn hash_available_commands(cmds: &[AvailableCommand]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cmds.len().hash(&mut h);
+    for cmd in cmds {
+        let AvailableCommand {
+            name,
+            description,
+            accepts_input,
+        } = cmd;
+        name.hash(&mut h);
+        description.hash(&mut h);
+        accepts_input.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_available_modes(modes: &[ModeInfo]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    modes.len().hash(&mut h);
+    for mode in modes {
+        let ModeInfo {
+            id,
+            name,
+            description,
+        } = mode;
+        id.hash(&mut h);
+        name.hash(&mut h);
+        description.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_config_options(options: &[ConfigOptionDescriptor]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    options.len().hash(&mut h);
+    for opt in options {
+        let ConfigOptionDescriptor {
+            id,
+            name,
+            description,
+            category,
+            current_value,
+            options: choices,
+        } = opt;
+        id.hash(&mut h);
+        name.hash(&mut h);
+        description.hash(&mut h);
+        match category {
+            ConfigOptionCategory::Mode => 0u8.hash(&mut h),
+            ConfigOptionCategory::Model => 1u8.hash(&mut h),
+            ConfigOptionCategory::ThoughtLevel => 2u8.hash(&mut h),
+            ConfigOptionCategory::Other(other) => {
+                3u8.hash(&mut h);
+                other.hash(&mut h);
             }
         }
-        serde_json::Value::String(s) => {
-            3u8.hash(state);
-            s.hash(state);
-        }
-        serde_json::Value::Array(arr) => {
-            4u8.hash(state);
-            arr.len().hash(state);
-            for item in arr {
-                hash_json_value(item, state);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            5u8.hash(state);
-            map.len().hash(state);
-            for (k, v) in map {
-                k.hash(state);
-                hash_json_value(v, state);
-            }
+        current_value.hash(&mut h);
+        choices.len().hash(&mut h);
+        for choice in choices {
+            let ConfigOptionChoice {
+                value,
+                name,
+                description,
+            } = choice;
+            value.hash(&mut h);
+            name.hash(&mut h);
+            description.hash(&mut h);
         }
     }
+    h.finish()
+}
+
+fn hash_recent_diffs(diffs: &[DiffPreview]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    diffs.len().hash(&mut h);
+    for diff in diffs {
+        let DiffPreview {
+            path,
+            old_text,
+            new_text,
+            created_at,
+        } = diff;
+        path.hash(&mut h);
+        old_text.hash(&mut h);
+        new_text.hash(&mut h);
+        hash_datetime(created_at, &mut h);
+    }
+    h.finish()
+}
+
+fn hash_background_agents(agents: &[BackgroundAgentRecord]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    agents.len().hash(&mut h);
+    for agent in agents {
+        let BackgroundAgentRecord {
+            agent_id,
+            tool_call_id,
+            description,
+            prompt,
+            model,
+            status,
+            started_at,
+            ended_at,
+            tool_count,
+            tools,
+            last_tool,
+            last_text,
+            result,
+            warning,
+        } = agent;
+        agent_id.hash(&mut h);
+        tool_call_id.hash(&mut h);
+        description.hash(&mut h);
+        prompt.hash(&mut h);
+        model.hash(&mut h);
+        match status {
+            BackgroundAgentStatus::Running => 0u8.hash(&mut h),
+            BackgroundAgentStatus::Stalled => 1u8.hash(&mut h),
+            BackgroundAgentStatus::Completed => 2u8.hash(&mut h),
+            BackgroundAgentStatus::Detached => 3u8.hash(&mut h),
+            BackgroundAgentStatus::Error => 4u8.hash(&mut h),
+        }
+        hash_datetime(started_at, &mut h);
+        ended_at.is_some().hash(&mut h);
+        if let Some(dt) = ended_at {
+            hash_datetime(dt, &mut h);
+        }
+        tool_count.hash(&mut h);
+        tools.len().hash(&mut h);
+        for tool in tools {
+            let BackgroundAgentTool { name, title, ok } = tool;
+            name.hash(&mut h);
+            title.hash(&mut h);
+            ok.hash(&mut h);
+        }
+        last_tool.hash(&mut h);
+        last_text.hash(&mut h);
+        result.hash(&mut h);
+        warning.hash(&mut h);
+    }
+    h.finish()
 }
 
 impl ColdFieldCache {
-    /// Strip the cold fields whose value this connection already has, and
-    /// return their names so the client knows to keep what it holds rather
-    /// than read the absence as "now empty".
-    fn strip_unchanged(&mut self, state: &mut serde_json::Value) -> Vec<&'static str> {
-        use std::hash::Hasher;
-        let Some(obj) = state.as_object_mut() else {
-            return Vec::new();
-        };
-        let mut unchanged = Vec::new();
-        for field in COLD_STATE_FIELDS {
-            let Some(value) = obj.get(field) else {
-                continue;
-            };
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            hash_json_value(value, &mut hasher);
-            let digest = hasher.finish();
-            if self.hashes.get(field) == Some(&digest) {
-                obj.remove(field);
+    /// Compute which cold fields on `state` match what this connection already
+    /// holds, updating cached hashes in-place and returning both the omission
+    /// mask and the `unchanged` field names. Runs directly over the Rust
+    /// structs with zero heap allocations.
+    fn diff(&mut self, state: &AcpState) -> (ColdFieldMask, UnchangedFields) {
+        let digests = [
+            hash_available_commands(&state.available_commands),
+            hash_available_modes(&state.available_modes),
+            hash_config_options(&state.config_options),
+            hash_recent_diffs(&state.recent_diffs),
+            hash_background_agents(&state.background_agents),
+        ];
+        let mut omitted = [false; 5];
+        let mut unchanged = UnchangedFields::new();
+        for (idx, (&field, digest)) in COLD_STATE_FIELDS.iter().zip(digests).enumerate() {
+            if self.hashes[idx] == Some(digest) {
+                omitted[idx] = true;
                 unchanged.push(field);
             } else {
-                self.hashes.insert(field, digest);
+                self.hashes[idx] = Some(digest);
             }
         }
-        unchanged
+        let mask = ColdFieldMask {
+            available_commands: omitted[0],
+            available_modes: omitted[1],
+            config_options: omitted[2],
+            recent_diffs: omitted[3],
+            background_agents: omitted[4],
+        };
+        (mask, unchanged)
     }
+}
+
+/// Zero-DOM serializer wrapper around `&AcpState` that omits cold fields flagged
+/// in `omit` directly during JSON serialization. Destructures `AcpState`
+/// exhaustively so adding any field to `AcpState` causes a compile error here
+/// instead of silently dropping it from `reduced_state` frames.
+struct ReducedStateView<'a> {
+    state: &'a AcpState,
+    omit: ColdFieldMask,
+}
+
+impl Serialize for ReducedStateView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let AcpState {
+            session_id,
+            agent,
+            model,
+            mode,
+            current_plan,
+            todos,
+            in_flight_tool,
+            pending_approvals,
+            pending_elicitations,
+            recent_diffs,
+            thinking,
+            rate_limit,
+            usage,
+            available_commands,
+            available_modes,
+            current_mode_id,
+            last_agent_switch,
+            startup_error,
+            config_options,
+            config_option_switch_failed,
+            background_agents,
+            turn_active,
+            steering,
+            cancelling,
+            compacting,
+            last_seq,
+            updated_at,
+        } = self.state;
+
+        let mut field_count = 20usize; // always-emitted non-cold, non-optional-skip fields
+        if !self.omit.recent_diffs {
+            field_count += 1;
+        }
+        if !self.omit.available_commands {
+            field_count += 1;
+        }
+        if !self.omit.available_modes {
+            field_count += 1;
+        }
+        if startup_error.is_some() {
+            field_count += 1;
+        }
+        if !self.omit.config_options {
+            field_count += 1;
+        }
+        if config_option_switch_failed.is_some() {
+            field_count += 1;
+        }
+        if !self.omit.background_agents {
+            field_count += 1;
+        }
+
+        let mut s = serializer.serialize_struct("AcpState", field_count)?;
+        s.serialize_field("session_id", session_id)?;
+        s.serialize_field("agent", agent)?;
+        s.serialize_field("model", model)?;
+        s.serialize_field("mode", mode)?;
+        s.serialize_field("current_plan", current_plan)?;
+        s.serialize_field("todos", todos)?;
+        s.serialize_field("in_flight_tool", in_flight_tool)?;
+        s.serialize_field("pending_approvals", pending_approvals)?;
+        s.serialize_field("pending_elicitations", pending_elicitations)?;
+        if !self.omit.recent_diffs {
+            s.serialize_field("recent_diffs", recent_diffs)?;
+        }
+        s.serialize_field("thinking", thinking)?;
+        s.serialize_field("rate_limit", rate_limit)?;
+        s.serialize_field("usage", usage)?;
+        if !self.omit.available_commands {
+            s.serialize_field("available_commands", available_commands)?;
+        }
+        if !self.omit.available_modes {
+            s.serialize_field("available_modes", available_modes)?;
+        }
+        s.serialize_field("current_mode_id", current_mode_id)?;
+        s.serialize_field("last_agent_switch", last_agent_switch)?;
+        if startup_error.is_some() {
+            s.serialize_field("startup_error", startup_error)?;
+        }
+        if !self.omit.config_options {
+            s.serialize_field("config_options", config_options)?;
+        }
+        if config_option_switch_failed.is_some() {
+            s.serialize_field("config_option_switch_failed", config_option_switch_failed)?;
+        }
+        if !self.omit.background_agents {
+            s.serialize_field("background_agents", background_agents)?;
+        }
+        s.serialize_field("turn_active", turn_active)?;
+        s.serialize_field("steering", steering)?;
+        s.serialize_field("cancelling", cancelling)?;
+        s.serialize_field("compacting", compacting)?;
+        s.serialize_field("last_seq", last_seq)?;
+        s.serialize_field("updated_at", updated_at)?;
+        s.end()
+    }
+}
+
+#[derive(Serialize)]
+struct ReducedStateEnvelope<'a> {
+    kind: &'static str,
+    session_id: &'a str,
+    seq: u64,
+    state: ReducedStateView<'a>,
+    unchanged: &'a [&'static str],
+}
+
+#[derive(Serialize)]
+struct TranscriptSnapshotEnvelope<'a> {
+    kind: &'static str,
+    session_id: &'a str,
+    seq: u64,
+    rows: &'a [crate::acp::transcript::TranscriptRow],
+}
+
+#[derive(Serialize)]
+struct TranscriptDeltaEnvelope<'a> {
+    kind: &'static str,
+    session_id: &'a str,
+    seq: u64,
+    delta: &'a crate::acp::transcript::TranscriptDelta,
+}
+
+#[derive(Serialize)]
+struct LaggedEnvelope {
+    kind: &'static str,
+    skipped: u64,
 }
 
 /// Serialize and send the reduced control state as a `kind`-tagged
@@ -701,21 +1319,17 @@ async fn send_reduced_state(
     reduced: &AcpState,
     cold: &mut ColdFieldCache,
 ) -> bool {
-    let mut state = match serde_json::to_value(reduced) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(target: "acp.ws", "serialise reduced_state: {e}");
-            return true;
-        }
+    let (omit, unchanged) = cold.diff(reduced);
+    let frame = ReducedStateEnvelope {
+        kind: "reduced_state",
+        session_id,
+        seq,
+        state: ReducedStateView {
+            state: reduced,
+            omit,
+        },
+        unchanged: unchanged.as_slice(),
     };
-    let unchanged = cold.strip_unchanged(&mut state);
-    let frame = serde_json::json!({
-        "kind": "reduced_state",
-        "session_id": session_id,
-        "seq": seq,
-        "state": state,
-        "unchanged": unchanged,
-    });
     match serde_json::to_string(&frame) {
         Ok(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
         Err(e) => {
@@ -736,12 +1350,12 @@ async fn send_transcript_snapshot(
     seq: u64,
     transcript: &TranscriptModel,
 ) -> bool {
-    let frame = serde_json::json!({
-        "kind": "transcript_snapshot",
-        "session_id": session_id,
-        "seq": seq,
-        "rows": transcript.rows(),
-    });
+    let frame = TranscriptSnapshotEnvelope {
+        kind: "transcript_snapshot",
+        session_id,
+        seq,
+        rows: transcript.rows(),
+    };
     match serde_json::to_string(&frame) {
         Ok(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
         Err(e) => {
@@ -760,12 +1374,12 @@ async fn send_transcript_delta(
     seq: u64,
     delta: &crate::acp::transcript::TranscriptDelta,
 ) -> bool {
-    let frame = serde_json::json!({
-        "kind": "transcript_delta",
-        "session_id": session_id,
-        "seq": seq,
-        "delta": delta,
-    });
+    let frame = TranscriptDeltaEnvelope {
+        kind: "transcript_delta",
+        session_id,
+        seq,
+        delta,
+    };
     match serde_json::to_string(&frame) {
         Ok(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
         Err(e) => {
@@ -969,13 +1583,14 @@ where
         .find(|i| i.id == session_id)
         .map(|i| super::push::notification_tool_and_icon(&i.tool))
         .unwrap_or((None, None));
-    let client = match super::push_send::build_client() {
+    let client = match super::push_send::shared_client() {
         Ok(c) => c,
         Err(e) => {
-            warn!(target: "acp.push", "build_client: {e}");
+            warn!(target: "acp.push", "shared_client: {e}");
             return;
         }
     };
+    let mut sends = Vec::with_capacity(subs.len());
     for sub in subs {
         let Some(url) = super::push::build_push_url(&sub, &path) else {
             continue;
@@ -1002,16 +1617,16 @@ where
                 continue;
             }
         };
-        let _ = client
-            .post(&sub.endpoint)
-            .header("Authorization", &auth_header)
+        let req = client
+            .post(sub.endpoint)
+            .header("Authorization", auth_header)
             .header("Content-Encoding", "aes128gcm")
             .header("Content-Type", "application/octet-stream")
             .header("TTL", "60")
-            .body(cipher)
-            .send()
-            .await;
+            .body(cipher);
+        sends.push(req.send());
     }
+    futures_util::future::join_all(sends).await;
 }
 
 #[cfg(all(test, feature = "serve"))]
@@ -1537,5 +2152,268 @@ mod tests {
         // TranscriptDelta serializes as an externally tagged enum, so an Append
         // is `{"Append": {..row..}}`; clients switch on that key.
         assert_eq!(delta_frame["delta"]["Append"]["id"], "start-t-1");
+    }
+
+    #[test]
+    fn event_affects_reduced_state_skips_streaming_only_variants() {
+        assert!(!event_affects_reduced_state(&Event::AgentMessageChunk {
+            text: "tok".into(),
+        }));
+        assert!(!event_affects_reduced_state(&Event::ToolCallContent {
+            tool_call_id: "tc-1".into(),
+            content: "stdout".into(),
+        }));
+        assert!(!event_affects_reduced_state(&Event::RawAgentUpdate {
+            payload: serde_json::json!({"x": 1}),
+        }));
+
+        // Representative control-mutating variants must always return true.
+        assert!(event_affects_reduced_state(&Event::ThinkingStarted));
+        assert!(event_affects_reduced_state(&Event::ThinkingEnded));
+        assert!(event_affects_reduced_state(&Event::Stopped {
+            reason: "end_turn".into(),
+        }));
+        assert!(event_affects_reduced_state(&Event::UserPromptSent {
+            text: "hi".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+        }));
+        assert!(event_affects_reduced_state(
+            &Event::AvailableCommandsUpdated {
+                commands: Vec::new(),
+            }
+        ));
+    }
+
+    #[test]
+    fn reduced_state_view_matches_acp_state_serialization_and_omits_unchanged_cold_fields() {
+        let mut state = AcpState::new(
+            AcpSessionId("s-view".into()),
+            AgentName("claude".into()),
+            Some("claude-opus-4-7".into()),
+        );
+        state.turn_active = true;
+        state.available_commands.push(AvailableCommand {
+            name: "review".into(),
+            description: "Review PR".into(),
+            accepts_input: true,
+        });
+        state.available_modes.push(ModeInfo {
+            id: "plan".into(),
+            name: "Plan".into(),
+            description: Some("Read-only".into()),
+        });
+        state.config_options.push(ConfigOptionDescriptor {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: ConfigOptionCategory::Model,
+            current_value: "opus".into(),
+            options: vec![ConfigOptionChoice {
+                value: "opus".into(),
+                name: "Opus".into(),
+                description: None,
+            }],
+        });
+        state.recent_diffs.push(DiffPreview {
+            path: "src/lib.rs".into(),
+            old_text: Some("a".into()),
+            new_text: Some("b".into()),
+            created_at: chrono::Utc::now(),
+        });
+        state.background_agents.push(BackgroundAgentRecord {
+            agent_id: "bg-1".into(),
+            tool_call_id: "tc-1".into(),
+            description: "desc".into(),
+            prompt: "prompt".into(),
+            model: "sonnet".into(),
+            status: BackgroundAgentStatus::Running,
+            started_at: chrono::Utc::now(),
+            ended_at: None,
+            tool_count: 1,
+            tools: vec![BackgroundAgentTool {
+                name: "Read".into(),
+                title: Some("lib.rs".into()),
+                ok: Some(true),
+            }],
+            last_tool: Some("Read".into()),
+            last_text: None,
+            result: None,
+            warning: None,
+        });
+
+        // First call: nothing omitted; JSON output must match `AcpState` verbatim.
+        let mut cold = ColdFieldCache::default();
+        let (omit_first, unchanged_first) = cold.diff(&state);
+        assert_eq!(omit_first, ColdFieldMask::default());
+        assert!(unchanged_first.as_slice().is_empty());
+
+        let expected_full = serde_json::to_value(&state).unwrap();
+        let actual_full = serde_json::to_value(ReducedStateView {
+            state: &state,
+            omit: omit_first,
+        })
+        .unwrap();
+        assert_eq!(actual_full, expected_full);
+
+        // Second call with identical cold fields: all 5 cold fields omitted and named in `unchanged`.
+        let (omit_second, unchanged_second) = cold.diff(&state);
+        assert_eq!(unchanged_second.as_slice(), &COLD_STATE_FIELDS);
+        let actual_omitted = serde_json::to_value(ReducedStateView {
+            state: &state,
+            omit: omit_second,
+        })
+        .unwrap();
+        let obj = actual_omitted.as_object().unwrap();
+        for field in COLD_STATE_FIELDS {
+            assert!(
+                !obj.contains_key(field),
+                "cold field {field} must be omitted when unchanged"
+            );
+        }
+        assert_eq!(obj.get("turn_active"), Some(&serde_json::Value::Bool(true)));
+
+        // Mutate one cold field (`available_commands`): only that field re-emits.
+        state.available_commands.push(AvailableCommand {
+            name: "compact".into(),
+            description: "Compact".into(),
+            accepts_input: false,
+        });
+        let (omit_third, unchanged_third) = cold.diff(&state);
+        assert!(!omit_third.available_commands);
+        assert!(omit_third.available_modes);
+        assert!(omit_third.config_options);
+        assert!(omit_third.recent_diffs);
+        assert!(omit_third.background_agents);
+        assert!(!unchanged_third.as_slice().contains(&"available_commands"));
+        assert_eq!(unchanged_third.as_slice().len(), 4);
+    }
+
+    #[test]
+    fn drain_coalesced_chunks_merges_burst_and_preserves_trailing_non_chunk() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<AcpBroadcastFrame>(32);
+        let mk = |session: &str, seq: u64, event: Event| AcpBroadcastFrame {
+            session_id: session.into(),
+            seq,
+            event: Arc::new(event),
+        };
+        let first = mk(
+            "s-1",
+            10,
+            Event::AgentMessageChunk {
+                text: "Hello".into(),
+            },
+        );
+        // Queue sibling noise, two follow-up chunks, and a trailing Stopped.
+        tx.send(mk("s-other", 1, Event::ThinkingStarted)).unwrap();
+        tx.send(mk(
+            "s-1",
+            11,
+            Event::AgentMessageChunk { text: ", ".into() },
+        ))
+        .unwrap();
+        tx.send(mk(
+            "s-1",
+            12,
+            Event::AgentMessageChunk {
+                text: "world!".into(),
+            },
+        ))
+        .unwrap();
+        tx.send(mk(
+            "s-1",
+            13,
+            Event::Stopped {
+                reason: "end_turn".into(),
+            },
+        ))
+        .unwrap();
+
+        let (merged, count, pending) = drain_coalesced_chunks(first, "s-1", &mut rx);
+        assert_eq!(count, 3);
+        assert_eq!(merged.seq, 12);
+        match merged.event.as_ref() {
+            Event::AgentMessageChunk { text } => assert_eq!(text, "Hello, world!"),
+            other => panic!("expected coalesced AgentMessageChunk, got {other:?}"),
+        }
+        match pending {
+            PendingNext::Frame(f) => {
+                assert_eq!(f.seq, 13);
+                assert!(matches!(f.event.as_ref(), Event::Stopped { .. }));
+            }
+            other => panic!("expected trailing Stopped frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drain_coalesced_chunks_leaves_single_chunk_unchanged() {
+        let (_tx, mut rx) = tokio::sync::broadcast::channel::<AcpBroadcastFrame>(8);
+        let first = AcpBroadcastFrame {
+            session_id: "s-1".into(),
+            seq: 5,
+            event: Arc::new(Event::AgentMessageChunk {
+                text: "solo".into(),
+            }),
+        };
+        let (merged, count, pending) = drain_coalesced_chunks(first, "s-1", &mut rx);
+        assert_eq!(count, 1);
+        assert_eq!(merged.seq, 5);
+        assert!(matches!(pending, PendingNext::None));
+        match merged.event.as_ref() {
+            Event::AgentMessageChunk { text } => assert_eq!(text, "solo"),
+            other => panic!("expected AgentMessageChunk, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_control_state_and_tail_uses_cache_and_scopes_tail_to_since() {
+        let mut inst = crate::session::Instance::new("t", "/tmp/aoe-snap-tail");
+        inst.id = "s-snap".to_string();
+        inst.agent_name = Some("claude".to_string());
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        use crate::acp::supervisor::BroadcastSink;
+        let sink = crate::acp::supervisor::ChannelSink {
+            tx: state.acp_events_tx.clone(),
+            event_store: Arc::clone(&state.acp_event_store),
+            control_cache: Arc::clone(&state.acp_control_cache),
+        };
+        assert!(sink.publish_persisted(
+            "s-snap",
+            1,
+            &Event::AvailableCommandsUpdated {
+                commands: vec![AvailableCommand {
+                    name: "review".into(),
+                    description: "Review".into(),
+                    accepts_input: false,
+                }],
+            },
+        ));
+        assert!(sink.publish_persisted(
+            "s-snap",
+            2,
+            &Event::UserPromptSent {
+                text: "hi".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+            },
+        ));
+        assert!(sink.publish_persisted(
+            "s-snap",
+            3,
+            &Event::AgentMessageChunk {
+                text: "hello".into(),
+            },
+        ));
+
+        let (reduced, tail, highest) =
+            snapshot_control_state_and_tail(&state, "s-snap", 2, AgentName("claude".into()), None)
+                .await;
+        assert_eq!(highest, 3);
+        assert_eq!(tail.len(), 1, "only events strictly newer than since=2");
+        assert_eq!(tail[0].0, 3);
+        // Full control state from seq 1..=3 survives even though tail starts at since=2.
+        assert_eq!(reduced.available_commands.len(), 1);
+        assert!(reduced.turn_active);
     }
 }

@@ -24,7 +24,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::state::{AcpState, Event};
+use chrono::Utc;
+
+use super::state::{event_mutates_control_state, AcpState, Event};
 
 /// A session's folded control state and how far it has been folded.
 #[derive(Debug, Clone)]
@@ -61,10 +63,12 @@ impl ControlStateCache {
     /// lock is released before the caller touches the slot.
     fn slot(&self, session_id: &str) -> Slot {
         let mut map = lock(&self.sessions);
-        Arc::clone(
-            map.entry(session_id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(None))),
-        )
+        if let Some(slot) = map.get(session_id) {
+            return Arc::clone(slot);
+        }
+        let slot = Arc::new(Mutex::new(None));
+        map.insert(session_id.to_string(), Arc::clone(&slot));
+        slot
     }
 
     /// Fold `event` into the session's cached state, if it has one.
@@ -78,7 +82,12 @@ impl ControlStateCache {
     /// the same id). Either way the log is authoritative and the next reader
     /// rebuilds from it.
     pub fn apply_if_cached(&self, session_id: &str, seq: u64, event: &Event) {
-        let slot = self.slot(session_id);
+        let Some(slot) = ({
+            let map = lock(&self.sessions);
+            map.get(session_id).cloned()
+        }) else {
+            return;
+        };
         let mut guard = lock(&slot);
         let Some(cached) = guard.as_mut() else {
             return;
@@ -90,6 +99,12 @@ impl ControlStateCache {
         }
         if seq != cached.last_seq + 1 {
             *guard = None;
+            return;
+        }
+        if !event_mutates_control_state(event) {
+            cached.state.last_seq = cached.state.last_seq.saturating_add(1);
+            cached.state.updated_at = Utc::now();
+            cached.last_seq = seq;
             return;
         }
         if cached.state.apply_event(event.clone()).is_err() {
@@ -135,9 +150,19 @@ impl ControlStateCache {
 
     #[cfg(test)]
     fn is_cached(&self, session_id: &str) -> bool {
-        let slot = self.slot(session_id);
+        let Some(slot) = ({
+            let map = lock(&self.sessions);
+            map.get(session_id).cloned()
+        }) else {
+            return false;
+        };
         let guard = lock(&slot);
         guard.is_some()
+    }
+
+    #[cfg(test)]
+    fn slot_count(&self) -> usize {
+        lock(&self.sessions).len()
     }
 }
 
@@ -283,5 +308,94 @@ mod tests {
         cache.forget("s-1");
         assert!(!cache.is_cached("s-1"));
         assert!(!cache.get_or_hydrate("s-1", || (seed(), 0)).turn_active);
+    }
+
+    #[test]
+    fn apply_if_cached_never_inserts_slots_for_unhydrated_sessions() {
+        let cache = ControlStateCache::new();
+        cache.apply_if_cached("unhydrated-1", 1, &prompt());
+        cache.apply_if_cached(
+            "unhydrated-2",
+            1,
+            &Event::AgentMessageChunk { text: "hi".into() },
+        );
+        assert_eq!(cache.slot_count(), 0);
+        assert!(!cache.is_cached("unhydrated-1"));
+        assert!(!cache.is_cached("unhydrated-2"));
+    }
+
+    #[test]
+    fn fast_path_non_mutating_events_advance_seq_and_keep_cache_warm() {
+        let cache = ControlStateCache::new();
+        let mut hydrates = 0;
+        let initial = cache.get_or_hydrate("s-1", || {
+            hydrates += 1;
+            (seed(), 0)
+        });
+        let initial_updated_at = initial.updated_at;
+
+        cache.apply_if_cached("s-1", 1, &prompt());
+        cache.apply_if_cached(
+            "s-1",
+            2,
+            &Event::AgentMessageChunk {
+                text: "streaming".into(),
+            },
+        );
+        cache.apply_if_cached(
+            "s-1",
+            3,
+            &Event::ToolCallContent {
+                tool_call_id: "tc-1".into(),
+                content: "stdout".into(),
+            },
+        );
+        cache.apply_if_cached(
+            "s-1",
+            4,
+            &Event::RawAgentUpdate {
+                payload: serde_json::json!({"k": "v"}),
+            },
+        );
+        cache.apply_if_cached(
+            "s-1",
+            5,
+            &Event::ConversationSummary {
+                text: "recap".into(),
+                summarized_until_seq: 4,
+            },
+        );
+        // Exact repeat of seq 5 is a benign no-op.
+        cache.apply_if_cached(
+            "s-1",
+            5,
+            &Event::ConversationSummary {
+                text: "recap".into(),
+                summarized_until_seq: 4,
+            },
+        );
+
+        let mid = cache.get_or_hydrate("s-1", || {
+            hydrates += 1;
+            (seed(), 0)
+        });
+        assert_eq!(hydrates, 1);
+        assert!(mid.turn_active);
+        assert_eq!(mid.last_seq, 5);
+        assert!(mid.updated_at >= initial_updated_at);
+
+        // Following mutating event continues the sequence cleanly.
+        cache.apply_if_cached("s-1", 6, &stopped());
+        let after = cache.get_or_hydrate("s-1", || {
+            hydrates += 1;
+            (seed(), 0)
+        });
+        assert_eq!(hydrates, 1);
+        assert!(!after.turn_active);
+        assert_eq!(after.last_seq, 6);
+
+        // A gap on a fast-path variant still evicts the cache.
+        cache.apply_if_cached("s-1", 8, &Event::AgentMessageChunk { text: "gap".into() });
+        assert!(!cache.is_cached("s-1"));
     }
 }

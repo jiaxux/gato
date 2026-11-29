@@ -1,7 +1,13 @@
 import { useCallback, useMemo, useState } from "react";
 
 import type { ActivityRow } from "../lib/acpTypes";
-import { DEFAULT_HISTORY_WINDOW, HISTORY_WINDOW_STEP, historyWindow } from "../lib/acpHistoryWindow";
+import {
+  DEFAULT_HISTORY_WINDOW,
+  HISTORY_WINDOW_STEP,
+  findLastClearedIndex,
+  historyWindow,
+  setCachedLastClearedIndex,
+} from "../lib/acpHistoryWindow";
 
 export interface HistoryWindowState {
   /** The recent slice of `activity` to render. */
@@ -10,6 +16,17 @@ export interface HistoryWindowState {
   canLoadEarlier: boolean;
   /** Reveal an additional chunk of older history. */
   loadEarlier: () => void;
+}
+
+interface WindowAnchorState {
+  sessionId: string;
+  /** Initial non-zero activity length captured for this session (or lowered on
+   *  retention shrink). Live appends above this length expand `visibleRows`
+   *  purely via arithmetic during render — eliminating synchronous render-phase
+   *  setState double-renders on every appended row. */
+  baseLen: number | null;
+  /** Extra rows revealed by explicit `loadEarlier()` calls. */
+  extraRows: number;
 }
 
 /**
@@ -30,33 +47,50 @@ export function useHistoryWindow(
   activity: ActivityRow[],
   showClearedTurns: boolean,
 ): HistoryWindowState {
-  const [visibleRows, setVisibleRows] = useState(DEFAULT_HISTORY_WINDOW);
-  const [windowSessionId, setWindowSessionId] = useState(sessionId);
-  // Row count the window was last reconciled against. `null` until the
-  // transcript first populates, so the initial recent-first load lands as
-  // the DEFAULT window rather than being treated as growth (which would
-  // render the whole first page instead of just its tail).
-  const [anchorLen, setAnchorLen] = useState<number | null>(null);
-  if (windowSessionId !== sessionId) {
-    setWindowSessionId(sessionId);
-    setVisibleRows(DEFAULT_HISTORY_WINDOW);
-    setAnchorLen(activity.length > 0 ? activity.length : null);
-  } else if (anchorLen === null) {
-    if (activity.length > 0) setAnchorLen(activity.length);
-  } else if (activity.length !== anchorLen) {
-    // Grow the window by exactly the rows added so the start index holds
-    // and on-screen rows don't fold. A shrink (retention trim) just
-    // resyncs the anchor; the smaller set renders whole.
-    if (activity.length > anchorLen) {
-      setVisibleRows((v) => v + (activity.length - anchorLen));
-    }
-    setAnchorLen(activity.length);
+  const [anchor, setAnchor] = useState<WindowAnchorState>(() => ({
+    sessionId,
+    baseLen: activity.length > 0 ? activity.length : null,
+    extraRows: 0,
+  }));
+
+  let effectiveBaseLen = anchor.baseLen;
+  let effectiveExtraRows = anchor.extraRows;
+  if (anchor.sessionId !== sessionId) {
+    effectiveBaseLen = activity.length > 0 ? activity.length : null;
+    effectiveExtraRows = 0;
+    setAnchor({ sessionId, baseLen: effectiveBaseLen, extraRows: 0 });
+  } else if (anchor.baseLen === null && activity.length > 0) {
+    effectiveBaseLen = activity.length;
+    setAnchor((prev) => (prev.sessionId === sessionId && prev.baseLen === null ? { ...prev, baseLen: activity.length } : prev));
+  } else if (anchor.baseLen !== null && activity.length < anchor.baseLen) {
+    // Rare retention trim: lower the base length so subsequent growth resumes cleanly.
+    effectiveBaseLen = activity.length;
+    setAnchor((prev) =>
+      prev.sessionId === sessionId && prev.baseLen !== null && activity.length < prev.baseLen
+        ? { ...prev, baseLen: activity.length }
+        : prev,
+    );
   }
+
+  // Derive the effective window size arithmetically on every append (zero
+  // render-phase setState calls and zero double-renders during streaming).
+  const growth = effectiveBaseLen !== null && activity.length > effectiveBaseLen ? activity.length - effectiveBaseLen : 0;
+  const visibleRows = DEFAULT_HISTORY_WINDOW + effectiveExtraRows + growth;
+
   const { start, canLoadEarlier } = useMemo(
     () => historyWindow(activity, visibleRows, showClearedTurns),
     [activity, visibleRows, showClearedTurns],
   );
-  const windowedActivity = useMemo(() => (start === 0 ? activity : activity.slice(start)), [activity, start]);
-  const loadEarlier = useCallback(() => setVisibleRows((v) => v + HISTORY_WINDOW_STEP), []);
+  const windowedActivity = useMemo(() => {
+    if (start === 0) return activity;
+    const sliced = activity.slice(start);
+    const clearIdx = findLastClearedIndex(activity);
+    setCachedLastClearedIndex(sliced, clearIdx >= start ? clearIdx - start : -1);
+    return sliced;
+  }, [activity, start]);
+  const loadEarlier = useCallback(
+    () => setAnchor((prev) => ({ ...prev, extraRows: prev.extraRows + HISTORY_WINDOW_STEP })),
+    [],
+  );
   return { windowedActivity, canLoadEarlier, loadEarlier };
 }

@@ -1032,28 +1032,6 @@ impl HomeView {
         if width == 0 || view.total_lines == 0 {
             return None;
         }
-        // The structured preview's transcript is its own line source: the
-        // view re-derives the same pre-wrapped rows the renderer painted
-        // (see `wrapped_transcript`), so (row, column) slicing below maps
-        // one-to-one onto the on-screen cells. Terminal previews keep
-        // reading the tmux capture cache.
-        #[cfg(feature = "serve")]
-        let structured_lines = self
-            .structured_preview
-            .as_ref()
-            .filter(|v| {
-                self.selected_session
-                    .as_deref()
-                    .is_some_and(|id| id == v.session_id())
-            })
-            .map(|v| v.selection_text(width));
-        #[cfg(feature = "serve")]
-        let lines = match structured_lines.as_ref() {
-            Some(text) => text,
-            None => self.active_preview_cache().parsed_text.as_ref()?,
-        };
-        #[cfg(not(feature = "serve"))]
-        let lines = self.active_preview_cache().parsed_text.as_ref()?;
         // Resolve `from_bottom` distances to absolute indices against the
         // SAME `total_lines` the renderer used this frame, so the copied
         // range matches the painted highlight cell for cell.
@@ -1061,7 +1039,55 @@ impl HomeView {
         if start_line == end_line && start_col == end_col {
             return None;
         }
+        // The structured preview's transcript is its own line source ONLY when
+        // ViewMode::Structured is active: read directly from the cached wrapped
+        // lines in O(log B + selected_rows) instead of rebuilding the whole
+        // transcript. Terminal/Tool previews read the tmux capture cache.
+        #[cfg(feature = "serve")]
+        let structured_view = matches!(self.view_mode, ViewMode::Structured)
+            .then(|| {
+                self.structured_preview.as_ref().filter(|v| {
+                    self.selected_session
+                        .as_deref()
+                        .is_some_and(|id| id == v.session_id())
+                })
+            })
+            .flatten();
         let mut out = String::new();
+        #[cfg(feature = "serve")]
+        if let Some(sv) = structured_view {
+            let mut next_expected = start_line;
+            sv.for_each_wrapped_line(
+                width,
+                start_line,
+                end_line.saturating_add(1),
+                |line_idx, line| {
+                    while next_expected < line_idx {
+                        out.push('\n');
+                        next_expected += 1;
+                    }
+                    let from = if line_idx == start_line { start_col } else { 0 };
+                    let to_excl = if line_idx == end_line {
+                        end_col.saturating_add(1).min(width)
+                    } else {
+                        width
+                    };
+                    if to_excl > from {
+                        let slice = slice_line_columns(line, from, to_excl, width);
+                        out.push_str(slice.trim_end());
+                    }
+                    if line_idx < end_line {
+                        out.push('\n');
+                    }
+                    next_expected = line_idx + 1;
+                },
+            );
+            if out.chars().all(char::is_whitespace) {
+                return None;
+            }
+            return Some(out);
+        }
+        let lines = self.active_preview_cache().parsed_text.as_ref()?;
         for line_idx in start_line..=end_line {
             let from = if line_idx == start_line { start_col } else { 0 };
             let to_excl = if line_idx == end_line {
@@ -3549,6 +3575,9 @@ impl HomeView {
     /// preview-on-select and the active-view liveness check.
     #[cfg(feature = "serve")]
     pub(in crate::tui) fn selected_structured_session(&self) -> Option<String> {
+        if !matches!(self.view_mode, ViewMode::Structured) {
+            return None;
+        }
         let id = self.selected_session.clone()?;
         let inst = self.get_instance(&id)?;
         let previewable = inst.is_structured()

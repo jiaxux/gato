@@ -20,13 +20,15 @@
 use anyhow::Result;
 use crossterm::event::Event as CrosstermEvent;
 use ratatui::layout::Rect;
+use ratatui::text::Line;
 use ratatui::Frame;
 use tokio::time::Instant;
 
 use super::state::{StructuredViewState, ToastKind};
 use super::{
-    apply_ws_message, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
-    PluginPoll, ViewSetup,
+    apply_bg_result, apply_ws_message, drain_plugin_toast, drain_ready_ws_messages,
+    handle_terminal_event, render, set_toast, setup_view, BgResult, EventOutcome, PluginPoll,
+    ViewSetup, WS_DRAIN_BATCH_LIMIT,
 };
 use crate::acp::client::{DaemonEndpoint, WsError, WsMessage};
 use crate::tui::styles::Theme;
@@ -39,6 +41,7 @@ pub enum EmbeddedEvent {
     Ws(Option<Result<WsMessage, WsError>>),
     Plugin(PluginPoll),
     SessionInfo(super::ViewSideInfo),
+    Bg(BgResult),
 }
 
 pub struct EmbeddedView {
@@ -46,6 +49,7 @@ pub struct EmbeddedView {
     toast_deadline: Option<Instant>,
     plugin_rx: tokio::sync::mpsc::Receiver<PluginPoll>,
     session_info_rx: tokio::sync::mpsc::Receiver<super::ViewSideInfo>,
+    bg_rx: tokio::sync::mpsc::Receiver<BgResult>,
     /// Preview vs. interactive. A view is mounted (streaming, rendered
     /// in the preview pane) as soon as its session is selected, but the
     /// keyboard only routes to it once activated (Enter), the same
@@ -65,12 +69,14 @@ impl EmbeddedView {
             startup_toast,
             plugin_rx,
             session_info_rx,
+            bg_rx,
         } = setup_view(endpoint, session_id).await?;
         let mut view = Self {
             state,
             toast_deadline: None,
             plugin_rx,
             session_info_rx,
+            bg_rx,
             active: false,
         };
         if let Some(text) = startup_toast {
@@ -98,16 +104,19 @@ impl EmbeddedView {
         );
         let http =
             crate::acp::client::HttpClient::new(endpoint.clone()).expect("fake endpoint client");
+        let mut state = crate::tui::structured_view::StructuredViewState::new(
+            session_id.into(),
+            endpoint,
+            http,
+            None,
+        );
+        let bg_rx = state.bg_rx.take().expect("fresh state has bg_rx");
         Self {
-            state: crate::tui::structured_view::StructuredViewState::new(
-                session_id.into(),
-                endpoint,
-                http,
-                None,
-            ),
+            state,
             toast_deadline: None,
             plugin_rx: tokio::sync::mpsc::channel(1).1,
             session_info_rx: tokio::sync::mpsc::channel(1).1,
+            bg_rx,
             active: false,
         }
     }
@@ -158,26 +167,36 @@ impl EmbeddedView {
     /// can wake us, mirroring the full-screen loop's do-not-spin
     /// behavior after a failed reconnect.
     pub async fn next_event(&mut self) -> EmbeddedEvent {
-        let ws = self.state.ws.as_mut();
+        let has_ws = self.state.ws.is_some();
         tokio::select! {
             msg = async {
-                match ws {
-                    Some(handle) => handle.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => EmbeddedEvent::Ws(msg),
+                self.state
+                    .ws
+                    .as_mut()
+                    .expect("guarded by has_ws")
+                    .recv()
+                    .await
+            }, if has_ws => EmbeddedEvent::Ws(msg),
+            Some(bg) = self.bg_rx.recv() => EmbeddedEvent::Bg(bg),
             Some(poll) = self.plugin_rx.recv() => EmbeddedEvent::Plugin(poll),
             Some(side) = self.session_info_rx.recv() => EmbeddedEvent::SessionInfo(side),
         }
     }
 
-    /// Apply one event from [`next_event`]. May perform HTTP work
-    /// (replay, drain, reconnect); the caller must not race this
-    /// against other futures.
-    pub async fn apply_event(&mut self, event: EmbeddedEvent) {
+    /// Apply one event from [`next_event`], draining up to 127 additional
+    /// ready WebSocket messages in the same batch. Returns `true` when the
+    /// event should trigger an immediate repaint (bypassing streaming repaint
+    /// coalescing), or `false` when it may coalesce onto the dirty timer.
+    pub async fn apply_event(&mut self, event: EmbeddedEvent) -> bool {
         match event {
             EmbeddedEvent::Ws(Some(msg)) => {
-                apply_ws_message(&mut self.state, &mut self.toast_deadline, msg).await;
+                let mut urgent = apply_ws_message(&mut self.state, &mut self.toast_deadline, msg);
+                urgent |= drain_ready_ws_messages(
+                    &mut self.state,
+                    &mut self.toast_deadline,
+                    WS_DRAIN_BATCH_LIMIT.saturating_sub(1),
+                );
+                urgent
             }
             EmbeddedEvent::Ws(None) => {
                 // Channel closed without an error frame: treat as a
@@ -191,6 +210,7 @@ impl EmbeddedView {
                     "ws closed".into(),
                     ToastKind::Error,
                 );
+                true
             }
             EmbeddedEvent::Plugin(poll) => {
                 if let Some(commands) = poll.commands {
@@ -198,15 +218,31 @@ impl EmbeddedView {
                 }
                 self.state.ingest_plugin_ui(poll.snapshot);
                 drain_plugin_toast(&mut self.state, &mut self.toast_deadline);
+                true
             }
-            EmbeddedEvent::SessionInfo(side) => super::apply_side_info(&mut self.state, side),
+            EmbeddedEvent::SessionInfo(side) => {
+                super::apply_side_info(&mut self.state, side);
+                true
+            }
+            EmbeddedEvent::Bg(res) => {
+                apply_bg_result(&mut self.state, &mut self.toast_deadline, res)
+            }
         }
     }
 
+    /// Drain up to `WS_DRAIN_BATCH_LIMIT` already-buffered WS messages right
+    /// before a coalesced streaming paint.
+    pub fn drain_ready_ws(&mut self) {
+        let _ = drain_ready_ws_messages(
+            &mut self.state,
+            &mut self.toast_deadline,
+            WS_DRAIN_BATCH_LIMIT,
+        );
+    }
+
     /// Route one terminal event (key / paste / mouse) through the
-    /// shared intent dispatcher. Returns `true` when the user asked to
-    /// exit the view (Esc from the transcript).
-    pub async fn handle_event(&mut self, evt: CrosstermEvent) -> Result<bool> {
+    /// shared intent dispatcher.
+    pub async fn handle_event(&mut self, evt: CrosstermEvent) -> Result<EventOutcome> {
         handle_terminal_event(&mut self.state, evt, &mut self.toast_deadline).await
     }
 
@@ -227,11 +263,10 @@ impl EmbeddedView {
         changed || (self.state.toast.is_some() != had_toast)
     }
 
-    /// Render into `area` (the home view's preview body). Also stashes
-    /// the computed layout, in real frame coordinates, so subsequent
-    /// mouse events hit-test against what is actually on screen.
-    /// Returns the transcript geometry so the home view can point its
-    /// drag-select machinery at the painted rows.
+    /// Render into `area` (the home view's preview body). Computes layout once
+    /// per frame and stashes it on state so mouse events hit-test against what
+    /// is actually on screen. Returns the transcript geometry so the home view
+    /// can point its drag-select machinery at the painted rows.
     pub fn render(
         &mut self,
         frame: &mut Frame,
@@ -246,27 +281,64 @@ impl EmbeddedView {
         // (it grew up full-screen) and skips cells with no content, so
         // reset the area first or stale text shows through.
         frame.render_widget(ratatui::widgets::Clear, area);
-        self.state.layout = Some(render::compute_layout(area, &self.state));
-        Some(render::render(frame, area, theme, &self.state, self.active))
+        let layout = render::compute_layout(area, &self.state);
+        self.state.layout = Some(layout);
+        Some(render::render_with_layout(
+            frame,
+            area,
+            layout,
+            theme,
+            &self.state,
+            self.active,
+        ))
+    }
+
+    /// Ensure the wrapped line cache is warm at `width` (reusing any theme the
+    /// renderer already painted with) and return `(cache_generation, total_lines)`.
+    pub fn wrapped_cache_meta(&self, width: u16) -> (u64, usize) {
+        let mut cache = self.state.render_cache.borrow_mut();
+        cache.ensure_updated(&self.state, None, width);
+        (cache.generation(), cache.total_lines())
+    }
+
+    /// Borrow one cached wrapped line by absolute index in O(log B) without
+    /// rebuilding or cloning the transcript.
+    pub fn with_wrapped_line<R>(
+        &self,
+        width: u16,
+        line_idx: usize,
+        f: impl FnOnce(Option<&Line<'static>>) -> R,
+    ) -> R {
+        let mut cache = self.state.render_cache.borrow_mut();
+        cache.ensure_updated(&self.state, None, width);
+        cache.with_line_at(line_idx, f)
+    }
+
+    /// Visit cached wrapped lines in `[start, end)` in O(log B + (end - start))
+    /// without cloning the transcript.
+    pub fn for_each_wrapped_line(
+        &self,
+        width: u16,
+        start: usize,
+        end: usize,
+        f: impl FnMut(usize, &Line<'static>),
+    ) {
+        let mut cache = self.state.render_cache.borrow_mut();
+        cache.ensure_updated(&self.state, None, width);
+        cache.for_each_line_in_range(start, end, f);
     }
 
     /// The transcript as the exact pre-wrapped rows the last render
-    /// painted at `width` columns. The home view's selection extraction
-    /// slices these by (row, column), so they must match the on-screen
-    /// geometry; sharing `wrapped_transcript` with the renderer
-    /// guarantees it. Styles are irrelevant to extraction, so a default
-    /// theme keeps this callable without one.
+    /// painted at `width` columns, served directly from the render cache.
+    #[allow(dead_code)]
     pub fn selection_text(&self, width: u16) -> ratatui::text::Text<'static> {
-        render::wrapped_transcript(&self.state, &crate::tui::styles::Theme::default(), width)
+        render::wrapped_transcript(&self.state, None, width)
     }
 
-    /// Paste text into the composer, focusing it if needed, then load the
-    /// file index when the paste leaves an open `@`-mention. Mirrors the
-    /// interactive paste path (`CrosstermEvent::Paste`) so buffered paste
-    /// forwarded from the home view opens the mention picker in the same
-    /// state a direct paste would.
+    /// Paste text into the composer, focusing it if needed, then kick off a
+    /// non-blocking file index load when the paste leaves an open `@`-mention.
     pub async fn paste_text_with_file_load(&mut self, text: &str) {
         super::paste_into_composer(&mut self.state, text);
-        super::ensure_files_loaded(&mut self.state, &mut self.toast_deadline).await;
+        super::trigger_files_load(&mut self.state);
     }
 }

@@ -146,6 +146,13 @@ pub struct TranscriptModel {
     rows: Vec<TranscriptRow>,
     /// Fast membership test for row ids (seq disambiguation, answer dedupe).
     row_ids: HashSet<String>,
+    /// `tool_call_id -> row index` for `ToolStart` rows so `find_tool_start`
+    /// is O(1) instead of scanning `rows`. Rebuilt whenever rows are removed.
+    tool_start_index: HashMap<String, usize>,
+    /// `tool_call_id`s with an open `ToolStart` that have not yet reached a
+    /// terminal row, so `sweep_open_tools` is O(T_open) instead of scanning
+    /// the whole transcript and cloning `terminal_tools`.
+    open_tools: HashSet<String>,
     /// tool_call_ids that reached a terminal row (`tool_complete` /
     /// `tool_error` / `tool_stopped`), so the sweep and a re-completion do not
     /// double-close.
@@ -188,6 +195,8 @@ impl TranscriptModel {
         Self {
             rows: Vec::new(),
             row_ids: HashSet::new(),
+            tool_start_index: HashMap::new(),
+            open_tools: HashSet::new(),
             terminal_tools: HashSet::new(),
             tool_outputs: HashMap::new(),
             elicitation_tool_ids: HashSet::new(),
@@ -590,6 +599,7 @@ impl TranscriptModel {
             base_id
         };
         self.terminal_tools.insert(tool_call_id.to_string());
+        self.open_tools.remove(tool_call_id);
         let mut row = TranscriptRow::new(
             row_id,
             format!("tool-{tool_call_id}"),
@@ -619,7 +629,7 @@ impl TranscriptModel {
         // An update with no preceding start would be dropped; synthesize one so
         // the update lands and a card renders (#1713). The synth carries the
         // update's fields directly, so no follow-up patch is needed.
-        if self.find_tool_start(tool_call_id).is_none() {
+        let Some(idx) = self.find_tool_start(tool_call_id) else {
             let mut synth = synth_tool_start_row(
                 tool_call_id,
                 title,
@@ -635,10 +645,7 @@ impl TranscriptModel {
             }
             self.turn_has_output = true;
             return vec![self.append(synth)];
-        }
-        let idx = self
-            .find_tool_start(tool_call_id)
-            .expect("tool_start present (checked above)");
+        };
         let row = &mut self.rows[idx];
         if let Some(t) = title {
             row.text = t.to_string();
@@ -673,26 +680,18 @@ impl TranscriptModel {
     /// "stopped", not "done" or "failed", because its outcome was never
     /// reported (#1646).
     fn sweep_open_tools(&mut self, seq: u64) -> Vec<TranscriptDelta> {
-        // Collect open ids first (immutable borrow) so the appends below do not
-        // re-scan the rows they add. Dedupe by tool_call_id because pre-fix logs
-        // can carry duplicate tool_start rows for one call.
-        let mut open: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = self.terminal_tools.clone();
-        for row in &self.rows {
-            if row.kind != TranscriptRowKind::ToolStart {
-                continue;
-            }
-            let Some(id) = row.tool_call_id.as_ref() else {
-                continue;
-            };
-            if seen.insert(id.clone()) {
-                open.push(id.clone());
-            }
+        if self.open_tools.is_empty() {
+            return Vec::new();
         }
+        let mut open: Vec<String> = self.open_tools.drain().collect();
+        // Preserve start-row chronological order so swept rows are deterministic.
+        open.sort_by_key(|id| self.tool_start_index.get(id).copied().unwrap_or(usize::MAX));
         let now = Utc::now();
-        let mut deltas = Vec::new();
+        let mut deltas = Vec::with_capacity(open.len());
         for id in open {
-            self.terminal_tools.insert(id.clone());
+            if !self.terminal_tools.insert(id.clone()) {
+                continue;
+            }
             let buffered = self.tool_outputs.remove(&id).unwrap_or_default();
             let mut row = TranscriptRow::new(
                 format!("stopped-{id}-{seq}"),
@@ -708,8 +707,8 @@ impl TranscriptModel {
     }
 
     /// Remove every row carrying `tool_call_id` (an AskUserQuestion card
-    /// superseded by its elicitation form). Rebuilds the id set since indices
-    /// shift.
+    /// superseded by its elicitation form). Rebuilds the id set and
+    /// `tool_start_index` since indices shift.
     fn remove_rows_for_tool(&mut self, tool_call_id: &str) -> Vec<TranscriptDelta> {
         let mut removed = Vec::new();
         self.rows.retain(|r| {
@@ -720,15 +719,35 @@ impl TranscriptModel {
                 true
             }
         });
+        self.open_tools.remove(tool_call_id);
         if !removed.is_empty() {
-            self.row_ids = self.rows.iter().map(|r| r.id.clone()).collect();
+            self.row_ids.clear();
+            self.tool_start_index.clear();
+            for (idx, r) in self.rows.iter().enumerate() {
+                self.row_ids.insert(r.id.clone());
+                if r.kind == TranscriptRowKind::ToolStart {
+                    if let Some(ref tcid) = r.tool_call_id {
+                        self.tool_start_index.entry(tcid.clone()).or_insert(idx);
+                    }
+                }
+            }
         }
         removed
     }
 
-    /// Push a row, keeping the id set current, and return its `Append` delta.
+    /// Push a row, keeping the id set and tool indices current, and return its
+    /// `Append` delta.
     fn append(&mut self, row: TranscriptRow) -> TranscriptDelta {
+        let idx = self.rows.len();
         self.row_ids.insert(row.id.clone());
+        if row.kind == TranscriptRowKind::ToolStart {
+            if let Some(ref tcid) = row.tool_call_id {
+                self.tool_start_index.entry(tcid.clone()).or_insert(idx);
+                if !self.terminal_tools.contains(tcid) {
+                    self.open_tools.insert(tcid.clone());
+                }
+            }
+        }
         self.rows.push(row.clone());
         TranscriptDelta::Append(row)
     }
@@ -763,10 +782,7 @@ impl TranscriptModel {
     }
 
     fn find_tool_start(&self, tool_call_id: &str) -> Option<usize> {
-        self.rows.iter().position(|r| {
-            r.kind == TranscriptRowKind::ToolStart
-                && r.tool_call_id.as_deref() == Some(tool_call_id)
-        })
+        self.tool_start_index.get(tool_call_id).copied()
     }
 }
 
@@ -883,6 +899,7 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
 /// `?view=rows` page cannot clobber a richer start already buffered
 /// (#1713/#2711). Idempotent, so it absorbs the WS/replay overlap without a
 /// seq gate.
+#[allow(dead_code)]
 pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: TranscriptRow) {
     let Some(idx) = rows.iter().position(|r| r.id == incoming.id) else {
         rows.push(incoming);
@@ -908,10 +925,87 @@ pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: Tra
 /// `Patch` delta carries the full row), appending when the id is absent
 /// (e.g. a Patch that lands before its Append after a reconnect). The Rust
 /// twin of the web's `patchServerRow`.
+#[allow(dead_code)]
 pub(crate) fn patch_transcript_row(rows: &mut Vec<TranscriptRow>, row: TranscriptRow) {
     match rows.iter().position(|r| r.id == row.id) {
         Some(idx) => rows[idx] = row,
         None => rows.push(row),
+    }
+}
+
+/// O(1) indexed counterpart to `upsert_transcript_row`, maintaining a
+/// `row.id -> index` map alongside `rows`. Reconciles one server-folded row
+/// by id: new ids append and record their index; duplicate `ToolStart` rows
+/// merge in place so a sparse synth start cannot clobber a richer start; any
+/// other existing id is replaced in place.
+pub fn upsert_transcript_row_indexed(
+    rows: &mut Vec<TranscriptRow>,
+    index: &mut HashMap<String, usize>,
+    incoming: TranscriptRow,
+) {
+    let idx = match index.get(&incoming.id).copied() {
+        Some(i) if rows.get(i).is_some_and(|r| r.id == incoming.id) => Some(i),
+        Some(_) => {
+            let found = rows.iter().position(|r| r.id == incoming.id);
+            if let Some(i) = found {
+                index.insert(incoming.id.clone(), i);
+            } else {
+                index.remove(&incoming.id);
+            }
+            found
+        }
+        None => None,
+    };
+    let Some(idx) = idx else {
+        let idx = rows.len();
+        index.insert(incoming.id.clone(), idx);
+        rows.push(incoming);
+        return;
+    };
+    let prev = &rows[idx];
+    if prev.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
+        if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
+            let merged = merge_tool_start(prev_tool, inc_tool);
+            let name = merged.name.clone();
+            let started_at = merged.started_at;
+            let row = &mut rows[idx];
+            row.text = name;
+            row.at = started_at;
+            row.tool = Some(merged);
+            return;
+        }
+    }
+    rows[idx] = incoming;
+}
+
+/// O(1) indexed counterpart to `patch_transcript_row`, maintaining a
+/// `row.id -> index` map alongside `rows`. Replaces the row with `row.id` in
+/// place, or appends it and records its index when absent.
+pub fn patch_transcript_row_indexed(
+    rows: &mut Vec<TranscriptRow>,
+    index: &mut HashMap<String, usize>,
+    row: TranscriptRow,
+) {
+    let idx = match index.get(&row.id).copied() {
+        Some(i) if rows.get(i).is_some_and(|r| r.id == row.id) => Some(i),
+        Some(_) => {
+            let found = rows.iter().position(|r| r.id == row.id);
+            if let Some(i) = found {
+                index.insert(row.id.clone(), i);
+            } else {
+                index.remove(&row.id);
+            }
+            found
+        }
+        None => None,
+    };
+    match idx {
+        Some(i) => rows[i] = row,
+        None => {
+            let i = rows.len();
+            index.insert(row.id.clone(), i);
+            rows.push(row);
+        }
     }
 }
 
@@ -1950,5 +2044,143 @@ mod tests {
         ]);
         assert!(m.rows().is_empty());
         assert_eq!(m.last_seq(), 5);
+    }
+
+    #[test]
+    fn tool_start_index_and_open_tools_stay_synced_after_elicitation_removal() {
+        let mut m = TranscriptModel::new();
+        m.apply_event(
+            1,
+            &Event::ToolCallStarted {
+                tool_call: tool("tc-ask", "AskUserQuestion"),
+            },
+        );
+        m.apply_event(
+            2,
+            &Event::ToolCallStarted {
+                tool_call: tool("tc-after", "Terminal"),
+            },
+        );
+        // Removing tc-ask shifts tc-after from index 1 to index 0.
+        m.apply_event(
+            3,
+            &Event::ElicitationRequested {
+                elicitation: elicitation("e-1", Some("tc-ask")),
+            },
+        );
+        // Updating tc-after must still find and patch its shifted index.
+        let deltas = m.apply_event(
+            4,
+            &Event::ToolCallUpdated {
+                tool_call_id: "tc-after".into(),
+                title: Some("Bash".into()),
+                args_preview: Some(r#"{"command":"pwd"}"#.into()),
+                started_at: None,
+                diffs: None,
+            },
+        );
+        assert!(
+            matches!(deltas.as_slice(), [TranscriptDelta::Patch { id, .. }] if id == "start-tc-after")
+        );
+        let row = row_by_id(&m, "start-tc-after").unwrap();
+        assert_eq!(row.text, "Bash");
+        assert_eq!(
+            row.tool.as_ref().unwrap().args_preview,
+            r#"{"command":"pwd"}"#
+        );
+
+        // Sweeping at turn end must close only tc-after, never the removed tc-ask.
+        m.apply_event(
+            5,
+            &Event::Stopped {
+                reason: "user_stopped".into(),
+            },
+        );
+        let stopped: Vec<&str> = m
+            .rows()
+            .iter()
+            .filter(|r| r.kind == TranscriptRowKind::ToolStopped)
+            .map(|r| r.tool_call_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(stopped, vec!["tc-after"]);
+    }
+
+    #[test]
+    fn sweep_open_tools_preserves_start_row_order() {
+        let m = fold(vec![
+            Event::ToolCallStarted {
+                tool_call: tool("first", "A"),
+            },
+            Event::ToolCallStarted {
+                tool_call: tool("second", "B"),
+            },
+            Event::ToolCallStarted {
+                tool_call: tool("third", "C"),
+            },
+            completed("second", false, "ok"),
+            Event::Stopped {
+                reason: "cancelled".into(),
+            },
+        ]);
+        let stopped: Vec<&str> = m
+            .rows()
+            .iter()
+            .filter(|r| r.kind == TranscriptRowKind::ToolStopped)
+            .map(|r| r.tool_call_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(stopped, vec!["first", "third"]);
+    }
+
+    #[test]
+    fn indexed_upsert_and_patch_maintain_index_and_merge_tool_starts() {
+        let mut rows = Vec::new();
+        let mut index = HashMap::new();
+
+        let mut rich = TranscriptRow::new(
+            "start-t1".into(),
+            "tool-t1".into(),
+            TranscriptRowKind::ToolStart,
+            "Bash".into(),
+        );
+        rich.tool_call_id = Some("t1".into());
+        rich.tool = Some(ToolCall {
+            args_preview: r#"{"command":"cargo test"}"#.into(),
+            started_at: at(120),
+            ..tool("t1", "Bash")
+        });
+        upsert_transcript_row_indexed(&mut rows, &mut index, rich);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(index.get("start-t1"), Some(&0));
+
+        // Sparse synth start merges without clobbering richer fields.
+        let sparse = synth_tool_start_row("t1", None, None, at(100));
+        upsert_transcript_row_indexed(&mut rows, &mut index, sparse);
+        assert_eq!(rows.len(), 1);
+        let tc = rows[0].tool.as_ref().unwrap();
+        assert_eq!(tc.kind, "execute");
+        assert_eq!(tc.args_preview, r#"{"command":"cargo test"}"#);
+        assert_eq!(tc.started_at, at(120));
+
+        // Patching an absent row appends and indexes it.
+        let msg = TranscriptRow::new(
+            "msg-1".into(),
+            "g1".into(),
+            TranscriptRowKind::Message,
+            "v1".into(),
+        );
+        patch_transcript_row_indexed(&mut rows, &mut index, msg);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(index.get("msg-1"), Some(&1));
+
+        // Patching an existing row replaces in place.
+        let msg2 = TranscriptRow::new(
+            "msg-1".into(),
+            "g1".into(),
+            TranscriptRowKind::Message,
+            "v2".into(),
+        );
+        patch_transcript_row_indexed(&mut rows, &mut index, msg2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].text, "v2");
     }
 }

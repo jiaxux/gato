@@ -1216,6 +1216,63 @@ pub enum Event {
     },
 }
 
+/// Returns `false` for events whose `AcpState::apply_event` arm is a pure
+/// no-op (only advancing `last_seq` and `updated_at`, and never returning an
+/// error). Callers such as `ControlStateCache` can fast-path these variants
+/// without cloning their payloads (including high-frequency streaming
+/// `AgentMessageChunk` and `ToolCallContent` frames).
+pub fn event_mutates_control_state(event: &Event) -> bool {
+    match event {
+        Event::AgentMessageChunk { .. }
+        | Event::ToolCallContent { .. }
+        | Event::RawAgentUpdate { .. }
+        | Event::ConversationSummary { .. }
+        | Event::SessionTitleSuggested { .. }
+        | Event::ModeSwitchFailed { .. }
+        | Event::WakeupScheduled { .. }
+        | Event::MonitorArmed { .. } => false,
+        Event::PlanUpdated { .. }
+        | Event::TodoListUpdated { .. }
+        | Event::ToolCallStarted { .. }
+        | Event::ToolCallCompleted { .. }
+        | Event::ToolCallUpdated { .. }
+        | Event::ApprovalRequested { .. }
+        | Event::ApprovalResolved { .. }
+        | Event::ElicitationRequested { .. }
+        | Event::ElicitationResolved { .. }
+        | Event::DiffEmitted { .. }
+        | Event::ThinkingStarted
+        | Event::ThinkingEnded
+        | Event::RateLimit { .. }
+        | Event::RateLimitAutoResumed { .. }
+        | Event::UsageUpdated { .. }
+        | Event::ModeChanged { .. }
+        | Event::ModesAvailable { .. }
+        | Event::CurrentModeChanged { .. }
+        | Event::AvailableCommandsUpdated { .. }
+        | Event::ConfigOptionsUpdated { .. }
+        | Event::ConfigOptionSwitchFailed { .. }
+        | Event::PromptRuntimeError { .. }
+        | Event::CancelRequested { .. }
+        | Event::Stopped { .. }
+        | Event::AgentStartupError { .. }
+        | Event::IncompatibleAgent { .. }
+        | Event::UserPromptSent { .. }
+        | Event::UserDiffCommentsPrompt { .. }
+        | Event::PromptCapabilities { .. }
+        | Event::AcpSessionAssigned { .. }
+        | Event::SessionContextReset { .. }
+        | Event::SessionCleared
+        | Event::ConversationCompactionStarted
+        | Event::ConversationCompacted
+        | Event::PromptRejected { .. }
+        | Event::AgentSwitched { .. }
+        | Event::BackgroundAgentLaunched { .. }
+        | Event::BackgroundAgentProgress { .. }
+        | Event::BackgroundAgentCompleted { .. } => true,
+    }
+}
+
 impl AcpState {
     /// Apply a single event. Returns the new `last_seq` on success.
     pub fn apply_event(&mut self, event: Event) -> Result<u64, StateError> {
@@ -2484,5 +2541,72 @@ mod tests {
             s.rate_limit.is_none(),
             "RateLimitAutoResumed must clear the rate-limit snapshot"
         );
+    }
+
+    #[test]
+    fn event_mutates_control_state_matches_apply_event_no_op_arms() {
+        let no_op_events = vec![
+            Event::AgentMessageChunk { text: "hi".into() },
+            Event::ToolCallContent {
+                tool_call_id: "tc-1".into(),
+                content: "output".into(),
+            },
+            Event::RawAgentUpdate {
+                payload: serde_json::json!({"raw": true}),
+            },
+            Event::ConversationSummary {
+                text: "summary".into(),
+                summarized_until_seq: 10,
+            },
+            Event::SessionTitleSuggested {
+                title: "title".into(),
+            },
+            Event::ModeSwitchFailed {
+                mode_id: "plan".into(),
+                reason: "nope".into(),
+            },
+            Event::WakeupScheduled {
+                at: Utc::now(),
+                reason: None,
+            },
+            Event::MonitorArmed { description: None },
+        ];
+        for ev in no_op_events {
+            assert!(
+                !event_mutates_control_state(&ev),
+                "{ev:?} should not mutate control state"
+            );
+            let mut before = fresh_state();
+            let mut after = before.clone();
+            let seq = after.apply_event(ev).expect("no-op event never errors");
+            assert_eq!(seq, 1);
+            assert!(after.updated_at >= before.updated_at);
+            // Align only the metadata fields that apply_event always bumps.
+            before.last_seq = after.last_seq;
+            before.updated_at = after.updated_at;
+            assert_eq!(
+                serde_json::to_value(&before).unwrap(),
+                serde_json::to_value(&after).unwrap()
+            );
+        }
+
+        let mutating_events = vec![
+            prompt("go"),
+            Event::ThinkingStarted,
+            Event::ThinkingEnded,
+            Event::Stopped {
+                reason: "end_turn".into(),
+            },
+            caps(true),
+            Event::SessionCleared,
+            Event::ConversationCompactionStarted,
+            Event::ConversationCompacted,
+        ];
+        for ev in mutating_events {
+            assert!(
+                event_mutates_control_state(&ev),
+                "{ev:?} should mutate control state"
+            );
+        }
     }
 }

@@ -88,26 +88,28 @@ pub enum Order {
     Desc,
 }
 
-/// Build an `AND event_json NOT LIKE ?` SQL fragment (one per discriminant in
-/// `prefixes`) plus the matching bound LIKE patterns, newline-joined for
-/// readable queries. Used both to pin events against retention eviction and to
-/// exclude them from activity scans; the caller supplies the set, so this
-/// module stays payload-agnostic. The discriminant is bound as a parameter
-/// rather than interpolated into the SQL text, so a future consumer's prefix
-/// containing a quote can't break or inject into the predicate. The clause
-/// uses anonymous `?` placeholders, so callers must build their full parameter
-/// list positionally (topic / cutoff first, then these patterns in order).
-fn not_like_clauses(prefixes: &[&str]) -> (String, Vec<String>) {
-    let fragment = prefixes
-        .iter()
-        .map(|_| "AND event_json NOT LIKE ?")
+/// Build an `AND (discriminant IS NULL OR discriminant NOT IN (?, ...))` SQL
+/// fragment plus the matching bound discriminant values. Used both to pin
+/// events against retention eviction and to exclude them from activity scans;
+/// the caller supplies the set, so this module stays payload-agnostic.
+/// Allowing `discriminant IS NULL` matches the prior `event_json NOT LIKE`
+/// semantics for any row inserted without a discriminant (e.g. direct SQL test
+/// fixtures) while still filtering indexed rows without scanning `event_json`.
+/// The clause uses anonymous `?` placeholders, so callers must build their
+/// full parameter list positionally (topic / cutoff first, then these values).
+fn not_in_discriminants_clause(discriminants: &[&str]) -> (String, Vec<String>) {
+    if discriminants.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let placeholders = std::iter::repeat_n("?", discriminants.len())
         .collect::<Vec<_>>()
-        .join("\n               ");
-    let patterns = prefixes
+        .join(", ");
+    let fragment = format!("AND (discriminant IS NULL OR discriminant NOT IN ({placeholders}))");
+    let values = discriminants
         .iter()
-        .map(|name| format!("{{\"{name}\":%"))
+        .map(|name| (*name).to_owned())
         .collect();
-    (fragment, patterns)
+    (fragment, values)
 }
 
 /// Open or create the database at `db_path` and ensure `schema`'s tables
@@ -127,6 +129,8 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
         .context("enable WAL mode")?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .context("set synchronous=NORMAL")?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .context("set busy_timeout")?;
     let events = schema.events_table();
     let attachments = schema.attachments_table();
     let pending_attachments = schema.pending_attachments_table();
@@ -139,8 +143,9 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
             discriminant TEXT,
             PRIMARY KEY (session_id, seq)
         );
-        CREATE INDEX IF NOT EXISTS idx_{events}_session_seq
-            ON {events}(session_id, seq);
+        DROP INDEX IF EXISTS idx_{events}_session_seq;
+        CREATE INDEX IF NOT EXISTS idx_{events}_created_at
+            ON {events}(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_{events}_session_created_at
             ON {events}(session_id, created_at);
         CREATE TABLE IF NOT EXISTS {attachments} (
@@ -250,16 +255,16 @@ pub fn latest_by_discriminant(
     topic: &str,
     discriminant: &str,
 ) -> Option<(u64, String)> {
-    conn.query_row(
-        &format!(
-            "SELECT seq, event_json FROM {}
-             WHERE session_id = ?1 AND discriminant = ?2
-             ORDER BY seq DESC LIMIT 1",
-            schema.events_table()
-        ),
-        params![topic, discriminant],
-        |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?)),
-    )
+    let sql = format!(
+        "SELECT seq, event_json FROM {}
+         WHERE session_id = ?1 AND discriminant = ?2
+         ORDER BY seq DESC LIMIT 1",
+        schema.events_table()
+    );
+    let mut stmt = conn.prepare_cached(&sql).ok()?;
+    stmt.query_row(params![topic, discriminant], |row| {
+        Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+    })
     .optional()
     .ok()
     .flatten()
@@ -282,10 +287,16 @@ pub fn insert_event(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         schema.events_table()
     );
-    conn.execute(
-        &sql,
-        params![topic, seq as i64, json, created_at, discriminant_of(json)],
-    )
+    let mut stmt = conn
+        .prepare_cached(&sql)
+        .with_context(|| format!("prepare insert {topic}@{seq}"))?;
+    stmt.execute(params![
+        topic,
+        seq as i64,
+        json,
+        created_at,
+        discriminant_of(json)
+    ])
     .with_context(|| format!("insert {topic}@{seq}"))
 }
 
@@ -302,8 +313,11 @@ pub fn count_since(
         "SELECT COUNT(*) FROM {} WHERE session_id = ?1 AND created_at >= ?2",
         schema.events_table()
     );
-    let count: i64 = conn
-        .query_row(&sql, params![topic, min_created_at], |row| row.get(0))
+    let mut stmt = conn
+        .prepare_cached(&sql)
+        .with_context(|| format!("prepare count events for {topic}"))?;
+    let count: i64 = stmt
+        .query_row(params![topic, min_created_at], |row| row.get(0))
         .with_context(|| format!("count events for {topic}"))?;
     Ok(count.max(0) as u64)
 }
@@ -330,30 +344,31 @@ pub fn prune_retention(
     // attachments delete and leave orphaned blobs.
     let events = schema.events_table();
     let attachments = schema.attachments_table();
-    let cutoff: Option<i64> = conn
-        .query_row(
-            &format!(
-                "SELECT seq FROM {events}
-                 WHERE session_id = ?1
-                 ORDER BY seq DESC
-                 LIMIT 1 OFFSET ?2"
-            ),
-            params![topic, max_events as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
+    let cutoff_sql = format!(
+        "SELECT seq FROM {events}
+         WHERE session_id = ?1
+         ORDER BY seq DESC
+         LIMIT 1 OFFSET ?2"
+    );
+    let cutoff: Option<i64> = conn.prepare_cached(&cutoff_sql).ok().and_then(|mut stmt| {
+        stmt.query_row(params![topic, max_events as i64], |row| row.get(0))
+            .optional()
+            .unwrap_or(None)
+    });
     let Some(cutoff) = cutoff else {
         return;
     };
-    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
+    let (clauses, values) = not_in_discriminants_clause(pinned_prefixes);
     // Prune the events first. If this fails, return before touching
     // attachments: deleting blobs while their owning events survive would
     // leave replay events pointing at missing data.
     let prune_sql = format!("DELETE FROM {events} WHERE session_id = ? AND seq <= ? {clauses}");
     let mut prune_params: Vec<Value> = vec![Value::Text(topic.to_owned()), Value::Integer(cutoff)];
-    prune_params.extend(patterns.into_iter().map(Value::Text));
-    match conn.execute(&prune_sql, params_from_iter(prune_params)) {
+    prune_params.extend(values.into_iter().map(Value::Text));
+    match conn
+        .prepare_cached(&prune_sql)
+        .and_then(|mut stmt| stmt.execute(params_from_iter(prune_params)))
+    {
         Ok(0) => return,
         Ok(pruned) => {
             debug!(
@@ -374,15 +389,16 @@ pub fn prune_retention(
     // flat `seq <= cutoff` keeps a pinned event's blobs, instead of assuming
     // pinned variants never carry attachments, so a future consumer can't
     // strand a surviving event's blob.
-    if let Err(e) = conn.execute(
-        &format!(
-            "DELETE FROM {attachments}
-             WHERE session_id = ?1
-               AND seq <= ?2
-               AND seq NOT IN (SELECT seq FROM {events} WHERE session_id = ?1)"
-        ),
-        params![topic, cutoff],
-    ) {
+    let prune_att_sql = format!(
+        "DELETE FROM {attachments}
+         WHERE session_id = ?1
+           AND seq <= ?2
+           AND seq NOT IN (SELECT seq FROM {events} WHERE session_id = ?1)"
+    );
+    if let Err(e) = conn
+        .prepare_cached(&prune_att_sql)
+        .and_then(|mut stmt| stmt.execute(params![topic, cutoff]))
+    {
         warn!(target: "events", "prune attachments {topic}: {e}");
     }
 }
@@ -426,7 +442,7 @@ pub fn scan(
              ORDER BY seq {order_sql}"
         ),
     };
-    let mut stmt = match conn.prepare(&sql) {
+    let mut stmt = match conn.prepare_cached(&sql) {
         Ok(s) => s,
         Err(e) => {
             warn!(target: "events", "prepare scan for {topic}: {e}");
@@ -461,15 +477,15 @@ pub fn scan(
 
 /// Highest seq stored for `topic`, or 0 if none.
 pub fn highest_seq(conn: &Connection, schema: &Schema, topic: &str) -> u64 {
-    match conn
-        .query_row(
-            &format!(
-                "SELECT MAX(seq) FROM {} WHERE session_id = ?1",
-                schema.events_table()
-            ),
-            params![topic],
-            |row| row.get::<_, Option<i64>>(0),
-        )
+    let sql = format!(
+        "SELECT MAX(seq) FROM {} WHERE session_id = ?1",
+        schema.events_table()
+    );
+    let Ok(mut stmt) = conn.prepare_cached(&sql) else {
+        return 0;
+    };
+    match stmt
+        .query_row(params![topic], |row| row.get::<_, Option<i64>>(0))
         .optional()
     {
         Ok(Some(Some(max))) => max as u64,
@@ -479,15 +495,13 @@ pub fn highest_seq(conn: &Connection, schema: &Schema, topic: &str) -> u64 {
 
 /// Lowest seq still stored for `topic`, or `None` when empty.
 pub fn lowest_seq(conn: &Connection, schema: &Schema, topic: &str) -> Option<u64> {
-    match conn
-        .query_row(
-            &format!(
-                "SELECT MIN(seq) FROM {} WHERE session_id = ?1",
-                schema.events_table()
-            ),
-            params![topic],
-            |row| row.get::<_, Option<i64>>(0),
-        )
+    let sql = format!(
+        "SELECT MIN(seq) FROM {} WHERE session_id = ?1",
+        schema.events_table()
+    );
+    let mut stmt = conn.prepare_cached(&sql).ok()?;
+    match stmt
+        .query_row(params![topic], |row| row.get::<_, Option<i64>>(0))
         .optional()
     {
         Ok(Some(Some(m))) => Some(m as u64),
@@ -539,7 +553,7 @@ pub fn last_event_at_for_topics(
     let placeholders = std::iter::repeat_n("?", topics.len())
         .collect::<Vec<_>>()
         .join(",");
-    let (clauses, patterns) = not_like_clauses(excluded_prefixes);
+    let (clauses, values) = not_in_discriminants_clause(excluded_prefixes);
     let sql = format!(
         "SELECT session_id, MAX(created_at) FROM {events}
          WHERE session_id IN ({placeholders})
@@ -554,9 +568,9 @@ pub fn last_event_at_for_topics(
             return out;
         }
     };
-    // Positional params: the IN(...) topics first, then the NOT LIKE patterns.
+    // Positional params: the IN(...) topics first, then the excluded discriminants.
     let mut bind: Vec<Value> = topics.iter().map(|t| Value::Text(t.clone())).collect();
-    bind.extend(patterns.into_iter().map(Value::Text));
+    bind.extend(values.into_iter().map(Value::Text));
     let rows = stmt.query_map(params_from_iter(bind), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     });
@@ -649,24 +663,26 @@ pub fn load_attachment(
     topic: &str,
     attachment_id: &str,
 ) -> Option<(String, Vec<u8>)> {
-    conn.query_row(
-        &format!(
-            "SELECT mime_type, data FROM {} WHERE session_id = ?1 AND attachment_id = ?2",
-            schema.attachments_table()
-        ),
-        params![topic, attachment_id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-    )
-    .optional()
-    .unwrap_or_else(|e| {
-        warn!(
-            target: "events",
-            topic = %topic,
-            attachment = %attachment_id,
-            "load attachment failed: {e}"
-        );
-        None
-    })
+    let sql = format!(
+        "SELECT mime_type, data FROM {} WHERE session_id = ?1 AND attachment_id = ?2",
+        schema.attachments_table()
+    );
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| {
+            stmt.query_row(params![topic, attachment_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .optional()
+        })
+        .unwrap_or_else(|e| {
+            warn!(
+                target: "events",
+                topic = %topic,
+                attachment = %attachment_id,
+                "load attachment failed: {e}"
+            );
+            None
+        })
 }
 
 /// Persist one attachment blob buffered for a not-yet-written event, keyed to
@@ -1242,5 +1258,57 @@ mod tests {
         // delete_topic cascades to the pending table.
         delete_topic(&conn, &schema, "t");
         assert_eq!(pending_attachment_bytes_for_session(&conn, &schema, "t"), 0);
+    }
+
+    #[test]
+    fn open_creates_created_at_index_and_drops_duplicate_session_seq_index() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("events.db");
+        let schema = Schema::new("demo").unwrap();
+
+        // Simulate a legacy DB that had the redundant idx_demo_events_session_seq.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE demo_events (
+                     session_id TEXT NOT NULL,
+                     seq INTEGER NOT NULL,
+                     event_json TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (session_id, seq)
+                 );
+                 CREATE INDEX idx_demo_events_session_seq ON demo_events(session_id, seq);",
+            )
+            .unwrap();
+        }
+
+        let conn = open(&db_path, &schema).unwrap();
+        let index_names: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'demo_events'")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+        assert!(
+            !index_names
+                .iter()
+                .any(|n| n == "idx_demo_events_session_seq"),
+            "duplicate session_seq index should be dropped, got: {index_names:?}"
+        );
+        assert!(
+            index_names
+                .iter()
+                .any(|n| n == "idx_demo_events_created_at"),
+            "created_at DESC index should exist, got: {index_names:?}"
+        );
+        assert!(
+            index_names
+                .iter()
+                .any(|n| n == "idx_demo_events_session_discriminant_seq"),
+            "discriminant index should exist, got: {index_names:?}"
+        );
     }
 }

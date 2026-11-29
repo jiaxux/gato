@@ -27,13 +27,13 @@
 //! - The "context lost, re-prime?" banner is derived from the rows rather than
 //!   latched from an event. See [`AcpTranscript::context_primer_pending`].
 
+use std::collections::HashMap;
+
 use crate::acp::elicitations::ElicitationQuestion;
-use crate::acp::state::{
-    AcpState, AvailableCommand, DiffPreview, ModeInfo, PlanStepStatus, SessionUsage,
-};
-use crate::acp::transcript::{
-    patch_transcript_row, upsert_transcript_row, TranscriptDelta, TranscriptRow, TranscriptRowKind,
-};
+#[cfg(test)]
+use crate::acp::state::DiffPreview;
+use crate::acp::state::{AcpState, AvailableCommand, ModeInfo, PlanStepStatus, SessionUsage};
+use crate::acp::transcript::{merge_tool_start, TranscriptDelta, TranscriptRow, TranscriptRowKind};
 
 #[derive(Debug, Clone)]
 pub struct AcpTranscript {
@@ -48,6 +48,33 @@ pub struct AcpTranscript {
     /// `?view=rows` replay. `render.rs` projects these to text; nothing here
     /// builds them. See the module docs.
     pub server_rows: Vec<TranscriptRow>,
+    /// O(1) index from row id (including chunk ids coalesced into a tail
+    /// `Message` row) to its position in `server_rows`.
+    row_index: HashMap<String, usize>,
+    /// Per-row display revision aligned 1:1 with `server_rows`. Bumped when
+    /// the row itself mutates OR when a paired tool terminal row arrives for a
+    /// `ToolStart`, so the render cache re-renders only mutated blocks.
+    row_display_revisions: Vec<u64>,
+    /// Per-row content revision aligned 1:1 with `server_rows`. Bumped only
+    /// when the row's own payload changes (not when a separate completion row
+    /// arrives), so parsed tool args / diff counts remain cached across
+    /// tool completion.
+    row_content_revisions: Vec<u64>,
+    /// O(1) lookup from `tool_call_id` to its `ToolStart` index in `server_rows`.
+    tool_start_index: HashMap<String, usize>,
+    /// O(1) lookup from `tool_call_id` to its latest terminal row index
+    /// (`ToolComplete` / `ToolError` / `ToolStopped`) in `server_rows`.
+    tool_terminal_index: HashMap<String, usize>,
+    /// Monotonic counter bumped on any row mutation.
+    transcript_version: u64,
+    /// Monotonic counter bumped on structural shifts (`drop_rows` / `Remove`).
+    structure_epoch: u64,
+    /// Monotonic generator for per-row revisions.
+    next_revision: u64,
+    /// Incrementally tracked flag: true iff the newest `ContextReset` /
+    /// `UserPrompt` / `UserDiffComments` row in `server_rows` is a
+    /// `ContextReset`. Eliminates the per-frame O(N) reverse scan.
+    context_primer_pending: bool,
     pub pending_approvals: Vec<PendingApproval>,
     /// Pending `AskUserQuestion` elicitations. The native TUI does not
     /// render the answer form (that is web-only); it surfaces a notice and
@@ -106,31 +133,23 @@ pub struct AcpTranscript {
     pub last_seq: u64,
 }
 
-/// A tool card the renderer builds from a server `tool_start` row (plus its
-/// paired terminal row). No longer produced by this reducer; it is a pure
-/// presentation view-model that `render::render_tool_lines` consumes, kept
-/// here so the render helpers keep their existing shape.
+/// A tool card presentation view-model used by `render::render_tool_lines` in
+/// unit tests; production rendering borrows `&TranscriptRow` directly to avoid
+/// cloning tool args, diffs, and completion outputs.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ToolCallRow {
     pub name: String,
-    /// ACP `ToolKind` lowercased (`read` / `edit` / `delete` / `execute`
-    /// / …), forwarded from `ToolCall::kind`. Drives the per-kind
-    /// renderer in `render_tool_lines`; empty string falls back to the
-    /// generic one-liner.
     pub kind: String,
     pub args: String,
-    /// Structured per-file diffs the agent attached to the call (edit /
-    /// apply_patch tools). When non-empty the renderer prefers these over
-    /// the compact diff derived from `old_string`/`new_string` args.
     pub diffs: Vec<DiffPreview>,
     pub completed: Option<ToolCompletion>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ToolCompletion {
     pub outcome: ToolOutcome,
-    /// Empty string when the agent didn't ship a content body; the
-    /// view layer falls back to a status word in that case.
     pub content: String,
 }
 
@@ -191,6 +210,15 @@ impl AcpTranscript {
             session_title: None,
             agent_name: None,
             server_rows: Vec::new(),
+            row_index: HashMap::new(),
+            row_display_revisions: Vec::new(),
+            row_content_revisions: Vec::new(),
+            tool_start_index: HashMap::new(),
+            tool_terminal_index: HashMap::new(),
+            transcript_version: 0,
+            structure_epoch: 0,
+            next_revision: 0,
+            context_primer_pending: false,
             pending_approvals: Vec::new(),
             pending_elicitations: Vec::new(),
             status_text: None,
@@ -209,25 +237,312 @@ impl AcpTranscript {
         }
     }
 
+    /// True when `server_rows` has been mutated solely through the indexed
+    /// reducer methods (and not replaced directly by a test).
+    pub(crate) fn is_indexed(&self) -> bool {
+        self.row_display_revisions.len() == self.server_rows.len()
+            && self.row_content_revisions.len() == self.server_rows.len()
+    }
+
+    pub(crate) fn transcript_version(&self) -> u64 {
+        self.transcript_version
+    }
+
+    pub(crate) fn structure_epoch(&self) -> u64 {
+        self.structure_epoch
+    }
+
+    pub(crate) fn row_display_revision(&self, idx: usize) -> u64 {
+        self.row_display_revisions.get(idx).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn row_content_revision(&self, idx: usize) -> u64 {
+        self.row_content_revisions.get(idx).copied().unwrap_or(0)
+    }
+
+    /// O(1) lookup for a `ToolStart` row's paired terminal row (when indexed).
+    pub(crate) fn tool_completion_for(&self, tool_call_id: &str) -> Option<&TranscriptRow> {
+        self.tool_terminal_index
+            .get(tool_call_id)
+            .and_then(|&idx| self.server_rows.get(idx))
+    }
+
+    fn bump_rev(&mut self) -> u64 {
+        self.next_revision += 1;
+        self.next_revision
+    }
+
+    fn is_tool_terminal(kind: TranscriptRowKind) -> bool {
+        matches!(
+            kind,
+            TranscriptRowKind::ToolComplete
+                | TranscriptRowKind::ToolError
+                | TranscriptRowKind::ToolStopped
+        )
+    }
+
+    fn affects_context_primer(kind: TranscriptRowKind) -> bool {
+        matches!(
+            kind,
+            TranscriptRowKind::ContextReset
+                | TranscriptRowKind::UserPrompt
+                | TranscriptRowKind::UserDiffComments
+        )
+    }
+
+    fn scan_context_primer_pending(&self) -> bool {
+        self.server_rows
+            .iter()
+            .rev()
+            .find_map(|row| match row.kind {
+                TranscriptRowKind::ContextReset => Some(true),
+                TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.row_index.clear();
+        self.tool_start_index.clear();
+        self.tool_terminal_index.clear();
+        self.row_display_revisions.clear();
+        self.row_content_revisions.clear();
+        let rev = self.bump_rev();
+        for (idx, row) in self.server_rows.iter().enumerate() {
+            self.row_index.insert(row.id.clone(), idx);
+            self.row_display_revisions.push(rev);
+            self.row_content_revisions.push(rev);
+            if let Some(tcid) = row.tool_call_id.as_deref() {
+                if row.kind == TranscriptRowKind::ToolStart {
+                    self.tool_start_index.insert(tcid.to_string(), idx);
+                } else if Self::is_tool_terminal(row.kind) {
+                    self.tool_terminal_index.insert(tcid.to_string(), idx);
+                }
+            }
+        }
+        self.context_primer_pending = self.scan_context_primer_pending();
+        self.structure_epoch += 1;
+        self.transcript_version += 1;
+    }
+
+    fn upsert_row(&mut self, incoming: TranscriptRow) {
+        if !self.is_indexed() {
+            self.rebuild_indices();
+        }
+        if let Some(&idx) = self.row_index.get(&incoming.id) {
+            let prev = &self.server_rows[idx];
+            // Coalesced or already-ingested message chunk: duplicate replay
+            // frames must neither double-append nor clobber the coalesced
+            // group text.
+            if prev.kind == TranscriptRowKind::Message
+                && incoming.kind == TranscriptRowKind::Message
+                && prev.group_id == incoming.group_id
+            {
+                return;
+            }
+            if *prev == incoming {
+                return;
+            }
+            if prev.kind == TranscriptRowKind::ToolStart
+                && incoming.kind == TranscriptRowKind::ToolStart
+            {
+                if let (Some(prev_tool), Some(inc_tool)) =
+                    (prev.tool.as_ref(), incoming.tool.as_ref())
+                {
+                    let merged = merge_tool_start(prev_tool, inc_tool);
+                    if merged == *prev_tool
+                        && prev.text == merged.name
+                        && prev.at == merged.started_at
+                    {
+                        return;
+                    }
+                    let name = merged.name.clone();
+                    let started_at = merged.started_at;
+                    let row = &mut self.server_rows[idx];
+                    row.text = name;
+                    row.at = started_at;
+                    row.tool = Some(merged);
+                    let rev = self.bump_rev();
+                    self.row_content_revisions[idx] = rev;
+                    self.row_display_revisions[idx] = rev;
+                    self.transcript_version += 1;
+                    return;
+                }
+            }
+            let old_kind = prev.kind;
+            let new_kind = incoming.kind;
+            let new_tcid = incoming.tool_call_id.clone();
+            self.server_rows[idx] = incoming;
+            let rev = self.bump_rev();
+            self.row_content_revisions[idx] = rev;
+            self.row_display_revisions[idx] = rev;
+            if let Some(tcid) = new_tcid {
+                if new_kind == TranscriptRowKind::ToolStart {
+                    self.tool_start_index.insert(tcid, idx);
+                } else if Self::is_tool_terminal(new_kind) {
+                    self.tool_terminal_index.insert(tcid.clone(), idx);
+                    if let Some(&start_idx) = self.tool_start_index.get(&tcid) {
+                        self.row_display_revisions[start_idx] = rev;
+                    }
+                }
+            }
+            if Self::affects_context_primer(old_kind) || Self::affects_context_primer(new_kind) {
+                self.context_primer_pending = self.scan_context_primer_pending();
+            }
+            self.transcript_version += 1;
+            return;
+        }
+
+        // Coalesce consecutive streaming `Message` rows sharing the same
+        // `group_id` into the tail group row while recording every seen chunk
+        // id in `row_index` so duplicate replay frames never double-append.
+        if incoming.kind == TranscriptRowKind::Message && !self.server_rows.is_empty() {
+            let tail_idx = self.server_rows.len() - 1;
+            let tail = &mut self.server_rows[tail_idx];
+            if tail.kind == TranscriptRowKind::Message && tail.group_id == incoming.group_id {
+                tail.text.push_str(&incoming.text);
+                tail.at = incoming.at;
+                self.row_index.insert(incoming.id, tail_idx);
+                let rev = self.bump_rev();
+                self.row_content_revisions[tail_idx] = rev;
+                self.row_display_revisions[tail_idx] = rev;
+                self.transcript_version += 1;
+                return;
+            }
+        }
+
+        let idx = self.server_rows.len();
+        let kind = incoming.kind;
+        let tcid = incoming.tool_call_id.clone();
+        let id = incoming.id.clone();
+        match kind {
+            TranscriptRowKind::ContextReset => self.context_primer_pending = true,
+            TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments => {
+                self.context_primer_pending = false;
+            }
+            _ => {}
+        }
+        self.server_rows.push(incoming);
+        let rev = self.bump_rev();
+        self.row_content_revisions.push(rev);
+        self.row_display_revisions.push(rev);
+        self.row_index.insert(id, idx);
+        if let Some(tcid) = tcid {
+            if kind == TranscriptRowKind::ToolStart {
+                self.tool_start_index.insert(tcid, idx);
+            } else if Self::is_tool_terminal(kind) {
+                self.tool_terminal_index.insert(tcid.clone(), idx);
+                if let Some(&start_idx) = self.tool_start_index.get(&tcid) {
+                    // Only bump display revision on the start row; its own
+                    // parsed args / diff metadata stay valid.
+                    self.row_display_revisions[start_idx] = rev;
+                }
+            }
+        }
+        self.transcript_version += 1;
+    }
+
+    fn patch_row(&mut self, row: TranscriptRow) {
+        if !self.is_indexed() {
+            self.rebuild_indices();
+        }
+        let Some(&idx) = self.row_index.get(&row.id) else {
+            self.upsert_row(row);
+            return;
+        };
+        if self.server_rows[idx] == row {
+            return;
+        }
+        let old_kind = self.server_rows[idx].kind;
+        let new_kind = row.kind;
+        let new_tcid = row.tool_call_id.clone();
+        self.server_rows[idx] = row;
+        let rev = self.bump_rev();
+        self.row_content_revisions[idx] = rev;
+        self.row_display_revisions[idx] = rev;
+        if let Some(tcid) = new_tcid {
+            if new_kind == TranscriptRowKind::ToolStart {
+                self.tool_start_index.insert(tcid, idx);
+            } else if Self::is_tool_terminal(new_kind) {
+                self.tool_terminal_index.insert(tcid.clone(), idx);
+                if let Some(&start_idx) = self.tool_start_index.get(&tcid) {
+                    self.row_display_revisions[start_idx] = rev;
+                }
+            }
+        }
+        if Self::affects_context_primer(old_kind) || Self::affects_context_primer(new_kind) {
+            self.context_primer_pending = self.scan_context_primer_pending();
+        }
+        self.transcript_version += 1;
+    }
+
+    fn remove_row(&mut self, id: &str) {
+        if !self.is_indexed() {
+            self.rebuild_indices();
+        }
+        let Some(&idx) = self.row_index.get(id) else {
+            return;
+        };
+        let removed = self.server_rows.remove(idx);
+        self.row_content_revisions.remove(idx);
+        self.row_display_revisions.remove(idx);
+        let shift_map = |map: &mut HashMap<String, usize>| {
+            map.retain(|_, v| {
+                if *v == idx {
+                    false
+                } else {
+                    if *v > idx {
+                        *v -= 1;
+                    }
+                    true
+                }
+            });
+        };
+        shift_map(&mut self.row_index);
+        shift_map(&mut self.tool_start_index);
+        shift_map(&mut self.tool_terminal_index);
+        if Self::is_tool_terminal(removed.kind) {
+            if let Some(tcid) = removed.tool_call_id.as_deref() {
+                // Re-pair any earlier terminal row for the same tool_call_id
+                // and invalidate its ToolStart block.
+                if let Some(earlier) = self.server_rows.iter().rposition(|r| {
+                    Self::is_tool_terminal(r.kind) && r.tool_call_id.as_deref() == Some(tcid)
+                }) {
+                    self.tool_terminal_index.insert(tcid.to_string(), earlier);
+                }
+                if let Some(&start_idx) = self.tool_start_index.get(tcid) {
+                    let rev = self.bump_rev();
+                    self.row_display_revisions[start_idx] = rev;
+                }
+            }
+        }
+        if Self::affects_context_primer(removed.kind) {
+            self.context_primer_pending = self.scan_context_primer_pending();
+        }
+        self.structure_epoch += 1;
+        self.transcript_version += 1;
+    }
+
     /// Reconcile a batch of server-folded transcript rows (a WS
     /// `transcript_snapshot`, or a `?view=rows` replay) into `server_rows`
-    /// by id. Idempotent, so the connect snapshot overlapping the initial
-    /// replay is a no-op. See [`upsert_transcript_row`].
+    /// by id in O(1) per row. Idempotent, so the connect snapshot overlapping
+    /// an earlier replay is a no-op.
     pub fn merge_server_rows(&mut self, rows: Vec<TranscriptRow>) {
         for row in rows {
-            upsert_transcript_row(&mut self.server_rows, row);
+            self.upsert_row(row);
         }
     }
 
     /// Apply one incremental transcript row change (a WS `transcript_delta`):
-    /// `Append`/`Patch` upsert by id, `Remove` drops the row. `Append` uses
-    /// the same reconcile as the snapshot so a live append that raced a
-    /// replayed row does not double it.
+    /// `Append`/`Patch` upsert by id in O(1), `Remove` drops the row.
+    /// `Append` uses the same reconcile as the snapshot so a live append that
+    /// raced a replayed row does not double it.
     pub fn apply_transcript_delta(&mut self, delta: TranscriptDelta) {
         match delta {
-            TranscriptDelta::Append(row) => upsert_transcript_row(&mut self.server_rows, row),
-            TranscriptDelta::Patch { row, .. } => patch_transcript_row(&mut self.server_rows, row),
-            TranscriptDelta::Remove(id) => self.server_rows.retain(|r| r.id != id),
+            TranscriptDelta::Append(row) => self.upsert_row(row),
+            TranscriptDelta::Patch { row, .. } => self.patch_row(row),
+            TranscriptDelta::Remove(id) => self.remove_row(&id),
         }
     }
 
@@ -238,6 +553,14 @@ impl AcpTranscript {
     /// pushes a corrected `reduced_state`, so the next frame is authoritative.
     pub fn drop_rows(&mut self) {
         self.server_rows.clear();
+        self.row_index.clear();
+        self.row_display_revisions.clear();
+        self.row_content_revisions.clear();
+        self.tool_start_index.clear();
+        self.tool_terminal_index.clear();
+        self.context_primer_pending = false;
+        self.structure_epoch += 1;
+        self.transcript_version += 1;
     }
 
     /// Optimistically clear an approval card by nonce after the resolve
@@ -275,7 +598,10 @@ impl AcpTranscript {
     /// `unchanged` names cold fields the server omitted because this
     /// connection already holds them; they arrive as empty defaults, so
     /// adopting them blindly would blank the pickers.
-    pub fn apply_reduced_state(&mut self, seq: u64, state: AcpState, unchanged: &[String]) {
+    ///
+    /// Returns `true` when `available_commands` actually changed, so callers
+    /// can skip `reconcile_slash_selection()` on every steady-state frame.
+    pub fn apply_reduced_state(&mut self, seq: u64, state: AcpState, unchanged: &[String]) -> bool {
         if seq < self.last_seq {
             tracing::debug!(
                 target: "acp.tui.reducer",
@@ -284,7 +610,7 @@ impl AcpTranscript {
                 last_seq = self.last_seq,
                 "dropped stale reduced_state frame"
             );
-            return;
+            return false;
         }
         self.last_seq = seq;
 
@@ -295,9 +621,15 @@ impl AcpTranscript {
         self.compacting = state.compacting;
         self.usage = state.usage;
         let holds = |field: &str| unchanged.iter().any(|f| f == field);
-        if !holds("available_commands") {
-            self.available_commands = state.available_commands;
-        }
+        let commands_changed = if !holds("available_commands") {
+            let changed = !commands_equal(&self.available_commands, &state.available_commands);
+            if changed {
+                self.available_commands = state.available_commands;
+            }
+            changed
+        } else {
+            false
+        };
         if !holds("available_modes") {
             self.available_modes = state.available_modes;
         }
@@ -367,23 +699,26 @@ impl AcpTranscript {
                 questions: e.questions,
             })
             .collect();
+        commands_changed
     }
 
     /// Whether the model lost its context and the next prompt re-primes it.
-    /// Derived from the server rows (the newest `context_reset` row with no
-    /// prompt after it) rather than latched from a raw event, so it survives
-    /// a reconnect without any client-side reduction.
+    /// Maintained incrementally on ingest (O(1) read on every frame); falls
+    /// back to scanning if `server_rows` was mutated directly by a test.
     pub fn context_primer_pending(&self) -> bool {
-        self.server_rows
-            .iter()
-            .rev()
-            .find_map(|row| match row.kind {
-                TranscriptRowKind::ContextReset => Some(true),
-                TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false)
+        if self.is_indexed() {
+            self.context_primer_pending
+        } else {
+            self.scan_context_primer_pending()
+        }
     }
+}
+
+fn commands_equal(a: &[AvailableCommand], b: &[AvailableCommand]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.name == y.name && x.description == y.description && x.accepts_input == y.accepts_input
+        })
 }
 
 #[cfg(test)]
@@ -813,5 +1148,139 @@ mod tests {
         t.apply_transcript_delta(TranscriptDelta::Remove(patched.id.clone()));
         assert!(!t.server_rows.iter().any(|r| r.id == patched.id));
         assert_eq!(t.server_rows.len(), 1);
+    }
+
+    #[test]
+    fn streaming_message_chunks_coalesce_and_dedupe_on_replay() {
+        let mut t = AcpTranscript::new("s-1");
+        let rows = server_rows(&[
+            Event::AgentMessageChunk {
+                text: "Hello ".into(),
+            },
+            Event::AgentMessageChunk {
+                text: "world".into(),
+            },
+            Event::AgentMessageChunk { text: "!".into() },
+            Event::ToolCallStarted {
+                tool_call: tool("tc-1", "Bash"),
+            },
+            Event::AgentMessageChunk {
+                text: "After ".into(),
+            },
+            Event::AgentMessageChunk {
+                text: "tool.".into(),
+            },
+        ]);
+        // Stream via live deltas: 5 message chunks + 1 tool start -> 3 rows.
+        for row in rows.clone() {
+            t.apply_transcript_delta(TranscriptDelta::Append(row));
+        }
+        assert_eq!(t.server_rows.len(), 3);
+        assert_eq!(t.server_rows[0].text, "Hello world!");
+        assert_eq!(t.server_rows[1].kind, TranscriptRowKind::ToolStart);
+        assert_eq!(t.server_rows[2].text, "After tool.");
+
+        // Replaying the full snapshot must be completely idempotent: no
+        // double-appending and no overwriting coalesced text with a single chunk.
+        let version_before = t.transcript_version();
+        t.merge_server_rows(rows);
+        assert_eq!(t.server_rows.len(), 3);
+        assert_eq!(t.server_rows[0].text, "Hello world!");
+        assert_eq!(t.server_rows[2].text, "After tool.");
+        assert_eq!(
+            t.transcript_version(),
+            version_before,
+            "idempotent replay must not dirty the render cache"
+        );
+    }
+
+    #[test]
+    fn remove_shifts_row_index_for_subsequent_patches_and_removals() {
+        let mut t = AcpTranscript::new("s-1");
+        let rows = server_rows(&[
+            Event::ToolCallStarted {
+                tool_call: tool("t-a", "Read"),
+            },
+            Event::ToolCallStarted {
+                tool_call: tool("t-b", "Edit"),
+            },
+            Event::UserPromptSent {
+                prompt_id: None,
+                text: "keep me".into(),
+                attachments: Vec::new(),
+            },
+        ]);
+        t.merge_server_rows(rows.clone());
+        assert_eq!(t.server_rows.len(), 3);
+
+        // Remove the first row; indices 1 and 2 must shift down cleanly.
+        t.apply_transcript_delta(TranscriptDelta::Remove(rows[0].id.clone()));
+        assert_eq!(t.server_rows.len(), 2);
+
+        // Patching the formerly-second row updates index 0 in place.
+        let mut patched = rows[1].clone();
+        patched.text = "Edit-updated".into();
+        t.apply_transcript_delta(TranscriptDelta::Patch {
+            id: patched.id.clone(),
+            row: patched,
+        });
+        assert_eq!(t.server_rows.len(), 2);
+        assert_eq!(t.server_rows[0].text, "Edit-updated");
+
+        // Removing the tail row leaves only the patched row.
+        t.apply_transcript_delta(TranscriptDelta::Remove(rows[2].id.clone()));
+        assert_eq!(t.server_rows.len(), 1);
+        assert_eq!(t.server_rows[0].text, "Edit-updated");
+    }
+
+    #[test]
+    fn context_primer_pending_updates_incrementally_across_drop_and_remove() {
+        let mut t = AcpTranscript::new("s-1");
+        let rows = server_rows(&[
+            Event::UserPromptSent {
+                prompt_id: None,
+                text: "initial".into(),
+                attachments: Vec::new(),
+            },
+            Event::SessionContextReset {
+                reason: "restart".into(),
+            },
+            Event::UserPromptSent {
+                prompt_id: None,
+                text: "re-prime".into(),
+                attachments: Vec::new(),
+            },
+        ]);
+        assert_eq!(rows.len(), 3);
+        t.apply_transcript_delta(TranscriptDelta::Append(rows[0].clone()));
+        assert!(!t.context_primer_pending());
+        t.apply_transcript_delta(TranscriptDelta::Append(rows[1].clone()));
+        assert!(t.context_primer_pending());
+        t.apply_transcript_delta(TranscriptDelta::Append(rows[2].clone()));
+        assert!(!t.context_primer_pending());
+        // Removing the prompt uncovers the earlier reset.
+        t.apply_transcript_delta(TranscriptDelta::Remove(rows[2].id.clone()));
+        assert!(t.context_primer_pending());
+        t.drop_rows();
+        assert!(!t.context_primer_pending());
+    }
+
+    #[test]
+    fn apply_reduced_state_reports_whether_commands_changed() {
+        let mut t = AcpTranscript::new("s-1");
+        let with_cmd = reduced(&[Event::AvailableCommandsUpdated {
+            commands: vec![AvailableCommand {
+                name: "compact".into(),
+                description: "shrink".into(),
+                accepts_input: false,
+            }],
+        }]);
+        assert!(t.apply_reduced_state(1, with_cmd.clone(), &[]));
+        // Same commands resent (e.g. reconnect snapshot) -> false.
+        assert!(!t.apply_reduced_state(2, with_cmd, &[]));
+        // Omitted as unchanged -> false.
+        assert!(!t.apply_reduced_state(3, reduced(&[]), &["available_commands".into()]));
+        // Authoritatively cleared -> true.
+        assert!(t.apply_reduced_state(4, reduced(&[]), &[]));
     }
 }

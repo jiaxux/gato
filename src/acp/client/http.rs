@@ -150,7 +150,7 @@ impl HttpClient {
             "{}/api/sessions/{}/acp/replay?since={}",
             self.endpoint.base_url, session_id, since
         );
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_status(res, session_id).await?;
         Ok(res.json::<ReplayResponse>().await?)
     }
@@ -166,7 +166,7 @@ impl HttpClient {
             "{}/api/sessions/{}/acp/replay?since={}&limit={}",
             self.endpoint.base_url, session_id, since, limit
         );
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_status(res, session_id).await?;
         Ok(res.json::<ReplayResponse>().await?)
     }
@@ -238,7 +238,7 @@ impl HttpClient {
             "{}/api/sessions/{}/acp/replay?since={}&limit={}&view=rows",
             self.endpoint.base_url, session_id, since, limit
         );
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_status(res, session_id).await?;
         Ok(res.json::<ReplayResponse>().await?)
     }
@@ -257,6 +257,10 @@ impl HttpClient {
         page_size: u64,
     ) -> Result<(Vec<crate::acp::transcript::TranscriptRow>, bool), HttpError> {
         let mut rows: Vec<crate::acp::transcript::TranscriptRow> = Vec::new();
+        // O(1) id -> position index so multi-page row merging is O(R) instead
+        // of O(R^2) linear scans in `upsert_transcript_row`.
+        let mut index_by_id: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         let mut cursor = since;
         let mut target: Option<u64> = None;
         let mut lost = false;
@@ -264,8 +268,9 @@ impl HttpClient {
             let page = self.replay_rows_page(session_id, cursor, page_size).await?;
             let cap = *target.get_or_insert(page.highest_seq);
             if let Some(page_rows) = page.rows {
+                rows.reserve(page_rows.len());
                 for row in page_rows {
-                    crate::acp::transcript::upsert_transcript_row(&mut rows, row);
+                    upsert_transcript_row_indexed(&mut rows, &mut index_by_id, row);
                 }
             }
             if page.lost {
@@ -289,7 +294,7 @@ impl HttpClient {
             "{}/api/sessions/{}/acp/files",
             self.endpoint.base_url, session_id
         );
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_status(res, session_id).await?;
         Ok(res.json::<FilesResponse>().await?)
     }
@@ -315,7 +320,7 @@ impl HttpClient {
             attachments: Vec::new(),
             prompt_id: None,
         };
-        let res = self.auth(self.http.post(&url)).json(&body).send().await?;
+        let res = self.send_authed(|http| http.post(&url).json(&body)).await?;
         let res = check_status(res, session_id).await?;
         Ok(res.json::<PromptDispatchWire>().await.unwrap_or_default())
     }
@@ -327,7 +332,7 @@ impl HttpClient {
     /// session-not-found.
     pub async fn plugin_ui_state(&self) -> Result<UiSnapshot, HttpError> {
         let url = format!("{}/api/plugins/ui-state", self.endpoint.base_url);
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_global_status(res).await?;
         Ok(res.json::<UiSnapshot>().await?)
     }
@@ -339,7 +344,7 @@ impl HttpClient {
     /// `plugin_ui_state`.
     pub async fn plugin_commands(&self) -> Result<Vec<PluginCommandView>, HttpError> {
         let url = format!("{}/api/plugins/commands", self.endpoint.base_url);
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_global_status(res).await?;
         Ok(res.json::<PluginCommandsEnvelope>().await?.commands)
     }
@@ -360,7 +365,7 @@ impl HttpClient {
             utf8_percent_encode(fqid, PATH_SEGMENT)
         );
         let body = serde_json::json!({ "session_id": session_id });
-        let res = self.auth(self.http.post(&url)).json(&body).send().await?;
+        let res = self.send_authed(|http| http.post(&url).json(&body)).await?;
         check_global_status(res).await?;
         Ok(())
     }
@@ -378,11 +383,8 @@ impl HttpClient {
             "{}/api/plugins/{}/enabled",
             self.endpoint.base_url, plugin_id
         );
-        let res = self
-            .auth(self.http.post(&url))
-            .json(&serde_json::json!({ "enabled": enabled }))
-            .send()
-            .await?;
+        let body = serde_json::json!({ "enabled": enabled });
+        let res = self.send_authed(|http| http.post(&url).json(&body)).await?;
         check_global_status(res).await?;
         Ok(())
     }
@@ -393,7 +395,7 @@ impl HttpClient {
             "{}/api/sessions/{}/acp/cancel",
             self.endpoint.base_url, session_id
         );
-        let res = self.auth(self.http.post(&url)).send().await?;
+        let res = self.send_authed(|http| http.post(&url)).await?;
         check_status(res, session_id).await?;
         Ok(())
     }
@@ -410,7 +412,7 @@ impl HttpClient {
             "{}/api/sessions/{}/queue",
             self.endpoint.base_url, session_id
         );
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_status(res, session_id).await?;
         Ok(res.json().await?)
     }
@@ -436,7 +438,9 @@ impl HttpClient {
             utf8_percent_encode(prompt_id, PATH_SEGMENT)
         );
         let body = serde_json::json!({ "text": text });
-        let res = self.auth(self.http.patch(&url)).json(&body).send().await?;
+        let res = self
+            .send_authed(|http| http.patch(&url).json(&body))
+            .await?;
         check_status(res, session_id).await?;
         Ok(())
     }
@@ -447,7 +451,7 @@ impl HttpClient {
             "{}/api/sessions/{}/queue",
             self.endpoint.base_url, session_id
         );
-        let res = self.auth(self.http.delete(&url)).send().await?;
+        let res = self.send_authed(|http| http.delete(&url)).await?;
         check_status(res, session_id).await?;
         Ok(())
     }
@@ -461,7 +465,7 @@ impl HttpClient {
             "{}/api/sessions/{}/smart-rename",
             self.endpoint.base_url, session_id
         );
-        let res = self.auth(self.http.post(&url)).send().await?;
+        let res = self.send_authed(|http| http.post(&url)).await?;
         check_status(res, session_id).await?;
         Ok(())
     }
@@ -476,7 +480,7 @@ impl HttpClient {
             self.endpoint.base_url, session_id
         );
         let body = serde_json::json!({ "mode_id": mode_id });
-        let res = self.auth(self.http.post(&url)).json(&body).send().await?;
+        let res = self.send_authed(|http| http.post(&url).json(&body)).await?;
         check_status(res, session_id).await?;
         Ok(())
     }
@@ -490,7 +494,7 @@ impl HttpClient {
             "{}/api/sessions/{}/acp/enable",
             self.endpoint.base_url, session_id
         );
-        let res = self.auth(self.http.post(&url)).send().await?;
+        let res = self.send_authed(|http| http.post(&url)).await?;
         check_status(res, session_id).await?;
         Ok(())
     }
@@ -504,7 +508,7 @@ impl HttpClient {
             "{}/api/sessions/{}/acp/disable",
             self.endpoint.base_url, session_id
         );
-        let res = self.auth(self.http.post(&url)).send().await?;
+        let res = self.send_authed(|http| http.post(&url)).await?;
         check_status(res, session_id).await?;
         Ok(())
     }
@@ -529,7 +533,7 @@ impl HttpClient {
             model: model.map(str::to_string),
             reason: reason.map(str::to_string),
         };
-        let res = self.auth(self.http.post(&url)).json(&body).send().await?;
+        let res = self.send_authed(|http| http.post(&url).json(&body)).await?;
         let res = check_status(res, session_id).await?;
         Ok(res.json::<SwitchAgentResponse>().await?)
     }
@@ -546,7 +550,7 @@ impl HttpClient {
             self.endpoint.base_url, session_id, nonce
         );
         let body = ResolveApprovalRequest { decision };
-        let res = self.auth(self.http.post(&url)).json(&body).send().await?;
+        let res = self.send_authed(|http| http.post(&url).json(&body)).await?;
         let status = res.status();
         if status.is_success() {
             return Ok(());
@@ -570,9 +574,7 @@ impl HttpClient {
             self.endpoint.base_url, session_id, nonce
         );
         let res = self
-            .auth(self.http.post(&url))
-            .json(resolution)
-            .send()
+            .send_authed(|http| http.post(&url).json(resolution))
             .await?;
         let status = res.status();
         if status.is_success() {
@@ -589,7 +591,7 @@ impl HttpClient {
     /// plumbing.
     pub async fn list_sessions<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<T>, HttpError> {
         let url = format!("{}/api/sessions", self.endpoint.base_url);
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_status(res, "<sessions>").await?;
         Ok(res.json::<SessionsEnvelope<T>>().await?.sessions)
     }
@@ -626,7 +628,7 @@ impl HttpClient {
             acp_compaction_reminder_percent: u8,
         }
         let url = format!("{}/api/about", self.endpoint.base_url);
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let res = check_status(res, "<about>").await?;
         let about = res.json::<ReminderAbout>().await?;
         Ok(about
@@ -640,13 +642,18 @@ impl HttpClient {
     /// reqwest transport errors) and `aoe serve --status` (renders
     /// remote daemon info instead of "Daemon: not running").
     ///
-    /// Hits `GET /api/sessions`, the cheapest authenticated endpoint
-    /// in the surface; succeeds with 200 when the daemon is up *and*
-    /// the token is valid, separates "host is down" (transport error)
-    /// from "auth misconfigured" (401).
+    /// Hits `GET /api/about`, the cheapest authenticated endpoint
+    /// in the surface (avoids scanning/serializing all sessions);
+    /// succeeds with 200 when the daemon is up *and* the token is valid,
+    /// separating "host is down" (transport error) from "auth misconfigured"
+    /// (401).
+    fn health_check_url(&self) -> String {
+        format!("{}/api/about", self.endpoint.base_url)
+    }
+
     pub async fn health_check(&self) -> Result<(), HttpError> {
-        let url = format!("{}/api/sessions", self.endpoint.base_url);
-        let res = self.auth(self.http.get(&url)).send().await?;
+        let url = self.health_check_url();
+        let res = self.send_authed(|http| http.get(&url)).await?;
         let status = res.status();
         if status.is_success() {
             return Ok(());
@@ -658,12 +665,83 @@ impl HttpClient {
         }
     }
 
+    /// Send an authenticated request using the zero-I/O cached bearer token.
+    /// On a `401 Unauthorized`, refresh the local daemon's `serve.token` from
+    /// disk once and retry automatically if the token rotated.
+    async fn send_authed(
+        &self,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        send_with_auth_retry(
+            &self.endpoint,
+            |res: &reqwest::Response| res.status() == StatusCode::UNAUTHORIZED,
+            |token| apply_bearer(build(&self.http), token).send(),
+        )
+        .await
+    }
+
+    #[cfg(test)]
     fn auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match self.endpoint.resolved_token() {
-            Some(token) => builder.header(header::AUTHORIZATION, format!("Bearer {token}")),
-            None => builder,
+        apply_bearer(builder, self.endpoint.resolved_token().as_deref())
+    }
+}
+
+async fn send_with_auth_retry<T, E, F, Fut>(
+    endpoint: &DaemonEndpoint,
+    is_unauthorized: impl Fn(&T) -> bool,
+    mut send_once: F,
+) -> Result<T, E>
+where
+    F: FnMut(Option<&str>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let token = endpoint.resolved_token();
+    let res = send_once(token.as_deref()).await?;
+    if is_unauthorized(&res) {
+        let refreshed = endpoint.refresh_token();
+        if refreshed.is_some() && refreshed != token {
+            return send_once(refreshed.as_deref()).await;
         }
     }
+    Ok(res)
+}
+
+fn apply_bearer(builder: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
+    match token {
+        Some(token) => builder.header(header::AUTHORIZATION, format!("Bearer {token}")),
+        None => builder,
+    }
+}
+
+/// O(1)-indexed equivalent of [`crate::acp::transcript::upsert_transcript_row`]
+/// used inside [`HttpClient::replay_rows_paged`] so multi-page row merging runs
+/// in O(R) instead of O(R^2).
+fn upsert_transcript_row_indexed(
+    rows: &mut Vec<crate::acp::transcript::TranscriptRow>,
+    index: &mut std::collections::HashMap<String, usize>,
+    incoming: crate::acp::transcript::TranscriptRow,
+) {
+    use crate::acp::transcript::{merge_tool_start, TranscriptRowKind};
+    let Some(&idx) = index.get(&incoming.id) else {
+        let idx = rows.len();
+        index.insert(incoming.id.clone(), idx);
+        rows.push(incoming);
+        return;
+    };
+    let prev = &rows[idx];
+    if prev.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
+        if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
+            let merged = merge_tool_start(prev_tool, inc_tool);
+            let name = merged.name.clone();
+            let started_at = merged.started_at;
+            let row = &mut rows[idx];
+            row.text = name;
+            row.at = started_at;
+            row.tool = Some(merged);
+            return;
+        }
+    }
+    rows[idx] = incoming;
 }
 
 async fn check_status(
@@ -886,5 +964,149 @@ mod tests {
             rendered.contains("401"),
             "Unauthorized message should still surface the underlying HTTP status: {rendered}"
         );
+    }
+
+    #[test]
+    fn upsert_transcript_row_indexed_matches_linear_upsert_and_merges_tool_starts() {
+        use crate::acp::state::ToolCall;
+        use crate::acp::transcript::{upsert_transcript_row, TranscriptRow, TranscriptRowKind};
+        use chrono::{TimeZone, Utc};
+
+        let at = |s: i64| Utc.timestamp_opt(s, 0).single().unwrap();
+        let make_row =
+            |id: &str, kind: TranscriptRowKind, text: &str, tool: Option<ToolCall>| TranscriptRow {
+                id: id.into(),
+                group_id: "g".into(),
+                kind,
+                at: at(10),
+                text: text.into(),
+                tool_call_id: tool.as_ref().map(|t| t.id.clone()),
+                tool,
+                output: Vec::new(),
+                attachments: Vec::new(),
+                diff_comments: None,
+                elicitation_answers: Vec::new(),
+                async_subagent: false,
+            };
+        let rich_tool = ToolCall {
+            id: "t1".into(),
+            name: "Bash".into(),
+            kind: "execute".into(),
+            args_preview: "{\"cmd\":\"ls\"}".into(),
+            started_at: at(10),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+        let sparse_tool = ToolCall {
+            id: "t1".into(),
+            name: String::new(),
+            kind: "other".into(),
+            args_preview: String::new(),
+            started_at: at(5),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+        let incoming = vec![
+            make_row("m1", TranscriptRowKind::Message, "hello", None),
+            make_row(
+                "start-t1",
+                TranscriptRowKind::ToolStart,
+                "Bash",
+                Some(rich_tool),
+            ),
+            // Duplicate id across page seam with sparse ToolStart must preserve rich fields.
+            make_row(
+                "start-t1",
+                TranscriptRowKind::ToolStart,
+                "",
+                Some(sparse_tool),
+            ),
+            // Duplicate non-tool row replaces in-place without changing order.
+            make_row("m1", TranscriptRowKind::Message, "hello updated", None),
+            make_row("m2", TranscriptRowKind::Message, "tail", None),
+        ];
+
+        let mut linear = Vec::new();
+        let mut indexed = Vec::new();
+        let mut map = std::collections::HashMap::new();
+        for row in incoming {
+            upsert_transcript_row(&mut linear, row.clone());
+            upsert_transcript_row_indexed(&mut indexed, &mut map, row);
+        }
+        assert_eq!(indexed, linear);
+        assert_eq!(indexed.len(), 3);
+        assert_eq!(indexed[0].text, "hello updated");
+        assert_eq!(
+            indexed[1].tool.as_ref().unwrap().args_preview,
+            "{\"cmd\":\"ls\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_check_hits_api_about_and_retries_once_on_401_token_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("serve.token");
+        let old = "a".repeat(64);
+        let rotated = "b".repeat(64);
+        std::fs::write(&token_path, &old).unwrap();
+
+        let endpoint = DaemonEndpoint::new(
+            "http://127.0.0.1:8080".into(),
+            Some(old.clone()),
+            Source::LocalDaemon,
+        )
+        .with_local_token_path(token_path.clone());
+        let client = HttpClient::new(endpoint.clone()).unwrap();
+
+        // Health probe must target the lightweight authenticated `/api/about`
+        // endpoint rather than scanning/serializing `/api/sessions`.
+        assert_eq!(client.health_check_url(), "http://127.0.0.1:8080/api/about");
+
+        // Simulate a 401 caused by token rotation on disk: `send_with_auth_retry`
+        // tries the cached token first, refreshes from disk on 401, and retries
+        // exactly once with the rotated token.
+        let mut seen_tokens: Vec<Option<String>> = Vec::new();
+        let status: StatusCode = send_with_auth_retry(
+            &endpoint,
+            |s| *s == StatusCode::UNAUTHORIZED,
+            |tok| {
+                seen_tokens.push(tok.map(str::to_string));
+                let token_path = token_path.clone();
+                let rotated = rotated.clone();
+                let is_rotated = tok == Some(rotated.as_str());
+                async move {
+                    if is_rotated {
+                        Ok::<StatusCode, ()>(StatusCode::OK)
+                    } else {
+                        std::fs::write(&token_path, &rotated).unwrap();
+                        Ok(StatusCode::UNAUTHORIZED)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(seen_tokens, vec![Some(old), Some(rotated.clone())]);
+        assert_eq!(endpoint.resolved_token().as_deref(), Some(rotated.as_str()));
+
+        // When the token has NOT changed on disk, 401 must not trigger a
+        // redundant retry.
+        let mut calls = 0usize;
+        let status: StatusCode = send_with_auth_retry(
+            &endpoint,
+            |s| *s == StatusCode::UNAUTHORIZED,
+            |_tok| {
+                calls += 1;
+                async { Ok::<StatusCode, ()>(StatusCode::UNAUTHORIZED) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(calls, 1, "must not retry when token did not rotate");
     }
 }

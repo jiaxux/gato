@@ -95,14 +95,48 @@ impl SessionTeeLayer {
     /// Returns `None` when the session id is unsafe or the file cannot be
     /// opened; the caller silently drops the line in that case.
     fn writer_for(&self, session: &str) -> Option<Arc<Mutex<SizeRotatingWriter>>> {
+        // Fast path: cache hit under the mutex, no disk I/O.
+        {
+            let mut cache = lock(&self.writers);
+            cache.tick += 1;
+            let now = cache.tick;
+            if let Some(entry) = cache.map.get_mut(session) {
+                entry.last_used = now;
+                return Some(entry.writer.clone());
+            }
+            // At capacity with every cached writer still in flight: drop
+            // before opening a file we could not safely insert.
+            if cache.map.len() >= MAX_OPEN_SESSION_LOGS
+                && !cache
+                    .map
+                    .values()
+                    .any(|e| Arc::strong_count(&e.writer) == 1)
+            {
+                return None;
+            }
+        }
+
+        // Release `writers` across filesystem I/O (`log_path_for` +
+        // `SizeRotatingWriter::new`) so opening/rotating one session's log
+        // never stalls tracing events for other sessions.
+        let path = crate::process::worker_registry::log_path_for(session).ok()?;
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: PER_SESSION_MAX_BYTES,
+            keep_count: PER_SESSION_KEEP,
+        };
+        let fresh = Arc::new(Mutex::new(SizeRotatingWriter::new(path, policy).ok()?));
+
         let mut cache = lock(&self.writers);
         cache.tick += 1;
         let now = cache.tick;
+        // Double-check: another thread may have opened and cached a writer for
+        // the same session while we released the lock. Reuse it so two writers
+        // never race appends/rotation on the same file.
         if let Some(entry) = cache.map.get_mut(session) {
             entry.last_used = now;
             return Some(entry.writer.clone());
         }
-        let path = crate::process::worker_registry::log_path_for(session).ok()?;
         // At capacity: evict the oldest entry whose writer is idle
         // (`strong_count == 1`, only the cache holds it). Evicting a writer
         // still in flight on another thread would let this call open a
@@ -118,20 +152,14 @@ impl SessionTeeLayer {
                 .map(|(k, _)| k.clone())?;
             cache.map.remove(&evict);
         }
-        let policy = RotationPolicy {
-            kind: RotationKind::Size,
-            max_size_bytes: PER_SESSION_MAX_BYTES,
-            keep_count: PER_SESSION_KEEP,
-        };
-        let writer = Arc::new(Mutex::new(SizeRotatingWriter::new(path, policy).ok()?));
         cache.map.insert(
             session.to_string(),
             Entry {
-                writer: writer.clone(),
+                writer: fresh.clone(),
                 last_used: now,
             },
         );
-        Some(writer)
+        Some(fresh)
     }
 }
 
@@ -153,16 +181,31 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        if event.metadata().target() == TEE_TARGET {
+        let meta = event.metadata();
+        if meta.target() == TEE_TARGET {
             return;
         }
+        // Fast-path filter BEFORE `event.record(&mut visitor)`: check static
+        // metadata fields and enclosing span scope so sessionless events
+        // across the daemon skip field visiting and String formatting entirely.
+        let fields = meta.fields();
+        let has_explicit_session =
+            fields.field("session").is_some() || fields.field("session_id").is_some();
+        let scope_session = if has_explicit_session {
+            None
+        } else {
+            match session_from_scope(event, &ctx) {
+                Some(s) => Some(s),
+                None => return,
+            }
+        };
         // Collect the renderable line and any explicit session field in a
         // single pass, then fall back to span-scope inheritance.
         let mut visitor = LineVisitor::default();
         event.record(&mut visitor);
-        let session = match visitor.session.clone() {
+        let session = match visitor.session.take() {
             Some(s) => s,
-            None => match session_from_scope(event, &ctx) {
+            None => match scope_session.or_else(|| session_from_scope(event, &ctx)) {
                 Some(s) => s,
                 None => return,
             },

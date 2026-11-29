@@ -29,14 +29,31 @@ export interface HighlightResult {
   tokens: TokenGrid | null;
 }
 
+const MAX_HIGHLIGHT_LINES = 500;
+const MAX_HIGHLIGHT_CHARS = 50_000;
+
+function isOverHighlightLimit(hunks: RichDiffHunk[]): boolean {
+  let totalLines = 0;
+  let totalChars = 0;
+  for (const hunk of hunks) {
+    totalLines += hunk.lines.length;
+    if (totalLines > MAX_HIGHLIGHT_LINES) return true;
+    for (const line of hunk.lines) {
+      totalChars += line.content.length;
+      if (totalChars > MAX_HIGHLIGHT_CHARS) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Asynchronously syntax-highlights all lines in the given diff hunks.
  *
  * Returns `{ tokens }` (null until the grammar loads, null forever for
- * unrecognised languages). Callers must always render the raw text
- * regardless of token state; do not gate visibility on highlighting,
- * since any failure in the async load would otherwise hide content
- * permanently.
+ * unrecognised languages or diffs exceeding the size cap). Callers must
+ * always render the raw text regardless of token state; do not gate
+ * visibility on highlighting, since any failure in the async load would
+ * otherwise hide content permanently.
  */
 export function useHighlightedLines(hunks: RichDiffHunk[], filePath: string): HighlightResult {
   const [state, setState] = useState<GridState | null>(null);
@@ -49,6 +66,7 @@ export function useHighlightedLines(hunks: RichDiffHunk[], filePath: string): Hi
   // "ReferenceError: window is not defined" in Vitest CI.
   const isMountedRef = useRef(true);
   const shiki = useShikiTheme();
+  const overLimit = isOverHighlightLimit(hunks);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -60,6 +78,7 @@ export function useHighlightedLines(hunks: RichDiffHunk[], filePath: string): Hi
   useEffect(() => {
     const reqId = ++requestRef.current;
 
+    if (overLimit) return;
     const langImport = langImportForPath(filePath);
     if (!langImport) return;
 
@@ -88,27 +107,48 @@ export function useHighlightedLines(hunks: RichDiffHunk[], filePath: string): Hi
           return;
         }
 
-        const result: TokenGrid = [];
-
+        // Batch every line across all hunks into a single Shiki `codeToTokens`
+        // call instead of invoking the WASM tokenizer once per diff line.
+        const flatRawLines: string[] = [];
+        const hunkCounts: number[] = [];
         for (const hunk of hunks) {
-          const hunkTokens: SyntaxToken[][] = [];
+          hunkCounts.push(hunk.lines.length);
           for (const line of hunk.lines) {
-            const raw = line.content.replace(/\r?\n$/, "");
+            flatRawLines.push(line.content.replace(/\r?\n$/, ""));
+          }
+        }
+
+        let allLineTokens: ThemedToken[][] | null = null;
+        if (flatRawLines.length > 0) {
+          try {
+            const { tokens } = hl.codeToTokens(flatRawLines.join("\n"), {
+              lang: langId,
+              theme: resolvedTheme,
+            });
+            allLineTokens = tokens as ThemedToken[][];
+          } catch {
+            allLineTokens = null;
+          }
+        }
+
+        const result: TokenGrid = [];
+        let offset = 0;
+        for (const count of hunkCounts) {
+          const hunkTokens: SyntaxToken[][] = [];
+          for (let i = 0; i < count; i++) {
+            const raw = flatRawLines[offset] ?? "";
+            const lineTokens = allLineTokens?.[offset];
+            offset++;
             if (!raw) {
               hunkTokens.push([]);
-              continue;
-            }
-            try {
-              const { tokens } = hl.codeToTokens(raw, {
-                lang: langId,
-                theme: resolvedTheme,
-              });
-              const mapped: SyntaxToken[] = (tokens[0] as ThemedToken[] | undefined)?.map((t) => ({
-                content: t.content,
-                color: t.color,
-              })) ?? [{ content: raw }];
-              hunkTokens.push(mapped);
-            } catch {
+            } else if (lineTokens) {
+              hunkTokens.push(
+                lineTokens.map((t) => ({
+                  content: t.content,
+                  color: t.color,
+                })),
+              );
+            } else {
               hunkTokens.push([{ content: raw }]);
             }
           }
@@ -130,9 +170,9 @@ export function useHighlightedLines(hunks: RichDiffHunk[], filePath: string): Hi
         }
       }
     })();
-  }, [hunks, filePath, shiki.theme, shiki.appearance]);
+  }, [hunks, filePath, overLimit, shiki.theme, shiki.appearance]);
 
-  // Only return the grid if it matches the current file path.
-  const tokens = state && state.path === filePath ? state.grid : null;
+  // Only return the grid if it matches the current file path and size guard.
+  const tokens = !overLimit && state && state.path === filePath ? state.grid : null;
   return { tokens };
 }

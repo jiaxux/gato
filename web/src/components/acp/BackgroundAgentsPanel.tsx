@@ -8,14 +8,29 @@
 // not open a second connection. See src/acp/background_agent.rs for the
 // backend tailer that produces the events.
 
-import { useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Bot, ChevronDown, Maximize2, Square, X } from "lucide-react";
 
 import { useBackgroundAgents } from "../../hooks/useAcpSession";
 import type { BackgroundAgent, BackgroundAgentStatus, BackgroundAgentTool } from "../../lib/acpTypes";
 
-export function BackgroundAgentsPanel({ sessionId }: { sessionId: string | null }) {
+export const BackgroundAgentsPanel = memo(function BackgroundAgentsPanel({ sessionId }: { sessionId: string | null }) {
   const agents = useBackgroundAgents(sessionId);
+
+  // Running first, then most-recently-started within each group.
+  const sorted = useMemo(
+    () =>
+      [...agents].sort((a, b) => {
+        const ra = isActive(a.status) ? 0 : 1;
+        const rb = isActive(b.status) ? 0 : 1;
+        if (ra !== rb) return ra - rb;
+        return b.startedAt.localeCompare(a.startedAt);
+      }),
+    [agents],
+  );
+  // Stop only when something is genuinely running; a stalled agent has
+  // stopped writing, so /acp/cancel would be a confusing no-op.
+  const anyRunning = useMemo(() => agents.some((a) => a.status === "running"), [agents]);
 
   if (agents.length === 0) {
     return (
@@ -25,17 +40,6 @@ export function BackgroundAgentsPanel({ sessionId }: { sessionId: string | null 
       </div>
     );
   }
-
-  // Running first, then most-recently-started within each group.
-  const sorted = [...agents].sort((a, b) => {
-    const ra = isActive(a.status) ? 0 : 1;
-    const rb = isActive(b.status) ? 0 : 1;
-    if (ra !== rb) return ra - rb;
-    return b.startedAt.localeCompare(a.startedAt);
-  });
-  // Stop only when something is genuinely running; a stalled agent has
-  // stopped writing, so /acp/cancel would be a confusing no-op.
-  const anyRunning = agents.some((a) => a.status === "running");
 
   return (
     <div className="flex h-full flex-col overflow-y-auto">
@@ -56,7 +60,7 @@ export function BackgroundAgentsPanel({ sessionId }: { sessionId: string | null 
       </div>
     </div>
   );
-}
+});
 
 function isActive(status: BackgroundAgentStatus): boolean {
   return status === "running" || status === "stalled";
@@ -96,9 +100,10 @@ function StopButton({ sessionId }: { sessionId: string }) {
   );
 }
 
-function AgentRow({ agent }: { agent: BackgroundAgent }) {
+const AgentRow = memo(function AgentRow({ agent }: { agent: BackgroundAgent }) {
   const [open, setOpen] = useState(false);
   const [modal, setModal] = useState(false);
+  const handleCloseModal = useCallback(() => setModal(false), []);
   return (
     <div className="border-b border-surface-800">
       <div className="flex items-center hover:bg-surface-800">
@@ -140,10 +145,10 @@ function AgentRow({ agent }: { agent: BackgroundAgent }) {
           {agent.result && <Field label="result" value={agent.result} clamp />}
         </div>
       )}
-      {modal && <AgentDetailModal agent={agent} onClose={() => setModal(false)} />}
+      {modal && <AgentDetailModal agent={agent} onClose={handleCloseModal} />}
     </div>
   );
-}
+});
 
 /** Full-detail modal for one sub-agent: the prompt, result, and every
  *  tool call shown in full (the panel is narrow and clamps long text). */

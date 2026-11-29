@@ -13,10 +13,17 @@
 // We previously hand-rolled all of this (~200 lines plus a custom
 // useStreamReveal hook). The primitive replaces both.
 
-import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
-import type { CodeHeaderProps, SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
+import * as ReactMarkdownMod from "@assistant-ui/react-markdown";
+import type {
+  CodeHeaderProps,
+  MarkdownTextPrimitiveProps,
+  SyntaxHighlighterProps,
+} from "@assistant-ui/react-markdown";
+import type { SmoothOptions } from "@assistant-ui/react";
+
+const { MarkdownTextPrimitive } = ReactMarkdownMod;
 import * as React from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
@@ -28,16 +35,24 @@ import { openArtifactInNewTab } from "../../lib/artifacts";
 import { ArtifactImage } from "./artifactMedia";
 
 interface Props {
-  text: string;
+  /** Optional explicit markdown source. When rendered inside assistant-ui's
+   *  `<MessagePrimitive.Parts>`, omit `text` so `MarkdownTextPrimitive` reads
+   *  `useMessagePartText()` directly without wrapping a per-render `preprocess`
+   *  closure. Pass `text` only when overriding the part text (e.g. standalone
+   *  previews or unit tests). */
+  text?: string;
   /** Enable the char-budget reveal that paces in newly-streamed
    *  agent tokens. Default off: historical messages (loaded from the
    *  per-session persisted cache on reload, or hydrated from server
    *  replay on session switch) would otherwise type out character-by-
    *  character, which on a long transcript becomes 5-15 seconds of
    *  unusable UI. Only the live streaming tail (an assistant message
-   *  whose runtime status is `running`) should pass `smooth={true}`.
-   *  See #1132. */
-  smooth?: boolean;
+   *  whose runtime status is `running`) should pass `smooth={true}` or a
+   *  `SmoothOptions` object. See #1132. */
+  smooth?: boolean | SmoothOptions;
+  /** Defer markdown re-parsing via `useDeferredValue` while streaming so
+   *  urgent interactions (scrolling, typing) are never blocked. */
+  defer?: boolean;
   /** Treat a single newline as a hard line break (remark-breaks). The
    *  structured view composer is a plain <textarea>, so a lone shift+enter shows
    *  as a visible break while typing; enabling this keeps the sent user
@@ -48,35 +63,33 @@ interface Props {
   breaks?: boolean;
 }
 
+const REMARK_PLUGINS_DEFAULT = [remarkGfm];
+const REMARK_PLUGINS_BREAKS = [remarkGfm, remarkBreaks];
+
 /** remark plugin chain for the structured view markdown surface. `breaks` opts
  *  single newlines into hard <br> breaks; see the `breaks` prop on
  *  {@link Markdown}. Exported so the regression tests exercise the exact
  *  chain the component mounts. */
 export function remarkPluginsFor(breaks: boolean) {
-  return breaks ? [remarkGfm, remarkBreaks] : [remarkGfm];
+  return breaks ? REMARK_PLUGINS_BREAKS : REMARK_PLUGINS_DEFAULT;
 }
 
 /**
  * Render markdown text. Used for both assistant chunks and user
- * prompts; the smoothing pace and single-newline handling are the knobs
- * exposed.
+ * prompts; the smoothing pace, deferral, and single-newline handling are the
+ * knobs exposed.
  */
-export function Markdown({ text, smooth = false, breaks = false }: Props) {
-  const remarkPlugins = useMemo(() => remarkPluginsFor(breaks), [breaks]);
+export function Markdown({ text, smooth = false, defer = false, breaks = false }: Props) {
+  const remarkPlugins = remarkPluginsFor(breaks);
+  const preprocess = useMemo(() => (text !== undefined ? () => text : undefined), [text]);
   return (
     <MarkdownTextPrimitive
-      preprocess={() => text}
+      preprocess={preprocess}
       smooth={smooth}
+      defer={defer}
       remarkPlugins={remarkPlugins}
       className="acp-markdown acp-markdown-body leading-relaxed"
-      components={{
-        SyntaxHighlighter: ShikiSyntaxHighlighter,
-        CodeHeader,
-        table: TableWithScroll,
-        blockquote: Blockquote,
-        a: TranscriptLink,
-        img: TranscriptImage,
-      }}
+      components={MARKDOWN_COMPONENTS}
     />
   );
 }
@@ -219,34 +232,87 @@ function TableWithScroll({ children, ...rest }: React.ComponentPropsWithoutRef<"
   );
 }
 
+// Bounded LRU cache for Shiki-highlighted HTML blocks so re-mounting or
+// re-rendering completed code blocks never re-invokes Shiki WASM.
+const SHIKI_CACHE_MAX = 200;
+const SHIKI_STREAM_DEBOUNCE_MS = 180;
+const SHIKI_MAX_CODE_CHARS = 50_000;
+const shikiHtmlCache = new Map<string, string>();
+
+function readShikiCache(key: string): string | undefined {
+  const hit = shikiHtmlCache.get(key);
+  if (hit !== undefined) {
+    shikiHtmlCache.delete(key);
+    shikiHtmlCache.set(key, hit);
+  }
+  return hit;
+}
+
+function writeShikiCache(key: string, html: string): void {
+  if (shikiHtmlCache.has(key)) shikiHtmlCache.delete(key);
+  shikiHtmlCache.set(key, html);
+  if (shikiHtmlCache.size > SHIKI_CACHE_MAX) {
+    const oldest = shikiHtmlCache.keys().next().value;
+    if (oldest !== undefined) shikiHtmlCache.delete(oldest);
+  }
+}
+
 /**
  * Shiki-backed code block. Loads the language module on demand the
  * first time we see it, then renders against the current resolved
  * theme (from useShikiTheme). Falls back to a plain <pre> while the
- * language is loading or for unknown languages.
+ * language is loading, while actively streaming (debounced ~180ms),
+ * above 50KB, or for unknown languages.
  */
 function ShikiSyntaxHighlighter({ language, code }: SyntaxHighlighterProps) {
-  const [html, setHtml] = useState<string | null>(null);
+  const [highlighted, setHighlighted] = useState<{ key: string; html: string } | null>(null);
   const shiki = useShikiTheme();
+  const prevCodeRef = useRef<string | null>(null);
+
+  const langKey = language ? (langKeyForExt(language) ?? language) : null;
+  const cacheKey =
+    langKey && code.length <= SHIKI_MAX_CODE_CHARS
+      ? `${langKey}:${shiki.theme}:${shiki.appearance}:${code}`
+      : null;
+  const cachedHtml = cacheKey ? readShikiCache(cacheKey) : undefined;
+
   useEffect(() => {
+    const isStreamingUpdate = prevCodeRef.current !== null && prevCodeRef.current !== code;
+    prevCodeRef.current = code;
+
+    if (!langKey || !cacheKey || cachedHtml !== undefined) return;
     let cancelled = false;
-    if (!language) return;
-    (async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const run = async () => {
       try {
-        const langKey = langKeyForExt(language) ?? language;
         await loadLanguage(langKey);
         const resolvedTheme = await ensureThemeLoaded(shiki.theme, shiki.appearance);
         const hl = await getHighlighter();
         if (cancelled) return;
-        setHtml(hl.codeToHtml(code, { lang: langKey, theme: resolvedTheme }));
+        const out = hl.codeToHtml(code, { lang: langKey, theme: resolvedTheme });
+        writeShikiCache(cacheKey, out);
+        if (!cancelled) setHighlighted({ key: cacheKey, html: out });
       } catch {
         // Unknown lang → fall through to plain rendering.
       }
-    })();
+    };
+
+    if (isStreamingUpdate) {
+      timer = setTimeout(() => {
+        void run();
+      }, SHIKI_STREAM_DEBOUNCE_MS);
+    } else {
+      void run();
+    }
+
     return () => {
       cancelled = true;
+      if (timer !== null) clearTimeout(timer);
     };
-  }, [language, code, shiki.theme, shiki.appearance]);
+  }, [langKey, cacheKey, cachedHtml, code, shiki.theme, shiki.appearance]);
+
+  const html = cachedHtml ?? (cacheKey && highlighted?.key === cacheKey ? highlighted.html : null);
 
   // `leading-[1.3333]` restores what `text-xs` used to supply here: Tailwind
   // registers `--tw-leading` as `inherits: false`, so the old `text-xs` fell
@@ -281,3 +347,70 @@ function CodeHeader({ language, code }: CodeHeaderProps) {
     </div>
   );
 }
+
+function MemoParagraph(props: React.ComponentPropsWithoutRef<"p">) {
+  return <p {...props} />;
+}
+function MemoUl(props: React.ComponentPropsWithoutRef<"ul">) {
+  return <ul {...props} />;
+}
+function MemoOl(props: React.ComponentPropsWithoutRef<"ol">) {
+  return <ol {...props} />;
+}
+function MemoLi(props: React.ComponentPropsWithoutRef<"li">) {
+  return <li {...props} />;
+}
+function MemoH1(props: React.ComponentPropsWithoutRef<"h1">) {
+  return <h1 {...props} />;
+}
+function MemoH2(props: React.ComponentPropsWithoutRef<"h2">) {
+  return <h2 {...props} />;
+}
+function MemoH3(props: React.ComponentPropsWithoutRef<"h3">) {
+  return <h3 {...props} />;
+}
+function MemoH4(props: React.ComponentPropsWithoutRef<"h4">) {
+  return <h4 {...props} />;
+}
+function MemoH5(props: React.ComponentPropsWithoutRef<"h5">) {
+  return <h5 {...props} />;
+}
+function MemoH6(props: React.ComponentPropsWithoutRef<"h6">) {
+  return <h6 {...props} />;
+}
+
+const RAW_MARKDOWN_COMPONENTS = {
+  SyntaxHighlighter: ShikiSyntaxHighlighter,
+  CodeHeader,
+  table: TableWithScroll,
+  blockquote: Blockquote,
+  a: TranscriptLink,
+  img: TranscriptImage,
+  p: MemoParagraph,
+  ul: MemoUl,
+  ol: MemoOl,
+  li: MemoLi,
+  h1: MemoH1,
+  h2: MemoH2,
+  h3: MemoH3,
+  h4: MemoH4,
+  h5: MemoH5,
+  h6: MemoH6,
+};
+
+// Hoisted module-level component map wrapped with memoizeMarkdownComponents so
+// completed HAST blocks skip React reconciliation during live token streaming.
+// Guarded with try/catch so unit tests that partially mock
+// `@assistant-ui/react-markdown` without `unstable_memoizeMarkdownComponents`
+// fall back cleanly instead of tripping Vitest's missing-export proxy.
+const MARKDOWN_COMPONENTS: MarkdownTextPrimitiveProps["components"] = (() => {
+  try {
+    const memoize = ReactMarkdownMod.unstable_memoizeMarkdownComponents;
+    if (typeof memoize === "function") {
+      return memoize(RAW_MARKDOWN_COMPONENTS) as MarkdownTextPrimitiveProps["components"];
+    }
+  } catch {
+    // Partial test mock omits unstable_memoizeMarkdownComponents.
+  }
+  return RAW_MARKDOWN_COMPONENTS;
+})();

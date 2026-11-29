@@ -13,10 +13,38 @@
 //! returns a typed error if no Node is present, and the CLI surfaces
 //! the doctor's `[!! ] Node runtime missing` message.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tracing::{debug, info, warn};
+
+/// TTL for cached `node::resolve` hits. Avoids repeated `node --version`
+/// subprocess forks during burst spawns while still picking up PATH /
+/// installation changes within 30 seconds.
+const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Upper bound for `node --version` verification so a hanging shim never
+/// stalls session spawn indefinitely.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResolveCacheKey {
+    env_node: Option<OsString>,
+    settings_node_path: String,
+    path_env: Option<OsString>,
+    app_dir: PathBuf,
+}
+
+fn resolve_cache() -> &'static Mutex<HashMap<ResolveCacheKey, (Instant, ResolvedNode)>> {
+    static CACHE: OnceLock<Mutex<HashMap<ResolveCacheKey, (Instant, ResolvedNode)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// The minimum Node major version aoe-agent supports. Matches the
 /// `engines.node` field in `acp-worker/gato-agent/package.json`.
@@ -60,11 +88,41 @@ pub enum NodeSource {
 /// configured in `acp.node_path` (empty when unset). `app_dir` is
 /// where the bundled tarball would be extracted.
 pub fn resolve(settings_node_path: &str, app_dir: &Path) -> Result<ResolvedNode, NodeError> {
-    if let Ok(env_path) = std::env::var("AOE_ACP_NODE") {
-        if !env_path.is_empty() {
-            let path = PathBuf::from(env_path);
-            return verify_path(&path, NodeSource::Env);
+    let env_node = std::env::var_os("AOE_ACP_NODE").filter(|v| !v.is_empty());
+    let key = ResolveCacheKey {
+        env_node: env_node.clone(),
+        settings_node_path: settings_node_path.to_string(),
+        path_env: std::env::var_os("PATH"),
+        app_dir: app_dir.to_path_buf(),
+    };
+
+    if let Ok(cache) = resolve_cache().lock() {
+        if let Some((cached_at, resolved)) = cache.get(&key) {
+            if cached_at.elapsed() < RESOLVE_CACHE_TTL {
+                return Ok(resolved.clone());
+            }
         }
+    }
+
+    let resolved = resolve_uncached(env_node.as_deref(), settings_node_path, app_dir)?;
+
+    if let Ok(mut cache) = resolve_cache().lock() {
+        if cache.len() >= 16 {
+            cache.retain(|_, (cached_at, _)| cached_at.elapsed() < RESOLVE_CACHE_TTL);
+        }
+        cache.insert(key, (Instant::now(), resolved.clone()));
+    }
+    Ok(resolved)
+}
+
+fn resolve_uncached(
+    env_node: Option<&std::ffi::OsStr>,
+    settings_node_path: &str,
+    app_dir: &Path,
+) -> Result<ResolvedNode, NodeError> {
+    if let Some(env_path) = env_node {
+        let path = PathBuf::from(env_path);
+        return verify_path(&path, NodeSource::Env);
     }
 
     if !settings_node_path.is_empty() {
@@ -87,15 +145,55 @@ pub fn resolve(settings_node_path: &str, app_dir: &Path) -> Result<ResolvedNode,
 }
 
 fn verify_path(path: &Path, source: NodeSource) -> Result<ResolvedNode, NodeError> {
-    let output = std::process::Command::new(path).arg("--version").output()?;
-    if !output.status.success() {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let deadline = Instant::now() + VERIFY_TIMEOUT;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    warn!(
+                        target: "acp.node",
+                        path = %path.display(),
+                        "node --version timed out after {}s",
+                        VERIFY_TIMEOUT.as_secs()
+                    );
+                    return Err(NodeError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "node --version timed out after {}s for {}",
+                            VERIFY_TIMEOUT.as_secs(),
+                            path.display()
+                        ),
+                    )));
+                }
+                std::thread::sleep(VERIFY_POLL_INTERVAL);
+            }
+        }
+    };
+
+    if !status.success() {
         return Err(NodeError::TooOld {
             path: path.to_path_buf(),
             found: "<no version output>".into(),
             min: MIN_NODE_MAJOR,
         });
     }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let mut stdout = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(4096).read_to_end(&mut stdout);
+    }
+    let raw = String::from_utf8_lossy(&stdout).trim().to_string();
     let major = parse_major(&raw).ok_or_else(|| NodeError::TooOld {
         path: path.to_path_buf(),
         found: raw.clone(),
@@ -279,7 +377,11 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     std::fs::rename(&extracted, &stable)?;
 
     let bundled = bundled_node_path(app_dir);
-    verify_path(&bundled, NodeSource::Bundled)
+    let resolved = verify_path(&bundled, NodeSource::Bundled)?;
+    if let Ok(mut cache) = resolve_cache().lock() {
+        cache.retain(|k, _| k.app_dir != app_dir);
+    }
+    Ok(resolved)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -377,5 +479,59 @@ mod tests {
             std::env::set_var("AOE_ACP_NODE", v);
         }
         assert!(matches!(result, Err(NodeError::NoNode(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_path_times_out_on_hanging_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hang-node");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let err = verify_path(&script, NodeSource::Path).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, NodeError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut error, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "verify_path must give up within timeout, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn resolve_caches_within_ttl() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("count");
+        let script = dir.path().join("fake-node");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> {}\necho v22.21.0\n",
+                counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let saved_env = std::env::var_os("AOE_ACP_NODE");
+        std::env::remove_var("AOE_ACP_NODE");
+        let first = resolve(script.to_str().unwrap(), dir.path()).expect("first resolve");
+        let second = resolve(script.to_str().unwrap(), dir.path()).expect("second resolve");
+        if let Some(v) = saved_env {
+            std::env::set_var("AOE_ACP_NODE", v);
+        }
+
+        assert_eq!(first.path, second.path);
+        assert_eq!(first.version, "v22.21.0");
+        let runs = std::fs::read_to_string(&counter).unwrap().lines().count();
+        assert_eq!(runs, 1, "second resolve within TTL should hit cache");
     }
 }

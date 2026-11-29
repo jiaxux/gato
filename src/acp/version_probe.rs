@@ -235,9 +235,13 @@ pub fn gates_needed_by_instances(instances: &[Instance]) -> Vec<VersionGate> {
 
 pub async fn warn_for_structured_sessions(instances: &[Instance], print_to_stderr: bool) {
     let gates = gates_needed_by_instances(instances);
-    let mut printed = false;
-    for gate in gates {
+    let results = futures_util::future::join_all(gates.into_iter().map(|gate| async move {
         let probe = probe_binary_version(gate.binary).await;
+        (gate, probe)
+    }))
+    .await;
+    let mut printed = false;
+    for (gate, probe) in results {
         if let Some(warning) = warning_for_probe(gate, &probe) {
             let message = warning.render();
             if print_to_stderr {

@@ -22,7 +22,7 @@
 
 use thiserror::Error;
 
-use super::discovery::{discover, discover_env, DaemonEndpoint, DiscoveryError};
+use super::discovery::{discover_env, discover_local, DaemonEndpoint, DiscoveryError};
 use super::http::HttpError;
 
 #[derive(Debug, Error)]
@@ -51,12 +51,10 @@ pub enum ManagerError {
 /// surface the message and let the user decide how to start the
 /// server.
 pub async fn require_daemon() -> Result<DaemonEndpoint, ManagerError> {
-    if discover_env().is_some() {
-        // Resolve through `discover()` so the parsing/redaction
-        // applied to local endpoints is also applied here, then
-        // health-check before returning so callers don't bubble up
-        // raw reqwest transport errors on every subsequent API call.
-        let endpoint = discover().map_err(|_| ManagerError::EnvOverrideUnreachable)?;
+    if let Some(endpoint) = discover_env() {
+        // Health-check the explicit env override before returning so callers
+        // don't bubble up raw reqwest transport errors on every subsequent API
+        // call, and never silently fall back to a local daemon.
         let client = super::HttpClient::new(endpoint.clone())
             .map_err(|_| ManagerError::EnvOverrideUnreachable)?;
         return match client.health_check().await {
@@ -65,5 +63,5 @@ pub async fn require_daemon() -> Result<DaemonEndpoint, ManagerError> {
             Err(_) => Err(ManagerError::EnvOverrideUnreachable),
         };
     }
-    discover().map_err(ManagerError::NoDaemonRunning)
+    discover_local().map_err(ManagerError::NoDaemonRunning)
 }

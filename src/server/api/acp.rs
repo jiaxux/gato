@@ -93,16 +93,15 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Decode, size-check, MIME-check, magic-byte-sniff and capability-gate
-/// the uploaded attachments. Returns the decoded blobs ready to persist
-/// and forward, or an HTTP `(status, message)` to return verbatim.
-/// Runs entirely before the prompt is published so a rejected prompt
+/// the uploaded attachments off the async runtime. Returns the decoded blobs
+/// ready to persist and forward, or an HTTP `(status, message)` to return
+/// verbatim. Runs entirely before the prompt is published so a rejected prompt
 /// never leaves a half-rendered attachment in the transcript.
-pub(crate) fn validate_attachments(
+pub(crate) async fn validate_attachments(
     state: &AppState,
     session_id: &str,
-    uploads: &[PromptAttachmentUpload],
+    uploads: Vec<PromptAttachmentUpload>,
 ) -> Result<Vec<AttachmentBlob>, (StatusCode, String)> {
-    use base64::Engine as _;
     if uploads.is_empty() {
         return Ok(Vec::new());
     }
@@ -112,10 +111,33 @@ pub(crate) fn validate_attachments(
             format!("too many attachments (max {MAX_ATTACHMENTS})"),
         ));
     }
+    let store = Arc::clone(&state.acp_event_store);
+    let sid = session_id.to_string();
+    tokio::task::spawn_blocking(move || validate_attachments_blocking(&store, &sid, &uploads))
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                target: "http.api.acp",
+                session = %session_id,
+                "attachment validation task failed: {e}"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attachment validation failed".to_string(),
+            )
+        })?
+}
+
+fn validate_attachments_blocking(
+    store: &crate::acp::event_store::EventStore,
+    session_id: &str,
+    uploads: &[PromptAttachmentUpload],
+) -> Result<Vec<AttachmentBlob>, (StatusCode, String)> {
+    use base64::Engine as _;
     // Capability gate: the agent must advertise the matching prompt
     // capability. `None` means the handshake hasn't reported caps yet;
     // reject rather than forward bytes the agent may not accept.
-    let caps = state.acp_event_store.latest_prompt_capabilities(session_id);
+    let caps = store.latest_prompt_capabilities(session_id);
     let (image_ok, audio_ok, embedded_ok) = match caps {
         Some(c) => c,
         None => {
@@ -571,15 +593,18 @@ const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180)
 /// output on completion, or a ready-to-send error response for the failure
 /// modes (`npm` absent, spawn failure, timeout).
 async fn install_on_host(package: &str) -> Result<std::process::Output, axum::response::Response> {
-    let Ok(npm) = which::which("npm") else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "npm_missing",
-                "message": "`npm` is not on the daemon's PATH. Start `aoe serve` from a shell where `which npm` resolves.",
-            })),
-        )
-            .into_response());
+    let npm = match tokio::task::spawn_blocking(|| which::which("npm")).await {
+        Ok(Ok(path)) => path,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "npm_missing",
+                    "message": "`npm` is not on the daemon's PATH. Start `aoe serve` from a shell where `which npm` resolves.",
+                })),
+            )
+                .into_response());
+        }
     };
 
     // Bound the install so a network stall or a wedged lifecycle script
@@ -712,10 +737,14 @@ pub async fn install_agent(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    if !crate::session::Config::load_or_warn()
-        .acp
-        .allow_agent_install
-    {
+    let allow_install = tokio::task::spawn_blocking(|| {
+        crate::session::Config::load_or_warn()
+            .acp
+            .allow_agent_install
+    })
+    .await
+    .unwrap_or(false);
+    if !allow_install {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -771,16 +800,24 @@ pub async fn install_agent(
 
     // `npm install -g` mutates the daemon user's shared global prefix, so two
     // *different* sessions installing at once would race. Serialize all
-    // installs process-wide, and also hold the per-session lock so a same-
-    // session spawn cannot run mid-install. `instance_lock` returns the lock
-    // handle; hold the guard across the install.
+    // installs process-wide via `INSTALL_LOCK`, and only hold `inst_lock`
+    // briefly to confirm the session still exists before releasing it ahead
+    // of the up-to-180s `npm install` await so other session operations
+    // (archive/rename/prompt/reconciler) are not starved during install.
     let _install_guard = INSTALL_LOCK.lock().await;
-    let inst_lock = state.instance_lock(&id).await;
-    let _guard = inst_lock.lock().await;
+    let is_sandboxed = {
+        let inst_lock = state.instance_lock(&id).await;
+        let _guard = inst_lock.lock().await;
+        let instances = state.instances.read().await;
+        match instances.iter().find(|i| i.id == id) {
+            Some(inst) => inst.is_sandboxed(),
+            None => return (StatusCode::NOT_FOUND, "session not found").into_response(),
+        }
+    };
 
     // Run the install where the adapter actually lives: on the host for a
     // host-run session, inside the container for a sandboxed one.
-    let output = if instance.is_sandboxed() {
+    let output = if is_sandboxed {
         match install_in_container(&id, package).await {
             Ok(output) => output,
             Err(resp) => return resp,
@@ -800,7 +837,7 @@ pub async fn install_agent(
     // install only touched this session's container, so no cross-session
     // recovery applies. See #2109.
     let mut recovered_sessions = 0;
-    if output.status.success() && !instance.is_sandboxed() {
+    if output.status.success() && !is_sandboxed {
         for other in state
             .acp_supervisor
             .incompatible_sessions_for_binary(&binary)
@@ -965,50 +1002,111 @@ pub async fn switch_acp_agent(
             None => return (StatusCode::NOT_FOUND, "session not found").into_response(),
         }
     };
-    if !state
-        .acp_supervisor
-        .agent_is_valid_switch_target(
-            &target,
-            &instance.source_profile,
-            std::path::Path::new(&instance.project_path),
-        )
+    // Snapshot the built-in registry once, then validate the target, check the
+    // global operator allowlist (#3241), resolve `from_agent`, and read
+    // `before_seq` inside a single `spawn_blocking` call. Loads the profile +
+    // repo config at most ONCE instead of up to 4x across separate helpers,
+    // while keeping `AgentPolicy::load()` strictly global-config sourced.
+    let registry = state.acp_supervisor.registry_snapshot().await;
+    let target_in_registry = registry.get(&target).is_some();
+    let from_explicit = instance
+        .agent_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let from_in_registry = from_explicit.is_none() && registry.get(&instance.tool).is_some();
+    let preflight = {
+        let store = Arc::clone(&state.acp_event_store);
+        let target_check = target.clone();
+        let tool_check = instance.tool.clone();
+        let profile_check = instance.source_profile.clone();
+        let project_check = PathBuf::from(&instance.project_path);
+        let id_check = id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(String, u64), (StatusCode, String)> {
+            let need_resolved_cfg =
+                !target_in_registry || (from_explicit.is_none() && !from_in_registry);
+            let resolved_cfg = need_resolved_cfg.then(|| {
+                crate::session::repo_config::resolve_config_with_repo_or_warn(
+                    &profile_check,
+                    &project_check,
+                )
+            });
+
+            let target_valid = target_in_registry
+                || resolved_cfg.as_ref().is_some_and(|cfg| {
+                    cfg.session
+                        .agent_acp_cmd
+                        .get(&target_check)
+                        .is_some_and(|cmd| {
+                            crate::acp::AgentSpec::from_acp_cmd(&target_check, cmd).is_ok()
+                        })
+                        || crate::acp::inherited_acp_base(
+                            &target_check,
+                            &cfg.session.agent_detect_as,
+                        )
+                        .is_some()
+                });
+            if !target_valid {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown structured view agent: {target_check}"),
+                ));
+            }
+            // Refuse a disallowed target here, before the shutdown below tears the
+            // current worker down. Global-config sourced via `AgentPolicy::load`.
+            // See #3241.
+            if !crate::acp::agent_policy::AgentPolicy::load().allows(&target_check) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    SupervisorError::AgentNotAllowed(target_check).to_string(),
+                ));
+            }
+
+            let from_agent = if let Some(explicit) = from_explicit {
+                explicit
+            } else if from_in_registry {
+                tool_check
+            } else if resolved_cfg.as_ref().is_some_and(|cfg| {
+                cfg.session
+                    .agent_acp_cmd
+                    .get(&tool_check)
+                    .is_some_and(|cmd| {
+                        crate::acp::AgentSpec::from_acp_cmd(&tool_check, cmd).is_ok()
+                    })
+            }) {
+                tool_check
+            } else if let Some(base) = resolved_cfg.as_ref().and_then(|cfg| {
+                crate::acp::inherited_acp_base(&tool_check, &cfg.session.agent_detect_as)
+            }) {
+                base
+            } else if tool_check == "claude" {
+                "claude".into()
+            } else {
+                "aoe-agent".into()
+            };
+            if from_agent == target_check {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("session is already using {target_check}"),
+                ));
+            }
+            let before_seq = store.highest_seq(&id_check);
+            Ok((from_agent, before_seq))
+        })
         .await
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("unknown structured view agent: {target}"),
-        )
-            .into_response();
-    }
-    // Refuse a disallowed target here, before the shutdown below tears the
-    // current worker down. The spawn choke point would refuse it anyway, but by
-    // then the session has lost the worker it was happily using and the user is
-    // left with nothing running. Same reason the validation check above is a
-    // preflight. See #3241.
-    if !super::agent_policy().await.allows(&target) {
-        return (
-            StatusCode::FORBIDDEN,
-            SupervisorError::AgentNotAllowed(target).to_string(),
-        )
-            .into_response();
-    }
-    let from_agent = state
-        .acp_supervisor
-        .pick_agent_for_tool(
-            &instance.tool,
-            instance.agent_name.as_deref(),
-            &instance.source_profile,
-            std::path::Path::new(&instance.project_path),
-        )
-        .await;
-    if from_agent == target {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("session is already using {target}"),
-        )
-            .into_response();
-    }
-    let before_seq = state.acp_event_store.highest_seq(&id);
+    };
+    let (from_agent, before_seq) = match preflight {
+        Ok(Ok(v)) => v,
+        Ok(Err((status, msg))) => return (status, msg).into_response(),
+        Err(e) => {
+            tracing::error!(target: "http.api.acp", session = %id, "switch-agent preflight failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "agent switch preflight failed",
+            )
+                .into_response();
+        }
+    };
 
     if let Err(e) = state
         .acp_supervisor
@@ -1118,29 +1216,36 @@ pub async fn switch_acp_agent(
             }
         }
     }
-    match crate::session::Storage::new(&profile_for_save, state.file_watch.clone()) {
-        Ok(storage) => {
-            if let Err(e) = storage.update(|instances, _groups| {
-                if let Some(inst) = instances.iter_mut().find(|i| i.id == id_for_save) {
-                    inst.agent_name = Some(target_for_save.clone());
-                    inst.acp_session_id = None;
-                    inst.import_pending = None;
-                    inst.acp_effort = None;
-                }
-                Ok(())
-            }) {
-                tracing::error!(
-                    target: "http.api.acp",
-                    session = %id_for_save,
-                    "failed to persist agent_name after switch: {e}"
-                );
+    let file_watch_for_save = state.file_watch.clone();
+    let id_for_log = id_for_save.clone();
+    let save_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let storage = crate::session::Storage::new(&profile_for_save, file_watch_for_save)?;
+        storage.update(|instances, _groups| {
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id_for_save) {
+                inst.agent_name = Some(target_for_save.clone());
+                inst.acp_session_id = None;
+                inst.import_pending = None;
+                inst.acp_effort = None;
             }
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .await;
+    match save_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(
+                target: "http.api.acp",
+                session = %id_for_log,
+                "failed to persist agent_name after switch: {e}"
+            );
         }
         Err(e) => {
             tracing::error!(
                 target: "http.api.acp",
-                session = %id_for_save,
-                "failed to open storage to persist agent_name after switch: {e}"
+                session = %id_for_log,
+                "persist agent_name task panicked after switch: {e}"
             );
         }
     }
@@ -1293,12 +1398,12 @@ pub async fn acp_prompt(
             return (StatusCode::NOT_FOUND, "session not found").into_response();
         }
     }
-    // Decode + validate + capability-gate attachments BEFORE publishing
-    // so a rejected prompt never leaves a half-rendered attachment in
-    // the transcript (the publish path is otherwise authoritative). See
+    // Decode + validate + capability-gate attachments off-thread BEFORE
+    // publishing so a rejected prompt never leaves a half-rendered attachment
+    // in the transcript (the publish path is otherwise authoritative). See
     // #1000 / #965. Validating before the resume trigger below also
     // avoids respawning a worker for a request we are about to reject.
-    let attachments = match validate_attachments(&state, &id, &req.attachments) {
+    let attachments = match validate_attachments(&state, &id, req.attachments).await {
         Ok(a) => a,
         Err((code, msg)) => return (code, msg).into_response(),
     };
@@ -1351,7 +1456,7 @@ pub async fn acp_prompt(
             &id,
             &prompt_id,
             req.text.clone(),
-            &attachments,
+            attachments,
             None,
             chrono::Utc::now().to_rfc3339(),
         )
@@ -1519,8 +1624,12 @@ pub async fn acp_attachment(
     State(state): State<Arc<AppState>>,
     Path((id, attachment_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    match state.acp_event_store.load_attachment(&id, &attachment_id) {
-        Some((mime, bytes)) => (
+    let store = Arc::clone(&state.acp_event_store);
+    let sid = id.clone();
+    let aid = attachment_id.clone();
+    let loaded = tokio::task::spawn_blocking(move || store.load_attachment(&sid, &aid)).await;
+    match loaded {
+        Ok(Some((mime, bytes))) => (
             [
                 (axum::http::header::CONTENT_TYPE, mime),
                 (
@@ -1535,7 +1644,16 @@ pub async fn acp_attachment(
             bytes,
         )
             .into_response(),
-        None => (StatusCode::NOT_FOUND, "attachment not found").into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "attachment not found").into_response(),
+        Err(e) => {
+            tracing::error!(
+                target: "http.api.acp",
+                session = %id,
+                attachment = %attachment_id,
+                "load_attachment blocking task failed: {e}"
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, "attachment load failed").into_response()
+        }
     }
 }
 
@@ -1568,9 +1686,76 @@ pub async fn acp_force_end_turn(
     StatusCode::ACCEPTED.into_response()
 }
 
+/// Short-TTL cache for `GET /api/sessions/{id}/acp/files` keyed by workspace
+/// `project_path`, so rapid `@`-mention picker opens across turns or tabs
+/// avoid repeatedly walking large repositories.
+const WORKSPACE_FILES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const WORKSPACE_FILES_CACHE_MAX_ENTRIES: usize = 64;
+
+struct CachedWorkspaceFiles {
+    refreshed_at: std::time::Instant,
+    files: Vec<String>,
+    truncated: bool,
+}
+
+struct WorkspaceFilesCache {
+    ttl: std::time::Duration,
+    max_entries: usize,
+    entries: std::sync::RwLock<std::collections::HashMap<PathBuf, CachedWorkspaceFiles>>,
+}
+
+impl WorkspaceFilesCache {
+    fn new(ttl: std::time::Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries,
+            entries: std::sync::RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn get(&self, root: &std::path::Path) -> Option<(Vec<String>, bool)> {
+        let guard = self.entries.read().ok()?;
+        let entry = guard.get(root)?;
+        if entry.refreshed_at.elapsed() < self.ttl {
+            Some((entry.files.clone(), entry.truncated))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&self, root: PathBuf, files: Vec<String>, truncated: bool) {
+        let Ok(mut guard) = self.entries.write() else {
+            return;
+        };
+        guard.retain(|_, e| e.refreshed_at.elapsed() < self.ttl);
+        if guard.len() >= self.max_entries && !guard.contains_key(&root) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, e)| e.refreshed_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            root,
+            CachedWorkspaceFiles {
+                refreshed_at: std::time::Instant::now(),
+                files,
+                truncated,
+            },
+        );
+    }
+}
+
+static WORKSPACE_FILES_CACHE: std::sync::LazyLock<WorkspaceFilesCache> =
+    std::sync::LazyLock::new(|| {
+        WorkspaceFilesCache::new(WORKSPACE_FILES_CACHE_TTL, WORKSPACE_FILES_CACHE_MAX_ENTRIES)
+    });
+
 /// List workspace files for the @-mention picker. Walks the session's
 /// project_path tree, skipping VCS/build dirs and dot-files at the
-/// top level. Capped at 5000 entries.
+/// top level. Capped at 5000 entries and cached per `project_path` for 15s.
 pub async fn acp_files(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1586,9 +1771,16 @@ pub async fn acp_files(
     drop(instances);
 
     let root = std::path::PathBuf::from(&inst.project_path);
-    let result = tokio::task::spawn_blocking(move || list_files(&root, 5000)).await;
+    if let Some((files, truncated)) = WORKSPACE_FILES_CACHE.get(&root) {
+        return Json(FilesResponse { files, truncated }).into_response();
+    }
+    let root_for_scan = root.clone();
+    let result = tokio::task::spawn_blocking(move || list_files(&root_for_scan, 5000)).await;
     match result {
-        Ok(Ok((files, truncated))) => Json(FilesResponse { files, truncated }).into_response(),
+        Ok(Ok((files, truncated))) => {
+            WORKSPACE_FILES_CACHE.insert(root, files.clone(), truncated);
+            Json(FilesResponse { files, truncated }).into_response()
+        }
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("file listing failed: {e}"),
@@ -1763,9 +1955,13 @@ fn list_files(root: &std::path::Path, cap: usize) -> std::io::Result<(Vec<String
         ".vscode",
     ];
     let mut out: Vec<String> = Vec::new();
-    let mut stack: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
+    // Breadth-first traversal (`VecDeque`) with sorted entries per directory
+    // so top-level files and early-alphabet shallow directories are always
+    // collected before deep subdirectories can exhaust `cap`.
+    let mut queue: std::collections::VecDeque<std::path::PathBuf> =
+        std::collections::VecDeque::from([root.to_path_buf()]);
     let mut truncated = false;
-    while let Some(dir) = stack.pop() {
+    while let Some(dir) = queue.pop_front() {
         if out.len() >= cap {
             truncated = true;
             break;
@@ -1794,7 +1990,7 @@ fn list_files(root: &std::path::Path, cap: usize) -> std::io::Result<(Vec<String
                 Err(_) => continue,
             };
             if ft.is_dir() {
-                stack.push(path);
+                queue.push_back(path);
             } else if ft.is_file() {
                 if let Ok(rel) = path.strip_prefix(root) {
                     out.push(rel.to_string_lossy().to_string());
@@ -2032,18 +2228,22 @@ pub async fn acp_enable(
     // structured spawn so the conversation continues in structured view. The
     // in-container transcript can't be probed from the host, so sandboxed
     // sessions attempt the load unconditionally.
-    let transcript_present = instance.is_sandboxed()
-        || instance
-            .agent_session_id
-            .as_deref()
-            .map(|sid| {
-                !crate::session::capture::claude_host_transcript_confirmed_absent(
-                    &instance.project_path,
-                    sid,
-                    &instance.resolved_host_environment(),
-                )
-            })
-            .unwrap_or(false);
+    let transcript_present = if instance.is_sandboxed() {
+        true
+    } else if let Some(sid) = instance.agent_session_id.clone() {
+        let inst_for_probe = instance.clone();
+        tokio::task::spawn_blocking(move || {
+            !crate::session::capture::claude_host_transcript_confirmed_absent(
+                &inst_for_probe.project_path,
+                &sid,
+                &inst_for_probe.resolved_host_environment(),
+            )
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
     let seed = resolve_structured_seed(
         &instance.tool,
         &agent_name,
@@ -2218,8 +2418,13 @@ pub async fn acp_disable(
     // Drop the structured-view event projection either way: on keep-context,
     // the terminal `claude --resume` reprints the conversation itself, so the
     // tmux pane does not need the AoE event replay, and terminal turns would
-    // otherwise leave it stale. See #2252.
-    state.acp_event_store.delete_session(&id);
+    // otherwise leave it stale. Offloaded so SQLite deletion does not stall
+    // Tokio worker threads. See #2252.
+    {
+        let store = Arc::clone(&state.acp_event_store);
+        let id_del = id.clone();
+        let _ = tokio::task::spawn_blocking(move || store.delete_session(&id_del)).await;
+    }
     if keep_context {
         tracing::debug!(
             target: "acp.switch",
@@ -2426,30 +2631,36 @@ async fn persist_selector(
         selector.apply(inst, value.to_string());
         inst.source_profile.clone()
     };
-    match crate::session::Storage::new(&profile, state.file_watch.clone()) {
-        Ok(storage) => {
-            let id_owned = id.to_string();
-            let value_owned = value.to_string();
-            if let Err(e) = storage.update(|instances, _groups| {
-                if let Some(inst) = instances.iter_mut().find(|i| i.id == id_owned) {
-                    selector.apply(inst, value_owned.clone());
-                }
-                Ok(())
-            }) {
-                tracing::error!(
-                    target: "http.api.acp",
-                    session = %id,
-                    field = selector.field(),
-                    "failed to persist selector after config-option pick: {e}"
-                );
+    let id_owned = id.to_string();
+    let value_owned = value.to_string();
+    let file_watch = state.file_watch.clone();
+    let save_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let storage = crate::session::Storage::new(&profile, file_watch)?;
+        storage.update(|instances, _groups| {
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id_owned) {
+                selector.apply(inst, value_owned.clone());
             }
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .await;
+    match save_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(
+                target: "http.api.acp",
+                session = %id,
+                field = selector.field(),
+                "failed to persist selector after config-option pick: {e}"
+            );
         }
         Err(e) => {
             tracing::error!(
                 target: "http.api.acp",
                 session = %id,
                 field = selector.field(),
-                "failed to open storage to persist selector after config-option pick: {e}"
+                "persist selector blocking task failed: {e}"
             );
         }
     }
@@ -2478,13 +2689,18 @@ async fn config_option_category(
                 .to_string()
         })
     }?;
-    crate::acp::option_catalog::load()
-        .agents
-        .get(&agent)
-        .into_iter()
-        .flat_map(|entry| entry.options.iter())
-        .find(|opt| opt.id == config_id)
-        .map(|opt| opt.category.clone())
+    let config_id_owned = config_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::acp::option_catalog::load()
+            .agents
+            .get(&agent)
+            .into_iter()
+            .flat_map(|entry| entry.options.iter())
+            .find(|opt| opt.id == config_id_owned)
+            .map(|opt| opt.category.clone())
+    })
+    .await
+    .unwrap_or(None)
 }
 
 /// Set a per-session selector (model, reasoning effort, etc.) via ACP
@@ -2675,23 +2891,43 @@ pub async fn acp_context_primer(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<ContextPrimerQuery>,
 ) -> impl IntoResponse {
-    let events = state.acp_event_store.replay_before(&id, q.before_seq);
-    let primer = crate::acp::context_primer::build_context_primer(
-        &events,
-        crate::acp::context_primer::PrimerOptions {
-            before_seq: Some(q.before_seq),
-            ..Default::default()
-        },
-    );
-    Json(ContextPrimerResponse {
-        primer: primer.text,
-        included_event_count: primer.included_event_count,
-        included_turn_count: primer.included_turn_count,
-        truncated: primer.truncated,
-        max_chars: primer.max_chars,
-        unprocessed_prompt: primer.unprocessed_prompt,
+    let store = Arc::clone(&state.acp_event_store);
+    let sid = id.clone();
+    let before_seq = q.before_seq;
+    let built = tokio::task::spawn_blocking(move || {
+        let events = store.replay_before(&sid, before_seq);
+        crate::acp::context_primer::build_context_primer(
+            &events,
+            crate::acp::context_primer::PrimerOptions {
+                before_seq: Some(before_seq),
+                ..Default::default()
+            },
+        )
     })
-    .into_response()
+    .await;
+    match built {
+        Ok(primer) => Json(ContextPrimerResponse {
+            primer: primer.text,
+            included_event_count: primer.included_event_count,
+            included_turn_count: primer.included_turn_count,
+            truncated: primer.truncated,
+            max_chars: primer.max_chars,
+            unprocessed_prompt: primer.unprocessed_prompt,
+        })
+        .into_response(),
+        Err(e) => {
+            tracing::error!(
+                target: "http.api.acp",
+                session = %id,
+                "acp_context_primer blocking task failed: {e}"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "context primer build failed",
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Reconnect/snapshot endpoint. Mobile clients drop their WebSocket
@@ -3650,5 +3886,51 @@ mod tests {
         let (files, truncated) = list_files(dir.path(), 3).unwrap();
         assert!(truncated);
         assert_eq!(files, vec!["f0.rs", "f1.rs", "f2.rs"]);
+    }
+
+    #[test]
+    fn list_files_uses_bfs_so_early_alpha_shallow_dirs_precede_deep_late_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        // Top-level file + early-alpha `a/` dir + deep late-alpha `z/` subtree.
+        // With the old LIFO stack, `z/` was popped first and ate the cap before
+        // `a/` was ever visited.
+        std::fs::write(dir.path().join("root.rs"), "").unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("a").join("alpha.rs"), "").unwrap();
+        let z_deep = dir.path().join("z").join("deep");
+        std::fs::create_dir_all(&z_deep).unwrap();
+        for i in 0..5 {
+            std::fs::write(z_deep.join(format!("z{i}.rs")), "").unwrap();
+        }
+
+        let (files, truncated) = list_files(dir.path(), 2).unwrap();
+        assert!(truncated);
+        assert_eq!(files, vec!["a/alpha.rs", "root.rs"]);
+    }
+
+    #[test]
+    fn workspace_files_cache_hits_expires_and_bounds_capacity() {
+        let cache = WorkspaceFilesCache::new(std::time::Duration::from_millis(25), 2);
+        let p1 = PathBuf::from("/tmp/ws-1");
+        let p2 = PathBuf::from("/tmp/ws-2");
+        let p3 = PathBuf::from("/tmp/ws-3");
+
+        assert!(cache.get(&p1).is_none());
+        cache.insert(p1.clone(), vec!["a.rs".into()], false);
+        assert_eq!(cache.get(&p1), Some((vec!["a.rs".into()], false)));
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cache.insert(p2.clone(), vec!["b.rs".into()], true);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Inserting a 3rd entry evicts oldest (`p1`).
+        cache.insert(p3.clone(), vec!["c.rs".into()], false);
+        assert!(cache.get(&p1).is_none());
+        assert!(cache.get(&p2).is_some());
+        assert!(cache.get(&p3).is_some());
+
+        // After TTL elapses, entries expire.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(cache.get(&p2).is_none());
+        assert!(cache.get(&p3).is_none());
     }
 }

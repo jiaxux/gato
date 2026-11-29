@@ -237,6 +237,33 @@ pub struct App {
     /// side only drives the async mount/unmount.
     #[cfg(feature = "serve")]
     preview_mount_pending: Option<(String, std::time::Instant)>,
+    /// Cached result of `crate::acp::client::discover()` with a 1.5s TTL,
+    /// populated off-thread via `spawn_blocking` so `reconcile_structured_preview`
+    /// never forks `/bin/ps` synchronously on the UI loop.
+    #[cfg(feature = "serve")]
+    cached_daemon_discovery: Option<(
+        std::time::Instant,
+        Result<crate::acp::client::DaemonEndpoint, String>,
+    )>,
+    /// In-flight background `discover()` task receiver.
+    #[cfg(feature = "serve")]
+    discovery_rx:
+        Option<tokio::sync::oneshot::Receiver<Result<crate::acp::client::DaemonEndpoint, String>>>,
+    /// In-flight background `EmbeddedView::connect` task (session id, abort
+    /// handle on selection change, and delivery channel).
+    #[cfg(feature = "serve")]
+    preview_connect_task: Option<(
+        String,
+        tokio::task::AbortHandle,
+        tokio::sync::oneshot::Receiver<(
+            String,
+            anyhow::Result<crate::tui::structured_view::embedded::EmbeddedView>,
+        )>,
+    )>,
+    /// Cooldown backoff after a failed preview mount `(session_id, failed_at,
+    /// consecutive_failures)` so a failing session never infinite-loops retries.
+    #[cfg(feature = "serve")]
+    failed_preview_mount: Option<(String, std::time::Instant, u32)>,
     /// Version of the install currently being attempted (auto or manual).
     /// Set when the install task is spawned; transferred to
     /// `last_installed_version_in_session` on confirmed success in
@@ -783,6 +810,14 @@ impl App {
             #[cfg(feature = "serve")]
             preview_mount_pending: None,
             #[cfg(feature = "serve")]
+            cached_daemon_discovery: None,
+            #[cfg(feature = "serve")]
+            discovery_rx: None,
+            #[cfg(feature = "serve")]
+            preview_connect_task: None,
+            #[cfg(feature = "serve")]
+            failed_preview_mount: None,
+            #[cfg(feature = "serve")]
             pending_view_switch: None,
             #[cfg(feature = "serve")]
             pending_smart_rename: None,
@@ -1187,6 +1222,12 @@ impl App {
         let mut last_daemon_status_refresh = std::time::Instant::now();
         let mut last_disk_refresh = std::time::Instant::now();
         let mut last_spinner_redraw = std::time::Instant::now();
+        #[cfg(feature = "serve")]
+        let mut last_structured_draw: Option<std::time::Instant> = None;
+        #[cfg(feature = "serve")]
+        let mut structured_dirty = false;
+        #[cfg(feature = "serve")]
+        let mut structured_dirty_deadline: Option<tokio::time::Instant> = None;
         let mut last_heartbeat = std::time::Instant::now();
         let mut last_presence_refresh = std::time::Instant::now();
         let mut last_session_idle_reap = std::time::Instant::now();
@@ -1311,6 +1352,23 @@ impl App {
             let embedded_mounted = self.home.structured_preview.is_some();
             #[cfg(not(feature = "serve"))]
             let embedded_mounted = false;
+            #[cfg(feature = "serve")]
+            if !embedded_mounted {
+                structured_dirty = false;
+                structured_dirty_deadline = None;
+            }
+            #[cfg(feature = "serve")]
+            let has_discovery_rx = self.discovery_rx.is_some();
+            #[cfg(not(feature = "serve"))]
+            let has_discovery_rx = false;
+            #[cfg(feature = "serve")]
+            let has_preview_connect = self.preview_connect_task.is_some();
+            #[cfg(not(feature = "serve"))]
+            let has_preview_connect = false;
+            #[cfg(feature = "serve")]
+            let structured_dirty_active = structured_dirty && embedded_mounted;
+            #[cfg(not(feature = "serve"))]
+            let structured_dirty_active = false;
 
             // Select exactly one periodic ticker. Live pane changes have their
             // own notification, so only active UI glide animations (60fps) or
@@ -1662,7 +1720,10 @@ impl App {
                                     }
                                     #[cfg(feature = "serve")]
                                     {
-                                        let in_pane = self.home.structured_preview.is_some()
+                                        let in_pane = matches!(
+                                            self.home.view_mode,
+                                            crate::tui::home::ViewMode::Structured
+                                        ) && self.home.structured_preview.is_some()
                                             && self.home.preview_pane_area.contains(
                                                 ratatui::layout::Position::from((
                                                     ev.column, ev.row,
@@ -1671,9 +1732,13 @@ impl App {
                                         if in_pane {
                                             if let Some(view) = self.home.structured_preview.as_mut()
                                             {
-                                                let _ = view.handle_event(Event::Mouse(ev)).await;
+                                                if matches!(
+                                                    view.handle_event(Event::Mouse(ev)).await,
+                                                    Ok(crate::tui::structured_view::EventOutcome::Redraw)
+                                                ) {
+                                                    any_redraw = true;
+                                                }
                                             }
-                                            any_redraw = true;
                                             continue;
                                         }
                                     }
@@ -1766,7 +1831,12 @@ impl App {
                             // to preview so sidebar clicks keep selecting.
                             #[cfg(feature = "serve")]
                             {
-                                let in_pane = self.home.structured_preview.is_some()
+                                let structured_visible = matches!(
+                                    self.home.view_mode,
+                                    crate::tui::home::ViewMode::Structured
+                                );
+                                let in_pane = structured_visible
+                                    && self.home.structured_preview.is_some()
                                     && self.home.preview_pane_area.contains(
                                         ratatui::layout::Position::from((
                                             mouse.column,
@@ -1779,19 +1849,24 @@ impl App {
                                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                                     )
                                 {
+                                    let mut redraw_needed = false;
                                     if let Some(view) = self.home.structured_preview.as_mut() {
-                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
+                                        redraw_needed = matches!(
+                                            view.handle_event(Event::Mouse(mouse)).await,
+                                            Ok(crate::tui::structured_view::EventOutcome::Redraw)
+                                        );
                                     }
-                                    if !self.needs_redraw {
+                                    if redraw_needed && !self.needs_redraw {
                                         self.draw(terminal)?;
                                     }
                                     continue;
                                 }
-                                let active = self
-                                    .home
-                                    .structured_preview
-                                    .as_ref()
-                                    .is_some_and(|v| v.is_active());
+                                let active = structured_visible
+                                    && self
+                                        .home
+                                        .structured_preview
+                                        .as_ref()
+                                        .is_some_and(|v| v.is_active());
                                 if active
                                     && !in_pane
                                     && matches!(
@@ -1812,10 +1887,14 @@ impl App {
                                     )
                                     && !mouse.modifiers.contains(KeyModifiers::SHIFT)
                                 {
+                                    let mut redraw_needed = false;
                                     if let Some(view) = self.home.structured_preview.as_mut() {
-                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
+                                        redraw_needed = matches!(
+                                            view.handle_event(Event::Mouse(mouse)).await,
+                                            Ok(crate::tui::structured_view::EventOutcome::Redraw)
+                                        );
                                     }
-                                    if !self.needs_redraw {
+                                    if redraw_needed && !self.needs_redraw {
                                         self.draw(terminal)?;
                                     }
                                     continue;
@@ -2201,11 +2280,12 @@ impl App {
                         }
                     }
                 }
-                // Embedded structured view: pump one daemon-side event
-                // (ws frame, plugin snapshot, path roots). `next_event`
-                // is cancel-safe (channel awaits only); the apply below
-                // runs in the arm body where it can no longer be raced,
-                // so a mid-replay cancellation cannot corrupt the state.
+                // Embedded structured view: pump daemon-side events (ws frame,
+                // plugin snapshot, path roots, bg results). `next_event` is
+                // cancel-safe (channel awaits only); `apply_event` drains up to
+                // 128 ready WS events in one batch and coalesces streaming
+                // repaints onto a 24ms dirty timer while urgent updates paint
+                // immediately.
                 ev = async {
                     #[cfg(feature = "serve")]
                     {
@@ -2222,14 +2302,146 @@ impl App {
                 }, if embedded_mounted => {
                     #[cfg(feature = "serve")]
                     {
+                        let mut urgent = false;
                         if let Some(view) = self.home.structured_preview.as_mut() {
-                            view.apply_event(ev).await;
+                            urgent = view.apply_event(ev).await;
                         }
-                        self.draw(terminal)?;
+                        let coalesce_window =
+                            crate::tui::structured_view::STREAM_REDRAW_COALESCE;
+                        if urgent
+                            || last_structured_draw
+                                .is_none_or(|t| t.elapsed() >= coalesce_window)
+                        {
+                            structured_dirty = false;
+                            structured_dirty_deadline = None;
+                            self.draw(terminal)?;
+                            last_structured_draw = Some(std::time::Instant::now());
+                        } else {
+                            structured_dirty = true;
+                            structured_dirty_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + coalesce_window
+                            });
+                        }
                     }
                     #[cfg(not(feature = "serve"))]
                     {
                         let _: () = ev;
+                    }
+                }
+                _ = async {
+                    #[cfg(feature = "serve")]
+                    {
+                        match structured_dirty_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    }
+                    #[cfg(not(feature = "serve"))]
+                    {
+                        std::future::pending::<()>().await
+                    }
+                }, if structured_dirty_active => {
+                    #[cfg(feature = "serve")]
+                    {
+                        if let Some(view) = self.home.structured_preview.as_mut() {
+                            view.drain_ready_ws();
+                        }
+                        structured_dirty = false;
+                        structured_dirty_deadline = None;
+                        self.draw(terminal)?;
+                        last_structured_draw = Some(std::time::Instant::now());
+                    }
+                }
+                disc_res = async {
+                    #[cfg(feature = "serve")]
+                    {
+                        self.discovery_rx
+                            .as_mut()
+                            .expect("guarded by has_discovery_rx")
+                            .await
+                    }
+                    #[cfg(not(feature = "serve"))]
+                    {
+                        std::future::pending::<()>().await
+                    }
+                }, if has_discovery_rx => {
+                    #[cfg(feature = "serve")]
+                    {
+                        self.discovery_rx = None;
+                        if let Ok(result) = disc_res {
+                            self.cached_daemon_discovery =
+                                Some((std::time::Instant::now(), result));
+                        }
+                        if self.reconcile_structured_preview() {
+                            self.draw(terminal)?;
+                        }
+                    }
+                    #[cfg(not(feature = "serve"))]
+                    {
+                        let _: () = disc_res;
+                    }
+                }
+                conn_res = async {
+                    #[cfg(feature = "serve")]
+                    {
+                        (&mut self
+                            .preview_connect_task
+                            .as_mut()
+                            .expect("guarded by has_preview_connect")
+                            .2)
+                            .await
+                    }
+                    #[cfg(not(feature = "serve"))]
+                    {
+                        std::future::pending::<()>().await
+                    }
+                }, if has_preview_connect => {
+                    #[cfg(feature = "serve")]
+                    {
+                        self.preview_connect_task = None;
+                        if let Ok((sid, result)) = conn_res {
+                            let still_selected = self
+                                .home
+                                .selected_structured_session()
+                                .as_deref()
+                                == Some(sid.as_str());
+                            if still_selected {
+                                match result {
+                                    Ok(view) => {
+                                        self.home.structured_preview = Some(view);
+                                        self.home.structured_preview_pending = false;
+                                        self.failed_preview_mount = None;
+                                        structured_dirty = false;
+                                        structured_dirty_deadline = None;
+                                        self.draw(terminal)?;
+                                        last_structured_draw = Some(std::time::Instant::now());
+                                    }
+                                    Err(e) => {
+                                        self.home.structured_preview_pending = false;
+                                        let attempts = match &self.failed_preview_mount {
+                                            Some((prev_sid, _, count)) if *prev_sid == sid => {
+                                                count.saturating_add(1)
+                                            }
+                                            _ => 1,
+                                        };
+                                        self.failed_preview_mount =
+                                            Some((sid, std::time::Instant::now(), attempts));
+                                        self.update_status = Some(UpdateStatus::transient(
+                                            format!("structured view: {e}"),
+                                        ));
+                                        self.draw(terminal)?;
+                                    }
+                                }
+                            } else {
+                                self.home.structured_preview_pending = false;
+                            }
+                        } else {
+                            self.home.structured_preview_pending = false;
+                        }
+                    }
+                    #[cfg(not(feature = "serve"))]
+                    {
+                        let _: () = conn_res;
                     }
                 }
                 _ = animation_interval.tick(), if animation_active => {}
@@ -2657,21 +2869,20 @@ impl App {
             }
 
             // Preview-on-select: mount/drop the streaming transcript
-            // preview to track the selected structured session (debounced).
+            // preview to track the selected structured session (debounced,
+            // with off-thread discovery + background connect).
             #[cfg(feature = "serve")]
-            if self.reconcile_structured_preview().await {
+            if self.reconcile_structured_preview() {
                 refresh_needed = true;
                 needs_full_refresh = true;
             }
 
-            // Embedded structured view: expire its toast, surface queued
-            // plugin notifications, and repaint on the same 120ms cadence
-            // the full-screen view used so the composer caret blinks.
+            // Embedded structured view: expire its toast and surface queued
+            // plugin notifications. Redraw ONLY when toast state actually
+            // changed (no unconditional 120ms idle full-screen repaints).
             #[cfg(feature = "serve")]
             if let Some(view) = self.home.structured_preview.as_mut() {
-                let toast_changed = view.tick();
-                if toast_changed || last_spinner_redraw.elapsed() >= SPINNER_REDRAW_INTERVAL {
-                    last_spinner_redraw = std::time::Instant::now();
+                if view.tick() {
                     refresh_needed = true;
                     needs_full_refresh = true;
                 }
@@ -3528,12 +3739,15 @@ impl App {
                 .handle_event(crossterm::event::Event::Key(key))
                 .await;
             match result {
-                Ok(true) => {
+                Ok(crate::tui::structured_view::EventOutcome::Exit) => {
                     if let Some(v) = self.home.structured_preview.as_mut() {
                         v.deactivate();
                     }
                 }
-                Ok(false) => {}
+                Ok(
+                    crate::tui::structured_view::EventOutcome::Redraw
+                    | crate::tui::structured_view::EventOutcome::Noop,
+                ) => {}
                 Err(e) => {
                     self.close_embedded_structured();
                     self.update_status =
@@ -3819,8 +4033,12 @@ impl App {
                 .await;
             return Ok(());
         }
+        self.cancel_preview_connect_task();
+        self.failed_preview_mount = None;
         match require_daemon().await {
             Ok(endpoint) => {
+                self.cached_daemon_discovery =
+                    Some((std::time::Instant::now(), Ok(endpoint.clone())));
                 self.connect_embedded_structured(endpoint, session_id).await;
                 self.activate_embedded();
                 self.drain_pending_paste_for_structured_view(session_id)
@@ -3866,9 +4084,19 @@ impl App {
         }
     }
 
+    /// Abort any in-flight background preview connect task so moving off a
+    /// session immediately stops wasted HTTP/WS work.
+    #[cfg(feature = "serve")]
+    fn cancel_preview_connect_task(&mut self) {
+        if let Some((_, abort_handle, _)) = self.preview_connect_task.take() {
+            abort_handle.abort();
+        }
+    }
+
     /// Mount the embedded view against a located daemon in preview
-    /// (read-only) state. The caller activates it if the user is
-    /// entering rather than just previewing.
+    /// (read-only) state. Used by the explicit user-triggered open path
+    /// (Enter); preview-on-select connects asynchronously via
+    /// `preview_connect_task`.
     #[cfg(feature = "serve")]
     async fn connect_embedded_structured(
         &mut self,
@@ -3877,10 +4105,13 @@ impl App {
     ) {
         use crate::tui::structured_view::embedded::EmbeddedView;
 
+        self.cancel_preview_connect_task();
         match EmbeddedView::connect(endpoint, session_id).await {
             Ok(view) => {
                 self.home.structured_preview = Some(view);
                 self.preview_mount_pending = None;
+                self.home.structured_preview_pending = false;
+                self.failed_preview_mount = None;
             }
             Err(e) => {
                 self.update_status = Some(UpdateStatus::transient(format!("structured view: {e}")));
@@ -3899,6 +4130,7 @@ impl App {
     /// covers it cleanly, the same way exiting live-send does.
     #[cfg(feature = "serve")]
     fn close_embedded_structured(&mut self) {
+        self.cancel_preview_connect_task();
         self.home.structured_preview = None;
     }
 
@@ -3916,6 +4148,9 @@ impl App {
         match crate::tui::dialogs::start_local_daemon_and_wait().await {
             Ok(endpoint) => {
                 self.update_status = None;
+                self.failed_preview_mount = None;
+                self.cached_daemon_discovery =
+                    Some((std::time::Instant::now(), Ok(endpoint.clone())));
                 self.connect_embedded_structured(endpoint, session_id).await;
                 self.activate_embedded();
                 // Preserve the captured draft until its requested view mounts.
@@ -3932,13 +4167,20 @@ impl App {
     }
 
     /// Preview-on-select: keep a streaming structured-transcript preview
-    /// mounted for the selected structured session. Debounced so rapid
-    /// list navigation doesn't connect a socket per keystroke, and only
-    /// while a daemon is already reachable (a down daemon leaves the
-    /// "press Enter" placeholder). An active (entered) view is never
-    /// disturbed. Returns true if the mount set changed (needs redraw).
+    /// mounted for the selected structured session without ever blocking the
+    /// UI loop.
+    ///
+    /// - Checks the 120ms cursor-settle debounce BEFORE touching discovery.
+    /// - Caches `discover()` with a 1.5s TTL populated off-thread via
+    ///   `tokio::task::spawn_blocking` (never forks `/bin/ps` synchronously).
+    /// - Spawns `EmbeddedView::connect` in a background task with an
+    ///   `AbortHandle` cancelled on selection change, plus per-session
+    ///   exponential backoff (`failed_preview_mount`) so a failing session
+    ///   never tight-loops retries.
+    ///
+    /// Returns true if visible preview state changed (needs redraw).
     #[cfg(feature = "serve")]
-    async fn reconcile_structured_preview(&mut self) -> bool {
+    fn reconcile_structured_preview(&mut self) -> bool {
         // An entered view owns the selection and keyboard; leave it be,
         // but only while its session is still a live structured row AND
         // still the selected one. A peer (web, another aoe) can delete
@@ -3966,6 +4208,7 @@ impl App {
                 self.home.structured_preview_pending = false;
                 return true;
             }
+            self.cancel_preview_connect_task();
             self.preview_mount_pending = None;
             self.home.structured_preview_pending = false;
             return false;
@@ -3977,44 +4220,67 @@ impl App {
             .as_ref()
             .map(|v| v.session_id().to_string());
         if desired.as_deref() == mounted.as_deref() {
+            self.cancel_preview_connect_task();
             self.preview_mount_pending = None;
             self.home.structured_preview_pending = false;
             return false;
         }
-        // Selection moved off the previewed session: drop the old preview
-        // right away so the pane doesn't show a stale transcript.
+        // Selection moved off the previewed session (or switched away from
+        // ViewMode::Structured): cancel any in-flight connect and drop the old
+        // preview right away so the pane doesn't show a stale transcript.
         let Some(sid) = desired else {
+            self.cancel_preview_connect_task();
             self.preview_mount_pending = None;
+            self.failed_preview_mount = None;
+            let was_pending = self.home.structured_preview_pending;
             self.home.structured_preview_pending = false;
-            if self.home.structured_preview.is_some() {
-                self.home.structured_preview = None;
-                return true;
+            return self.home.structured_preview.take().is_some() || was_pending;
+        };
+
+        // Reset backoff when selection moves to a different session.
+        if self
+            .failed_preview_mount
+            .as_ref()
+            .is_some_and(|(prev_sid, _, _)| *prev_sid != sid)
+        {
+            self.failed_preview_mount = None;
+        }
+
+        // Drop any old mounted preview for a different session immediately.
+        let dropped_old = self.home.structured_preview.take().is_some();
+
+        // If a background connect is already running for this exact session,
+        // keep waiting on its channel. If it's for a different session, abort it.
+        if let Some((connecting_sid, _, _)) = &self.preview_connect_task {
+            if *connecting_sid == sid {
+                self.home.structured_preview_pending = true;
+                return dropped_old;
             }
-            return false;
-        };
-        // Only preview when a daemon is already up (cheap discovery, no
-        // health round-trip): a down daemon keeps the actionable "press
-        // Enter" placeholder rather than auto-spawning on hover. Any
-        // stale mount for a different session is dropped here too, so a
-        // daemon that died mid-browse can't leave an orphaned view
-        // pumping a dead socket behind the placeholder.
-        let Ok(endpoint) = crate::acp::client::discover() else {
-            self.preview_mount_pending = None;
-            self.home.structured_preview_pending = false;
-            return self.home.structured_preview.take().is_some();
-        };
-        // A mount is coming: the renderer shows a quiet beat instead of
-        // the wordy placeholder while we debounce + connect.
-        self.home.structured_preview_pending = true;
-        // Debounce: wait for the cursor to settle on this row so rapid
-        // list navigation doesn't open a WebSocket per keystroke.
-        const PREVIEW_MOUNT_DEBOUNCE: Duration = Duration::from_millis(120);
+            self.cancel_preview_connect_task();
+        }
+
         let now = std::time::Instant::now();
+        // Per-session failure cooldown (2s, 4s, 8s, 16s, capped at 30s) so a
+        // broken/unreachable session never tight-loops mount attempts.
+        if let Some((_, failed_at, attempts)) = &self.failed_preview_mount {
+            let cooldown_secs = (2u64 << (*attempts).saturating_sub(1).min(4)).min(30);
+            if now.duration_since(*failed_at) < Duration::from_secs(cooldown_secs) {
+                let was_pending = self.home.structured_preview_pending;
+                self.home.structured_preview_pending = false;
+                return dropped_old || was_pending;
+            }
+        }
+
+        // Check the 120ms debounce BEFORE touching discovery so rapid list
+        // navigation never triggers even an off-thread `discover()` check.
+        const PREVIEW_MOUNT_DEBOUNCE: Duration = Duration::from_millis(120);
         match &self.preview_mount_pending {
             Some((pending, _)) if *pending == sid => {}
             _ => {
                 self.preview_mount_pending = Some((sid, now));
-                return self.home.structured_preview.take().is_some();
+                let was_pending = self.home.structured_preview_pending;
+                self.home.structured_preview_pending = true;
+                return dropped_old || !was_pending;
             }
         }
         let settled = self
@@ -4022,12 +4288,59 @@ impl App {
             .as_ref()
             .is_some_and(|(_, at)| now.duration_since(*at) >= PREVIEW_MOUNT_DEBOUNCE);
         if !settled {
-            return false;
+            self.home.structured_preview_pending = true;
+            return dropped_old;
         }
-        let sid = self.preview_mount_pending.take().unwrap().0;
-        self.connect_embedded_structured(endpoint, &sid).await;
-        self.home.structured_preview_pending = false;
-        true
+
+        // Cached daemon discovery (1.5s TTL) populated via `spawn_blocking` so
+        // `/bin/ps` never runs synchronously on the UI thread.
+        const DISCOVERY_CACHE_TTL: Duration = Duration::from_millis(1500);
+        let discovery_fresh = self
+            .cached_daemon_discovery
+            .as_ref()
+            .is_some_and(|(at, _)| now.duration_since(*at) < DISCOVERY_CACHE_TTL);
+        if !discovery_fresh {
+            if self.discovery_rx.is_none() && tokio::runtime::Handle::try_current().is_ok() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let res = crate::acp::client::discover().map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+                self.discovery_rx = Some(rx);
+            }
+            self.home.structured_preview_pending = true;
+            return dropped_old;
+        }
+
+        let endpoint = match &self.cached_daemon_discovery {
+            Some((_, Ok(ep))) => ep.clone(),
+            Some((_, Err(_))) | None => {
+                // No daemon running: clear the quiet beat so the actionable
+                // "press Enter" placeholder renders.
+                self.preview_mount_pending = None;
+                let was_pending = self.home.structured_preview_pending;
+                self.home.structured_preview_pending = false;
+                return dropped_old || was_pending;
+            }
+        };
+
+        // Spawn `EmbeddedView::connect` in the background; `App::run`'s select!
+        // loop receives the mounted view (or records failure backoff).
+        self.preview_mount_pending = None;
+        self.home.structured_preview_pending = true;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let sid_owned = sid.clone();
+            let handle = tokio::spawn(async move {
+                let res = crate::tui::structured_view::embedded::EmbeddedView::connect(
+                    endpoint, &sid_owned,
+                )
+                .await;
+                let _ = tx.send((sid_owned, res));
+            });
+            self.preview_connect_task = Some((sid, handle.abort_handle(), rx));
+        }
+        dropped_old
     }
 
     /// Auto-stop plain tmux sessions idle past `session.auto_stop_idle_secs`

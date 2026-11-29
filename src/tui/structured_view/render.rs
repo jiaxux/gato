@@ -7,10 +7,12 @@
 //! deferred to the web structured view; press `o` from the transcript pane to
 //! open it for full-fidelity inspection.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use ratatui::Frame;
@@ -21,23 +23,396 @@ use gato_plugin_api::UiSlot;
 use ansi_to_tui::IntoText;
 
 use super::input::Focus;
-use super::reducer::{
-    AcpTranscript, NoteKind, PendingApproval, ToolCallRow, ToolCompletion, ToolOutcome,
-};
+#[cfg(test)]
+use super::reducer::ToolCallRow;
+use super::reducer::{AcpTranscript, NoteKind, PendingApproval, ToolOutcome};
 use super::state::{FileIndex, StructuredViewState, ViewLayout};
 use crate::acp::session_paths::{relative_display_path, SessionPathRoots};
-use crate::acp::state::{SessionUsage, ToolOutputBlock};
+use crate::acp::state::{AvailableCommand, SessionUsage, ToolOutputBlock};
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
 
-/// Render the structured view into `area`. `active` is true when the
-/// view has the keyboard (full-screen attach, or an embedded view the
-/// user entered); false for an embedded preview that is merely showing
-/// the transcript of the selected session. When inactive the composer
-/// caret is not shown and its chrome reads as a prompt to enter.
-/// Returns the transcript geometry so the embedded caller can feed the
-/// home view's drag-select machinery.
+/// Subset of theme palette colors that affect cached transcript / pane lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThemeKey {
+    title: Color,
+    text: Color,
+    hint: Color,
+    running: Color,
+    waiting: Color,
+    error: Color,
+    dimmed: Color,
+    accent: Color,
+    diff_add: Color,
+    diff_delete: Color,
+}
+
+impl ThemeKey {
+    fn from_theme(theme: &Theme) -> Self {
+        Self {
+            title: theme.title,
+            text: theme.text,
+            hint: theme.hint,
+            running: theme.running,
+            waiting: theme.waiting,
+            error: theme.error,
+            dimmed: theme.dimmed,
+            accent: theme.accent,
+            diff_add: theme.diff_add,
+            diff_delete: theme.diff_delete,
+        }
+    }
+}
+
+fn path_roots_fingerprint(path_roots: Option<&SessionPathRoots>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match path_roots {
+        None => 0u8.hash(&mut hasher),
+        Some(roots) => {
+            1u8.hash(&mut hasher);
+            roots.id.hash(&mut hasher);
+            roots.project_path.hash(&mut hasher);
+            roots.main_repo_path.hash(&mut hasher);
+            roots.workspace_repos.len().hash(&mut hasher);
+            for repo in &roots.workspace_repos {
+                repo.name.hash(&mut hasher);
+                repo.source_path.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// Cached parsed target + line-diff counts for one `ToolStart` row so
+/// completed tools never re-run `serde_json::from_str` or `TextDiff::from_lines`.
+#[derive(Debug, Clone)]
+struct CachedToolMeta {
+    content_rev: u64,
+    raw_target: Option<String>,
+    target_is_path: bool,
+    diff_counts: (usize, usize),
+}
+
+#[derive(Debug, Default)]
+struct CachedBlock {
+    display_rev: u64,
+    logical_lines: Vec<Line<'static>>,
+    wrapped_width: u16,
+    wrapped_lines: Vec<Line<'static>>,
+    tool_meta: Option<CachedToolMeta>,
+    uses_path_roots: bool,
+}
+
+/// Block-level logical + wrapped render cache for the transcript with
+/// prefix-sum offsets so `render_transcript` slices only the visible viewport
+/// and `EmbeddedView` selection/media helpers read cached lines in O(log B).
+#[derive(Debug, Default)]
+pub(crate) struct TranscriptRenderCache {
+    blocks: Vec<CachedBlock>,
+    /// Prefix sums of wrapped line counts (`len == blocks.len() + 1` once built).
+    block_offsets: Vec<usize>,
+    theme_key: Option<ThemeKey>,
+    path_roots_fp: u64,
+    wrapped_width: u16,
+    structure_epoch: u64,
+    last_transcript_version: u64,
+    last_row_count: usize,
+    indexed_mode: bool,
+    generation: u64,
+    #[cfg(test)]
+    block_builds: usize,
+    #[cfg(test)]
+    block_wraps: usize,
+}
+
+/// Wrapped line cache for the modal plugin pane panel (#2467).
+#[derive(Debug, Default)]
+pub(crate) struct PaneRenderCache {
+    plugin_ui_version: u64,
+    entry_count: usize,
+    revisions_fp: u64,
+    theme_key: Option<ThemeKey>,
+    logical_lines: Vec<Line<'static>>,
+    wrapped_width: u16,
+    wrapped_lines: Vec<Line<'static>>,
+    #[cfg(test)]
+    builds: usize,
+    #[cfg(test)]
+    wraps: usize,
+}
+
+fn empty_placeholder_line() -> Line<'static> {
+    Line::from(Span::styled(
+        "(no events yet, waiting for the agent…)",
+        Style::default().add_modifier(Modifier::DIM),
+    ))
+}
+
+impl TranscriptRenderCache {
+    /// Ensure cached logical & wrapped lines are current for `(state, width)`.
+    /// When `theme` is `None` (plain-text selection/media reads where styles
+    /// don't matter), an already-warm cache for any theme is reused without
+    /// restyling; a cold cache populates using `Theme::default()`.
+    pub(crate) fn ensure_updated(
+        &mut self,
+        state: &StructuredViewState,
+        theme: Option<&Theme>,
+        width: u16,
+    ) {
+        let width = width.max(1);
+        let transcript = &state.transcript;
+        let path_roots = state.path_roots.as_ref();
+        let path_roots_fp = path_roots_fingerprint(path_roots);
+        let requested_theme_key = theme.map(ThemeKey::from_theme);
+
+        if self.indexed_mode
+            && transcript.is_indexed()
+            && self.last_transcript_version == transcript.transcript_version()
+            && self.last_row_count == transcript.server_rows.len()
+            && self.structure_epoch == transcript.structure_epoch()
+            && self.wrapped_width == width
+            && self.path_roots_fp == path_roots_fp
+            && self.theme_key.is_some()
+            && (requested_theme_key.is_none() || self.theme_key == requested_theme_key)
+        {
+            return;
+        }
+
+        let fallback_theme;
+        let effective_theme = match theme {
+            Some(t) => t,
+            None => {
+                fallback_theme = Theme::default();
+                &fallback_theme
+            }
+        };
+        let effective_theme_key = ThemeKey::from_theme(effective_theme);
+
+        if !transcript.is_indexed() {
+            // Fallback for tests that assign `state.transcript.server_rows` directly
+            // without going through the indexed reducer methods.
+            let logical = transcript_lines(transcript, effective_theme, path_roots);
+            let mut wrapped = Vec::with_capacity(logical.len());
+            for line in &logical {
+                wrap_line_ref_into(line, width, &mut wrapped);
+            }
+            let total = wrapped.len();
+            self.blocks.clear();
+            self.blocks.push(CachedBlock {
+                display_rev: 0,
+                logical_lines: logical,
+                wrapped_width: width,
+                wrapped_lines: wrapped,
+                tool_meta: None,
+                uses_path_roots: true,
+            });
+            self.block_offsets.clear();
+            self.block_offsets.push(0);
+            self.block_offsets.push(total);
+            self.theme_key = Some(effective_theme_key);
+            self.path_roots_fp = path_roots_fp;
+            self.wrapped_width = width;
+            self.indexed_mode = false;
+            self.last_row_count = transcript.server_rows.len();
+            self.generation = self.generation.wrapping_add(1);
+            #[cfg(test)]
+            {
+                self.block_builds += 1;
+                self.block_wraps += 1;
+            }
+            return;
+        }
+
+        let struct_reset =
+            !self.indexed_mode || self.structure_epoch != transcript.structure_epoch();
+        if struct_reset {
+            self.blocks.clear();
+            self.block_offsets.clear();
+            self.indexed_mode = true;
+            self.structure_epoch = transcript.structure_epoch();
+        }
+
+        let theme_changed = theme.is_some() && self.theme_key != Some(effective_theme_key);
+        let roots_changed = self.path_roots_fp != path_roots_fp;
+        let row_count = transcript.server_rows.len();
+        let prev_block_count = self.blocks.len();
+        if self.blocks.len() > row_count {
+            self.blocks.truncate(row_count);
+        } else if self.blocks.len() < row_count {
+            self.blocks.resize_with(row_count, CachedBlock::default);
+        }
+
+        let mut earliest_dirty = if struct_reset || prev_block_count != row_count {
+            prev_block_count.min(row_count)
+        } else {
+            row_count
+        };
+        let mut any_changed = struct_reset || prev_block_count != row_count;
+
+        for i in 0..row_count {
+            let row = &transcript.server_rows[i];
+            let display_rev = transcript.row_display_revision(i);
+            let block = &mut self.blocks[i];
+            let is_fresh = block.display_rev == 0 && block.wrapped_width == 0;
+            let needs_logical = is_fresh
+                || block.display_rev != display_rev
+                || theme_changed
+                || (roots_changed && block.uses_path_roots);
+            if needs_logical {
+                let content_rev = transcript.row_content_revision(i);
+                let (logical, uses_roots) = render_indexed_row(
+                    row,
+                    transcript,
+                    effective_theme,
+                    path_roots,
+                    content_rev,
+                    &mut block.tool_meta,
+                );
+                block.logical_lines = logical;
+                block.uses_path_roots = uses_roots;
+                block.display_rev = display_rev;
+                block.wrapped_width = 0; // force re-wrap below
+                #[cfg(test)]
+                {
+                    self.block_builds += 1;
+                }
+            }
+            if block.wrapped_width != width {
+                block.wrapped_lines.clear();
+                block.wrapped_lines.reserve(block.logical_lines.len());
+                for line in &block.logical_lines {
+                    wrap_line_ref_into(line, width, &mut block.wrapped_lines);
+                }
+                block.wrapped_width = width;
+                earliest_dirty = earliest_dirty.min(i);
+                any_changed = true;
+                #[cfg(test)]
+                {
+                    self.block_wraps += 1;
+                }
+            }
+        }
+
+        if self.block_offsets.len() != row_count + 1 {
+            self.block_offsets.resize(row_count + 1, 0);
+            earliest_dirty = earliest_dirty.min(prev_block_count.min(row_count));
+            any_changed = true;
+        }
+        if earliest_dirty < row_count {
+            let mut acc = self.block_offsets[earliest_dirty];
+            for i in earliest_dirty..row_count {
+                acc += self.blocks[i].wrapped_lines.len();
+                self.block_offsets[i + 1] = acc;
+            }
+        }
+
+        if theme.is_some() || self.theme_key.is_none() {
+            self.theme_key = Some(effective_theme_key);
+        }
+        self.path_roots_fp = path_roots_fp;
+        self.wrapped_width = width;
+        self.last_transcript_version = transcript.transcript_version();
+        self.last_row_count = row_count;
+        if any_changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn raw_total_lines(&self) -> usize {
+        self.block_offsets.last().copied().unwrap_or(0)
+    }
+
+    pub(crate) fn total_lines(&self) -> usize {
+        let raw = self.raw_total_lines();
+        if raw == 0 {
+            1 // placeholder line when no transcript rows exist yet
+        } else {
+            raw
+        }
+    }
+
+    /// Borrow one wrapped line by absolute index in O(log B).
+    pub(crate) fn with_line_at<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(Option<&Line<'static>>) -> R,
+    ) -> R {
+        let raw = self.raw_total_lines();
+        if raw == 0 {
+            if idx == 0 {
+                let placeholder = empty_placeholder_line();
+                return f(Some(&placeholder));
+            }
+            return f(None);
+        }
+        if idx >= raw {
+            return f(None);
+        }
+        let block_idx = self.block_offsets.partition_point(|&off| off <= idx) - 1;
+        let local = idx - self.block_offsets[block_idx];
+        f(self.blocks[block_idx].wrapped_lines.get(local))
+    }
+
+    /// Visit every wrapped line in `[start, end)` in O(log B + (end - start))
+    /// without cloning lines.
+    pub(crate) fn for_each_line_in_range(
+        &self,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, &Line<'static>),
+    ) {
+        let raw = self.raw_total_lines();
+        if raw == 0 {
+            if start == 0 && end > 0 {
+                let placeholder = empty_placeholder_line();
+                f(0, &placeholder);
+            }
+            return;
+        }
+        let end = end.min(raw);
+        if start >= end {
+            return;
+        }
+        let mut block_idx = self.block_offsets.partition_point(|&off| off <= start) - 1;
+        let mut abs = start;
+        while abs < end && block_idx < self.blocks.len() {
+            let block_start = self.block_offsets[block_idx];
+            let lines = &self.blocks[block_idx].wrapped_lines;
+            if !lines.is_empty() {
+                let local_start = abs - block_start;
+                let take = (end - abs).min(lines.len() - local_start);
+                for offset in 0..take {
+                    f(abs + offset, &lines[local_start + offset]);
+                }
+                abs += take;
+            }
+            block_idx += 1;
+        }
+    }
+
+    /// Clone only the visible viewport slice `[start, end)` for `Paragraph`.
+    pub(crate) fn slice_lines(&self, start: usize, end: usize) -> Vec<Line<'static>> {
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        self.for_each_line_in_range(start, end, |_, line| out.push(line.clone()));
+        out
+    }
+
+    /// Materialize all wrapped lines into a `Text<'static>`. Prefer
+    /// `with_line_at` / `for_each_line_in_range` on hot paths.
+    pub(crate) fn to_text(&self) -> Text<'static> {
+        let total = self.total_lines();
+        Text::from(self.slice_lines(0, total))
+    }
+}
+
+/// Render the structured view into `area`. Convenience wrapper for unit tests;
+/// production surfaces compute layout once and call [`render_with_layout`].
+#[cfg(test)]
 pub fn render(
     frame: &mut Frame,
     area: Rect,
@@ -46,7 +421,19 @@ pub fn render(
     active: bool,
 ) -> TranscriptGeometry {
     let layout = compute_layout(area, state);
+    render_with_layout(frame, area, layout, theme, state, active)
+}
 
+/// Same as [`render`] using a `layout` the caller already computed and stashed
+/// on `state.layout`, avoiding a redundant second `compute_layout` per frame.
+pub(crate) fn render_with_layout(
+    frame: &mut Frame,
+    area: Rect,
+    layout: ViewLayout,
+    theme: &Theme,
+    state: &StructuredViewState,
+    active: bool,
+) -> TranscriptGeometry {
     let geometry = render_transcript(frame, layout.transcript, theme, state, active);
     render_status(frame, layout.status, theme, state, active);
     if layout.approval.height > 0 {
@@ -65,10 +452,12 @@ pub fn render(
     // tie defensively.
     if let Some(picker) = &state.choice {
         render_choice_picker(frame, layout.composer, theme, picker);
-    } else if matches!(state.focus, Focus::Composer) && state.slash_picker_open() {
-        render_slash_picker(frame, layout.composer, theme, state);
-    } else if matches!(state.focus, Focus::Composer) && state.mention.is_some() {
-        render_mention_picker(frame, layout.composer, theme, state);
+    } else if matches!(state.focus, Focus::Composer) {
+        if let Some(matches) = state.open_slash_matches() {
+            render_slash_picker(frame, layout.composer, theme, state, &matches);
+        } else if state.mention.is_some() {
+            render_mention_picker(frame, layout.composer, theme, state);
+        }
     }
     // The plugin pane panel is a modal overlay drawn over everything else when
     // open (#2467). The returned geometry still describes the transcript
@@ -175,11 +564,24 @@ pub(super) fn compute_layout(area: Rect, state: &StructuredViewState) -> ViewLay
     }
 }
 
+fn plugin_ui_revisions_fp(snapshot: &crate::plugin::ui_state::UiSnapshot) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snapshot.revisions.len().hash(&mut hasher);
+    for (plugin_id, scopes) in &snapshot.revisions {
+        plugin_id.hash(&mut hasher);
+        scopes.len().hash(&mut hasher);
+        for (scope, rev) in scopes {
+            scope.hash(&mut hasher);
+            rev.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// The plugin pane panel (#2467): a read-only overlay showing the open session's
 /// `pane` entries. Anchored to the right half on a wide terminal, full width on
-/// a narrow one. Pre-wrapped at the panel width like the transcript, so the rows
-/// painted and the rows counted for the scroll clamp are the same rows; `G`
-/// (bottom) and overscroll land on the last screen.
+/// a narrow one. Pre-wrapped at the panel width and cached in
+/// `state.pane_render_cache`, then viewport-sliced into `Paragraph`.
 fn render_pane_panel(frame: &mut Frame, area: Rect, theme: &Theme, state: &StructuredViewState) {
     let panel = if area.width >= 100 {
         let half = area.width / 2;
@@ -208,17 +610,41 @@ fn render_pane_panel(frame: &mut Frame, area: Rect, theme: &Theme, state: &Struc
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let mut lines = plugin_ui::pane_lines(&state.plugin_ui, &state.session_id, theme);
-    // Host-wide HomePane entries (session-less) render in the same overlay,
-    // after this session's panes.
-    let home = plugin_ui::home_pane_lines(&state.plugin_ui, theme);
-    if !home.is_empty() {
-        if !lines.is_empty() {
-            lines.push(Line::default());
+
+    let theme_key = ThemeKey::from_theme(theme);
+    let entry_count = state.plugin_ui.entries.len();
+    let revisions_fp = plugin_ui_revisions_fp(&state.plugin_ui);
+    let width = inner.width.max(1);
+    let mut cache = state.pane_render_cache.borrow_mut();
+    let logical_stale = cache.theme_key != Some(theme_key)
+        || cache.plugin_ui_version != state.plugin_ui_version
+        || cache.entry_count != entry_count
+        || cache.revisions_fp != revisions_fp;
+    if logical_stale {
+        let mut lines = plugin_ui::pane_lines(&state.plugin_ui, &state.session_id, theme);
+        // Host-wide HomePane entries (session-less) render in the same overlay,
+        // after this session's panes.
+        let home = plugin_ui::home_pane_lines(&state.plugin_ui, theme);
+        if !home.is_empty() {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.extend(home);
         }
-        lines.extend(home);
+        cache.logical_lines = lines;
+        cache.theme_key = Some(theme_key);
+        cache.plugin_ui_version = state.plugin_ui_version;
+        cache.entry_count = entry_count;
+        cache.revisions_fp = revisions_fp;
+        cache.wrapped_width = 0;
+        #[cfg(test)]
+        {
+            cache.builds += 1;
+        }
     }
-    if lines.is_empty() {
+    if cache.logical_lines.is_empty() {
+        cache.wrapped_lines.clear();
+        cache.wrapped_width = width;
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "No plugin pane for this session.",
@@ -228,21 +654,37 @@ fn render_pane_panel(frame: &mut Frame, area: Rect, theme: &Theme, state: &Struc
         );
         return;
     }
-    let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(lines.len());
-    for line in lines {
-        wrap_line_into(line, inner.width, &mut wrapped);
+    if cache.wrapped_width != width {
+        cache.wrapped_lines.clear();
+        let cap = cache.logical_lines.len();
+        cache.wrapped_lines.reserve(cap);
+        let PaneRenderCache {
+            logical_lines,
+            wrapped_lines,
+            ..
+        } = &mut *cache;
+        for line in logical_lines.iter() {
+            wrap_line_ref_into(line, width, wrapped_lines);
+        }
+        cache.wrapped_width = width;
+        #[cfg(test)]
+        {
+            cache.wraps += 1;
+        }
     }
     // Saturate like the transcript's row count: pane payloads run to 64 KB per
     // entry across up to 32 entries, so a narrow panel can wrap past 65535 rows,
     // and a bare `as u16` would truncate the total and pin the clamp near the
     // top of the content.
-    let rows = wrapped.len().min(u16::MAX as usize) as u16;
+    let rows = cache.wrapped_lines.len().min(u16::MAX as usize) as u16;
     let max_scroll = rows.saturating_sub(inner.height);
     // Stash it so the next scroll step can resolve the bottom sentinel against
     // a concrete row instead of clamping `u16::MAX - delta` back to the bottom.
     state.last_pane_scroll_max.set(max_scroll);
-    let offset = state.pane_scroll.min(max_scroll);
-    frame.render_widget(Paragraph::new(wrapped).scroll((offset, 0)), inner);
+    let offset = state.pane_scroll.min(max_scroll) as usize;
+    let end = (offset + inner.height as usize).min(cache.wrapped_lines.len());
+    let visible: Vec<Line<'static>> = cache.wrapped_lines[offset..end].to_vec();
+    frame.render_widget(Paragraph::new(visible), inner);
 }
 
 /// The queue is a compact shelf rather than another boxed transcript. Recall
@@ -385,8 +827,8 @@ fn render_slash_picker(
     composer_area: Rect,
     theme: &Theme,
     state: &StructuredViewState,
+    matches: &[&AvailableCommand],
 ) {
-    let matches = state.slash_matches();
     if matches.is_empty() {
         return;
     }
@@ -401,7 +843,7 @@ fn render_slash_picker(
     if max_rows == 0 {
         return;
     }
-    let lines = picker_lines(&matches, state.slash_selected, max_rows);
+    let lines = picker_lines(matches, state.slash_selected, max_rows);
     let desired = lines.len() as u16 + 2;
     // Anchor the popup's bottom edge to the composer's top edge, growing
     // upward. max_rows already guarantees the list fits above the
@@ -498,40 +940,49 @@ fn render_mention_picker(
                 Style::default().fg(theme.error),
             )));
         }
-        FileIndex::Loaded { truncated, .. } => {
-            let files = super::filtered_mention_files(state);
-            if files.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  no matching files",
-                    Style::default().add_modifier(Modifier::DIM),
-                )));
-            } else {
-                let max_rows = (composer_area.y as usize)
-                    .saturating_sub(2)
-                    .min(MENTION_PICKER_MAX_ROWS);
-                if max_rows == 0 {
-                    return;
-                }
-                let total = files.len();
-                let cap = max_rows.min(total).max(1);
-                let start = if selected >= cap {
-                    (selected - cap + 1).min(total.saturating_sub(cap))
-                } else {
-                    0
-                };
-                for (offset, path) in files[start..(start + cap).min(total)].iter().enumerate() {
-                    let idx = start + offset;
-                    let marker = if idx == selected { "▶ " } else { "  " };
+        FileIndex::Loaded { files, truncated } => {
+            let max_rows = (composer_area.y as usize)
+                .saturating_sub(2)
+                .min(MENTION_PICKER_MAX_ROWS);
+            let mut should_return = false;
+            super::with_filtered_mention_indices(state, |indices| {
+                if indices.is_empty() {
                     lines.push(Line::from(Span::styled(
-                        format!("{marker}{path}"),
-                        if idx == selected {
-                            Style::default().add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default()
-                        },
+                        "  no matching files",
+                        Style::default().add_modifier(Modifier::DIM),
                     )));
+                } else if max_rows == 0 {
+                    should_return = true;
+                } else {
+                    let total = indices.len();
+                    let cap = max_rows.min(total).max(1);
+                    let start = if selected >= cap {
+                        (selected - cap + 1).min(total.saturating_sub(cap))
+                    } else {
+                        0
+                    };
+                    for (offset, &file_idx) in
+                        indices[start..(start + cap).min(total)].iter().enumerate()
+                    {
+                        let Some(entry) = files.get(file_idx) else {
+                            continue;
+                        };
+                        let idx = start + offset;
+                        let marker = if idx == selected { "▶ " } else { "  " };
+                        lines.push(Line::from(Span::styled(
+                            format!("{marker}{}", entry.path),
+                            if idx == selected {
+                                Style::default().add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                            },
+                        )));
+                    }
+                    truncated_note = *truncated;
                 }
-                truncated_note = *truncated;
+            });
+            if should_return {
+                return;
             }
         }
     }
@@ -646,22 +1097,25 @@ fn render_transcript(
         );
     }
 
-    let text = wrapped_transcript(state, theme, text_area.width);
+    let mut cache = state.render_cache.borrow_mut();
+    cache.ensure_updated(state, Some(theme), text_area.width);
     // The lines are pre-wrapped at the render width, so visual rows ARE
     // logical rows: the scroll clamp is exact (no wrap estimation), and
     // the same geometry serves the home view's drag-select machinery.
-    let total = text.lines.len().min(u16::MAX as usize) as u16;
-    let max = total.saturating_sub(text_area.height);
+    let total = cache.total_lines();
+    let max = total.saturating_sub(text_area.height as usize);
     // Record the concrete max so a wheel/PageUp step can resolve the
     // stick-to-bottom sentinel before moving (see `apply_scroll`).
     state.last_scroll_max.set(max);
     let first = state.scroll_offset.min(max);
-    let para = Paragraph::new(text).scroll((first, 0));
+    let end = (first + text_area.height as usize).min(total);
+    let visible = cache.slice_lines(first, end);
+    let para = Paragraph::new(visible);
     frame.render_widget(para, text_area);
     TranscriptGeometry {
         text_area,
-        first_line: first as usize,
-        total_lines: total as usize,
+        first_line: first,
+        total_lines: total,
     }
 }
 
@@ -805,21 +1259,17 @@ pub struct TranscriptGeometry {
     pub total_lines: usize,
 }
 
-/// Build the transcript as pre-wrapped lines at `width` columns. This is
-/// the single source of transcript geometry: the renderer paints precisely
-/// these rows (no Paragraph wrap), the scroll clamp counts them, and the
-/// home view's selection extraction slices them.
+/// Build the transcript as pre-wrapped lines at `width` columns via the
+/// block-level render cache. When `theme` is `None` (plain-text selection /
+/// media extraction), an already-warm cache for any theme is reused directly.
 pub(crate) fn wrapped_transcript(
     state: &StructuredViewState,
-    theme: &Theme,
+    theme: Option<&Theme>,
     width: u16,
 ) -> Text<'static> {
-    let lines = transcript_lines(&state.transcript, theme, state.path_roots.as_ref());
-    let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(lines.len());
-    for line in lines {
-        wrap_line_into(own_line(line), width, &mut wrapped);
-    }
-    Text::from(wrapped)
+    let mut cache = state.render_cache.borrow_mut();
+    cache.ensure_updated(state, theme, width);
+    cache.to_text()
 }
 
 fn plan_summary_line(plan: &[super::reducer::PlanLine], theme: &Theme) -> Line<'static> {
@@ -859,74 +1309,115 @@ fn plan_summary_line(plan: &[super::reducer::PlanLine], theme: &Theme) -> Line<'
     Line::from(spans)
 }
 
-/// Detach a line from whatever transcript strings it borrows so the
-/// wrapped text can outlive the state borrow.
-fn own_line(line: Line<'_>) -> Line<'static> {
-    let spans: Vec<Span<'static>> = line
-        .spans
-        .into_iter()
-        .map(|s| Span::styled(s.content.into_owned(), s.style))
-        .collect();
-    Line::from(spans).style(line.style)
+/// Emit a sub-slice `[from, to)` across `spans` as one styled `Line<'static>`,
+/// copying only contiguous byte substrings per span (zero char-by-char
+/// flattening).
+fn emit_span_slice(
+    spans: &[Span<'static>],
+    line_style: Style,
+    from: (usize, usize),
+    to: (usize, usize),
+    out: &mut Vec<Line<'static>>,
+) {
+    let mut row_spans: Vec<Span<'static>> = Vec::new();
+    let (mut s_idx, mut b_start) = from;
+    let (end_s, end_b) = to;
+    while s_idx < spans.len() && (s_idx < end_s || (s_idx == end_s && b_start < end_b)) {
+        let content = spans[s_idx].content.as_ref();
+        let b_end = if s_idx == end_s {
+            end_b.min(content.len())
+        } else {
+            content.len()
+        };
+        if b_start < b_end {
+            let slice = &content[b_start..b_end];
+            let style = spans[s_idx].style;
+            match row_spans.last_mut() {
+                Some(last) if last.style == style => last.content.to_mut().push_str(slice),
+                _ => row_spans.push(Span::styled(slice.to_string(), style)),
+            }
+        }
+        s_idx += 1;
+        b_start = 0;
+    }
+    let mut line = Line::from(row_spans);
+    line.style = line_style;
+    out.push(line);
 }
 
-/// Word-wrap one styled line into rows of at most `width` columns,
-/// preserving span styles. Char-level flatten + regroup: simple, style
-/// exact, and O(len). Breaks at the last space when one exists in the
-/// current row, hard-breaks otherwise (long paths, hashes). Wide chars
-/// count via their display width.
-fn wrap_line_into(line: Line<'static>, width: u16, out: &mut Vec<Line<'static>>) {
+/// Word-wrap one styled line by reference into rows of at most `width`
+/// columns, preserving span styles. Fast-paths lines that already fit within
+/// `width`; wraps longer lines by slicing spans directly at byte offsets
+/// without flattening every character to `Vec<(char, Style)>`. Breaks at the
+/// last space when one exists in the current row, hard-breaks otherwise.
+fn wrap_line_ref_into(line: &Line<'static>, width: u16, out: &mut Vec<Line<'static>>) {
     use unicode_width::UnicodeWidthChar;
 
     let width = width.max(1) as usize;
     if line.width() <= width {
+        out.push(line.clone());
+        return;
+    }
+
+    let spans = &line.spans;
+    let line_style = line.style;
+    let mut row_start = (0usize, 0usize);
+    let mut row_width = 0usize;
+    let mut row_chars = 0usize;
+    // `(space_pos, after_space_pos, width_through_space, chars_through_space)`
+    let mut last_space: Option<((usize, usize), (usize, usize), usize, usize)> = None;
+
+    for (s_idx, span) in spans.iter().enumerate() {
+        let content = span.content.as_ref();
+        for (byte_idx, c) in content.char_indices() {
+            let cw = c.width().unwrap_or(0);
+            let cur_pos = (s_idx, byte_idx);
+            let next_pos = (s_idx, byte_idx + c.len_utf8());
+            if row_width + cw > width && row_chars > 0 {
+                if let Some((sp_pos, after_sp, w_through, c_through)) = last_space {
+                    // Break at the space: it ends the current row (and is
+                    // dropped, like a terminal word wrap); the tail carries
+                    // into the next row.
+                    emit_span_slice(spans, line_style, row_start, sp_pos, out);
+                    row_start = after_sp;
+                    row_width -= w_through;
+                    row_chars -= c_through;
+                    last_space = None;
+                    // If a wide character still doesn't fit after the carried
+                    // tail, hard-break the tail before placing it.
+                    if row_width + cw > width && row_chars > 0 {
+                        emit_span_slice(spans, line_style, row_start, cur_pos, out);
+                        row_start = cur_pos;
+                        row_width = 0;
+                        row_chars = 0;
+                    }
+                } else {
+                    emit_span_slice(spans, line_style, row_start, cur_pos, out);
+                    row_start = cur_pos;
+                    row_width = 0;
+                    row_chars = 0;
+                    last_space = None;
+                }
+            }
+            row_chars += 1;
+            row_width += cw;
+            if c == ' ' {
+                last_space = Some((cur_pos, next_pos, row_width, row_chars));
+            }
+        }
+    }
+    let end_pos = (spans.len(), 0);
+    emit_span_slice(spans, line_style, row_start, end_pos, out);
+}
+
+#[cfg(test)]
+fn wrap_line_into(line: Line<'static>, width: u16, out: &mut Vec<Line<'static>>) {
+    let width_usize = width.max(1) as usize;
+    if line.width() <= width_usize {
         out.push(line);
         return;
     }
-    // Flatten to (char, style); wrap; regroup runs of equal style.
-    let chars: Vec<(char, Style)> = line
-        .spans
-        .iter()
-        .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
-        .collect();
-    let mut row: Vec<(char, Style)> = Vec::new();
-    let mut row_width = 0usize;
-    let mut last_space: Option<usize> = None;
-    let flush = |row: &mut Vec<(char, Style)>, out: &mut Vec<Line<'static>>| {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for (c, style) in row.drain(..) {
-            match spans.last_mut() {
-                Some(last) if last.style == style => last.content.to_mut().push(c),
-                _ => spans.push(Span::styled(c.to_string(), style)),
-            }
-        }
-        out.push(Line::from(spans));
-    };
-    for (c, style) in chars {
-        let cw = c.width().unwrap_or(0);
-        if row_width + cw > width && !row.is_empty() {
-            if let Some(cut) = last_space {
-                // Break at the space: it ends the current row (and is
-                // dropped, like a terminal word wrap); the tail carries
-                // into the next row.
-                let tail: Vec<(char, Style)> = row.split_off(cut + 1);
-                row.truncate(cut);
-                flush(&mut row, out);
-                row = tail;
-                row_width = row.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
-            } else {
-                flush(&mut row, out);
-                row_width = 0;
-            }
-            last_space = None;
-        }
-        if c == ' ' {
-            last_space = Some(row.len());
-        }
-        row.push((c, style));
-        row_width += cw;
-    }
-    flush(&mut row, out);
+    wrap_line_ref_into(&line, width, out);
 }
 
 fn render_status(
@@ -1004,7 +1495,7 @@ fn render_status(
             Style::default().fg(theme.error),
         ));
     }
-    if state.scroll_offset != u16::MAX {
+    if state.scroll_offset != usize::MAX {
         spans.push(Span::styled(
             " · G latest ",
             Style::default().fg(theme.hint),
@@ -1241,7 +1732,7 @@ fn render_composer(
 /// User turns use the same open chevron gutter as Codex: one marker on the
 /// first line, continuation indentation on subsequent lines, and no filled
 /// background that would turn the message into a card.
-fn user_message_lines<'a>(text: &str, theme: &Theme) -> Vec<Line<'a>> {
+fn user_message_lines(text: &str, theme: &Theme) -> Vec<Line<'static>> {
     text.split('\n')
         .enumerate()
         .map(|(index, line)| {
@@ -1295,12 +1786,86 @@ fn render_agent_message_lines(text: &str) -> Vec<Line<'static>> {
     body
 }
 
+/// Render a single indexed row into its cached logical lines (including the
+/// trailing blank separator), returning `(lines, uses_path_roots)`.
+fn render_indexed_row(
+    row: &TranscriptRow,
+    transcript: &AcpTranscript,
+    theme: &Theme,
+    path_roots: Option<&SessionPathRoots>,
+    content_rev: u64,
+    tool_meta: &mut Option<CachedToolMeta>,
+) -> (Vec<Line<'static>>, bool) {
+    match row.kind {
+        TranscriptRowKind::Message => {
+            let mut out = agent_message_lines(&row.text, theme);
+            out.push(Line::default());
+            (out, false)
+        }
+        TranscriptRowKind::UserPrompt => {
+            let mut out = if row.attachments.is_empty() {
+                user_message_lines(&row.text, theme)
+            } else {
+                let text = format!("{} [{} attachment(s)]", row.text, row.attachments.len());
+                user_message_lines(&text, theme)
+            };
+            out.push(Line::default());
+            (out, false)
+        }
+        TranscriptRowKind::UserDiffComments => {
+            let mut out = user_message_lines(&row.text, theme);
+            out.push(Line::default());
+            (out, false)
+        }
+        TranscriptRowKind::ToolStart => {
+            let term = row
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| transcript.tool_completion_for(id));
+            let mut out =
+                render_tool_row_lines(row, term, theme, path_roots, content_rev, tool_meta);
+            out.push(Line::default());
+            (out, true)
+        }
+        TranscriptRowKind::ToolComplete
+        | TranscriptRowKind::ToolError
+        | TranscriptRowKind::ToolStopped => (Vec::new(), false),
+        TranscriptRowKind::ElicitationAnswered => {
+            let mut out = Vec::new();
+            if row.elicitation_answers.is_empty() {
+                out.extend(user_message_lines(&row.text, theme));
+            } else {
+                for answer in &row.elicitation_answers {
+                    out.extend(user_message_lines(
+                        &format!("{}: {}", answer.question, answer.answer),
+                        theme,
+                    ));
+                }
+            }
+            out.push(Line::default());
+            (out, false)
+        }
+        TranscriptRowKind::EmptyOutput
+        | TranscriptRowKind::ContextReset
+        | TranscriptRowKind::SessionCleared
+        | TranscriptRowKind::Compacted
+        | TranscriptRowKind::Summary
+        | TranscriptRowKind::Notice => {
+            let kind = match row.kind {
+                TranscriptRowKind::Notice => NoteKind::Error,
+                TranscriptRowKind::ContextReset | TranscriptRowKind::SessionCleared => {
+                    NoteKind::Warning
+                }
+                _ => NoteKind::Info,
+            };
+            (vec![note_line(kind, &row.text), Line::default()], false)
+        }
+    }
+}
+
 /// Project the server-owned transcript rows to the TUI's text presentation.
-/// The daemon ships ordered [`TranscriptRow`]s; this maps each kind to lines,
-/// keeping every presentation choice client-side (markdown, per-kind tool
-/// cards, diff rendering, path shortening). Approvals are not here: they are
-/// control state rendered in the modal shelf, and the gated tool card is
-/// already one of these rows.
+/// Used as the unindexed fallback (e.g. when a unit test mutates
+/// `transcript.server_rows` directly) and by transcript-projection unit tests.
 fn transcript_lines(
     transcript: &AcpTranscript,
     theme: &Theme,
@@ -1326,54 +1891,56 @@ fn transcript_lines(
         match row.kind {
             TranscriptRowKind::Message => {
                 // Coalesce consecutive `message` rows sharing a `group_id` into
-                // one assistant bubble, preserving the in-place grouping the old
-                // chunk-merge gave (the server splits chunks into a row each but
-                // groups them). Advances `i` past the run.
+                // one assistant bubble. When rows were ingested via the indexed
+                // reducer this is a single row, so avoid allocating a buffer.
                 let group = &row.group_id;
-                let mut text = String::new();
+                let start = i;
                 while i < rows.len()
                     && rows[i].kind == TranscriptRowKind::Message
                     && &rows[i].group_id == group
                 {
-                    text.push_str(&rows[i].text);
                     i += 1;
                 }
-                out.extend(agent_message_lines(&text, theme));
+                if i == start + 1 {
+                    out.extend(agent_message_lines(&rows[start].text, theme));
+                } else {
+                    let mut text = String::new();
+                    for r in &rows[start..i] {
+                        text.push_str(&r.text);
+                    }
+                    out.extend(agent_message_lines(&text, theme));
+                }
                 out.push(Line::default());
                 continue;
             }
             TranscriptRowKind::UserPrompt => {
-                // Text-only view; note the attachment count inline so a prompt
-                // sent from the web composer with images doesn't look empty.
-                let text = if row.attachments.is_empty() {
-                    row.text.clone()
+                if row.attachments.is_empty() {
+                    out.extend(user_message_lines(&row.text, theme));
                 } else {
-                    format!("{} [{} attachment(s)]", row.text, row.attachments.len())
-                };
-                out.extend(user_message_lines(&text, theme));
+                    let text = format!("{} [{} attachment(s)]", row.text, row.attachments.len());
+                    out.extend(user_message_lines(&text, theme));
+                }
                 out.push(Line::default());
             }
             TranscriptRowKind::UserDiffComments => {
-                // No rich diff-comments card; the assembled markdown (exactly
-                // what the agent received) reads as a plain user prompt.
                 out.extend(user_message_lines(&row.text, theme));
                 out.push(Line::default());
             }
             TranscriptRowKind::ToolStart => {
-                let card = tool_card_from_rows(row, &completions);
-                out.extend(render_tool_lines(&card, theme, path_roots));
+                let term = row
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| completions.get(id).copied());
+                let mut meta = None;
+                out.extend(render_tool_row_lines(
+                    row, term, theme, path_roots, 0, &mut meta,
+                ));
                 out.push(Line::default());
             }
             TranscriptRowKind::ToolComplete
             | TranscriptRowKind::ToolError
-            | TranscriptRowKind::ToolStopped => {
-                // Rendered with their `tool_start`. The server synthesizes a
-                // start when one is missing, so a terminal row is never
-                // orphaned in a full buffer; skip it here.
-            }
+            | TranscriptRowKind::ToolStopped => {}
             TranscriptRowKind::ElicitationAnswered => {
-                // The user's answer is one of their turns, so it reads like a
-                // user prompt. Prefer the structured pairs; fall back to text.
                 if row.elicitation_answers.is_empty() {
                     out.extend(user_message_lines(&row.text, theme));
                 } else {
@@ -1393,9 +1960,6 @@ fn transcript_lines(
             | TranscriptRowKind::Summary
             | TranscriptRowKind::Notice => {
                 let kind = match row.kind {
-                    // A failed startup, a turn that died, a refused mode
-                    // switch: the user has to see these, so they read as
-                    // errors rather than as dividers.
                     TranscriptRowKind::Notice => NoteKind::Error,
                     TranscriptRowKind::ContextReset | TranscriptRowKind::SessionCleared => {
                         NoteKind::Warning
@@ -1409,10 +1973,7 @@ fn transcript_lines(
         i += 1;
     }
     if out.is_empty() {
-        out.push(Line::from(Span::styled(
-            "(no events yet, waiting for the agent…)",
-            Style::default().add_modifier(Modifier::DIM),
-        )));
+        out.push(empty_placeholder_line());
     }
     out
 }
@@ -1439,50 +2000,23 @@ fn note_line(kind: NoteKind, text: &str) -> Line<'static> {
     ))
 }
 
-/// Build the render-side tool card from a `tool_start` row and its paired
-/// terminal row, so `render_tool_lines` keeps its existing per-kind body.
-fn tool_card_from_rows(
-    start: &TranscriptRow,
-    completions: &HashMap<&str, &TranscriptRow>,
-) -> ToolCallRow {
-    let tool = start.tool.as_ref();
-    let completed = start
-        .tool_call_id
-        .as_deref()
-        .and_then(|id| completions.get(id))
-        .map(|term| tool_completion_from_row(term));
-    ToolCallRow {
-        name: tool
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| start.text.clone()),
-        kind: tool.map(|t| t.kind.clone()).unwrap_or_default(),
-        args: tool.map(|t| t.args_preview.clone()).unwrap_or_default(),
-        diffs: tool.map(|t| t.diffs.clone()).unwrap_or_default(),
-        completed,
+fn tool_outcome_from_row(term: &TranscriptRow) -> ToolOutcome {
+    match term.kind {
+        TranscriptRowKind::ToolComplete => ToolOutcome::Ok,
+        TranscriptRowKind::ToolStopped => ToolOutcome::Stopped,
+        _ => ToolOutcome::Error,
     }
 }
 
-/// Fold a terminal tool row into the render-side completion. Mirrors the old
-/// `ToolCallCompleted` arm: an async sub-agent launch reads as a background
-/// dispatch (the SDK marker body carries an internal id we must not surface);
-/// structured output blocks summarize; otherwise the row text is the body.
-/// Only a `tool_complete` is `ok`; `tool_error` / `tool_stopped` use the
-/// detail renderer.
-fn tool_completion_from_row(term: &TranscriptRow) -> ToolCompletion {
-    let content = if term.async_subagent {
-        "runs in background".to_string()
+/// Borrow or lazily materialize a terminal tool row's content ONLY when
+/// needed (never called for `ToolOutcome::Ok`).
+fn completion_content_from_row(term: &TranscriptRow) -> Cow<'_, str> {
+    if term.async_subagent {
+        Cow::Borrowed("runs in background")
     } else if term.output.is_empty() {
-        term.text.clone()
+        Cow::Borrowed(term.text.as_str())
     } else {
-        summarize_output_blocks(&term.output)
-    };
-    ToolCompletion {
-        outcome: match term.kind {
-            TranscriptRowKind::ToolComplete => ToolOutcome::Ok,
-            TranscriptRowKind::ToolStopped => ToolOutcome::Stopped,
-            _ => ToolOutcome::Error,
-        },
-        content,
+        Cow::Owned(summarize_output_blocks(&term.output))
     }
 }
 
@@ -1515,13 +2049,9 @@ fn summarize_output_blocks(blocks: &[ToolOutputBlock]) -> String {
 /// is already short enough. Char-safe so an LLM response that places a
 /// multi-byte codepoint at the truncation boundary doesn't panic the
 /// TUI (byte-slicing `&s[..N]` would).
-fn truncate_chars(s: &str, max_chars: usize) -> Option<String> {
+fn truncate_chars(s: &str, max_chars: usize) -> Option<&str> {
     let mut iter = s.char_indices();
-    if let Some((byte_idx, _)) = iter.nth(max_chars) {
-        Some(s[..byte_idx].to_string())
-    } else {
-        None
-    }
+    iter.nth(max_chars).map(|(byte_idx, _)| &s[..byte_idx])
 }
 
 /// Arg-name variants the agents use for a tool's primary path, command,
@@ -1539,10 +2069,55 @@ const TOOL_DIFF_MAX_LINES: usize = 20;
 /// Read/execute output previews are capped to this many lines.
 const TOOL_PREVIEW_MAX_LINES: usize = 12;
 
-/// Render one tool call. Dispatches on `tool.kind` (the lowercased ACP
-/// `ToolKind`) to a per-kind body; any kind we don't special-case, or
-/// one whose args don't parse into the expected shape, falls back to the
-/// generic one-liner so unknown tools still render.
+/// Borrowed render of a `tool_start` row paired with its optional terminal row.
+/// Never clones `tool.diffs` / `tool.args_preview` / `term.text` when
+/// `ToolOutcome::Ok`, and caches parsed target + `(+added, -removed)` diff
+/// counts once per `content_rev`.
+fn render_tool_row_lines(
+    start: &TranscriptRow,
+    term: Option<&TranscriptRow>,
+    theme: &Theme,
+    path_roots: Option<&SessionPathRoots>,
+    content_rev: u64,
+    tool_meta: &mut Option<CachedToolMeta>,
+) -> Vec<Line<'static>> {
+    let tool = start.tool.as_ref();
+    let name = tool.map(|t| t.name.as_str()).unwrap_or(start.text.as_str());
+    let kind = tool.map(|t| t.kind.as_str()).unwrap_or("");
+    let args_str = tool.map(|t| t.args_preview.as_str()).unwrap_or("");
+    let diffs = tool.map(|t| t.diffs.as_slice()).unwrap_or(&[]);
+
+    if let Some(term_row) = term {
+        if tool_outcome_from_row(term_row) == ToolOutcome::Ok {
+            // Skip `term_row.text` and `term_row.output` completely for
+            // successful tools, and reuse cached target + diff counts.
+            return vec![compact_tool_line_borrowed(
+                name,
+                kind,
+                args_str,
+                diffs,
+                theme,
+                path_roots,
+                content_rev,
+                tool_meta,
+            )];
+        }
+    }
+
+    let completion = term.map(|t| (tool_outcome_from_row(t), completion_content_from_row(t)));
+    render_tool_detail_borrowed(
+        name,
+        kind,
+        args_str,
+        diffs,
+        completion.as_ref().map(|(o, c)| (*o, c.as_ref())),
+        theme,
+        path_roots,
+    )
+}
+
+/// Render one tool call from the presentation view-model (used by unit tests).
+#[cfg(test)]
 fn render_tool_lines(
     tool: &ToolCallRow,
     theme: &Theme,
@@ -1553,68 +2128,97 @@ fn render_tool_lines(
         .as_ref()
         .is_some_and(|completion| completion.outcome == ToolOutcome::Ok)
     {
-        return vec![compact_tool_line(tool, theme, path_roots)];
+        let mut meta = None;
+        return vec![compact_tool_line_borrowed(
+            &tool.name,
+            &tool.kind,
+            &tool.args,
+            &tool.diffs,
+            theme,
+            path_roots,
+            0,
+            &mut meta,
+        )];
     }
-    let mut lines = Vec::new();
-    let header = format!(
-        "tool {} · {}",
-        match tool.completed.as_ref() {
-            None => "▶",
-            Some(c) => match c.outcome {
-                ToolOutcome::Ok => "✓",
-                ToolOutcome::Stopped => "◼",
-                ToolOutcome::Error => "✗",
-            },
-        },
-        tool.name
-    );
-    lines.push(Line::from(Span::styled(
-        header,
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-
-    // Structured per-file diffs win over the args-derived compact diff:
-    // they cover multi-file patches (Codex apply_patch) and tools whose
-    // args carry no old/new text. Any tool kind can ship them.
-    if !tool.diffs.is_empty() {
-        lines.extend(render_structured_diffs(&tool.diffs, theme, path_roots));
-        return lines;
-    }
-
-    let args = parse_args_object(&tool.args);
-    let body = match tool.kind.as_str() {
-        "edit" | "write" => render_edit_body(args.as_ref(), theme, path_roots),
-        "execute" => render_execute_body(args.as_ref(), tool),
-        "read" => render_read_body(args.as_ref(), tool, path_roots),
-        "delete" => render_delete_body(args.as_ref(), path_roots),
-        _ => None,
-    };
-    lines.extend(body.unwrap_or_else(|| render_generic_body(tool)));
-    lines
+    render_tool_detail_borrowed(
+        &tool.name,
+        &tool.kind,
+        &tool.args,
+        &tool.diffs,
+        tool.completed
+            .as_ref()
+            .map(|c| (c.outcome, c.content.as_str())),
+        theme,
+        path_roots,
+    )
 }
 
-fn compact_tool_line(
-    tool: &ToolCallRow,
-    theme: &Theme,
-    path_roots: Option<&SessionPathRoots>,
-) -> Line<'static> {
-    let args = parse_args_object(&tool.args);
-    let target = if let Some(diff) = tool.diffs.first() {
-        Some(relative_display_path(&diff.path, path_roots))
+fn compute_tool_meta(
+    kind: &str,
+    args_str: &str,
+    diffs: &[crate::acp::state::DiffPreview],
+    content_rev: u64,
+) -> CachedToolMeta {
+    let args = if diffs.is_empty() {
+        parse_args_object(args_str)
     } else {
-        match tool.kind.as_str() {
-            "edit" | "write" | "read" | "delete" | "move" => pick_str(args.as_ref(), PATH_KEYS)
-                .map(|path| relative_display_path(path, path_roots)),
-            "execute" => pick_str(args.as_ref(), CMD_KEYS)
-                .and_then(|command| command.lines().next())
-                .map(ToString::to_string),
-            _ => None,
+        None
+    };
+    let (raw_target, target_is_path) = if let Some(diff) = diffs.first() {
+        (Some(diff.path.clone()), true)
+    } else {
+        match kind {
+            "edit" | "write" | "read" | "delete" | "move" => (
+                pick_str(args.as_ref(), PATH_KEYS).map(ToString::to_string),
+                true,
+            ),
+            "execute" => (
+                pick_str(args.as_ref(), CMD_KEYS)
+                    .and_then(|command| command.lines().next())
+                    .map(ToString::to_string),
+                false,
+            ),
+            _ => (None, false),
         }
     };
+    let diff_counts = tool_diff_counts_borrowed(diffs, args.as_ref());
+    CachedToolMeta {
+        content_rev,
+        raw_target,
+        target_is_path,
+        diff_counts,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_tool_line_borrowed(
+    name: &str,
+    kind: &str,
+    args_str: &str,
+    diffs: &[crate::acp::state::DiffPreview],
+    theme: &Theme,
+    path_roots: Option<&SessionPathRoots>,
+    content_rev: u64,
+    tool_meta: &mut Option<CachedToolMeta>,
+) -> Line<'static> {
+    let reuse = tool_meta
+        .as_ref()
+        .is_some_and(|m| content_rev != 0 && m.content_rev == content_rev);
+    if !reuse {
+        *tool_meta = Some(compute_tool_meta(kind, args_str, diffs, content_rev));
+    }
+    let meta = tool_meta.as_ref().expect("populated above");
+    let target = meta.raw_target.as_deref().map(|raw| {
+        if meta.target_is_path {
+            relative_display_path(raw, path_roots)
+        } else {
+            raw.to_string()
+        }
+    });
     let mut spans = vec![
         Span::styled("✓ ", Style::default().fg(theme.running)),
         Span::styled(
-            tool.name.clone(),
+            name.to_string(),
             Style::default().add_modifier(Modifier::BOLD),
         ),
     ];
@@ -1624,7 +2228,7 @@ fn compact_tool_line(
             Style::default().fg(theme.hint),
         ));
     }
-    let (added, removed) = tool_diff_counts(tool, args.as_ref());
+    let (added, removed) = meta.diff_counts;
     if added > 0 || removed > 0 {
         spans.push(Span::styled(
             format!(" · +{added} -{removed}"),
@@ -1634,8 +2238,53 @@ fn compact_tool_line(
     Line::from(spans)
 }
 
-fn tool_diff_counts(
-    tool: &ToolCallRow,
+fn render_tool_detail_borrowed(
+    name: &str,
+    kind: &str,
+    args_str: &str,
+    diffs: &[crate::acp::state::DiffPreview],
+    completion: Option<(ToolOutcome, &str)>,
+    theme: &Theme,
+    path_roots: Option<&SessionPathRoots>,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let header = format!(
+        "tool {} · {}",
+        match completion {
+            None => "▶",
+            Some((ToolOutcome::Ok, _)) => "✓",
+            Some((ToolOutcome::Stopped, _)) => "◼",
+            Some((ToolOutcome::Error, _)) => "✗",
+        },
+        name
+    );
+    lines.push(Line::from(Span::styled(
+        header,
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+
+    // Structured per-file diffs win over the args-derived compact diff:
+    // they cover multi-file patches (Codex apply_patch) and tools whose
+    // args carry no old/new text. Any tool kind can ship them.
+    if !diffs.is_empty() {
+        lines.extend(render_structured_diffs(diffs, theme, path_roots));
+        return lines;
+    }
+
+    let args = parse_args_object(args_str);
+    let body = match kind {
+        "edit" | "write" => render_edit_body(args.as_ref(), theme, path_roots),
+        "execute" => render_execute_body(args.as_ref(), completion),
+        "read" => render_read_body(args.as_ref(), completion, path_roots),
+        "delete" => render_delete_body(args.as_ref(), path_roots),
+        _ => None,
+    };
+    lines.extend(body.unwrap_or_else(|| render_generic_body(args_str, completion)));
+    lines
+}
+
+fn tool_diff_counts_borrowed(
+    diffs: &[crate::acp::state::DiffPreview],
     args: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> (usize, usize) {
     let mut added = 0;
@@ -1649,12 +2298,12 @@ fn tool_diff_counts(
             }
         }
     };
-    if tool.diffs.is_empty() {
+    if diffs.is_empty() {
         if let Some(new) = pick_str(args, NEW_KEYS) {
             count(pick_str(args, OLD_KEYS).unwrap_or(""), new);
         }
     } else {
-        for diff in &tool.diffs {
+        for diff in diffs {
             count(
                 diff.old_text.as_deref().unwrap_or(""),
                 diff.new_text.as_deref().unwrap_or(""),
@@ -1769,7 +2418,7 @@ fn diff_lines(old: &str, new: &str, theme: &Theme) -> Vec<Line<'static>> {
 /// Execute: the command plus a bounded preview of its output.
 fn render_execute_body(
     args: Option<&serde_json::Map<String, serde_json::Value>>,
-    tool: &ToolCallRow,
+    completion: Option<(ToolOutcome, &str)>,
 ) -> Option<Vec<Line<'static>>> {
     let command = pick_str(args, CMD_KEYS)?;
     let cmd_lines: Vec<&str> = command.lines().collect();
@@ -1783,19 +2432,19 @@ fn render_execute_body(
             Style::default().add_modifier(Modifier::DIM),
         )));
     }
-    lines.extend(output_preview_lines(tool));
+    lines.extend(output_preview_lines(completion));
     Some(lines)
 }
 
 /// Read: the file path plus a bounded preview of the read content.
 fn render_read_body(
     args: Option<&serde_json::Map<String, serde_json::Value>>,
-    tool: &ToolCallRow,
+    completion: Option<(ToolOutcome, &str)>,
     path_roots: Option<&SessionPathRoots>,
 ) -> Option<Vec<Line<'static>>> {
     let path = relative_display_path(pick_str(args, PATH_KEYS)?, path_roots);
     let mut lines = vec![Line::from(format!("  {path}"))];
-    lines.extend(output_preview_lines(tool));
+    lines.extend(output_preview_lines(completion));
     Some(lines)
 }
 
@@ -1808,33 +2457,63 @@ fn render_delete_body(
     Some(vec![Line::from(format!("  {path}"))])
 }
 
-/// Bounded preview of a tool's completion content, shared by the read
-/// and execute cards. Falls back to a status word before completion or
-/// when the agent shipped no body.
 /// What to show when a finished tool shipped no content body. A stopped call
 /// is the turn-end sweep closing an open call, not a failure, so it must not
 /// read as one.
-fn empty_output_note(completion: &ToolCompletion) -> &'static str {
-    match completion.outcome {
+fn empty_output_note(outcome: ToolOutcome) -> &'static str {
+    match outcome {
         ToolOutcome::Ok => "  (no output)",
         ToolOutcome::Stopped => "  (stopped when the turn ended)",
         ToolOutcome::Error => "  (tool failed; press `o` for details)",
     }
 }
 
-fn output_preview_lines(tool: &ToolCallRow) -> Vec<Line<'static>> {
-    let Some(completion) = &tool.completed else {
+/// Slice `content` to its first `max_lines` lines (matching `str::lines()`
+/// semantics) and count total lines without allocating or running ANSI parsing
+/// on lines beyond the cap.
+fn preview_head_and_total(content: &str, max_lines: usize) -> (&str, usize) {
+    let bytes = content.as_bytes();
+    let mut total = 0usize;
+    let mut head_end = bytes.len();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        total += 1;
+        let next_nl = bytes[start..].iter().position(|&b| b == b'\n');
+        let line_end = match next_nl {
+            Some(rel) => start + rel,
+            None => bytes.len(),
+        };
+        if total == max_lines {
+            head_end = if line_end > start && bytes[line_end - 1] == b'\r' {
+                line_end - 1
+            } else {
+                line_end
+            };
+        }
+        match next_nl {
+            Some(rel) => start = start + rel + 1,
+            None => break,
+        }
+    }
+    (&content[..head_end], total)
+}
+
+fn output_preview_lines(completion: Option<(ToolOutcome, &str)>) -> Vec<Line<'static>> {
+    let Some((outcome, content)) = completion else {
         return vec![Line::from(Span::styled(
             "  (running…)",
             Style::default().add_modifier(Modifier::DIM),
         ))];
     };
-    if completion.content.is_empty() {
-        return vec![Line::from(empty_output_note(completion).to_string())];
+    if content.is_empty() {
+        return vec![Line::from(empty_output_note(outcome).to_string())];
     }
-    let mut out = Vec::new();
-    let styled = styled_output_lines(&completion.content);
-    let total = styled.len();
+    // Slice to the first TOOL_PREVIEW_MAX_LINES lines BEFORE calling
+    // ansi_to_tui::IntoText::into_text() so large failing command outputs do
+    // not parse thousands of discarded lines.
+    let (head, total) = preview_head_and_total(content, TOOL_PREVIEW_MAX_LINES);
+    let styled = styled_output_lines(head);
+    let mut out = Vec::with_capacity(styled.len().min(TOOL_PREVIEW_MAX_LINES) + 1);
     for mut line in styled.into_iter().take(TOOL_PREVIEW_MAX_LINES) {
         line.spans.insert(0, Span::raw("  "));
         out.push(line);
@@ -1868,24 +2547,27 @@ fn styled_output_lines(content: &str) -> Vec<Line<'static>> {
 /// Generic one-liner fallback for unknown tool kinds: the truncated args
 /// preview plus a truncated output snapshot. This is the pre-#1702
 /// rendering, preserved verbatim so unrecognized tools are unchanged.
-fn render_generic_body(tool: &ToolCallRow) -> Vec<Line<'static>> {
+fn render_generic_body(
+    args_str: &str,
+    completion: Option<(ToolOutcome, &str)>,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if !tool.args.is_empty() {
-        let truncated = match truncate_chars(&tool.args, 200) {
+    if !args_str.is_empty() {
+        let truncated = match truncate_chars(args_str, 200) {
             Some(head) => format!("  $ {head}…"),
-            None => format!("  $ {}", tool.args),
+            None => format!("  $ {args_str}"),
         };
         lines.push(Line::from(truncated));
     }
-    if let Some(completion) = &tool.completed {
-        if completion.content.is_empty() {
-            lines.push(Line::from(empty_output_note(completion).to_string()));
+    if let Some((outcome, content)) = completion {
+        if content.is_empty() {
+            lines.push(Line::from(empty_output_note(outcome).to_string()));
         } else {
-            let (body, truncated) = match truncate_chars(&completion.content, 400) {
+            let (body, truncated) = match truncate_chars(content, 400) {
                 Some(head) => (head, true),
-                None => (completion.content.clone(), false),
+                None => (content, false),
             };
-            for mut line in styled_output_lines(&body) {
+            for mut line in styled_output_lines(body) {
                 line.spans.insert(0, Span::raw("  "));
                 lines.push(line);
             }
@@ -2832,15 +3514,16 @@ mod tests {
     }
 
     fn mention_state(query: &str, files: &[&str]) -> StructuredViewState {
+        use super::super::mention::index_files;
         use super::super::state::MentionSession;
         let mut state = test_state();
         state.focus = Focus::Composer;
         state.composer.insert_str(format!("@{query}"));
         state.file_index = FileIndex::Loaded {
-            files: files.iter().map(|f| f.to_string()).collect(),
+            files: index_files(files.iter().map(|f| f.to_string()).collect()),
             truncated: false,
         };
-        state.mention = Some(MentionSession { selected: 0 });
+        state.mention = Some(MentionSession::new(0));
         state
     }
 
@@ -2975,5 +3658,229 @@ mod tests {
         let dump = render_dump(&state, 80, 24);
         assert!(dump.contains("src/main.rs"), "match missing: {dump:?}");
         assert!(!dump.contains("zzz/other.md"), "non-match leaked: {dump:?}");
+    }
+
+    #[test]
+    fn render_cache_rebuilds_only_active_tail_block_during_streaming() {
+        use crate::acp::state::Event;
+        use crate::acp::transcript::TranscriptDelta;
+
+        let mut state = test_state();
+        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+        let mut events = Vec::new();
+        for i in 0..20 {
+            events.push(Event::UserPromptSent {
+                prompt_id: None,
+                text: format!("prompt {i}"),
+                attachments: Vec::new(),
+            });
+            events.push(Event::AgentMessageChunk {
+                text: format!("**reply {i}** with `code`"),
+            });
+        }
+        let rows = server_rows(&events);
+        state.transcript.merge_server_rows(rows);
+
+        // First render builds all 40 blocks and wraps all 40 blocks.
+        let _ = render_rows(&state, 80, 24, true);
+        let (builds_after_init, wraps_after_init) = {
+            let c = state.render_cache.borrow();
+            (c.block_builds, c.block_wraps)
+        };
+        assert_eq!(builds_after_init, 40);
+        assert_eq!(wraps_after_init, 40);
+
+        // Steady-state redraw (e.g. scroll or selection read without theme) does ZERO work.
+        let _ = render_rows(&state, 80, 24, true);
+        let _ = wrapped_transcript(&state, None, 80);
+        {
+            let c = state.render_cache.borrow();
+            assert_eq!(
+                c.block_builds, builds_after_init,
+                "cache hit must not rebuild"
+            );
+            assert_eq!(c.block_wraps, wraps_after_init, "cache hit must not rewrap");
+        }
+
+        // Streaming a new chunk onto the tail message group rebuilds ONLY the 1 tail block!
+        let mut tail_chunk = state.transcript.server_rows.last().unwrap().clone();
+        tail_chunk.id = "msg-stream-999".into();
+        tail_chunk.text = " more streaming text".into();
+        state
+            .transcript
+            .apply_transcript_delta(TranscriptDelta::Append(tail_chunk));
+        let _ = render_rows(&state, 80, 24, true);
+        {
+            let c = state.render_cache.borrow();
+            assert_eq!(
+                c.block_builds,
+                builds_after_init + 1,
+                "streaming must rebuild ONLY the active tail block"
+            );
+            assert_eq!(
+                c.block_wraps,
+                wraps_after_init + 1,
+                "streaming must rewrap ONLY the active tail block"
+            );
+        }
+
+        // Resizing width re-wraps blocks WITHOUT rebuilding logical Markdown blocks!
+        {
+            let mut c = state.render_cache.borrow_mut();
+            c.ensure_updated(&state, Some(&theme), 60);
+            assert_eq!(
+                c.block_builds,
+                builds_after_init + 1,
+                "resize must not re-parse Markdown"
+            );
+            assert_eq!(c.block_wraps, wraps_after_init + 1 + 40);
+        }
+    }
+
+    #[test]
+    fn viewport_slicing_scrolls_past_u16_max_lines() {
+        use crate::acp::state::Event;
+
+        let mut state = test_state();
+        // Build > 65,535 lines in a single user prompt to verify usize scroll lifts u16::MAX ceiling.
+        let big: String = (0..70_000)
+            .map(|i| format!("line-{i:05}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = server_rows(&[Event::UserPromptSent {
+            prompt_id: None,
+            text: big,
+            attachments: Vec::new(),
+        }]);
+        state.transcript.merge_server_rows(rows);
+
+        // Stick to bottom (`usize::MAX`) must render the very last line (line-69999), not clamp at 65535.
+        let dump = render_dump(&state, 60, 14);
+        assert!(
+            dump.contains("line-69999"),
+            "scroll past u16::MAX failed to reach bottom: {dump:?}"
+        );
+        assert!(state.last_scroll_max.get() > u16::MAX as usize);
+    }
+
+    #[test]
+    fn output_preview_slices_before_ansi_parse_and_reports_total_extra_lines() {
+        // 30 lines where lines 0..12 have ANSI color and lines 12..30 have lots of extra text.
+        let mut content = String::new();
+        for i in 0..30 {
+            content.push_str(&format!("\u{1b}[31mline-{i:02}\u{1b}[0m\n"));
+        }
+        let lines = output_preview_lines(Some((ToolOutcome::Error, &content)));
+        // 12 preview lines + 1 "+18 more lines" footer.
+        assert_eq!(lines.len(), TOOL_PREVIEW_MAX_LINES + 1);
+        let text = joined(&lines);
+        assert!(text.contains("line-00"));
+        assert!(text.contains("line-11"));
+        assert!(!text.contains("line-12"));
+        assert!(
+            text.contains("+18 more lines"),
+            "expected +18 more footer: {text:?}"
+        );
+    }
+
+    #[test]
+    fn pane_render_cache_reuses_wrapped_lines_across_scrolls() {
+        let mut state = test_state();
+        state.focus = Focus::Pane;
+        state.ingest_plugin_ui(
+            serde_json::from_value(serde_json::json!({
+                "entries": [{
+                    "plugin_id": "gh", "slot": "pane", "id": "p", "session_id": "s-1",
+                    "payload": {"title": "Checks", "blocks": [
+                        {"kind": "heading", "text": "CI"},
+                        {"kind": "note", "text": "all green"}
+                    ]}
+                }],
+                "notifications": [],
+            }))
+            .expect("snapshot"),
+        );
+
+        let _ = render_rows(&state, 80, 24, true);
+        assert_eq!(state.pane_render_cache.borrow().builds, 1);
+        assert_eq!(state.pane_render_cache.borrow().wraps, 1);
+
+        // Scrolling pane does not rebuild or rewrap!
+        state.pane_scroll = 1;
+        let _ = render_rows(&state, 80, 24, true);
+        assert_eq!(state.pane_render_cache.borrow().builds, 1);
+        assert_eq!(state.pane_render_cache.borrow().wraps, 1);
+    }
+
+    #[test]
+    fn completed_ok_tool_caches_parsed_meta_and_skips_output_content() {
+        use crate::acp::state::{Event, ToolCall};
+        use chrono::Utc;
+
+        let mut state = test_state();
+        let rows = server_rows(&[
+            Event::ToolCallStarted {
+                tool_call: ToolCall {
+                    id: "tc-edit".into(),
+                    name: "Edit".into(),
+                    kind: "edit".into(),
+                    args_preview: r#"{"file_path":"/repo/src/lib.rs","old_string":"a\nb","new_string":"a\nc\nd"}"#.into(),
+                    started_at: Utc::now(),
+                    parent_tool_call_id: None,
+                    memory_recall: None,
+                    diffs: Vec::new(),
+                },
+            },
+            Event::ToolCallCompleted {
+                tool_call_id: "tc-edit".into(),
+                is_error: false,
+                content: "HUGE_IGNORED_OUTPUT_SENTINEL".into(),
+                output: Vec::new(),
+                completed_at: Utc::now(),
+                async_subagent: false,
+            },
+        ]);
+        state.transcript.merge_server_rows(rows);
+
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains("✓ Edit"), "compact summary missing: {dump:?}");
+        assert!(dump.contains("/repo/src/lib.rs"), "path missing: {dump:?}");
+        assert!(dump.contains("+2 -1"), "diff counts missing: {dump:?}");
+        assert!(
+            !dump.contains("HUGE_IGNORED_OUTPUT_SENTINEL"),
+            "completed ok output must be skipped"
+        );
+
+        // CachedToolMeta stays populated and survives path_roots arrival without re-parsing.
+        {
+            let cache = state.render_cache.borrow();
+            let meta = cache.blocks[0]
+                .tool_meta
+                .as_ref()
+                .expect("tool_meta cached");
+            assert_eq!(meta.raw_target.as_deref(), Some("/repo/src/lib.rs"));
+            assert!(meta.target_is_path);
+            assert_eq!(meta.diff_counts, (2, 1));
+        }
+
+        state.path_roots = Some(SessionPathRoots {
+            id: "s-1".into(),
+            project_path: "/repo".into(),
+            main_repo_path: None,
+            workspace_repos: Vec::new(),
+        });
+        let dump2 = render_dump(&state, 80, 24);
+        assert!(
+            dump2.contains("src/lib.rs"),
+            "shortened path missing: {dump2:?}"
+        );
+        assert!(
+            !dump2.contains("/repo/src/lib.rs"),
+            "raw path leaked: {dump2:?}"
+        );
+        assert!(
+            dump2.contains("+2 -1"),
+            "cached diff counts preserved: {dump2:?}"
+        );
     }
 }

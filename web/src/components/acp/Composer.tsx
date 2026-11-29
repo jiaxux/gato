@@ -15,7 +15,7 @@ import {
   type Unstable_TriggerAdapter,
   type Unstable_TriggerItem,
 } from "@assistant-ui/core";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AtSign, ChevronUp, Paperclip, Pencil, Slash, Square, X } from "lucide-react";
 
 import { useFilesIndex, fuzzyFilter } from "./useFilesIndex";
@@ -346,7 +346,48 @@ interface Props {
   editQueuedPrompt: (id: string, text: string) => void;
 }
 
-export function Composer({
+type SearchableTriggerItem = Unstable_TriggerItem & {
+  _labelLower: string;
+  _descLower: string;
+};
+
+const getServerPendingSwitchAgent = () => null;
+
+/** Isolates the per-keystroke `s.composer.text` subscription so typing does not
+ *  re-render the entire Composer tree (file/slash adapters, toolbars, mode and
+ *  config pickers). Keeps `composerRef` / `draftTextRef` synchronized and runs
+ *  the 250ms debounced draft mirror to localStorage. */
+const ComposerDraftSync = memo(function ComposerDraftSync({
+  sessionId,
+  onSyncComposer,
+  getDraftText,
+}: {
+  sessionId: string;
+  onSyncComposer: (composer: ComposerClient, text: string) => void;
+  getDraftText: () => string;
+}) {
+  const aui = useAui();
+  const composerText = useAuiState((s) => s.composer.text);
+
+  useEffect(() => {
+    onSyncComposer(aui.composer, composerText);
+  }, [aui, composerText, onSyncComposer]);
+
+  // Debounced mirror of the live composer text. Re-running on each edit is
+  // the debounce: the cleanup cancels the pending write before the next one
+  // is scheduled. Kept separate from Composer's mount effect so unload
+  // listeners and the unmount flush survive individual keystrokes. The value
+  // is read at fire time, not captured, so a write scheduled just before a
+  // send persists the cleared text rather than resurrecting the sent prompt.
+  useEffect(() => {
+    const writeTimer = window.setTimeout(() => setDraft(sessionId, getDraftText()), 250);
+    return () => window.clearTimeout(writeTimer);
+  }, [composerText, sessionId, getDraftText]);
+
+  return null;
+});
+
+export const Composer = memo(function Composer({
   sessionId,
   currentAgent,
   availableModes,
@@ -453,26 +494,34 @@ export function Composer({
     };
   }, []);
 
-  // Adapter for the @ file picker. We deliberately skip the
-  // category step (return []) so the popover lands directly in
-  // search-results mode — the resource short-circuits to
-  // adapter.search() when there are no categories. That gives us a
-  // single-pane file list instead of a "Files" category drill-down.
+  // Adapter for the @ file picker. Precompute trigger items and lowercased
+  // search keys once when `files` changes so typing inside `@` does zero
+  // per-keystroke allocation, regex matching, or `.toLowerCase()` over 5k paths.
+  // We deliberately skip the category step (return []) so the popover lands
+  // directly in search-results mode — a single-pane file list instead of a
+  // "Files" category drill-down.
+  const fileItems = useMemo<SearchableTriggerItem[]>(
+    () =>
+      files.map((path) => {
+        const description = extDescription(path);
+        return {
+          id: path,
+          type: "file",
+          label: path,
+          description,
+          _labelLower: path.toLowerCase(),
+          _descLower: description ?? "",
+        };
+      }),
+    [files],
+  );
   const fileAdapter: Unstable_TriggerAdapter = useMemo(
     () => ({
       categories: () => [],
       categoryItems: () => [],
-      search: (query) => {
-        const items = files.map((path) => ({
-          id: path,
-          type: "file",
-          label: path,
-          description: extDescription(path),
-        }));
-        return fuzzyFilter(items, query, 30);
-      },
+      search: (query) => fuzzyFilter(fileItems, query, 30),
     }),
-    [files],
+    [fileItems],
   );
 
   // Slash commands: built from the agent's AvailableCommandsUpdate, plus
@@ -484,25 +533,33 @@ export function Composer({
   // `SessionResponse.clear_aliases`. See #1133 + multi-agent parity
   // follow-up.
   const clearAliases = useClearAliases();
-  const slashItems: Unstable_TriggerItem[] = useMemo(() => {
+  const slashItems: SearchableTriggerItem[] = useMemo(() => {
     const advertised = new Set(availableCommands.map((c) => c.name));
-    const items: Unstable_TriggerItem[] = availableCommands.map((c) => ({
-      id: c.name,
-      type: "command",
-      label: `/${c.name}`,
-      description: c.description,
-      acceptsInput: c.accepts_input,
-    }));
+    const items: SearchableTriggerItem[] = availableCommands.map((c) => {
+      const label = `/${c.name}`;
+      return {
+        id: c.name,
+        type: "command",
+        label,
+        description: c.description,
+        acceptsInput: c.accepts_input,
+        _labelLower: label.toLowerCase(),
+        _descLower: c.description?.toLowerCase() ?? "",
+      };
+    });
     for (const alias of clearAliases) {
       const name = alias.startsWith("/") ? alias.slice(1) : alias;
       if (!name || advertised.has(name)) continue;
+      const label = `/${name}`;
       const item = {
         id: name,
         type: "command" as const,
-        label: `/${name}`,
+        label,
         description: "clear conversation",
         acceptsInput: false,
-      } as Unstable_TriggerItem;
+        _labelLower: label.toLowerCase(),
+        _descLower: "clear conversation",
+      } as SearchableTriggerItem;
       items.push(item);
       advertised.add(name);
     }
@@ -533,21 +590,27 @@ export function Composer({
   // accessor tears down on every keystroke and its cleanup persists a stale
   // draft (#3094 regression).
   const aui = useAui();
-  const composerRef = useRef(aui.composer);
+  const composerRef = useRef<ComposerClient>(aui.composer);
   useEffect(() => {
     composerRef.current = aui.composer;
   }, [aui]);
-  const composerText = useAuiState((s) => s.composer.text);
+  // Narrow Composer's own subscription to a boolean so typing characters 2..N
+  // does not re-render Composer; `<ComposerDraftSync>` holds the per-keystroke
+  // `s.composer.text` subscription and keeps `composerRef` + `draftTextRef`
+  // up to date.
+  const composerHasText = useAuiState((s) => s.composer.text.trim().length > 0);
   // The text that draft persistence should write. The store applies `setText`
   // on a scheduled task, so `getState()` still reports the pre-send text for a
   // tick after a send clears the composer; a persist racing that window would
   // put the just-sent prompt back (#3094). This ref is stamped synchronously
   // by the `setText` wrapper below and reconciled from the store whenever it
   // actually changes, so it is never behind either source.
-  const draftTextRef = useRef(composerText);
-  useEffect(() => {
-    draftTextRef.current = composerText;
-  }, [composerText]);
+  const draftTextRef = useRef("");
+  const syncComposerSnapshot = useCallback((client: ComposerClient, text: string) => {
+    composerRef.current = client;
+    draftTextRef.current = text;
+  }, []);
+  const getDraftText = useCallback(() => draftTextRef.current, []);
   const composerRuntime = useMemo<ComposerClient>(
     () => ({
       getState: () => composerRef.current.getState(),
@@ -563,10 +626,7 @@ export function Composer({
   // unless there is something to send, i.e. non-whitespace text OR at least
   // one supported attachment (an attachment-only prompt is valid, e.g. a
   // pasted screenshot). Mirrors the guard in `sendFromTextarea`, so clicking
-  // Send with an empty composer can no longer be a silent no-op. The text
-  // lives in the assistant-ui composer store, which 0.15 exposes through the
-  // `useAuiState` selector above rather than a per-scope `subscribe`.
-  const composerHasText = composerText.trim().length > 0;
+  // Send with an empty composer can no longer be a silent no-op.
   const canSend = composerHasText || supportedPendingAttachments.length > 0;
 
   // ArrowUp/ArrowDown queue recall (shell-history style). recallRef holds
@@ -750,7 +810,7 @@ export function Composer({
   const pendingSwitchAgentSessionId = useSyncExternalStore(
     subscribePendingSwitchAgent,
     getPendingSwitchAgent,
-    () => null,
+    getServerPendingSwitchAgent,
   );
   const switchAgentOpen = pendingSwitchAgentSessionId === sessionId;
 
@@ -854,17 +914,6 @@ export function Composer({
     };
   }, [composerRuntime, sessionId]);
 
-  // Debounced mirror of the live composer text. Re-running on each edit is
-  // the debounce: the cleanup cancels the pending write before the next one
-  // is scheduled. Kept separate from the effect above so the unload listeners
-  // and its unmount flush survive individual keystrokes. The value is read at
-  // fire time, not captured, so a write scheduled just before a send persists
-  // the cleared text rather than resurrecting the sent prompt.
-  useEffect(() => {
-    const writeTimer = window.setTimeout(() => setDraft(sessionId, draftTextRef.current), 250);
-    return () => window.clearTimeout(writeTimer);
-  }, [composerText, sessionId]);
-
   // Claim focus on mount, then re-claim a couple of times if focus fell to
   // <body> (some surfaces grab and release focus shortly after mount). Only
   // when focus is on body or this element, so an intentional click elsewhere
@@ -906,6 +955,11 @@ export function Composer({
   });
   return (
     <div className={wrapperLayout.className} style={wrapperLayout.style}>
+      <ComposerDraftSync
+        sessionId={sessionId}
+        onSyncComposer={syncComposerSnapshot}
+        getDraftText={getDraftText}
+      />
       <div
         {...tourAnchor(TOUR_ANCHORS.composer)}
         className="mx-auto max-w-3xl xl:max-w-4xl 2xl:max-w-5xl"
@@ -1294,7 +1348,7 @@ export function Composer({
       />
     </div>
   );
-}
+});
 
 /** Popover items list — same render shape for @ and / since both
  *  have a single category and we surface a flat list. `skillIndex` is only
@@ -1442,8 +1496,20 @@ function insertRawTextAtCaret(ta: HTMLTextAreaElement, text: string, replaceSele
 }
 
 function extDescription(path: string): string | undefined {
-  const m = path.match(/\.([a-z0-9]+)$/i);
-  return m?.[1]?.toLowerCase();
+  const dot = path.lastIndexOf(".");
+  if (dot === -1 || dot === path.length - 1) return undefined;
+  let out = "";
+  for (let i = dot + 1; i < path.length; i++) {
+    const c = path.charCodeAt(i);
+    if ((c >= 48 && c <= 57) || (c >= 97 && c <= 122)) {
+      out += path[i];
+    } else if (c >= 65 && c <= 90) {
+      out += String.fromCharCode(c + 32);
+    } else {
+      return undefined;
+    }
+  }
+  return out;
 }
 
 /* ── Toolbar buttons ─────────────────────────────────────────────── */
@@ -1509,7 +1575,7 @@ async function postLegacyMode(sessionId: string, id: string): Promise<void> {
   }
 }
 
-function ModePicker({
+const ModePicker = memo(function ModePicker({
   sessionId,
   availableModes,
   currentModeId,
@@ -1627,7 +1693,7 @@ function ModePicker({
       )}
     </div>
   );
-}
+});
 
 function toneForId(id: string): string {
   if (/bypass|yolo/i.test(id)) return "border-rose-700/50 bg-rose-950/30 text-rose-300 hover:border-rose-700";
@@ -1638,7 +1704,7 @@ function toneForId(id: string): string {
 
 /* ── Usage hint ──────────────────────────────────────────────────── */
 
-function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
+const UsageHint = memo(function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
   if (!usage || usage.size <= 0) return null;
   const pct = Math.min(100, Math.round((usage.used / usage.size) * 100));
   const tone = pct >= 90 ? "text-rose-400" : pct >= 75 ? "text-amber-400" : "text-text-dim";
@@ -1663,7 +1729,7 @@ function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
       </span>
     </Tooltip>
   );
-}
+});
 
 function formatTokens(n: number): string {
   if (n < 1_000) return String(n);
@@ -1671,16 +1737,25 @@ function formatTokens(n: number): string {
   return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 2 : 1)}M`;
 }
 
+const costFormatters = new Map<string, Intl.NumberFormat | null>();
+
 function formatCost(amount: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: "currency",
-      currency,
-      maximumFractionDigits: amount < 1 ? 4 : 2,
-    }).format(amount);
-  } catch {
-    return `${amount.toFixed(amount < 1 ? 4 : 2)} ${currency}`;
+  const digits = amount < 1 ? 4 : 2;
+  const key = `${currency}:${digits}`;
+  let fmt = costFormatters.get(key);
+  if (fmt === undefined) {
+    try {
+      fmt = new Intl.NumberFormat(undefined, {
+        style: "currency",
+        currency,
+        maximumFractionDigits: digits,
+      });
+    } catch {
+      fmt = null;
+    }
+    costFormatters.set(key, fmt);
   }
+  return fmt ? fmt.format(amount) : `${amount.toFixed(digits)} ${currency}`;
 }
 
 /* ── Send / Stop ─────────────────────────────────────────────────── */

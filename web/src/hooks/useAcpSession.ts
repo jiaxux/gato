@@ -41,6 +41,7 @@ import {
   STORAGE_KEY_PREFIX,
   STATE_TTL_MS,
   clearQueueCount,
+  persistAcpMeta,
   setQueueCount,
   setRateLimit,
   type PersistedEntry,
@@ -82,6 +83,9 @@ export type Action =
   | { kind: "frame"; frame: AcpFrame }
   /** The daemon's folded control state, adopted verbatim (Tier 1.2). */
   | { kind: "reduced_state"; state: ReducedState; unchanged: string[] }
+  /** Batched WS frame / reduced_state / transcript_delta actions flushed once
+   *  per animation frame so streaming bursts collapse into one React commit. */
+  | { kind: "ws_batch"; actions: Action[] }
   | { kind: "frames"; frames: AcpFrame[]; rows?: ActivityRow[]; oldestSeq?: number }
   | { kind: "prepend"; rows: ActivityRow[]; oldestSeq: number }
   | { kind: "handshake"; frames: AcpFrame[] }
@@ -160,8 +164,19 @@ export type Action =
 // LRU position). `clearAcpCache(id?)` is exported so the
 // session-delete handler and logout flow can drop stale entries
 // instead of waiting for them to age out.
-const STATE_CACHE_CAP = 32;
+const STATE_CACHE_CAP = 12;
 const stateCache = new Map<string, AcpState>();
+
+// Auxiliary module-level caches (e.g. StructuredView's TOOL_CALL_TIMES) that
+// register for full-clear cleanup without creating circular imports.
+const cacheCleanupCallbacks = new Set<() => void>();
+
+export function registerAcpCacheCleanup(cb: () => void): () => void {
+  cacheCleanupCallbacks.add(cb);
+  return () => {
+    cacheCleanupCallbacks.delete(cb);
+  };
+}
 
 function storageKey(sessionId: string): string {
   return STORAGE_KEY_PREFIX + sessionId;
@@ -209,37 +224,78 @@ function evictOldestPersistedAcpState(currentKey: string): boolean {
   }
 }
 
+const PERSISTED_ACTIVITY_CAP = 200;
+const PERSISTED_OUTPUT_B64_LIMIT = 4096;
+
+function stripLargeOutputPayloads(rows: ActivityRow[]): ActivityRow[] {
+  let changed = false;
+  const mapped = rows.map((row) => {
+    if (!row.output || row.output.length === 0) return row;
+    let rowChanged = false;
+    const nextOutput = row.output.map((block) => {
+      if (
+        (block.kind === "image" || block.kind === "audio" || block.kind === "resource") &&
+        typeof block.data === "string" &&
+        block.data.length > PERSISTED_OUTPUT_B64_LIMIT
+      ) {
+        rowChanged = true;
+        return { ...block, data: null };
+      }
+      return block;
+    });
+    if (!rowChanged) return row;
+    changed = true;
+    return { ...row, output: nextOutput };
+  });
+  return changed ? mapped : rows;
+}
+
 /** Project the in-memory reducer state into the shape written to
  *  localStorage. Queued prompts that carry attachments are dropped
  *  entirely: their base64 bytes would blow the per-origin quota, and
  *  persisting the text alone would silently drain a degraded prompt on
  *  reload (e.g. "fix this screenshot:" with no screenshot). The full
  *  row stays in the in-memory `stateCache`, so it survives a component
- *  remount but not a hard page reload. See #1833 / #1000. */
+ *  remount but not a hard page reload. Activity is capped to the most
+ *  recent PERSISTED_ACTIVITY_CAP rows and large inline base64 tool outputs
+ *  are stripped so persisted blobs stay compact. See #1833 / #1000. */
 function toPersistedState(state: AcpState): AcpState {
   // Optimistic overlay rows are ephemeral client presentation: a confirmed
   // prompt is already in the server-owned `activity` (re-fetched on reload),
   // so persisting the overlay would risk a stale duplicate. Drop it, and
   // with it the in-flight prompt ids: after a reload no POST is left to
   // acknowledge them, so a persisted id would latch the spinner forever.
-  const base: AcpState =
-    state.optimisticRows.length > 0 || state.inflightPromptIds.length > 0
-      ? { ...state, optimisticRows: [], inflightPromptIds: [] }
-      : state;
-  if (!base.queuedPrompts.some((q) => q.attachments?.length)) return base;
+  const slicedActivity =
+    state.activity.length > PERSISTED_ACTIVITY_CAP
+      ? state.activity.slice(-PERSISTED_ACTIVITY_CAP)
+      : state.activity;
+  const compactActivity = stripLargeOutputPayloads(slicedActivity);
+  const hasAttachmentQueue = state.queuedPrompts.some((q) => q.attachments?.length);
+  const needsCopy =
+    compactActivity !== state.activity ||
+    state.optimisticRows.length > 0 ||
+    state.inflightPromptIds.length > 0 ||
+    hasAttachmentQueue;
+  if (!needsCopy) return state;
   return {
-    ...base,
-    queuedPrompts: base.queuedPrompts.filter((q) => !q.attachments?.length),
+    ...state,
+    activity: compactActivity,
+    optimisticRows: [],
+    inflightPromptIds: [],
+    queuedPrompts: hasAttachmentQueue ? state.queuedPrompts.filter((q) => !q.attachments?.length) : state.queuedPrompts,
   };
 }
 
 function persistState(sessionId: string, state: AcpState): void {
   const key = storageKey(sessionId);
+  const savedAt = Date.now();
+  const persisted = toPersistedState(state);
   const body = JSON.stringify({
-    savedAt: Date.now(),
-    state: toPersistedState(state),
+    savedAt,
+    state: persisted,
   } satisfies PersistedEntry);
   if (safeSetItem(key, body)) {
+    persistAcpMeta(sessionId, savedAt, persisted.queuedPrompts.length, persisted.rateLimit);
     setQueueCount(sessionId, state.queuedPrompts.length);
     setRateLimit(sessionId, state.rateLimit);
     return;
@@ -250,6 +306,7 @@ function persistState(sessionId: string, state: AcpState): void {
   // we stay silent here per the deliberate UX choice for cache writes.
   if (!evictOldestPersistedAcpState(key)) return;
   if (safeSetItem(key, body)) {
+    persistAcpMeta(sessionId, savedAt, persisted.queuedPrompts.length, persisted.rateLimit);
     setQueueCount(sessionId, state.queuedPrompts.length);
     setRateLimit(sessionId, state.rateLimit);
   }
@@ -318,6 +375,7 @@ function dropAllPersistedState(): void {
 }
 
 let sweptStorage = false;
+let sweepScheduled = false;
 function sweepExpiredStorage(): void {
   if (sweptStorage) return;
   sweptStorage = true;
@@ -345,6 +403,23 @@ function sweepExpiredStorage(): void {
     for (const k of toRemove) window.localStorage.removeItem(k);
   } catch {
     // ignore
+  }
+}
+
+/** Defer the one-time expired-storage sweep out of React render so cold mount
+ *  does not synchronously scan and JSON.parse every localStorage entry. */
+function scheduleSweepExpiredStorage(): void {
+  if (sweptStorage || sweepScheduled) return;
+  sweepScheduled = true;
+  if (typeof window === "undefined") {
+    sweptStorage = true;
+    return;
+  }
+  const run = () => sweepExpiredStorage();
+  if (typeof requestIdleCallback === "function") {
+    requestIdleCallback(run);
+  } else {
+    setTimeout(run, 0);
   }
 }
 
@@ -545,6 +620,7 @@ export function clearAcpCache(sessionId?: string): void {
     stateCache.clear();
     dropAllPersistedState();
     clearQueueCount();
+    for (const cb of cacheCleanupCallbacks) cb();
   } else {
     stateCache.delete(sessionId);
     dropPersistedState(sessionId);
@@ -632,6 +708,33 @@ function pruneOptimisticRows(state: AcpState): AcpState {
 }
 
 export function reducer(state: AcpState, action: Action): AcpState {
+  if (action.kind === "ws_batch") {
+    let next = state;
+    const actions = action.actions;
+    for (let i = 0; i < actions.length; i += 1) {
+      const sub = actions[i]!;
+      if (sub.kind === "transcript_append") {
+        // Coalesce contiguous transcript_append actions into a single
+        // mergeServerRows pass (avoiding intermediate activity array clones).
+        let j = i + 1;
+        while (j < actions.length && actions[j]!.kind === "transcript_append") j += 1;
+        if (j === i + 1) {
+          next = reducer(next, sub);
+        } else {
+          const rows: ActivityRow[] = [];
+          for (let k = i; k < j; k += 1) {
+            rows.push((actions[k] as { kind: "transcript_append"; row: ActivityRow }).row);
+          }
+          const merged = mergeServerRows(next.activity, rows);
+          next = merged === next.activity ? next : pruneOptimisticRows({ ...next, activity: merged });
+          i = j - 1;
+        }
+      } else {
+        next = reducer(next, sub);
+      }
+    }
+    return next;
+  }
   if (action.kind === "frame") {
     return applyEvent(state, action.frame);
   }
@@ -676,10 +779,12 @@ export function reducer(state: AcpState, action: Action): AcpState {
     // is usually empty (the WS dials at the current lastSeq) and carries the
     // gap rows only on a reconnect that raced live events. Merge by id.
     if (action.rows.length === 0) return state;
-    return pruneOptimisticRows({ ...state, activity: mergeServerRows(state.activity, action.rows) });
+    const merged = mergeServerRows(state.activity, action.rows);
+    return merged === state.activity ? state : pruneOptimisticRows({ ...state, activity: merged });
   }
   if (action.kind === "transcript_append") {
-    return pruneOptimisticRows({ ...state, activity: mergeServerRows(state.activity, [action.row]) });
+    const merged = mergeServerRows(state.activity, [action.row]);
+    return merged === state.activity ? state : pruneOptimisticRows({ ...state, activity: merged });
   }
   if (action.kind === "transcript_patch") {
     return pruneOptimisticRows({ ...state, activity: patchServerRow(state.activity, action.row) });
@@ -1010,6 +1115,30 @@ function optimisticPromptId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+// Module-scoped external store helpers for navigator.onLine so
+// useSyncExternalStore never re-registers window listeners on every render.
+function subscribeOnline(cb: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener("online", cb);
+  window.addEventListener("offline", cb);
+  return () => {
+    window.removeEventListener("online", cb);
+    window.removeEventListener("offline", cb);
+  };
+}
+
+function getOnlineSnapshot(): boolean {
+  return typeof navigator !== "undefined" ? navigator.onLine : true;
+}
+
+function getServerOnlineSnapshot(): boolean {
+  return true;
+}
+
+function getServerVisibilitySnapshot(): number {
+  return 0;
+}
+
 export function useAcpSession(
   sessionId: string | null,
   /** Live structured view worker lifecycle from `SessionResponse.acp_worker_state`.
@@ -1027,10 +1156,11 @@ export function useAcpSession(
    *  `{ minutes: null }`. See #1581. */
   snoozedUntil: string | null = null,
 ) {
-  // Sweep stale persisted state entries on first hook mount in this
-  // module's lifetime. Idempotent (guarded by `sweptStorage`) so the
-  // cost is one full localStorage scan per page load.
-  sweepExpiredStorage();
+  // Sweep stale persisted state entries once per page load, deferred out of
+  // render so initial mount does not synchronously scan localStorage.
+  useEffect(() => {
+    scheduleSweepExpiredStorage();
+  }, []);
   const [state, dispatch] = useReducer(reducer, sessionId, initialState);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   // Mirror the triage timestamps onto refs so `sendPrompt`'s wake
@@ -1278,20 +1408,9 @@ export function useAcpSession(
     [clearRetryTimers],
   );
   const getVisibilitySnapshot = useCallback(() => visCounterRef.current, []);
-  const visCounter = useSyncExternalStore(subscribeVisibility, getVisibilitySnapshot, () => 0);
+  const visCounter = useSyncExternalStore(subscribeVisibility, getVisibilitySnapshot, getServerVisibilitySnapshot);
 
-  const isOnline = useSyncExternalStore(
-    (cb: () => void) => {
-      window.addEventListener("online", cb);
-      window.addEventListener("offline", cb);
-      return () => {
-        window.removeEventListener("online", cb);
-        window.removeEventListener("offline", cb);
-      };
-    },
-    () => navigator.onLine,
-    () => true, // SSR guard
-  );
+  const isOnline = useSyncExternalStore(subscribeOnline, getOnlineSnapshot, getServerOnlineSnapshot);
 
   // React to visibility/pageshow events: reconnect when page is restored
   // from background or bfcache. Skip the initial mount to avoid a
@@ -1557,6 +1676,66 @@ export function useAcpSession(
     // completed. Without this, a fast session-switch could leak a WS
     // that fires onmessage into a now-stale reducer.
     let cancelled = false;
+    // Batched WS action queue scoped to this effect lifetime. Incoming
+    // frame / reduced_state / transcript_delta messages buffer here and flush
+    // once per animation frame via a single `ws_batch` dispatch so streaming
+    // bursts (3 frames/token × multiple tokens per 16ms frame) collapse into
+    // one reducer pass and one React commit.
+    const wsQueue: Action[] = [];
+    let wsFlushKind: "none" | "raf" | "microtask" | "timeout" = "none";
+    let wsFlushHandle = 0;
+    let wsQueueGen = 0;
+    const cancelWsFlush = () => {
+      if (wsFlushKind === "raf" && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(wsFlushHandle);
+      } else if (wsFlushKind === "timeout") {
+        clearTimeout(wsFlushHandle);
+      }
+      wsFlushKind = "none";
+      wsFlushHandle = 0;
+      wsQueue.length = 0;
+    };
+    const flushWsQueue = (expectedGen: number) => {
+      if (wsFlushKind === "raf" && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(wsFlushHandle);
+      } else if (wsFlushKind === "timeout") {
+        clearTimeout(wsFlushHandle);
+      }
+      wsFlushKind = "none";
+      wsFlushHandle = 0;
+      if (cancelled || dialGenRef.current !== expectedGen || wsQueue.length === 0) {
+        wsQueue.length = 0;
+        return;
+      }
+      const batch = wsQueue.splice(0, wsQueue.length);
+      if (batch.length === 1) {
+        dispatch(batch[0]!);
+      } else {
+        dispatch({ kind: "ws_batch", actions: batch });
+      }
+    };
+    const enqueueWsAction = (action: Action, gen: number) => {
+      if (wsQueueGen !== gen) {
+        cancelWsFlush();
+        wsQueueGen = gen;
+      }
+      wsQueue.push(action);
+      if (wsFlushKind !== "none") return;
+      // Under Vitest/jsdom, tests invoke ws.onmessage inside act() and flush
+      // microtasks without advancing rAF timers; microtask batching still
+      // collapses multi-frame synchronous bursts into one reducer commit.
+      const isTestEnv = typeof globalThis !== "undefined" && "__vitest_worker__" in globalThis;
+      if (isTestEnv || typeof requestAnimationFrame !== "function") {
+        wsFlushKind = "microtask";
+        queueMicrotask(() => flushWsQueue(gen));
+      } else if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        wsFlushKind = "timeout";
+        wsFlushHandle = window.setTimeout(() => flushWsQueue(gen), 50);
+      } else {
+        wsFlushKind = "raf";
+        wsFlushHandle = requestAnimationFrame(() => flushWsQueue(gen));
+      }
+    };
 
     const scheduleReconnect = () => {
       if (cancelled) return;
@@ -1611,6 +1790,7 @@ export function useAcpSession(
       // because every other caller reached connect() with an
       // already-closed or null socket.
       dialGenRef.current += 1;
+      cancelWsFlush();
       if (wsRef.current) {
         try {
           wsRef.current.close();
@@ -1707,6 +1887,8 @@ export function useAcpSession(
         };
         ws.onclose = () => {
           if (!isCurrentDial()) return;
+          // Flush any trailing frames (e.g. final Stopped) received right before close.
+          flushWsQueue(myGen);
           statusRef.current = "closed";
           setStatusRef.current("closed");
           wsRef.current = null;
@@ -1733,6 +1915,7 @@ export function useAcpSession(
               return;
             }
             if (kind === "lagged") {
+              flushWsQueue(myGen);
               const skipped = (data as { skipped?: number }).skipped ?? 0;
               dispatch({ kind: "lagged", skipped });
               // Try to recover via the snapshot endpoint.
@@ -1747,7 +1930,7 @@ export function useAcpSession(
               if (reduced) {
                 lastActivityRef.current = Date.now();
                 const unchanged = (data as { unchanged?: string[] }).unchanged ?? [];
-                dispatch({ kind: "reduced_state", state: reduced, unchanged });
+                enqueueWsAction({ kind: "reduced_state", state: reduced, unchanged }, myGen);
               }
               return;
             }
@@ -1759,7 +1942,7 @@ export function useAcpSession(
                 .filter(webRendersServerRow)
                 .map((r) => transcriptRowToActivity(r, sessionId));
               lastActivityRef.current = Date.now();
-              dispatch({ kind: "transcript_snapshot", rows });
+              enqueueWsAction({ kind: "transcript_snapshot", rows }, myGen);
               return;
             }
             if (kind === "transcript_delta") {
@@ -1767,7 +1950,7 @@ export function useAcpSession(
               const act = delta ? transcriptDeltaAction(delta, sessionId) : null;
               if (act) {
                 lastActivityRef.current = Date.now();
-                dispatch(act);
+                enqueueWsAction(act, myGen);
               }
               return;
             }
@@ -1778,7 +1961,7 @@ export function useAcpSession(
               // as long as the agent is streaming, the spinner stays "honest"
               // and the escape hatch doesn't appear. See WorkingSpinner.
               lastActivityRef.current = Date.now();
-              dispatch({ kind: "frame", frame: data as AcpFrame });
+              enqueueWsAction({ kind: "frame", frame: data as AcpFrame }, myGen);
             }
           } catch {
             // Ignore malformed frames; the server should never send them.
@@ -1791,6 +1974,7 @@ export function useAcpSession(
 
     return () => {
       cancelled = true;
+      cancelWsFlush();
       // Flush any pending debounced snapshot for this session before tearing
       // down so switching tabs or unmounting never drops recent state.
       flushPendingPersist(sessionId);

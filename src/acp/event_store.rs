@@ -46,8 +46,9 @@
 //! connection has WAL mode enabled so the publish path
 //! and the replay endpoint don't block each other under load.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -57,6 +58,13 @@ use tracing::{debug, trace, warn};
 use super::approvals::Nonce;
 use super::state::{Event, Plan, RateLimitInfo};
 use crate::events::{self, Order, SeqBound};
+
+/// Amortize retention pruning over this many inserts per session when
+/// `max_events_per_session > IMMEDIATE_PRUNE_CAP_THRESHOLD`.
+const PRUNE_STRIDE: u64 = 64;
+/// Retention caps at or below this threshold prune on every insert so small
+/// test caps enforce an exact ceiling immediately.
+const IMMEDIATE_PRUNE_CAP_THRESHOLD: usize = 32;
 
 /// Externally-tagged JSON discriminants for non-substantive structured view
 /// events: lifecycle and metadata snapshots the agent emits once per
@@ -147,21 +155,47 @@ fn is_user_turn_boundary(ev: &Event) -> bool {
 /// acp -> events.
 pub struct EventStore {
     conn: Mutex<Connection>,
+    /// Dedicated read-only handle for general read queries (`replay_*`,
+    /// `latest_*`, `has_in_flight_turn`, `last_event_at_for_sessions`,
+    /// `unresolved_*`, `load_attachment`, `first_*`, `terminal_repair_probe`,
+    /// `has_open_tool_call_in_epoch`, `highest_seq`, etc.). Routing reads here
+    /// lets SQLite WAL execute reads concurrently with `record()` instead of
+    /// serializing everything behind the writer mutex. `None` for `:memory:`
+    /// databases, which fall back to `self.conn`.
+    read_conn: Option<Mutex<Connection>>,
     /// Read-only connection used exclusively by `search_content`. A
-    /// content search scans many rows; routing it through the writer
-    /// `conn` would hold that mutex for the whole scan and stall the
-    /// live `record()` path (WAL gives no concurrency while one Rust
-    /// mutex serializes every access). A separate read-only connection
-    /// lets WAL serve the scan concurrently with writes. Searches still
-    /// serialize against each other behind this mutex, which is fine:
-    /// one in-flight search at a time is plenty for the palette.
-    search_conn: Mutex<Connection>,
+    /// content search scans many rows; keeping it on its own handle stops
+    /// palette searches from stalling either `record()` or normal reads.
+    /// `None` for `:memory:` databases, which fall back to `self.conn`.
+    search_conn: Option<Mutex<Connection>>,
+    /// Per-session insert counts since the last retention prune, used to
+    /// amortize `prune_retention` when `max_events_per_session > 32`.
+    inserts_since_prune: Mutex<HashMap<String, u64>>,
     schema: events::Schema,
-    /// Per-session retention cap. Older events are pruned on insert
-    /// once the count exceeds this value. Bytes are not enforced here
-    /// (the in-memory ring still has a byte cap); the row count keeps
-    /// the on-disk size bounded.
+    /// Per-session retention cap. Older events are pruned once the count
+    /// exceeds this value (amortized per `PRUNE_STRIDE` inserts for larger
+    /// caps). Bytes are not enforced here (the in-memory ring still has a
+    /// byte cap); the row count keeps the on-disk size bounded.
     max_events_per_session: usize,
+}
+
+fn is_in_memory_db_path(db_path: &Path) -> bool {
+    db_path
+        .to_str()
+        .is_some_and(|s| s == ":memory:" || s.contains("mode=memory"))
+}
+
+fn open_read_only_handle(db_path: &Path, busy_ms: u64, label: &str) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .with_context(|| format!("open read-only {label} handle at {}", db_path.display()))?;
+    conn.pragma_update(None, "query_only", "ON")
+        .with_context(|| format!("set query_only=ON on {label} handle"))?;
+    conn.busy_timeout(std::time::Duration::from_millis(busy_ms))
+        .with_context(|| format!("set busy_timeout on {label} handle"))?;
+    Ok(conn)
 }
 
 impl EventStore {
@@ -174,22 +208,17 @@ impl EventStore {
         // tables, so an established database opens unchanged (no migration).
         let schema = events::Schema::new("acp")?;
         let conn = events::open(db_path, &schema)?;
-        // Separate read-only handle for content search; the writer above
-        // already created the file and tables, so opening read-only here
-        // always succeeds. query_only is belt-and-suspenders on top of the
-        // READ_ONLY flag; busy_timeout keeps a scan from erroring out if it
-        // briefly contends with a checkpoint.
-        let search_conn = Connection::open_with_flags(
-            db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-        )
-        .with_context(|| format!("open read-only search handle at {}", db_path.display()))?;
-        search_conn
-            .pragma_update(None, "query_only", "ON")
-            .context("set query_only=ON on search handle")?;
-        search_conn
-            .busy_timeout(std::time::Duration::from_millis(1000))
-            .context("set busy_timeout on search handle")?;
+        // Separate read-only handles for general reads and content search;
+        // skipped for `:memory:` DBs where a second connection would open an
+        // unrelated empty database. `query_only` is belt-and-suspenders on top
+        // of READ_ONLY; `busy_timeout` absorbs brief checkpoint contention.
+        let (read_conn, search_conn) = if is_in_memory_db_path(db_path) {
+            (None, None)
+        } else {
+            let read = open_read_only_handle(db_path, 5000, "read")?;
+            let search = open_read_only_handle(db_path, 1000, "search")?;
+            (Some(Mutex::new(read)), Some(Mutex::new(search)))
+        };
         debug!(
             target: "acp.event_store",
             path = %db_path.display(),
@@ -198,10 +227,84 @@ impl EventStore {
         );
         Ok(Self {
             conn: Mutex::new(conn),
-            search_conn: Mutex::new(search_conn),
+            read_conn,
+            search_conn,
+            inserts_since_prune: Mutex::new(HashMap::new()),
             schema,
             max_events_per_session,
         })
+    }
+
+    fn lock_write(&self) -> MutexGuard<'_, Connection> {
+        match self.conn.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn lock_read(&self) -> MutexGuard<'_, Connection> {
+        let mutex = self.read_conn.as_ref().unwrap_or(&self.conn);
+        match mutex.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn lock_search(&self) -> MutexGuard<'_, Connection> {
+        let mutex = self.search_conn.as_ref().unwrap_or(&self.conn);
+        match mutex.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    /// Execute a multi-query read inside a single WAL MVCC snapshot on
+    /// `read_conn` and release the SQLite mutex before returning so callers
+    /// can deserialize outside the lock.
+    fn with_read_snapshot<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        let conn = self.lock_read();
+        let started = conn.execute_batch("BEGIN").is_ok();
+        struct EndReadTx<'a> {
+            conn: &'a Connection,
+            active: bool,
+        }
+        impl Drop for EndReadTx<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = self.conn.execute_batch("COMMIT");
+                }
+            }
+        }
+        let _guard = EndReadTx {
+            conn: &conn,
+            active: started,
+        };
+        f(&conn)
+    }
+
+    fn should_prune_after_insert(&self, session_id: &str) -> bool {
+        if self.max_events_per_session == 0 {
+            return false;
+        }
+        if self.max_events_per_session <= IMMEDIATE_PRUNE_CAP_THRESHOLD {
+            return true;
+        }
+        let mut counts = match self.inserts_since_prune.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let count = if let Some(c) = counts.get_mut(session_id) {
+            *c += 1;
+            if *c >= PRUNE_STRIDE {
+                *c = 0;
+                return true;
+            }
+            return false;
+        } else {
+            counts.insert(session_id.to_string(), 1);
+            1
+        };
+        count >= PRUNE_STRIDE
     }
 
     /// Append one event. Idempotent on duplicate (session_id, seq) thanks
@@ -216,10 +319,7 @@ impl EventStore {
         let bytes = json.len();
         let kind = event_kind(event);
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_write();
         let inserted = events::insert_event(&conn, &self.schema, session_id, seq, &json, now_ms)?;
         if inserted == 0 {
             // Primary-key collision: same (session_id, seq) seen before.
@@ -244,21 +344,20 @@ impl EventStore {
                 bytes,
                 "recorded event"
             );
+            // Amortize retention pruning over `PRUNE_STRIDE` inserts for
+            // production caps while enforcing small caps immediately.
+            // NON_SUBSTANTIVE_EVENT_DISCRIMINANTS are exempt so snapshot
+            // events near seq 1 survive long sessions (#1049).
+            if self.should_prune_after_insert(session_id) {
+                events::prune_retention(
+                    &conn,
+                    &self.schema,
+                    session_id,
+                    self.max_events_per_session,
+                    NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
+                );
+            }
         }
-        // Prune oldest beyond the retention cap on every insert so the
-        // per-session disk bound stays strict rather than amortised.
-        // NON_SUBSTANTIVE_EVENT_DISCRIMINANTS are exempt: the agent emits
-        // those snapshot events (slash-command list, mode list, ACP session
-        // id) once per session lifecycle near the start of the seq range, so
-        // a long session would otherwise evict them and leave the composer's
-        // `/` palette and the mode picker empty on reconnect. See #1049.
-        events::prune_retention(
-            &conn,
-            &self.schema,
-            session_id,
-            self.max_events_per_session,
-            NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
-        );
         Ok(())
     }
 
@@ -274,10 +373,7 @@ impl EventStore {
         created_at_ms: i64,
     ) -> Result<()> {
         let json = serde_json::to_string(event)?;
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_write();
         events::insert_event(&conn, &self.schema, session_id, seq, &json, created_at_ms)?;
         Ok(())
     }
@@ -287,30 +383,29 @@ impl EventStore {
     /// transcript that precedes a `SessionContextReset` event without
     /// having to over-fetch and filter client-side. See #1004.
     pub fn replay_before(&self, session_id: &str, before: u64) -> Vec<(u64, Event)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let rows = {
+            let conn = self.lock_read();
+            events::scan(
+                &conn,
+                &self.schema,
+                session_id,
+                SeqBound::Before(before),
+                Order::Asc,
+                None,
+            )
         };
-        events::scan(
-            &conn,
-            &self.schema,
-            session_id,
-            SeqBound::Before(before),
-            Order::Asc,
-            None,
-        )
-        .into_iter()
-        .filter_map(|(seq, json)| match serde_json::from_str::<Event>(&json) {
-            Ok(event) => Some((seq, event)),
-            Err(e) => {
-                warn!(
-                    target: "acp.event_store",
-                    "deserialise event {session_id}@{seq}: {e}"
-                );
-                None
-            }
-        })
-        .collect()
+        rows.into_iter()
+            .filter_map(|(seq, json)| match serde_json::from_str::<Event>(&json) {
+                Ok(event) => Some((seq, event)),
+                Err(e) => {
+                    warn!(
+                        target: "acp.event_store",
+                        "deserialise event {session_id}@{seq}: {e}"
+                    );
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Return all events for `session_id` with `seq > since`, oldest
@@ -328,35 +423,31 @@ impl EventStore {
     /// Pagination is keyset over `seq`: callers pass the previous page's
     /// `last_scanned_seq` back as `since`. When `limit` is `Some(n)` the
     /// query probes `n + 1` rows so `has_more` reflects whether another
-    /// page exists, computed under the same lock as the page rows (so it
+    /// page exists, computed under the same WAL snapshot as the page rows (so it
     /// never races a concurrently growing `highest_seq`). `last_scanned_seq`
     /// advances over every consumed row including ones that fail to
     /// deserialise, so a corrupt row can't trap a paging loop.
     pub fn replay_page(&self, session_id: &str, since: u64, limit: Option<usize>) -> ReplayPage {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        // Snapshot the bounds under the same lock as the page rows so the
-        // whole response is consistent: a concurrent `record()` cannot
-        // land between these reads and the page query and make
-        // `has_more`/`highest_seq` disagree (which would let the client's
-        // paging cap stop early). See #1705 review.
-        let highest_seq = events::highest_seq(&conn, &self.schema, session_id);
-        let lowest_seq = events::lowest_seq(&conn, &self.schema, session_id);
         // Probe one extra row beyond `limit` to detect `has_more` without a
         // second query against `highest_seq`. The signed-column clamp for a
         // `u64::MAX` cursor lives in `events::scan`.
         let probe = limit.map(|n| n.saturating_add(1));
-        let rows = events::scan(
-            &conn,
-            &self.schema,
-            session_id,
-            SeqBound::After(since),
-            Order::Asc,
-            probe,
-        );
-        let mut out = Vec::new();
+        // Snapshot the bounds and page rows inside a single WAL read
+        // transaction, then release the SQLite mutex BEFORE deserializing.
+        let (highest_seq, lowest_seq, rows) = self.with_read_snapshot(|conn| {
+            let highest_seq = events::highest_seq(conn, &self.schema, session_id);
+            let lowest_seq = events::lowest_seq(conn, &self.schema, session_id);
+            let rows = events::scan(
+                conn,
+                &self.schema,
+                session_id,
+                SeqBound::After(since),
+                Order::Asc,
+                probe,
+            );
+            (highest_seq, lowest_seq, rows)
+        });
+        let mut out = Vec::with_capacity(limit.map_or(rows.len(), |n| n.min(rows.len())));
         let mut last_scanned_seq = None;
         let mut has_more = false;
         for (scanned, (seq, json)) in rows.into_iter().enumerate() {
@@ -402,7 +493,7 @@ impl EventStore {
     /// pages older history as the user scrolls up, passing the previous
     /// page's lowest seq back as `before`.
     ///
-    /// Mirrors [`replay_page`](Self::replay_page)'s single-snapshot lock
+    /// Mirrors [`replay_page`](Self::replay_page)'s single-snapshot read
     /// and `n + 1` probe, but scans `ORDER BY seq DESC` so the window is
     /// the newest rows below `before` (a forward `ORDER BY seq ASC LIMIT`
     /// would return the OLDEST rows and leave a gap). The DESC result is
@@ -416,25 +507,24 @@ impl EventStore {
         before: u64,
         limit: Option<usize>,
     ) -> ReplayPage {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let highest_seq = events::highest_seq(&conn, &self.schema, session_id);
-        let lowest_seq = events::lowest_seq(&conn, &self.schema, session_id);
         // Probe one extra row beyond `limit` to detect `has_more`. The
         // signed-column clamp for a `u64::MAX` tail cursor lives in
         // `events::scan`.
         let probe = limit.map(|n| n.saturating_add(1));
-        let rows = events::scan(
-            &conn,
-            &self.schema,
-            session_id,
-            SeqBound::Before(before),
-            Order::Desc,
-            probe,
-        );
-        let mut out = Vec::new();
+        let (highest_seq, lowest_seq, rows) = self.with_read_snapshot(|conn| {
+            let highest_seq = events::highest_seq(conn, &self.schema, session_id);
+            let lowest_seq = events::lowest_seq(conn, &self.schema, session_id);
+            let rows = events::scan(
+                conn,
+                &self.schema,
+                session_id,
+                SeqBound::Before(before),
+                Order::Desc,
+                probe,
+            );
+            (highest_seq, lowest_seq, rows)
+        });
+        let mut out = Vec::with_capacity(limit.map_or(rows.len(), |n| n.min(rows.len())));
         let mut last_scanned_seq = None;
         let mut has_more = false;
         for (scanned, (seq, json)) in rows.into_iter().enumerate() {
@@ -506,12 +596,10 @@ impl EventStore {
     /// sidebar without subscribing to the structured view WS for every session.
     /// See #1061.
     pub fn latest_plan(&self, session_id: &str) -> Option<Plan> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let (_, json) = {
+            let conn = self.lock_read();
+            events::latest_by_discriminant(&conn, &self.schema, session_id, "PlanUpdated")?
         };
-        let (_, json) =
-            events::latest_by_discriminant(&conn, &self.schema, session_id, "PlanUpdated")?;
         let event: Event = serde_json::from_str(&json).ok()?;
         if let Event::PlanUpdated { plan } = event {
             Some(plan)
@@ -551,43 +639,46 @@ impl EventStore {
         let limit = limit.clamp(1, MAX_SEARCH_RESULTS);
         let pattern = format!("%{}%", escape_like(&needle));
 
-        let conn = match self.search_conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let mut stmt = match conn.prepare(
-            "SELECT session_id, seq, event_json FROM acp_events
-             WHERE event_json LIKE ?1 ESCAPE '\\'
-             ORDER BY created_at DESC LIMIT ?2",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(target: "acp.event_store", "prepare search query: {e}");
-                return Vec::new();
-            }
-        };
-        let rows = match stmt.query_map(params![pattern, SEARCH_ROW_SCAN_CAP as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        }) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(target: "acp.event_store", "run search query: {e}");
-                return Vec::new();
-            }
+        let raw_rows: Vec<(String, i64, String)> = {
+            let conn = self.lock_search();
+            let mut stmt = match conn.prepare_cached(
+                "SELECT session_id, seq, event_json FROM acp_events
+                 WHERE discriminant IN (
+                     'AgentMessageChunk', 'UserPromptSent', 'UserDiffCommentsPrompt',
+                     'ToolCallContent', 'ToolCallCompleted'
+                 )
+                   AND event_json LIKE ?1 ESCAPE '\\'
+                 ORDER BY created_at DESC LIMIT ?2",
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(target: "acp.event_store", "prepare search query: {e}");
+                    return Vec::new();
+                }
+            };
+            let rows = match stmt.query_map(params![pattern, SEARCH_ROW_SCAN_CAP as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(target: "acp.event_store", "run search query: {e}");
+                    return Vec::new();
+                }
+            };
+            rows.flatten().collect()
         };
 
         // Preserve newest-first row order; the first row seen for a
         // session is its representative (newest) hit, later rows only
-        // bump match_count.
+        // bump match_count. Lock is already released above before decoding.
         let mut order: Vec<String> = Vec::new();
         let mut hits: std::collections::HashMap<String, ContentHit> =
             std::collections::HashMap::new();
-        for row in rows.flatten() {
-            let (session_id, seq, json) = row;
+        for (session_id, seq, json) in raw_rows {
             let Ok(event) = serde_json::from_str::<Event>(&json) else {
                 continue;
             };
@@ -641,22 +732,21 @@ impl EventStore {
     /// respawn loop. Latest event wins (a re-rate-limit supersedes the
     /// prior reset time). See #1722.
     pub fn latest_rate_limit_event(&self, session_id: &str) -> Option<(RateLimitInfo, i64)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let row: Option<(String, i64)> = {
+            let conn = self.lock_read();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_json, created_at FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant = 'RateLimit'
+                     ORDER BY seq DESC LIMIT 1",
+                )
+                .ok()?;
+            stmt.query_row(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .ok()
+                .flatten()
         };
-        let row: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT event_json, created_at FROM acp_events
-                 WHERE session_id = ?1
-                   AND discriminant = 'RateLimit'
-                 ORDER BY seq DESC LIMIT 1",
-                params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
         let (json, created_at) = row?;
         let event: Event = serde_json::from_str(&json).ok()?;
         if let Event::RateLimit { info } = event {
@@ -678,13 +768,11 @@ impl EventStore {
         &self,
         session_id: &str,
     ) -> Option<(DateTime<Utc>, Option<String>)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let json: Option<String> =
+        let json: Option<String> = {
+            let conn = self.lock_read();
             events::latest_by_discriminant(&conn, &self.schema, session_id, "WakeupScheduled")
-                .map(|(_, json)| json);
+                .map(|(_, json)| json)
+        };
         // No log for the "no row" branch. The web UI polls /api/sessions
         // every ~2-3s and fans this query out per structured view session; every
         // idle session would land here on every poll. The past-due branch
@@ -741,68 +829,73 @@ impl EventStore {
     /// A `Stopped` with no post-arm tool work is the arming turn ending while
     /// the monitor is still pending, so it leaves the badge up. See #2325.
     pub fn latest_active_monitor(&self, session_id: &str) -> Option<Option<String>> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        // Latest MonitorArmed and its seq.
-        let (armed_seq, json) =
-            events::latest_by_discriminant(&conn, &self.schema, session_id, "MonitorArmed")?;
-        let armed_seq = armed_seq as i64;
-        // The user taking over clears the badge immediately. No log on the
-        // common "no monitor" branch above (this query fans out per
-        // structured session on every ~2-3s sessions poll).
-        let user_took_over: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM acp_events
-                 WHERE session_id = ?1
-                   AND seq > ?2
-                   AND discriminant = 'UserPromptSent'
-                 LIMIT 1",
-                params![session_id, armed_seq],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        if user_took_over.is_some() {
-            return None;
-        }
-        // Otherwise the badge clears once the monitor fired (a tool call
-        // started after the arm) AND that turn has since ended (a Stopped
-        // past that tool start). Without the post-work gate, the arming
-        // turn's own Stopped while the monitor is still pending would clear
-        // it prematurely.
-        let first_work_seq: Option<i64> = conn
-            .query_row(
-                "SELECT MIN(seq) FROM acp_events
-                 WHERE session_id = ?1
-                   AND seq > ?2
-                   AND discriminant = 'ToolCallStarted'",
-                params![session_id, armed_seq],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        if let Some(work_seq) = first_work_seq {
-            let turn_ended: Option<i64> = conn
-                .query_row(
+        let json: String = self.with_read_snapshot(|conn| {
+            // Latest MonitorArmed and its seq.
+            let (armed_seq, json) =
+                events::latest_by_discriminant(conn, &self.schema, session_id, "MonitorArmed")?;
+            let armed_seq = armed_seq as i64;
+            // The user taking over clears the badge immediately. No log on the
+            // common "no monitor" branch above (this query fans out per
+            // structured session on every ~2-3s sessions poll).
+            let user_took_over: Option<i64> = conn
+                .prepare_cached(
                     "SELECT 1 FROM acp_events
                      WHERE session_id = ?1
                        AND seq > ?2
-                       AND discriminant = 'Stopped'
+                       AND discriminant = 'UserPromptSent'
                      LIMIT 1",
-                    params![session_id, work_seq],
-                    |row| row.get(0),
                 )
-                .optional()
                 .ok()
-                .flatten();
-            if turn_ended.is_some() {
+                .and_then(|mut s| {
+                    s.query_row(params![session_id, armed_seq], |row| row.get(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                });
+            if user_took_over.is_some() {
                 return None;
             }
-        }
+            // Otherwise the badge clears once the monitor fired (a tool call
+            // started after the arm) AND that turn has since ended (a Stopped
+            // past that tool start). Without the post-work gate, the arming
+            // turn's own Stopped while the monitor is still pending would clear
+            // it prematurely.
+            let first_work_seq: Option<i64> = conn
+                .prepare_cached(
+                    "SELECT MIN(seq) FROM acp_events
+                     WHERE session_id = ?1
+                       AND seq > ?2
+                       AND discriminant = 'ToolCallStarted'",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_row(params![session_id, armed_seq], |row| row.get(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                });
+            if let Some(work_seq) = first_work_seq {
+                let turn_ended: Option<i64> = conn
+                    .prepare_cached(
+                        "SELECT 1 FROM acp_events
+                         WHERE session_id = ?1
+                           AND seq > ?2
+                           AND discriminant = 'Stopped'
+                         LIMIT 1",
+                    )
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_row(params![session_id, work_seq], |row| row.get(0))
+                            .optional()
+                            .ok()
+                            .flatten()
+                    });
+                if turn_ended.is_some() {
+                    return None;
+                }
+            }
+            Some(json)
+        })?;
         match serde_json::from_str::<Event>(&json) {
             Ok(Event::MonitorArmed { description }) => Some(description),
             Ok(_) => None,
@@ -841,60 +934,65 @@ impl EventStore {
         session_id: &str,
         prompt_seq: u64,
     ) -> Option<(DateTime<Utc>, Option<String>)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
         let prompt_seq_i64 = prompt_seq as i64;
-        // Fetch the prompt's own created_at (ms since epoch).
-        let prompt_created_ms: i64 = match conn
-            .query_row(
-                "SELECT created_at FROM acp_events
-                 WHERE session_id = ?1 AND seq = ?2",
-                params![session_id, prompt_seq_i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-        {
-            Some(v) => v,
-            None => {
-                trace!(
-                    target: "acp.event_store",
-                    session = %session_id,
-                    seq = prompt_seq,
-                    "fired_wakeup_for_prompt: prompt row missing"
-                );
-                return None;
-            }
-        };
-        // Latest WakeupScheduled with seq < prompt_seq.
-        let row: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT seq, event_json FROM acp_events
-                 WHERE session_id = ?1
-                   AND seq < ?2
-                   AND discriminant = 'WakeupScheduled'
-                 ORDER BY seq DESC LIMIT 1",
-                params![session_id, prompt_seq_i64],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let (wake_seq, wake_json) = match row {
-            Some(t) => t,
-            None => {
-                trace!(
-                    target: "acp.event_store",
-                    session = %session_id,
-                    prompt_seq,
-                    "fired_wakeup_for_prompt: no prior WakeupScheduled"
-                );
-                return None;
-            }
-        };
+        let fetched: Option<(i64, i64, String)> = self.with_read_snapshot(|conn| {
+            // Fetch the prompt's own created_at (ms since epoch).
+            let prompt_created_ms: i64 = match conn
+                .prepare_cached(
+                    "SELECT created_at FROM acp_events
+                     WHERE session_id = ?1 AND seq = ?2",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_row(params![session_id, prompt_seq_i64], |row| row.get(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                }) {
+                Some(v) => v,
+                None => {
+                    trace!(
+                        target: "acp.event_store",
+                        session = %session_id,
+                        seq = prompt_seq,
+                        "fired_wakeup_for_prompt: prompt row missing"
+                    );
+                    return None;
+                }
+            };
+            // Latest WakeupScheduled with seq < prompt_seq.
+            let row: Option<(i64, String)> = conn
+                .prepare_cached(
+                    "SELECT seq, event_json FROM acp_events
+                     WHERE session_id = ?1
+                       AND seq < ?2
+                       AND discriminant = 'WakeupScheduled'
+                     ORDER BY seq DESC LIMIT 1",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_row(params![session_id, prompt_seq_i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            let (wake_seq, wake_json) = match row {
+                Some(t) => t,
+                None => {
+                    trace!(
+                        target: "acp.event_store",
+                        session = %session_id,
+                        prompt_seq,
+                        "fired_wakeup_for_prompt: no prior WakeupScheduled"
+                    );
+                    return None;
+                }
+            };
+            Some((prompt_created_ms, wake_seq, wake_json))
+        });
+        let (prompt_created_ms, wake_seq, wake_json) = fetched?;
         let event: Event = match serde_json::from_str(&wake_json) {
             Ok(e) => e,
             Err(e) => {
@@ -927,18 +1025,24 @@ impl EventStore {
         // Dedup: another prompt with seq between (wake_seq, prompt_seq)
         // and created_at >= at means *that* prompt already claimed the
         // wake-fire (we'd have fired a push for it then).
-        let claimed: i64 = conn
-            .query_row(
+        let claimed: i64 = {
+            let conn = self.lock_read();
+            conn.prepare_cached(
                 "SELECT COUNT(*) FROM acp_events
                  WHERE session_id = ?1
                    AND seq > ?2
                    AND seq < ?3
                    AND discriminant = 'UserPromptSent'
                    AND created_at >= ?4",
-                params![session_id, wake_seq, prompt_seq_i64, at_ms],
-                |row| row.get(0),
             )
-            .unwrap_or(0);
+            .and_then(|mut s| {
+                s.query_row(
+                    params![session_id, wake_seq, prompt_seq_i64, at_ms],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap_or(0)
+        };
         if claimed > 0 {
             debug!(
                 target: "acp.event_store",
@@ -965,10 +1069,7 @@ impl EventStore {
     /// Used at startup to re-seed the in-memory `next_seqs` counter so
     /// fresh publishes don't collide with restored history.
     pub fn highest_seq(&self, session_id: &str) -> u64 {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_read();
         let max = events::highest_seq(&conn, &self.schema, session_id);
         trace!(
             target: "acp.event_store",
@@ -985,10 +1086,7 @@ impl EventStore {
     /// to compute whether a client's `since` cursor falls below the
     /// pruned floor so the response can signal `lost = true`.
     pub fn lowest_seq(&self, session_id: &str) -> Option<u64> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_read();
         let min = events::lowest_seq(&conn, &self.schema, session_id);
         trace!(
             target: "acp.event_store",
@@ -1003,10 +1101,7 @@ impl EventStore {
     /// its highest seq. Used at startup to pre-seed `next_seqs` in one
     /// query rather than racing per-session lookups.
     pub fn all_session_seqs(&self) -> Vec<(String, u64)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_read();
         let collected = events::all_topic_seqs(&conn, &self.schema);
         debug!(
             target: "acp.event_store",
@@ -1034,35 +1129,36 @@ impl EventStore {
     /// the park from the resume logic. Status seeding wants the opposite and
     /// uses `latest_seed_status_event` instead. See #2625.
     pub fn latest_status_event(&self, session_id: &str) -> Option<Event> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let json: Option<String> = conn
-            .query_row(
+        let json: Option<String> = {
+            let conn = self.lock_read();
+            conn.prepare_cached(
                 "SELECT event_json FROM acp_events
                  WHERE session_id = ?1
-                   AND (json_extract(event_json, '$.UserPromptSent') IS NOT NULL
-                     OR json_extract(event_json, '$.ApprovalRequested') IS NOT NULL
-                     OR json_extract(event_json, '$.ApprovalResolved') IS NOT NULL
-                     OR json_extract(event_json, '$.ElicitationRequested') IS NOT NULL
-                     OR json_extract(event_json, '$.ElicitationResolved') IS NOT NULL
-                     OR json_extract(event_json, '$.Stopped') IS NOT NULL
-                     OR json_extract(event_json, '$.RateLimitAutoResumed') IS NOT NULL
-                     OR json_extract(event_json, '$.AgentStartupError') IS NOT NULL)
+                   AND discriminant IN (
+                     'UserPromptSent',
+                     'ApprovalRequested',
+                     'ApprovalResolved',
+                     'ElicitationRequested',
+                     'ElicitationResolved',
+                     'Stopped',
+                     'RateLimitAutoResumed',
+                     'AgentStartupError'
+                   )
                  ORDER BY seq DESC
                  LIMIT 1",
-                params![session_id],
-                |row| row.get::<_, String>(0),
             )
-            .optional()
+            .and_then(|mut stmt| {
+                stmt.query_row(params![session_id], |row| row.get::<_, String>(0))
+                    .optional()
+            })
             .unwrap_or_else(|e| {
                 warn!(
                     target: "acp.event_store",
                     "latest_status_event query for {session_id}: {e}"
                 );
                 None
-            });
+            })
+        };
         json.and_then(|s| serde_json::from_str(&s).ok())
     }
 
@@ -1084,41 +1180,39 @@ impl EventStore {
     /// the earlier `Stopped`. This query must stay in sync with the
     /// `Set(Running)` / `Set(Waiting)` arms of `derive_acp_status`. See #2625.
     pub fn latest_seed_status_event(&self, session_id: &str) -> Option<Event> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let json: Option<String> = conn
-            .query_row(
+        let json: Option<String> = {
+            let conn = self.lock_read();
+            conn.prepare_cached(
                 "SELECT event_json FROM acp_events
                  WHERE session_id = ?1
-                   AND (json_extract(event_json, '$.UserPromptSent') IS NOT NULL
-                     OR json_extract(event_json, '$.ApprovalRequested') IS NOT NULL
-                     OR json_extract(event_json, '$.ApprovalResolved') IS NOT NULL
-                     OR json_extract(event_json, '$.ElicitationRequested') IS NOT NULL
-                     OR json_extract(event_json, '$.ElicitationResolved') IS NOT NULL
-                     OR json_extract(event_json, '$.Stopped') IS NOT NULL
-                     OR json_extract(event_json, '$.RateLimitAutoResumed') IS NOT NULL
-                     OR json_extract(event_json, '$.AgentStartupError') IS NOT NULL
-                     OR json_extract(event_json, '$.AgentMessageChunk') IS NOT NULL
-                     OR json_extract(event_json, '$.ToolCallStarted') IS NOT NULL
-                     -- ThinkingStarted is a unit enum variant, serialized as
-                     -- the bare JSON string \"ThinkingStarted\" rather than an
-                     -- object, so it needs an equality match, not json_extract.
-                     OR event_json = '\"ThinkingStarted\"')
+                   AND discriminant IN (
+                     'UserPromptSent',
+                     'ApprovalRequested',
+                     'ApprovalResolved',
+                     'ElicitationRequested',
+                     'ElicitationResolved',
+                     'Stopped',
+                     'RateLimitAutoResumed',
+                     'AgentStartupError',
+                     'AgentMessageChunk',
+                     'ToolCallStarted',
+                     'ThinkingStarted'
+                   )
                  ORDER BY seq DESC
                  LIMIT 1",
-                params![session_id],
-                |row| row.get::<_, String>(0),
             )
-            .optional()
+            .and_then(|mut stmt| {
+                stmt.query_row(params![session_id], |row| row.get::<_, String>(0))
+                    .optional()
+            })
             .unwrap_or_else(|e| {
                 warn!(
                     target: "acp.event_store",
                     "latest_seed_status_event query for {session_id}: {e}"
                 );
                 None
-            });
+            })
+        };
         json.and_then(|s| serde_json::from_str(&s).ok())
     }
 
@@ -1130,28 +1224,27 @@ impl EventStore {
     /// one was pruned on a very long session), which the caller treats as
     /// "nothing to rename from".
     pub fn first_user_prompt(&self, session_id: &str) -> Option<String> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let json: Option<String> = conn
-            .query_row(
+        let json: Option<String> = {
+            let conn = self.lock_read();
+            conn.prepare_cached(
                 "SELECT event_json FROM acp_events
                  WHERE session_id = ?1
-                   AND json_extract(event_json, '$.UserPromptSent') IS NOT NULL
+                   AND discriminant = 'UserPromptSent'
                  ORDER BY seq ASC
                  LIMIT 1",
-                params![session_id],
-                |row| row.get::<_, String>(0),
             )
-            .optional()
+            .and_then(|mut stmt| {
+                stmt.query_row(params![session_id], |row| row.get::<_, String>(0))
+                    .optional()
+            })
             .unwrap_or_else(|e| {
                 warn!(
                     target: "acp.event_store",
                     "first_user_prompt query for {session_id}: {e}"
                 );
                 None
-            });
+            })
+        };
         match json.and_then(|s| serde_json::from_str::<Event>(&s).ok()) {
             Some(Event::UserPromptSent { text, .. }) => Some(text),
             _ => None,
@@ -1172,53 +1265,55 @@ impl EventStore {
         &self,
         session_id: &str,
     ) -> Option<(String, Vec<crate::acp::state::PromptAttachmentRef>)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let prompt: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT seq, event_json FROM acp_events
-                 WHERE session_id = ?1
-                   AND json_extract(event_json, '$.UserPromptSent') IS NOT NULL
-                 ORDER BY seq DESC
-                 LIMIT 1",
-                params![session_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", "rate_limited_turn_prompt prompt query {session_id}: {e}");
-                None
-            });
-        let (prompt_seq, prompt_json) = prompt?;
-        let (text, attachments) = match serde_json::from_str::<Event>(&prompt_json).ok()? {
+        let (prompt_json, terminator_json): (String, String) = self.with_read_snapshot(|conn| {
+            let prompt: Option<(i64, String)> = conn
+                .prepare_cached(
+                    "SELECT seq, event_json FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant = 'UserPromptSent'
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+                })
+                .unwrap_or_else(|e| {
+                    warn!(target: "acp.event_store", "rate_limited_turn_prompt prompt query {session_id}: {e}");
+                    None
+                });
+            let (prompt_seq, prompt_json) = prompt?;
+            let terminator: Option<String> = conn
+                .prepare_cached(
+                    "SELECT event_json FROM acp_events
+                     WHERE session_id = ?1
+                       AND seq > ?2
+                       AND discriminant IN ('Stopped', 'AgentStartupError')
+                     ORDER BY seq ASC
+                     LIMIT 1",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id, prompt_seq], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+                })
+                .unwrap_or_else(|e| {
+                    warn!(target: "acp.event_store", "rate_limited_turn_prompt terminator query {session_id}: {e}");
+                    None
+                });
+            Some((prompt_json, terminator?))
+        })?;
+        match serde_json::from_str::<Event>(&terminator_json).ok()? {
+            Event::Stopped { reason } if reason == "rate_limited" => {}
+            _ => return None,
+        }
+        match serde_json::from_str::<Event>(&prompt_json).ok()? {
             Event::UserPromptSent {
                 text, attachments, ..
-            } => (text, attachments),
-            _ => return None,
-        };
-        let terminator: Option<String> = conn
-            .query_row(
-                "SELECT event_json FROM acp_events
-                 WHERE session_id = ?1
-                   AND seq > ?2
-                   AND (json_extract(event_json, '$.Stopped') IS NOT NULL
-                     OR json_extract(event_json, '$.AgentStartupError') IS NOT NULL)
-                 ORDER BY seq ASC
-                 LIMIT 1",
-                params![session_id, prompt_seq],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", "rate_limited_turn_prompt terminator query {session_id}: {e}");
-                None
-            });
-        match terminator.and_then(|s| serde_json::from_str::<Event>(&s).ok()) {
-            Some(Event::Stopped { reason }) if reason == "rate_limited" => {
-                Some((text, attachments))
-            }
+            } => Some((text, attachments)),
             _ => None,
         }
     }
@@ -1238,55 +1333,115 @@ impl EventStore {
         session_id: &str,
         max_agent_bytes: usize,
     ) -> Option<(String, String)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let mut stmt = match conn.prepare(
-            "SELECT event_json FROM acp_events
-             WHERE session_id = ?1
-             ORDER BY seq ASC",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(target: "acp.event_store", "first_turn_context prepare for {session_id}: {e}");
-                return None;
+        let (prompt_json, chunk_jsons): (String, Vec<String>) = self.with_read_snapshot(|conn| {
+            let prompt: Option<(i64, String)> = conn
+                .prepare_cached(
+                    "SELECT seq, event_json FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant = 'UserPromptSent'
+                     ORDER BY seq ASC
+                     LIMIT 1",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+                })
+                .unwrap_or_else(|e| {
+                    warn!(target: "acp.event_store", "first_turn_context prompt query for {session_id}: {e}");
+                    None
+                });
+            let (prompt_seq, prompt_json) = prompt?;
+            if max_agent_bytes == 0 {
+                return Some((prompt_json, Vec::new()));
             }
-        };
-        let rows = match stmt.query_map(params![session_id], |row| row.get::<_, String>(0)) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(target: "acp.event_store", "first_turn_context query for {session_id}: {e}");
-                return None;
-            }
-        };
-
-        let mut first_prompt: Option<String> = None;
-        let mut agent = String::new();
-        for json in rows.flatten() {
-            let Ok(event) = serde_json::from_str::<Event>(&json) else {
-                continue;
-            };
-            match event {
-                Event::UserPromptSent { text, .. } if first_prompt.is_none() => {
-                    first_prompt = Some(text);
-                }
-                Event::AgentMessageChunk { text } if first_prompt.is_some() => {
-                    if agent.len() < max_agent_bytes {
-                        agent.push_str(&text);
+            // The first turn ends at the first `Stopped` after the prompt,
+            // whatever the reason. Breaking only on `prompt_complete` would
+            // let a later turn's prose leak in after an interrupted first
+            // turn (user_stopped, rate_limited, agent_unresponsive, ...),
+            // which the manual "Auto-name now" path would then title from.
+            let stop_seq: Option<i64> = conn
+                .prepare_cached(
+                    "SELECT MIN(seq) FROM acp_events
+                     WHERE session_id = ?1
+                       AND seq > ?2
+                       AND discriminant = 'Stopped'",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id, prompt_seq], |row| {
+                        row.get::<_, Option<i64>>(0)
+                    })
+                    .optional()
+                })
+                .unwrap_or_else(|e| {
+                    warn!(target: "acp.event_store", "first_turn_context stop query for {session_id}: {e}");
+                    None
+                })
+                .flatten();
+            let chunks: Vec<String> = match stop_seq {
+                Some(stop_seq) => match conn.prepare_cached(
+                    "SELECT event_json FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant = 'AgentMessageChunk'
+                       AND seq > ?2
+                       AND seq < ?3
+                     ORDER BY seq ASC",
+                ) {
+                    Ok(mut stmt) => match stmt
+                        .query_map(params![session_id, prompt_seq, stop_seq], |row| {
+                            row.get::<_, String>(0)
+                        }) {
+                        Ok(rows) => rows.flatten().collect(),
+                        Err(e) => {
+                            warn!(target: "acp.event_store", "first_turn_context chunks query for {session_id}: {e}");
+                            Vec::new()
+                        }
+                    },
+                    Err(e) => {
+                        warn!(target: "acp.event_store", "first_turn_context chunks prepare for {session_id}: {e}");
+                        Vec::new()
                     }
-                }
-                // The first turn ends at the first `Stopped` after the prompt,
-                // whatever the reason. Breaking only on `prompt_complete` would
-                // let a later turn's prose leak in after an interrupted first
-                // turn (user_stopped, rate_limited, agent_unresponsive, ...),
-                // which the manual "Auto-name now" path would then title from.
-                Event::Stopped { .. } if first_prompt.is_some() => break,
-                _ => {}
+                },
+                None => match conn.prepare_cached(
+                    "SELECT event_json FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant = 'AgentMessageChunk'
+                       AND seq > ?2
+                     ORDER BY seq ASC",
+                ) {
+                    Ok(mut stmt) => match stmt
+                        .query_map(params![session_id, prompt_seq], |row| {
+                            row.get::<_, String>(0)
+                        }) {
+                        Ok(rows) => rows.flatten().collect(),
+                        Err(e) => {
+                            warn!(target: "acp.event_store", "first_turn_context chunks query for {session_id}: {e}");
+                            Vec::new()
+                        }
+                    },
+                    Err(e) => {
+                        warn!(target: "acp.event_store", "first_turn_context chunks prepare for {session_id}: {e}");
+                        Vec::new()
+                    }
+                },
+            };
+            Some((prompt_json, chunks))
+        })?;
+
+        let first_prompt = match serde_json::from_str::<Event>(&prompt_json).ok()? {
+            Event::UserPromptSent { text, .. } => text,
+            _ => return None,
+        };
+        let mut agent = String::new();
+        for json in chunk_jsons {
+            if agent.len() >= max_agent_bytes {
+                break;
+            }
+            if let Ok(Event::AgentMessageChunk { text }) = serde_json::from_str::<Event>(&json) {
+                agent.push_str(&text);
             }
         }
-
-        let first_prompt = first_prompt?;
         // The last chunk may overshoot the budget; trim back to a char boundary.
         if agent.len() > max_agent_bytes {
             let mut end = max_agent_bytes;
@@ -1305,20 +1460,18 @@ impl EventStore {
     /// synthetic `ApprovalResolved { decision: Cancelled }` and the UI
     /// clears the now-404 card. See #1099.
     pub fn unresolved_approval_nonces(&self, session_id: &str) -> Vec<Nonce> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let mut stmt = match conn.prepare(
+        let conn = self.lock_read();
+        let mut stmt = match conn.prepare_cached(
             "SELECT json_extract(event_json, '$.ApprovalRequested.approval.nonce') AS nonce
              FROM acp_events
              WHERE session_id = ?1
-               AND json_extract(event_json, '$.ApprovalRequested') IS NOT NULL
+               AND discriminant = 'ApprovalRequested'
                AND json_extract(event_json, '$.ApprovalRequested.approval.nonce') NOT IN (
                    SELECT json_extract(event_json, '$.ApprovalResolved.nonce')
                    FROM acp_events
                    WHERE session_id = ?1
-                     AND json_extract(event_json, '$.ApprovalResolved') IS NOT NULL
+                     AND discriminant = 'ApprovalResolved'
+                     AND json_extract(event_json, '$.ApprovalResolved.nonce') IS NOT NULL
                )",
         ) {
             Ok(s) => s,
@@ -1346,20 +1499,18 @@ impl EventStore {
     /// question cards whose responder oneshot died with the previous
     /// daemon, so they don't reappear as dead 404 cards on replay.
     pub fn unresolved_elicitation_nonces(&self, session_id: &str) -> Vec<Nonce> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let mut stmt = match conn.prepare(
+        let conn = self.lock_read();
+        let mut stmt = match conn.prepare_cached(
             "SELECT json_extract(event_json, '$.ElicitationRequested.elicitation.nonce') AS nonce
              FROM acp_events
              WHERE session_id = ?1
-               AND json_extract(event_json, '$.ElicitationRequested') IS NOT NULL
+               AND discriminant = 'ElicitationRequested'
                AND json_extract(event_json, '$.ElicitationRequested.elicitation.nonce') NOT IN (
                    SELECT json_extract(event_json, '$.ElicitationResolved.nonce')
                    FROM acp_events
                    WHERE session_id = ?1
-                     AND json_extract(event_json, '$.ElicitationResolved') IS NOT NULL
+                     AND discriminant = 'ElicitationResolved'
+                     AND json_extract(event_json, '$.ElicitationResolved.nonce') IS NOT NULL
                )",
         ) {
             Ok(s) => s,
@@ -1386,106 +1537,105 @@ impl EventStore {
     /// daemon startup to decide whether to synthesize a `Stopped` event
     /// for a session that was mid-turn when the previous `aoe serve`
     /// died, and on reattach to arm the resume-idle watchdog.
-    ///
-    /// `Stopped` and `AgentStartupError` are serialized externally-tagged
-    /// (`{"Stopped":{"reason":"..."}}`) so we match on the variant key
-    /// via `json_extract($.Stopped)`.
     pub fn has_in_flight_turn(&self, session_id: &str) -> bool {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let prompt_seq: Option<i64> = match conn
-            .query_row(
-                "SELECT MAX(seq) FROM acp_events
-                 WHERE session_id = ?1
-                   AND json_extract(event_json, '$.UserPromptSent') IS NOT NULL",
-                params![session_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()
-        {
-            Ok(Some(v)) => v,
-            Ok(None) => None,
-            Err(e) => {
-                warn!(target: "acp.event_store", "has_in_flight_turn prompt query {session_id}: {e}");
+        self.with_read_snapshot(|conn| {
+            let prompt_seq: Option<i64> = match conn
+                .prepare_cached(
+                    "SELECT MAX(seq) FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant = 'UserPromptSent'",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id], |row| row.get::<_, Option<i64>>(0))
+                        .optional()
+                }) {
+                Ok(Some(v)) => v,
+                Ok(None) => None,
+                Err(e) => {
+                    warn!(target: "acp.event_store", "has_in_flight_turn prompt query {session_id}: {e}");
+                    return false;
+                }
+            };
+            let Some(prompt_seq) = prompt_seq else {
                 return false;
+            };
+            let terminator: Option<i64> = match conn
+                .prepare_cached(
+                    "SELECT MIN(seq) FROM acp_events
+                     WHERE session_id = ?1
+                       AND seq > ?2
+                       AND discriminant IN ('Stopped', 'AgentStartupError')",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id, prompt_seq], |row| {
+                        row.get::<_, Option<i64>>(0)
+                    })
+                    .optional()
+                }) {
+                Ok(Some(v)) => v,
+                Ok(None) => None,
+                Err(e) => {
+                    warn!(target: "acp.event_store", "has_in_flight_turn terminator query {session_id}: {e}");
+                    return false;
+                }
+            };
+            if terminator.is_none() {
+                return true;
             }
-        };
-        let Some(prompt_seq) = prompt_seq else {
-            return false;
-        };
-        let terminator: Option<i64> = match conn
-            .query_row(
-                "SELECT MIN(seq) FROM acp_events
-                 WHERE session_id = ?1
-                   AND seq > ?2
-                   AND (json_extract(event_json, '$.Stopped') IS NOT NULL
-                     OR json_extract(event_json, '$.AgentStartupError') IS NOT NULL)",
-                params![session_id, prompt_seq],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()
-        {
-            Ok(Some(v)) => v,
-            Ok(None) => None,
-            Err(e) => {
-                warn!(target: "acp.event_store", "has_in_flight_turn terminator query {session_id}: {e}");
-                return false;
-            }
-        };
-        if terminator.is_none() {
-            return true;
-        }
-        // An async background agent (claude `Agent` tool with `isAsync`) runs
-        // off-protocol and outlives the turn's terminal Stopped: its work is
-        // reported only via BackgroundAgent{Launched,Progress,Completed}
-        // events. Treat the session as in-flight while any launched or
-        // progressing agent has no matching Completed, so a build-stale
-        // respawn does not interrupt it mid-work and drop its transcript.
-        // Bounded two ways so a lost tailer cannot pin the probe forever:
-        // every live tailer emits a terminal BackgroundAgentCompleted
-        // (including stalled / error), AND an agent whose latest progress is
-        // older than BACKGROUND_AGENT_STALE_AFTER_MS stops counting (its
-        // tailer died, e.g. a daemon crash, so no Completed will ever come).
-        // See #2573.
-        let stale_cutoff = chrono::Utc::now().timestamp_millis() - BACKGROUND_AGENT_STALE_AFTER_MS;
-        let bg_in_flight: i64 = match conn
-            .query_row(
-                "SELECT COUNT(*) FROM (
-                     SELECT aid, MAX(created_at) AS last_at FROM (
-                         SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') AS aid,
-                                created_at
+            // An async background agent (claude `Agent` tool with `isAsync`) runs
+            // off-protocol and outlives the turn's terminal Stopped: its work is
+            // reported only via BackgroundAgent{Launched,Progress,Completed}
+            // events. Treat the session as in-flight while any launched or
+            // progressing agent has no matching Completed, so a build-stale
+            // respawn does not interrupt it mid-work and drop its transcript.
+            // Bounded two ways so a lost tailer cannot pin the probe forever:
+            // every live tailer emits a terminal BackgroundAgentCompleted
+            // (including stalled / error), AND an agent whose latest progress is
+            // older than BACKGROUND_AGENT_STALE_AFTER_MS stops counting (its
+            // tailer died, e.g. a daemon crash, so no Completed will ever come).
+            // See #2573.
+            let stale_cutoff =
+                chrono::Utc::now().timestamp_millis() - BACKGROUND_AGENT_STALE_AFTER_MS;
+            let bg_in_flight: i64 = match conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM (
+                         SELECT aid, MAX(created_at) AS last_at FROM (
+                             SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') AS aid,
+                                    created_at
+                               FROM acp_events WHERE session_id = ?1
+                                 AND discriminant = 'BackgroundAgentLaunched'
+                             UNION ALL
+                             SELECT json_extract(event_json, '$.BackgroundAgentProgress.agent_id'),
+                                    created_at
+                               FROM acp_events WHERE session_id = ?1
+                                 AND discriminant = 'BackgroundAgentProgress'
+                         )
+                         WHERE aid IS NOT NULL
+                         GROUP BY aid
+                     ) started
+                     WHERE started.last_at >= ?2
+                       AND started.aid NOT IN (
+                         SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
                            FROM acp_events WHERE session_id = ?1
-                             AND json_extract(event_json, '$.BackgroundAgentLaunched') IS NOT NULL
-                         UNION ALL
-                         SELECT json_extract(event_json, '$.BackgroundAgentProgress.agent_id'),
-                                created_at
-                           FROM acp_events WHERE session_id = ?1
-                             AND json_extract(event_json, '$.BackgroundAgentProgress') IS NOT NULL
-                     )
-                     WHERE aid IS NOT NULL
-                     GROUP BY aid
-                 ) started
-                 WHERE started.last_at >= ?2
-                   AND started.aid NOT IN (
-                     SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
-                       FROM acp_events WHERE session_id = ?1
-                         AND json_extract(event_json, '$.BackgroundAgentCompleted') IS NOT NULL
-                   )",
-                params![session_id, stale_cutoff],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-        {
-            Ok(Some(v)) => v,
-            Ok(None) => 0,
-            Err(e) => {
-                warn!(target: "acp.event_store", "has_in_flight_turn bg-agent query {session_id}: {e}");
-                0
-            }
-        };
-        bg_in_flight > 0
+                             AND discriminant = 'BackgroundAgentCompleted'
+                             AND json_extract(event_json, '$.BackgroundAgentCompleted.agent_id') IS NOT NULL
+                       )",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id, stale_cutoff], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .optional()
+                }) {
+                Ok(Some(v)) => v,
+                Ok(None) => 0,
+                Err(e) => {
+                    warn!(target: "acp.event_store", "has_in_flight_turn bg-agent query {session_id}: {e}");
+                    0
+                }
+            };
+            bg_in_flight > 0
+        })
     }
 
     /// Read the inputs the terminal-repair pass decides on. `None` when the
@@ -1503,55 +1653,52 @@ impl EventStore {
     /// `LifecycleSignal::TerminalUsage` classifier applies, instead of
     /// re-deriving it in SQL where the two could drift. See #3190.
     pub fn terminal_repair_probe(&self, session_id: &str) -> Option<TerminalRepairProbe> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let latest_seq: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(seq) FROM acp_events WHERE session_id = ?1",
-                params![session_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", "terminal_repair_probe latest seq for {session_id}: {e}");
-                None
-            })
-            .flatten();
-        let latest_seq = latest_seq?;
-        let clauses = NON_SUBSTANTIVE_EVENT_DISCRIMINANTS
-            .iter()
-            .map(|_| "AND event_json NOT LIKE ?")
-            .collect::<Vec<_>>()
-            .join("\n                   ");
-        let sql = format!(
-            "SELECT event_json, created_at FROM acp_events
-                 WHERE session_id = ?
-                   {clauses}
-                 ORDER BY seq DESC
-                 LIMIT 1"
-        );
-        let mut bind: Vec<String> = vec![session_id.to_string()];
-        bind.extend(
-            NON_SUBSTANTIVE_EVENT_DISCRIMINANTS
-                .iter()
-                .map(|name| format!("{{\"{name}\":%")),
-        );
-        let row = conn
-            .query_row(&sql, rusqlite::params_from_iter(bind), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .optional()
-            .unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", "terminal_repair_probe substantive event for {session_id}: {e}");
-                None
+        let (latest_seq, json, substantive_at_ms): (i64, String, i64) =
+            self.with_read_snapshot(|conn| {
+                let latest_seq: Option<i64> = conn
+                    .prepare_cached("SELECT MAX(seq) FROM acp_events WHERE session_id = ?1")
+                    .and_then(|mut stmt| {
+                        stmt.query_row(params![session_id], |row| row.get::<_, Option<i64>>(0))
+                            .optional()
+                    })
+                    .unwrap_or_else(|e| {
+                        warn!(target: "acp.event_store", "terminal_repair_probe latest seq for {session_id}: {e}");
+                        None
+                    })
+                    .flatten();
+                let latest_seq = latest_seq?;
+                let placeholders = std::iter::repeat_n("?", NON_SUBSTANTIVE_EVENT_DISCRIMINANTS.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT event_json, created_at FROM acp_events
+                     WHERE session_id = ?
+                       AND (discriminant IS NULL OR discriminant NOT IN ({placeholders}))
+                     ORDER BY seq DESC
+                     LIMIT 1"
+                );
+                let mut bind: Vec<&str> = Vec::with_capacity(1 + NON_SUBSTANTIVE_EVENT_DISCRIMINANTS.len());
+                bind.push(session_id);
+                bind.extend_from_slice(NON_SUBSTANTIVE_EVENT_DISCRIMINANTS);
+                let row = conn
+                    .prepare_cached(&sql)
+                    .and_then(|mut stmt| {
+                        stmt.query_row(rusqlite::params_from_iter(bind), |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })
+                        .optional()
+                    })
+                    .unwrap_or_else(|e| {
+                        warn!(target: "acp.event_store", "terminal_repair_probe substantive event for {session_id}: {e}");
+                        None
+                    })?;
+                Some((latest_seq, row.0, row.1))
             })?;
-        let substantive: Event = serde_json::from_str(&row.0).ok()?;
+        let substantive: Event = serde_json::from_str(&json).ok()?;
         Some(TerminalRepairProbe {
             latest_seq: latest_seq as u64,
             substantive,
-            substantive_at_ms: row.1,
+            substantive_at_ms,
         })
     }
 
@@ -1566,56 +1713,55 @@ impl EventStore {
     /// arrive as `ToolCallCompleted { is_error: true }`, so completion needs
     /// only that one variant. See #3190.
     pub fn has_open_tool_call_in_epoch(&self, session_id: &str) -> bool {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let epoch_start: i64 = conn
-            .query_row(
-                "SELECT MAX(seq) FROM acp_events
-                 WHERE session_id = ?1
-                   AND (json_extract(event_json, '$.Stopped') IS NOT NULL
-                     OR json_extract(event_json, '$.AgentStartupError') IS NOT NULL)",
-                params![session_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", "has_open_tool_call_in_epoch epoch query for {session_id}: {e}");
-                None
-            })
-            .flatten()
-            .unwrap_or(0);
-        let open: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM acp_events
-                 WHERE session_id = ?1
-                   AND seq > ?2
-                   AND json_extract(event_json, '$.ToolCallStarted') IS NOT NULL
-                   AND json_extract(event_json, '$.ToolCallStarted.tool_call.id') NOT IN (
-                       SELECT json_extract(event_json, '$.ToolCallCompleted.tool_call_id')
-                         FROM acp_events
-                        WHERE session_id = ?1
-                          AND seq > ?2
-                          AND json_extract(event_json, '$.ToolCallCompleted') IS NOT NULL
-                          -- `x NOT IN (a, NULL)` is NULL in SQLite, not true,
-                          -- which would drop every open call from the result
-                          -- and silently cost the repair pass its veto. The
-                          -- id is non-optional on the event today, so this
-                          -- keeps the fail-closed bias if that ever changes.
-                          AND json_extract(event_json, '$.ToolCallCompleted.tool_call_id') IS NOT NULL
-                   )
-                 LIMIT 1",
-                params![session_id, epoch_start],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", "has_open_tool_call_in_epoch for {session_id}: {e}");
-                // Fail closed: an unreadable log must not license a repair.
-                Some(1)
-            });
-        open.is_some()
+        self.with_read_snapshot(|conn| {
+            let epoch_start: i64 = conn
+                .prepare_cached(
+                    "SELECT MAX(seq) FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant IN ('Stopped', 'AgentStartupError')",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id], |row| row.get::<_, Option<i64>>(0))
+                        .optional()
+                })
+                .unwrap_or_else(|e| {
+                    warn!(target: "acp.event_store", "has_open_tool_call_in_epoch epoch query for {session_id}: {e}");
+                    None
+                })
+                .flatten()
+                .unwrap_or(0);
+            let open: Option<i64> = conn
+                .prepare_cached(
+                    "SELECT 1 FROM acp_events
+                     WHERE session_id = ?1
+                       AND seq > ?2
+                       AND discriminant = 'ToolCallStarted'
+                       AND json_extract(event_json, '$.ToolCallStarted.tool_call.id') NOT IN (
+                           SELECT json_extract(event_json, '$.ToolCallCompleted.tool_call_id')
+                             FROM acp_events
+                            WHERE session_id = ?1
+                              AND seq > ?2
+                              AND discriminant = 'ToolCallCompleted'
+                              -- `x NOT IN (a, NULL)` is NULL in SQLite, not true,
+                              -- which would drop every open call from the result
+                              -- and silently cost the repair pass its veto. The
+                              -- id is non-optional on the event today, so this
+                              -- keeps the fail-closed bias if that ever changes.
+                              AND json_extract(event_json, '$.ToolCallCompleted.tool_call_id') IS NOT NULL
+                       )
+                     LIMIT 1",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![session_id, epoch_start], |row| row.get::<_, i64>(0))
+                        .optional()
+                })
+                .unwrap_or_else(|e| {
+                    warn!(target: "acp.event_store", "has_open_tool_call_in_epoch for {session_id}: {e}");
+                    // Fail closed: an unreadable log must not license a repair.
+                    Some(1)
+                });
+            open.is_some()
+        })
     }
 
     /// Latest `created_at` (ms since epoch) per session for the given
@@ -1639,10 +1785,7 @@ impl EventStore {
         if session_ids.is_empty() {
             return std::collections::HashMap::new();
         }
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_read();
         events::last_event_at_for_topics(
             &conn,
             &self.schema,
@@ -1664,10 +1807,7 @@ impl EventStore {
     /// rows `load_attachment()` cannot serve.
     pub fn record_attachment(&self, session_id: &str, seq: u64, blob: &AttachmentBlob) -> bool {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_write();
         events::insert_attachment(
             &conn,
             &self.schema,
@@ -1686,10 +1826,7 @@ impl EventStore {
     /// rollback when `UserPromptSent` could not be durably persisted, so
     /// attachment refs and blobs stay in sync.
     pub fn delete_attachments_for_seq(&self, session_id: &str, seq: u64) {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_write();
         events::delete_attachments_for_seq(&conn, &self.schema, session_id, seq);
     }
 
@@ -1701,10 +1838,7 @@ impl EventStore {
         session_id: &str,
         attachment_id: &str,
     ) -> Option<(String, Vec<u8>)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_read();
         events::load_attachment(&conn, &self.schema, session_id, attachment_id)
     }
 
@@ -1719,10 +1853,7 @@ impl EventStore {
         blob: &AttachmentBlob,
     ) -> bool {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_write();
         events::insert_pending_attachment(
             &conn,
             &self.schema,
@@ -1746,12 +1877,11 @@ impl EventStore {
         session_id: &str,
         ref_id: &str,
     ) -> Vec<AttachmentBlob> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let rows = {
+            let conn = self.lock_read();
+            events::load_pending_attachments_for_ref(&conn, &self.schema, session_id, ref_id)
         };
-        events::load_pending_attachments_for_ref(&conn, &self.schema, session_id, ref_id)
-            .into_iter()
+        rows.into_iter()
             .filter_map(|(id, kind, mime_type, name, data)| {
                 Some(AttachmentBlob {
                     id,
@@ -1768,20 +1898,14 @@ impl EventStore {
     /// clear, or after the prompt drains and its bytes are re-recorded under
     /// the real `UserPromptSent` seq.
     pub fn delete_pending_attachments_for_ref(&self, session_id: &str, ref_id: &str) {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_write();
         events::delete_pending_attachments_for_ref(&conn, &self.schema, session_id, ref_id);
     }
 
     /// Total bytes of pending (queued) attachments buffered for a session, for
     /// the per-session enqueue cap.
     pub fn pending_attachment_bytes(&self, session_id: &str) -> u64 {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_read();
         events::pending_attachment_bytes_for_session(&conn, &self.schema, session_id)
     }
 
@@ -1790,10 +1914,7 @@ impl EventStore {
     /// forever. Returns rows deleted.
     pub fn prune_pending_attachments_older_than(&self, max_age: std::time::Duration) -> usize {
         let cutoff_ms = chrono::Utc::now().timestamp_millis() - (max_age.as_millis() as i64).max(0);
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let conn = self.lock_write();
         events::prune_pending_attachments_older_than(&conn, &self.schema, cutoff_ms)
     }
 
@@ -1802,12 +1923,10 @@ impl EventStore {
     /// the prompt handler to reject attachments the agent cannot accept,
     /// mirroring `latest_plan`. Returns `(image, audio, embedded_context)`.
     pub fn latest_prompt_capabilities(&self, session_id: &str) -> Option<(bool, bool, bool)> {
-        let conn = match self.conn.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let (_, json) = {
+            let conn = self.lock_read();
+            events::latest_by_discriminant(&conn, &self.schema, session_id, "PromptCapabilities")?
         };
-        let (_, json) =
-            events::latest_by_discriminant(&conn, &self.schema, session_id, "PromptCapabilities")?;
         match serde_json::from_str::<Event>(&json).ok()? {
             // `steering` is deliberately not returned: this getter feeds
             // the attachment gate, and the steering decision lives in the
@@ -1826,13 +1945,17 @@ impl EventStore {
     /// deleted or its view is switched away from structured view, so the
     /// next acp_enable starts fresh from seq=1.
     pub fn delete_session(&self, session_id: &str) {
-        let conn = match self.conn.lock() {
+        let deleted = {
+            let conn = self.lock_write();
+            // Cascades to attachment blobs so a deleted session leaves no
+            // orphaned bytes behind.
+            events::delete_topic(&conn, &self.schema, session_id)
+        };
+        let mut counts = match self.inserts_since_prune.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        // Cascades to attachment blobs so a deleted session leaves no
-        // orphaned bytes behind.
-        let deleted = events::delete_topic(&conn, &self.schema, session_id);
+        counts.remove(session_id);
         debug!(
             target: "acp.event_store",
             session = %session_id,
@@ -4249,5 +4372,136 @@ mod tests {
         let seqs: Vec<u64> = older.events.iter().map(|(seq, _)| *seq).collect();
         assert_eq!(seqs, vec![1, 2, 3, 4]);
         assert!(!older.has_more);
+    }
+
+    #[test]
+    fn terminal_repair_probe_skips_ambient_events_but_reports_overall_latest_seq() {
+        let (_tmp, store) = open_store(1000);
+        assert!(store.terminal_repair_probe("s-1").is_none());
+
+        store
+            .record_at("s-1", 1, &agent_chunk("final reply"), 10_000)
+            .unwrap();
+        // Ambient event appended after the substantive reply on cold-start resume.
+        store
+            .record_at(
+                "s-1",
+                2,
+                &Event::AcpSessionAssigned {
+                    acp_session_id: "acp-1".into(),
+                },
+                20_000,
+            )
+            .unwrap();
+
+        let probe = store
+            .terminal_repair_probe("s-1")
+            .expect("substantive event present");
+        assert_eq!(probe.latest_seq, 2);
+        assert_eq!(probe.substantive_at_ms, 10_000);
+        assert!(matches!(
+            probe.substantive,
+            Event::AgentMessageChunk { text } if text == "final reply"
+        ));
+    }
+
+    #[test]
+    fn has_open_tool_call_in_epoch_scopes_to_current_turn_epoch() {
+        let (_tmp, store) = open_store(1000);
+        let tc = |id: &str| crate::acp::state::ToolCall {
+            id: id.into(),
+            name: "Bash".into(),
+            kind: "execute".into(),
+            args_preview: "ls".into(),
+            started_at: Utc::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+
+        // Stranded tool in epoch 1 (no ToolCallCompleted before Stopped).
+        store
+            .record(
+                "s-1",
+                1,
+                &Event::ToolCallStarted {
+                    tool_call: tc("old-1"),
+                },
+            )
+            .unwrap();
+        assert!(store.has_open_tool_call_in_epoch("s-1"));
+
+        store
+            .record(
+                "s-1",
+                2,
+                &Event::Stopped {
+                    reason: "cancelled".into(),
+                },
+            )
+            .unwrap();
+        // Prior epoch's stranded tool must not block the new epoch.
+        assert!(!store.has_open_tool_call_in_epoch("s-1"));
+
+        // New epoch tool call opens and then completes.
+        store
+            .record(
+                "s-1",
+                3,
+                &Event::ToolCallStarted {
+                    tool_call: tc("cur-1"),
+                },
+            )
+            .unwrap();
+        assert!(store.has_open_tool_call_in_epoch("s-1"));
+
+        store
+            .record(
+                "s-1",
+                4,
+                &Event::ToolCallCompleted {
+                    tool_call_id: "cur-1".into(),
+                    is_error: false,
+                    content: String::new(),
+                    output: Vec::new(),
+                    completed_at: Utc::now(),
+                    async_subagent: false,
+                },
+            )
+            .unwrap();
+        assert!(!store.has_open_tool_call_in_epoch("s-1"));
+    }
+
+    #[test]
+    fn retention_prune_amortizes_for_large_caps_and_eventually_enforces_cap() {
+        let cap = IMMEDIATE_PRUNE_CAP_THRESHOLD + 8; // 40 > 32
+        let (_tmp, store) = open_store(cap);
+
+        // Insert fewer than PRUNE_STRIDE events: pruning is deferred.
+        for seq in 1..=(PRUNE_STRIDE - 1) {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        assert_eq!(
+            store.replay_from("s-1", 0).len(),
+            (PRUNE_STRIDE - 1) as usize,
+            "prune should be amortized until PRUNE_STRIDE inserts"
+        );
+
+        // The PRUNE_STRIDE-th insert triggers retention pruning down to `cap`.
+        store
+            .record("s-1", PRUNE_STRIDE, &Event::ThinkingStarted)
+            .unwrap();
+        let remaining = store.replay_from("s-1", 0);
+        assert_eq!(remaining.len(), cap);
+        assert_eq!(remaining.first().unwrap().0, PRUNE_STRIDE - cap as u64 + 1);
+    }
+
+    #[test]
+    fn in_memory_store_falls_back_to_single_connection() {
+        let store = EventStore::open(Path::new(":memory:"), 100).unwrap();
+        store.record("s-1", 1, &user_prompt("hello")).unwrap();
+        assert_eq!(store.highest_seq("s-1"), 1);
+        assert_eq!(store.first_user_prompt("s-1").as_deref(), Some("hello"));
+        assert!(store.has_in_flight_turn("s-1"));
     }
 }

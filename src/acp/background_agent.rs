@@ -41,6 +41,10 @@ use crate::acp::state::{BackgroundAgentStatus, Event};
 
 /// How often to poll the transcript for new bytes (no inotify).
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Upper bound on backoff when idling on a `Container` transcript source
+/// (each poll forks a `<runtime> exec` subprocess). Steps: 500ms -> 1s -> 2s,
+/// resetting to `POLL_INTERVAL` as soon as new bytes arrive.
+const CONTAINER_MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Minimum gap between two persisted `BackgroundAgentProgress` snapshots.
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(1500);
 /// No transcript growth for this long flips the agent to `Stalled`.
@@ -255,6 +259,15 @@ struct Snapshot {
     unresolved_tools: HashSet<String>,
 }
 
+fn next_idle_poll_interval(source: &TranscriptSource, current: Duration) -> Duration {
+    match source {
+        TranscriptSource::Host => POLL_INTERVAL,
+        TranscriptSource::Container { .. } => {
+            current.saturating_mul(2).min(CONTAINER_MAX_POLL_INTERVAL)
+        }
+    }
+}
+
 async fn run_tailer(
     agent_id: String,
     output_file: String,
@@ -265,6 +278,7 @@ async fn run_tailer(
     // the launch event). Bail to Error if it never shows. For a sandboxed
     // session this checks inside the container, not the host.
     let mut waited = Duration::ZERO;
+    let mut wait_interval = POLL_INTERVAL;
     while !source.exists(&output_file).await {
         if waited >= WAIT_FILE_FOR {
             let _ = event_tx
@@ -278,10 +292,12 @@ async fn run_tailer(
                 .await;
             return;
         }
+        let sleep_for = wait_interval.min(WAIT_FILE_FOR.saturating_sub(waited));
         tokio::select! {
-            _ = tokio::time::sleep(POLL_INTERVAL) => waited += POLL_INTERVAL,
+            _ = tokio::time::sleep(sleep_for) => waited += sleep_for,
             _ = event_tx.closed() => return, // session gone
         }
+        wait_interval = next_idle_poll_interval(&source, wait_interval);
     }
 
     let mut offset: u64 = 0;
@@ -290,6 +306,7 @@ async fn run_tailer(
     let mut last_progress = Utc::now() - chrono::Duration::seconds(10);
     let mut last_growth = Utc::now();
     let mut stalled_emitted = false;
+    let mut poll_interval = POLL_INTERVAL;
 
     loop {
         let grew =
@@ -298,6 +315,7 @@ async fn run_tailer(
         if grew {
             last_growth = now;
             stalled_emitted = false;
+            poll_interval = POLL_INTERVAL;
         }
 
         if snap.done {
@@ -362,8 +380,11 @@ async fn run_tailer(
         }
 
         tokio::select! {
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            _ = tokio::time::sleep(poll_interval) => {}
             _ = event_tx.closed() => return,
+        }
+        if !grew {
+            poll_interval = next_idle_poll_interval(&source, poll_interval);
         }
     }
 }
@@ -386,12 +407,17 @@ async fn read_new_lines(
     // Transcript is UTF-8 JSONL; lossy is fine for our previews and never
     // splits a record (we only act on whole, newline-terminated lines).
     line_buf.push_str(&String::from_utf8_lossy(&chunk));
-    while let Some(nl) = line_buf.find('\n') {
-        let line: String = line_buf.drain(..=nl).collect();
-        let line = line.trim();
+    let mut pos = 0;
+    while let Some(rel_nl) = line_buf[pos..].find('\n') {
+        let end = pos + rel_nl;
+        let line = line_buf[pos..end].trim();
         if !line.is_empty() {
             fold_line(line, snap);
         }
+        pos = end + 1;
+    }
+    if pos > 0 {
+        line_buf.drain(..pos);
     }
     true
 }
@@ -839,6 +865,26 @@ mod tests {
             status,
             BackgroundAgentStatus::Stalled,
             "a tool call past the display cap is still unresolved, so not done"
+        );
+    }
+
+    #[test]
+    fn container_idle_poll_interval_backs_off_and_caps() {
+        let container = TranscriptSource::Container {
+            runtime: "docker",
+            container: "aoe-test".into(),
+        };
+        let d1 = next_idle_poll_interval(&container, POLL_INTERVAL);
+        assert_eq!(d1, Duration::from_secs(1));
+        let d2 = next_idle_poll_interval(&container, d1);
+        assert_eq!(d2, Duration::from_secs(2));
+        let d3 = next_idle_poll_interval(&container, d2);
+        assert_eq!(d3, Duration::from_secs(2));
+
+        // Host reads stay at the fixed 500ms cadence.
+        assert_eq!(
+            next_idle_poll_interval(&TranscriptSource::Host, POLL_INTERVAL),
+            POLL_INTERVAL
         );
     }
 }

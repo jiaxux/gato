@@ -35,7 +35,7 @@ use tracing::{info, Instrument};
 use self::push::{PushState, StatusChange, STATUS_CHANNEL_CAPACITY};
 
 #[cfg(feature = "serve")]
-const ACP_CHANNEL_CAPACITY: usize = 256;
+const ACP_CHANNEL_CAPACITY: usize = 2048;
 
 /// Re-export of the broadcast frame defined in `crate::acp::protocol`,
 /// kept under `crate::server::` so existing supervisor/WS call sites keep
@@ -556,6 +556,11 @@ pub struct AppState {
     /// at startup and by the profile create / delete REST handlers.
     pub(crate) disk_watch_handles:
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, DiskWatchEntry>>>,
+    /// Keeps the test `acp_events.db` parent directory alive for the lifetime
+    /// of `AppState` so WAL sidecar files (`-wal`/`-shm`) remain visible to
+    /// `EventStore`'s separate read-only handle.
+    #[cfg(all(feature = "serve", any(test, feature = "test-support")))]
+    _test_acp_db_dir: Option<tempfile::TempDir>,
 }
 
 impl AppState {
@@ -1300,6 +1305,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        #[cfg(all(feature = "serve", any(test, feature = "test-support")))]
+        _test_acp_db_dir: None,
     });
 
     let app = build_router(state.clone());
@@ -3846,32 +3853,27 @@ struct StructuredRowRepair {
 type LiveStructuredWorkerRecord = (crate::process::worker_registry::WorkerRecord, String);
 
 #[cfg(feature = "serve")]
-fn live_structured_worker_records() -> Vec<LiveStructuredWorkerRecord> {
-    use crate::process::worker_registry::{self, is_record_live};
-
-    let records = match worker_registry::list() {
-        Ok(records) => records,
-        Err(e) => {
-            tracing::warn!(
-                target: "server.file_watch",
-                error = %e,
-                "worker registry list failed; structured row repair disabled this tick"
-            );
-            return Vec::new();
-        }
-    };
-    records
-        .into_iter()
-        .filter(is_record_live)
-        .filter_map(|record| {
+fn live_structured_worker_records_from(
+    snapshot: &acp_reconciler::WorkerRegistrySnapshot,
+) -> Vec<LiveStructuredWorkerRecord> {
+    snapshot
+        .iter()
+        .filter(|(_, live)| *live)
+        .filter_map(|(record, _)| {
             let acp_session_id = record
                 .stored_acp_session_id
                 .as_deref()
                 .filter(|id| !id.is_empty())?
                 .to_string();
-            Some((record, acp_session_id))
+            Some((record.clone(), acp_session_id))
         })
         .collect()
+}
+
+#[cfg(feature = "serve")]
+fn live_structured_worker_records() -> Vec<LiveStructuredWorkerRecord> {
+    let snapshot = acp_reconciler::capture_worker_registry_snapshot();
+    live_structured_worker_records_from(&snapshot)
 }
 
 /// Runs before the ACP overlay so freshly repaired rows pass the
@@ -4934,10 +4936,14 @@ async fn status_poll_loop(state: Arc<AppState>) {
     #[cfg(feature = "serve")]
     let mut acp_capacity_deferred: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    #[cfg(feature = "serve")]
+    let mut acp_resume_pool = acp_reconciler::ResumePool::default();
     let shutdown = state.shutdown.clone();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
+                #[cfg(feature = "serve")]
+                acp_resume_pool.abort_all();
                 #[cfg(feature = "serve")]
                 if let Some(mut inhibitor) = sleep_inhibitor.take() {
                     inhibitor.release();
@@ -5038,11 +5044,13 @@ async fn status_poll_loop(state: Arc<AppState>) {
                 pane_metadata.as_ref().ok(),
                 approval_autopilot,
             );
-            (instances, live_structured_worker_records())
+            let registry_snapshot = acp_reconciler::capture_worker_registry_snapshot();
+            let live_worker_records = live_structured_worker_records_from(&registry_snapshot);
+            (instances, live_worker_records, registry_snapshot)
         })
         .await;
 
-        if let Ok((mut instances, live_worker_records)) = updated {
+        if let Ok((mut instances, live_worker_records, registry_snapshot)) = updated {
             // Diff BEFORE `reload_state_instances_from_disk`: for a tmux-backed
             // row, status_tx must observe the raw post-suppression,
             // post-tmux-scrape value, never the acp overlay that helper
@@ -5114,6 +5122,8 @@ async fn status_poll_loop(state: Arc<AppState>) {
                 &mut acp_respawn_history,
                 &mut acp_parked,
                 &mut acp_capacity_deferred,
+                &mut acp_resume_pool,
+                Some(&registry_snapshot),
             )
             .await;
 
@@ -5777,6 +5787,54 @@ async fn daemon_startup_recovery_cascade(
 #[cfg(feature = "serve")]
 async fn acp_event_listener(state: Arc<AppState>) {
     let mut rx = state.acp_events_tx.subscribe();
+    // Single FIFO background saver for `acp_session_id` disk persistence.
+    // Keeps `Storage::update` (flock + JSON rewrite) completely off the
+    // broadcast receive loop so the global listener never lags/drops events
+    // while preserving strict event ordering (e.g. Reset followed by Assigned).
+    let (save_tx, mut save_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, String, Option<AcpSessionChange>)>();
+    let file_watch_for_saver = state.file_watch.clone();
+    tokio::spawn(async move {
+        while let Some((profile_for_save, session_id_for_save, acp_change_for_save)) =
+            save_rx.recv().await
+        {
+            let session_id_for_log = session_id_for_save.clone();
+            let file_watch = file_watch_for_saver.clone();
+            let save_result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let storage = crate::session::Storage::new(&profile_for_save, file_watch)?;
+                storage.update(|all, _groups| {
+                    if let Some(inst) = all.iter_mut().find(|i| i.id == session_id_for_save) {
+                        apply_acp_session_change(
+                            inst,
+                            &session_id_for_save,
+                            acp_change_for_save.as_ref(),
+                        );
+                    }
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .await;
+            match save_result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        target: "acp.event_listener",
+                        session = %session_id_for_log,
+                        "save after acp_session_id update: {e}"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        target: "acp.event_listener",
+                        session = %session_id_for_log,
+                        "spawn_blocking join error during acp_session_id save: {join_err}"
+                    );
+                }
+            }
+        }
+    });
+
     loop {
         let frame = match rx.recv().await {
             Ok(f) => f,
@@ -5807,54 +5865,60 @@ async fn acp_event_listener(state: Arc<AppState>) {
         // `WakeupScheduled`'s `at` timestamp means the agent's pending
         // wake just fired. Push opt-in to the user's phone so /loop
         // dynamic runs don't need them to keep checking the dashboard.
-        // See #1091.
+        // Offloaded into a detached task + `spawn_blocking` so SQLite
+        // contention never stalls the broadcast listener. See #1091.
         if matches!(
             frame.event.as_ref(),
             crate::acp::state::Event::UserPromptSent { .. }
         ) {
-            match state
-                .acp_event_store
-                .fired_wakeup_for_prompt(&frame.session_id, frame.seq)
-            {
-                Some((at, reason)) => {
-                    let session_id = frame.session_id.clone();
-                    let (session_title, session_tool) = state
-                        .instances
-                        .read()
-                        .await
-                        .iter()
-                        .find(|i| i.id == session_id)
-                        .map(|i| (i.title.clone(), Some(i.tool.clone())))
-                        .unwrap_or_else(|| (String::new(), None));
-                    tracing::info!(
-                        target: "acp.wakeup",
-                        session = %session_id,
-                        prompt_seq = frame.seq,
-                        wake_at = %at,
-                        reason = ?reason,
-                        "wake-fire detected; dispatching push notification"
-                    );
-                    let state_for_push = state.clone();
-                    tokio::spawn(async move {
+            let state_for_wake = state.clone();
+            let session_id = frame.session_id.clone();
+            let seq = frame.seq;
+            tokio::spawn(async move {
+                let store = Arc::clone(&state_for_wake.acp_event_store);
+                let sid_for_query = session_id.clone();
+                let fired = tokio::task::spawn_blocking(move || {
+                    store.fired_wakeup_for_prompt(&sid_for_query, seq)
+                })
+                .await
+                .unwrap_or(None);
+                match fired {
+                    Some((at, reason)) => {
+                        let (session_title, session_tool) = state_for_wake
+                            .instances
+                            .read()
+                            .await
+                            .iter()
+                            .find(|i| i.id == session_id)
+                            .map(|i| (i.title.clone(), Some(i.tool.clone())))
+                            .unwrap_or_else(|| (String::new(), None));
+                        tracing::info!(
+                            target: "acp.wakeup",
+                            session = %session_id,
+                            prompt_seq = seq,
+                            wake_at = %at,
+                            reason = ?reason,
+                            "wake-fire detected; dispatching push notification"
+                        );
                         crate::server::push::fire_wake_fired_push(
-                            state_for_push,
+                            state_for_wake,
                             &session_id,
                             &session_title,
                             session_tool.as_deref(),
                             reason.as_deref(),
                         )
                         .await;
-                    });
+                    }
+                    None => {
+                        tracing::trace!(
+                            target: "acp.wakeup",
+                            session = %session_id,
+                            prompt_seq = seq,
+                            "UserPromptSent: no fired-wake match (regular follow-up)"
+                        );
+                    }
                 }
-                None => {
-                    tracing::trace!(
-                        target: "acp.wakeup",
-                        session = %frame.session_id,
-                        prompt_seq = frame.seq,
-                        "UserPromptSent: no fired-wake match (regular follow-up)"
-                    );
-                }
-            }
+            });
         }
 
         // Approval push: when the worker emits an `ApprovalRequested`
@@ -5934,33 +5998,40 @@ async fn acp_event_listener(state: Arc<AppState>) {
         // the async runtime. See #2631.
         if let crate::acp::state::Event::ConfigOptionsUpdated { options } = frame.event.as_ref() {
             if !options.is_empty() {
-                let agent = state
-                    .instances
-                    .read()
-                    .await
-                    .iter()
-                    .find(|i| i.id == frame.session_id)
-                    .map(|i| {
-                        i.agent_name
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(i.tool.as_str())
-                            .to_string()
-                    });
-                if let Some(agent) = agent {
-                    let options = options.clone();
-                    let now = chrono::Utc::now().to_rfc3339();
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = crate::acp::option_catalog::record(&agent, &options, now) {
-                            tracing::warn!(
-                                target: "acp.event_listener",
-                                agent = %agent,
-                                error = %e,
-                                "failed to record acp option catalog"
-                            );
-                        }
-                    });
-                }
+                let state_for_catalog = state.clone();
+                let session_id = frame.session_id.clone();
+                let options = options.clone();
+                let now = chrono::Utc::now().to_rfc3339();
+                tokio::spawn(async move {
+                    let agent = state_for_catalog
+                        .instances
+                        .read()
+                        .await
+                        .iter()
+                        .find(|i| i.id == session_id)
+                        .map(|i| {
+                            i.agent_name
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(i.tool.as_str())
+                                .to_string()
+                        });
+                    if let Some(agent) = agent {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) =
+                                crate::acp::option_catalog::record(&agent, &options, now)
+                            {
+                                tracing::warn!(
+                                    target: "acp.event_listener",
+                                    agent = %agent,
+                                    error = %e,
+                                    "failed to record acp option catalog"
+                                );
+                            }
+                        })
+                        .await;
+                    }
+                });
             }
         }
 
@@ -5970,7 +6041,9 @@ async fn acp_event_listener(state: Arc<AppState>) {
         // touching the two sync mutexes so high-volume streaming-delta frames
         // (`AgentMessageChunk`, `ToolCallStarted`, `ThinkingStarted`, ...) skip
         // the locks entirely; the pure predicate then applies the reason
-        // allowlist + the two per-session `contains()` checks. See #2348 and
+        // allowlist + the two per-session `contains()` checks. Offload the
+        // SQLite `first_turn_context` read into a detached task +
+        // `spawn_blocking` so it never blocks the broadcast loop. See #2348 and
         // the post-merge review nit on #2651.
         let should_rename = matches!(
             frame.event.as_ref(),
@@ -5992,19 +6065,24 @@ async fn acp_event_listener(state: Arc<AppState>) {
             )
         };
         if should_rename {
-            if let Some((first_user_prompt, agent_prose)) =
-                state.acp_event_store.first_turn_context(
-                    &frame.session_id,
-                    crate::session::smart_rename::FIRST_TURN_AGENT_BYTES,
-                )
-            {
-                let state_for_rename = state.clone();
-                let session_id = frame.session_id.clone();
-                let context = crate::session::smart_rename::render_first_turn(
-                    &first_user_prompt,
-                    &agent_prose,
-                );
-                tokio::spawn(async move {
+            let state_for_rename = state.clone();
+            let session_id = frame.session_id.clone();
+            tokio::spawn(async move {
+                let store = Arc::clone(&state_for_rename.acp_event_store);
+                let sid_for_query = session_id.clone();
+                let ctx = tokio::task::spawn_blocking(move || {
+                    store.first_turn_context(
+                        &sid_for_query,
+                        crate::session::smart_rename::FIRST_TURN_AGENT_BYTES,
+                    )
+                })
+                .await
+                .unwrap_or(None);
+                if let Some((first_user_prompt, agent_prose)) = ctx {
+                    let context = crate::session::smart_rename::render_first_turn(
+                        &first_user_prompt,
+                        &agent_prose,
+                    );
                     crate::session::smart_rename::try_smart_rename(
                         state_for_rename,
                         session_id,
@@ -6017,21 +6095,21 @@ async fn acp_event_listener(state: Arc<AppState>) {
                         false,
                     )
                     .await;
-                });
-            } else {
-                // A `prompt_complete` Stopped without any persisted UserPromptSent
-                // is unexpected: `publish_user_prompt_with_attachments` runs
-                // strictly before `send_prompt` in the ACP handler, so by the
-                // time the turn ends the first prompt should be durable in the
-                // event store. A silent skip would hide a plumbing bug (attachment
-                // rollback, pruning of an old session, race with SessionCleared);
-                // surface it at debug so operators can trace it.
-                tracing::debug!(
-                    target: "smart_rename",
-                    session = %frame.session_id,
-                    "trigger fired but event store has no first-turn context; skipping"
-                );
-            }
+                } else {
+                    // A `prompt_complete` Stopped without any persisted UserPromptSent
+                    // is unexpected: `publish_user_prompt_with_attachments` runs
+                    // strictly before `send_prompt` in the ACP handler, so by the
+                    // time the turn ends the first prompt should be durable in the
+                    // event store. A silent skip would hide a plumbing bug (attachment
+                    // rollback, pruning of an old session, race with SessionCleared);
+                    // surface it at debug so operators can trace it.
+                    tracing::debug!(
+                        target: "smart_rename",
+                        session = %session_id,
+                        "trigger fired but event store has no first-turn context; skipping"
+                    );
+                }
+            });
         }
 
         // Conversation-summary defer: same clean-turn-boundary discipline as
@@ -6072,8 +6150,38 @@ async fn acp_event_listener(state: Arc<AppState>) {
             continue;
         }
 
+        // Fast-path under a shared read lock for status-only events (notably
+        // high-frequency `AgentMessageChunk`s where the session is already
+        // `Running`), avoiding an exclusive write lock on `state.instances`
+        // for every streamed token.
+        if acp_change.is_none() {
+            let needs_write = {
+                let instances = state.instances.read().await;
+                instances
+                    .iter()
+                    .find(|i| i.id == frame.session_id)
+                    .is_some_and(|inst| {
+                        inst.is_structured()
+                            && !inst.is_trashed()
+                            && !matches!(inst.status, Status::Deleting | Status::Creating)
+                            && match status_intent {
+                                Some(StatusIntent::Set(target)) => {
+                                    inst.status != Status::Stopped && inst.status != target
+                                }
+                                Some(StatusIntent::HealError) => {
+                                    matches!(inst.status, Status::Error | Status::Stopped)
+                                }
+                                None => false,
+                            }
+                    })
+            };
+            if !needs_write {
+                continue;
+            }
+        }
+
         // Acquire `instances` once for both branches. Releases before
-        // the (potentially blocking) sessions.json save.
+        // queuing the background sessions.json save.
         let profile_to_save = {
             let mut instances = state.instances.write().await;
             let Some(inst) = instances.iter_mut().find(|i| i.id == frame.session_id) else {
@@ -6087,47 +6195,10 @@ async fn acp_event_listener(state: Arc<AppState>) {
             apply_acp_session_change(inst, &frame.session_id, acp_change.as_ref())
         };
 
-        // Persist `acp_session_id` to disk if the field changed.
-        // Sync FS (file copy + JSON write) goes through spawn_blocking
-        // so the runtime stays responsive under large session lists.
+        // Queue `acp_session_id` disk persistence onto the ordered background
+        // saver task so flock / JSON write latency never stalls the listener.
         if let Some(profile) = profile_to_save {
-            let session_id_for_log = frame.session_id.clone();
-            let session_id_for_save = frame.session_id.clone();
-            let profile_for_save = profile.clone();
-            let acp_change_for_save = acp_change.clone();
-            let file_watch = state.file_watch.clone();
-            let save_result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                let storage = crate::session::Storage::new(&profile_for_save, file_watch)?;
-                storage.update(|all, _groups| {
-                    if let Some(inst) = all.iter_mut().find(|i| i.id == session_id_for_save) {
-                        apply_acp_session_change(
-                            inst,
-                            &session_id_for_save,
-                            acp_change_for_save.as_ref(),
-                        );
-                    }
-                    Ok(())
-                })?;
-                Ok(())
-            })
-            .await;
-            match save_result {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        target: "acp.event_listener",
-                        session = %session_id_for_log,
-                        "save after acp_session_id update: {e}"
-                    );
-                }
-                Err(join_err) => {
-                    tracing::warn!(
-                        target: "acp.event_listener",
-                        session = %session_id_for_log,
-                        "spawn_blocking join error during acp_session_id save: {join_err}"
-                    );
-                }
-            }
+            let _ = save_tx.send((profile, frame.session_id, acp_change));
         }
     }
 }
@@ -6666,6 +6737,7 @@ pub mod test_support {
             file_watch,
             disk_changed: Arc::new(tokio::sync::Notify::new()),
             disk_watch_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            _test_acp_db_dir: Some(app_dir),
         })
     }
 

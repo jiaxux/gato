@@ -77,15 +77,46 @@ export function historyWindowStart(rows: readonly ActivityRow[], visibleRows: nu
   return snapBackToSubagentParent(rows, start);
 }
 
+/** WeakMap cache mapping an ActivityRow[] reference to the index of its latest
+ *  `session_cleared` divider (-1 when absent). Shared across `useHistoryWindow`,
+ *  `AcpRuntime`, and `StructuredView` (and seeded incrementally in O(1) by
+ *  `mergeServerRows` / `patchServerRow` on tail updates) so streaming tokens do
+ *  not run 3 separate O(N) backward scans per frame. */
+const lastClearedCache = new WeakMap<readonly ActivityRow[], number>();
+
+/** Read the cached `session_cleared` index for `rows`, or undefined on miss. */
+export function getCachedLastClearedIndex(rows: readonly ActivityRow[]): number | undefined {
+  return lastClearedCache.get(rows);
+}
+
+/** Seed the `session_cleared` index for a newly constructed ActivityRow[] so
+ *  downstream consumers get an O(1) hit without scanning. */
+export function setCachedLastClearedIndex(rows: readonly ActivityRow[], idx: number): void {
+  lastClearedCache.set(rows, idx);
+}
+
+/** Index of the latest `session_cleared` divider in `rows`, or -1 when absent.
+ *  Memoized per array reference in a WeakMap. */
+export function findLastClearedIndex(rows: readonly ActivityRow[]): number {
+  const cached = lastClearedCache.get(rows);
+  if (cached !== undefined) return cached;
+  let idx = -1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i]!.kind === "session_cleared") {
+      idx = i;
+      break;
+    }
+  }
+  lastClearedCache.set(rows, idx);
+  return idx;
+}
+
 /** Index of the latest `/clear` divider, or -1 when cleared turns are
  *  shown (folding off) or there is no clear. Rows before it are hidden
  *  behind the ClearedTurnsBanner, not by the history window. */
 function lastClearedIndex(rows: readonly ActivityRow[], showClearedTurns: boolean): number {
   if (showClearedTurns) return -1;
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    if (rows[i]!.kind === "session_cleared") return i;
-  }
-  return -1;
+  return findLastClearedIndex(rows);
 }
 
 export interface HistoryWindow {

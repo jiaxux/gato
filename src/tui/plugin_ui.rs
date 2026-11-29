@@ -58,12 +58,22 @@ pub fn entry_text(entry: &UiEntry) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Parse a tone directly from a JSON string value without cloning or running
+/// `serde_json::from_value`. Matches `Tone`'s `#[serde(rename_all = "kebab-case")]`.
+fn parse_tone(v: &Value) -> Option<Tone> {
+    match v.as_str()? {
+        "neutral" => Some(Tone::Neutral),
+        "info" => Some(Tone::Info),
+        "success" => Some(Tone::Success),
+        "warn" => Some(Tone::Warn),
+        "danger" => Some(Tone::Danger),
+        _ => None,
+    }
+}
+
 /// The entry's tone, if it carries a valid one.
 pub fn entry_tone(entry: &UiEntry) -> Option<Tone> {
-    entry
-        .payload
-        .get("tone")
-        .and_then(|v| serde_json::from_value::<Tone>(v.clone()).ok())
+    entry.payload.get("tone").and_then(parse_tone)
 }
 
 /// This session's `RowColumn` cells as `(text, tone)`, in snapshot order
@@ -702,16 +712,12 @@ fn section_lines(block: &Value, indent: usize, theme: &Theme) -> Vec<Line<'stati
 
 /// The block's tone, if it carries a valid one.
 fn block_tone(block: &Value) -> Option<Tone> {
-    block
-        .get("tone")
-        .and_then(|v| serde_json::from_value::<Tone>(v.clone()).ok())
+    block.get("tone").and_then(parse_tone)
 }
 
 /// The separate tone for a `row`/`section`'s trailing `value`, if it carries one.
 fn value_tone(block: &Value) -> Option<Tone> {
-    block
-        .get("value_tone")
-        .and_then(|v| serde_json::from_value::<Tone>(v.clone()).ok())
+    block.get("value_tone").and_then(parse_tone)
 }
 
 /// A trimmed, non-empty string field, or `None`. Defensive against a malformed
@@ -1314,5 +1320,27 @@ mod tests {
         // matching the web's `tone ? toneTextClass(tone) : "text-text-dim"`.
         assert_eq!(lines[1].spans[0].style.fg, Some(theme.error));
         assert_eq!(lines[2].spans[0].style.fg, Some(theme.dimmed));
+    }
+
+    #[test]
+    fn parse_tone_matches_serde_for_every_variant_and_rejects_invalid() {
+        for (raw, expected) in [
+            (json!("neutral"), Some(Tone::Neutral)),
+            (json!("info"), Some(Tone::Info)),
+            (json!("success"), Some(Tone::Success)),
+            (json!("warn"), Some(Tone::Warn)),
+            (json!("danger"), Some(Tone::Danger)),
+            (json!("unknown"), None),
+            (json!("WARN"), None),
+            (json!(42), None),
+            (json!(null), None),
+        ] {
+            assert_eq!(parse_tone(&raw), expected, "raw={raw}");
+            assert_eq!(
+                parse_tone(&raw),
+                serde_json::from_value::<Tone>(raw.clone()).ok(),
+                "must match serde for {raw}"
+            );
+        }
     }
 }

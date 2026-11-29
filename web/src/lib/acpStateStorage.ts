@@ -16,13 +16,25 @@
 // new value exactly once.
 
 import type { AcpState, RateLimitInfo } from "./acpTypes";
+import { safeRemoveItem, safeSetItem } from "./safeStorage";
 
 export const STORAGE_KEY_PREFIX = "aoe:acp-state:v1:";
+/** Lightweight metadata index storing `{ savedAt, queuedCount, rateLimit }`
+ *  per session so sidebar badges and cross-tab sync avoid parsing multi-MB
+ *  persisted transcript blobs. Legacy `aoe:acp-state:v1:*` keys remain a
+ *  transparent read fallback. */
+export const META_STORAGE_KEY = "aoe:acp-meta:v1";
 export const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface PersistedEntry {
   savedAt: number;
   state: AcpState;
+}
+
+interface PersistedSessionMeta {
+  savedAt: number;
+  queuedCount: number;
+  rateLimit: RateLimitInfo | null;
 }
 
 function storageKey(sessionId: string): string {
@@ -32,6 +44,19 @@ function storageKey(sessionId: string): string {
 function sessionIdFromKey(key: string): string | null {
   if (!key.startsWith(STORAGE_KEY_PREFIX)) return null;
   return key.slice(STORAGE_KEY_PREFIX.length);
+}
+
+function isValidRateLimit(rl: unknown): rl is RateLimitInfo {
+  if (!rl || typeof rl !== "object") return false;
+  const r = rl as Partial<RateLimitInfo>;
+  return (typeof r.resets_at === "string" || r.resets_at === null) && typeof r.kind === "string";
+}
+
+function rateLimitEqual(a: RateLimitInfo | null | undefined, b: RateLimitInfo | null): boolean {
+  if (a === undefined) return false;
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  return a.status === b.status && a.resets_at === b.resets_at && a.kind === b.kind;
 }
 
 // Queued-prompt count per session id, kept in sync by setQueueCount
@@ -50,6 +75,75 @@ const queueCounts = new Map<string, number>();
 // getRateLimit lazily fills from localStorage.
 const rateLimits = new Map<string, RateLimitInfo | null>();
 
+// Parsed in-memory mirror of `aoe:acp-meta:v1` so a cold sidebar mount reads
+// and parses the lightweight index at most once across all session rows.
+let metaLoaded = false;
+let metaEntries = new Map<string, PersistedSessionMeta>();
+
+function parseMetaBlob(raw: string | null): Map<string, PersistedSessionMeta> {
+  const map = new Map<string, PersistedSessionMeta>();
+  if (!raw) return map;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return map;
+    const now = Date.now();
+    for (const [sid, val] of Object.entries(parsed)) {
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      const rec = val as Partial<PersistedSessionMeta>;
+      if (typeof rec.savedAt !== "number" || Number.isNaN(rec.savedAt) || now - rec.savedAt > STATE_TTL_MS) {
+        continue;
+      }
+      const queuedCount = typeof rec.queuedCount === "number" && Number.isFinite(rec.queuedCount) ? rec.queuedCount : 0;
+      const rateLimit = isValidRateLimit(rec.rateLimit) ? rec.rateLimit : null;
+      map.set(sid, { savedAt: rec.savedAt, queuedCount, rateLimit });
+    }
+  } catch {
+    // corrupt metadata blob; fall back to legacy keys
+  }
+  return map;
+}
+
+/** Lazily load `aoe:acp-meta:v1` into memory. Throws if `localStorage.getItem`
+ *  throws so callers preserve the "do not memoize transient storage failures"
+ *  contract. */
+function ensureMetaLoaded(): Map<string, PersistedSessionMeta> {
+  if (metaLoaded) return metaEntries;
+  const raw = window.localStorage.getItem(META_STORAGE_KEY);
+  metaEntries = parseMetaBlob(raw);
+  metaLoaded = true;
+  return metaEntries;
+}
+
+/** Persist lightweight metadata `{ savedAt, queuedCount, rateLimit }` for a
+ *  session into the shared `aoe:acp-meta:v1` index. Called from `persistState`
+ *  after the main state write succeeds so cross-tab listeners and cold sidebar
+ *  mounts can read sidebar badges without JSON.parsing multi-MB transcript
+ *  blobs. */
+export function persistAcpMeta(
+  sessionId: string,
+  savedAt: number,
+  queuedCount: number,
+  rateLimit: RateLimitInfo | null,
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    const map = ensureMetaLoaded();
+    map.set(sessionId, { savedAt, queuedCount, rateLimit });
+    const now = Date.now();
+    const out: Record<string, PersistedSessionMeta> = {};
+    for (const [sid, entry] of map) {
+      if (now - entry.savedAt <= STATE_TTL_MS) {
+        out[sid] = entry;
+      } else {
+        map.delete(sid);
+      }
+    }
+    safeSetItem(META_STORAGE_KEY, JSON.stringify(out));
+  } catch {
+    // Storage blocked/unavailable; in-memory cache still serves this tab.
+  }
+}
+
 type Listener = () => void;
 
 // Each listener may register an optional id filter; null means "fire for
@@ -62,12 +156,10 @@ function notify(sessionId: string | null): void {
   }
 }
 
-// Parse a queued-prompt count out of a raw persisted entry, honoring the
-// TTL. Returns null when the entry is missing, expired, corrupt, or
-// structurally invalid so callers fall back to 0 without caching a bogus
-// value.
-function parseQueuedCount(raw: string | null): number | null {
-  if (raw === null) return null;
+// Parse both queuedCount and rateLimit from a raw legacy `aoe:acp-state:v1:*`
+// blob in a single JSON.parse pass, honoring the TTL.
+function parseLegacyEntry(raw: string | null): { queuedCount: number; rateLimit: RateLimitInfo | null } {
+  if (raw === null) return { queuedCount: 0, rateLimit: null };
   try {
     const parsed = JSON.parse(raw) as PersistedEntry | null;
     if (
@@ -76,12 +168,19 @@ function parseQueuedCount(raw: string | null): number | null {
       Number.isNaN(parsed.savedAt) ||
       Date.now() - parsed.savedAt > STATE_TTL_MS
     ) {
-      return null;
+      return { queuedCount: 0, rateLimit: null };
     }
-    const q = (parsed.state as Partial<AcpState> | undefined)?.queuedPrompts;
-    return Array.isArray(q) ? q.length : null;
+    const st = parsed.state as Partial<AcpState> | undefined;
+    const q = st?.queuedPrompts;
+    const queuedCount = Array.isArray(q) ? q.length : 0;
+    const rl = st?.rateLimit;
+    // `resets_at` is null when the agent reported no reset time; the session
+    // is still rate-limited and still belongs in the sidebar, so accepting
+    // only a string would drop the row on reload or in another tab (#3152).
+    const rateLimit = isValidRateLimit(rl) ? rl : null;
+    return { queuedCount, rateLimit };
   } catch {
-    return null;
+    return { queuedCount: 0, rateLimit: null };
   }
 }
 
@@ -114,48 +213,19 @@ function parseNewestQueuedAt(raw: string | null): number | null {
   }
 }
 
-// Parse the rate-limit info out of a raw persisted entry, honoring the
-// TTL. Returns null when the entry is missing, expired, corrupt, or has
-// no (or malformed) rate-limit, so callers treat the session as not
-// rate-limited rather than caching a bogus value.
-function parseRateLimit(raw: string | null): RateLimitInfo | null {
-  if (raw === null) return null;
-  try {
-    const parsed = JSON.parse(raw) as PersistedEntry | null;
-    if (
-      !parsed ||
-      typeof parsed.savedAt !== "number" ||
-      Number.isNaN(parsed.savedAt) ||
-      Date.now() - parsed.savedAt > STATE_TTL_MS
-    ) {
-      return null;
-    }
-    const rl = (parsed.state as Partial<AcpState> | undefined)?.rateLimit;
-    // `resets_at` is null when the agent reported no reset time; the session
-    // is still rate-limited and still belongs in the sidebar, so accepting
-    // only a string would drop the row on reload or in another tab (#3152).
-    if (rl && (typeof rl.resets_at === "string" || rl.resets_at === null) && typeof rl.kind === "string") {
-      return rl;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 // Publish a session's current queued-prompt count. Called by useStructuredView's
-// persistState on every successful write; the length is already in hand
-// there, so no JSON parsing happens on the write hot path.
+// cacheSet / persistState; value-equality guarded so repeated writes during
+// streaming do not trigger redundant notifications.
 export function setQueueCount(sessionId: string, count: number): void {
+  if (queueCounts.get(sessionId) === count) return;
   queueCounts.set(sessionId, count);
   notify(sessionId);
 }
 
 // Publish a session's current rate-limit info (null when not rate
-// limited). Called by useStructuredView's persistState on every successful
-// write; the value is already in hand there, so no JSON parsing happens
-// on the write hot path.
+// limited). Value-equality guarded so unchanged streaming writes are no-ops.
 export function setRateLimit(sessionId: string, info: RateLimitInfo | null): void {
+  if (rateLimitEqual(rateLimits.get(sessionId), info)) return;
   rateLimits.set(sessionId, info);
   notify(sessionId);
 }
@@ -166,32 +236,54 @@ export function clearQueueCount(sessionId?: string): void {
   if (sessionId === undefined) {
     queueCounts.clear();
     rateLimits.clear();
+    metaLoaded = false;
+    metaEntries.clear();
+    safeRemoveItem(META_STORAGE_KEY);
     notify(null);
     return;
   }
   queueCounts.delete(sessionId);
   rateLimits.delete(sessionId);
+  if (metaEntries.delete(sessionId)) {
+    if (metaEntries.size === 0) {
+      safeRemoveItem(META_STORAGE_KEY);
+    } else {
+      const out: Record<string, PersistedSessionMeta> = {};
+      for (const [sid, entry] of metaEntries) out[sid] = entry;
+      safeSetItem(META_STORAGE_KEY, JSON.stringify(out));
+    }
+  }
   notify(sessionId);
+}
+
+function hydrateSessionMetaFromStorage(sessionId: string): { queuedCount: number; rateLimit: RateLimitInfo | null } | null {
+  try {
+    const meta = ensureMetaLoaded().get(sessionId);
+    if (meta && Date.now() - meta.savedAt <= STATE_TTL_MS) {
+      return { queuedCount: meta.queuedCount, rateLimit: meta.rateLimit };
+    }
+    return parseLegacyEntry(window.localStorage.getItem(storageKey(sessionId)));
+  } catch {
+    // localStorage blocked/threw: don't memoise a transient failure.
+    return null;
+  }
 }
 
 // Side-effect-free read of a session's queued-prompt count. Safe to call
 // from a useSyncExternalStore snapshot during render: it never mutates
 // localStorage (unlike useStructuredView's loadPersistedState, which prunes
 // expired entries) and returns a primitive. Reads the in-memory cache
-// first; on a miss it parses localStorage once and memoises the result.
+// first; on a miss it reads the lightweight meta index (falling back to the
+// legacy per-session key) once and memoises both count and rate limit.
 export function getQueuedCount(sessionId: string): number {
   const cached = queueCounts.get(sessionId);
   if (cached !== undefined) return cached;
   if (typeof window === "undefined") return 0;
-  let count: number;
-  try {
-    count = parseQueuedCount(window.localStorage.getItem(storageKey(sessionId))) ?? 0;
-  } catch {
-    // localStorage blocked/threw: don't memoise a transient failure.
-    return 0;
-  }
-  queueCounts.set(sessionId, count);
-  return count;
+  const hydrated = hydrateSessionMetaFromStorage(sessionId);
+  if (!hydrated) return 0;
+  queueCounts.set(sessionId, hydrated.queuedCount);
+  if (!rateLimits.has(sessionId)) rateLimits.set(sessionId, hydrated.rateLimit);
+  return hydrated.queuedCount;
 }
 
 // Read the epoch-ms timestamp of the newest queued prompt persisted for
@@ -210,48 +302,96 @@ export function getNewestQueuedAt(sessionId: string): number | null {
 
 // Side-effect-free read of a session's last-known rate-limit info (null
 // when not rate limited). Same contract as getQueuedCount: cache first,
-// parse localStorage once on a miss and memoise.
+// read lightweight meta (or legacy key fallback) once on a miss and memoise.
 export function getRateLimit(sessionId: string): RateLimitInfo | null {
   const cached = rateLimits.get(sessionId);
   if (cached !== undefined) return cached;
   if (typeof window === "undefined") return null;
-  let info: RateLimitInfo | null;
-  try {
-    info = parseRateLimit(window.localStorage.getItem(storageKey(sessionId)));
-  } catch {
-    // localStorage blocked/threw: don't memoise a transient failure.
-    return null;
+  const hydrated = hydrateSessionMetaFromStorage(sessionId);
+  if (!hydrated) return null;
+  rateLimits.set(sessionId, hydrated.rateLimit);
+  if (!queueCounts.has(sessionId)) queueCounts.set(sessionId, hydrated.queuedCount);
+  return hydrated.rateLimit;
+}
+
+// Single module-level cross-tab `storage` listener shared across all
+// subscribers so a cross-tab write parses the changed key at most once instead
+// of O(subscribers) times.
+let storageListenerAttached = false;
+
+function handleStorageEvent(e: StorageEvent): void {
+  // localStorage.clear() in another tab leaves e.key null; drop the
+  // whole cache and fire unconditionally.
+  if (e.key === null) {
+    queueCounts.clear();
+    rateLimits.clear();
+    metaEntries.clear();
+    metaLoaded = true;
+    notify(null);
+    return;
   }
-  rateLimits.set(sessionId, info);
-  return info;
+  if (e.key === META_STORAGE_KEY) {
+    const nextMeta = parseMetaBlob(e.newValue);
+    const prevMeta = metaEntries;
+    metaEntries = nextMeta;
+    metaLoaded = true;
+    if (e.newValue === null) {
+      queueCounts.clear();
+      rateLimits.clear();
+      notify(null);
+      return;
+    }
+    const changedSids = new Set<string>();
+    for (const [sid, entry] of nextMeta) {
+      const prevCount = queueCounts.get(sid);
+      const prevRl = rateLimits.get(sid);
+      if (prevCount !== entry.queuedCount) {
+        queueCounts.set(sid, entry.queuedCount);
+        changedSids.add(sid);
+      }
+      if (!rateLimitEqual(prevRl, entry.rateLimit)) {
+        rateLimits.set(sid, entry.rateLimit);
+        changedSids.add(sid);
+      }
+    }
+    for (const sid of prevMeta.keys()) {
+      if (!nextMeta.has(sid)) {
+        queueCounts.delete(sid);
+        rateLimits.delete(sid);
+        changedSids.add(sid);
+      }
+    }
+    for (const sid of changedSids) {
+      notify(sid);
+    }
+    return;
+  }
+  const sid = sessionIdFromKey(e.key);
+  if (sid === null) return;
+  // Legacy per-session blob from another tab (or unit test): parse ONCE to
+  // refresh both caches, then notify subscribers in scope.
+  const parsed = parseLegacyEntry(e.newValue);
+  queueCounts.set(sid, parsed.queuedCount);
+  rateLimits.set(sid, parsed.rateLimit);
+  notify(sid);
 }
 
 // Subscribe to acp-state changes. `filter` scopes the listener to a
 // set of session ids; null receives every change. Fires for same-tab
-// writes (via the notify in setQueueCount) and cross-tab writes (storage
-// event). Returns an unsubscribe function. Mirrors subscribeDrafts.
+// writes (via the notify in setQueueCount / setRateLimit) and cross-tab
+// writes (shared module-level storage listener). Returns an unsubscribe
+// function. Mirrors subscribeDrafts.
 export function subscribeAcpState(cb: Listener, filter: ReadonlySet<string> | null = null): () => void {
+  if (!storageListenerAttached && typeof window !== "undefined") {
+    window.addEventListener("storage", handleStorageEvent);
+    storageListenerAttached = true;
+  }
   listeners.set(cb, filter);
-  const onStorage = (e: StorageEvent) => {
-    // localStorage.clear() in another tab leaves e.key null; drop the
-    // whole count cache and fire unconditionally.
-    if (e.key === null) {
-      queueCounts.clear();
-      rateLimits.clear();
-      cb();
-      return;
-    }
-    const sid = sessionIdFromKey(e.key);
-    if (sid === null) return;
-    // Refresh both caches from the cross-tab value (parsed once each) so
-    // the next snapshot read is consistent, then notify if in scope.
-    queueCounts.set(sid, parseQueuedCount(e.newValue) ?? 0);
-    rateLimits.set(sid, parseRateLimit(e.newValue));
-    if (filter === null || filter.has(sid)) cb();
-  };
-  window.addEventListener("storage", onStorage);
   return () => {
     listeners.delete(cb);
-    window.removeEventListener("storage", onStorage);
+    if (listeners.size === 0 && storageListenerAttached && typeof window !== "undefined") {
+      window.removeEventListener("storage", handleStorageEvent);
+      storageListenerAttached = false;
+    }
   };
 }

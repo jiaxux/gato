@@ -9,6 +9,7 @@
 // header and put output in a syntax-highlighted body.
 
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -51,10 +52,17 @@ import { parseJsonObject, pickFirst, pickStr, todoItemsFromArgs } from "../../li
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
 import { diffPair } from "../../lib/diffPair";
+import type { RichDiffHunk } from "../../lib/types";
 import { StringDiff } from "../diff/StringDiff";
 import { ToolErrorBody } from "./ToolErrorBody";
 import { classifyMcp, humanizeServer, humanizeVerb } from "../../lib/mcpClassify";
-import { cleanRecalledMemory, classifyMemory, parseMemoryFrontmatter, type MemoryHit } from "../../lib/memoryClassify";
+import {
+  cleanRecalledMemory,
+  classifyMemory,
+  isMemoryPath,
+  parseMemoryFrontmatter,
+  type MemoryHit,
+} from "../../lib/memoryClassify";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { reclassifyBash } from "../../lib/toolReclassify";
@@ -73,6 +81,9 @@ import { badgeLabel, badgeTone, resolveSkillSource } from "../../lib/skillProven
 interface Props {
   tool: ToolCall;
   result?: ActivityRow;
+  /** Pre-parsed `tool.args_preview` threaded from `ToolCard` so classifiers
+   *  and concrete cards do not repeat `JSON.parse` on the same string. */
+  args?: Record<string, unknown> | null;
 }
 
 /** Keys AcpRuntime smuggles through `args_preview` for renderer
@@ -88,24 +99,28 @@ function isAcpBookkeepingKey(key: string): boolean {
   );
 }
 
-/** Read the smuggled `_aoe_parent_tool_call_id` from a tool's
- *  args_preview. Present when the tool is a Claude sub-agent (Task)
- *  child; falsy on top-level tools. See #1041. */
-function hasSubagentParent(tool: ToolCall): boolean {
-  const args = parseJsonObject(tool.args_preview);
+/** Read the smuggled `_aoe_parent_tool_call_id` from a tool's parsed args.
+ *  Present when the tool is a Claude sub-agent (Task) child; falsy on
+ *  top-level tools. See #1041. */
+function hasSubagentParent(args: Record<string, unknown> | null): boolean {
   return Boolean(pickStr(args, "_aoe_parent_tool_call_id"));
 }
 
-interface ToolCardProps extends Props {
+interface ToolCardProps {
+  tool: ToolCall;
+  result?: ActivityRow;
   /** True when rendered inside a SubagentCard body so the dispatcher
    *  doesn't re-wrap the child in the indented "↳ subagent" frame
    *  (the SubagentCard's own border already conveys the linkage). */
   nested?: boolean;
 }
 
-export function ToolCard({ tool, result, nested }: ToolCardProps) {
+export const ToolCard = memo(function ToolCard({ tool, result, nested }: ToolCardProps) {
   const profile = useAgentProfile();
-  const card = renderToolCard(tool, result, profile);
+  // Parse `tool.args_preview` once per tool card and thread the result into
+  // every classifier and concrete card renderer.
+  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  const card = renderToolCard(tool, result, profile, args);
   // Structured media/resources the agent shipped at completion render
   // below the per-kind card, regardless of tool kind. See #1818.
   const media = result?.output?.length ? <ToolOutputMedia blocks={result.output} /> : null;
@@ -117,11 +132,11 @@ export function ToolCard({ tool, result, nested }: ToolCardProps) {
   ) : (
     card
   );
-  if (!nested && hasSubagentParent(tool)) {
+  if (!nested && hasSubagentParent(args)) {
     return <SubagentChildWrap>{content}</SubagentChildWrap>;
   }
   return content;
-}
+});
 
 /** Render a tool call's structured completion payload (#1818). Images and
  *  audio render inline (preferring an embedded base64 payload, falling back
@@ -175,7 +190,11 @@ function MediaPlaceholder({ icon, label }: { icon: ReactNode; label: string }) {
 function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
   switch (block.kind) {
     case "text":
-      return <pre className="whitespace-pre-wrap break-words font-mono text-xs text-text-secondary">{block.text}</pre>;
+      return (
+        <pre className="max-h-96 overflow-y-auto whitespace-pre-wrap break-words font-mono text-xs text-text-secondary">
+          {block.text}
+        </pre>
+      );
     case "image": {
       const src = block.data
         ? dataUri(block.mime_type, block.data)
@@ -219,7 +238,9 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
     case "resource": {
       if (block.text != null) {
         return (
-          <pre className="whitespace-pre-wrap break-words font-mono text-xs text-text-secondary">{block.text}</pre>
+          <pre className="max-h-96 overflow-y-auto whitespace-pre-wrap break-words font-mono text-xs text-text-secondary">
+            {block.text}
+          </pre>
         );
       }
       // A binary (blob) resource ships its bytes inline; offer them as a
@@ -258,64 +279,87 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
   }
 }
 
-function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile: AgentProfile) {
+const KNOWN_CARD_KINDS: ReadonlySet<string> = new Set([
+  "execute",
+  "read",
+  "edit",
+  "delete",
+  "search",
+  "fetch",
+  "think",
+]);
+
+function renderToolCard(
+  tool: ToolCall,
+  result: ActivityRow | undefined,
+  profile: AgentProfile,
+  args: Record<string, unknown> | null,
+) {
   // claude-agent-acp v0.37.0+ routes session-start memory recall
   // through the tool channel with structured metadata (upstream #703).
   // Render the dedicated card before falling through to the path-sniff
   // MemoryCard so adapters that emit the structured shape don't end up
   // double-classified.
   if (tool.memory_recall) {
-    return <MemoryRecallCard tool={tool} result={result} />;
+    return <MemoryRecallCard tool={tool} result={result} args={args} />;
   }
-  const memory = classifyMemory(tool);
-  if (memory.isMemory) {
-    return <MemoryCard tool={tool} result={result} hit={memory} />;
+  const argPath = pickStr(args, "path", "file_path", "filePath", "filename");
+  if (argPath && isMemoryPath(argPath)) {
+    const memory = classifyMemory(tool);
+    if (memory.isMemory) {
+      return <MemoryCard tool={tool} result={result} args={args} hit={memory} />;
+    }
   }
-  const mcp = classifyMcp(tool, profile);
-  if (mcp.isMcp) {
-    return <McpToolCard tool={tool} result={result} server={mcp.server} verb={mcp.verb} />;
+  if (tool.name || pickStr(args, "_aoe_title")) {
+    const mcp = classifyMcp(tool, profile);
+    if (mcp.isMcp) {
+      return <McpToolCard tool={tool} result={result} args={args} server={mcp.server} verb={mcp.verb} />;
+    }
   }
   if (profile.capabilities.skills) {
-    const skill = classifySkill(tool, profile);
+    const skill = classifySkill(tool, profile, args);
     if (skill.isSkill) {
-      return <SkillToolCard tool={tool} result={result} skillName={skill.name} />;
+      return <SkillToolCard tool={tool} result={result} args={args} skillName={skill.name} />;
     }
   }
   if (profile.capabilities.todos) {
-    const todos = classifyTodoWrite(tool, profile);
+    const todos = classifyTodoWrite(tool, profile, args);
     if (todos.isTodoWrite) {
-      return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
+      return <TodoUpdateCard tool={tool} result={result} args={args} todos={todos.todos} />;
     }
   }
   if (profile.capabilities.wakeup) {
-    const schedule = classifySchedule(tool, profile);
+    const schedule = classifySchedule(tool, profile, args);
     if (schedule.kind) {
-      return <ScheduleToolCard tool={tool} result={result} kind={schedule.kind} />;
+      return <ScheduleToolCard tool={tool} result={result} args={args} kind={schedule.kind} />;
     }
   }
-  const harness = classifyHarnessTool(tool, profile);
+  const harness = classifyHarnessTool(tool, profile, args);
   if (harness.kind) {
-    return <HarnessToolCard tool={tool} result={result} kind={harness.kind} />;
+    return <HarnessToolCard tool={tool} result={result} args={args} kind={harness.kind} />;
   }
-  const { kind, provenance } = reclassifyBash(tool);
+  const { kind, provenance } =
+    tool.kind === "execute" && typeof args?.command === "string"
+      ? reclassifyBash(tool)
+      : { kind: tool.kind, provenance: null };
   const effectiveKind = resolveEffectiveKind(tool, kind, profile);
   switch (effectiveKind) {
     case "execute":
-      return <ExecuteToolCard tool={tool} result={result} />;
+      return <ExecuteToolCard tool={tool} result={result} args={args} />;
     case "read":
-      return <ReadToolCard tool={tool} result={result} />;
+      return <ReadToolCard tool={tool} result={result} args={args} />;
     case "edit":
-      return <EditToolCard tool={tool} result={result} />;
+      return <EditToolCard tool={tool} result={result} args={args} />;
     case "delete":
-      return <DeleteToolCard tool={tool} result={result} />;
+      return <DeleteToolCard tool={tool} result={result} args={args} />;
     case "search":
-      return <SearchToolCard tool={tool} result={result} provenance={provenance} />;
+      return <SearchToolCard tool={tool} result={result} args={args} provenance={provenance} />;
     case "fetch":
-      return <FetchToolCard tool={tool} result={result} />;
+      return <FetchToolCard tool={tool} result={result} args={args} />;
     case "think":
-      return <ThinkToolCard tool={tool} result={result} />;
+      return <ThinkToolCard tool={tool} result={result} args={args} />;
     default:
-      return <GenericToolCard tool={tool} result={result} />;
+      return <GenericToolCard tool={tool} result={result} args={args} />;
   }
 }
 
@@ -325,8 +369,7 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
  *  tools that don't take advantage of `ToolKind` (codex `shell`,
  *  gemini `run_shell_command`, etc.) still land on the right card. */
 function resolveEffectiveKind(tool: ToolCall, reclassifiedKind: string, profile: AgentProfile): string {
-  const known: ReadonlySet<string> = new Set(["execute", "read", "edit", "delete", "search", "fetch", "think"]);
-  if (known.has(reclassifiedKind)) {
+  if (KNOWN_CARD_KINDS.has(reclassifiedKind)) {
     return reclassifiedKind;
   }
   const name = tool.name?.trim() ?? "";
@@ -589,6 +632,16 @@ export function formatDurationMs(ms: number): string {
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
+function countLines(text: string): number {
+  let count = 1;
+  let idx = text.indexOf("\n");
+  while (idx !== -1) {
+    count++;
+    idx = text.indexOf("\n", idx + 1);
+  }
+  return count;
+}
+
 function truncateLines(
   text: string,
   max: number,
@@ -640,26 +693,33 @@ function unwrapMarkdownFence(text: string): {
   return { text: m[2] ?? "", lang: m[1] ?? null };
 }
 
+const HIGHLIGHT_EXPAND_STEP = 200;
+const HIGHLIGHT_SHIKI_MAX_CHARS = 50_000;
+
 function HighlightedBlock({ text, language, maxLines = 20 }: { text: string; language?: string; maxLines?: number }) {
-  const [html, setHtml] = useState<string | null>(null);
-  const [showAll, setShowAll] = useState(false);
+  const [htmlState, setHtmlState] = useState<{ key: string; html: string } | null>(null);
+  const [extraLines, setExtraLines] = useState(0);
   const shiki = useShikiTheme();
-  const unwrapped = unwrapMarkdownFence(text);
+  const unwrapped = useMemo(() => unwrapMarkdownFence(text), [text]);
   const effectiveText = unwrapped.text;
   const effectiveLang = unwrapped.lang ?? language;
-  const { shown, truncated } = truncateLines(effectiveText, showAll ? 1_000_000 : maxLines);
+  const { shown, truncated } = useMemo(
+    () => truncateLines(effectiveText, maxLines + extraLines),
+    [effectiveText, maxLines, extraLines],
+  );
 
   // ANSI fast path: when the text carries SGR escape sequences (e.g.
   // `gls --color=always`, `git status --color=always`), Shiki's bash
   // grammar can't handle them; it would either render the literal
   // `[01;34m` noise or fail to highlight at all. Render the styled
   // segments directly instead.
-  const ansi = hasAnsi(shown);
+  const ansi = useMemo(() => hasAnsi(shown), [shown]);
+  const overShikiLimit = shown.length > HIGHLIGHT_SHIKI_MAX_CHARS;
+  const highlightKey = `${effectiveLang ?? ""}:${shiki.theme}:${shiki.appearance}:${shown}`;
 
   useEffect(() => {
-    if (ansi) return;
+    if (ansi || overShikiLimit || !effectiveLang) return;
     let cancelled = false;
-    if (!effectiveLang) return;
     (async () => {
       try {
         const langKey = langKeyForExt(effectiveLang) ?? effectiveLang;
@@ -671,7 +731,7 @@ function HighlightedBlock({ text, language, maxLines = 20 }: { text: string; lan
           lang: langKey,
           theme: resolvedTheme,
         });
-        setHtml(out);
+        setHtmlState({ key: highlightKey, html: out });
       } catch {
         // unknown language; fall back to plain
       }
@@ -679,7 +739,9 @@ function HighlightedBlock({ text, language, maxLines = 20 }: { text: string; lan
     return () => {
       cancelled = true;
     };
-  }, [effectiveLang, shown, shiki.theme, shiki.appearance, ansi]);
+  }, [effectiveLang, shown, shiki.theme, shiki.appearance, ansi, overShikiLimit, highlightKey]);
+
+  const html = !ansi && !overShikiLimit && htmlState?.key === highlightKey ? htmlState.html : null;
 
   return (
     <div className="border-t border-surface-800 bg-surface-950">
@@ -687,21 +749,23 @@ function HighlightedBlock({ text, language, maxLines = 20 }: { text: string; lan
         <AnsiBlock text={shown} />
       ) : html ? (
         <div
-          className="overflow-x-auto px-3 py-2 text-xs [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0"
+          className="max-h-96 overflow-y-auto overflow-x-auto px-3 py-2 text-xs [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0"
           dangerouslySetInnerHTML={{ __html: html }}
         />
       ) : (
-        <pre className="overflow-x-auto px-3 py-2 text-xs font-mono text-text-secondary whitespace-pre-wrap break-all">
+        <pre className="max-h-96 overflow-y-auto overflow-x-auto px-3 py-2 text-xs font-mono text-text-secondary whitespace-pre-wrap break-all">
           {shown}
         </pre>
       )}
       {truncated > 0 && (
         <button
           type="button"
-          onClick={() => setShowAll(true)}
+          onClick={() => setExtraLines((n) => n + HIGHLIGHT_EXPAND_STEP)}
           className="block w-full border-t border-surface-800 px-3 py-1 text-center text-[11px] text-text-dim hover:bg-surface-800"
         >
-          Show {truncated} more line{truncated === 1 ? "" : "s"}
+          {truncated > HIGHLIGHT_EXPAND_STEP
+            ? `Show next ${HIGHLIGHT_EXPAND_STEP} lines (${truncated} more)`
+            : `Show ${truncated} more line${truncated === 1 ? "" : "s"}`}
         </button>
       )}
     </div>
@@ -715,7 +779,7 @@ function HighlightedBlock({ text, language, maxLines = 20 }: { text: string; lan
 function AnsiBlock({ text }: { text: string }) {
   const segments = useMemo(() => parseAnsi(text), [text]);
   return (
-    <pre className="overflow-x-auto px-3 py-2 text-xs font-mono text-text-primary whitespace-pre">
+    <pre className="max-h-96 overflow-y-auto overflow-x-auto px-3 py-2 text-xs font-mono text-text-primary whitespace-pre">
       {segments.map((seg, i) => (
         <span key={i} style={ansiSegmentStyle(seg.style)}>
           {seg.text}
@@ -741,9 +805,12 @@ function ansiSegmentStyle(style: AnsiStyle): CSSProperties {
 
 /* ── execute (bash) ─────────────────────────────────────────────── */
 
-function ExecuteToolCard({ tool, result }: Props) {
+function ExecuteToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
-  const args = parseJsonObject(tool.args_preview);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const argCommand = pickStr(args, "command", "cmd", "args");
   // Fallback chain: real command → ACP-provided title (forwarded via
   // _aoe_title in AcpRuntime) → tool's own kind/name. Never show
@@ -757,7 +824,7 @@ function ExecuteToolCard({ tool, result }: Props) {
   const meta =
     output && status !== "running" ? (
       <span className="hidden md:inline text-[11px] text-text-dim">
-        {unwrapMarkdownFence(output).text.split("\n").length} lines
+        {countLines(unwrapMarkdownFence(output).text)} lines
       </span>
     ) : undefined;
 
@@ -832,10 +899,13 @@ function ClickableFilePath({ rawPath, display }: { rawPath: string; display: Rea
 
 /* ── read ───────────────────────────────────────────────────────── */
 
-function ReadToolCard({ tool, result }: Props) {
+function ReadToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
   const { fileRefSession } = useAcpFileRef();
-  const args = parseJsonObject(tool.args_preview);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const argPath = pickStr(args, "path", "file_path", "filePath", "filename");
   const title = pickStr(args, "_aoe_title");
   const rawPath = pickFirst(argPath, title, tool.name) ?? "(unknown file)";
@@ -846,7 +916,7 @@ function ReadToolCard({ tool, result }: Props) {
   const [open, setOpen] = useToolCardExpansion(status);
 
   const meta = content && (
-    <span className="hidden md:inline text-[11px] text-text-dim">{content.split("\n").length} lines</span>
+    <span className="hidden md:inline text-[11px] text-text-dim">{countLines(content)} lines</span>
   );
 
   return (
@@ -886,10 +956,13 @@ function formatRange(args: Record<string, unknown> | null): string | null {
 
 /* ── edit / write ───────────────────────────────────────────────── */
 
-function EditToolCard({ tool, result }: Props) {
+function EditToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
   const { fileRefSession } = useAcpFileRef();
-  const args = parseJsonObject(tool.args_preview);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const argPath = pickStr(args, "path", "file_path", "filePath", "filename");
   const title = pickStr(args, "_aoe_title");
   // Codex (and any ACP agent) attaches structured per-file diffs via
@@ -909,19 +982,28 @@ function EditToolCard({ tool, result }: Props) {
   const verb = isEdit ? "edit" : "write";
   const multiFile = structuredDiffs.length > 1;
 
-  const { adds, dels } = useMemo(() => {
+  // Compute diffPair once and retain the resulting hunks to pass straight to
+  // StringDiff instead of running Myers diff a second time on expand.
+  const { adds, dels, structuredHunks, legacyHunk } = useMemo(() => {
     const ds = tool.diffs ?? [];
     if (ds.length > 0) {
-      return ds.reduce(
-        (acc, d) => {
-          const p = diffPair(d.old_text ?? "", d.new_text ?? "");
-          return { adds: acc.adds + p.adds, dels: acc.dels + p.dels };
-        },
-        { adds: 0, dels: 0 },
-      );
+      let totalAdds = 0;
+      let totalDels = 0;
+      const hunks: RichDiffHunk[] = [];
+      for (const d of ds) {
+        const p = diffPair(d.old_text ?? "", d.new_text ?? "");
+        totalAdds += p.adds;
+        totalDels += p.dels;
+        hunks.push(p.hunk);
+      }
+      return { adds: totalAdds, dels: totalDels, structuredHunks: hunks, legacyHunk: null as RichDiffHunk | null };
     }
-    return diffPair(legacyOld, legacyNew);
-  }, [tool.diffs, legacyOld, legacyNew]);
+    if (!hasLegacyDiff) {
+      return { adds: 0, dels: 0, structuredHunks: null as RichDiffHunk[] | null, legacyHunk: null as RichDiffHunk | null };
+    }
+    const p = diffPair(legacyOld, legacyNew);
+    return { adds: p.adds, dels: p.dels, structuredHunks: null as RichDiffHunk[] | null, legacyHunk: p.hunk };
+  }, [tool.diffs, hasLegacyDiff, legacyOld, legacyNew]);
   const meta = hasDiff && (adds > 0 || dels > 0) && (
     <span className="hidden md:inline text-[11px]">
       <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
@@ -959,14 +1041,14 @@ function EditToolCard({ tool, result }: Props) {
                       {relativeDisplayPath(d.path, fileRefSession)}
                     </div>
                   )}
-                  <StringDiff oldText={d.old_text ?? ""} newText={d.new_text ?? ""} filePath={d.path} />
+                  <StringDiff hunk={structuredHunks?.[i]} filePath={d.path} />
                 </div>
               ))}
             </div>
           ) : (
             hasLegacyDiff && (
               <div className="border-t border-surface-800 bg-surface-950">
-                <StringDiff oldText={legacyOld} newText={legacyNew} filePath={path} />
+                <StringDiff hunk={legacyHunk ?? undefined} filePath={path} />
               </div>
             )
           )}
@@ -978,10 +1060,13 @@ function EditToolCard({ tool, result }: Props) {
 
 /* ── delete ─────────────────────────────────────────────────────── */
 
-function DeleteToolCard({ tool, result }: Props) {
+function DeleteToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
   const { fileRefSession } = useAcpFileRef();
-  const args = parseJsonObject(tool.args_preview);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const argPath = pickStr(args, "path", "file_path", "filePath", "filename");
   const title = pickStr(args, "_aoe_title");
   const rawPath = pickFirst(argPath, title, tool.name) ?? "(unknown file)";
@@ -1017,16 +1102,19 @@ interface SearchProps extends Props {
   provenance?: "bash" | null;
 }
 
-function SearchToolCard({ tool, result, provenance }: SearchProps) {
+function SearchToolCard({ tool, result, args: providedArgs, provenance }: SearchProps) {
   const status = statusFor(result);
-  const args = parseJsonObject(tool.args_preview);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const argQuery = pickStr(args, "query", "pattern", "q", "search");
   const argCommand = pickStr(args, "command");
   const title = pickStr(args, "_aoe_title");
   const query = pickFirst(argQuery, title, argCommand, tool.name) ?? "(no query)";
   const path = pickStr(args, "path", "directory", "scope");
   const output = result?.text ?? "";
-  const lines = output ? output.split("\n").filter(Boolean) : [];
+  const lines = useMemo(() => (output ? output.split("\n").filter(Boolean) : []), [output]);
   const [open, setOpen] = useToolCardExpansion(status);
 
   return (
@@ -1075,9 +1163,12 @@ function SearchToolCard({ tool, result, provenance }: SearchProps) {
 
 /* ── fetch ──────────────────────────────────────────────────────── */
 
-function FetchToolCard({ tool, result }: Props) {
+function FetchToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
-  const args = parseJsonObject(tool.args_preview);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const argUrl = pickStr(args, "url", "uri", "endpoint");
   const title = pickStr(args, "_aoe_title");
   const url = pickFirst(argUrl, title, tool.name) ?? "(no url)";
@@ -1130,9 +1221,10 @@ interface TodoItem {
 function classifyTodoWrite(
   tool: ToolCall,
   profile: AgentProfile,
+  parsedArgs?: Record<string, unknown> | null,
 ): { isTodoWrite: true; todos: TodoItem[] } | { isTodoWrite: false } {
   if (!profile.capabilities.todos) return { isTodoWrite: false };
-  const args = parseJsonObject(tool.args_preview);
+  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObject(tool.args_preview);
   // Array-presence, not item count: an empty `todos: []` is a real
   // clear-list snapshot, while a non-todo think tool carries no `todos`
   // key at all. Gating on length rejected legitimate clears. See #2003.
@@ -1259,7 +1351,7 @@ interface TodoGroupChild {
  *  pending/in_progress/completed mix is current); expanding reveals
  *  each individual update in order so the plan's evolution during the
  *  turn stays auditable. See #1468. */
-export function TodoGroupCard({ items }: { items: TodoGroupChild[] }) {
+export const TodoGroupCard = memo(function TodoGroupCard({ items }: { items: TodoGroupChild[] }) {
   const profile = useAgentProfile();
   const [open, setOpen] = useState(false);
   const snapshots = useMemo(
@@ -1335,7 +1427,7 @@ export function TodoGroupCard({ items }: { items: TodoGroupChild[] }) {
       }
     />
   );
-}
+});
 
 /* ── skill ──────────────────────────────────────────────────────── */
 
@@ -1345,12 +1437,16 @@ export function TodoGroupCard({ items }: { items: TodoGroupChild[] }) {
  *  reclassify on (case-insensitive) name + args presence so the structured view
  *  shows what skill ran without making the user expand a JSON blob.
  *  See #1062. */
-function classifySkill(tool: ToolCall, profile: AgentProfile): { isSkill: true; name: string } | { isSkill: false } {
+function classifySkill(
+  tool: ToolCall,
+  profile: AgentProfile,
+  parsedArgs?: Record<string, unknown> | null,
+): { isSkill: true; name: string } | { isSkill: false } {
   if (tool.kind !== "other") return { isSkill: false };
   const title = tool.name?.trim().toLowerCase() ?? "";
   const names = profile.specialTitles.skillNames;
   if (!names.includes(title)) return { isSkill: false };
-  const args = parseJsonObject(tool.args_preview);
+  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObject(tool.args_preview);
   const name = pickStr(args, "skill", "name", "skill_name") ?? "skill";
   return { isSkill: true, name };
 }
@@ -1359,13 +1455,15 @@ interface SkillProps extends Props {
   skillName: string;
 }
 
-function SkillToolCard({ tool, result, skillName }: SkillProps) {
+function SkillToolCard({ tool, result, args: providedArgs, skillName }: SkillProps) {
   const status = statusFor(result);
   const sessionId = useAcpSessionId();
   const [open, setOpen] = useToolCardExpansion(status);
-  // Memo on the raw string so downstream memos see a stable args reference
-  // and don't recompute every render.
-  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  // Reuse pre-parsed args from ToolCard when available.
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const output = result?.text ?? "";
 
   // Provenance badge (#3052): resolves the same skill index the composer's
@@ -1412,7 +1510,7 @@ function SkillToolCard({ tool, result, skillName }: SkillProps) {
                 <span>input</span>
                 <CopyButton text={inputJson} />
               </div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
+              <pre className="max-h-96 overflow-y-auto overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
                 {inputJson}
               </pre>
             </div>
@@ -1438,7 +1536,7 @@ interface ToolGroupItem {
  *  text. The activity log is unchanged; this is presentation only,
  *  matching how the Claude Code CLI condenses silent investigation
  *  phases. See #1057. */
-export function ToolGroupCard({ items }: { items: ToolGroupItem[] }) {
+export const ToolGroupCard = memo(function ToolGroupCard({ items }: { items: ToolGroupItem[] }) {
   const runningCount = items.filter((i) => !i.result).length;
   const errorCount = items.filter((i) => i.result && i.result.kind === "tool_error").length;
   // No err rollup on the group header. A single failed child in an
@@ -1495,7 +1593,7 @@ export function ToolGroupCard({ items }: { items: ToolGroupItem[] }) {
       }
     />
   );
-}
+});
 
 /* ── subagent ───────────────────────────────────────────────────── */
 
@@ -1522,7 +1620,7 @@ interface SubagentProps {
  *  tailer event arrives (or if the record is gone), it degrades to a
  *  neutral "runs in background" card. The SDK launch-marker body (which
  *  carries an internal agent id) is never rendered. */
-export function AsyncSubagentCard({ tool }: { tool: ToolCall }) {
+export const AsyncSubagentCard = memo(function AsyncSubagentCard({ tool }: { tool: ToolCall }) {
   const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
   const description = pickStr(args, "description", "_aoe_title") ?? tool.name ?? "Subagent task";
   const agent = useBackgroundAgentFor(tool.id);
@@ -1569,7 +1667,7 @@ export function AsyncSubagentCard({ tool }: { tool: ToolCall }) {
       navigate={openPane !== undefined}
     />
   );
-}
+});
 
 /** Unwrap opencode's off-protocol subagent report envelope
  *  (`<task ...><task_result>...</task_result></task>`) to the inner
@@ -1583,7 +1681,7 @@ export function extractTaskResult(text: string): string {
   return match ? match[1]!.trim() : text;
 }
 
-export function SubagentCard({ tool, result, children }: SubagentProps) {
+export const SubagentCard = memo(function SubagentCard({ tool, result, children }: SubagentProps) {
   const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
   const description = pickStr(args, "description", "_aoe_title") ?? tool.name ?? "Subagent task";
 
@@ -1663,7 +1761,7 @@ export function SubagentCard({ tool, result, children }: SubagentProps) {
       }
     />
   );
-}
+});
 
 function summariseKinds(items: ToolGroupItem[], errorCount: number = 0): string | null {
   const counts = new Map<string, number>();
@@ -1711,13 +1809,15 @@ interface McpProps extends Props {
   verb: string;
 }
 
-function McpToolCard({ tool, result, server, verb }: McpProps) {
+function McpToolCard({ tool, result, args: providedArgs, server, verb }: McpProps) {
   const status = statusFor(result);
   const sessionId = useAcpSessionId();
   const [open, setOpen] = useToolCardExpansion(status);
-  // Memo on the raw string so downstream memos see a stable args reference
-  // and don't recompute every render.
-  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  // Reuse pre-parsed args from ToolCard when available.
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const output = result?.text ?? "";
 
   // Pull a short single-field arg preview for the header so the user
@@ -1774,7 +1874,7 @@ function McpToolCard({ tool, result, server, verb }: McpProps) {
                 <span>input</span>
                 <CopyButton text={inputJson} />
               </div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
+              <pre className="max-h-96 overflow-y-auto overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
                 {inputJson}
               </pre>
             </div>
@@ -1797,11 +1897,14 @@ interface MemoryCardProps extends Props {
  *  it via plain Read/Edit/Write, so the upstream tool kind is the same
  *  as any other file op. We branch on the path predicate in
  *  classifyMemory and render here. See issue #1071. */
-function MemoryCard({ tool, result, hit }: MemoryCardProps) {
+function MemoryCard({ tool, result, args: providedArgs, hit }: MemoryCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
 
-  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
 
   const content = useMemo<string>(() => {
     if (hit.verb === "recalled") return result?.text ?? "";
@@ -1886,28 +1989,37 @@ function MemoryCard({ tool, result, hit }: MemoryCardProps) {
  *  user-driven reads of memory files, never the session-start load
  *  the agent received before any prompt was sent. The structured tool
  *  call now makes the load visible. */
-function MemoryRecallCard({ tool, result }: Props) {
+function MemoryRecallCard({ tool, result, args }: Props) {
   const status = statusFor(result);
   const recall = tool.memory_recall;
   const [open, setOpen] = useToolCardExpansion(status);
 
+  const isSynthesize = recall?.mode === "synthesize";
+  const rawSynthesized = recall?.synthesized_text ?? "";
+  const synthesized = useMemo(
+    () => (isSynthesize && rawSynthesized ? cleanRecalledMemory(rawSynthesized) : ""),
+    [isSynthesize, rawSynthesized],
+  );
+  // Render the cleaned memory body as markdown only when expanded so collapsed
+  // cards avoid synchronous marked + DOMPurify parsing on every render.
+  // We use `marked` rather than the structured-view `<Markdown>` component
+  // because that one requires the assistant-ui runtime provider (it throws
+  // "requires an AuiProvider" outside the transcript), the same reason
+  // CommentMarkdown exists. The `.acp-markdown` class reuses the panel's
+  // prose styling. `marked` does not sanitize HTML, so the parsed output is
+  // run through DOMPurify before it reaches dangerouslySetInnerHTML; the
+  // recalled text is agent-surfaced and could carry an injected payload.
+  const synthesizedHtml = useMemo(
+    () => (open && isSynthesize && synthesized ? DOMPurify.sanitize(marked.parse(synthesized, { async: false }) as string) : ""),
+    [open, isSynthesize, synthesized],
+  );
+
   if (!recall) {
     // Defensive: dispatcher only enters this branch when memory_recall
     // is set, but type narrowing requires the check.
-    return <GenericToolCard tool={tool} result={result} />;
+    return <GenericToolCard tool={tool} result={result} args={args} />;
   }
   const paths = recall.paths ?? [];
-  const synthesized = cleanRecalledMemory(recall.synthesized_text ?? "");
-  const isSynthesize = recall.mode === "synthesize";
-  // Render the cleaned memory body as markdown. We use `marked` rather
-  // than the structured-view `<Markdown>` component because that one
-  // requires the assistant-ui runtime provider (it throws "requires an
-  // AuiProvider" outside the transcript), the same reason CommentMarkdown
-  // exists. The `.acp-markdown` class reuses the panel's prose styling.
-  // `marked` does not sanitize HTML, so the parsed output is run through
-  // DOMPurify before it reaches dangerouslySetInnerHTML; the recalled
-  // text is agent-surfaced and could carry an injected payload.
-  const synthesizedHtml = isSynthesize ? DOMPurify.sanitize(marked.parse(synthesized, { async: false }) as string) : "";
 
   const primary = isSynthesize ? (
     <span>Synthesised memory</span>
@@ -1974,9 +2086,10 @@ function MemoryRecallCard({ tool, result }: Props) {
 function classifySchedule(
   tool: ToolCall,
   profile: AgentProfile,
+  parsedArgs?: Record<string, unknown> | null,
 ): { kind: "wakeup" | "cron_create" | "cron_list" | "cron_delete" | null } {
   if (tool.kind !== "other") return { kind: null };
-  const args = parseJsonObject(tool.args_preview);
+  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObject(tool.args_preview);
   // ACP titles come through the `_aoe_title` smuggle; the tool's own
   // `name` is usually the same value but matching both keeps us robust
   // to upstream relabels (e.g. claude-agent-acp future kind handling).
@@ -2030,10 +2143,13 @@ interface ScheduleProps extends Props {
   kind: "wakeup" | "cron_create" | "cron_list" | "cron_delete";
 }
 
-function ScheduleToolCard({ tool, result, kind }: ScheduleProps) {
+function ScheduleToolCard({ tool, result, args: providedArgs, kind }: ScheduleProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
-  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const output = result?.text ?? "";
 
   // Hide the bookkeeping fields and (for wakeup) the `prompt` field:
@@ -2127,7 +2243,7 @@ function ScheduleToolCard({ tool, result, kind }: ScheduleProps) {
                 <span>input</span>
                 <CopyButton text={inputJson} />
               </div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
+              <pre className="max-h-96 overflow-y-auto overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
                 {inputJson}
               </pre>
             </div>
@@ -2138,7 +2254,7 @@ function ScheduleToolCard({ tool, result, kind }: ScheduleProps) {
                 <span>output</span>
                 <CopyButton text={output} />
               </div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-text-secondary whitespace-pre-wrap break-all">
+              <pre className="max-h-96 overflow-y-auto overflow-x-auto font-mono text-[11px] text-text-secondary whitespace-pre-wrap break-all">
                 {output}
               </pre>
             </div>
@@ -2165,9 +2281,10 @@ function ScheduleToolCard({ tool, result, kind }: ScheduleProps) {
 function classifyHarnessTool(
   tool: ToolCall,
   profile: AgentProfile,
+  parsedArgs?: Record<string, unknown> | null,
 ): { kind: "tool_search" | "monitor" | "task_stop" | null } {
   if (tool.kind !== "other") return { kind: null };
-  const args = parseJsonObject(tool.args_preview);
+  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObject(tool.args_preview);
   const title = (pickStr(args, "_aoe_title") ?? tool.name ?? "").trim();
   if (!profile.specialTitles.harnessNames.includes(title)) return { kind: null };
   switch (title) {
@@ -2186,10 +2303,13 @@ interface HarnessProps extends Props {
   kind: "tool_search" | "monitor" | "task_stop";
 }
 
-function HarnessToolCard({ tool, result, kind }: HarnessProps) {
+function HarnessToolCard({ tool, result, args: providedArgs, kind }: HarnessProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
-  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  const args = useMemo(
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    [providedArgs, tool.args_preview],
+  );
   const output = result?.text ?? "";
 
   const inputJson = useMemo<string>(() => {
@@ -2264,7 +2384,7 @@ function HarnessToolCard({ tool, result, kind }: HarnessProps) {
                 <span>input</span>
                 <CopyButton text={inputJson} />
               </div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
+              <pre className="max-h-96 overflow-y-auto overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
                 {inputJson}
               </pre>
             </div>
@@ -2275,7 +2395,7 @@ function HarnessToolCard({ tool, result, kind }: HarnessProps) {
                 <span>output</span>
                 <CopyButton text={output} />
               </div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-text-secondary whitespace-pre-wrap break-all">
+              <pre className="max-h-96 overflow-y-auto overflow-x-auto font-mono text-[11px] text-text-secondary whitespace-pre-wrap break-all">
                 {output}
               </pre>
             </div>
@@ -2310,7 +2430,7 @@ function GenericToolCard({ tool, result }: Props) {
                 <span>input</span>
                 <CopyButton text={tool.args_preview} />
               </div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
+              <pre className="max-h-96 overflow-y-auto overflow-x-auto font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all">
                 {tool.args_preview}
               </pre>
             </div>
@@ -2321,7 +2441,7 @@ function GenericToolCard({ tool, result }: Props) {
                 <span>output</span>
                 <CopyButton text={output} />
               </div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-text-secondary whitespace-pre-wrap break-all">
+              <pre className="max-h-96 overflow-y-auto overflow-x-auto font-mono text-[11px] text-text-secondary whitespace-pre-wrap break-all">
                 {output}
               </pre>
             </div>

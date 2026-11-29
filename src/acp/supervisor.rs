@@ -451,6 +451,7 @@ pub struct Supervisor<S: BroadcastSink> {
 /// that session AND keeps the UI stuck on "Resuming…".
 pub(crate) struct ResumeReservation {
     pending: Arc<std::sync::Mutex<HashMap<String, ResumeKind>>>,
+    cancelled: Arc<std::sync::Mutex<HashSet<String>>>,
     session_id: String,
     /// Wakes any `wait_for_worker` parked on the supervisor's
     /// `worker_notify`. Cloned from the supervisor at construction
@@ -469,6 +470,10 @@ impl Drop for ResumeReservation {
         // reservation is still cleared instead of leaking.
         let session_id = std::mem::take(&mut self.session_id);
         lock_recover(&self.pending).remove(&session_id);
+        // Also clear any cancellation breadcrumb left behind if the resume
+        // exited early (error / panic) before reaching its pre-insert check;
+        // otherwise a stale entry would spuriously cancel the next spawn.
+        lock_recover(&self.cancelled).remove(&session_id);
         // Wake any wait_for_worker parked on the notify. Notify with
         // no waiters is a no-op so the cost on the hot path is just
         // the atomic store inside Notify.
@@ -1177,7 +1182,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return false;
             }
             let seq = current.saturating_add(1);
-            guard.insert(session_id.to_string(), seq);
+            if let Some(v) = guard.get_mut(session_id) {
+                *v = seq;
+            } else {
+                guard.insert(session_id.to_string(), seq);
+            }
             seq
         };
         self.sink.publish(
@@ -1492,7 +1501,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return spawn_config.agent_key.clone();
             }
         }
-        if let Ok(Some(record)) = crate::process::worker_registry::load(session_id) {
+        let sid = session_id.to_string();
+        if let Ok(Ok(Some(record))) =
+            tokio::task::spawn_blocking(move || crate::process::worker_registry::load(&sid)).await
+        {
             if !record.agent_key.is_empty() {
                 return record.agent_key;
             }
@@ -1500,13 +1512,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         "claude".to_string()
     }
 
-    /// Drop per-session bookkeeping (replay seq counter). Called when
-    /// the session is deleted or its view is switched away from
+    /// Drop per-session bookkeeping (replay seq counter and side-maps). Called
+    /// when the session is deleted or its view is switched away from
     /// structured view, so the next acp_enable starts a fresh conversation
-    /// from seq=1 with a clean replay buffer.
+    /// from seq=1 with a clean replay buffer and no stale respawn/compat state.
     pub fn forget_session(&self, session_id: &str) {
-        if let Ok(mut guard) = self.next_seqs.lock() {
-            guard.remove(session_id);
+        lock_recover(&self.next_seqs).remove(session_id);
+        lock_recover(&self.build_respawn_pending).remove(session_id);
+        lock_recover(&self.incompatible_binaries).remove(session_id);
+        lock_recover(&self.force_respawn).remove(session_id);
+        // Only clear `cancelled_resumes` when no resume is still pending:
+        // `shutdown` + `forget_session` run back-to-back, and an in-flight
+        // resume must still observe its cancellation breadcrumb (its own
+        // `ResumeReservation::drop` clears the breadcrumb once it exits).
+        if !lock_recover(&self.pending_resumes).contains_key(session_id) {
+            lock_recover(&self.cancelled_resumes).remove(session_id);
         }
     }
 
@@ -1571,6 +1591,30 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         kind: ResumeKind,
     ) -> Result<ResumeReservationOutcome, SupervisorError> {
+        // For bounded Spawn capacity accounting, scan the on-disk worker
+        // registry off-lock and off the async executor BEFORE taking `workers`
+        // and `pending_resumes`, so directory reads + liveness probes never
+        // stall other sessions. Attach does not count toward capacity, and an
+        // unbounded supervisor (`u32::MAX`, used in tests) can never hit the
+        // cap.
+        let live_registry_ids: Vec<String> = match kind {
+            ResumeKind::Spawn if self.max_concurrent_workers != u32::MAX => {
+                tokio::task::spawn_blocking(|| {
+                    crate::process::worker_registry::list()
+                        .map(|recs| {
+                            recs.into_iter()
+                                .filter(crate::process::worker_registry::is_record_live)
+                                .map(|r| r.session_id)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            }
+            ResumeKind::Spawn | ResumeKind::Attach => Vec::new(),
+        };
+
         let workers = self.workers.lock().await;
         if workers.contains_key(session_id) {
             return Ok(ResumeReservationOutcome::AlreadyPresent);
@@ -1588,16 +1632,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 // inserted into `workers`. Attach reservations don't
                 // contribute: they reattach to an existing live runner that
                 // is already counted in `registry_count`. See #1088.
-                let registry_count = crate::process::worker_registry::list()
-                    .map(|recs| {
-                        recs.into_iter()
-                            .filter(|r| {
-                                crate::process::worker_registry::is_record_live(r)
-                                    && !workers.contains_key(&r.session_id)
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
+                let registry_count = live_registry_ids
+                    .iter()
+                    .filter(|id| !workers.contains_key(id.as_str()))
+                    .count();
                 let pending_spawn_count = pending
                     .values()
                     .filter(|k| matches!(k, ResumeKind::Spawn))
@@ -1621,6 +1659,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         pending.insert(session_id.to_string(), kind);
         Ok(ResumeReservationOutcome::Reserved(ResumeReservation {
             pending: Arc::clone(&self.pending_resumes),
+            cancelled: Arc::clone(&self.cancelled_resumes),
             session_id: session_id.to_string(),
             notify: Arc::clone(&self.worker_notify),
         }))
@@ -1674,7 +1713,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .entry(agent.clone())
                     .or_insert_with(|| Arc::new(Mutex::new(())))
                     .clone();
-                Some(lock.lock_owned().await)
+                let guard = lock.lock_owned().await;
+                // Double-checked locking: re-check after acquiring the warmup
+                // lock so concurrent spawns waiting on the first installer
+                // drop the guard immediately and proceed in parallel once
+                // warmup completes. See #1088.
+                if lock_recover(&self.warmed_up_agents).contains(&agent) {
+                    drop(guard);
+                    None
+                } else {
+                    Some(guard)
+                }
             }
         };
 
@@ -2109,64 +2158,81 @@ impl<S: BroadcastSink> Supervisor<S> {
                         // respawn.
                         match &event {
                             Event::AcpSessionAssigned { acp_session_id } => {
-                                let mut guard = workers.lock().await;
-                                if let Some(handle) = guard.get_mut(&session_id) {
-                                    if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
-                                        info!(
-                                            target: "acp.supervisor",
-                                            session = %session_id,
-                                            acp_session_id = %acp_session_id,
-                                            "caching agent-assigned id for future respawn"
-                                        );
-                                        spawn_config.stored_acp_session_id =
-                                            Some(acp_session_id.clone());
-                                        // Import replay is one-shot: only the
-                                        // first successful session/load needs
-                                        // it. Clear it so an automatic respawn
-                                        // (crash/drain) suppresses replay against
-                                        // the now-populated event store instead
-                                        // of duplicating the transcript. See
-                                        // #2276.
-                                        spawn_config.seed_history_replay = false;
+                                {
+                                    let mut guard = workers.lock().await;
+                                    if let Some(handle) = guard.get_mut(&session_id) {
+                                        if let WorkerKind::Runner { spawn_config } =
+                                            &mut handle.kind
+                                        {
+                                            info!(
+                                                target: "acp.supervisor",
+                                                session = %session_id,
+                                                acp_session_id = %acp_session_id,
+                                                "caching agent-assigned id for future respawn"
+                                            );
+                                            spawn_config.stored_acp_session_id =
+                                                Some(acp_session_id.clone());
+                                            // Import replay is one-shot: only the
+                                            // first successful session/load needs
+                                            // it. Clear it so an automatic respawn
+                                            // (crash/drain) suppresses replay against
+                                            // the now-populated event store instead
+                                            // of duplicating the transcript. See
+                                            // #2276.
+                                            spawn_config.seed_history_replay = false;
+                                        }
                                     }
                                 }
-                                // Mirror into the on-disk registry so a fresh
-                                // `aoe serve` after a daemon restart issues
-                                // `session/load` instead of `session/new`.
-                                crate::process::worker_registry::update_stored_acp_session_id(
-                                    &session_id,
-                                    Some(acp_session_id),
-                                );
+                                // Mirror into the on-disk registry off the workers lock
+                                // and off the async executor so a fresh `aoe serve`
+                                // after a daemon restart issues `session/load` instead
+                                // of `session/new`.
+                                let sid = session_id.clone();
+                                let aid = acp_session_id.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    crate::process::worker_registry::update_stored_acp_session_id(
+                                        &sid,
+                                        Some(&aid),
+                                    );
+                                })
+                                .await;
                             }
                             Event::SessionContextReset { reason } => {
-                                let mut guard = workers.lock().await;
-                                if let Some(handle) = guard.get_mut(&session_id) {
-                                    if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
-                                        info!(
-                                            target: "acp.supervisor",
-                                            session = %session_id,
-                                            %reason,
-                                            "clearing cached id and any pending fork after a context reset"
-                                        );
-                                        spawn_config.stored_acp_session_id = None;
-                                        // Also drop any pending fork: a reset is
-                                        // emitted when session/fork fails or the
-                                        // agent can't fork. Without clearing this,
-                                        // a crash-respawn re-reads fork_from and
-                                        // re-issues the same failing session/fork
-                                        // (a bounded retry loop up to the respawn
-                                        // budget), and a healthy fork-unsupported
-                                        // fallback re-emits this reset on every
-                                        // respawn. The fork is one-shot; a respawn
-                                        // must resume the child (session/load), not
-                                        // re-fork the parent.
-                                        spawn_config.fork_from = None;
+                                {
+                                    let mut guard = workers.lock().await;
+                                    if let Some(handle) = guard.get_mut(&session_id) {
+                                        if let WorkerKind::Runner { spawn_config } =
+                                            &mut handle.kind
+                                        {
+                                            info!(
+                                                target: "acp.supervisor",
+                                                session = %session_id,
+                                                %reason,
+                                                "clearing cached id and any pending fork after a context reset"
+                                            );
+                                            spawn_config.stored_acp_session_id = None;
+                                            // Also drop any pending fork: a reset is
+                                            // emitted when session/fork fails or the
+                                            // agent can't fork. Without clearing this,
+                                            // a crash-respawn re-reads fork_from and
+                                            // re-issues the same failing session/fork
+                                            // (a bounded retry loop up to the respawn
+                                            // budget), and a healthy fork-unsupported
+                                            // fallback re-emits this reset on every
+                                            // respawn. The fork is one-shot; a respawn
+                                            // must resume the child (session/load), not
+                                            // re-fork the parent.
+                                            spawn_config.fork_from = None;
+                                        }
                                     }
                                 }
-                                crate::process::worker_registry::update_stored_acp_session_id(
-                                    &session_id,
-                                    None,
-                                );
+                                let sid = session_id.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    crate::process::worker_registry::update_stored_acp_session_id(
+                                        &sid, None,
+                                    );
+                                })
+                                .await;
                             }
                             _ => {}
                         }
@@ -2951,7 +3017,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             // subprocess dies; the runner cleans up its own files but
             // we also delete the registry entry here to handle the
             // case where the runner is wedged.
-            terminate_runner_for_session(session_id);
+            let id_for_term = session_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                terminate_runner_for_session(&id_for_term);
+            })
+            .await;
             // Publish `Stopped` so the UI clears any "thinking" state
             // and renders the reconnect banner immediately, instead of
             // waiting for the next reap tick. Skipped for stdio test
@@ -2972,46 +3042,55 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
             return Ok(());
         }
-        // No in-memory worker, but there may still be a detached
-        // runner in the registry (e.g. a previous daemon detached and
-        // shutdown is called against the disk-only entry).
-        if crate::process::worker_registry::load(session_id)
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            // If a resume is mid-handshake against this same runner,
-            // the SIGTERM below races the handshake; mark the session
-            // so attach's (or spawn's) pre-insert check bails instead
-            // of installing a worker pointing at a dying agent. Set
-            // the breadcrumb under the workers lock so the racing
-            // resume that re-acquires workers cannot observe an empty
-            // cancelled_resumes between our drop and its read.
-            // Sibling test: `shutdown_holds_workers_lock_across_cancelled_resumes_seed`.
-            if pending_has_it {
-                lock_recover(&self.cancelled_resumes).insert(session_id.to_string());
-            }
-            drop(workers);
-            terminate_runner_for_session(session_id);
-            return Ok(());
-        }
+        // No in-memory worker. If a resume is mid-handshake, seed
+        // `cancelled_resumes` BEFORE releasing `workers` so any racing
+        // resumer that acquires `workers` after our drop is guaranteed to
+        // observe the breadcrumb (covers both the pending-only and
+        // registry-terminate paths; see #1848 and sibling tests).
         if pending_has_it {
-            // Resume is mid-handshake. Mark it cancelled so the
-            // resume's pre-insert check (in `spawn` or `attach`)
-            // bails instead of installing an orphaned worker. Insert
-            // under the workers lock so a resume that re-acquires
-            // workers cannot observe an empty cancelled_resumes
-            // between our drop and its read. The reservation cleanup
-            // (ResumeReservation::Drop) clears `pending_resumes` on
-            // exit, so we don't have to.
-            // Sibling test: `shutdown_holds_workers_lock_across_cancelled_resumes_seed`.
             lock_recover(&self.cancelled_resumes).insert(session_id.to_string());
             drop(workers);
-            debug!(
-                target: "acp.supervisor",
-                session = %session_id,
-                "shutdown: resume in flight; marked for cancellation"
-            );
+            // Check and terminate any on-disk detached runner off-lock and
+            // off the async executor so disk I/O never stalls `workers`.
+            let id_for_term = session_id.to_string();
+            let had_record = tokio::task::spawn_blocking(move || {
+                let has = crate::process::worker_registry::load(&id_for_term)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if has {
+                    terminate_runner_for_session(&id_for_term);
+                }
+                has
+            })
+            .await
+            .unwrap_or(false);
+            if !had_record {
+                debug!(
+                    target: "acp.supervisor",
+                    session = %session_id,
+                    "shutdown: resume in flight; marked for cancellation"
+                );
+            }
+            return Ok(());
+        }
+        // No in-memory worker and no pending resume: release `workers` BEFORE
+        // probing the on-disk registry for a detached runner.
+        drop(workers);
+        let id_for_term = session_id.to_string();
+        let had_record = tokio::task::spawn_blocking(move || {
+            let has = crate::process::worker_registry::load(&id_for_term)
+                .ok()
+                .flatten()
+                .is_some();
+            if has {
+                terminate_runner_for_session(&id_for_term);
+            }
+            has
+        })
+        .await
+        .unwrap_or(false);
+        if had_record {
             return Ok(());
         }
         Err(SupervisorError::UnknownSession(session_id.into()))
@@ -3115,13 +3194,18 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
         };
 
-        let record = match crate::process::worker_registry::load(&session_id)
-            .map_err(|e| SupervisorError::Acp(AcpError::Spawn(format!("registry load: {e}"))))?
-        {
-            Some(r) if crate::process::worker_registry::is_record_live(&r) => r,
-            Some(_) | None => {
-                return Err(SupervisorError::UnknownSession(session_id));
-            }
+        let id_for_load = session_id.clone();
+        let record = tokio::task::spawn_blocking(move || {
+            crate::process::worker_registry::load(&id_for_load)
+                .map(|opt| opt.filter(crate::process::worker_registry::is_record_live))
+        })
+        .await
+        .map_err(|e| {
+            SupervisorError::Acp(AcpError::Spawn(format!("registry load task failed: {e}")))
+        })?
+        .map_err(|e| SupervisorError::Acp(AcpError::Spawn(format!("registry load: {e}"))))?;
+        let Some(record) = record else {
+            return Err(SupervisorError::UnknownSession(session_id));
         };
 
         // Prefer the persisted registry key; fall back to the legacy
@@ -3243,7 +3327,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             record.source_profile.clone(),
         )
         .await?;
-        crate::process::worker_registry::mark_attached(&session_id);
+        let id_for_mark = session_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::process::worker_registry::mark_attached(&id_for_mark);
+        })
+        .await;
 
         let inbound = client
             .take_inbound()
@@ -3295,8 +3383,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         drop(workers);
         self.worker_notify.notify_waiters();
 
-        self.cancel_orphaned_approvals(&session_id);
-        self.cancel_orphaned_elicitations(&session_id);
+        self.cancel_orphaned_approvals(&session_id).await;
+        self.cancel_orphaned_elicitations(&session_id).await;
         Ok(())
     }
 
@@ -3318,8 +3406,13 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// wedge (parked `session/request_permission`) is unblocked
     /// separately by the runner's outstanding-request cancellation on
     /// detach. No-op when there are no stale nonces.
-    fn cancel_orphaned_approvals(&self, session_id: &str) {
-        let stale_nonces = self.sink.unresolved_approval_nonces(session_id);
+    async fn cancel_orphaned_approvals(&self, session_id: &str) {
+        let sink = Arc::clone(&self.sink);
+        let sid = session_id.to_string();
+        let stale_nonces =
+            tokio::task::spawn_blocking(move || sink.unresolved_approval_nonces(&sid))
+                .await
+                .unwrap_or_default();
         if stale_nonces.is_empty() {
             return;
         }
@@ -3359,8 +3452,13 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// when the same restart had a parked approval, and an elicitation
     /// without an approval rides whatever turn state the replay rebuilt.
     /// No-op when there are no stale nonces.
-    fn cancel_orphaned_elicitations(&self, session_id: &str) {
-        let stale_nonces = self.sink.unresolved_elicitation_nonces(session_id);
+    async fn cancel_orphaned_elicitations(&self, session_id: &str) {
+        let sink = Arc::clone(&self.sink);
+        let sid = session_id.to_string();
+        let stale_nonces =
+            tokio::task::spawn_blocking(move || sink.unresolved_elicitation_nonces(&sid))
+                .await
+                .unwrap_or_default();
         if stale_nonces.is_empty() {
             return;
         }
@@ -3458,29 +3556,74 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Returns the list of restart-pending session ids so the reconciler
     /// can re-enable auto-spawn for them on the next tick.
     pub async fn reap_user_stopped(&self) -> Vec<String> {
-        // Snapshot candidate session ids without holding the workers lock
-        // across the registry read or the publish/teardown — the
-        // teardown takes the client lock and we don't want to nest.
-        let candidates: Vec<String> = {
+        // Snapshot live runner-managed session ids under the lock, then drop
+        // the lock before touching disk so the 2s poll never stalls concurrent
+        // prompts/spawns/attaches behind filesystem I/O.
+        let live_ids: Vec<String> = {
             let workers = self.workers.lock().await;
             workers
                 .iter()
                 .filter(|(_, h)| matches!(h.kind, WorkerKind::Runner { .. } | WorkerKind::Attached))
                 .map(|(id, _)| id.clone())
-                .filter(|id| matches!(crate::process::worker_registry::load(id), Ok(None)))
+                .collect()
+        };
+        if live_ids.is_empty() {
+            return Vec::new();
+        }
+
+        // Single `read_dir` on `acp-workers/` in `spawn_blocking` instead of
+        // N separate `worker_registry::load` + JSON parses under `workers`.
+        let candidates: Vec<String> = tokio::task::spawn_blocking(move || {
+            let Ok(dir) = crate::process::worker_registry::workers_dir() else {
+                return Vec::new();
+            };
+            let present: HashSet<String> = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd
+                    .flatten()
+                    .filter_map(|entry| {
+                        let name = entry.file_name();
+                        let s = name.to_str()?;
+                        s.strip_suffix(".json").map(str::to_string)
+                    })
+                    .collect(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+                Err(_) => return Vec::new(),
+            };
+            live_ids
+                .into_iter()
+                .filter(|id| !present.contains(id))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // Re-lock once to remove only confirmed user-stopped workers, then
+        // release the lock before teardown and shutdown awaits.
+        let removed: Vec<(String, WorkerHandle)> = {
+            let mut workers = self.workers.lock().await;
+            candidates
+                .into_iter()
+                .filter_map(|id| workers.remove(&id).map(|h| (id, h)))
                 .collect()
         };
 
         let mut restart_pending: Vec<String> = Vec::new();
-        for id in candidates {
-            let removed = self.workers.lock().await.remove(&id);
-            let Some(handle) = removed else { continue };
+        for (id, handle) in removed {
             // Consume the restart marker (if any) and pick the publish
             // reason. The marker is cleared regardless of which branch
             // fires so a leaked file (e.g. from a CLI that crashed
             // between `mark_restart_pending` and `delete`) can't poison
             // a subsequent user-initiated stop.
-            let is_restart = crate::process::worker_registry::take_restart_marker(&id);
+            let id_for_marker = id.clone();
+            let is_restart = tokio::task::spawn_blocking(move || {
+                crate::process::worker_registry::take_restart_marker(&id_for_marker)
+            })
+            .await
+            .unwrap_or(false);
             let reason = if is_restart {
                 "restart_pending"
             } else {
@@ -3544,14 +3687,23 @@ async fn restart_decision(
     workers: &Arc<Mutex<HashMap<String, WorkerHandle>>>,
     session_id: &str,
 ) -> RestartDecision {
-    let mut guard = workers.lock().await;
-    let Some(handle) = guard.get_mut(session_id) else {
-        debug!(
-            target: "acp.supervisor",
-            session = %session_id,
-            "restart_decision: worker entry gone (shutdown / delete)"
-        );
-        return RestartDecision::Gone;
+    // Determine whether this worker exists and is runner-managed under a
+    // short lock, then drop the lock before checking the on-disk registry so
+    // sync disk I/O never stalls `workers`.
+    let runner_managed = {
+        let guard = workers.lock().await;
+        let Some(handle) = guard.get(session_id) else {
+            debug!(
+                target: "acp.supervisor",
+                session = %session_id,
+                "restart_decision: worker entry gone (shutdown / delete)"
+            );
+            return RestartDecision::Gone;
+        };
+        matches!(
+            handle.kind,
+            WorkerKind::Runner { .. } | WorkerKind::Attached
+        )
     };
     // Registry-deletion signal: if the on-disk record for this session
     // was removed but we still hold a WorkerHandle, the user terminated
@@ -3567,12 +3719,13 @@ async fn restart_decision(
     // registry-gone signal is meaningful for both. `Stdio` test
     // fixtures have no registry entry by construction and must be
     // skipped here so the "gone" check doesn't tear them down.
-    let runner_managed = matches!(
-        handle.kind,
-        WorkerKind::Runner { .. } | WorkerKind::Attached
-    );
     if runner_managed {
-        let registry_gone = matches!(crate::process::worker_registry::load(session_id), Ok(None));
+        let sid = session_id.to_string();
+        let registry_gone = tokio::task::spawn_blocking(move || {
+            matches!(crate::process::worker_registry::load(&sid), Ok(None))
+        })
+        .await
+        .unwrap_or(false);
         if registry_gone {
             debug!(
                 target: "acp.supervisor",
@@ -3582,6 +3735,15 @@ async fn restart_decision(
             return RestartDecision::UserStopped;
         }
     }
+    let mut guard = workers.lock().await;
+    let Some(handle) = guard.get_mut(session_id) else {
+        debug!(
+            target: "acp.supervisor",
+            session = %session_id,
+            "restart_decision: worker entry gone (shutdown / delete)"
+        );
+        return RestartDecision::Gone;
+    };
     let now = Instant::now();
     let window_start = now - RESTART_WINDOW;
     let pre_count = handle.restart_history.len();
@@ -3625,9 +3787,12 @@ fn next_seq(next_seqs: &SeqMap, session_id: &str) -> u64 {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let entry = guard.entry(session_id.to_string()).or_insert(0);
-    *entry = entry.saturating_add(1);
-    *entry
+    if let Some(entry) = guard.get_mut(session_id) {
+        *entry = entry.saturating_add(1);
+        return *entry;
+    }
+    guard.insert(session_id.to_string(), 1);
+    1
 }
 
 /// Take a `std::sync::Mutex` guard, recovering the inner data if
@@ -6179,8 +6344,13 @@ cursor-acp-bridge = "agent acp"
             .unwrap()
             .insert("s-sync-drop".into(), ResumeKind::Spawn);
 
+        let cancelled: Arc<std::sync::Mutex<HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+        cancelled.lock().unwrap().insert("s-sync-drop".into());
+
         let reservation = ResumeReservation {
             pending: Arc::clone(&pending),
+            cancelled: Arc::clone(&cancelled),
             session_id: "s-sync-drop".into(),
             notify: Arc::new(tokio::sync::Notify::new()),
         };
@@ -6189,6 +6359,10 @@ cursor-acp-bridge = "agent acp"
         assert!(
             !pending.lock().unwrap().contains_key("s-sync-drop"),
             "Drop must remove the reservation synchronously"
+        );
+        assert!(
+            !cancelled.lock().unwrap().contains("s-sync-drop"),
+            "Drop must also remove stale cancellation breadcrumb"
         );
     }
 
@@ -6215,6 +6389,7 @@ cursor-acp-bridge = "agent acp"
 
         let reservation = ResumeReservation {
             pending: Arc::clone(&pending),
+            cancelled: Arc::new(std::sync::Mutex::new(HashSet::new())),
             session_id: "s-poison".into(),
             notify: Arc::new(tokio::sync::Notify::new()),
         };
@@ -6242,6 +6417,7 @@ cursor-acp-bridge = "agent acp"
             .insert("s-notify".into(), ResumeKind::Spawn);
         let reservation = ResumeReservation {
             pending: Arc::clone(&sup.pending_resumes),
+            cancelled: Arc::clone(&sup.cancelled_resumes),
             session_id: "s-notify".into(),
             notify: Arc::clone(&sup.worker_notify),
         };
@@ -7122,7 +7298,7 @@ cursor-acp-bridge = "agent acp"
         let sink =
             VecSink::with_stale_nonces(vec![Nonce("nonce-a".into()), Nonce("nonce-b".into())]);
         let sup = Supervisor::new(sink.clone());
-        sup.cancel_orphaned_approvals("s-attach");
+        sup.cancel_orphaned_approvals("s-attach").await;
         let frames = sink.frames.lock().unwrap().clone();
         assert_eq!(
             frames.len(),
@@ -7166,7 +7342,7 @@ cursor-acp-bridge = "agent acp"
         let sink =
             VecSink::with_stale_elicitation_nonces(vec![Nonce("e-a".into()), Nonce("e-b".into())]);
         let sup = Supervisor::new(sink.clone());
-        sup.cancel_orphaned_elicitations("s-attach");
+        sup.cancel_orphaned_elicitations("s-attach").await;
         let frames = sink.frames.lock().unwrap().clone();
         assert_eq!(
             frames.len(),
@@ -7189,7 +7365,7 @@ cursor-acp-bridge = "agent acp"
     async fn cancel_orphaned_elicitations_noop_when_empty() {
         let sink = VecSink::new();
         let sup = Supervisor::new(sink.clone());
-        sup.cancel_orphaned_elicitations("s-attach");
+        sup.cancel_orphaned_elicitations("s-attach").await;
         assert!(sink.frames.lock().unwrap().is_empty());
     }
 
@@ -7201,10 +7377,39 @@ cursor-acp-bridge = "agent acp"
     async fn cancel_orphaned_approvals_noop_when_empty() {
         let sink = VecSink::new();
         let sup = Supervisor::new(sink.clone());
-        sup.cancel_orphaned_approvals("s-attach");
+        sup.cancel_orphaned_approvals("s-attach").await;
         assert!(
             sink.frames.lock().unwrap().is_empty(),
             "no nonces means no published frames"
         );
+    }
+
+    #[tokio::test]
+    async fn forget_session_clears_all_per_session_maps() {
+        let sup = Supervisor::new(VecSink::new());
+        let _ = next_seq(&sup.next_seqs, "s-clean");
+        sup.mark_build_respawn_pending("s-clean");
+        sup.mark_incompatible_binary("s-clean", "claude-agent-acp");
+        sup.force_respawn.lock().unwrap().insert("s-clean".into());
+        sup.cancelled_resumes
+            .lock()
+            .unwrap()
+            .insert("s-clean".into());
+
+        sup.forget_session("s-clean");
+
+        assert!(!sup.next_seqs.lock().unwrap().contains_key("s-clean"));
+        assert!(!sup
+            .build_respawn_pending
+            .lock()
+            .unwrap()
+            .contains("s-clean"));
+        assert!(!sup
+            .incompatible_binaries
+            .lock()
+            .unwrap()
+            .contains_key("s-clean"));
+        assert!(!sup.force_respawn.lock().unwrap().contains("s-clean"));
+        assert!(!sup.cancelled_resumes.lock().unwrap().contains("s-clean"));
     }
 }

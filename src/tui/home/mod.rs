@@ -5629,19 +5629,20 @@ impl HomeView {
         let col_off = col.saturating_sub(view.pane.x) as usize;
 
         #[cfg(feature = "serve")]
-        let structured_lines = self
-            .structured_preview
-            .as_ref()
-            .filter(|v| v.session_id() == inst.id)
-            .map(|v| v.selection_text(view.pane.width));
-        #[cfg(feature = "serve")]
-        let lines = match structured_lines.as_ref() {
-            Some(text) => text,
-            None => self.active_preview_cache().parsed_text.as_ref()?,
-        };
-        #[cfg(not(feature = "serve"))]
+        if matches!(self.view_mode, ViewMode::Structured) {
+            if let Some(sv) = self
+                .structured_preview
+                .as_ref()
+                .filter(|v| v.session_id() == inst.id)
+            {
+                return sv.with_wrapped_line(view.pane.width, line_idx, |opt_line| {
+                    let line = opt_line?;
+                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    super::media_preview::extract_media_path_at_col(&plain, col_off, root)
+                });
+            }
+        }
         let lines = self.active_preview_cache().parsed_text.as_ref()?;
-
         let line = lines.lines.get(line_idx)?;
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         super::media_preview::extract_media_path_at_col(&plain, col_off, root)

@@ -27,7 +27,12 @@
 // rattle spinner, ApprovalCard) and slot them into assistant-ui's
 // component-injection points.
 
-import { AssistantRuntimeProvider, useExternalStoreRuntime, type ThreadMessageLike } from "@assistant-ui/react";
+import {
+  AssistantRuntimeProvider,
+  useExternalStoreRuntime,
+  type AppendMessage,
+  type ThreadMessageLike,
+} from "@assistant-ui/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { useAcpSession } from "../../hooks/useAcpSession";
@@ -39,13 +44,22 @@ import type {
   PromptAttachmentInput,
   ToolCall,
 } from "../../lib/acpTypes";
-import { hasTodoArrayArgsText, parseJsonObject } from "../../lib/acpArgs";
+import {
+  findLastClearedIndex,
+  getCachedLastClearedIndex,
+  setCachedLastClearedIndex,
+} from "../../lib/acpHistoryWindow";
 import { clearDraft, getDraftAttachments, setDraftAttachments } from "../../lib/acpDrafts";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { type AgentProfile, DEFAULT_AGENT_PROFILE, isSubagentToolName } from "../../lib/agentProfiles";
 import { useCancelEscalation } from "./useCancelEscalation";
+
+/** Module-scoped identity converter so `@assistant-ui/core`'s
+ *  `ThreadMessageConverter` WeakMap cache retains converted messages across
+ *  renders instead of invalidating on every streaming token. */
+const IDENTITY_CONVERT = (m: ThreadMessageLike) => m;
 
 // Re-exported for existing tests that import it from this module; the
 // implementation now lives alongside the escalation hook. See #2237.
@@ -209,15 +223,19 @@ export function AcpRuntime({
     if (optimistic.length === 0) return windowedActivity;
     const serverIds = new Set(acp.state.activity.map((r) => r.id));
     const pending = optimistic.filter((o) => !serverIds.has(o.id));
-    return pending.length > 0 ? windowedActivity.concat(pending) : windowedActivity;
+    if (pending.length === 0) return windowedActivity;
+    const combined = windowedActivity.concat(pending);
+    const cachedClear = getCachedLastClearedIndex(windowedActivity);
+    if (cachedClear !== undefined) {
+      setCachedLastClearedIndex(combined, cachedClear);
+    }
+    return combined;
   }, [windowedActivity, acp.state.optimisticRows, acp.state.activity]);
 
-  // Memoise the activity → ThreadMessageLike conversion. The function
-  // walks the activity array, allocates a new AssistantBuilder
-  // per turn, and produces brand-new message objects. Without
-  // useMemo, every parent re-render (e.g. WS heartbeat, hover state)
-  // re-builds the transcript and assistant-ui treats every
-  // message as changed. Memo on the inputs the function reads.
+  // Memoise the activity → ThreadMessageLike conversion. Completed turns are
+  // structurally shared via WeakMap caches inside `activityToThreadMessages`
+  // so only the active trailing turn allocates new message objects while
+  // streaming.
   const messages = useMemo(
     () =>
       activityToThreadMessages(
@@ -230,11 +248,9 @@ export function AcpRuntime({
     [displayActivity, acp.state.turnActive, showClearedTurns, agentProfile],
   );
 
-  const runtime = useExternalStoreRuntime<ThreadMessageLike>({
-    messages,
-    isRunning: acp.state.turnActive,
-    convertMessage: (m) => m,
-    onNew: async (msg) => {
+  const sendPrompt = acp.sendPrompt;
+  const onNew = useCallback(
+    async (msg: AppendMessage) => {
       // assistant-ui hands us an AppendMessage with mixed parts. Flatten
       // text parts into one string; the composer stages attachments
       // separately (assistant-ui's own attachment system is unused), so
@@ -265,10 +281,22 @@ export function AcpRuntime({
       pendingAttachmentsRef.current = [];
       setDraftAttachments(sessionId, []);
       setPendingAttachments([]);
-      await acp.sendPrompt(text, attachments);
+      await sendPrompt(text, attachments);
     },
-    onCancel,
-  });
+    [sessionId, sendPrompt],
+  );
+
+  const runtimeAdapter = useMemo(
+    () => ({
+      messages,
+      isRunning: acp.state.turnActive,
+      convertMessage: IDENTITY_CONVERT,
+      onNew,
+      onCancel,
+    }),
+    [messages, acp.state.turnActive, onNew, onCancel],
+  );
+  const runtime = useExternalStoreRuntime<ThreadMessageLike>(runtimeAdapter);
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -309,6 +337,224 @@ export function AcpRuntime({
   );
 }
 
+interface AssistantTurnCacheEntry {
+  rows: readonly ActivityRow[];
+  todosEnabled: boolean;
+  profile: AgentProfile;
+  message: ThreadMessageLike;
+}
+
+// WeakMap structural-sharing caches keyed by immutable ActivityRow object
+// references. Completed historical turns return the exact same ThreadMessageLike
+// reference across streaming updates so `@assistant-ui/core`'s converter cache
+// and React.memo skip all completed messages and only rebuild the active tail.
+const standaloneMessageCache = new WeakMap<ActivityRow, ThreadMessageLike>();
+const assistantTurnCache = new WeakMap<ActivityRow, AssistantTurnCacheEntry>();
+const runningTailCache = new WeakMap<ThreadMessageLike, ThreadMessageLike>();
+
+function isStandaloneRow(kind: ActivityRow["kind"]): boolean {
+  return (
+    kind === "session_cleared" ||
+    kind === "user_prompt" ||
+    kind === "elicitation_answered" ||
+    kind === "user_diff_comments" ||
+    kind === "context_reset" ||
+    kind === "compacted" ||
+    kind === "summary"
+  );
+}
+
+function buildStandaloneMessage(row: ActivityRow): ThreadMessageLike {
+  const cached = standaloneMessageCache.get(row);
+  if (cached) return cached;
+  let msg: ThreadMessageLike;
+  if (row.kind === "session_cleared") {
+    msg = {
+      id: `assistant-${row.id}`,
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: `> ⚠️ **Conversation cleared**; ${row.text.replace(/^Conversation cleared,?\s*/, "")}`,
+        },
+      ],
+      createdAt: parseDate(row.at),
+    };
+  } else if (row.kind === "user_prompt") {
+    // `ThreadMessageLike["content"]` is a readonly array, so build the
+    // parts via spreads rather than push. Images become image parts;
+    // audio / embedded resources have no inline player here yet, so
+    // surface them as a labelled chip line.
+    const parts = [
+      ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
+      ...(row.attachments ?? []).map((att) =>
+        att.kind === "image"
+          ? { type: "image" as const, image: att.url }
+          : {
+              type: "text" as const,
+              text: `📎 ${att.name ?? att.kind} (${att.mimeType})`,
+            },
+      ),
+    ];
+    msg = {
+      id: row.id,
+      role: "user",
+      content: parts.length > 0 ? parts : [{ type: "text", text: "" }],
+      createdAt: parseDate(row.at),
+    };
+  } else if (row.kind === "elicitation_answered") {
+    // The user's answer to an AskUserQuestion / elicitation form. Render
+    // as a user-authored message so the picked answer reads like the
+    // user's turn (mirrors how Claude Code shows it), but keep it a
+    // distinct row kind so it never folds into prompt grouping. The
+    // structured pairs ride on metadata for richer rendering. See #2209.
+    msg = {
+      id: row.id,
+      role: "user",
+      content: [{ type: "text", text: row.text }],
+      metadata: row.elicitationAnswers ? { custom: { elicitationAnswers: row.elicitationAnswers } } : undefined,
+      createdAt: parseDate(row.at),
+    };
+  } else if (row.kind === "user_diff_comments") {
+    // A typed diff-comments prompt. The assembled markdown is the
+    // user-visible / agent body (and the fallback if the card can't
+    // render); the structured payload rides on the message metadata
+    // so UserText can render the rich DiffCommentsUserCard without
+    // parsing any sentinel. See #1123.
+    msg = {
+      id: row.id,
+      role: "user",
+      content: [{ type: "text", text: row.text }],
+      metadata: row.diffComments ? { custom: { diffComments: row.diffComments } } : undefined,
+      createdAt: parseDate(row.at),
+    };
+  } else if (row.kind === "context_reset") {
+    // `session/load` fallback after an `aoe serve` restart: model's
+    // window is empty even though we replay the prior transcript.
+    // Renders the amber-callout divider; the parallel
+    // ContextPrimerBanner offers the recovery affordance.
+    msg = {
+      id: `assistant-${row.id}`,
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: `> ⚠️ **Conversation context reset**; ${row.text}`,
+        },
+      ],
+      createdAt: parseDate(row.at),
+    };
+  } else if (row.kind === "compacted") {
+    // `/compact` completion: the model's window has been replaced
+    // by a summary while the rendered transcript stays put. Same
+    // amber-callout shape as a true context reset, different
+    // header. No primer banner fires (see #1109); the model still
+    // has continuity through the summary.
+    const body = row.text.replace(/^Conversation compacted[;,]?\s*/, "");
+    msg = {
+      id: `assistant-${row.id}`,
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: `> ⚠️ **Conversation compacted**; ${body}`,
+        },
+      ],
+      createdAt: parseDate(row.at),
+    };
+  } else {
+    // `summary`: aoe-generated recap of the conversation so far (see #2808). A
+    // blockquote callout with the summary body; distinct header from
+    // the compaction divider since this is our own summary, not the
+    // model's context replacement.
+    msg = {
+      id: `assistant-${row.id}`,
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: `> 📝 **Summary of conversation so far**\n>\n${row.text
+            .split("\n")
+            .map((line) => `> ${line}`)
+            .join("\n")}`,
+        },
+      ],
+      createdAt: parseDate(row.at),
+    };
+  }
+  standaloneMessageCache.set(row, msg);
+  return msg;
+}
+
+function buildAssistantTurnMessage(
+  effectiveRows: readonly ActivityRow[],
+  start: number,
+  end: number,
+  todosEnabled: boolean,
+  profile: AgentProfile,
+): ThreadMessageLike {
+  const firstRow = effectiveRows[start]!;
+  const len = end - start;
+  const cached = assistantTurnCache.get(firstRow);
+  if (
+    cached &&
+    cached.todosEnabled === todosEnabled &&
+    cached.profile === profile &&
+    cached.rows.length === len
+  ) {
+    let same = true;
+    for (let k = 0; k < len; k += 1) {
+      if (cached.rows[k] !== effectiveRows[start + k]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return cached.message;
+  }
+
+  const builder = new AssistantBuilder(firstRow.id, firstRow.at);
+  for (let i = start; i < end; i += 1) {
+    const row = effectiveRows[i]!;
+    if (row.kind === "message") {
+      builder.appendText(row.text);
+    } else if (row.kind === "tool_start" && row.tool) {
+      builder.appendToolCall(row.tool);
+    } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
+      builder.completeToolCall(
+        row.toolCallId ?? row.id.replace(/^(done|stopped)-/, ""),
+        row.kind === "tool_error",
+        row.kind === "tool_stopped",
+        row.text,
+        row.at,
+        row.asyncSubagent ?? false,
+      );
+    } else if (row.kind === "thinking") {
+      // Thinking is rendered by the global rattle spinner, not the
+      // message stream.
+    } else if (row.kind === "empty_output") {
+      // Synthesised when the agent finished a turn without emitting any
+      // text or tool calls (e.g. interactive-only slash commands like
+      // /usage, /status, /memory in claude-agent-acp; see upstream
+      // issue agentclientprotocol/claude-agent-acp#642). Surface it as
+      // a tiny muted notice instead of leaving the assistant bubble
+      // empty.
+      builder.appendText(`_${row.text}_`);
+    } else {
+      // Unknown kind: surface as a tiny text part so we don't lose
+      // the data, but don't make it the whole message.
+      builder.appendText(row.text);
+    }
+  }
+  const message = builder.build(todosEnabled, profile);
+  assistantTurnCache.set(firstRow, {
+    rows: effectiveRows.slice(start, end),
+    todosEnabled,
+    profile,
+    message,
+  });
+  return message;
+}
+
 /**
  * Convert the flat `ActivityRow` log into the message tree assistant-ui
  * expects. Each `user_prompt` opens a new user message; subsequent
@@ -334,203 +580,33 @@ export function activityToThreadMessages(
   // /clears collapse cumulatively. See #1101.
   let effectiveRows: readonly ActivityRow[] = rows;
   if (!showClearedTurns) {
-    let lastClearIndex = -1;
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      if (rows[i]!.kind === "session_cleared") {
-        lastClearIndex = i;
-        break;
-      }
-    }
+    const lastClearIndex = findLastClearedIndex(rows);
     if (lastClearIndex >= 0) {
       effectiveRows = rows.slice(lastClearIndex);
     }
   }
 
   const messages: ThreadMessageLike[] = [];
-  let currentAssistant: AssistantBuilder | null = null;
+  let assistantStart = -1;
 
-  const flushAssistant = () => {
-    if (!currentAssistant) return;
-    messages.push(currentAssistant.build(todosEnabled, profile));
-    currentAssistant = null;
+  const flushAssistant = (endIdx: number) => {
+    if (assistantStart < 0) return;
+    messages.push(buildAssistantTurnMessage(effectiveRows, assistantStart, endIdx, todosEnabled, profile));
+    assistantStart = -1;
   };
 
-  for (const row of effectiveRows) {
-    if (row.kind === "session_cleared") {
-      flushAssistant();
-      messages.push({
-        id: `assistant-${row.id}`,
-        role: "assistant",
-        content: [
-          {
-            type: "text",
-            text: `> ⚠️ **Conversation cleared**; ${row.text.replace(/^Conversation cleared,?\s*/, "")}`,
-          },
-        ],
-        createdAt: parseDate(row.at),
-      });
+  for (let i = 0; i < effectiveRows.length; i += 1) {
+    const row = effectiveRows[i]!;
+    if (isStandaloneRow(row.kind)) {
+      flushAssistant(i);
+      messages.push(buildStandaloneMessage(row));
       continue;
     }
-    if (row.kind === "user_prompt") {
-      flushAssistant();
-      // `ThreadMessageLike["content"]` is a readonly array, so build the
-      // parts via spreads rather than push. Images become image parts;
-      // audio / embedded resources have no inline player here yet, so
-      // surface them as a labelled chip line.
-      const parts = [
-        ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
-        ...(row.attachments ?? []).map((att) =>
-          att.kind === "image"
-            ? { type: "image" as const, image: att.url }
-            : {
-                type: "text" as const,
-                text: `📎 ${att.name ?? att.kind} (${att.mimeType})`,
-              },
-        ),
-      ];
-      messages.push({
-        id: row.id,
-        role: "user",
-        content: parts.length > 0 ? parts : [{ type: "text", text: "" }],
-        createdAt: parseDate(row.at),
-      });
-      continue;
-    }
-
-    if (row.kind === "elicitation_answered") {
-      // The user's answer to an AskUserQuestion / elicitation form. Render
-      // as a user-authored message so the picked answer reads like the
-      // user's turn (mirrors how Claude Code shows it), but keep it a
-      // distinct row kind so it never folds into prompt grouping. The
-      // structured pairs ride on metadata for richer rendering. See #2209.
-      flushAssistant();
-      messages.push({
-        id: row.id,
-        role: "user",
-        content: [{ type: "text", text: row.text }],
-        metadata: row.elicitationAnswers ? { custom: { elicitationAnswers: row.elicitationAnswers } } : undefined,
-        createdAt: parseDate(row.at),
-      });
-      continue;
-    }
-
-    if (row.kind === "user_diff_comments") {
-      // A typed diff-comments prompt. The assembled markdown is the
-      // user-visible / agent body (and the fallback if the card can't
-      // render); the structured payload rides on the message metadata
-      // so UserText can render the rich DiffCommentsUserCard without
-      // parsing any sentinel. See #1123.
-      flushAssistant();
-      messages.push({
-        id: row.id,
-        role: "user",
-        content: [{ type: "text", text: row.text }],
-        metadata: row.diffComments ? { custom: { diffComments: row.diffComments } } : undefined,
-        createdAt: parseDate(row.at),
-      });
-      continue;
-    }
-
-    if (row.kind === "context_reset") {
-      // `session/load` fallback after an `aoe serve` restart: model's
-      // window is empty even though we replay the prior transcript.
-      // Renders the amber-callout divider; the parallel
-      // ContextPrimerBanner offers the recovery affordance.
-      flushAssistant();
-      messages.push({
-        id: `assistant-${row.id}`,
-        role: "assistant",
-        content: [
-          {
-            type: "text",
-            text: `> ⚠️ **Conversation context reset**; ${row.text}`,
-          },
-        ],
-        createdAt: parseDate(row.at),
-      });
-      continue;
-    }
-
-    if (row.kind === "compacted") {
-      // `/compact` completion: the model's window has been replaced
-      // by a summary while the rendered transcript stays put. Same
-      // amber-callout shape as a true context reset, different
-      // header. No primer banner fires (see #1109); the model still
-      // has continuity through the summary.
-      flushAssistant();
-      const body = row.text.replace(/^Conversation compacted[;,]?\s*/, "");
-      messages.push({
-        id: `assistant-${row.id}`,
-        role: "assistant",
-        content: [
-          {
-            type: "text",
-            text: `> ⚠️ **Conversation compacted**; ${body}`,
-          },
-        ],
-        createdAt: parseDate(row.at),
-      });
-      continue;
-    }
-
-    if (row.kind === "summary") {
-      // aoe-generated recap of the conversation so far (see #2808). A
-      // blockquote callout with the summary body; distinct header from
-      // the compaction divider since this is our own summary, not the
-      // model's context replacement.
-      flushAssistant();
-      messages.push({
-        id: `assistant-${row.id}`,
-        role: "assistant",
-        content: [
-          {
-            type: "text",
-            text: `> 📝 **Summary of conversation so far**\n>\n${row.text
-              .split("\n")
-              .map((line) => `> ${line}`)
-              .join("\n")}`,
-          },
-        ],
-        createdAt: parseDate(row.at),
-      });
-      continue;
-    }
-
-    if (!currentAssistant) {
-      currentAssistant = new AssistantBuilder(row.id, row.at);
-    }
-
-    if (row.kind === "message") {
-      currentAssistant.appendText(row.text);
-    } else if (row.kind === "tool_start" && row.tool) {
-      currentAssistant.appendToolCall(row.tool);
-    } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
-      currentAssistant.completeToolCall(
-        row.toolCallId ?? row.id.replace(/^(done|stopped)-/, ""),
-        row.kind === "tool_error",
-        row.kind === "tool_stopped",
-        row.text,
-        row.at,
-        row.asyncSubagent ?? false,
-      );
-    } else if (row.kind === "thinking") {
-      // Thinking is rendered by the global rattle spinner, not the
-      // message stream.
-    } else if (row.kind === "empty_output") {
-      // Synthesised when the agent finished a turn without emitting any
-      // text or tool calls (e.g. interactive-only slash commands like
-      // /usage, /status, /memory in claude-agent-acp; see upstream
-      // issue agentclientprotocol/claude-agent-acp#642). Surface it as
-      // a tiny muted notice instead of leaving the assistant bubble
-      // empty.
-      currentAssistant.appendText(`_${row.text}_`);
-    } else {
-      // Unknown kind: surface as a tiny text part so we don't lose
-      // the data, but don't make it the whole message.
-      currentAssistant.appendText(row.text);
+    if (assistantStart < 0) {
+      assistantStart = i;
     }
   }
-  flushAssistant();
+  flushAssistant(effectiveRows.length);
 
   // While the agent is still working, leave the last assistant message
   // marked as "running" so assistant-ui knows to keep its skeleton/
@@ -540,10 +616,12 @@ export function activityToThreadMessages(
   if (turnActive) {
     const last = messages[messages.length - 1];
     if (last && last.role === "assistant") {
-      messages[messages.length - 1] = {
-        ...last,
-        status: { type: "running" },
-      };
+      let running = runningTailCache.get(last);
+      if (!running) {
+        running = { ...last, status: { type: "running" } };
+        runningTailCache.set(last, running);
+      }
+      messages[messages.length - 1] = running;
     }
   }
 
@@ -559,22 +637,32 @@ function parseDate(iso: string): Date | undefined {
 // JSON-only) shape. We model our parts loosely here and cast at build
 // time; the runtime only inspects fields it knows about and our
 // per-tool renderer (ToolCards.tsx) reads the rest off `argsText`.
-type DraftPart =
-  | { type: "text"; text: string }
-  | {
-      type: "tool-call";
-      toolCallId: string;
-      toolName: string;
-      argsText: string;
-      result?: { content: string; endedAt?: string; stopped?: boolean; async?: boolean };
-      isError?: boolean;
-    };
+type ToolCallDraftPart = {
+  type: "tool-call";
+  toolCallId: string;
+  toolName: string;
+  argsText: string;
+  result?: { content: string; endedAt?: string; stopped?: boolean; async?: boolean };
+  isError?: boolean;
+};
+
+type DraftPart = { type: "text"; text: string } | ToolCallDraftPart;
+
+/** Metadata extracted once in `AssistantBuilder.appendToolCall` so
+ *  `collapseSubagents` and `collapseToolRuns` never re-parse `argsText`. */
+interface ToolPartMeta {
+  parentToolCallId: string | null;
+  rawToolName: string | null;
+  isTodoWrite: boolean;
+}
 
 /** Mutable builder for an assistant message under construction. */
 class AssistantBuilder {
   private id: string;
   private createdAt?: Date;
   private parts: DraftPart[] = [];
+  private toolPartsById = new Map<string, ToolCallDraftPart>();
+  private metaByPart = new Map<DraftPart, ToolPartMeta>();
 
   constructor(id: string, createdAtIso: string) {
     this.id = `assistant-${id}`;
@@ -631,12 +719,28 @@ class AssistantBuilder {
     if (tool.memory_recall) {
       argsObj._aoe_memory_recall = tool.memory_recall;
     }
-    this.parts.push({
+
+    const parentRaw = argsObj._aoe_parent_tool_call_id;
+    const rawNameVal = argsObj._aoe_raw_tool_name;
+    const titleVal = argsObj._aoe_title;
+    const meta: ToolPartMeta = {
+      parentToolCallId: typeof parentRaw === "string" && parentRaw !== "" ? parentRaw : null,
+      rawToolName: typeof rawNameVal === "string" && rawNameVal !== "" ? rawNameVal : null,
+      isTodoWrite:
+        (typeof titleVal === "string" && titleVal.startsWith("Update TODOs")) || Array.isArray(argsObj.todos),
+    };
+
+    const part: ToolCallDraftPart = {
       type: "tool-call",
       toolCallId: tool.id,
       toolName: tool.kind || "other",
       argsText: JSON.stringify(argsObj),
-    });
+    };
+    this.parts.push(part);
+    this.metaByPart.set(part, meta);
+    if (!this.toolPartsById.has(tool.id)) {
+      this.toolPartsById.set(tool.id, part);
+    }
   }
 
   completeToolCall(
@@ -647,23 +751,20 @@ class AssistantBuilder {
     endedAt: string,
     async: boolean,
   ) {
-    for (const part of this.parts) {
-      if (part.type === "tool-call" && part.toolCallId === toolCallId) {
-        part.result = {
-          content: resultText,
-          endedAt,
-          stopped: stopped || undefined,
-          async: async || undefined,
-        };
-        part.isError = isError || undefined;
-        return;
-      }
-    }
+    const part = this.toolPartsById.get(toolCallId);
+    if (!part) return;
+    part.result = {
+      content: resultText,
+      endedAt,
+      stopped: stopped || undefined,
+      async: async || undefined,
+    };
+    part.isError = isError || undefined;
   }
 
   build(todosEnabled: boolean, profile: AgentProfile = DEFAULT_AGENT_PROFILE): ThreadMessageLike {
-    const subagentCollapsed = collapseSubagents(this.parts, profile);
-    const grouped = collapseToolRuns(subagentCollapsed, todosEnabled);
+    const subagentCollapsed = collapseSubagents(this.parts, profile, this.metaByPart);
+    const grouped = collapseToolRuns(subagentCollapsed, todosEnabled, this.metaByPart);
     return {
       id: this.id,
       role: "assistant",
@@ -677,53 +778,9 @@ class AssistantBuilder {
   }
 }
 
-function isTodoWriteArgsText(argsText: string, todosEnabled: boolean): boolean {
-  if (!todosEnabled) return false;
-  const parsed = parseJsonObject(argsText);
-  if (parsed) {
-    const title = parsed._aoe_title;
-    if (typeof title === "string" && title.startsWith("Update TODOs")) {
-      return true;
-    }
-  }
-  return hasTodoArrayArgsText(argsText);
-}
-
 /** Synthetic toolName for a Claude sub-agent (Task) and its child tool
  *  calls collapsed into one renderable part. See #1041 layer B. */
 export const SUBAGENT_TASK_NAME = "_aoe_subagent_task";
-
-/** Read the smuggled `_aoe_parent_tool_call_id` out of a tool-call
- *  part's argsText. Returns the parent's tool_call_id when the part
- *  represents a sub-agent child tool call; null for top-level calls. */
-function parentIdFromArgsText(argsText: string): string | null {
-  try {
-    const p = JSON.parse(argsText);
-    if (p && typeof p === "object" && !Array.isArray(p)) {
-      const v = (p as Record<string, unknown>)._aoe_parent_tool_call_id;
-      if (typeof v === "string" && v !== "") return v;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-/** Read the smuggled `_aoe_raw_tool_name` (immutable ACP wire name) out
- *  of a tool-call part's argsText. Returns null when absent. Mirrors
- *  parentIdFromArgsText. See #3070. */
-function rawToolNameFromArgsText(argsText: string): string | null {
-  try {
-    const p = JSON.parse(argsText);
-    if (p && typeof p === "object" && !Array.isArray(p)) {
-      const v = (p as Record<string, unknown>)._aoe_raw_tool_name;
-      if (typeof v === "string" && v !== "") return v;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
 
 /** Walk an assistant message's parts and collapse each parent-Task
  *  tool call plus its children (matched via `_aoe_parent_tool_call_id`)
@@ -739,31 +796,23 @@ function rawToolNameFromArgsText(argsText: string): string | null {
  *  a profile-declared subagent tool (matched by `raw_name`, e.g.
  *  opencode's off-protocol `task`) that has no streamed children. See
  *  #3070. */
-function collapseSubagents(parts: DraftPart[], profile: AgentProfile): DraftPart[] {
-  // Identify children + map child-index → parentToolCallId.
+function collapseSubagents(
+  parts: DraftPart[],
+  profile: AgentProfile,
+  metaByPart: ReadonlyMap<DraftPart, ToolPartMeta>,
+): DraftPart[] {
+  // Identify children + map child-index → parentToolCallId, async parents, and
+  // profile-declared subagent parents in a single pass with zero JSON.parse.
   const childToParent = new Map<number, string>();
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i];
-    if (!p || p.type !== "tool-call") continue;
-    const parentId = parentIdFromArgsText(p.argsText);
-    if (parentId) childToParent.set(i, parentId);
-  }
-  // Async sub-agent launches (Claude `Task` with isAsync) complete
-  // immediately and emit NO inline children: the real work runs
-  // off-protocol and never reports back on this stream. They carry
-  // `result.async` (forwarded from the backend `async_subagent` flag).
-  // Render them as a childless sub-agent card so they don't fall
-  // through to a generic tool card that leaks the launch marker body.
   const asyncParents = new Set<number>();
-  // Profile-declared subagent launches (opencode `task`) that run
-  // off-protocol with no streamed children and no async flag. Matched
-  // by the immutable wire name so a later title-overwrite can't hide them.
   const namedSubagentParents = new Set<number>();
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
     if (!p || p.type !== "tool-call") continue;
+    const meta = metaByPart.get(p);
+    if (meta?.parentToolCallId) childToParent.set(i, meta.parentToolCallId);
     if (p.result?.async) asyncParents.add(i);
-    else if (isSubagentToolName(rawToolNameFromArgsText(p.argsText), profile)) {
+    else if (isSubagentToolName(meta?.rawToolName ?? null, profile)) {
       namedSubagentParents.add(i);
     }
   }
@@ -935,7 +984,11 @@ function buildGroupChildren(run: DraftPart[]): {
  *  underlying tool-call data is preserved verbatim inside the group's
  *  argsText payload so the renderer can expand back to the original
  *  per-tool cards on click. */
-function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean): DraftPart[] {
+function collapseToolRuns(
+  parts: DraftPart[],
+  todosEnabled: boolean,
+  metaByPart: ReadonlyMap<DraftPart, ToolPartMeta>,
+): DraftPart[] {
   const out: DraftPart[] = [];
   let run: DraftPart[] = [];
   const flushRun = () => {
@@ -946,9 +999,9 @@ function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean): DraftPart[
       // A run made up entirely of consecutive TodoWrite snapshots is
       // the spam case (#1468): fold it into one TodoGroupCard that
       // shows the latest list collapsed and the per-call history on
-      // expand. TodoWrites are detected via the `_aoe_title` echo /
-      // `todos` payload stashed in argsText.
-      const isTodo = (p: DraftPart) => p.type === "tool-call" && isTodoWriteArgsText(p.argsText, todosEnabled);
+      // expand. TodoWrites are detected via metadata extracted once in
+      // `appendToolCall` (no redundant JSON.parse calls).
+      const isTodo = (p: DraftPart) => todosEnabled && p.type === "tool-call" && metaByPart.get(p)?.isTodoWrite === true;
       if (run.every(isTodo)) {
         const { childIds, children } = buildGroupChildren(run);
         out.push({

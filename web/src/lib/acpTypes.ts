@@ -5,6 +5,7 @@
 // component renders unknown frames gracefully.
 
 import type { DiffComment } from "../components/diff/comments/types";
+import { getCachedLastClearedIndex, setCachedLastClearedIndex } from "./acpHistoryWindow";
 
 export type ApprovalDecision = "Allow" | "AllowAlways" | "Deny" | "Cancelled";
 
@@ -1075,6 +1076,12 @@ export interface ActivityRow {
    *  async sub-agent (Claude `Task` with isAsync). The runtime routes it
    *  to a neutral background sub-agent card and drops the marker body. */
   asyncSubagent?: boolean;
+  /** Server grouping id (from `TranscriptRow.group_id`), used to coalesce
+   *  consecutive streaming `message` appends into a single tail row. */
+  group_id?: string;
+  /** Server row ids coalesced into this trailing `message` row so
+   *  re-delivered appends (reconnect/replay overlap) stay idempotent. */
+  mergedIds?: string[];
   at: string; // ISO-8601
 }
 
@@ -1168,7 +1175,32 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       ? { elicitationAnswers: row.elicitation_answers }
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
+    ...(row.group_id ? { group_id: row.group_id } : {}),
   };
+}
+
+function canCoalesceMessage(prev: ActivityRow, incoming: ActivityRow): boolean {
+  return prev.kind === "message" && incoming.kind === "message" && prev.group_id === incoming.group_id;
+}
+
+/** Propagate a cached `session_cleared` index onto `next` when `existing` had
+ *  one cached and only index `atIdx` was updated/appended. Returns without
+ *  seeding if an existing `session_cleared` row itself was replaced (rare; the
+ *  next read simply falls back to a scan). */
+function propagateLastClearedOnUpdate(
+  existing: readonly ActivityRow[],
+  next: readonly ActivityRow[],
+  atIdx: number,
+  prevRow: ActivityRow | undefined,
+  nextRow: ActivityRow,
+): void {
+  const prevClearIdx = getCachedLastClearedIndex(existing);
+  if (prevClearIdx === undefined) return;
+  if (nextRow.kind === "session_cleared") {
+    setCachedLastClearedIndex(next, Math.max(prevClearIdx, atIdx));
+  } else if (prevRow?.kind !== "session_cleared") {
+    setCachedLastClearedIndex(next, prevClearIdx);
+  }
 }
 
 /** Append / merge a batch of server-folded rows onto the existing activity
@@ -1176,27 +1208,119 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
  *  already exists replaces it in place (the server is authoritative); two
  *  `tool_start` rows for one id are merged so a sparse synth start folded on a
  *  later replay page (the server's `?view=rows` folds each page in isolation)
- *  cannot clobber a richer start already loaded (the #1713/#2711 seam). New
- *  ids append in order. Idempotent, which absorbs the WS/replay overlap race
- *  (#1100) without a seq gate. */
+ *  cannot clobber a richer start already loaded (the #1713/#2711 seam).
+ *  Consecutive streaming `message` appends with the same `group_id` coalesce
+ *  into the trailing message row (recording coalesced ids in `mergedIds` so
+ *  re-delivery stays idempotent). New ids append in order. */
 export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]): ActivityRow[] {
   if (incoming.length === 0) return existing;
+
+  // Fast path for the common single-row live delta: avoid allocating a full
+  // Map<string, number> over the entire transcript on every streamed chunk.
+  if (incoming.length === 1) {
+    const row = incoming[0]!;
+    let foundIdx = -1;
+    for (let i = existing.length - 1; i >= 0; i -= 1) {
+      const r = existing[i]!;
+      if (r.id === row.id) {
+        foundIdx = i;
+        break;
+      }
+      if (r.mergedIds !== undefined && r.mergedIds.includes(row.id)) {
+        return existing;
+      }
+    }
+    if (foundIdx >= 0) {
+      const prev = existing[foundIdx]!;
+      let replacement: ActivityRow;
+      if (prev.kind === "tool_start" && row.kind === "tool_start" && prev.tool && row.tool) {
+        const merged = mergeToolStart(prev.tool, row.tool);
+        if (prev.tool.raw_name) merged.raw_name = prev.tool.raw_name;
+        replacement = { ...prev, tool: merged, text: merged.name, at: merged.started_at };
+      } else {
+        replacement = row;
+      }
+      const out = existing.slice();
+      out[foundIdx] = replacement;
+      propagateLastClearedOnUpdate(existing, out, foundIdx, prev, replacement);
+      return out;
+    }
+    const tail = existing[existing.length - 1];
+    if (tail && canCoalesceMessage(tail, row)) {
+      const out = existing.slice();
+      const coalesced: ActivityRow = {
+        ...tail,
+        text: tail.text + row.text,
+        at: row.at || tail.at,
+        mergedIds: tail.mergedIds ? tail.mergedIds.concat(row.id) : [row.id],
+      };
+      out[out.length - 1] = coalesced;
+      propagateLastClearedOnUpdate(existing, out, out.length - 1, tail, coalesced);
+      return out;
+    }
+    const out = existing.concat(row);
+    propagateLastClearedOnUpdate(existing, out, out.length - 1, undefined, row);
+    return out;
+  }
+
   const indexById = new Map<string, number>();
-  existing.forEach((r, i) => indexById.set(r.id, i));
+  const mergedIdSet = new Set<string>();
+  for (let i = 0; i < existing.length; i += 1) {
+    const r = existing[i]!;
+    indexById.set(r.id, i);
+    if (r.mergedIds) {
+      for (let j = 0; j < r.mergedIds.length; j += 1) {
+        mergedIdSet.add(r.mergedIds[j]!);
+      }
+    }
+  }
   let out = existing;
+  // Track if out[out.length - 1] was freshly cloned in this batch so repeated
+  // message coalescing within a single batch mutates in place (O(k) instead of O(k^2)).
+  let tailCloned = false;
+  let clearIdx = getCachedLastClearedIndex(existing);
   const ensureCopy = () => {
     if (out === existing) out = existing.slice();
   };
   for (const row of incoming) {
+    if (mergedIdSet.has(row.id)) continue;
     const idx = indexById.get(row.id);
     if (idx === undefined) {
+      const tail = out[out.length - 1];
+      if (tail && canCoalesceMessage(tail, row)) {
+        ensureCopy();
+        if (tailCloned) {
+          tail.text += row.text;
+          if (row.at) tail.at = row.at;
+          if (tail.mergedIds) tail.mergedIds.push(row.id);
+          else tail.mergedIds = [row.id];
+        } else {
+          const coalesced: ActivityRow = {
+            ...tail,
+            text: tail.text + row.text,
+            at: row.at || tail.at,
+            mergedIds: tail.mergedIds ? tail.mergedIds.concat(row.id) : [row.id],
+          };
+          out[out.length - 1] = coalesced;
+          tailCloned = true;
+        }
+        mergedIdSet.add(row.id);
+        continue;
+      }
       ensureCopy();
-      indexById.set(row.id, out.length);
+      const newIdx = out.length;
+      indexById.set(row.id, newIdx);
       out.push(row);
+      tailCloned = false;
+      if (clearIdx !== undefined && row.kind === "session_cleared") {
+        clearIdx = newIdx;
+      }
       continue;
     }
     ensureCopy();
     const prev = out[idx]!;
+    if (idx === out.length - 1) tailCloned = false;
+    let replacement: ActivityRow;
     if (prev.kind === "tool_start" && row.kind === "tool_start" && prev.tool && row.tool) {
       const merged = mergeToolStart(prev.tool, row.tool);
       // raw_name is the immutable ACP wire tool identity, but the server's
@@ -1204,10 +1328,21 @@ export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]
       // first-seen `name` in `transcriptRowToActivity`, so keep the earliest
       // one across a retitling merge for subagent classification.
       if (prev.tool.raw_name) merged.raw_name = prev.tool.raw_name;
-      out[idx] = { ...prev, tool: merged, text: merged.name, at: merged.started_at };
+      replacement = { ...prev, tool: merged, text: merged.name, at: merged.started_at };
     } else {
-      out[idx] = row;
+      replacement = row;
     }
+    out[idx] = replacement;
+    if (clearIdx !== undefined) {
+      if (replacement.kind === "session_cleared") {
+        clearIdx = Math.max(clearIdx, idx);
+      } else if (prev.kind === "session_cleared") {
+        clearIdx = undefined;
+      }
+    }
+  }
+  if (out !== existing && clearIdx !== undefined) {
+    setCachedLastClearedIndex(out, clearIdx);
   }
   return out;
 }
@@ -1219,15 +1354,27 @@ export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]
  *  retitling `ToolCallUpdated` overwrites the server row's `name` and the wire
  *  identity would otherwise be lost (#3070). */
 export function patchServerRow(existing: ActivityRow[], row: ActivityRow): ActivityRow[] {
-  const idx = existing.findIndex((r) => r.id === row.id);
-  if (idx === -1) return existing.concat(row);
+  // Scan backwards: streaming patches almost always target the trailing row (O(1)).
+  let idx = -1;
+  for (let i = existing.length - 1; i >= 0; i -= 1) {
+    if (existing[i]!.id === row.id) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx === -1) {
+    const out = existing.concat(row);
+    propagateLastClearedOnUpdate(existing, out, out.length - 1, undefined, row);
+    return out;
+  }
   const prev = existing[idx]!;
   const next = existing.slice();
-  if (prev.tool?.raw_name && row.tool && row.tool.raw_name !== prev.tool.raw_name) {
-    next[idx] = { ...row, tool: { ...row.tool, raw_name: prev.tool.raw_name } };
-  } else {
-    next[idx] = row;
-  }
+  const replacement =
+    prev.tool?.raw_name && row.tool && row.tool.raw_name !== prev.tool.raw_name
+      ? { ...row, tool: { ...row.tool, raw_name: prev.tool.raw_name } }
+      : row;
+  next[idx] = replacement;
+  propagateLastClearedOnUpdate(existing, next, idx, prev, replacement);
   return next;
 }
 
@@ -1416,19 +1563,19 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     if (next.compactionReminderDismissed && next.sessionUsage === null) {
       next.compactionReminderDismissed = null;
     }
-    if (next.usageBaseline && incoming.cost) {
-      const rebasedAmount = Math.max(0, incoming.cost.amount - next.usageBaseline.cost);
-      const rebasedCost = {
-        amount: rebasedAmount,
-        currency: incoming.cost.currency,
-      };
-      next.sessionUsage = {
-        used: incoming.used,
-        size,
-        cost: rebasedCost,
-      };
-    } else {
-      next.sessionUsage = { used: incoming.used, size, cost: incoming.cost };
+    const nextUsage: SessionUsage =
+      next.usageBaseline && incoming.cost
+        ? {
+            used: incoming.used,
+            size,
+            cost: {
+              amount: Math.max(0, incoming.cost.amount - next.usageBaseline.cost),
+              currency: incoming.cost.currency,
+            },
+          }
+        : { used: incoming.used, size, cost: incoming.cost };
+    if (!sessionUsageEqual(state.sessionUsage, nextUsage)) {
+      next.sessionUsage = nextUsage;
     }
     return next;
   }
@@ -1555,12 +1702,22 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   }
   if ("PromptCapabilities" in event) {
     const c = event.PromptCapabilities;
-    next.promptCapabilities = {
-      image: c.image,
-      audio: c.audio,
-      embeddedContext: c.embedded_context,
-      steering: c.steering ?? false,
-    };
+    const steering = c.steering ?? false;
+    const prev = state.promptCapabilities;
+    if (
+      !prev ||
+      prev.image !== c.image ||
+      prev.audio !== c.audio ||
+      prev.embeddedContext !== c.embedded_context ||
+      prev.steering !== steering
+    ) {
+      next.promptCapabilities = {
+        image: c.image,
+        audio: c.audio,
+        embeddedContext: c.embedded_context,
+        steering,
+      };
+    }
     return next;
   }
   if ("UserPromptSent" in event) {
@@ -1722,10 +1879,12 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   }
   if ("BackgroundAgentProgress" in event) {
     const e = event.BackgroundAgentProgress;
-    next.backgroundAgents = next.backgroundAgents.map((a) => {
+    let changed = false;
+    const mapped = next.backgroundAgents.map((a) => {
       if (a.agentId !== e.agent_id) return a;
       // A terminal record never reopens to running.
       if (a.status === "completed" || a.status === "detached" || a.status === "error") return a;
+      changed = true;
       return {
         ...a,
         status: e.status,
@@ -1736,28 +1895,150 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
         lastText: e.last_text ?? a.lastText,
       };
     });
+    if (changed) next.backgroundAgents = mapped;
     return next;
   }
   if ("BackgroundAgentCompleted" in event) {
     const e = event.BackgroundAgentCompleted;
-    next.backgroundAgents = next.backgroundAgents.map((a) =>
-      a.agentId === e.agent_id
-        ? {
-            ...a,
-            status: e.status,
-            endedAt: e.ended_at,
-            tools: e.tools && e.tools.length > 0 ? e.tools : a.tools,
-            result: e.result ?? a.result,
-            warning: e.warning ?? a.warning,
-          }
-        : a,
-    );
+    let changed = false;
+    const mapped = next.backgroundAgents.map((a) => {
+      if (a.agentId !== e.agent_id) return a;
+      changed = true;
+      return {
+        ...a,
+        status: e.status,
+        endedAt: e.ended_at,
+        tools: e.tools && e.tools.length > 0 ? e.tools : a.tools,
+        result: e.result ?? a.result,
+        warning: e.warning ?? a.warning,
+      };
+    });
+    if (changed) next.backgroundAgents = mapped;
     return next;
   }
   // DiffEmitted, RawAgentUpdate, TodoListUpdated, ConversationSummary,
   // ToolCallContent, and anything else carry no control state (their
   // transcript rows, where any, are server-owned): pass through unchanged.
   return next;
+}
+
+function sessionUsageEqual(a: SessionUsage | null, b: SessionUsage | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.used !== b.used || a.size !== b.size) return false;
+  const ac = a.cost ?? null;
+  const bc = b.cost ?? null;
+  if (ac === bc) return true;
+  if (!ac || !bc) return false;
+  return ac.amount === bc.amount && ac.currency === bc.currency;
+}
+
+function planEqual(a: Plan | null, b: Plan | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.plan_id !== b.plan_id || a.version !== b.version || a.steps.length !== b.steps.length) return false;
+  for (let i = 0; i < a.steps.length; i += 1) {
+    const sa = a.steps[i]!;
+    const sb = b.steps[i]!;
+    if (sa.id !== sb.id || sa.title !== sb.title || sa.status !== sb.status || (sa.detail ?? null) !== (sb.detail ?? null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function toolCallEqual(a: ToolCall | null, b: ToolCall | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.kind !== b.kind ||
+    a.args_preview !== b.args_preview ||
+    a.started_at !== b.started_at ||
+    a.parent_tool_call_id !== b.parent_tool_call_id
+  ) {
+    return false;
+  }
+  const aDiffs = a.diffs?.length ?? 0;
+  const bDiffs = b.diffs?.length ?? 0;
+  if (aDiffs !== bDiffs) return false;
+  if (aDiffs > 0 && a.diffs !== b.diffs) return false;
+  if ((a.memory_recall ?? null) !== (b.memory_recall ?? null)) return false;
+  return true;
+}
+
+function rateLimitEqual(a: RateLimitInfo | null, b: RateLimitInfo | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.status === b.status && a.resets_at === b.resets_at && a.kind === b.kind;
+}
+
+function approvalsEqual(a: Approval[], b: Approval[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const aa = a[i]!;
+    const bb = b[i]!;
+    if (
+      aa.nonce !== bb.nonce ||
+      aa.destructive !== bb.destructive ||
+      aa.requested_at !== bb.requested_at ||
+      !toolCallEqual(aa.tool_call, bb.tool_call) ||
+      (aa.resolved?.decision ?? null) !== (bb.resolved?.decision ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function elicitationsEqual(a: Elicitation[], b: Elicitation[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ea = a[i]!;
+    const eb = b[i]!;
+    if (
+      ea.nonce !== eb.nonce ||
+      ea.message !== eb.message ||
+      ea.requested_at !== eb.requested_at ||
+      ea.questions.length !== eb.questions.length ||
+      (ea.resolved?.outcome ?? null) !== (eb.resolved?.outcome ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function availableCommandsEqual(a: AvailableCommand[], b: AvailableCommand[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ca = a[i]!;
+    const cb = b[i]!;
+    if (ca.name !== cb.name || ca.description !== cb.description || ca.accepts_input !== cb.accepts_input) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function availableModesEqual(
+  a: Array<{ id: string; name: string; description?: string | null }>,
+  b: Array<{ id: string; name: string; description?: string | null }>,
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ma = a[i]!;
+    const mb = b[i]!;
+    if (ma.id !== mb.id || ma.name !== mb.name || (ma.description ?? null) !== (mb.description ?? null)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Fold a self-contained run of frames from an empty state. Used by the
@@ -1782,40 +2063,107 @@ export function reduceFrames(frames: AcpFrame[]): AcpState {
  *  answered: the card clears on the resolve POST rather than waiting for the
  *  broadcast (#1821), and without the filter the very next frame would paint
  *  it straight back. A nonce is forgotten once the server stops listing it,
- *  so a later request reusing it is not swallowed. */
+ *  so a later request reusing it is not swallowed.
+ *
+ *  Returns `state` unchanged (preserving referential identity) when zero
+ *  adopted control fields actually changed, and preserves individual nested
+ *  references when unchanged. */
 export function applyReducedState(state: AcpState, reduced: ReducedState, unchanged: string[] = []): AcpState {
   // Cold fields the server omitted because this socket already holds them
   // (a ~30 KB command list re-sent after every event dominated the frame).
   // They arrive as empty defaults, so adopting them would blank the pickers.
   const holds = (field: string) => unchanged.includes(field);
-  const stillPending = new Set<string>([
-    ...reduced.pending_approvals.map((a) => a.nonce),
-    ...reduced.pending_elicitations.map((e) => e.nonce),
-  ]);
-  const locallyResolved = state.locallyResolved.filter((nonce) => stillPending.has(nonce));
-  const resolved = new Set(locallyResolved);
+
+  let locallyResolved = state.locallyResolved;
+  let pendingApprovalsRaw = reduced.pending_approvals;
+  let pendingElicitationsRaw = reduced.pending_elicitations;
+  if (state.locallyResolved.length > 0) {
+    const stillPending = new Set<string>();
+    for (let i = 0; i < reduced.pending_approvals.length; i += 1) {
+      stillPending.add(reduced.pending_approvals[i]!.nonce);
+    }
+    for (let i = 0; i < reduced.pending_elicitations.length; i += 1) {
+      stillPending.add(reduced.pending_elicitations[i]!.nonce);
+    }
+    const filteredResolved = state.locallyResolved.filter((nonce) => stillPending.has(nonce));
+    if (filteredResolved.length !== state.locallyResolved.length) {
+      locallyResolved = filteredResolved;
+    }
+    if (locallyResolved.length > 0) {
+      const resolved = new Set(locallyResolved);
+      pendingApprovalsRaw = reduced.pending_approvals.filter((a) => !resolved.has(a.nonce));
+      pendingElicitationsRaw = reduced.pending_elicitations.filter((e) => !resolved.has(e.nonce));
+    }
+  }
+
+  const plan = planEqual(state.plan, reduced.current_plan) ? state.plan : reduced.current_plan;
+  const inFlightTool = toolCallEqual(state.inFlightTool, reduced.in_flight_tool)
+    ? state.inFlightTool
+    : reduced.in_flight_tool;
+  const pendingApprovals = approvalsEqual(state.pendingApprovals, pendingApprovalsRaw)
+    ? state.pendingApprovals
+    : pendingApprovalsRaw;
+  const pendingElicitations = elicitationsEqual(state.pendingElicitations, pendingElicitationsRaw)
+    ? state.pendingElicitations
+    : pendingElicitationsRaw;
+  const thinking = reduced.thinking != null;
+  const rateLimit = rateLimitEqual(state.rateLimit, reduced.rate_limit) ? state.rateLimit : reduced.rate_limit;
+  const availableCommands = holds("available_commands")
+    ? state.availableCommands
+    : availableCommandsEqual(state.availableCommands, reduced.available_commands)
+      ? state.availableCommands
+      : reduced.available_commands;
+  const availableModes = holds("available_modes")
+    ? state.availableModes
+    : availableModesEqual(state.availableModes, reduced.available_modes)
+      ? state.availableModes
+      : reduced.available_modes;
+  const turnActive = deriveTurnActive({
+    serverTurnActive: reduced.turn_active,
+    inflightPromptIds: state.inflightPromptIds,
+  });
+
+  if (
+    state.agent === reduced.agent &&
+    state.model === reduced.model &&
+    state.mode === reduced.mode &&
+    state.plan === plan &&
+    state.inFlightTool === inFlightTool &&
+    state.pendingApprovals === pendingApprovals &&
+    state.pendingElicitations === pendingElicitations &&
+    state.thinking === thinking &&
+    state.rateLimit === rateLimit &&
+    state.availableCommands === availableCommands &&
+    state.availableModes === availableModes &&
+    state.currentModeId === reduced.current_mode_id &&
+    state.serverTurnActive === reduced.turn_active &&
+    state.turnActive === turnActive &&
+    state.cancelling === reduced.cancelling &&
+    state.compacting === reduced.compacting &&
+    state.locallyResolved === locallyResolved
+  ) {
+    return state;
+  }
+
   return {
     ...state,
     agent: reduced.agent,
     model: reduced.model,
     mode: reduced.mode,
-    plan: reduced.current_plan,
-    inFlightTool: reduced.in_flight_tool,
-    pendingApprovals: reduced.pending_approvals.filter((a) => !resolved.has(a.nonce)),
-    pendingElicitations: reduced.pending_elicitations.filter((e) => !resolved.has(e.nonce)),
-    thinking: reduced.thinking != null,
-    rateLimit: reduced.rate_limit,
-    availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
-    availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
+    plan,
+    inFlightTool,
+    pendingApprovals,
+    pendingElicitations,
+    thinking,
+    rateLimit,
+    availableCommands,
+    availableModes,
     currentModeId: reduced.current_mode_id,
     // Steady-state turn truth. A false frame cannot suppress a prompt whose
     // POST is still unacknowledged, so an unrelated frame arriving in that
     // window does not flicker the composer back to idle. See #3417.
     serverTurnActive: reduced.turn_active,
-    turnActive: deriveTurnActive({
-      serverTurnActive: reduced.turn_active,
-      inflightPromptIds: state.inflightPromptIds,
-    }),
+    turnActive,
     cancelling: reduced.cancelling,
     compacting: reduced.compacting,
     locallyResolved,

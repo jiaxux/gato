@@ -102,16 +102,23 @@ pub struct FsPolicy {
 impl FsPolicy {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         Self {
-            allowed_roots: roots,
+            allowed_roots: Self::canonicalize_roots(roots),
             sandbox_map: None,
         }
     }
 
     pub fn with_sandbox_map(roots: Vec<PathBuf>, map: SandboxPathMap) -> Self {
         Self {
-            allowed_roots: roots,
+            allowed_roots: Self::canonicalize_roots(roots),
             sandbox_map: Some(map),
         }
+    }
+
+    fn canonicalize_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+        roots
+            .into_iter()
+            .map(|root| root.canonicalize().unwrap_or(root))
+            .collect()
     }
 
     /// Returns the path canonicalized iff it is inside one of the allowed
@@ -163,8 +170,7 @@ impl FsPolicy {
         }
 
         for root in &self.allowed_roots {
-            let root_canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-            if canonical.starts_with(&root_canonical) {
+            if canonical.starts_with(root) {
                 return Ok(canonical);
             }
         }

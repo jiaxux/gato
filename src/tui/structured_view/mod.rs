@@ -45,10 +45,15 @@ use crate::session::config::{
 };
 use crate::tui::styles::Theme;
 
-/// Per-keystroke redraw interval. The animations are minimal (just the
-/// blinking caret in the composer); 120ms keeps it from looking laggy
-/// without burning CPU.
-const REDRAW_INTERVAL: Duration = Duration::from_millis(120);
+/// Maximum number of buffered WebSocket messages drained per event-loop
+/// wakeup so a streaming token burst folds before painting once.
+pub(crate) const WS_DRAIN_BATCH_LIMIT: usize = 128;
+/// Coalescing window for streaming transcript repaints (~41 fps). Keyboard and
+/// scroll repaints bypass this and paint immediately.
+pub(crate) const STREAM_REDRAW_COALESCE: Duration = Duration::from_millis(24);
+/// Per-attempt timeout on WebSocket connect / reconnect so a stalled remote
+/// daemon never hangs indefinitely.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Toasts auto-clear after this long.
 const TOAST_TTL: Duration = Duration::from_secs(4);
 /// How often to poll the daemon's plugin UI-state snapshot (#2402). Matches
@@ -56,6 +61,28 @@ const TOAST_TTL: Duration = Duration::from_secs(4);
 /// unreachable daemon never blocks the event loop on the HTTP client's
 /// 15-second timeout.
 const PLUGIN_UI_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Outcome of handling a single terminal event. Lets both the standalone loop
+/// and the embedded preview skip full redraws on ignored events (e.g.
+/// `Mouse(Moved)`, key-release, or `Intent::Ignore`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventOutcome {
+    Exit,
+    Redraw,
+    Noop,
+}
+
+/// Completed result of a non-blocking background HTTP/WS task spawned from the
+/// view loop (file index fetch, turn-edge queue refresh, lagged transcript
+/// reseed, or bounded-backoff WebSocket reconnect).
+pub(crate) enum BgResult {
+    Files(Result<(Vec<String>, bool), String>),
+    QueueSnapshot(Vec<QueuedPromptEntry>),
+    ReseedRows {
+        rows: Result<(Vec<crate::acp::transcript::TranscriptRow>, bool), String>,
+    },
+    Reconnected(Result<crate::acp::client::WsHandle, String>),
+}
 
 /// Set up an alternate-screen terminal, run the structured view against
 /// the given session, and tear it back down on exit. Used by the
@@ -248,6 +275,7 @@ struct ViewSetup {
     startup_toast: Option<String>,
     plugin_rx: tokio::sync::mpsc::Receiver<PluginPoll>,
     session_info_rx: tokio::sync::mpsc::Receiver<ViewSideInfo>,
+    bg_rx: tokio::sync::mpsc::Receiver<BgResult>,
 }
 
 /// One-shot daemon reads the view wants at open but must not block on:
@@ -265,8 +293,58 @@ pub(crate) struct ViewSideInfo {
     queued: Vec<QueuedPromptEntry>,
 }
 
-/// Hydrate the transcript via /replay, open the WebSocket, and spawn
-/// the side-channel tasks (session-info fetch, plugin UI-state poll).
+fn ui_snapshots_equal(a: &UiSnapshot, b: &UiSnapshot) -> bool {
+    a.revisions == b.revisions
+        && a.entries.len() == b.entries.len()
+        && a.notifications.len() == b.notifications.len()
+        && a.entries.iter().zip(b.entries.iter()).all(|(x, y)| {
+            x.plugin_id == y.plugin_id
+                && x.slot == y.slot
+                && x.id == y.id
+                && x.session_id == y.session_id
+                && x.payload == y.payload
+        })
+        && a.notifications
+            .iter()
+            .zip(b.notifications.iter())
+            .all(|(x, y)| {
+                x.seq == y.seq
+                    && x.plugin_id == y.plugin_id
+                    && x.tone == y.tone
+                    && x.title == y.title
+                    && x.body == y.body
+                    && x.session_id == y.session_id
+                    && x.href == y.href
+            })
+}
+
+fn client_action_equal(
+    a: Option<&gato_plugin_api::ClientAction>,
+    b: Option<&gato_plugin_api::ClientAction>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (
+            Some(gato_plugin_api::ClientAction::OpenUiLink { slot: sa, id: ida }),
+            Some(gato_plugin_api::ClientAction::OpenUiLink { slot: sb, id: idb }),
+        ) => sa == sb && ida == idb,
+        _ => false,
+    }
+}
+
+fn plugin_commands_equal(a: &[PluginCommandView], b: &[PluginCommandView]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.fqid == y.fqid
+                && x.plugin_id == y.plugin_id
+                && x.keybinds == y.keybinds
+                && client_action_equal(x.action.as_ref(), y.action.as_ref())
+        })
+}
+
+/// Open the WebSocket (which delivers `TranscriptSnapshot` + `ReducedState`),
+/// fall back to HTTP `/replay` only if WS failed, and spawn the side-channel
+/// tasks (parallel session-info fetch, deduplicated plugin UI-state poll).
 /// Both spawned tasks exit once their receiver is dropped, so the
 /// setup owns no cleanup obligations beyond dropping the `ViewSetup`.
 async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSetup> {
@@ -276,14 +354,27 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
     // no raw frame, so the daemon skips forwarding the session's whole event
     // history on every open. It still replays it internally to build the
     // connect snapshots.
-    let ws_result = ws_connect_projections_only(&endpoint, session_id, 0).await;
+    let ws_result = tokio::time::timeout(
+        WS_CONNECT_TIMEOUT,
+        ws_connect_projections_only(&endpoint, session_id, 0),
+    )
+    .await;
 
-    let (ws, ws_err) = match ws_result {
-        Ok(handle) => (Some(handle), None),
-        Err(e) => (None, Some(e)),
+    let (ws, ws_err_text) = match ws_result {
+        Ok(Ok(handle)) => (Some(handle), None),
+        Ok(Err(e)) => {
+            tracing::warn!(target: "acp.tui.ws", "initial ws connect failed: {e}");
+            (None, Some(e.to_string()))
+        }
+        Err(_) => {
+            let msg = format!("timed out after {}s", WS_CONNECT_TIMEOUT.as_secs());
+            tracing::warn!(target: "acp.tui.ws", "initial ws connect {msg}");
+            (None, Some(msg))
+        }
     };
 
     let mut state = StructuredViewState::new(session_id.to_string(), endpoint, http, ws);
+    let bg_rx = state.bg_rx.take().expect("fresh state owns bg_rx");
     // Land in the composer so the user can type immediately, live-view
     // style. Reading history is scroll (wheel / PageUp/PageDown), not a
     // focus switch, so there is no "which pane am I in" juggling.
@@ -294,18 +385,20 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
         let http = state.http.clone();
         let session_id = state.session_id.clone();
         tokio::spawn(async move {
-            let session = http
-                .session_view_info(&session_id)
-                .await
-                .map_err(|e| e.to_string());
-            let compaction_reminder = match http.compaction_reminder().await {
+            let (session_res, compaction_res, queue_res) = tokio::join!(
+                http.session_view_info(&session_id),
+                http.compaction_reminder(),
+                http.queue_list(&session_id),
+            );
+            let session = session_res.map_err(|e| e.to_string());
+            let compaction_reminder = match compaction_res {
                 Ok(pct) => pct,
                 Err(e) => {
                     tracing::warn!(target: "acp.tui", "compaction-reminder config fetch failed; reminder stays off: {e}");
                     None
                 }
             };
-            let queued = match http.queue_list(&session_id).await {
+            let queued = match queue_res {
                 Ok(entries) => entries,
                 Err(e) => {
                     tracing::warn!(target: "acp.tui", "initial prompt-queue fetch failed; queue starts empty until the next refresh: {e}");
@@ -322,24 +415,20 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
         });
     }
 
-    // Seed the server-owned transcript rows via `?view=rows` so the activity
-    // stream paints the historical conversation instead of a blank pane. The
-    // WS transcript_snapshot reconciles by id, so the overlap is a no-op.
-    // Control state needs no seed of its own: the socket opens with a
-    // `reduced_state` snapshot. Capture the error rather than toasting here,
-    // so a shared root cause (e.g. a 401 from the auth middleware) folds into
-    // one message with the WS error below.
-    let replay_err = reseed_server_rows(&mut state).await;
+    // When WS connect succeeded, the daemon immediately streams a full
+    // `TranscriptSnapshot` + `ReducedState` over the socket, so skip the
+    // redundant HTTP `?view=rows` fetch (halving startup bandwidth and
+    // latency). Only fall back to HTTP replay when the initial WS failed.
+    let replay_err = if state.ws.is_none() {
+        reseed_server_rows(&mut state).await
+    } else {
+        None
+    };
     // `reconcile_selection` also focus-grabs a pending approval (modal). A
     // pending elicitation is auto-presented by the caller, which owns the
     // toast deadline its menu needs.
     state.reconcile_selection();
     state.reconcile_slash_selection();
-
-    let ws_err_text = ws_err.map(|e| {
-        tracing::warn!(target: "acp.tui.ws", "initial ws connect failed: {e}");
-        e.to_string()
-    });
 
     let startup_toast = match (replay_err, ws_err_text) {
         (Some(r), Some(w)) => Some(format!("startup failed: replay={r}; ws={w}")),
@@ -350,6 +439,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
 
     // Poll the daemon's plugin UI-state on its own task and stream snapshots
     // back over a channel, so a slow daemon stalls neither input nor render.
+    // Unchanged polls are suppressed so an idle view is never woken every 3s.
     // The task exits once the view returns and drops the receiver.
     let (plugin_tx, plugin_rx) = tokio::sync::mpsc::channel::<PluginPoll>(8);
     {
@@ -357,6 +447,8 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(PLUGIN_UI_POLL_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_snapshot: Option<UiSnapshot> = None;
+            let mut last_commands: Option<Vec<PluginCommandView>> = None;
             loop {
                 ticker.tick().await;
                 let snapshot = match http.plugin_ui_state().await {
@@ -390,6 +482,21 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                         None
                     }
                 };
+                let snap_changed = last_snapshot
+                    .as_ref()
+                    .is_none_or(|prev| !ui_snapshots_equal(prev, &snapshot));
+                let cmds_changed = match (&commands, &last_commands) {
+                    (Some(cur), Some(prev)) => !plugin_commands_equal(prev, cur),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if !snap_changed && !cmds_changed {
+                    continue;
+                }
+                last_snapshot = Some(snapshot.clone());
+                if let Some(ref cur) = commands {
+                    last_commands = Some(cur.clone());
+                }
                 if plugin_tx
                     .send(PluginPoll { snapshot, commands })
                     .await
@@ -406,6 +513,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
         startup_toast,
         plugin_rx,
         session_info_rx,
+        bg_rx,
     })
 }
 
@@ -425,6 +533,7 @@ pub async fn run_for_endpoint(
         startup_toast,
         mut plugin_rx,
         mut session_info_rx,
+        mut bg_rx,
     } = setup_view(endpoint, session_id).await?;
 
     let mut toast_deadline: Option<Instant> = None;
@@ -436,9 +545,9 @@ pub async fn run_for_endpoint(
     auto_present_elicitation(&mut state, &mut toast_deadline);
 
     redraw(terminal, theme, &mut state)?;
-
-    let mut redraw_ticker = tokio::time::interval(REDRAW_INTERVAL);
-    redraw_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_draw = Instant::now();
+    let mut stream_dirty = false;
+    let mut stream_dirty_deadline: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -450,23 +559,78 @@ pub async fn run_for_endpoint(
                     return Ok(());
                 };
                 let evt = evt.context("read terminal event")?;
-                let should_exit = handle_terminal_event(&mut state, evt, &mut toast_deadline).await?;
-                if should_exit {
-                    return Ok(());
+                match handle_terminal_event(&mut state, evt, &mut toast_deadline).await? {
+                    EventOutcome::Exit => return Ok(()),
+                    EventOutcome::Redraw => {
+                        stream_dirty = false;
+                        stream_dirty_deadline = None;
+                        redraw(terminal, theme, &mut state)?;
+                        last_draw = Instant::now();
+                    }
+                    EventOutcome::Noop => {}
                 }
-                redraw(terminal, theme, &mut state)?;
             }
-            ws_msg = recv_ws(&mut state) => {
+            ws_msg = recv_ws(&mut state), if state.ws.is_some() => {
                 match ws_msg {
                     Some(msg) => {
-                        apply_ws_message(&mut state, &mut toast_deadline, msg).await;
-                        redraw(terminal, theme, &mut state)?;
+                        let mut urgent = apply_ws_message(&mut state, &mut toast_deadline, msg);
+                        urgent |= drain_ready_ws_messages(
+                            &mut state,
+                            &mut toast_deadline,
+                            WS_DRAIN_BATCH_LIMIT.saturating_sub(1),
+                        );
+                        if urgent || last_draw.elapsed() >= STREAM_REDRAW_COALESCE {
+                            stream_dirty = false;
+                            stream_dirty_deadline = None;
+                            redraw(terminal, theme, &mut state)?;
+                            last_draw = Instant::now();
+                        } else {
+                            stream_dirty = true;
+                            stream_dirty_deadline
+                                .get_or_insert_with(|| last_draw + STREAM_REDRAW_COALESCE);
+                        }
                     }
                     None => {
-                        // Either no ws handle or the channel closed.
-                        // Sleep briefly to avoid spinning the select loop.
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        // Channel closed without an error frame: drop the dead
+                        // handle so this arm disables itself instead of
+                        // spinning or sleeping on the event loop.
+                        state.ws = None;
+                        state.in_flight = false;
+                        set_toast(
+                            &mut state,
+                            &mut toast_deadline,
+                            "ws closed".into(),
+                            ToastKind::Error,
+                        );
+                        stream_dirty = false;
+                        stream_dirty_deadline = None;
+                        redraw(terminal, theme, &mut state)?;
+                        last_draw = Instant::now();
                     }
+                }
+            }
+            _ = async {
+                match stream_dirty_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            }, if stream_dirty => {
+                let _ = drain_ready_ws_messages(
+                    &mut state,
+                    &mut toast_deadline,
+                    WS_DRAIN_BATCH_LIMIT,
+                );
+                stream_dirty = false;
+                stream_dirty_deadline = None;
+                redraw(terminal, theme, &mut state)?;
+                last_draw = Instant::now();
+            }
+            Some(bg) = bg_rx.recv() => {
+                if apply_bg_result(&mut state, &mut toast_deadline, bg) {
+                    stream_dirty = false;
+                    stream_dirty_deadline = None;
+                    redraw(terminal, theme, &mut state)?;
+                    last_draw = Instant::now();
                 }
             }
             Some(poll) = plugin_rx.recv() => {
@@ -475,23 +639,41 @@ pub async fn run_for_endpoint(
                 }
                 state.ingest_plugin_ui(poll.snapshot);
                 drain_plugin_toast(&mut state, &mut toast_deadline);
+                stream_dirty = false;
+                stream_dirty_deadline = None;
                 redraw(terminal, theme, &mut state)?;
+                last_draw = Instant::now();
             }
             Some(side) = session_info_rx.recv() => {
                 apply_side_info(&mut state, side);
+                stream_dirty = false;
+                stream_dirty_deadline = None;
                 redraw(terminal, theme, &mut state)?;
+                last_draw = Instant::now();
             }
-            _ = redraw_ticker.tick() => {
-                let now = Instant::now();
+            _ = async {
+                match toast_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            }, if toast_deadline.is_some() => {
+                let mut changed = false;
                 if let Some(deadline) = toast_deadline {
-                    if now >= deadline {
+                    if Instant::now() >= deadline {
                         state.toast = None;
                         toast_deadline = None;
+                        changed = true;
                     }
                 }
+                let had_toast = state.toast.is_some();
                 // A freed slot lets the next buffered plugin notification show.
                 drain_plugin_toast(&mut state, &mut toast_deadline);
-                redraw(terminal, theme, &mut state)?;
+                if changed || (state.toast.is_some() != had_toast) {
+                    stream_dirty = false;
+                    stream_dirty_deadline = None;
+                    redraw(terminal, theme, &mut state)?;
+                    last_draw = Instant::now();
+                }
             }
         }
     }
@@ -519,33 +701,80 @@ pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInf
     }
 }
 
-/// Apply one WebSocket message to the view state: reduce a frame (with
-/// turn-edge queue draining), rehydrate from /replay on Lagged, or run
-/// the bounded-backoff reconnect on a dropped socket. Shared by the
-/// full-screen loop and the embedded (preview-pane) variant; callers
-/// redraw afterwards.
-async fn apply_ws_message(
+/// Non-blocking poll for one already-buffered WebSocket message without
+/// modifying `WsHandle`. Returns:
+/// - `Some(Some(msg))` when a message was immediately ready,
+/// - `Some(None)` when the channel closed,
+/// - `None` when no message is ready (or no WS handle is attached).
+pub(crate) fn try_recv_ws(
+    state: &mut StructuredViewState,
+) -> Option<Option<Result<WsMessage, WsError>>> {
+    use futures_util::FutureExt;
+    let ws = state.ws.as_mut()?;
+    ws.recv().now_or_never()
+}
+
+/// Drain up to `max_count` already-buffered WebSocket messages synchronously,
+/// returning `true` if any message warrants an immediate repaint (bypassing
+/// the streaming coalesce window).
+pub(crate) fn drain_ready_ws_messages(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    max_count: usize,
+) -> bool {
+    let mut urgent = false;
+    for _ in 0..max_count {
+        match try_recv_ws(state) {
+            Some(Some(msg)) => {
+                urgent |= apply_ws_message(state, toast_deadline, msg);
+                if state.ws.is_none() {
+                    break;
+                }
+            }
+            Some(None) => {
+                state.ws = None;
+                state.in_flight = false;
+                set_toast(state, toast_deadline, "ws closed".into(), ToastKind::Error);
+                urgent = true;
+                break;
+            }
+            None => break,
+        }
+    }
+    urgent
+}
+
+/// Apply one WebSocket message to the view state synchronously. Any follow-up
+/// network work (turn-edge queue refresh, lagged replay reseed, bounded-backoff
+/// reconnect) is spawned onto background tasks delivering over `bg_tx` so the
+/// event loop never freezes on HTTP/WS I/O. Returns `true` when the message
+/// should paint immediately rather than waiting on the streaming coalesce timer.
+pub(crate) fn apply_ws_message(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     msg: Result<WsMessage, WsError>,
-) {
+) -> bool {
     match msg {
         // Raw frames still stream (they feed `aoe acp tail`), but the view
         // renders the two server-folded projections instead: this one for
         // control state, the transcript channel below for the rows.
-        Ok(WsMessage::Frame(_)) => {}
+        Ok(WsMessage::Frame(_)) => false,
         Ok(WsMessage::ReducedState {
             seq,
             state: reduced,
             unchanged,
         }) => {
             let was_active = state.transcript.turn_active;
-            state
+            let prev_approvals = state.transcript.pending_approvals.len();
+            let prev_elicitations = state.transcript.pending_elicitations.len();
+            let commands_changed = state
                 .transcript
                 .apply_reduced_state(seq, *reduced, &unchanged);
             state.reconcile_selection();
             auto_present_elicitation(state, toast_deadline);
-            state.reconcile_slash_selection();
+            if commands_changed {
+                state.reconcile_slash_selection();
+            }
             let now_active = state.transcript.turn_active;
             if !was_active && now_active {
                 // Turn started (our own prompt echoed back, or
@@ -553,53 +782,43 @@ async fn apply_ws_message(
                 // served its purpose; release it.
                 state.in_flight = false;
             } else if was_active && !now_active {
-                // Turn ended: release the lock and refresh the queue mirror.
-                // The daemon drains the next batch server-side at this edge, so
-                // pull the post-drain snapshot to keep the strip honest.
+                // Turn ended: release the lock and refresh the queue mirror
+                // asynchronously so a slow HTTP call never stalls rendering.
                 state.in_flight = false;
-                refresh_queue(state).await;
+                spawn_refresh_queue(state);
             }
+            was_active != now_active
+                || state.transcript.pending_approvals.len() != prev_approvals
+                || state.transcript.pending_elicitations.len() != prev_elicitations
         }
         Ok(WsMessage::TranscriptSnapshot(rows)) => {
             // Server-folded transcript rows on connect / reconnect. Reconcile
-            // by id, so an overlap with the initial `?view=rows` replay (or a
-            // reconnect that raced live deltas) is idempotent.
+            // by id, so an overlap is idempotent. Paint immediately so the
+            // initial transcript lands with zero coalesce delay.
             state.transcript.merge_server_rows(rows);
+            true
         }
         Ok(WsMessage::TranscriptDelta(delta)) => {
             // One incremental row change folded from a live event.
             state.transcript.apply_transcript_delta(*delta);
+            false
         }
         Ok(WsMessage::Lagged) => {
             // The daemon evicted events we never saw. It repairs its own
             // control fold at the source and pushes a corrected whole-state
-            // frame, so nothing to do for that half here. The row buffer does
-            // need rebuilding, and no reconnect happens on a lag, so nothing
-            // else will resend it.
+            // frame, so nothing to do for that half here. Rebuild the row
+            // buffer and resync the queue mirror asynchronously.
             state.transcript.drop_rows();
-            if let Some(e) = reseed_server_rows(state).await {
-                set_toast(
-                    state,
-                    toast_deadline,
-                    format!("replay failed: {e}"),
-                    ToastKind::Error,
-                );
-            }
-            state.reconcile_selection();
-            auto_present_elicitation(state, toast_deadline);
-            state.reconcile_slash_selection();
-            // The optimistic lock no longer reflects anything observable.
-            // Resync the queue mirror too.
+            state.transcript.set_lagged();
             state.in_flight = false;
-            refresh_queue(state).await;
+            spawn_reseed_server_rows(state);
+            spawn_refresh_queue(state);
+            true
         }
         Err(e) => {
-            // WS dropped; show a banner and try to reconnect
-            // from the last seq we processed. Bounded backoff
-            // so a flaky daemon restart (e.g. a 2-second
-            // process bounce) survives without paging the
-            // user, but a permanently-down daemon doesn't
-            // pin a worker tight-looping retries.
+            // WS dropped; show a banner and kick off a bounded-backoff
+            // reconnect in the background so the user can keep scrolling or
+            // exit immediately without waiting on network timeouts.
             tracing::warn!(target: "acp.tui.ws", "ws disconnect: {e}");
             set_toast(
                 state,
@@ -613,8 +832,67 @@ async fn apply_ws_message(
             // wedge the composer, and queue any new prompts
             // (is_busy() is true while ws is None).
             state.in_flight = false;
-            let since = state.transcript.last_seq;
-            match reconnect_with_backoff(&state.endpoint, &state.session_id, since).await {
+            spawn_reconnect(state);
+            true
+        }
+    }
+}
+
+/// Fold one completed background task into state. Returns `true` when the UI
+/// should repaint.
+pub(crate) fn apply_bg_result(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    res: BgResult,
+) -> bool {
+    match res {
+        BgResult::Files(Ok((files, truncated))) => {
+            state.file_index = FileIndex::Loaded {
+                files: mention::index_files(files),
+                truncated,
+            };
+            if let Some(session) = state.mention.as_ref() {
+                session.invalidate_cache();
+            }
+            true
+        }
+        BgResult::Files(Err(msg)) => {
+            tracing::warn!(target: "acp.tui", "file list fetch failed: {msg}");
+            state.file_index = FileIndex::Failed(msg.clone());
+            set_toast(
+                state,
+                toast_deadline,
+                format!("file list failed: {msg}"),
+                ToastKind::Error,
+            );
+            true
+        }
+        BgResult::QueueSnapshot(entries) => {
+            state.set_queue_snapshot(entries);
+            true
+        }
+        BgResult::ReseedRows { rows } => {
+            match rows {
+                Ok((rows, lost)) => {
+                    state.transcript.lagged = lost;
+                    state.transcript.merge_server_rows(rows);
+                }
+                Err(e) => {
+                    set_toast(
+                        state,
+                        toast_deadline,
+                        format!("replay failed: {e}"),
+                        ToastKind::Error,
+                    );
+                }
+            }
+            state.reconcile_selection();
+            auto_present_elicitation(state, toast_deadline);
+            true
+        }
+        BgResult::Reconnected(result) => {
+            state.reconnecting = false;
+            match result {
                 Ok(handle) => {
                     state.ws = Some(handle);
                     set_toast(
@@ -624,9 +902,8 @@ async fn apply_ws_message(
                         ToastKind::Info,
                     );
                     // Resync the queue mirror after the gap: the daemon may
-                    // have drained entries while the socket was down, and there
-                    // may be no future turn edge to refresh on.
-                    refresh_queue(state).await;
+                    // have drained entries while the socket was down.
+                    spawn_refresh_queue(state);
                 }
                 Err(e) => {
                     set_toast(
@@ -637,8 +914,65 @@ async fn apply_ws_message(
                     );
                 }
             }
+            true
         }
     }
+}
+
+fn spawn_refresh_queue(state: &StructuredViewState) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let http = state.http.clone();
+    let session_id = state.session_id.clone();
+    let tx = state.bg_tx.clone();
+    tokio::spawn(async move {
+        match http.queue_list(&session_id).await {
+            Ok(entries) => {
+                let _ = tx.send(BgResult::QueueSnapshot(entries)).await;
+            }
+            Err(e) => {
+                tracing::warn!(target: "acp.tui", "queue refresh failed; keeping last snapshot: {e}");
+            }
+        }
+    });
+}
+
+fn spawn_reseed_server_rows(state: &StructuredViewState) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let http = state.http.clone();
+    let session_id = state.session_id.clone();
+    let tx = state.bg_tx.clone();
+    tokio::spawn(async move {
+        let rows = http
+            .replay_rows_paged(&session_id, 0, REPLAY_PAGE_SIZE)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    target: "acp.tui",
+                    "transcript rows replay failed; waiting for the WS snapshot: {e}"
+                );
+                e.to_string()
+            });
+        let _ = tx.send(BgResult::ReseedRows { rows }).await;
+    });
+}
+
+fn spawn_reconnect(state: &mut StructuredViewState) {
+    if state.reconnecting || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    state.reconnecting = true;
+    let endpoint = state.endpoint.clone();
+    let session_id = state.session_id.clone();
+    let since = state.transcript.last_seq;
+    let tx = state.bg_tx.clone();
+    tokio::spawn(async move {
+        let result = reconnect_with_backoff(&endpoint, &session_id, since).await;
+        let _ = tx.send(BgResult::Reconnected(result)).await;
+    });
 }
 
 /// Show the next buffered plugin notification as a toast, but only when no
@@ -672,7 +1006,7 @@ async fn handle_terminal_event(
     state: &mut StructuredViewState,
     evt: CrosstermEvent,
     toast_deadline: &mut Option<Instant>,
-) -> Result<bool> {
+) -> Result<EventOutcome> {
     let has_pending = !state.transcript.pending_approvals.is_empty();
     let intent = match evt {
         CrosstermEvent::Key(key) => {
@@ -680,7 +1014,7 @@ async fn handle_terminal_event(
             // crossterm, kitty enhanced protocol). Otherwise every keypress
             // triggers two handle_key calls.
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                return Ok(false);
+                return Ok(EventOutcome::Noop);
             }
             let ctx = InputContext {
                 has_pending_approval: has_pending,
@@ -720,7 +1054,7 @@ async fn handle_terminal_event(
                     .cloned()
                 {
                     handle_plugin_command(state, cmd, toast_deadline).await;
-                    return Ok(false);
+                    return Ok(EventOutcome::Redraw);
                 }
             }
             intent
@@ -731,19 +1065,20 @@ async fn handle_terminal_event(
         // there so the result is visible.
         CrosstermEvent::Paste(text) => {
             paste_into_composer(state, &text);
-            ensure_files_loaded(state, toast_deadline).await;
-            return Ok(false);
+            trigger_files_load(state);
+            return Ok(EventOutcome::Redraw);
         }
         CrosstermEvent::Mouse(mouse) => {
             input::dispatch_mouse(&mouse, state.focus, state.layout.as_ref())
         }
-        // Resize needs no bookkeeping: the caller redraws after every
-        // event and the next frame recomputes the layout.
-        _ => return Ok(false),
+        // Resize needs a redraw so layout and wrapping adapt immediately.
+        CrosstermEvent::Resize(_, _) => return Ok(EventOutcome::Redraw),
+        // FocusGained / FocusLost do not change visible state.
+        _ => return Ok(EventOutcome::Noop),
     };
     match intent {
-        Intent::Ignore => Ok(false),
-        Intent::Exit => Ok(true),
+        Intent::Ignore => Ok(EventOutcome::Noop),
+        Intent::Exit => Ok(EventOutcome::Exit),
         Intent::SetFocus(focus) => {
             // Approval focus only makes sense when there's one to
             // select; otherwise fall through to transcript.
@@ -762,44 +1097,45 @@ async fn handle_terminal_event(
                 state.cancel_recall();
             }
             state.reconcile_selection();
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::Compose(k) => {
             // ratatui_textarea consumes raw crossterm KeyEvent through
             // its `Input` conversion. Snapshot the slash query first so
             // we can detect a query-text change (vs. mere cursor motion)
             // and reset the picker highlight only when the text shifts.
-            let before = state.slash_query();
+            let before = state.slash_query().map(str::to_string);
             state.composer.input(k);
-            if state.slash_query() != before {
+            if state.slash_query() != before.as_deref() {
                 state.slash_selected = 0;
             }
             state.reconcile_slash_selection();
             // The typed text may have opened, narrowed, or closed an
-            // `@`-mention; recompute and fetch the file list on first open.
+            // `@`-mention; recompute and kick off a background file list fetch
+            // on first open so `FileIndex::Loading` renders immediately.
             refresh_mention(state);
-            ensure_files_loaded(state, toast_deadline).await;
-            Ok(false)
+            trigger_files_load(state);
+            Ok(EventOutcome::Redraw)
         }
         Intent::SlashMove(delta) => {
             state.move_slash_selection(delta);
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::SlashAccept => {
             state.accept_selected_slash();
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::SlashDismiss => {
             state.dismiss_slash();
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::MentionNavigate(delta) => {
             navigate_mention(state, delta);
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::MentionAccept => {
             accept_mention(state);
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::MentionClose => {
             // Remember the dismissed anchor so the picker stays shut while
@@ -808,7 +1144,7 @@ async fn handle_terminal_event(
                 mention::active_mention(state.composer.lines(), composer_cursor(state))
                     .map(|m| (m.row, m.start_col));
             state.mention = None;
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::SubmitPrompt => {
             // Capture the browse target before take_composer_text resets
@@ -827,7 +1163,8 @@ async fn handle_terminal_event(
                     // between recall and now its id is gone from the mirror, so
                     // fall through to the normal send / queue path.
                     if let Some(id) = state.queue.id_at(r.index).map(str::to_string) {
-                        return Ok(edit_queued_prompt(state, toast_deadline, &id, &text).await);
+                        edit_queued_prompt(state, toast_deadline, &id, &text).await;
+                        return Ok(EventOutcome::Redraw);
                     }
                 }
             }
@@ -836,7 +1173,7 @@ async fn handle_terminal_event(
                 // drain: pull a fresh snapshot so a queue drained from another
                 // client (or server-side) is reflected. Nothing to send.
                 if !state.is_busy() && !state.queue.is_empty() {
-                    refresh_queue(state).await;
+                    spawn_refresh_queue(state);
                 } else {
                     set_toast(
                         state,
@@ -845,7 +1182,7 @@ async fn handle_terminal_event(
                         ToastKind::Info,
                     );
                 }
-                return Ok(false);
+                return Ok(EventOutcome::Redraw);
             }
             // Double-submit lock, not a dispatch decision: this covers only the
             // window between our POST and its response. Whether the prompt can
@@ -853,25 +1190,25 @@ async fn handle_terminal_event(
             // below. See `docs/development/server-owned-prompt-dispatch.md`.
             if state.in_flight {
                 state.set_composer_text(&text);
-                return Ok(false);
+                return Ok(EventOutcome::Redraw);
             }
             send_prompt_now(state, toast_deadline, &text).await;
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::ClearQueue => {
             if state.queue.is_empty() {
-                return Ok(false);
+                return Ok(EventOutcome::Noop);
             }
             clear_queue(state, toast_deadline).await;
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::RecallQueued(delta) => {
             state.recall_step(delta);
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::RecallCancel => {
             state.recall_cancel_restore();
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::Scroll(delta) => {
             // The pane panel and the transcript share the scroll keys; route by
@@ -881,11 +1218,11 @@ async fn handle_terminal_event(
             } else {
                 apply_scroll(state, delta);
             }
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::ResolveApproval(decision) => {
             let Some(nonce) = state.selected_approval.as_deref() else {
-                return Ok(false);
+                return Ok(EventOutcome::Noop);
             };
             let Some(pending) = state
                 .transcript
@@ -894,7 +1231,7 @@ async fn handle_terminal_event(
                 .find(|pending| pending.nonce == nonce)
                 .cloned()
             else {
-                return Ok(false);
+                return Ok(EventOutcome::Noop);
             };
             match state
                 .http
@@ -945,11 +1282,11 @@ async fn handle_terminal_event(
                     );
                 }
             }
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::SkipElicitation | Intent::CancelElicitation => {
             let Some(pending) = state.transcript.pending_elicitations.first().cloned() else {
-                return Ok(false);
+                return Ok(EventOutcome::Noop);
             };
             let (resolution, label) = if matches!(intent, Intent::SkipElicitation) {
                 (ElicitationResolution::Decline, "question skipped")
@@ -976,7 +1313,7 @@ async fn handle_terminal_event(
                     );
                 }
             }
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::CancelInFlight => {
             match state.http.cancel(&state.session_id).await {
@@ -988,38 +1325,38 @@ async fn handle_terminal_event(
                     ToastKind::Error,
                 ),
             }
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::OpenModePicker => {
             open_mode_picker(state);
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::AnswerElicitation => {
             start_elicitation_answer(state, toast_deadline);
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::ChoiceNavigate(delta) => {
             if let Some(picker) = state.choice.as_mut() {
                 picker.navigate(delta);
             }
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::ChoicePick(idx) => {
             match state.choice.as_mut() {
                 Some(picker) if idx < picker.options.len() => picker.selected = idx,
                 // A digit past the last row is a no-op, not a mis-pick.
-                _ => return Ok(false),
+                _ => return Ok(EventOutcome::Noop),
             }
             accept_choice(state, toast_deadline).await;
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::ChoiceCancel => {
             state.choice = None;
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::ChoiceAccept => {
             accept_choice(state, toast_deadline).await;
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
         Intent::OpenInBrowser => {
             let url = format!(
@@ -1041,43 +1378,55 @@ async fn handle_terminal_event(
                     ToastKind::Info,
                 );
             }
-            Ok(false)
+            Ok(EventOutcome::Redraw)
         }
     }
 }
 
-/// Async pull from the structured view WebSocket. Returns `None` when no ws
-/// handle is currently attached so the select arm degrades to a
-/// timed wait instead of busy-looping.
+/// Async pull from the structured view WebSocket. Callers gate the select arm
+/// on `state.ws.is_some()` so this never runs on a disconnected state.
 async fn recv_ws(state: &mut StructuredViewState) -> Option<Result<WsMessage, WsError>> {
     let ws = state.ws.as_mut()?;
     ws.recv().await
 }
 
-/// Reconnect with three attempts and 250ms / 500ms / 1000ms backoff.
-/// Daemon restarts on the same box come back in under a second; a
-/// remote daemon failure usually doesn't recover inside our budget,
-/// so the user gets a toast and can hit retry themselves.
+/// Reconnect with three attempts, 250ms / 500ms / 1000ms backoff, and an
+/// explicit 10-second timeout per attempt so a stalled TCP handshake can
+/// never hang forever.
 async fn reconnect_with_backoff(
     endpoint: &DaemonEndpoint,
     session_id: &str,
     since: u64,
-) -> Result<crate::acp::client::WsHandle, WsError> {
+) -> Result<crate::acp::client::WsHandle, String> {
     const BACKOFFS_MS: &[u64] = &[250, 500, 1000];
-    let mut last_err: Option<WsError> = None;
+    let mut last_err: Option<String> = None;
     for (i, &delay) in BACKOFFS_MS.iter().enumerate() {
         if i > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
-        match ws_connect_projections_only(endpoint, session_id, since).await {
-            Ok(handle) => return Ok(handle),
-            Err(e) => {
+        match tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            ws_connect_projections_only(endpoint, session_id, since),
+        )
+        .await
+        {
+            Ok(Ok(handle)) => return Ok(handle),
+            Ok(Err(e)) => {
                 tracing::debug!(
                     target: "acp.tui.ws",
                     attempt = i + 1,
                     "ws reconnect attempt failed: {e}"
                 );
-                last_err = Some(e);
+                last_err = Some(e.to_string());
+            }
+            Err(_) => {
+                let msg = format!("timed out after {}s", WS_CONNECT_TIMEOUT.as_secs());
+                tracing::debug!(
+                    target: "acp.tui.ws",
+                    attempt = i + 1,
+                    "ws reconnect attempt {msg}"
+                );
+                last_err = Some(msg);
             }
         }
     }
@@ -1387,9 +1736,9 @@ pub(super) fn paste_into_composer(state: &mut StructuredViewState, text: &str) {
     {
         state.focus = Focus::Composer;
     }
-    let before = state.slash_query();
+    let before = state.slash_query().map(str::to_string);
     state.composer.insert_str(text);
-    if state.slash_query() != before {
+    if state.slash_query() != before.as_deref() {
         state.slash_selected = 0;
     }
     state.reconcile_slash_selection();
@@ -1405,9 +1754,8 @@ fn composer_cursor(state: &StructuredViewState) -> (usize, usize) {
 
 /// Recompute the `@`-mention picker from the composer's current text.
 /// Opens the picker when the cursor sits in a fresh `@`-token, keeps it
-/// open while the token narrows, and closes it when the token goes away
-/// or was dismissed with Esc. The query itself is never stored; it is
-/// always derived from the textarea so there is one source of truth.
+/// open while the token narrows (preserving its query-keyed filter cache),
+/// and closes it when the token goes away or was dismissed with Esc.
 fn refresh_mention(state: &mut StructuredViewState) {
     let active = mention::active_mention(state.composer.lines(), composer_cursor(state));
     match active {
@@ -1422,66 +1770,69 @@ fn refresh_mention(state: &mut StructuredViewState) {
                 state.mention = None;
             } else {
                 state.dismissed_mention = None;
-                let selected = state.mention.as_ref().map(|s| s.selected).unwrap_or(0);
-                state.mention = Some(MentionSession { selected });
+                if state.mention.is_none() {
+                    state.mention = Some(MentionSession::new(0));
+                }
             }
         }
     }
 }
 
-/// Files currently matching the open mention's query, capped for the
-/// picker. Empty when the picker is closed or the index is not loaded.
-pub(super) fn filtered_mention_files(state: &StructuredViewState) -> Vec<String> {
-    if state.mention.is_none() {
-        return Vec::new();
-    }
+/// Borrow the cached filtered file indices for the open `@`-mention query
+/// without allocating or re-sorting when the query and file index are
+/// unchanged.
+pub(super) fn with_filtered_mention_indices<R>(
+    state: &StructuredViewState,
+    f: impl FnOnce(&[usize]) -> R,
+) -> R {
+    let Some(session) = state.mention.as_ref() else {
+        return f(&[]);
+    };
     let FileIndex::Loaded { files, .. } = &state.file_index else {
-        return Vec::new();
+        return f(&[]);
     };
     let query = mention::active_mention(state.composer.lines(), composer_cursor(state))
         .map(|m| m.query)
         .unwrap_or_default();
-    mention::fuzzy_filter(files, &query, mention::PICKER_LIMIT)
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    let mut cache = session.filter_cache.borrow_mut();
+    if !cache.valid || cache.file_count != files.len() || cache.query != query {
+        cache.indices = mention::fuzzy_filter_indexed(files, &query, mention::PICKER_LIMIT);
+        cache.query = query;
+        cache.file_count = files.len();
+        cache.valid = true;
+    }
+    f(&cache.indices)
 }
 
-/// Fetch the workspace file list the first time the picker opens, then
-/// cache it for the session. No-op once loaded, loading, or failed, and
+/// Kick off a background fetch of the workspace file list the first time the
+/// `@`-mention picker opens. Immediately transitions `file_index` to
+/// `FileIndex::Loading` so the loading indicator renders right away and typing
+/// `@` never blocks the UI loop. No-op once loaded, loading, or failed, and
 /// while the picker is closed.
-async fn ensure_files_loaded(
-    state: &mut StructuredViewState,
-    toast_deadline: &mut Option<Instant>,
-) {
+pub(super) fn trigger_files_load(state: &mut StructuredViewState) {
     if state.mention.is_none() || !matches!(state.file_index, FileIndex::Unloaded) {
         return;
     }
     state.file_index = FileIndex::Loading;
-    match state.http.files(&state.session_id).await {
-        Ok(resp) => {
-            state.file_index = FileIndex::Loaded {
-                files: resp.files,
-                truncated: resp.truncated,
-            };
-        }
-        Err(e) => {
-            tracing::warn!(target: "acp.tui", "file list fetch failed: {e}");
-            let msg = e.to_string();
-            state.file_index = FileIndex::Failed(msg.clone());
-            set_toast(
-                state,
-                toast_deadline,
-                format!("file list failed: {msg}"),
-                ToastKind::Error,
-            );
-        }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
     }
+    let http = state.http.clone();
+    let session_id = state.session_id.clone();
+    let tx = state.bg_tx.clone();
+    tokio::spawn(async move {
+        let res = http
+            .files(&session_id)
+            .await
+            .map(|resp| (resp.files, resp.truncated))
+            .map_err(|e| e.to_string());
+        let _ = tx.send(BgResult::Files(res)).await;
+    });
 }
 
-/// Move the picker highlight, clamped to the filtered result count.
+/// Move the picker highlight, clamped to the cached filtered result count.
 fn navigate_mention(state: &mut StructuredViewState, delta: i32) {
-    let len = filtered_mention_files(state).len();
+    let len = with_filtered_mention_indices(state, |indices| indices.len());
     let Some(session) = state.mention.as_mut() else {
         return;
     };
@@ -1496,16 +1847,26 @@ fn navigate_mention(state: &mut StructuredViewState, delta: i32) {
 
 /// Insert the highlighted file and close the picker.
 fn accept_mention(state: &mut StructuredViewState) {
-    let files = filtered_mention_files(state);
-    let Some(session) = state.mention.as_ref() else {
-        return;
+    let chosen_path = {
+        let Some(session) = state.mention.as_ref() else {
+            return;
+        };
+        let FileIndex::Loaded { files, .. } = &state.file_index else {
+            state.mention = None;
+            return;
+        };
+        with_filtered_mention_indices(state, |indices| {
+            indices
+                .get(session.selected.min(indices.len().saturating_sub(1)))
+                .and_then(|&idx| files.get(idx))
+                .map(|entry| entry.path.clone())
+        })
     };
-    let Some(path) = files.get(session.selected.min(files.len().saturating_sub(1))) else {
+    let Some(path) = chosen_path else {
         // Nothing to insert (empty filter); just close.
         state.mention = None;
         return;
     };
-    let path = path.clone();
     if let Some(m) = mention::active_mention(state.composer.lines(), composer_cursor(state)) {
         mention::apply_selection(&mut state.composer, &m, &path);
     }
@@ -1519,10 +1880,10 @@ fn apply_scroll(state: &mut StructuredViewState, delta: i32) {
         return;
     }
     if delta == i32::MAX {
-        state.scroll_offset = u16::MAX;
+        state.scroll_offset = usize::MAX;
         return;
     }
-    // Resolve the current position first: `scroll_offset == u16::MAX`
+    // Resolve the current position first: `scroll_offset == usize::MAX`
     // means "stuck to bottom", which is really the last-rendered max.
     // Without this, a wheel-up from the bottom computes `MAX - 3`, which
     // still clamps to the bottom, so scrollback never moves (the
@@ -1530,12 +1891,12 @@ fn apply_scroll(state: &mut StructuredViewState, delta: i32) {
     let max = state.last_scroll_max.get();
     let current = state.scroll_offset.min(max);
     if delta < 0 {
-        state.scroll_offset = current.saturating_sub((-delta) as u16);
+        state.scroll_offset = current.saturating_sub((-delta) as usize);
     } else {
-        let next = current.saturating_add(delta as u16);
+        let next = current.saturating_add(delta as usize);
         // Scrolling back down to the bottom re-arms auto-follow so new
         // streaming content keeps the view pinned to the latest row.
-        state.scroll_offset = if next >= max { u16::MAX } else { next };
+        state.scroll_offset = if next >= max { usize::MAX } else { next };
     }
 }
 
@@ -1632,15 +1993,14 @@ async fn send_prompt_now(
 }
 
 /// Edit a queued prompt's text on the daemon in place (by its stable id), then
-/// mirror the change locally. Always returns `false` (the dispatcher's
-/// should-exit flag). On failure the edited text is restored to the composer so
-/// it is not lost.
+/// mirror the change locally. On failure the edited text is restored to the
+/// composer so it is not lost.
 async fn edit_queued_prompt(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     id: &str,
     text: &str,
-) -> bool {
+) {
     let http = state.http.clone();
     let session_id = state.session_id.clone();
     match http.queue_edit(&session_id, id, text).await {
@@ -1663,7 +2023,6 @@ async fn edit_queued_prompt(
             );
         }
     }
-    false
 }
 
 /// Clear the daemon-owned queue, then drop the local mirror and end any recall
@@ -1752,12 +2111,13 @@ fn redraw(
     state: &mut StructuredViewState,
 ) -> Result<()> {
     terminal.draw(|f| {
-        // Stash the pane geometry this frame draws with so mouse events
-        // hit-test against what is actually on screen. The full-screen
-        // attach view always has the keyboard, so `active` is true.
-        state.layout = Some(render::compute_layout(f.area(), state));
+        // Compute layout once per frame and stash it on state so mouse events
+        // hit-test against the exact geometry painted below.
+        let area = f.area();
+        let layout = render::compute_layout(area, state);
+        state.layout = Some(layout);
         // The geometry return only matters to the embedded caller.
-        let _ = render::render(f, f.area(), theme, state, true);
+        let _ = render::render_with_layout(f, area, layout, theme, state, true);
     })?;
     Ok(())
 }
@@ -2102,5 +2462,103 @@ mod tests {
                 panic!("expected elicitation purpose")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn handle_terminal_event_returns_noop_for_mouse_moved_and_ignored_keys() {
+        use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
+
+        let mut state = test_state();
+        let mut deadline = None;
+
+        // Mouse moved must return Noop so standalone skips redraw.
+        let moved = CrosstermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            handle_terminal_event(&mut state, moved, &mut deadline)
+                .await
+                .unwrap(),
+            EventOutcome::Noop
+        );
+
+        // Esc when idle in composer maps to Intent::Ignore -> Noop.
+        let idle_esc = CrosstermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            handle_terminal_event(&mut state, idle_esc, &mut deadline)
+                .await
+                .unwrap(),
+            EventOutcome::Noop
+        );
+
+        // Resize must still return Redraw.
+        assert_eq!(
+            handle_terminal_event(&mut state, CrosstermEvent::Resize(100, 40), &mut deadline)
+                .await
+                .unwrap(),
+            EventOutcome::Redraw
+        );
+    }
+
+    #[test]
+    fn apply_scroll_handles_usize_offsets_past_u16_max() {
+        let mut state = test_state();
+        state.last_scroll_max.set(80_000);
+        assert_eq!(state.scroll_offset, usize::MAX);
+        apply_scroll(&mut state, -3);
+        assert_eq!(state.scroll_offset, 79_997);
+        apply_scroll(&mut state, 5);
+        assert_eq!(state.scroll_offset, usize::MAX);
+        apply_scroll(&mut state, i32::MIN);
+        assert_eq!(state.scroll_offset, 0);
+    }
+
+    #[test]
+    fn trigger_files_load_sets_loading_synchronously_and_bg_result_populates_index() {
+        let mut state = test_state();
+        let mut deadline = None;
+        paste_into_composer(&mut state, "check @src");
+        assert!(state.mention.is_some());
+        assert!(matches!(state.file_index, FileIndex::Unloaded));
+
+        // Synchronous trigger switches to Loading immediately without blocking.
+        trigger_files_load(&mut state);
+        assert!(matches!(state.file_index, FileIndex::Loading));
+
+        // Delivering BgResult::Files pre-indexes files and serves cached filtering.
+        let changed = apply_bg_result(
+            &mut state,
+            &mut deadline,
+            BgResult::Files(Ok((
+                vec!["src/main.rs".into(), "docs/guide.md".into()],
+                false,
+            ))),
+        );
+        assert!(changed);
+        assert!(matches!(state.file_index, FileIndex::Loaded { .. }));
+        let matches: Vec<usize> = with_filtered_mention_indices(&state, |idx| idx.to_vec());
+        assert_eq!(matches, vec![0]);
+    }
+
+    #[test]
+    fn ui_snapshots_equal_detects_unchanged_and_changed_polls() {
+        let a: UiSnapshot = serde_json::from_value(serde_json::json!({
+            "entries": [{
+                "plugin_id": "gh", "slot": "status-bar", "id": "pr",
+                "payload": {"text": "PR #1", "tone": "success"}
+            }],
+            "notifications": [{"seq": 1, "plugin_id": "gh", "tone": "info", "title": "ready"}],
+            "revisions": {"gh": {"": 2}}
+        }))
+        .unwrap();
+        let b = a.clone();
+        assert!(ui_snapshots_equal(&a, &b));
+
+        let mut c = a.clone();
+        c.entries[0].payload = serde_json::json!({"text": "PR #2", "tone": "warn"});
+        assert!(!ui_snapshots_equal(&a, &c));
     }
 }

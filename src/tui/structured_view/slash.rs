@@ -31,6 +31,21 @@ pub fn slash_query(text: &str) -> Option<&str> {
     Some(rest)
 }
 
+/// Fast existence check for `slash_picker_open()`: returns true if at least
+/// one command matches `query` without allocating or sorting a result vector.
+pub fn has_any_match(query: &str, commands: &[AvailableCommand]) -> bool {
+    if commands.is_empty() {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    let q = query.to_lowercase();
+    commands.iter().any(|cmd| {
+        cmd.name.to_lowercase().contains(&q) || cmd.description.to_lowercase().contains(&q)
+    })
+}
+
 /// Filter + rank `commands` against a slash `query` (the text after the
 /// leading slash, possibly empty). Empty query returns every command in
 /// declaration order. Otherwise scores case-insensitively: name prefix
@@ -44,38 +59,38 @@ pub fn filter_commands<'a>(
         return commands.iter().take(MAX_MATCHES).collect();
     }
     let q = query.to_lowercase();
-    let mut scored: Vec<(i32, &'a AvailableCommand)> = commands
+    let mut scored: Vec<(i32, String, &'a AvailableCommand)> = commands
         .iter()
         .filter_map(|cmd| {
-            let name = cmd.name.to_lowercase();
-            let score = if name.starts_with(&q) {
+            let name_lc = cmd.name.to_lowercase();
+            let score = if name_lc.starts_with(&q) {
                 3
-            } else if name.contains(&q) {
+            } else if name_lc.contains(&q) {
                 2
             } else if cmd.description.to_lowercase().contains(&q) {
                 1
             } else {
                 0
             };
-            (score > 0).then_some((score, cmd))
+            (score > 0).then_some((score, name_lc, cmd))
         })
         .collect();
-    scored.sort_by(|a, b| {
-        // Tie-break case-insensitively so mixed-case names sort the same
-        // way the (case-insensitive) scoring ranks them, matching web
-        // parity; fall back to raw bytes only to keep the order total.
-        let a_lc = a.1.name.to_lowercase();
-        let b_lc = b.1.name.to_lowercase();
+    let cmp = |a: &(i32, String, &AvailableCommand), b: &(i32, String, &AvailableCommand)| {
+        // Tie-break case-insensitively using precomputed lowercase names so
+        // mixed-case names sort the same way scoring ranks them, without
+        // re-allocating inside the comparator; fall back to raw bytes only to
+        // keep the order total.
         b.0.cmp(&a.0)
-            .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
-            .then_with(|| a_lc.cmp(&b_lc))
-            .then_with(|| a.1.name.cmp(&b.1.name))
-    });
-    scored
-        .into_iter()
-        .take(MAX_MATCHES)
-        .map(|(_, c)| c)
-        .collect()
+            .then_with(|| a.2.name.len().cmp(&b.2.name.len()))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.name.cmp(&b.2.name))
+    };
+    if scored.len() > MAX_MATCHES {
+        scored.select_nth_unstable_by(MAX_MATCHES, cmp);
+        scored.truncate(MAX_MATCHES);
+    }
+    scored.sort_unstable_by(cmp);
+    scored.into_iter().map(|(_, _, c)| c).collect()
 }
 
 #[cfg(test)]
@@ -147,5 +162,28 @@ mod tests {
         let got = filter_commands("compact", &commands);
         assert_eq!(got[0].name, "compact");
         assert_eq!(got[1].name, "compactor");
+    }
+
+    #[test]
+    fn has_any_match_agrees_with_filter_commands() {
+        let commands = vec![cmd("compact", "shrink"), cmd("clear", "wipe")];
+        assert!(has_any_match("", &commands));
+        assert!(has_any_match("comp", &commands));
+        assert!(has_any_match("WIPE", &commands));
+        assert!(!has_any_match("zzz", &commands));
+        assert!(!has_any_match("", &[]));
+    }
+
+    #[test]
+    fn filter_commands_caps_and_ranks_more_than_max_matches() {
+        let mut commands: Vec<AvailableCommand> = (0..50)
+            .map(|i| cmd(&format!("x_cmd_{i:02}"), "desc"))
+            .collect();
+        commands.push(cmd("cmd", "exact prefix"));
+        commands.push(cmd("Cmd_a", "short prefix"));
+        let got = filter_commands("cmd", &commands);
+        assert_eq!(got.len(), MAX_MATCHES);
+        assert_eq!(got[0].name, "cmd");
+        assert_eq!(got[1].name, "Cmd_a");
     }
 }

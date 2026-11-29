@@ -35,6 +35,8 @@ import { AcpFileRefContext } from "./AcpFileRefContext";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { anchorIsStale, autoLoadDecision, isPinnedToBottom, scrollRestoreDelta } from "../../lib/historyScroll";
 import { loadScrollState, saveScrollState } from "../../lib/acpScrollState";
+import { findLastClearedIndex } from "../../lib/acpHistoryWindow";
+import { registerAcpCacheCleanup } from "../../hooks/useAcpSession";
 import { repinOnResize } from "../../lib/repinOnResize";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { AcpRuntime, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME, type AcpContext } from "./AcpRuntime";
@@ -157,6 +159,15 @@ const STARTER_PROMPTS = [
   "Find recent changes worth reviewing",
   "What does the build pipeline do?",
 ];
+
+const MemoCompactionReminderBanner = memo(CompactionReminderBanner);
+
+const MESSAGE_CONTENT_VISIBILITY_STYLE: React.CSSProperties = {
+  contentVisibility: "auto",
+  containIntrinsicSize: "auto 120px",
+};
+
+const STREAMING_SMOOTH_OPTIONS = { minCommitMs: 32 } as const;
 
 export function StructuredView(props: Props) {
   const {
@@ -361,18 +372,23 @@ function AcpChrome({
   // divider so the banner can say "12 earlier turns hidden". The
   // reducer always appends the divider as the last row at clear time,
   // so the count is `lastClearIndex` (rows before it are the cleared
-  // history). See #1101.
+  // history). Uses the WeakMap-cached index so streaming tokens avoid
+  // repeating an O(N) backward scan. See #1101.
   const clearedSummary = useMemo(() => {
-    let lastClearIndex = -1;
-    for (let i = state.activity.length - 1; i >= 0; i -= 1) {
-      if (state.activity[i]!.kind === "session_cleared") {
-        lastClearIndex = i;
-        break;
-      }
-    }
+    const lastClearIndex = findLastClearedIndex(state.activity);
     if (lastClearIndex < 0) return null;
     return { hiddenCount: lastClearIndex };
   }, [state.activity]);
+  const compactionState = useMemo(
+    () => ({
+      sessionUsage: state.sessionUsage,
+      compacting: state.compacting,
+      compactionReminderDismissed: state.compactionReminderDismissed,
+      availableCommands: state.availableCommands,
+    }),
+    [state.sessionUsage, state.compacting, state.compactionReminderDismissed, state.availableCommands],
+  );
+  const handleCompact = useCallback(() => sendPrompt("/compact"), [sendPrompt]);
   // Composer prefill keyed for re-fires; set by the
   // ContextPrimerBanner on click. Local rather than on AcpState
   // because it's a one-shot UI action, not part of the event log.
@@ -668,11 +684,20 @@ function AcpChrome({
     //     the height delta to scrollTop so the row the user was reading stays
     //     under the cursor instead of jumping.
     //   - Otherwise it grew at the BOTTOM (a streaming turn, a new message):
-    //     keep the view pinned to the bottom if the user was already there, so
-    //     the latest output follows without them chasing it. If they scrolled
-    //     up, leave their position alone. This is our own stick-to-bottom;
-    //     assistant-ui's `autoScroll` is a belt-and-suspenders backstop that
-    //     was under-sticking during fast streams, which is why this exists.
+    //     coalesce re-pins into one animation frame so bursty layout updates
+    //     do not synchronously thrash layout, while keeping the view pinned
+    //     to the bottom if the user was already there. If they scrolled up,
+    //     leave their position alone.
+    let repinRaf = 0;
+    const scheduleRepin = () => {
+      if (repinRaf) return;
+      repinRaf = requestAnimationFrame(() => {
+        repinRaf = 0;
+        if (wasAtBottomRef.current && !userTouchingRef.current) {
+          vp.scrollTop = vp.scrollHeight;
+        }
+      });
+    };
     const contentRo = new ResizeObserver(() => {
       const anchor = pendingScrollAnchorRef.current;
       if (anchor != null) {
@@ -682,11 +707,12 @@ function AcpChrome({
         return;
       }
       if (wasAtBottomRef.current && !userTouchingRef.current) {
-        vp.scrollTop = vp.scrollHeight;
+        scheduleRepin();
       }
     });
     if (content) contentRo.observe(content);
     return () => {
+      if (repinRaf) cancelAnimationFrame(repinRaf);
       ro.disconnect();
       vpRo.disconnect();
       contentRo.disconnect();
@@ -840,7 +866,7 @@ function AcpChrome({
             the bottom of the scroll area, just above the composer. */}
         <div className="relative flex min-h-0 flex-1 flex-col">
           <ThreadPrimitive.Viewport
-            autoScroll={atBottom}
+            autoScroll={false}
             ref={viewportRef}
             data-testid="acp-viewport"
             className="acp-viewport-scroll flex-1 overflow-x-hidden overflow-y-auto"
@@ -994,9 +1020,9 @@ function AcpChrome({
                 onDismiss={dismissPrimer}
               />
 
-              <CompactionReminderBanner
-                state={state}
-                onCompact={() => sendPrompt("/compact")}
+              <MemoCompactionReminderBanner
+                state={compactionState}
+                onCompact={handleCompact}
                 onDismiss={dismissCompactionReminder}
               />
 
@@ -1079,7 +1105,7 @@ const UserText = memo(function UserText({ text }: { text: string }) {
   // bubble must preserve that layout instead of collapsing it. See #1472.
   return (
     <div className="max-w-[88%] md:max-w-[80%] min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3.5 py-2 md:px-3 md:py-1.5 text-sm">
-      <Markdown text={text} smooth={false} breaks />
+      <Markdown smooth={false} breaks />
     </div>
   );
 });
@@ -1090,23 +1116,27 @@ const USER_PART_COMPONENTS = {
 
 const UserMessage = memo(function UserMessage() {
   return (
-    <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
+    <MessagePrimitive.Root
+      style={MESSAGE_CONTENT_VISIBILITY_STYLE}
+      className="group mt-4 flex flex-col items-end gap-1"
+    >
       <MessagePrimitive.Parts components={USER_PART_COMPONENTS} />
     </MessagePrimitive.Root>
   );
 });
 
 const AssistantText = memo(function AssistantText({ text }: { text: string }) {
-  // Smooth-reveal only the live streaming tail: an assistant message
-  // whose runtime status is `running` is the one the agent is
-  // actively chunking text into. Historical messages (loaded from
-  // the localStorage cache on reload, or replayed from the server on
-  // session switch) render with the Markdown default `smooth={false}`
-  // so the user doesn't watch the entire transcript type itself out
-  // again. See #1132.
-  const isRunning = useAuiState((s) => s.message.status?.type === "running");
+  // Smooth-reveal & defer only the live streaming tail: an assistant part
+  // (or message) whose runtime status is `running` is the one the agent is
+  // actively chunking text into. Historical messages (loaded from the
+  // localStorage cache on reload, or replayed from the server on session
+  // switch) render with `smooth={false}` and `defer={false}` so the user
+  // doesn't watch the entire transcript type itself out again. See #1132.
+  const isRunning = useAuiState(
+    (s) => (s.part?.status?.type ?? s.message?.status?.type) === "running",
+  );
   if (!text) return null;
-  return <Markdown text={text} smooth={isRunning} />;
+  return <Markdown defer={isRunning} smooth={isRunning ? STREAMING_SMOOTH_OPTIONS : false} />;
 });
 
 // assistant-ui's tool-call props are typed as JSON-only; in our app the
@@ -1121,19 +1151,30 @@ interface ToolCallProps {
   isError?: boolean;
 }
 
-// Stable per-tool-call timestamp. assistant-ui doesn't carry the
-// original started_at through (we only get the call id + name), so
-// once we mint a date for a tool call we reuse it across renders
-// rather than producing a fresh ISO string every time. Without this
-// the ToolCard's `started_at` reference changes every render, which
-// invalidates downstream memoization.
+// Stable per-tool-call timestamp, LRU-capped and cleared alongside the ACP
+// state cache. assistant-ui doesn't carry the original started_at through
+// (we only get the call id + name), so once we mint a date for a tool call we
+// reuse it across renders rather than producing a fresh ISO string every time.
+// Without this the ToolCard's `started_at` reference changes every render,
+// which invalidates downstream memoization.
+const TOOL_CALL_TIMES_MAX = 500;
 const TOOL_CALL_TIMES = new Map<string, string>();
+registerAcpCacheCleanup(() => {
+  TOOL_CALL_TIMES.clear();
+});
 
 function toolCallTimestamp(id: string): string {
-  let t = TOOL_CALL_TIMES.get(id);
-  if (t === undefined) {
-    t = new Date().toISOString();
-    TOOL_CALL_TIMES.set(id, t);
+  const existing = TOOL_CALL_TIMES.get(id);
+  if (existing !== undefined) {
+    TOOL_CALL_TIMES.delete(id);
+    TOOL_CALL_TIMES.set(id, existing);
+    return existing;
+  }
+  const t = new Date().toISOString();
+  TOOL_CALL_TIMES.set(id, t);
+  if (TOOL_CALL_TIMES.size > TOOL_CALL_TIMES_MAX) {
+    const oldest = TOOL_CALL_TIMES.keys().next().value;
+    if (oldest !== undefined) TOOL_CALL_TIMES.delete(oldest);
   }
   return t;
 }
@@ -1206,7 +1247,10 @@ const ASSISTANT_PART_COMPONENTS = {
 
 const AssistantMessage = memo(function AssistantMessage() {
   return (
-    <MessagePrimitive.Root className="group mt-4 mr-auto w-full min-w-0">
+    <MessagePrimitive.Root
+      style={MESSAGE_CONTENT_VISIBILITY_STYLE}
+      className="group mt-4 mr-auto w-full min-w-0"
+    >
       <div className="min-w-0 text-sm text-text-primary leading-relaxed">
         <MessagePrimitive.Parts components={ASSISTANT_PART_COMPONENTS} />
       </div>
@@ -1730,16 +1774,20 @@ function StepGlyph({ status }: { status: Plan["steps"][number]["status"] }) {
 
 /* ── Approvals ───────────────────────────────────────────────────── */
 
-function PendingApproval({
+const PendingApproval = memo(function PendingApproval({
   approval,
   onResolve,
 }: {
   approval: Approval;
   onResolve: (nonce: string, decision: ApprovalDecision) => Promise<void>;
 }) {
+  const handleResolve = useCallback(
+    (decision: ApprovalDecision) => onResolve(approval.nonce, decision),
+    [onResolve, approval.nonce],
+  );
   // ApprovalCard owns its own chrome (matches the tool-card style).
-  return <ApprovalCard approval={approval} onResolve={(decision) => onResolve(approval.nonce, decision)} />;
-}
+  return <ApprovalCard approval={approval} onResolve={handleResolve} />;
+});
 
 /* ── System notices ──────────────────────────────────────────────── */
 
@@ -2622,7 +2670,7 @@ function RejectedPromptsStrip({
   );
 }
 
-export function QueuedPromptsStrip({
+export const QueuedPromptsStrip = memo(function QueuedPromptsStrip({
   queued,
   onRemove,
   onEdit,
@@ -2699,9 +2747,9 @@ export function QueuedPromptsStrip({
                 )}
                 <QueuedPromptRow
                   prompt={q}
-                  onRemove={() => onRemove(q.id)}
-                  onEdit={(text) => onEdit(q.id, text)}
-                  onSendNow={() => onSendNow(q)}
+                  onRemove={onRemove}
+                  onEdit={onEdit}
+                  onSendNow={onSendNow}
                   canSendNow={canSendNow}
                   sendNowInterrupts={sendNowInterrupts}
                 />
@@ -2721,7 +2769,7 @@ export function QueuedPromptsStrip({
       </div>
     </div>
   );
-}
+});
 
 const QueuedPromptRow = memo(function QueuedPromptRow({
   prompt,
@@ -2732,9 +2780,9 @@ const QueuedPromptRow = memo(function QueuedPromptRow({
   sendNowInterrupts,
 }: {
   prompt: QueuedPrompt;
-  onRemove: () => void;
-  onEdit: (text: string) => void;
-  onSendNow: () => void;
+  onRemove: (id: string) => void;
+  onEdit: (id: string, text: string) => void;
+  onSendNow: (prompt: QueuedPrompt) => void;
   canSendNow: boolean;
   sendNowInterrupts: boolean;
 }) {
@@ -2763,7 +2811,7 @@ const QueuedPromptRow = memo(function QueuedPromptRow({
           onCancel={() => setEditing(false)}
           onSave={(text) => {
             const trimmed = text.trim();
-            if (trimmed && trimmed !== prompt.text) onEdit(trimmed);
+            if (trimmed && trimmed !== prompt.text) onEdit(prompt.id, trimmed);
             setEditing(false);
           }}
         />
@@ -2837,7 +2885,7 @@ const QueuedPromptRow = memo(function QueuedPromptRow({
       {!editing && (
         <button
           type="button"
-          onClick={onSendNow}
+          onClick={() => onSendNow(prompt)}
           disabled={!canSendNow}
           title={
             !canSendNow
@@ -2857,7 +2905,7 @@ const QueuedPromptRow = memo(function QueuedPromptRow({
       )}
       <button
         type="button"
-        onClick={onRemove}
+        onClick={() => onRemove(prompt.id)}
         title="Drop this queued message"
         className="shrink-0 rounded p-1 text-text-dim hover:bg-surface-800 hover:text-text-secondary"
       >

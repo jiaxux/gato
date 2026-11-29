@@ -21,7 +21,7 @@
 //   shares the dismiss callback's home.
 
 import { ChevronUp } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 
 import type { ConfigOptionDescriptor, AcpState } from "../../lib/acpTypes";
 
@@ -47,9 +47,29 @@ function findByCategory(
   return options.find((o) => o.category === category);
 }
 
-export function SessionConfigControls({ configOptions, pendingConfigOption, onSetConfigOption }: Props) {
+export const SessionConfigControls = memo(function SessionConfigControls({
+  configOptions,
+  pendingConfigOption,
+  onSetConfigOption,
+}: Props) {
   const model = findByCategory(configOptions, "model");
   const effort = findByCategory(configOptions, "thought_level");
+  const modelId = model?.id;
+  const effortId = effort?.id;
+
+  const handleModelSelect = useCallback(
+    (value: string) => {
+      if (modelId) return onSetConfigOption(modelId, value);
+    },
+    [modelId, onSetConfigOption],
+  );
+
+  const handleEffortSelect = useCallback(
+    (value: string) => {
+      if (effortId) return onSetConfigOption(effortId, value);
+    },
+    [effortId, onSetConfigOption],
+  );
 
   // Hidden entirely when neither selector exists; avoids empty chrome
   // on adapters that don't advertise either category.
@@ -61,19 +81,19 @@ export function SessionConfigControls({ configOptions, pendingConfigOption, onSe
         <ModelDropdown
           option={model}
           pending={pendingConfigOption?.configId === model.id ? pendingConfigOption.value : null}
-          onSelect={(value) => onSetConfigOption(model.id, value)}
+          onSelect={handleModelSelect}
         />
       )}
       {effort && (
         <EffortControl
           option={effort}
           pending={pendingConfigOption?.configId === effort.id ? pendingConfigOption.value : null}
-          onSelect={(value) => onSetConfigOption(effort.id, value)}
+          onSelect={handleEffortSelect}
         />
       )}
     </div>
   );
-}
+});
 
 interface SubProps {
   option: ConfigOptionDescriptor;
@@ -83,7 +103,7 @@ interface SubProps {
   onSelect: (value: string) => void | Promise<void>;
 }
 
-function ModelDropdown({ option, pending, onSelect }: SubProps) {
+const ModelDropdown = memo(function ModelDropdown({ option, pending, onSelect }: SubProps) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement | null>(null);
   const menuId = `config-option-menu-${option.id}`;
@@ -174,9 +194,9 @@ function ModelDropdown({ option, pending, onSelect }: SubProps) {
       )}
     </div>
   );
-}
+});
 
-function EffortControl(props: SubProps) {
+const EffortControl = memo(function EffortControl(props: SubProps) {
   const { option } = props;
   const totalLabelLen = option.options.reduce((acc, o) => acc + o.name.length, 0);
   const useSegmented =
@@ -184,9 +204,9 @@ function EffortControl(props: SubProps) {
     option.options.length <= EFFORT_SEGMENTED_MAX_COUNT &&
     totalLabelLen <= EFFORT_SEGMENTED_MAX_TOTAL_LABEL_LEN;
   return useSegmented ? <EffortSegmented {...props} /> : <ModelDropdown {...props} />;
-}
+});
 
-function EffortSegmented({ option, pending, onSelect }: SubProps) {
+const EffortSegmented = memo(function EffortSegmented({ option, pending, onSelect }: SubProps) {
   return (
     <div
       role="radiogroup"
@@ -222,7 +242,7 @@ function EffortSegmented({ option, pending, onSelect }: SubProps) {
       })}
     </div>
   );
-}
+});
 
 interface NoticeProps {
   failure: AcpState["configOptionSwitchFailed"];
@@ -234,7 +254,11 @@ interface NoticeProps {
  *  rejects a `session/set_config_option`. Auto-dismisses via the
  *  reducer when a later snapshot confirms the requested value; the
  *  manual dismiss button is the user-visible escape hatch. */
-export function ConfigOptionSwitchFailedNotice({ failure, configOptions, onDismiss }: NoticeProps) {
+export const ConfigOptionSwitchFailedNotice = memo(function ConfigOptionSwitchFailedNotice({
+  failure,
+  configOptions,
+  onDismiss,
+}: NoticeProps) {
   if (!failure) return null;
   const config = configOptions.find((c) => c.id === failure.configId);
   const optionLabel = config?.options.find((o) => o.value === failure.value)?.name ?? failure.value;
@@ -261,4 +285,4 @@ export function ConfigOptionSwitchFailedNotice({ failure, configOptions, onDismi
       </button>
     </div>
   );
-}
+});

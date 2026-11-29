@@ -18,6 +18,8 @@
 //!   - Drop `ThinkingStarted`/`ThinkingEnded`/`UsageUpdated`/mode events
 //!     and other ambient noise.
 
+use std::collections::VecDeque;
+
 use super::state::{Event, ToolCall};
 
 pub const DEFAULT_MAX_PRIMER_CHARS: usize = 24_000;
@@ -129,7 +131,19 @@ enum ToolStatus {
 /// Build a markdown primer from the given events. Events should be in
 /// ascending seq order.
 pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> ContextPrimer {
-    let mut turns: Vec<Turn> = Vec::new();
+    // Keep at most `max_turns + 1` turns in memory instead of materializing
+    // the entire session history: the extra slot preserves a full `max_turns`
+    // window even when a trailing unprocessed prompt is popped below.
+    let turn_window = opts.max_turns.saturating_add(1);
+    let mut turns: VecDeque<Turn> = VecDeque::with_capacity(turn_window.min(64));
+    let mut dropped_from_window = false;
+    let push_turn = |turns: &mut VecDeque<Turn>, dropped: &mut bool, turn: Turn| {
+        if turns.len() >= turn_window {
+            turns.pop_front();
+            *dropped = true;
+        }
+        turns.push_back(turn);
+    };
     let mut current: Option<Turn> = None;
     let mut included_event_count = 0usize;
     // Tracks whether the session ended in a non-success terminal state
@@ -148,7 +162,7 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
         match event {
             Event::UserPromptSent { text, .. } => {
                 if let Some(t) = current.take() {
-                    turns.push(t);
+                    push_turn(&mut turns, &mut dropped_from_window, t);
                 }
                 current = Some(Turn {
                     user_text: text.clone(),
@@ -168,7 +182,7 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
                 // Same turn-boundary semantics as UserPromptSent: the
                 // assembled markdown is the text the agent actually saw.
                 if let Some(t) = current.take() {
-                    turns.push(t);
+                    push_turn(&mut turns, &mut dropped_from_window, t);
                 }
                 current = Some(Turn {
                     user_text: assembled_markdown.clone(),
@@ -277,7 +291,7 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
             }
             Event::Stopped { reason } => {
                 if let Some(t) = current.take() {
-                    turns.push(t);
+                    push_turn(&mut turns, &mut dropped_from_window, t);
                 }
                 included_event_count += 1;
                 // Track rate-limit terminal so the post-loop step can
@@ -291,7 +305,7 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
                 // user's pending prompt (if any) never reached an
                 // agent. Same recovery semantics as rate_limit.
                 if let Some(t) = current.take() {
-                    turns.push(t);
+                    push_turn(&mut turns, &mut dropped_from_window, t);
                 }
                 included_event_count += 1;
                 ended_non_success = true;
@@ -306,7 +320,7 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
         }
     }
     if let Some(t) = current.take() {
-        turns.push(t);
+        push_turn(&mut turns, &mut dropped_from_window, t);
     }
 
     // If the session ended in a non-success terminal (rate-limit park
@@ -318,19 +332,19 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
     // request after a switch / retry. See #1281 / #1282.
     let mut unprocessed_prompt: Option<String> = None;
     if ended_non_success {
-        if let Some(last) = turns.last() {
+        if let Some(last) = turns.back() {
             if last.assistant_text.is_empty()
                 && last.tool_order.is_empty()
                 && last.plan_lines.is_empty()
                 && !last.user_text.is_empty()
             {
-                let popped = turns.pop().expect("just checked last()");
+                let popped = turns.pop_back().expect("just checked back()");
                 unprocessed_prompt = Some(popped.user_text);
             }
         }
     }
 
-    if turns.is_empty() {
+    if turns.is_empty() && !dropped_from_window {
         return ContextPrimer {
             text: String::new(),
             included_event_count,
@@ -339,23 +353,6 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
             max_chars: opts.max_chars,
             unprocessed_prompt,
         };
-    }
-
-    // Render newest-first under the char/turn budget. We render each
-    // turn into a fully-formed markdown block (including its header),
-    // then walk newest-to-oldest stuffing complete blocks into the
-    // budget. If a single newest turn alone overflows, we truncate
-    // within it to keep at least the user prompt + assistant tail.
-
-    let total_turns = turns.len();
-    let max_take = opts.max_turns.min(total_turns);
-    let start_index = total_turns.saturating_sub(max_take);
-
-    // Build each rendered turn body (without its `### Turn N` header,
-    // numbering depends on final ordering).
-    let mut bodies: Vec<String> = Vec::with_capacity(max_take);
-    for turn in &turns[start_index..] {
-        bodies.push(render_turn_body(turn));
     }
 
     let header = render_primer_header();
@@ -396,24 +393,32 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
         };
     }
 
+    // Render newest-first under the char/turn budget, moving accepted turn
+    // bodies directly instead of materializing and cloning every turn body.
+    // If a single newest turn alone overflows, we truncate within it to keep
+    // at least the user prompt + assistant tail.
+    let total_turns = turns.len();
+    let max_take = opts.max_turns.min(total_turns);
+    let start_index = total_turns.saturating_sub(max_take);
     let body_budget = opts.max_chars - fixed_overhead;
 
     // Walk newest first, accumulate complete turns until adding the
     // next-oldest would exceed budget. Each turn carries its own
     // `### Turn N\n\n` header; we conservatively reserve 20 chars for
     // that (covers any plausible 1-3 digit turn count).
-    let mut accepted_rev: Vec<String> = Vec::new();
+    let mut accepted_rev: Vec<String> = Vec::with_capacity(max_take);
     let mut accepted_chars: usize = 0;
     let turn_header_reserve = 20usize;
     let mut older_dropped = false;
     let mut newest_truncated = false;
 
-    for (i, body) in bodies.iter().enumerate().rev() {
+    for (i, turn) in turns.iter().skip(start_index).enumerate().rev() {
+        let body = render_turn_body(turn);
         let estimated = body.len() + turn_header_reserve;
         if accepted_rev.is_empty() && estimated > body_budget {
             // Newest turn alone overflows. Truncate within the turn.
             let inner_budget = body_budget.saturating_sub(turn_header_reserve);
-            let truncated_body = truncate_turn_body(body, inner_budget);
+            let truncated_body = truncate_turn_body(&body, inner_budget);
             accepted_chars += truncated_body.len() + turn_header_reserve;
             accepted_rev.push(truncated_body);
             newest_truncated = true;
@@ -427,12 +432,12 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
             break;
         }
         accepted_chars += estimated;
-        accepted_rev.push(body.clone());
+        accepted_rev.push(body);
     }
 
     // accepted_rev holds bodies newest-first; reverse for chronological.
     accepted_rev.reverse();
-    let truncated = older_dropped || newest_truncated || start_index > 0;
+    let truncated = older_dropped || newest_truncated || dropped_from_window || start_index > 0;
     let included_turn_count = accepted_rev.len();
 
     let mut text = String::with_capacity(fixed_overhead + accepted_chars);
@@ -1242,5 +1247,63 @@ mod tests {
             "tool line: {tool_line}"
         );
         assert!(!primer.text.contains("...big..."));
+    }
+
+    #[test]
+    fn bounded_turn_window_keeps_max_turns_after_popping_unprocessed_prompt() {
+        // With max_turns = 2 and 2 completed turns + 1 trailing rate-limited
+        // unprocessed prompt, the max_turns + 1 deque keeps both completed
+        // turns after popping the unprocessed prompt and does NOT falsely mark
+        // the primer truncated.
+        let events = vec![
+            user_event(1, "turn one"),
+            assistant_event(2, "reply one"),
+            stopped_event(3),
+            user_event(4, "turn two"),
+            assistant_event(5, "reply two"),
+            stopped_event(6),
+            user_event(7, "unsent turn"),
+            rate_limited_stop(8),
+        ];
+        let opts = PrimerOptions {
+            max_turns: 2,
+            ..PrimerOptions::default()
+        };
+        let primer = build_context_primer(&events, opts);
+        assert_eq!(primer.unprocessed_prompt.as_deref(), Some("unsent turn"));
+        assert_eq!(primer.included_turn_count, 2);
+        assert!(!primer.truncated);
+        assert!(primer.text.contains("turn one"));
+        assert!(primer.text.contains("turn two"));
+        assert!(!primer.text.contains("unsent turn"));
+
+        // With 3 completed turns + 1 trailing unprocessed prompt, turn 1 is
+        // evicted from the bounded window, turns 2 & 3 remain, and truncated is true.
+        let longer = vec![
+            user_event(1, "turn zero"),
+            assistant_event(2, "reply zero"),
+            stopped_event(3),
+            user_event(4, "turn one"),
+            assistant_event(5, "reply one"),
+            stopped_event(6),
+            user_event(7, "turn two"),
+            assistant_event(8, "reply two"),
+            stopped_event(9),
+            user_event(10, "unsent turn"),
+            rate_limited_stop(11),
+        ];
+        let primer2 = build_context_primer(
+            &longer,
+            PrimerOptions {
+                max_turns: 2,
+                ..PrimerOptions::default()
+            },
+        );
+        assert_eq!(primer2.unprocessed_prompt.as_deref(), Some("unsent turn"));
+        assert_eq!(primer2.included_turn_count, 2);
+        assert!(primer2.truncated);
+        assert!(!primer2.text.contains("turn zero"));
+        assert!(primer2.text.contains("turn one"));
+        assert!(primer2.text.contains("turn two"));
     }
 }

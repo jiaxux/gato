@@ -75,11 +75,78 @@ pub fn active_mention(lines: &[String], cursor: (usize, usize)) -> Option<Mentio
     })
 }
 
+/// Precomputed lowercase and char-length metadata for a workspace file path,
+/// built once when the file index loads so `@`-mention filtering does zero
+/// per-file allocations on every keystroke and frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedFile {
+    pub path: String,
+    pub lower: String,
+    pub char_len: usize,
+}
+
+impl IndexedFile {
+    pub fn new(path: String) -> Self {
+        let lower = path.to_lowercase();
+        let char_len = path.chars().count();
+        Self {
+            path,
+            lower,
+            char_len,
+        }
+    }
+}
+
+/// Build the precomputed file index once when `FileIndex::Loaded` arrives.
+pub fn index_files(files: Vec<String>) -> Vec<IndexedFile> {
+    files.into_iter().map(IndexedFile::new).collect()
+}
+
+/// Fast fuzzy filter over pre-indexed files returning indices into `files`.
+/// Uses `select_nth_unstable_by(cap)` so only the top `cap` matches are sorted
+/// (O(M + cap log cap) instead of O(M log M)) with zero per-file allocations.
+pub fn fuzzy_filter_indexed(files: &[IndexedFile], query: &str, cap: usize) -> Vec<usize> {
+    if cap == 0 || files.is_empty() {
+        return Vec::new();
+    }
+    if query.is_empty() {
+        return (0..files.len().min(cap)).collect();
+    }
+    let q = query.to_lowercase();
+    let mut scored: Vec<(u8, usize, usize)> = Vec::new();
+    for (idx, f) in files.iter().enumerate() {
+        let score = if f.lower.starts_with(&q) {
+            0
+        } else if f.lower.contains(&q) {
+            1
+        } else {
+            continue;
+        };
+        scored.push((score, f.char_len, idx));
+    }
+    let cmp = |a: &(u8, usize, usize), b: &(u8, usize, usize)| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then_with(|| files[a.2].path.cmp(&files[b.2].path))
+    };
+    if scored.len() > cap {
+        scored.select_nth_unstable_by(cap, cmp);
+        scored.truncate(cap);
+    }
+    scored.sort_unstable_by(cmp);
+    scored.into_iter().map(|(_, _, idx)| idx).collect()
+}
+
 /// Lightweight fuzzy filter mirroring the web composer's ranking
 /// (`web/src/components/acp/useFilesIndex.ts`): prefix matches beat
 /// substring matches, ties break on shorter path. Case-insensitive. An
 /// empty query returns the head of the list. Caps the result at `cap`.
+/// Production code uses [`fuzzy_filter_indexed`] over precomputed metadata.
+#[cfg(test)]
 pub fn fuzzy_filter<'a>(files: &'a [String], query: &str, cap: usize) -> Vec<&'a str> {
+    if cap == 0 || files.is_empty() {
+        return Vec::new();
+    }
     let q = query.to_lowercase();
     if q.is_empty() {
         return files.iter().take(cap).map(String::as_str).collect();
@@ -98,8 +165,15 @@ pub fn fuzzy_filter<'a>(files: &'a [String], query: &str, cap: usize) -> Vec<&'a
             Some((score, f.chars().count(), f.as_str()))
         })
         .collect();
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
-    scored.into_iter().take(cap).map(|(_, _, f)| f).collect()
+    let cmp = |a: &(u8, usize, &str), b: &(u8, usize, &str)| {
+        a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2))
+    };
+    if scored.len() > cap {
+        scored.select_nth_unstable_by(cap, cmp);
+        scored.truncate(cap);
+    }
+    scored.sort_unstable_by(cmp);
+    scored.into_iter().map(|(_, _, f)| f).collect()
 }
 
 /// The text inserted into the composer for a chosen `path`. Mirrors the
@@ -285,5 +359,29 @@ mod tests {
         let m = active_mention(ta.lines(), (0, 6)).expect("mention");
         apply_selection(&mut ta, &m, "ドキュメント/a.md");
         assert_eq!(ta.lines(), ["ref :file[ドキュメント/a.md] "]);
+    }
+
+    #[test]
+    fn fuzzy_filter_indexed_matches_full_sort_past_picker_limit() {
+        // 80 files mixing prefix matches and substring matches of varying lengths
+        // so `select_nth_unstable_by(PICKER_LIMIT)` is exercised.
+        let mut raw = Vec::new();
+        for i in 0..40 {
+            raw.push(format!("z/nested/path_{i:02}/src_file.rs"));
+        }
+        for i in 0..40 {
+            raw.push(format!("src/item_{i:02}.rs"));
+        }
+        raw.push("SRC/a.rs".into());
+        let indexed = index_files(raw.clone());
+        let expected = fuzzy_filter(&raw, "src", PICKER_LIMIT);
+        let got_indices = fuzzy_filter_indexed(&indexed, "src", PICKER_LIMIT);
+        let got: Vec<&str> = got_indices
+            .into_iter()
+            .map(|i| indexed[i].path.as_str())
+            .collect();
+        assert_eq!(got.len(), PICKER_LIMIT);
+        assert_eq!(got, expected);
+        assert_eq!(got[0], "SRC/a.rs");
     }
 }

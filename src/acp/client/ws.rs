@@ -22,19 +22,31 @@
 //! form (see `src/server/auth.rs`). The token is *not* logged anywhere
 //! the URL string is exposed (we log only the base URL).
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async, WebSocketStream};
 use tracing::{debug, warn};
+
+/// Consumer channel capacity for decoded WS messages. Sized generously so
+/// bursty streaming / reconnect snapshots do not immediately apply backpressure
+/// to the WS reader task.
+const WS_CHANNEL_CAPACITY: usize = 512;
+
+/// Bounded overflow slots used while `tx` is full so `reader_loop` can keep
+/// reading from the socket and answering `Message::Ping` -> `Pong` without
+/// blocking on a slow consumer or growing memory unboundedly.
+const MAX_PING_AHEAD: usize = 64;
 
 use super::discovery::DaemonEndpoint;
 use crate::acp::protocol::AcpBroadcastFrame;
@@ -169,7 +181,7 @@ pub async fn connect_with(
         .into_client_request()
         .map_err(|e| WsError::InvalidUrl(e.to_string()))?;
     let (stream, _) = connect_async(request).await?;
-    let (frame_tx, frame_rx) = mpsc::channel(64);
+    let (frame_tx, frame_rx) = mpsc::channel(WS_CHANNEL_CAPACITY);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _drop_guard = shutdown.clone().drop_guard();
     let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone()));
@@ -181,12 +193,20 @@ pub async fn connect_with(
     })
 }
 
-async fn reader_loop(
-    mut stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+async fn reader_loop<S>(
+    mut stream: WebSocketStream<S>,
     tx: mpsc::Sender<Result<WsMessage, WsError>>,
     shutdown: tokio_util::sync::CancellationToken,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut pending: VecDeque<Result<WsMessage, WsError>> = VecDeque::new();
+    let mut stream_ended = false;
+
     loop {
+        if stream_ended && pending.is_empty() {
+            return;
+        }
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => {
@@ -198,44 +218,59 @@ async fn reader_loop(
                     .await;
                 return;
             }
-            next = stream.next() => {
-                match next {
-                    Some(Ok(Message::Text(text))) => {
-                        match parse_text(&text) {
-                            // Keepalive: no consumer-visible state, so
-                            // don't wake the consumer at all.
-                            Ok(None) => {}
-                            Ok(Some(msg)) => {
-                                if tx.send(Ok(msg)).await.is_err() {
-                                    return; // consumer dropped
-                                }
-                            }
-                            Err(e) => {
-                                if tx.send(Err(e)).await.is_err() {
-                                    return; // consumer dropped
-                                }
-                            }
+            permit = tx.reserve(), if !pending.is_empty() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(msg) = pending.pop_front() {
+                            permit.send(msg);
                         }
                     }
-                    Some(Ok(Message::Binary(_))) => {
-                        // Daemon never sends binary; ignore defensively.
-                    }
+                    Err(_) => return, // consumer dropped
+                }
+            }
+            next = stream.next(), if !stream_ended && pending.len() < MAX_PING_AHEAD => {
+                match next {
                     Some(Ok(Message::Ping(payload))) => {
+                        // Reply to Ping immediately even when `tx` is full so
+                        // the server's PONG_IDLE_TIMEOUT reaper does not tear
+                        // down a live socket while the consumer is busy.
                         let _ = stream.send(Message::Pong(payload)).await;
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Frame(_)))
+                    | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Text(text))) => {
+                        let item = match parse_text(&text) {
+                            // Keepalive: no consumer-visible state, so
+                            // don't wake the consumer at all.
+                            Ok(None) => continue,
+                            Ok(Some(msg)) => Ok(msg),
+                            Err(e) => Err(e),
+                        };
+                        if pending.is_empty() {
+                            match tx.try_send(item) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                    pending.push_back(item);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            }
+                        } else {
+                            pending.push_back(item);
+                        }
+                    }
                     Some(Ok(Message::Close(frame))) => {
                         let code = frame.as_ref().map(|f| f.code);
-                        let _ = tx.send(Err(WsError::UnexpectedClose(code))).await;
-                        return;
+                        pending.push_back(Err(WsError::UnexpectedClose(code)));
+                        stream_ended = true;
                     }
                     Some(Err(e)) => {
-                        let _ = tx.send(Err(WsError::Transport(e))).await;
-                        return;
+                        pending.push_back(Err(WsError::Transport(e)));
+                        stream_ended = true;
                     }
                     None => {
-                        let _ = tx.send(Err(WsError::UnexpectedClose(None))).await;
-                        return;
+                        pending.push_back(Err(WsError::UnexpectedClose(None)));
+                        stream_ended = true;
                     }
                 }
             }
@@ -243,71 +278,94 @@ async fn reader_loop(
     }
 }
 
-/// Decode one text frame. `Ok(None)` means the frame was a sentinel with
-/// nothing for the consumer to act on (the daemon's keepalive), which is
-/// distinct from `Err` because consumers escalate a parse error to a
-/// socket teardown and reconnect.
+/// Decode one text frame in a single JSON pass (never double-parsing multi-MB
+/// `transcript_snapshot` / `reduced_state` payloads). `Ok(None)` means the
+/// frame was a sentinel with nothing for the consumer to act on (the daemon's
+/// keepalive), which is distinct from `Err` because consumers escalate a parse
+/// error to a socket teardown and reconnect.
 fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
-    // The daemon sends an `AcpBroadcastFrame` JSON object or one of the
-    // `{ "kind": ... }` sentinels. We try the sentinels first (cheap
-    // discriminant probe) and fall back to a full frame parse.
+    // Every daemon frame shape (`heartbeat`, `lagged`, `transcript_snapshot`,
+    // `transcript_delta`, `reduced_state`, and untagged `AcpBroadcastFrame`)
+    // uses mutually non-conflicting field names/types, so deserializing into a
+    // single flat wire struct handles arbitrary JSON key orders in one pass.
     #[derive(serde::Deserialize)]
-    struct KindProbe<'a> {
-        kind: Option<&'a str>,
-    }
-    #[derive(serde::Deserialize)]
-    struct TranscriptSnapshotFrame {
-        rows: Vec<TranscriptRow>,
-    }
-    #[derive(serde::Deserialize)]
-    struct TranscriptDeltaFrame {
-        delta: TranscriptDelta,
-    }
-    #[derive(serde::Deserialize)]
-    struct ReducedStateFrame {
-        seq: u64,
-        state: AcpState,
+    struct WireFrame<'a> {
+        #[serde(default)]
+        kind: Option<Cow<'a, str>>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        seq: Option<u64>,
+        #[serde(default)]
+        event: Option<crate::acp::state::Event>,
+        #[serde(default)]
+        state: Option<Box<AcpState>>,
         #[serde(default)]
         unchanged: Vec<String>,
+        #[serde(default)]
+        rows: Option<Vec<TranscriptRow>>,
+        #[serde(default)]
+        delta: Option<Box<TranscriptDelta>>,
     }
-    if let Ok(probe) = serde_json::from_str::<KindProbe>(raw) {
-        match probe.kind {
-            Some("lagged") => return Ok(Some(WsMessage::Lagged)),
-            // App-level keepalive (#2287). A real frame always carries
-            // `session_id`/`seq`/`event` and never a `kind`, so this
-            // cannot shadow one.
-            Some("heartbeat") => return Ok(None),
-            // Server-folded transcript rows (Tier 4). The connect snapshot
-            // carries every row; each live event carries its row delta.
-            Some("transcript_snapshot") => {
-                let frame: TranscriptSnapshotFrame =
-                    serde_json::from_str(raw).map_err(|e| WsError::Parse(e.to_string()))?;
-                return Ok(Some(WsMessage::TranscriptSnapshot(frame.rows)));
-            }
-            Some("transcript_delta") => {
-                let frame: TranscriptDeltaFrame =
-                    serde_json::from_str(raw).map_err(|e| WsError::Parse(e.to_string()))?;
-                return Ok(Some(WsMessage::TranscriptDelta(Box::new(frame.delta))));
-            }
-            // Server-folded control state (Tier 1.3), sent on connect and
-            // after every event.
-            Some("reduced_state") => {
-                let frame: ReducedStateFrame =
-                    serde_json::from_str(raw).map_err(|e| WsError::Parse(e.to_string()))?;
-                return Ok(Some(WsMessage::ReducedState {
-                    seq: frame.seq,
-                    state: Box::new(frame.state),
-                    unchanged: frame.unchanged,
-                }));
-            }
-            _ => {}
-        }
-    }
-    let frame: AcpBroadcastFrame = serde_json::from_str(raw).map_err(|e| {
+
+    let wire: WireFrame<'_> = serde_json::from_str(raw).map_err(|e| {
         warn!(target: "acp.client.ws", error = %e, "ws frame parse failed");
         WsError::Parse(e.to_string())
     })?;
-    Ok(Some(WsMessage::Frame(Arc::new(frame))))
+
+    match wire.kind.as_deref() {
+        Some("lagged") => Ok(Some(WsMessage::Lagged)),
+        // App-level keepalive (#2287). A real frame always carries
+        // `session_id`/`seq`/`event` and never a `kind`, so this
+        // cannot shadow one.
+        Some("heartbeat") => Ok(None),
+        // Server-folded transcript rows (Tier 4). The connect snapshot
+        // carries every row; each live event carries its row delta.
+        Some("transcript_snapshot") => {
+            let rows = wire
+                .rows
+                .ok_or_else(|| WsError::Parse("missing field `rows`".to_string()))?;
+            Ok(Some(WsMessage::TranscriptSnapshot(rows)))
+        }
+        Some("transcript_delta") => {
+            let delta = wire
+                .delta
+                .ok_or_else(|| WsError::Parse("missing field `delta`".to_string()))?;
+            Ok(Some(WsMessage::TranscriptDelta(delta)))
+        }
+        // Server-folded control state (Tier 1.3), sent on connect and
+        // after control-mutating events.
+        Some("reduced_state") => {
+            let seq = wire
+                .seq
+                .ok_or_else(|| WsError::Parse("missing field `seq`".to_string()))?;
+            let state = wire
+                .state
+                .ok_or_else(|| WsError::Parse("missing field `state`".to_string()))?;
+            Ok(Some(WsMessage::ReducedState {
+                seq,
+                state,
+                unchanged: wire.unchanged,
+            }))
+        }
+        Some(other) => Err(WsError::Parse(format!("unknown frame kind: {other}"))),
+        None => {
+            let session_id = wire
+                .session_id
+                .ok_or_else(|| WsError::Parse("missing field `session_id`".to_string()))?;
+            let seq = wire
+                .seq
+                .ok_or_else(|| WsError::Parse("missing field `seq`".to_string()))?;
+            let event = wire
+                .event
+                .ok_or_else(|| WsError::Parse("missing field `event`".to_string()))?;
+            Ok(Some(WsMessage::Frame(Arc::new(AcpBroadcastFrame {
+                session_id,
+                seq,
+                event: Arc::new(event),
+            }))))
+        }
+    }
 }
 
 fn ws_url(endpoint: &DaemonEndpoint, session_id: &str, since: u64, forward_frames: bool) -> String {
@@ -320,7 +378,7 @@ fn ws_url(endpoint: &DaemonEndpoint, session_id: &str, since: u64, forward_frame
     if !forward_frames {
         params.push("frames=0".to_string());
     }
-    if let Some(token) = endpoint.resolved_token() {
+    if let Some(token) = endpoint.refresh_token() {
         params.push(format!("token={token}"));
     }
     if params.is_empty() {
@@ -561,5 +619,58 @@ mod tests {
             sanitize_for_log("ws://127.0.0.1/path?token=secret&since=1"),
             "ws://127.0.0.1/path?token=<redacted>&since=1"
         );
+    }
+
+    #[tokio::test]
+    async fn reader_loop_replies_pong_even_when_consumer_channel_is_full() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+
+        let server = tokio::spawn(async move {
+            // Fill the tiny 1-slot consumer channel plus 1 pending slot, then
+            // send a Ping while the consumer is not polling `rx`.
+            for seq in 1..=2u64 {
+                let raw = serde_json::json!({
+                    "session_id": "s-1",
+                    "seq": seq,
+                    "event": "ThinkingStarted",
+                })
+                .to_string();
+                server_ws.send(Message::Text(raw.into())).await.unwrap();
+            }
+            server_ws
+                .send(Message::Ping(b"keepalive".to_vec().into()))
+                .await
+                .unwrap();
+
+            let pong = tokio::time::timeout(Duration::from_secs(2), server_ws.next())
+                .await
+                .expect("client must reply Pong without consumer draining rx")
+                .expect("stream open")
+                .expect("valid ws frame");
+            assert_eq!(pong, Message::Pong(b"keepalive".to_vec().into()));
+        });
+
+        // Tiny capacity=1 channel so the 2nd message overflows into `pending`.
+        let (tx, mut rx) = mpsc::channel(1);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let reader = tokio::spawn(reader_loop(client_ws, tx, shutdown.clone()));
+
+        server.await.unwrap();
+        // Drain both messages in exact FIFO order afterward.
+        let m1 = rx.recv().await.unwrap().unwrap();
+        let m2 = rx.recv().await.unwrap().unwrap();
+        match (m1, m2) {
+            (WsMessage::Frame(f1), WsMessage::Frame(f2)) => {
+                assert_eq!(f1.seq, 1);
+                assert_eq!(f2.seq, 2);
+            }
+            other => panic!("expected two ordered frames, got {other:?}"),
+        }
+        shutdown.cancel();
+        let _ = reader.await;
     }
 }

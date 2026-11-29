@@ -10,7 +10,7 @@
 // Optimistic state shows a spinner until the server's broadcast removes
 // the approval from AcpState.pendingApprovals.
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronDown, Shield, X } from "lucide-react";
 import type { Approval, ApprovalDecision } from "../../lib/acpTypes";
 import { useServerDown, OFFLINE_TITLE } from "../../lib/connectionState";
@@ -23,12 +23,11 @@ interface Props {
 
 const LONG_PRESS_MS = 800;
 
-export function ApprovalCard({ approval, onResolve }: Props) {
+export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: Props) {
   const offline = useServerDown();
   const [phase, setPhase] = useState<"pending" | "submitting" | "rolled-back">("pending");
-  const [progress, setProgress] = useState(0);
+  const [holding, setHolding] = useState(false);
   const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const progressTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const raw = approval.tool_call.args_preview;
   // Benign approvals collapse to a one-line preview so the queue stays
@@ -44,7 +43,6 @@ export function ApprovalCard({ approval, onResolve }: Props) {
   useEffect(() => {
     return () => {
       if (pressTimer.current) clearTimeout(pressTimer.current);
-      if (progressTimer.current) clearInterval(progressTimer.current);
     };
   }, []);
 
@@ -60,17 +58,13 @@ export function ApprovalCard({ approval, onResolve }: Props) {
     [onResolve],
   );
 
-  const startLongPress = () => {
+  const startLongPress = useCallback(() => {
     if (phase !== "pending") return;
-    setProgress(0);
-    progressTimer.current = setInterval(() => {
-      setProgress((p) => Math.min(100, p + (100 / LONG_PRESS_MS) * 30));
-    }, 30);
+    if (pressTimer.current) clearTimeout(pressTimer.current);
+    setHolding(true);
     pressTimer.current = setTimeout(() => {
-      if (progressTimer.current) {
-        clearInterval(progressTimer.current);
-        progressTimer.current = null;
-      }
+      pressTimer.current = null;
+      setHolding(false);
       if (typeof navigator !== "undefined" && "vibrate" in navigator) {
         try {
           (navigator as Navigator & { vibrate?: (p: number) => void }).vibrate?.(20);
@@ -80,19 +74,15 @@ export function ApprovalCard({ approval, onResolve }: Props) {
       }
       void submit("Allow");
     }, LONG_PRESS_MS);
-  };
+  }, [phase, submit]);
 
-  const cancelLongPress = () => {
+  const cancelLongPress = useCallback(() => {
     if (pressTimer.current) {
       clearTimeout(pressTimer.current);
       pressTimer.current = null;
     }
-    if (progressTimer.current) {
-      clearInterval(progressTimer.current);
-      progressTimer.current = null;
-    }
-    setProgress(0);
-  };
+    setHolding(false);
+  }, []);
 
   return (
     <div
@@ -167,7 +157,10 @@ export function ApprovalCard({ approval, onResolve }: Props) {
             <span className="relative z-10">{phase === "submitting" ? "Approving…" : "Hold to allow"}</span>
             <span
               className="absolute inset-0 bg-rose-400 origin-left"
-              style={{ transform: `scaleX(${progress / 100})` }}
+              style={{
+                transform: holding ? "scaleX(1)" : "scaleX(0)",
+                transition: holding ? `transform ${LONG_PRESS_MS}ms linear` : "none",
+              }}
               aria-hidden="true"
             />
           </button>
@@ -226,13 +219,13 @@ export function ApprovalCard({ approval, onResolve }: Props) {
       </div>
     </div>
   );
-}
+});
 
 // Maps a JSON args_preview to a definition list. Falls back to a raw
 // <pre> when the payload doesn't parse as a plain object — preserves the
 // original behaviour for arrays, primitives, and truncated previews
 // (preview_args appends a "[truncated]" suffix that breaks JSON.parse).
-function ArgsView({ raw }: { raw: string }) {
+const ArgsView = memo(function ArgsView({ raw }: { raw: string }) {
   const parsed = useMemo(() => parseJsonObject(raw), [raw]);
 
   // Gemini's confirm-required tools ship no raw_input, so the backend
@@ -269,9 +262,22 @@ function ArgsView({ raw }: { raw: string }) {
       ))}
     </dl>
   );
-}
+});
 
-function ArgValue({ value }: { value: unknown }) {
+const ArgValue = memo(function ArgValue({ value }: { value: unknown }) {
+  const serialized = useMemo(() => {
+    if (
+      value === null ||
+      value === undefined ||
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean"
+    ) {
+      return null;
+    }
+    return JSON.stringify(value, null, 2);
+  }, [value]);
+
   if (value === null) return <span className="text-text-dim italic">null</span>;
   if (value === undefined) return <span className="text-text-dim italic">—</span>;
   if (typeof value === "string") {
@@ -282,7 +288,7 @@ function ArgValue({ value }: { value: unknown }) {
   }
   return (
     <pre className="font-mono text-[11px] text-text-muted whitespace-pre-wrap break-all m-0">
-      {JSON.stringify(value, null, 2)}
+      {serialized}
     </pre>
   );
-}
+});

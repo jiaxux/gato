@@ -15,11 +15,22 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::containers::container_interface::{docker_env_args, EnvEntry};
+
+/// Maximum bytes retained per stream (stdout / stderr) for a single terminal
+/// command. Excess bytes are drained to `tokio::io::sink()` so the child
+/// never deadlocks on a full pipe buffer or dies from SIGPIPE while finishing.
+const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum completed terminal outputs retained per session in memory.
+/// Least-recently-used entries are evicted once this cap is reached so a
+/// long-lived session whose agent forgets `terminal/release` stays bounded.
+const MAX_CACHED_OUTPUTS: usize = 32;
 
 /// Routing target for a terminal command. Built once per session in
 /// `SessionResources::sandbox` and consulted on every `terminal/create`.
@@ -69,7 +80,37 @@ pub struct TerminalManager {
 
 #[derive(Debug, Default)]
 struct TerminalManagerInner {
-    outputs: std::collections::HashMap<TerminalId, TerminalOutput>,
+    outputs: std::collections::HashMap<TerminalId, CachedTerminalOutput>,
+    tick: u64,
+}
+
+#[derive(Debug)]
+struct CachedTerminalOutput {
+    output: Arc<TerminalOutput>,
+    last_used: u64,
+}
+
+/// Read up to `limit` bytes from `reader` using `AsyncReadExt::take`, then
+/// drain any trailing bytes to `tokio::io::sink()` so the child process does
+/// not block on a full OS pipe buffer or die from SIGPIPE.
+async fn read_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut limited = (&mut reader).take((limit as u64).saturating_add(1));
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() > limit {
+        buf.truncate(limit);
+        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    }
+    Ok(buf)
+}
+
+/// Zero-copy UTF-8 conversion for valid UTF-8, falling back to lossy decoding
+/// only when invalid byte sequences are present.
+fn bytes_to_string_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Build the `docker exec` argv and inherit-env pairs for a sandboxed
@@ -131,7 +172,7 @@ impl TerminalManager {
             "terminal/create"
         );
 
-        let child = match sandbox {
+        let mut child = match sandbox {
             Some(s) => {
                 let runtime = crate::containers::get_container_runtime();
                 let binary = runtime.base.binary;
@@ -162,34 +203,69 @@ impl TerminalManager {
                 .spawn()?,
         };
 
-        // Drain stdout, stderr, and wait() concurrently. Reading
-        // stdout to EOF before stderr deadlocks when the child fills
-        // its stderr pipe buffer first (~64 KiB Linux, ~16 KiB macOS):
-        // the child blocks on the next stderr write, stdout never
-        // closes, this task hangs forever holding the child. Reachable
-        // via the agent-exposed ACP `terminal/create`. `from_utf8_lossy`
-        // keeps non-UTF8 output from failing the whole capture.
-        let raw = child.wait_with_output().await?;
-        let output = TerminalOutput {
-            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
-            exit_code: raw.status.code(),
+        // Drain stdout, stderr, and wait() concurrently, capping retained
+        // memory per stream at `MAX_OUTPUT_BYTES` while draining excess bytes
+        // to sink so the child never deadlocks on a full pipe buffer. Reading
+        // stdout to EOF before stderr deadlocks when the child fills its
+        // stderr pipe buffer first (~64 KiB Linux, ~16 KiB macOS).
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let read_stdout = async move {
+            match stdout {
+                Some(r) => read_capped(r, MAX_OUTPUT_BYTES).await,
+                None => Ok(Vec::new()),
+            }
         };
+        let read_stderr = async move {
+            match stderr {
+                Some(r) => read_capped(r, MAX_OUTPUT_BYTES).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (stdout_bytes, stderr_bytes, status) =
+            tokio::try_join!(read_stdout, read_stderr, child.wait())?;
+        let output = Arc::new(TerminalOutput {
+            stdout: bytes_to_string_lossy(stdout_bytes),
+            stderr: bytes_to_string_lossy(stderr_bytes),
+            exit_code: status.code(),
+        });
 
-        self.inner.lock().await.outputs.insert(id.clone(), output);
+        let mut inner = self.inner.lock().await;
+        inner.tick = inner.tick.wrapping_add(1);
+        let now = inner.tick;
+        if inner.outputs.len() >= MAX_CACHED_OUTPUTS && !inner.outputs.contains_key(&id) {
+            if let Some(evict_id) = inner
+                .outputs
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                inner.outputs.remove(&evict_id);
+            }
+        }
+        inner.outputs.insert(
+            id.clone(),
+            CachedTerminalOutput {
+                output,
+                last_used: now,
+            },
+        );
         Ok(id)
     }
 
     /// Returns the captured output of a terminal. Implements ACP
     /// `terminal/output` and `terminal/wait_for_exit` for the one-shot
     /// case where the terminal has already finished.
-    pub async fn output(&self, terminal_id: &str) -> Result<TerminalOutput, TerminalError> {
-        let inner = self.inner.lock().await;
-        inner
-            .outputs
-            .get(terminal_id)
-            .cloned()
-            .ok_or_else(|| TerminalError::UnknownTerminal(terminal_id.into()))
+    pub async fn output(&self, terminal_id: &str) -> Result<Arc<TerminalOutput>, TerminalError> {
+        let mut inner = self.inner.lock().await;
+        inner.tick = inner.tick.wrapping_add(1);
+        let now = inner.tick;
+        if let Some(entry) = inner.outputs.get_mut(terminal_id) {
+            entry.last_used = now;
+            Ok(Arc::clone(&entry.output))
+        } else {
+            Err(TerminalError::UnknownTerminal(terminal_id.into()))
+        }
     }
 
     /// Implements ACP `terminal/release` by dropping the captured output.
@@ -367,5 +443,45 @@ mod tests {
             ]
         );
         assert!(inherit.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_capped_truncates_and_drains_excess_bytes() {
+        let data = vec![b'a'; 1024];
+        let out = read_capped(data.as_slice(), 256).await.unwrap();
+        assert_eq!(out.len(), 256);
+        assert!(out.iter().all(|&b| b == b'a'));
+    }
+
+    #[tokio::test]
+    async fn outputs_lru_evicts_least_recently_used_past_cap() {
+        let mgr = TerminalManager::new();
+        let cwd = std::env::temp_dir();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_CACHED_OUTPUTS {
+            let id = mgr
+                .create_and_run("s-lru", "true", vec![], cwd.clone(), None)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        // Touch the oldest entry so the second-oldest becomes the LRU victim.
+        assert!(mgr.output(&ids[0]).await.is_ok());
+        let newest = mgr
+            .create_and_run("s-lru", "true", vec![], cwd, None)
+            .await
+            .unwrap();
+        assert!(
+            mgr.output(&ids[0]).await.is_ok(),
+            "recently read entry must survive"
+        );
+        assert!(
+            matches!(
+                mgr.output(&ids[1]).await,
+                Err(TerminalError::UnknownTerminal(_))
+            ),
+            "least-recently-used entry must be evicted"
+        );
+        assert!(mgr.output(&newest).await.is_ok());
     }
 }
