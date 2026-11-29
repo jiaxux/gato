@@ -23,7 +23,14 @@ const LAZYGIT_NOT_FOUND_MSG: &str =
     "lazygit not found — install with: brew install lazygit (macOS) or apt/pacman install lazygit";
 
 const LAZYGIT_OVERLAY_FILENAME: &str = "gato-lazygit-popup.yml";
-const LAZYGIT_OVERLAY_YAML: &str = "quitOnTopLevelReturn: true\nconfirmOnQuit: false\n";
+const LAZYGIT_OVERLAY_YAML: &str = "\
+quitOnTopLevelReturn: true
+confirmOnQuit: false
+keybinding:
+  universal:
+    quit: q
+    return: <esc>
+";
 
 /// Cached resolved `lazygit` executable path (only caches `Ok` results so
 /// installing `lazygit` later works without restarting Gato).
@@ -35,6 +42,7 @@ pub(crate) struct LazygitPopup {
     branch: Option<String>,
     parser: Arc<Mutex<vt100::Parser>>,
     exited: Arc<AtomicBool>,
+    seen_output: Arc<AtomicBool>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -109,10 +117,12 @@ impl LazygitPopup {
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(init_rows, init_cols, 0)));
         let exited = Arc::new(AtomicBool::new(false));
+        let seen_output = Arc::new(AtomicBool::new(false));
         let pty_size = Arc::new(Mutex::new((init_cols, init_rows)));
 
         let parser_bg = Arc::clone(&parser);
         let exited_bg = Arc::clone(&exited);
+        let seen_output_bg = Arc::clone(&seen_output);
         let writer_bg = Arc::clone(&writer);
         let pty_size_bg = Arc::clone(&pty_size);
         let wake_bg = Arc::clone(&wake);
@@ -133,6 +143,7 @@ impl LazygitPopup {
                             } else {
                                 (1, 1)
                             };
+                            seen_output_bg.store(true, Ordering::Release);
                             let (cols, rows) = pty_size_bg
                                 .lock()
                                 .map(|sz| *sz)
@@ -166,6 +177,7 @@ impl LazygitPopup {
             branch: branch.filter(|b| !b.trim().is_empty()),
             parser,
             exited,
+            seen_output,
             writer,
             master: pair.master,
             child,
@@ -187,11 +199,17 @@ impl LazygitPopup {
     }
 
     /// Handle a keyboard event. Returns `true` when the popup should close
-    /// (`Ctrl+G`), otherwise forwards the encoded VT bytes to the PTY.
+    /// (`Ctrl+G`, or plain `q` outside active text inputs), otherwise forwards
+    /// the encoded VT bytes to the PTY.
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('g' | 'G'))
-        {
+        let seen_output = self.seen_output.load(Ordering::Acquire);
+        let cursor_hidden = self
+            .parser
+            .lock()
+            .ok()
+            .map(|p| p.screen().hide_cursor())
+            .unwrap_or(false);
+        if should_close_on_key(key, seen_output, cursor_hidden) {
             return true;
         }
         if let Some(bytes) = encode_key_event(key) {
@@ -544,6 +562,24 @@ fn close_button_rect(outer: Rect) -> Rect {
     let btn_w = 3u16;
     let x = outer.right().saturating_sub(1 + btn_w);
     Rect::new(x, outer.y, btn_w, 1)
+}
+
+/// Whether `key` should close the popup directly on the host side.
+///
+/// - `Ctrl+G` always closes the popup.
+/// - Plain `q` closes when either no PTY output has arrived yet or `lazygit`
+///   currently has the terminal cursor hidden (`\x1b[?25l`), which is true on
+///   every panel/diff/staging/non-git-prompt view and false whenever a text
+///   input (commit message, search `/`, rename, `$EDITOR`) is active.
+fn should_close_on_key(key: KeyEvent, seen_output: bool, cursor_hidden: bool) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('g' | 'G'))
+    {
+        return true;
+    }
+    if key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('q')) {
+        return !seen_output || cursor_hidden;
+    }
+    false
 }
 
 /// Whether `mouse` should close the popup (left-click on `[ × ]` or outside `outer_area`).
@@ -1038,10 +1074,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let overlay = ensure_lazygit_overlay_config(&tmp.path().join(LAZYGIT_OVERLAY_FILENAME))
             .expect("overlay config should write");
-        assert_eq!(
-            std::fs::read_to_string(&overlay).unwrap(),
-            LAZYGIT_OVERLAY_YAML
-        );
+        let overlay_text = std::fs::read_to_string(&overlay).unwrap();
+        assert_eq!(overlay_text, LAZYGIT_OVERLAY_YAML);
+        assert!(overlay_text.contains("quitOnTopLevelReturn: true"));
+        assert!(overlay_text.contains("confirmOnQuit: false"));
+        assert!(overlay_text.contains("quit: q"));
+        assert!(overlay_text.contains("return: <esc>"));
 
         // No LG_CONFIG_FILE and no existing default candidate -> overlay only.
         let missing = tmp.path().join("missing.yml");
@@ -1145,5 +1183,39 @@ mod tests {
         let plain = tmp.path().join("no-git-here");
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(resolve_git_root(&plain), plain);
+    }
+
+    #[test]
+    fn should_close_on_key_handles_q_and_ctrl_g_across_input_states() {
+        let plain_q = key(KeyCode::Char('q'), KeyModifiers::NONE);
+        let ctrl_g = key(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let ctrl_upper_g = key(KeyCode::Char('G'), KeyModifiers::CONTROL);
+        let ctrl_q = key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        let alt_q = key(KeyCode::Char('q'), KeyModifiers::ALT);
+        let shift_q = key(KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        let upper_q = key(KeyCode::Char('Q'), KeyModifiers::NONE);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Plain `q` closes before first PTY output and whenever cursor is hidden.
+        assert!(should_close_on_key(plain_q, false, false));
+        assert!(should_close_on_key(plain_q, false, true));
+        assert!(should_close_on_key(plain_q, true, true));
+
+        // Plain `q` does NOT close when output has arrived and cursor is visible (text input).
+        assert!(!should_close_on_key(plain_q, true, false));
+
+        // Modified / uppercase Q and Esc do not trigger host-side close.
+        for k in [ctrl_q, alt_q, shift_q, upper_q, esc] {
+            assert!(!should_close_on_key(k, false, true));
+            assert!(!should_close_on_key(k, true, true));
+            assert!(!should_close_on_key(k, true, false));
+        }
+
+        // Ctrl+G always closes regardless of output or cursor visibility.
+        for k in [ctrl_g, ctrl_upper_g] {
+            assert!(should_close_on_key(k, false, false));
+            assert!(should_close_on_key(k, true, true));
+            assert!(should_close_on_key(k, true, false));
+        }
     }
 }
