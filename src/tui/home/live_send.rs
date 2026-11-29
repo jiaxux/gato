@@ -942,6 +942,10 @@ const PANE_COUNT_PROBE_MS: u64 = 1_000;
 /// there hides the zoomed pane behind border fill, so the single-pane transport
 /// is both cheaper and more correct.
 fn probe_pane_count(name: &str) -> u16 {
+    if crate::mux::is_native() {
+        // Native mux sessions are single-pane-per-session; avoid forking tmux.
+        return 1;
+    }
     let out = crate::tmux::tmux_command()
         .args([
             "display-message",
@@ -1818,6 +1822,27 @@ fn dispatch_via_fork(tmux_name: &str, action: &TmuxAction, force_tmux: bool) -> 
         }
     }
 
+    if crate::mux::is_native() {
+        let mut client = crate::mux::client::MuxClient::connect_default()?;
+        return match action {
+            TmuxAction::Literal(s) => client.send_bytes(tmux_name, s.as_bytes()),
+            TmuxAction::Named(name) => client.send_keys(tmux_name, vec![name.clone()], false, None),
+            TmuxAction::NamedRepeat { name, count } => {
+                if *count == 0 {
+                    Ok(())
+                } else {
+                    client.send_keys(tmux_name, vec![name.clone(); *count], false, None)
+                }
+            }
+            TmuxAction::HexBytes(bytes) => client.send_bytes(tmux_name, bytes),
+            TmuxAction::Paste(text) => client.paste(tmux_name, text, None),
+            TmuxAction::Resize { cols, rows } => {
+                crate::tmux::Session::from_name(tmux_name).resize_window(*cols, *rows);
+                Ok(())
+            }
+        };
+    }
+
     let target = format!("{}:^.0", tmux_name);
     let mut cmd = crate::tmux::tmux_command();
     cmd.stderr(Stdio::null());
@@ -2240,6 +2265,11 @@ fn peel_trailing_semicolons(s: &str) -> (&str, usize) {
 /// Used for the head of a payload whose trailing semicolons were peeled
 /// off (see the `Literal` arm of [`dispatch_via_fork`]).
 fn send_literal(target: &str, s: &str) -> anyhow::Result<()> {
+    if crate::mux::is_native() {
+        let session = target.split(':').next().unwrap_or(target);
+        let mut client = crate::mux::client::MuxClient::connect_default()?;
+        return client.send_bytes(session, s.as_bytes());
+    }
     use std::process::Stdio;
     let mut cmd = crate::tmux::tmux_command();
     cmd.stderr(Stdio::null());

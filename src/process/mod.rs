@@ -325,8 +325,31 @@ pub(crate) fn safe_pid_tree_from_maps(
     pids
 }
 
-/// Get the PID of the shell process running in a tmux pane
+/// Get the PID of the shell process running in a tmux or native mux pane
 pub fn get_pane_pid(session_name: &str) -> Option<u32> {
+    if crate::mux::is_native() {
+        if session_name.trim().is_empty() {
+            return None;
+        }
+        let mut client =
+            crate::mux::client::MuxClient::connect_existing(crate::mux::socket_path()).ok()?;
+        let metas = client.metadata(Some(vec![session_name.to_string()])).ok()?;
+        let pid = metas
+            .into_iter()
+            .next()
+            .and_then(|meta| meta.pid)
+            .filter(|&p| p > 1);
+        if tracing::enabled!(target: "process.ppid", tracing::Level::TRACE) {
+            tracing::trace!(
+                target: "process.ppid",
+                session = %session_name,
+                pid = ?pid,
+                "resolved native mux pane pid",
+            );
+        }
+        return pid;
+    }
+
     // Use `=<session>:^.0` to exact-match the session and target the first
     // window's first pane regardless of base-index or which pane is active, so
     // an empty or vanished session name can never prefix-match another session.

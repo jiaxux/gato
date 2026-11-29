@@ -33,6 +33,9 @@ pub struct Config {
     pub sandbox: SandboxConfig,
 
     #[serde(default)]
+    pub mux: MuxConfig,
+
+    #[serde(default)]
     pub tmux: TmuxConfig,
 
     #[serde(default)]
@@ -2542,6 +2545,9 @@ pub enum DefaultTerminalMode {
     Container,
 }
 
+/// Virtual terminal engine preference for the native multiplexer (`auto`,
+/// `ghostty`, or `vt100`).
+pub use crate::mux::vt_backend::VtEngineMode;
 /// The three-way mode shared by every tmux option aoe manages on its own
 /// sessions: always apply aoe's value, never apply it, or decide from the
 /// user's own tmux config.
@@ -2550,6 +2556,83 @@ pub enum DefaultTerminalMode {
 /// drift #3207 was: `mouse` grew a tri-state resolution while its siblings
 /// stayed two-state. What `Auto` keys on still differs per setting, and that
 /// difference is declared in one place, `TmuxSetting::row`.
+/// Multiplexer backend selection (`native` or `tmux`).
+pub use crate::mux::MuxBackendKind as MuxBackend;
+
+fn default_mux_detach_key() -> String {
+    "ctrl-b".to_string()
+}
+
+fn default_mux_scrollback_lines() -> usize {
+    2000
+}
+
+/// Configuration for the built-in native Ghostty/PTY terminal multiplexer
+/// (`[mux]`). Global-only and excluded from `REPO_OVERRIDABLE_SECTIONS`.
+#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "mux", category = "Tmux")]
+pub struct MuxConfig {
+    /// Terminal multiplexer backend (`native` uses Gato's built-in detached
+    /// PTY daemon with zero tmux dependency; `tmux` falls back to external
+    /// tmux). Overridable via `GATO_MUX=native|tmux`.
+    #[serde(default)]
+    #[setting(
+        label = "Multiplexer Backend",
+        widget = "select",
+        options = "native:Native (Ghostty/PTY),tmux:tmux (Legacy)",
+        global_only,
+        web = "local_only:changes which terminal multiplexer hosts sessions on this machine"
+    )]
+    pub backend: MuxBackend,
+
+    /// Virtual terminal parser used by the native mux daemon (`auto` loads
+    /// `libghostty-vt` dynamically when installed and falls back to `vt100`).
+    /// Overridable via `GATO_VT_BACKEND=auto|ghostty|vt100`.
+    #[serde(default)]
+    #[setting(
+        label = "VT Engine",
+        widget = "select",
+        options = "auto:Auto (libghostty-vt if installed),ghostty:libghostty-vt,vt100:vt100 (Built-in)",
+        global_only
+    )]
+    pub vt_engine: VtEngineMode,
+
+    /// Fullscreen attach detach shortcut (`ctrl-b` = Ctrl+b d, `ctrl-a` =
+    /// Ctrl+a d, `ctrl-backslash` = Ctrl+Backslash). Overridable via
+    /// `GATO_MUX_DETACH_KEY`.
+    #[serde(default = "default_mux_detach_key")]
+    #[setting(
+        label = "Detach Key",
+        widget = "select",
+        options = "ctrl-b:Ctrl+b d,ctrl-a:Ctrl+a d,ctrl-backslash:Ctrl+Backslash",
+        global_only
+    )]
+    pub detach_key: String,
+
+    /// Maximum lines of scrollback history retained per native mux pane.
+    #[serde(default = "default_mux_scrollback_lines")]
+    #[setting(
+        label = "Scrollback Lines",
+        widget = "number",
+        min = 100,
+        validate = "range:100",
+        global_only,
+        advanced
+    )]
+    pub scrollback_lines: usize,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            backend: MuxBackend::Native,
+            vt_engine: VtEngineMode::Auto,
+            detach_key: default_mux_detach_key(),
+            scrollback_lines: default_mux_scrollback_lines(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TmuxSettingMode {
@@ -4537,6 +4620,61 @@ mod tests {
             "vt_live is machine-level (the server reads global config); a \
              profile override would desync the TUI and web transports"
         );
+    }
+
+    #[test]
+    fn test_mux_config_defaults_and_roundtrip() {
+        let mux = MuxConfig::default();
+        assert_eq!(mux.backend, MuxBackend::Native);
+        assert_eq!(mux.vt_engine, VtEngineMode::Auto);
+        assert_eq!(mux.detach_key, "ctrl-b");
+        assert_eq!(mux.scrollback_lines, 2000);
+
+        let absent: MuxConfig = toml::from_str("").unwrap();
+        assert_eq!(absent.backend, MuxBackend::Native);
+        assert_eq!(absent.vt_engine, VtEngineMode::Auto);
+        assert_eq!(absent.detach_key, "ctrl-b");
+        assert_eq!(absent.scrollback_lines, 2000);
+
+        let cfg: Config = toml::from_str(
+            r#"
+[mux]
+backend = "tmux"
+vt_engine = "vt100"
+detach_key = "ctrl-a"
+scrollback_lines = 4000
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.mux.backend, MuxBackend::Tmux);
+        assert_eq!(cfg.mux.vt_engine, VtEngineMode::Vt100);
+        assert_eq!(cfg.mux.detach_key, "ctrl-a");
+        assert_eq!(cfg.mux.scrollback_lines, 4000);
+
+        let rt: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(rt.mux.backend, MuxBackend::Tmux);
+        assert_eq!(rt.mux.vt_engine, VtEngineMode::Vt100);
+        assert_eq!(rt.mux.detach_key, "ctrl-a");
+        assert_eq!(rt.mux.scrollback_lines, 4000);
+    }
+
+    #[test]
+    fn test_mux_in_settings_schema_and_excluded_from_repo_overrides() {
+        let schema = crate::session::settings_schema::schema();
+        for field_name in ["backend", "vt_engine", "detach_key", "scrollback_lines"] {
+            let field = schema
+                .iter()
+                .find(|f| f.section == "mux" && f.field == field_name)
+                .unwrap_or_else(|| panic!("mux.{field_name} missing from settings schema"));
+            assert!(
+                !field.profile_overridable,
+                "mux.{field_name} must stay global-only"
+            );
+            assert!(
+                !crate::session::repo_config::repo_may_override_field("mux", field_name),
+                "mux.{field_name} must never be repo-overridable"
+            );
+        }
     }
 
     // Tests for DiffConfig

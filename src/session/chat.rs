@@ -577,6 +577,12 @@ fn non_empty_env(key: &str) -> Option<String> {
 }
 
 fn current_tmux_session_name() -> Option<String> {
+    if let Some(session) = non_empty_env(crate::mux::GATO_MUX_SESSION_ENV) {
+        return Some(session);
+    }
+    if crate::mux::is_native() {
+        return None;
+    }
     let pane = non_empty_env("TMUX_PANE")?;
     // Pass `-t <pane>` explicitly so a detached pane (or a background pane
     // while another tmux client is focused elsewhere) always resolves to *its
@@ -1501,13 +1507,32 @@ fn parse_tmux_env_socket_path(tmux_env: &str) -> Option<&str> {
     }
 }
 
-/// Probe whether `tmux` socket access is blocked by OS/sandbox permissions
+/// Probe whether multiplexer socket access is blocked by OS/sandbox permissions
 /// (e.g. macOS Seatbelt returning `Operation not permitted`).
 ///
 /// Returns `Some(detail)` only on an actual permission denial; a genuinely
 /// absent server (`no server running` / `No such file or directory`) returns
 /// `None` so stopped sessions still report normally or auto-revive.
 fn probe_tmux_permission_block() -> Option<String> {
+    if crate::mux::is_native() {
+        let sock = crate::mux::socket_path();
+        return match crate::mux::client::probe_daemon(&sock) {
+            Ok(_) => None,
+            Err(err) => {
+                for cause in err.chain() {
+                    if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+                        if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                            return Some(format!("mux socket {}: {io_err}", sock.display()));
+                        }
+                    }
+                }
+                let rendered = format!("{err:#}");
+                classify_tmux_permission_stderr(&rendered)
+                    .map(|detail| format!("mux socket {}: {detail}", sock.display()))
+            }
+        };
+    }
+
     let primary = crate::tmux::tmux_command()
         .args(["list-sessions", "-F", "#{session_name}"])
         .output();
@@ -1570,8 +1595,13 @@ fn probe_tmux_permission_block() -> Option<String> {
 /// when a sandbox blocks access to the tmux socket.
 fn ensure_tmux_delivery_accessible(target_title: &str) -> Result<()> {
     if let Some(detail) = probe_tmux_permission_block() {
+        let label = if crate::mux::is_native() {
+            "mux"
+        } else {
+            "tmux"
+        };
         bail!(
-            "Cannot deliver to session '{target_title}': tmux socket access was blocked ({detail}). \
+            "Cannot deliver to session '{target_title}': {label} socket access was blocked ({detail}). \
              If you are running inside an agent sandbox (e.g. Antigravity or Codex), \
              re-run this single `gato chat` command outside the sandbox \
              (e.g. BypassSandbox: true / escalated permissions), or pass `--no-deliver` to store in inbox only."
@@ -3983,6 +4013,7 @@ mod tests {
             ("AOE_PROFILE", ""),
             ("AGENT_OF_EMPIRES_PROFILE", ""),
             ("TMUX_PANE", ""),
+            (crate::mux::GATO_MUX_SESSION_ENV, ""),
         ]);
 
         let profile = "chat-wait-test";
@@ -4098,6 +4129,7 @@ mod tests {
                 ("AOE_PROFILE", ""),
                 ("AOE_INSTANCE_ID", "inst-main-1"),
                 ("TMUX_PANE", ""),
+                (crate::mux::GATO_MUX_SESSION_ENV, ""),
             ]);
             assert_eq!(resolve_chat_profile(None).unwrap(), "main");
         }
@@ -4166,6 +4198,7 @@ mod tests {
             ("AOE_PROFILE", ""),
             ("AGENT_OF_EMPIRES_PROFILE", ""),
             ("TMUX_PANE", ""),
+            (crate::mux::GATO_MUX_SESSION_ENV, ""),
         ]);
 
         let profile = "peer-sort-test";
@@ -5159,5 +5192,25 @@ mod tests {
                 latest_seq: 3,
             })
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn current_tmux_session_name_reads_gato_mux_session_env_first() {
+        let _env = EnvGuard::set(&[
+            (crate::mux::GATO_MUX_SESSION_ENV, "aoe_native_12345678"),
+            ("TMUX_PANE", ""),
+        ]);
+        assert_eq!(
+            current_tmux_session_name().as_deref(),
+            Some("aoe_native_12345678")
+        );
+
+        let _empty = EnvGuard::set(&[
+            (crate::mux::GATO_MUX_SESSION_ENV, ""),
+            (crate::mux::GATO_MUX_ENV, "native"),
+            ("TMUX_PANE", "%99"),
+        ]);
+        assert_eq!(current_tmux_session_name(), None);
     }
 }

@@ -1,0 +1,2018 @@
+//! Persistent detached PTY multiplexer daemon (`gato __muxd`).
+//!
+//! Owns all managed PTYs, their child process groups, and their authoritative
+//! [`VtBackend`] terminal emulators. Serves concurrent clients over a single
+//! `0600` Unix domain socket:
+//!
+//! - One-shot / pooled control RPCs (`Spawn`, `Respawn`, `Kill`, `List`,
+//!   `Metadata`, `Capture`, `SendBytes`, `Paste`, `SendKeys`, `Resize`,
+//!   `SetEnv`/`GetEnv`, `SetOption`/`GetOption`, `Rename`, `Ping`, `Shutdown`).
+//! - Multi-client streaming `Attach` sessions (`Fullscreen`, `Web`, `Preview`)
+//!   carrying zero-overhead [`FRAME_RAW`] PTY output/input plus async
+//!   `Clipboard` (OSC 52) and `Exited` notifications.
+//! - `remain-on-exit` dead-pane retention: when a child exits, remaining PTY
+//!   bytes are drained into the VT grid before marking the pane dead, keeping
+//!   the final screen and exit code inspectable until `Respawn` or `Kill`.
+//! - Resize arbitration (`Fullscreen > Web > Preview`): passive preview
+//!   watchers never shrink an active fullscreen or web session.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use fs2::FileExt;
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::bytes::BytesMut;
+
+use super::ghostty_vt::probe_ghostty_vt_library;
+use super::keys::{encode_named_key, wrap_bracketed_paste};
+use super::protocol::{
+    decode_control, decode_frame, encode_frame, CaptureFormat, ClientReq, ClientRole, DaemonResp,
+    PaneMeta, SpawnRequest, FRAME_CONTROL, FRAME_RAW, MAX_FRAME_LEN,
+};
+use super::vt_backend::{active_vt_backend_name, create_vt_backend, VtBackend, VtEngineMode};
+use super::{lock_path_for, pid_path_for, socket_path, GATO_MUX_SESSION_ENV};
+
+const DEFAULT_COLS: u16 = 80;
+const DEFAULT_ROWS: u16 = 24;
+const DEFAULT_SCROLLBACK_LINES: usize = 2000;
+const SUBSCRIBER_QUEUE_FULLSCREEN: usize = 1024;
+const SUBSCRIBER_QUEUE_PREVIEW: usize = 256;
+
+/// Size-owner option names shared with `src/tmux/session.rs` so cross-process
+/// ownership leases work identically under both backends.
+const SIZE_OWNER_OPT: &str = "@aoe_size_owner";
+const SIZE_OWNER_HB_OPT: &str = "@aoe_size_owner_hb";
+const SIZE_OWNER_TTL_MS: u64 = 4_000;
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+enum SubscriberMsg {
+    Raw(Vec<u8>),
+    Control(DaemonResp),
+}
+
+struct Subscriber {
+    id: u64,
+    role: ClientRole,
+    tx: mpsc::Sender<SubscriberMsg>,
+}
+
+struct ManagedPane {
+    name: Mutex<String>,
+    vt: Mutex<Box<dyn VtBackend>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    child_pid: AtomicU32,
+    slave_tty: Mutex<Option<String>>,
+    initial_command: Mutex<String>,
+    last_command: Mutex<String>,
+    dead: AtomicBool,
+    exit_code: Mutex<Option<i32>>,
+    created_at_ms: i64,
+    last_activity_secs: AtomicI64,
+    cols: AtomicU16,
+    rows: AtomicU16,
+    scrollback_lines: usize,
+    vt_mode: VtEngineMode,
+    hidden_env: Mutex<HashMap<String, String>>,
+    options: Mutex<HashMap<String, String>>,
+    subscribers: Mutex<Vec<Subscriber>>,
+    generation: AtomicU64,
+}
+
+impl ManagedPane {
+    fn new_shell_state(
+        name: String,
+        cols: u16,
+        rows: u16,
+        scrollback_lines: usize,
+        vt_mode: VtEngineMode,
+    ) -> Self {
+        let cols = if cols == 0 { DEFAULT_COLS } else { cols };
+        let rows = if rows == 0 { DEFAULT_ROWS } else { rows };
+        let vt = create_vt_backend(cols, rows, scrollback_lines, vt_mode);
+        let created = now_ms();
+        let activity = now_secs();
+        Self {
+            name: Mutex::new(name),
+            vt: Mutex::new(vt),
+            writer: Mutex::new(None),
+            master: Mutex::new(None),
+            child_pid: AtomicU32::new(0),
+            slave_tty: Mutex::new(None),
+            initial_command: Mutex::new(String::new()),
+            last_command: Mutex::new(String::new()),
+            dead: AtomicBool::new(false),
+            exit_code: Mutex::new(None),
+            created_at_ms: created,
+            last_activity_secs: AtomicI64::new(activity),
+            cols: AtomicU16::new(cols),
+            rows: AtomicU16::new(rows),
+            scrollback_lines,
+            vt_mode,
+            hidden_env: Mutex::new(HashMap::new()),
+            options: Mutex::new(HashMap::new()),
+            subscribers: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn current_name(&self) -> String {
+        self.name.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn spawn_process(
+        self: &Arc<Self>,
+        working_dir: &str,
+        command: Option<&str>,
+        env: &HashMap<String, String>,
+        reset_vt: bool,
+    ) -> Result<()> {
+        let wd = Path::new(working_dir);
+        if !wd.is_dir() {
+            bail!(
+                "Cannot spawn pane '{}': working directory '{}' does not exist or is not a directory",
+                self.current_name(),
+                working_dir
+            );
+        }
+
+        let cols = self.cols.load(Ordering::Acquire).max(1);
+        let rows = self.rows.load(Ordering::Acquire).max(1);
+        let pane_name = self.current_name();
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("openpty failed")?;
+
+        let (mut cmd, initial_cmd) = build_command(working_dir, command, env, &pane_name);
+        // Never leak an enclosing outer tmux environment into native mux panes.
+        cmd.env_remove("TMUX");
+        cmd.env_remove("TMUX_PANE");
+
+        #[cfg(unix)]
+        let slave_tty = resolve_slave_tty(pair.master.as_ref());
+        #[cfg(not(unix))]
+        let slave_tty: Option<String> = None;
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("spawn pane process for '{}'", pane_name))?;
+        // Critical: drop slave immediately in parent so master observes EOF when
+        // the child exits, enabling reliable remain-on-exit detection.
+        drop(pair.slave);
+
+        let pid = child.process_id().unwrap_or(0);
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .context("clone PTY master reader")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .context("take PTY master writer")?;
+
+        let my_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+
+        if reset_vt {
+            let fresh_vt = create_vt_backend(cols, rows, self.scrollback_lines, self.vt_mode);
+            *self.vt.lock().unwrap_or_else(|p| p.into_inner()) = fresh_vt;
+        }
+        *self.master.lock().unwrap_or_else(|p| p.into_inner()) = Some(pair.master);
+        *self.writer.lock().unwrap_or_else(|p| p.into_inner()) = Some(writer);
+        self.child_pid.store(pid, Ordering::Release);
+        *self.slave_tty.lock().unwrap_or_else(|p| p.into_inner()) = slave_tty;
+        *self
+            .initial_command
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = initial_cmd.clone();
+        *self.last_command.lock().unwrap_or_else(|p| p.into_inner()) = initial_cmd;
+        self.dead.store(false, Ordering::Release);
+        *self.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.last_activity_secs.store(now_secs(), Ordering::Release);
+
+        let pane = Arc::clone(self);
+        let thread_name = format!("mux-pty-{}", pane_name.chars().take(24).collect::<String>());
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || pty_reader_loop(pane, my_gen, reader, child))
+            .context("spawn PTY reader thread")?;
+
+        Ok(())
+    }
+
+    fn write_pty(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.dead.load(Ordering::Acquire) {
+            bail!("pane '{}' is dead", self.current_name());
+        }
+        let mut guard = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(writer) = guard.as_mut() else {
+            bail!("pane '{}' has no active PTY writer", self.current_name());
+        };
+        writer.write_all(bytes).with_context(|| {
+            format!(
+                "write {} bytes to pane '{}'",
+                bytes.len(),
+                self.current_name()
+            )
+        })?;
+        let _ = writer.flush();
+        self.last_activity_secs.store(now_secs(), Ordering::Release);
+        Ok(())
+    }
+
+    fn broadcast(&self, msg: SubscriberMsg) {
+        let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        subs.retain(|sub| match sub.tx.try_send(msg.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Keep subscriber registered; drop overflow frame for stalled consumer
+                // so the PTY reader thread never blocks.
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        });
+    }
+
+    fn add_subscriber(&self, id: u64, role: ClientRole) -> mpsc::Receiver<SubscriberMsg> {
+        let cap = if role == ClientRole::Fullscreen {
+            SUBSCRIBER_QUEUE_FULLSCREEN
+        } else {
+            SUBSCRIBER_QUEUE_PREVIEW
+        };
+        let (tx, rx) = mpsc::channel(cap);
+        let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        subs.push(Subscriber { id, role, tx });
+        rx
+    }
+
+    fn remove_subscriber(&self, id: u64) {
+        let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        subs.retain(|s| s.id != id);
+    }
+
+    fn max_subscriber_role(&self) -> Option<ClientRole> {
+        let subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        subs.iter().map(|s| s.role).max()
+    }
+
+    fn attached_count(&self) -> usize {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|s| s.role == ClientRole::Fullscreen)
+            .count()
+    }
+
+    /// Resize the PTY and VT grid if `role` wins resize arbitration
+    /// (`Fullscreen > Web > Preview`) and respects any active `@aoe_size_owner`.
+    fn resize_arbitrated(
+        &self,
+        cols: u16,
+        rows: u16,
+        role: ClientRole,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        if cols == 0 || rows == 0 {
+            return Ok(());
+        }
+
+        // Priority arbitration: never allow a lower-priority client (e.g. Preview)
+        // to shrink or stomp a higher-priority active client (Fullscreen or Web).
+        if let Some(highest) = self.max_subscriber_role() {
+            if role < highest {
+                return Ok(());
+            }
+        }
+
+        // Honor explicit cross-process size-owner lease when not Fullscreen.
+        if role != ClientRole::Fullscreen {
+            if let Some(active_owner) = self.active_size_owner() {
+                if owner != Some(active_owner.as_str()) {
+                    return Ok(());
+                }
+            }
+        }
+
+        let prev_cols = self.cols.load(Ordering::Acquire);
+        let prev_rows = self.rows.load(Ordering::Acquire);
+        if prev_cols == cols && prev_rows == rows {
+            return Ok(());
+        }
+
+        if let Some(master) = self
+            .master
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        {
+            let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+            vt.resize(cols, rows);
+        }
+        self.cols.store(cols, Ordering::Release);
+        self.rows.store(rows, Ordering::Release);
+        Ok(())
+    }
+
+    fn active_size_owner(&self) -> Option<String> {
+        let opts = self.options.lock().unwrap_or_else(|p| p.into_inner());
+        let owner = opts.get(SIZE_OWNER_OPT)?.trim();
+        if owner.is_empty() {
+            return None;
+        }
+        let hb_ms: u64 = opts.get(SIZE_OWNER_HB_OPT)?.trim().parse().ok()?;
+        let now = now_ms().max(0) as u64;
+        if now.saturating_sub(hb_ms) <= SIZE_OWNER_TTL_MS {
+            Some(owner.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn live_current_command(&self) -> String {
+        if self.dead.load(Ordering::Acquire) {
+            return self
+                .last_command
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+        }
+
+        #[cfg(unix)]
+        let fg_pid = {
+            let guard = self.master.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .and_then(|m| m.process_group_leader())
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 1)
+        };
+        #[cfg(not(unix))]
+        let fg_pid: Option<u32> = None;
+
+        let child_pid = self.child_pid.load(Ordering::Acquire);
+        let resolved = fg_pid.and_then(process_name_for_pid).or_else(|| {
+            (child_pid > 1)
+                .then(|| process_name_for_pid(child_pid))
+                .flatten()
+        });
+
+        if let Some(cmd) = resolved {
+            *self.last_command.lock().unwrap_or_else(|p| p.into_inner()) = cmd.clone();
+            cmd
+        } else {
+            self.initial_command
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    fn metadata(&self) -> PaneMeta {
+        let dead = self.dead.load(Ordering::Acquire);
+        let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+        let current_command = self.live_current_command();
+        let pid_raw = self.child_pid.load(Ordering::Acquire);
+        let pid = (pid_raw > 1).then_some(pid_raw);
+        let slave_tty = self
+            .slave_tty
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (title, cursor, modes, history_size, cols, rows) = {
+            let vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+            let (c, r) = vt.size();
+            (vt.title(), vt.cursor(), vt.modes(), vt.history_size(), c, r)
+        };
+
+        PaneMeta {
+            name: self.current_name(),
+            dead,
+            exit_code,
+            current_command,
+            pid,
+            slave_tty,
+            title,
+            created_at_ms: self.created_at_ms,
+            last_activity_secs: self.last_activity_secs.load(Ordering::Acquire),
+            cols,
+            rows,
+            attached_clients: self.attached_count(),
+            modes,
+            cursor,
+            history_size,
+        }
+    }
+
+    fn snapshot(&self) -> DaemonResp {
+        let dead = self.dead.load(Ordering::Acquire);
+        let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+        let vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+        let (cols, rows) = vt.size();
+        let vt_bytes = vt.rehydrate_vt();
+        let (ansi_rows, total_lines) = vt.render_ansi_rows(None);
+        DaemonResp::Snapshot {
+            vt_bytes,
+            ansi_rows,
+            total_lines,
+            cursor: vt.cursor(),
+            modes: vt.modes(),
+            cols,
+            rows,
+            history_size: vt.history_size(),
+            dead,
+            exit_code,
+        }
+    }
+
+    fn capture(
+        &self,
+        lines: Option<usize>,
+        format: CaptureFormat,
+        include_scrollback: bool,
+    ) -> DaemonResp {
+        let dead = self.dead.load(Ordering::Acquire);
+        let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+        let vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+        let (cols, rows) = vt.size();
+        let effective_lines = if include_scrollback {
+            lines
+        } else {
+            let visible = rows.max(1) as usize;
+            Some(lines.map_or(visible, |l| l.min(visible)))
+        };
+
+        let (text, total_lines) = match format {
+            CaptureFormat::Plain => {
+                let text = vt.render_plain(effective_lines);
+                let count = text.lines().count();
+                (text, count)
+            }
+            CaptureFormat::Ansi => vt.render_ansi_rows(effective_lines),
+            CaptureFormat::Vt => {
+                let bytes = vt.rehydrate_vt();
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                (text, rows as usize)
+            }
+        };
+
+        DaemonResp::Captured {
+            text,
+            total_lines,
+            cursor: vt.cursor(),
+            modes: vt.modes(),
+            cols,
+            rows,
+            history_size: vt.history_size(),
+            dead,
+            exit_code,
+        }
+    }
+
+    /// Safely terminate the child process tree ONLY if the pane is still live
+    /// (verified against this daemon's PID so recycled PIDs are never signaled).
+    fn kill_live_child_blocking(&self) {
+        if self.dead.load(Ordering::Acquire) {
+            // Pane already exited: never signal a potentially recycled PID.
+            *self.writer.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *self.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            return;
+        }
+        let pid = self.child_pid.load(Ordering::Acquire);
+        // Close writer first so cooperative processes receive EOF/SIGHUP.
+        *self.writer.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if pid > 1 {
+            crate::process::kill_process_tree_with_parent(pid, std::process::id());
+        }
+        *self.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+fn build_command(
+    working_dir: &str,
+    command: Option<&str>,
+    env: &HashMap<String, String>,
+    pane_name: &str,
+) -> (CommandBuilder, String) {
+    let (mut cmd, initial_cmd) = match command.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cmd_str) => {
+            let mut b = CommandBuilder::new("/bin/sh");
+            b.arg("-c");
+            b.arg(cmd_str);
+            let label = cmd_str
+                .split_whitespace()
+                .next()
+                .and_then(|tok| Path::new(tok).file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "sh".to_string());
+            (b, label)
+        }
+        None => {
+            let shell = env
+                .get("SHELL")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(crate::session::environment::user_shell);
+            let mut b = CommandBuilder::new(&shell);
+            b.arg("-l");
+            let label = Path::new(&shell)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| shell.clone());
+            (b, label)
+        }
+    };
+
+    cmd.cwd(working_dir);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.env(GATO_MUX_SESSION_ENV, pane_name);
+    (cmd, initial_cmd)
+}
+
+fn pty_reader_loop(
+    pane: Arc<ManagedPane>,
+    my_gen: u64,
+    mut reader: Box<dyn Read + Send>,
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+) {
+    let mut buf = [0u8; 16384];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if pane.generation.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let chunk = &buf[..n];
+                pane.last_activity_secs.store(now_secs(), Ordering::Release);
+
+                let effects = {
+                    let mut vt = pane.vt.lock().unwrap_or_else(|p| p.into_inner());
+                    vt.process(chunk)
+                };
+
+                for reply in effects.write_pty {
+                    let _ = pane.write_pty(&reply);
+                }
+
+                pane.broadcast(SubscriberMsg::Raw(chunk.to_vec()));
+
+                if let Some(clip) = effects.clipboard {
+                    pane.broadcast(SubscriberMsg::Control(DaemonResp::Clipboard {
+                        name: pane.current_name(),
+                        text: clip,
+                    }));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    // Reap child exit status after all buffered PTY output has been drained
+    // into the VT grid so remain-on-exit always retains the full crash tail.
+    let exit_code = child.wait().ok().map(|s| s.exit_code() as i32);
+
+    // Guard against racing with an in-place Respawn that bumped generation.
+    if pane.generation.load(Ordering::Acquire) == my_gen {
+        *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit_code;
+        pane.dead.store(true, Ordering::Release);
+        *pane.writer.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *pane.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        pane.broadcast(SubscriberMsg::Control(DaemonResp::Exited {
+            name: pane.current_name(),
+            exit_code,
+        }));
+    }
+}
+
+#[cfg(unix)]
+fn resolve_slave_tty(master: &dyn MasterPty) -> Option<String> {
+    if let Some(path) = master.tty_name() {
+        let s = path.to_string_lossy().into_owned();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    let fd = master.as_raw_fd()?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 128];
+        let rc = unsafe { libc::ioctl(fd, libc::TIOCPTYGNAME as libc::c_ulong, buf.as_mut_ptr()) };
+        if rc == 0 {
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = String::from_utf8_lossy(&buf[..nul]).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0 as libc::c_char; 128];
+        let rc = unsafe { libc::ptsname_r(fd, buf.as_mut_ptr(), buf.len()) };
+        if rc == 0 {
+            let cstr = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+            let s = cstr.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_name_for_pid(pid: u32) -> Option<String> {
+    extern "C" {
+        fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+    }
+    let mut buf = [0u8; 256];
+    let len = unsafe {
+        proc_name(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    let end = (len as usize).min(buf.len());
+    let raw = &buf[..end];
+    let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = String::from_utf8_lossy(&raw[..nul]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(target_os = "linux")]
+fn process_name_for_pid(pid: u32) -> Option<String> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_name_for_pid(_pid: u32) -> Option<String> {
+    None
+}
+
+struct DaemonState {
+    panes: RwLock<HashMap<String, Arc<ManagedPane>>>,
+    next_sub_id: AtomicU64,
+    vt_mode: VtEngineMode,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl DaemonState {
+    fn new(vt_mode: VtEngineMode, shutdown_tx: oneshot::Sender<()>) -> Self {
+        Self {
+            panes: RwLock::new(HashMap::new()),
+            next_sub_id: AtomicU64::new(1),
+            vt_mode,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+        }
+    }
+
+    fn get_pane(&self, name: &str) -> Option<Arc<ManagedPane>> {
+        self.panes
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    fn trigger_shutdown(&self) {
+        if let Some(tx) = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    async fn kill_all_panes(&self) {
+        let panes: Vec<Arc<ManagedPane>> = {
+            let mut map = self.panes.write().unwrap_or_else(|p| p.into_inner());
+            map.drain().map(|(_, p)| p).collect()
+        };
+        if panes.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for pane in panes {
+                pane.kill_live_child_blocking();
+            }
+        })
+        .await;
+    }
+}
+
+struct SocketCleanupGuard {
+    socket_path: PathBuf,
+    pid_path: PathBuf,
+    _lock_file: std::fs::File,
+}
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_file(&self.pid_path);
+    }
+}
+
+/// Ignore `SIGHUP` and `SIGPIPE` so closing the launching terminal or a client
+/// socket drop never terminates the daemon or its managed sessions.
+#[cfg(unix)]
+fn install_daemon_signal_guards() {
+    use nix::sys::signal::{signal, SigHandler, Signal};
+    unsafe {
+        let _ = signal(Signal::SIGHUP, SigHandler::SigIgn);
+        let _ = signal(Signal::SIGPIPE, SigHandler::SigIgn);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_daemon_signal_guards() {}
+
+/// Run the persistent mux daemon (`gato __muxd`) synchronously.
+///
+/// Safe to call whether or not a Tokio runtime is already active on the
+/// calling thread.
+pub fn run_daemon(socket_override: Option<PathBuf>) -> Result<()> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let handle = std::thread::Builder::new()
+            .name("gato-muxd-main".to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .context("create mux daemon tokio runtime")?;
+                rt.block_on(run_daemon_async(socket_override))
+            })
+            .context("spawn mux daemon thread")?;
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("mux daemon thread panicked"))?
+    } else {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("create mux daemon tokio runtime")?;
+        rt.block_on(run_daemon_async(socket_override))
+    }
+}
+
+/// Async entry point for `gato __muxd [--socket <path>]`.
+pub async fn run_daemon_async(socket_override: Option<PathBuf>) -> Result<()> {
+    install_daemon_signal_guards();
+
+    let sock_path = socket_override.unwrap_or_else(socket_path);
+    if let Some(parent) = sock_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create mux socket dir {}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    let lock_path = lock_path_for(&sock_path);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open mux lockfile {}", lock_path.display()))?;
+
+    if lock_file.try_lock_exclusive().is_err() {
+        tracing::debug!(
+            target: "mux.daemon",
+            socket = %sock_path.display(),
+            "another mux daemon already holds lock; exiting cleanly"
+        );
+        return Ok(());
+    }
+
+    // Safe to remove stale socket because we hold the exclusive flock.
+    let _ = std::fs::remove_file(&sock_path);
+
+    let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)
+        .with_context(|| format!("bind mux socket {}", sock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", sock_path.display()))?;
+    }
+    std_listener
+        .set_nonblocking(true)
+        .context("set mux listener nonblocking")?;
+    let listener = UnixListener::from_std(std_listener).context("wrap tokio UnixListener")?;
+
+    let pid_path = pid_path_for(&sock_path);
+    let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
+
+    let _cleanup = SocketCleanupGuard {
+        socket_path: sock_path.clone(),
+        pid_path,
+        _lock_file: lock_file,
+    };
+
+    let vt_mode = super::active_vt_engine();
+    tracing::info!(
+        target: "mux.daemon",
+        pid = std::process::id(),
+        socket = %sock_path.display(),
+        vt_backend = active_vt_backend_name(vt_mode),
+        "gato __muxd listening"
+    );
+
+    serve_listener(listener, vt_mode).await
+}
+
+/// Core accept loop over a bound [`UnixListener`]. Exposed for in-process tests.
+pub(crate) async fn serve_listener(listener: UnixListener, vt_mode: VtEngineMode) -> Result<()> {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let state = Arc::new(DaemonState::new(vt_mode, shutdown_tx));
+    serve_listener_with_state(listener, state, shutdown_rx).await
+}
+
+async fn serve_listener_with_state(
+    listener: UnixListener,
+    state: Arc<DaemonState>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) -> Result<()> {
+    loop {
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_connection(stream, st).await {
+                                tracing::debug!(target: "mux.daemon", error = %e, "client connection ended");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "mux.daemon", error = %e, "accept error on mux socket");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            _ = &mut shutdown_rx => {
+                tracing::info!(target: "mux.daemon", "shutdown requested; terminating managed panes");
+                break;
+            }
+        }
+    }
+
+    state.kill_all_panes().await;
+    Ok(())
+}
+
+/// Cancel-safe async reader for length-prefixed mux wire frames.
+struct AsyncFrameReader {
+    buf: BytesMut,
+}
+
+impl AsyncFrameReader {
+    fn new() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(8192),
+        }
+    }
+
+    /// Read the next `(tag, payload)` frame. Safe to use inside `tokio::select!`
+    /// because `read_buf` preserves partial reads across cancellations.
+    async fn next_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<(u8, Vec<u8>)>> {
+        loop {
+            if self.buf.len() >= 4 {
+                let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
+                    as usize;
+                if len == 0 {
+                    bail!("zero-length mux wire frame");
+                }
+                if len > MAX_FRAME_LEN {
+                    bail!("mux frame length {} exceeds maximum {}", len, MAX_FRAME_LEN);
+                }
+                if self.buf.len() >= 4 + len {
+                    let _ = self.buf.split_to(4);
+                    let body = self.buf.split_to(len);
+                    let (tag, payload) = decode_frame(&body)?;
+                    return Ok(Some((tag, payload.to_vec())));
+                }
+            }
+            let n = reader
+                .read_buf(&mut self.buf)
+                .await
+                .context("read client frame")?;
+            if n == 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                bail!(
+                    "unexpected EOF mid-frame ({} trailing bytes)",
+                    self.buf.len()
+                );
+            }
+        }
+    }
+}
+
+async fn send_control<W: AsyncWrite + Unpin>(writer: &mut W, resp: &DaemonResp) -> Result<()> {
+    let json = serde_json::to_vec(resp).context("serialize mux control response")?;
+    let wire = encode_frame(FRAME_CONTROL, &json)?;
+    writer.write_all(&wire).await.context("send control")?;
+    writer.flush().await.context("flush control")
+}
+
+async fn send_raw<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> Result<()> {
+    let wire = encode_frame(FRAME_RAW, data)?;
+    writer.write_all(&wire).await.context("send raw")?;
+    writer.flush().await.context("flush raw")
+}
+
+async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
+    let (mut reader, mut writer) = stream.into_split();
+    let mut frame_reader = AsyncFrameReader::new();
+
+    while let Some((tag, payload)) = frame_reader.next_frame(&mut reader).await? {
+        if tag != FRAME_CONTROL {
+            send_control(
+                &mut writer,
+                &DaemonResp::Err {
+                    message: "raw PTY frames are only valid while attached".to_string(),
+                },
+            )
+            .await?;
+            continue;
+        }
+
+        let req: ClientReq = match decode_control(&payload) {
+            Ok(r) => r,
+            Err(e) => {
+                send_control(
+                    &mut writer,
+                    &DaemonResp::Err {
+                        message: format!("invalid request: {e}"),
+                    },
+                )
+                .await?;
+                continue;
+            }
+        };
+
+        match req {
+            ClientReq::Attach {
+                name,
+                role,
+                cols,
+                rows,
+                want_snapshot,
+            } => {
+                handle_attached_session(
+                    &mut frame_reader,
+                    &mut reader,
+                    &mut writer,
+                    &state,
+                    &name,
+                    role,
+                    cols,
+                    rows,
+                    want_snapshot,
+                )
+                .await?;
+            }
+            ClientReq::Detach => {
+                send_control(&mut writer, &DaemonResp::Ok).await?;
+            }
+            other => {
+                let is_shutdown = matches!(other, ClientReq::Shutdown);
+                let resp = dispatch_rpc(&state, other).await;
+                send_control(&mut writer, &resp).await?;
+                if is_shutdown {
+                    state.trigger_shutdown();
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+struct SubGuard {
+    pane: Arc<ManagedPane>,
+    sub_id: u64,
+}
+
+impl Drop for SubGuard {
+    fn drop(&mut self) {
+        self.pane.remove_subscriber(self.sub_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_attached_session<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    frame_reader: &mut AsyncFrameReader,
+    reader: &mut R,
+    writer: &mut W,
+    state: &Arc<DaemonState>,
+    name: &str,
+    role: ClientRole,
+    cols: u16,
+    rows: u16,
+    want_snapshot: bool,
+) -> Result<()> {
+    let Some(pane) = state.get_pane(name) else {
+        send_control(
+            writer,
+            &DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        )
+        .await?;
+        return Ok(());
+    };
+
+    // Subscribe BEFORE snapshotting so no concurrent output bytes are missed.
+    let sub_id = state.next_sub_id.fetch_add(1, Ordering::Relaxed);
+    let mut sub_rx = pane.add_subscriber(sub_id, role);
+    let _guard = SubGuard {
+        pane: Arc::clone(&pane),
+        sub_id,
+    };
+
+    if cols > 0 && rows > 0 {
+        let _ = pane.resize_arbitrated(cols, rows, role, None);
+    }
+
+    if want_snapshot {
+        let snap = pane.snapshot();
+        send_control(writer, &snap).await?;
+    } else {
+        send_control(writer, &DaemonResp::Ok).await?;
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            maybe_out = sub_rx.recv() => {
+                match maybe_out {
+                    Some(SubscriberMsg::Raw(bytes)) => {
+                        send_raw(writer, &bytes).await?;
+                    }
+                    Some(SubscriberMsg::Control(resp)) => {
+                        send_control(writer, &resp).await?;
+                    }
+                    None => break,
+                }
+            }
+            maybe_in = frame_reader.next_frame(reader) => {
+                let Some((tag, payload)) = maybe_in? else {
+                    break;
+                };
+                match tag {
+                    FRAME_RAW => {
+                        let _ = pane.write_pty(&payload);
+                    }
+                    FRAME_CONTROL => {
+                        let req: ClientReq = match decode_control(&payload) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                send_control(
+                                    writer,
+                                    &DaemonResp::Err {
+                                        message: format!("invalid control while attached: {e}"),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                        };
+                        match req {
+                            ClientReq::Detach => {
+                                send_control(writer, &DaemonResp::Ok).await?;
+                                break;
+                            }
+                            ClientReq::Resize {
+                                cols,
+                                rows,
+                                role: req_role,
+                                owner,
+                                ..
+                            } => {
+                                let _ = pane.resize_arbitrated(
+                                    cols,
+                                    rows,
+                                    req_role,
+                                    owner.as_deref(),
+                                );
+                                send_control(writer, &DaemonResp::Ok).await?;
+                            }
+                            other => {
+                                let is_shutdown = matches!(other, ClientReq::Shutdown);
+                                let resp = dispatch_rpc(state, other).await;
+                                send_control(writer, &resp).await?;
+                                if is_shutdown {
+                                    state.trigger_shutdown();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn dispatch_rpc(state: &Arc<DaemonState>, req: ClientReq) -> DaemonResp {
+    match req {
+        ClientReq::Ping => {
+            let pane_count = state.panes.read().unwrap_or_else(|p| p.into_inner()).len();
+            DaemonResp::Pong {
+                pid: std::process::id(),
+                vt_backend: active_vt_backend_name(state.vt_mode).to_string(),
+                ghostty_lib: probe_ghostty_vt_library(),
+                pane_count,
+            }
+        }
+        ClientReq::Shutdown => DaemonResp::Ok,
+        ClientReq::Spawn(spawn_req) => handle_spawn(state, spawn_req),
+        ClientReq::Respawn {
+            name,
+            working_dir,
+            command,
+            env,
+        } => handle_respawn(state, &name, &working_dir, command.as_deref(), &env).await,
+        ClientReq::Kill { name } => handle_kill(state, &name).await,
+        ClientReq::KillAll { prefix } => handle_kill_all(state, &prefix).await,
+        ClientReq::Rename { old_name, new_name } => handle_rename(state, &old_name, &new_name),
+        ClientReq::List => {
+            let mut names: Vec<String> = state
+                .panes
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .keys()
+                .cloned()
+                .collect();
+            names.sort();
+            DaemonResp::Sessions(names)
+        }
+        ClientReq::Metadata { names } => {
+            let panes: Vec<Arc<ManagedPane>> = {
+                let map = state.panes.read().unwrap_or_else(|p| p.into_inner());
+                match names {
+                    Some(filter) => filter.iter().filter_map(|n| map.get(n).cloned()).collect(),
+                    None => {
+                        let mut entries: Vec<(&String, &Arc<ManagedPane>)> = map.iter().collect();
+                        entries.sort_by_key(|(k, _)| *k);
+                        entries.into_iter().map(|(_, v)| Arc::clone(v)).collect()
+                    }
+                }
+            };
+            let metas = panes.iter().map(|p| p.metadata()).collect();
+            DaemonResp::MetadataBatch(metas)
+        }
+        ClientReq::Capture {
+            name,
+            lines,
+            format,
+            include_scrollback,
+        } => match state.get_pane(&name) {
+            Some(pane) => pane.capture(lines, format, include_scrollback),
+            None => DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        },
+        ClientReq::SendBytes { name, data } => match state.get_pane(&name) {
+            Some(pane) => match pane.write_pty(&data) {
+                Ok(()) => DaemonResp::Ok,
+                Err(e) => DaemonResp::Err {
+                    message: e.to_string(),
+                },
+            },
+            None => DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        },
+        ClientReq::Paste {
+            name,
+            text,
+            delay_enter_ms,
+        } => handle_paste(state, &name, &text, delay_enter_ms).await,
+        ClientReq::SendKeys {
+            name,
+            tokens,
+            literal,
+            enter_delay_ms,
+        } => handle_send_keys(state, &name, &tokens, literal, enter_delay_ms).await,
+        ClientReq::Resize {
+            name,
+            cols,
+            rows,
+            role,
+            owner,
+        } => match state.get_pane(&name) {
+            Some(pane) => match pane.resize_arbitrated(cols, rows, role, owner.as_deref()) {
+                Ok(()) => DaemonResp::Ok,
+                Err(e) => DaemonResp::Err {
+                    message: e.to_string(),
+                },
+            },
+            None => DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        },
+        ClientReq::SetEnv { name, key, value } => match state.get_pane(&name) {
+            Some(pane) => {
+                let mut map = pane.hidden_env.lock().unwrap_or_else(|p| p.into_inner());
+                match value {
+                    Some(v) => {
+                        map.insert(key, v);
+                    }
+                    None => {
+                        map.remove(&key);
+                    }
+                }
+                DaemonResp::Ok
+            }
+            None => DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        },
+        ClientReq::GetEnv { name, key } => match state.get_pane(&name) {
+            Some(pane) => {
+                let val = pane
+                    .hidden_env
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&key)
+                    .cloned();
+                DaemonResp::EnvValue(val)
+            }
+            None => DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        },
+        ClientReq::SetOption { name, key, value } => match state.get_pane(&name) {
+            Some(pane) => {
+                let mut map = pane.options.lock().unwrap_or_else(|p| p.into_inner());
+                match value {
+                    Some(v) => {
+                        map.insert(key, v);
+                    }
+                    None => {
+                        map.remove(&key);
+                    }
+                }
+                DaemonResp::Ok
+            }
+            None => DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        },
+        ClientReq::GetOption { name, key } => match state.get_pane(&name) {
+            Some(pane) => {
+                let val = pane
+                    .options
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&key)
+                    .cloned();
+                DaemonResp::OptionValue(val)
+            }
+            None => DaemonResp::Err {
+                message: format!("session not found: {name}"),
+            },
+        },
+        ClientReq::Attach { .. } | ClientReq::Detach => DaemonResp::Ok,
+    }
+}
+
+fn handle_spawn(state: &Arc<DaemonState>, req: SpawnRequest) -> DaemonResp {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return DaemonResp::Err {
+            message: "session name cannot be empty".to_string(),
+        };
+    }
+
+    {
+        let map = state.panes.read().unwrap_or_else(|p| p.into_inner());
+        if map.contains_key(&name) {
+            return DaemonResp::Err {
+                message: format!("duplicate session: {name}"),
+            };
+        }
+    }
+
+    let scrollback = req.scrollback_lines.unwrap_or(DEFAULT_SCROLLBACK_LINES);
+    let pane = Arc::new(ManagedPane::new_shell_state(
+        name.clone(),
+        req.cols,
+        req.rows,
+        scrollback,
+        state.vt_mode,
+    ));
+
+    if let Err(e) = pane.spawn_process(&req.working_dir, req.command.as_deref(), &req.env, false) {
+        return DaemonResp::Err {
+            message: e.to_string(),
+        };
+    }
+
+    let mut map = state.panes.write().unwrap_or_else(|p| p.into_inner());
+    if map.contains_key(&name) {
+        let orphan = pane;
+        std::thread::spawn(move || orphan.kill_live_child_blocking());
+        return DaemonResp::Err {
+            message: format!("duplicate session: {name}"),
+        };
+    }
+    map.insert(name, pane);
+    DaemonResp::Ok
+}
+
+async fn handle_respawn(
+    state: &Arc<DaemonState>,
+    name: &str,
+    working_dir: &str,
+    command: Option<&str>,
+    env: &HashMap<String, String>,
+) -> DaemonResp {
+    let Some(pane) = state.get_pane(name) else {
+        return DaemonResp::Err {
+            message: format!("session not found: {name}"),
+        };
+    };
+
+    if !pane.dead.load(Ordering::Acquire) {
+        let p = Arc::clone(&pane);
+        let _ = tokio::task::spawn_blocking(move || p.kill_live_child_blocking()).await;
+    }
+
+    match pane.spawn_process(working_dir, command, env, true) {
+        Ok(()) => DaemonResp::Ok,
+        Err(e) => DaemonResp::Err {
+            message: e.to_string(),
+        },
+    }
+}
+
+async fn handle_kill(state: &Arc<DaemonState>, name: &str) -> DaemonResp {
+    let removed = state
+        .panes
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(name);
+    if let Some(pane) = removed {
+        let _ = tokio::task::spawn_blocking(move || pane.kill_live_child_blocking()).await;
+    }
+    DaemonResp::Ok
+}
+
+async fn handle_kill_all(state: &Arc<DaemonState>, prefix: &str) -> DaemonResp {
+    let to_kill: Vec<Arc<ManagedPane>> = {
+        let mut map = state.panes.write().unwrap_or_else(|p| p.into_inner());
+        let matching_keys: Vec<String> = map
+            .keys()
+            .filter(|k| prefix.is_empty() || k.starts_with(prefix))
+            .cloned()
+            .collect();
+        matching_keys
+            .into_iter()
+            .filter_map(|k| map.remove(&k))
+            .collect()
+    };
+
+    if !to_kill.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for pane in to_kill {
+                pane.kill_live_child_blocking();
+            }
+        })
+        .await;
+    }
+    DaemonResp::Ok
+}
+
+fn handle_rename(state: &Arc<DaemonState>, old_name: &str, new_name: &str) -> DaemonResp {
+    let new_trimmed = new_name.trim();
+    if new_trimmed.is_empty() {
+        return DaemonResp::Err {
+            message: "new session name cannot be empty".to_string(),
+        };
+    }
+    if old_name == new_trimmed {
+        return DaemonResp::Ok;
+    }
+
+    let mut map = state.panes.write().unwrap_or_else(|p| p.into_inner());
+    if !map.contains_key(old_name) {
+        return DaemonResp::Err {
+            message: format!("session not found: {old_name}"),
+        };
+    }
+    if map.contains_key(new_trimmed) {
+        return DaemonResp::Err {
+            message: format!("session already exists: {new_trimmed}"),
+        };
+    }
+    if let Some(pane) = map.remove(old_name) {
+        *pane.name.lock().unwrap_or_else(|p| p.into_inner()) = new_trimmed.to_string();
+        map.insert(new_trimmed.to_string(), pane);
+    }
+    DaemonResp::Ok
+}
+
+async fn handle_paste(
+    state: &Arc<DaemonState>,
+    name: &str,
+    text: &str,
+    delay_enter_ms: Option<u64>,
+) -> DaemonResp {
+    let Some(pane) = state.get_pane(name) else {
+        return DaemonResp::Err {
+            message: format!("session not found: {name}"),
+        };
+    };
+
+    let bracketed = {
+        let vt = pane.vt.lock().unwrap_or_else(|p| p.into_inner());
+        vt.modes().bracketed_paste
+    };
+
+    // Match tmux paste-buffer line-ending translation (CRLF/LF -> CR).
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    let payload = if bracketed {
+        wrap_bracketed_paste(normalized.as_bytes())
+    } else {
+        normalized.into_bytes()
+    };
+
+    if let Err(e) = pane.write_pty(&payload) {
+        return DaemonResp::Err {
+            message: e.to_string(),
+        };
+    }
+
+    if let Some(delay_ms) = delay_enter_ms {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        if let Err(e) = pane.write_pty(b"\r") {
+            return DaemonResp::Err {
+                message: e.to_string(),
+            };
+        }
+    }
+
+    DaemonResp::Ok
+}
+
+async fn handle_send_keys(
+    state: &Arc<DaemonState>,
+    name: &str,
+    tokens: &[String],
+    literal: bool,
+    enter_delay_ms: Option<u64>,
+) -> DaemonResp {
+    let Some(pane) = state.get_pane(name) else {
+        return DaemonResp::Err {
+            message: format!("session not found: {name}"),
+        };
+    };
+
+    let app_cursor = {
+        let vt = pane.vt.lock().unwrap_or_else(|p| p.into_inner());
+        vt.modes().application_cursor
+    };
+
+    let mut payload = Vec::new();
+    for tok in tokens {
+        if literal {
+            payload.extend_from_slice(tok.as_bytes());
+        } else {
+            payload.extend_from_slice(&encode_named_key(tok, app_cursor));
+        }
+    }
+
+    if !payload.is_empty() {
+        if let Err(e) = pane.write_pty(&payload) {
+            return DaemonResp::Err {
+                message: e.to_string(),
+            };
+        }
+    }
+
+    if let Some(delay_ms) = enter_delay_ms {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        if let Err(e) = pane.write_pty(b"\r") {
+            return DaemonResp::Err {
+                message: e.to_string(),
+            };
+        }
+    }
+
+    DaemonResp::Ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mux::protocol::{
+        read_control_sync, read_frame_sync, write_control_sync, write_raw_sync,
+    };
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    struct TestDaemon {
+        sock_path: PathBuf,
+        state: Arc<DaemonState>,
+        _dir: tempfile::TempDir,
+        handle: Option<tokio::task::JoinHandle<Result<()>>>,
+    }
+
+    impl TestDaemon {
+        async fn start() -> Self {
+            // Keep socket path short (< 96 bytes) for macOS sun_path safety.
+            let dir = tempfile::Builder::new()
+                .prefix("gmux-")
+                .tempdir_in("/tmp")
+                .expect("tempdir in /tmp");
+            let sock_path = dir.path().join("m.sock");
+            let std_listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind");
+            std_listener.set_nonblocking(true).expect("nonblocking");
+            let listener = UnixListener::from_std(std_listener).expect("tokio listener");
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let state = Arc::new(DaemonState::new(VtEngineMode::Vt100, shutdown_tx));
+            let state_bg = Arc::clone(&state);
+            let handle = tokio::spawn(async move {
+                serve_listener_with_state(listener, state_bg, shutdown_rx).await
+            });
+            Self {
+                sock_path,
+                state,
+                _dir: dir,
+                handle: Some(handle),
+            }
+        }
+
+        fn connect(&self) -> StdUnixStream {
+            match StdUnixStream::connect(&self.sock_path) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Restricted macOS Seatbelt sandboxes block AF_UNIX path connect(2);
+                    // pair() exercises the exact same wire framing and handle_connection.
+                    let (client, server) = StdUnixStream::pair().expect("socketpair");
+                    server.set_nonblocking(true).expect("nonblocking");
+                    let server = UnixStream::from_std(server).expect("tokio unix stream");
+                    let st = Arc::clone(&self.state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(server, st).await;
+                    });
+                    client
+                }
+                Err(e) => panic!("connect to {}: {e}", self.sock_path.display()),
+            }
+        }
+
+        fn rpc(&self, req: &ClientReq) -> DaemonResp {
+            let mut stream = self.connect();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write_control_sync(&mut stream, req).expect("write req");
+            read_control_sync(&mut stream).expect("read resp")
+        }
+
+        async fn shutdown(mut self) {
+            let _ = self.rpc(&ClientReq::Shutdown);
+            if let Some(h) = self.handle.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+            }
+        }
+    }
+
+    impl Drop for TestDaemon {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                h.abort();
+            }
+        }
+    }
+
+    fn poll_until<F>(timeout: Duration, mut cond: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        cond()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_lifecycle_spawn_capture_env_options_rename_kill() {
+        let daemon = TestDaemon::start().await;
+
+        match daemon.rpc(&ClientReq::Ping) {
+            DaemonResp::Pong {
+                pid,
+                vt_backend,
+                pane_count,
+                ..
+            } => {
+                assert_eq!(pid, std::process::id());
+                assert!(!vt_backend.is_empty());
+                assert_eq!(pane_count, 0);
+            }
+            other => panic!("expected Pong, got {other:?}"),
+        }
+
+        let mut env = HashMap::new();
+        env.insert("GATO_TEST_VAR".to_string(), "hello-mux".to_string());
+        assert_eq!(
+            daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                name: "aoe_test_life_11111111".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some("printf 'READY:%s\\n' \"$GATO_TEST_VAR\"; sleep 30".to_string()),
+                env,
+                cols: 100,
+                rows: 30,
+                scrollback_lines: Some(500),
+            })),
+            DaemonResp::Ok
+        );
+
+        let found_output = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Capture {
+                name: "aoe_test_life_11111111".to_string(),
+                lines: Some(50),
+                format: CaptureFormat::Plain,
+                include_scrollback: true,
+            }) {
+                DaemonResp::Captured { text, dead, .. } => {
+                    !dead && text.contains("READY:hello-mux")
+                }
+                _ => false,
+            }
+        });
+        assert!(found_output, "expected pane output to appear in capture");
+
+        // Hidden env & options round-trip.
+        assert_eq!(
+            daemon.rpc(&ClientReq::SetEnv {
+                name: "aoe_test_life_11111111".to_string(),
+                key: "AOE_INSTANCE_ID".to_string(),
+                value: Some("inst-42".to_string()),
+            }),
+            DaemonResp::Ok
+        );
+        assert_eq!(
+            daemon.rpc(&ClientReq::GetEnv {
+                name: "aoe_test_life_11111111".to_string(),
+                key: "AOE_INSTANCE_ID".to_string(),
+            }),
+            DaemonResp::EnvValue(Some("inst-42".to_string()))
+        );
+        assert_eq!(
+            daemon.rpc(&ClientReq::SetOption {
+                name: "aoe_test_life_11111111".to_string(),
+                key: "@aoe_title".to_string(),
+                value: Some("my-session".to_string()),
+            }),
+            DaemonResp::Ok
+        );
+        assert_eq!(
+            daemon.rpc(&ClientReq::GetOption {
+                name: "aoe_test_life_11111111".to_string(),
+                key: "@aoe_title".to_string(),
+            }),
+            DaemonResp::OptionValue(Some("my-session".to_string()))
+        );
+
+        // Metadata reports live PID, slave TTY, and dimensions.
+        match daemon.rpc(&ClientReq::Metadata { names: None }) {
+            DaemonResp::MetadataBatch(metas) => {
+                assert_eq!(metas.len(), 1);
+                let m = &metas[0];
+                assert_eq!(m.name, "aoe_test_life_11111111");
+                assert!(!m.dead);
+                assert!(m.pid.is_some());
+                assert!(m
+                    .slave_tty
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("/dev/")));
+                assert_eq!((m.cols, m.rows), (100, 30));
+            }
+            other => panic!("expected MetadataBatch, got {other:?}"),
+        }
+
+        // Rename preserves hidden env and live pane.
+        assert_eq!(
+            daemon.rpc(&ClientReq::Rename {
+                old_name: "aoe_test_life_11111111".to_string(),
+                new_name: "aoe_test_renamed_11111111".to_string(),
+            }),
+            DaemonResp::Ok
+        );
+        assert_eq!(
+            daemon.rpc(&ClientReq::List),
+            DaemonResp::Sessions(vec!["aoe_test_renamed_11111111".to_string()])
+        );
+        assert_eq!(
+            daemon.rpc(&ClientReq::GetEnv {
+                name: "aoe_test_renamed_11111111".to_string(),
+                key: "AOE_INSTANCE_ID".to_string(),
+            }),
+            DaemonResp::EnvValue(Some("inst-42".to_string()))
+        );
+
+        // Kill removes pane cleanly.
+        assert_eq!(
+            daemon.rpc(&ClientReq::Kill {
+                name: "aoe_test_renamed_11111111".to_string(),
+            }),
+            DaemonResp::Ok
+        );
+        assert_eq!(daemon.rpc(&ClientReq::List), DaemonResp::Sessions(vec![]));
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_remain_on_exit_retains_output_and_exit_code_and_respawns() {
+        let daemon = TestDaemon::start().await;
+
+        assert_eq!(
+            daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                name: "aoe_test_dead_22222222".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some("printf 'FINAL_TRACEBACK\\n'; exit 42".to_string()),
+                env: HashMap::new(),
+                cols: 80,
+                rows: 24,
+                scrollback_lines: Some(200),
+            })),
+            DaemonResp::Ok
+        );
+
+        let became_dead = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Metadata {
+                names: Some(vec!["aoe_test_dead_22222222".to_string()]),
+            }) {
+                DaemonResp::MetadataBatch(m) => m
+                    .first()
+                    .is_some_and(|meta| meta.dead && meta.exit_code == Some(42)),
+                _ => false,
+            }
+        });
+        assert!(
+            became_dead,
+            "pane should stay retained as dead with exit_code=42"
+        );
+
+        // Final output is preserved in VT capture after process exit.
+        match daemon.rpc(&ClientReq::Capture {
+            name: "aoe_test_dead_22222222".to_string(),
+            lines: Some(50),
+            format: CaptureFormat::Plain,
+            include_scrollback: true,
+        }) {
+            DaemonResp::Captured {
+                text,
+                dead,
+                exit_code,
+                ..
+            } => {
+                assert!(dead);
+                assert_eq!(exit_code, Some(42));
+                assert!(text.contains("FINAL_TRACEBACK"), "captured text: {text:?}");
+            }
+            other => panic!("expected Captured, got {other:?}"),
+        }
+
+        // Respawn revives the pane in-place with clean VT screen.
+        assert_eq!(
+            daemon.rpc(&ClientReq::Respawn {
+                name: "aoe_test_dead_22222222".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some("printf 'REVIVED_OK\\n'; sleep 30".to_string()),
+                env: HashMap::new(),
+            }),
+            DaemonResp::Ok
+        );
+
+        let revived = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Capture {
+                name: "aoe_test_dead_22222222".to_string(),
+                lines: Some(50),
+                format: CaptureFormat::Plain,
+                include_scrollback: true,
+            }) {
+                DaemonResp::Captured { text, dead, .. } => {
+                    !dead && text.contains("REVIVED_OK") && !text.contains("FINAL_TRACEBACK")
+                }
+                _ => false,
+            }
+        });
+        assert!(revived, "respawned pane should be live with fresh output");
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_attach_stream_paste_and_resize_arbitration() {
+        let daemon = TestDaemon::start().await;
+
+        assert_eq!(
+            daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                name: "aoe_test_io_33333333".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some("cat".to_string()),
+                env: HashMap::new(),
+                cols: 80,
+                rows: 24,
+                scrollback_lines: Some(200),
+            })),
+            DaemonResp::Ok
+        );
+
+        // Attach a Fullscreen client at 120x40.
+        let mut fs_stream = daemon.connect();
+        fs_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write_control_sync(
+            &mut fs_stream,
+            &ClientReq::Attach {
+                name: "aoe_test_io_33333333".to_string(),
+                role: ClientRole::Fullscreen,
+                cols: 120,
+                rows: 40,
+                want_snapshot: true,
+            },
+        )
+        .unwrap();
+        match read_control_sync::<_, DaemonResp>(&mut fs_stream).unwrap() {
+            DaemonResp::Snapshot { cols, rows, .. } => assert_eq!((cols, rows), (120, 40)),
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        // A passive Preview resize must NOT shrink the Fullscreen pane.
+        assert_eq!(
+            daemon.rpc(&ClientReq::Resize {
+                name: "aoe_test_io_33333333".to_string(),
+                cols: 40,
+                rows: 10,
+                role: ClientRole::Preview,
+                owner: None,
+            }),
+            DaemonResp::Ok
+        );
+        match daemon.rpc(&ClientReq::Metadata {
+            names: Some(vec!["aoe_test_io_33333333".to_string()]),
+        }) {
+            DaemonResp::MetadataBatch(m) => {
+                assert_eq!((m[0].cols, m[0].rows), (120, 40));
+                assert_eq!(m[0].attached_clients, 1);
+            }
+            other => panic!("expected MetadataBatch, got {other:?}"),
+        }
+
+        // Send raw input through attached stream and read echoed FRAME_RAW back.
+        write_raw_sync(&mut fs_stream, b"ping-mux\n").unwrap();
+        let mut collected = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Some((tag, payload)) = read_frame_sync(&mut fs_stream).unwrap() {
+                if tag == FRAME_RAW {
+                    collected.extend_from_slice(&payload);
+                    if String::from_utf8_lossy(&collected).contains("ping-mux") {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&collected).contains("ping-mux"),
+            "expected echoed bytes on attached stream, got {:?}",
+            String::from_utf8_lossy(&collected)
+        );
+
+        // Paste RPC delivers text + enter directly to PTY.
+        assert_eq!(
+            daemon.rpc(&ClientReq::Paste {
+                name: "aoe_test_io_33333333".to_string(),
+                text: "pasted-msg".to_string(),
+                delay_enter_ms: Some(0),
+            }),
+            DaemonResp::Ok
+        );
+        let saw_paste = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Capture {
+                name: "aoe_test_io_33333333".to_string(),
+                lines: Some(50),
+                format: CaptureFormat::Plain,
+                include_scrollback: true,
+            }) {
+                DaemonResp::Captured { text, .. } => text.contains("pasted-msg"),
+                _ => false,
+            }
+        });
+        assert!(saw_paste, "expected pasted text in pane capture");
+
+        // Detach cleanly.
+        write_control_sync(&mut fs_stream, &ClientReq::Detach).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut detached = false;
+        while std::time::Instant::now() < deadline {
+            if let Some((tag, payload)) = read_frame_sync(&mut fs_stream).unwrap() {
+                if tag == FRAME_CONTROL {
+                    if let Ok(DaemonResp::Ok) = decode_control::<DaemonResp>(&payload) {
+                        detached = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(detached, "expected Detach Ok ack");
+
+        daemon.shutdown().await;
+    }
+}

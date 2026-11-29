@@ -322,6 +322,10 @@ fn gc_stale_boot_ledgers(dir: &Path, keep: Option<&std::ffi::OsStr>) {
 /// Best-effort: `tmux start-server` is idempotent; if tmux is unavailable the
 /// caller will fail downstream with a more specific error.
 pub fn warm_tmux_server() {
+    if crate::mux::is_native() {
+        let _ = crate::mux::client::ensure_daemon_running(&crate::mux::socket_path());
+        return;
+    }
     let _ = crate::tmux::tmux_command().arg("start-server").status();
 }
 

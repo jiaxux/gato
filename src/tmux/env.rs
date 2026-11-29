@@ -33,6 +33,15 @@ static ENV_CACHE: RwLock<EnvCache> = RwLock::new(EnvCache { entries: None });
 ///
 /// Hidden variables (set with `-h`) are not inherited by child processes.
 pub fn set_hidden_env(session_name: &str, key: &str, value: &str) -> anyhow::Result<()> {
+    if crate::mux::is_native() {
+        let Some(mut client) = crate::tmux::native_connect_existing()? else {
+            bail!("native mux daemon is not running");
+        };
+        client.set_env(session_name, key, Some(value.to_string()))?;
+        invalidate_cache_entry(session_name, key);
+        return Ok(());
+    }
+
     let output = crate::tmux::tmux_command()
         .args(["set-environment", "-h", "-t", session_name, key, value])
         .output()?;
@@ -55,8 +64,8 @@ pub fn set_hidden_env(session_name: &str, key: &str, value: &str) -> anyhow::Res
 /// Get a hidden environment variable from a tmux session.
 ///
 /// Both hits and misses are cached to reduce subprocess spawns: positive
-/// results use [`ENV_CACHE_TTL`] (30s), negative results (var not set)
-/// use [`ENV_NEGATIVE_CACHE_TTL`] (5s).
+/// results use `ENV_CACHE_TTL` (30s), negative results (var not set)
+/// use `ENV_NEGATIVE_CACHE_TTL` (5s).
 pub fn get_hidden_env(session_name: &str, key: &str) -> Option<String> {
     let cache_key = (session_name.to_string(), key.to_string());
 
@@ -101,11 +110,16 @@ pub(crate) fn get_hidden_env_uncached(session_name: &str, key: &str) -> Option<S
     fetch_env_uncached(session_name, key, true)
 }
 
-pub(crate) fn get_env_uncached(session_name: &str, key: &str) -> Option<String> {
+pub fn get_env_uncached(session_name: &str, key: &str) -> Option<String> {
     fetch_env_uncached(session_name, key, false)
 }
 
 fn fetch_env_uncached(session_name: &str, key: &str, hidden: bool) -> Option<String> {
+    if crate::mux::is_native() {
+        let mut client = crate::tmux::native_connect_existing().ok()??;
+        return client.get_env(session_name, key).ok().flatten();
+    }
+
     let mut command = crate::tmux::tmux_command();
     command.arg("show-environment");
     if hidden {
@@ -127,6 +141,15 @@ fn fetch_env_uncached(session_name: &str, key: &str, hidden: bool) -> Option<Str
 
 /// Remove a hidden environment variable from a tmux session
 pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
+    if crate::mux::is_native() {
+        let Some(mut client) = crate::tmux::native_connect_existing()? else {
+            bail!("native mux daemon is not running");
+        };
+        client.set_env(session_name, key, None)?;
+        invalidate_cache_entry(session_name, key);
+        return Ok(());
+    }
+
     let output = crate::tmux::tmux_command()
         .args(["set-environment", "-h", "-u", "-t", session_name, key])
         .output()?;
@@ -147,6 +170,25 @@ pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
 /// entries (best-effort cleanup).
 pub fn remove_hidden_env_batch(entries: &[(&str, &str)]) -> anyhow::Result<()> {
     if entries.is_empty() {
+        return Ok(());
+    }
+
+    if crate::mux::is_native() {
+        if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+            for &(session_name, key) in entries {
+                if let Err(e) = client.set_env(session_name, key, None) {
+                    tracing::debug!(
+                        target: "tmux.command",
+                        "native mux unset {} on {} failed: {}",
+                        key,
+                        session_name,
+                        e
+                    );
+                } else {
+                    invalidate_cache_entry(session_name, key);
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -212,6 +254,25 @@ fn sequential_remove_fallback(entries: &[(&str, &str)]) {
 /// `get_hidden_env_batch`).
 pub fn set_hidden_env_batch(entries: &[(&str, &str, &str)]) -> anyhow::Result<()> {
     if entries.is_empty() {
+        return Ok(());
+    }
+
+    if crate::mux::is_native() {
+        if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+            for &(session_name, key, value) in entries {
+                if let Err(e) = client.set_env(session_name, key, Some(value.to_string())) {
+                    tracing::debug!(
+                        target: "tmux.command",
+                        "native mux set {} on {} failed: {}",
+                        key,
+                        session_name,
+                        e
+                    );
+                } else {
+                    invalidate_cache_entry(session_name, key);
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -287,6 +348,36 @@ fn invalidate_cache_entry(session_name: &str, key: &str) {
 pub fn get_hidden_env_batch(session_names: &[&str], key: &str) -> Vec<(String, Option<String>)> {
     if session_names.is_empty() {
         return Vec::new();
+    }
+
+    if crate::mux::is_native() {
+        let results: Vec<(String, Option<String>)> = match crate::tmux::native_connect_existing() {
+            Ok(Some(mut client)) => session_names
+                .iter()
+                .map(|&name| {
+                    let val = client.get_env(name, key).ok().flatten();
+                    (name.to_string(), val)
+                })
+                .collect(),
+            _ => session_names
+                .iter()
+                .map(|&name| (name.to_string(), None))
+                .collect(),
+        };
+        if let Ok(mut cache) = ENV_CACHE.write() {
+            let entries = cache.entries.get_or_insert_with(HashMap::new);
+            let now = Instant::now();
+            for (session_name, value) in &results {
+                entries.insert(
+                    (session_name.clone(), key.to_string()),
+                    EnvCacheEntry {
+                        value: value.clone(),
+                        fetched_at: now,
+                    },
+                );
+            }
+        }
+        return results;
     }
 
     // Build a batch tmux command: each segment needs the full

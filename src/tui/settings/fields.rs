@@ -1680,4 +1680,40 @@ mod tests {
             vec!["hooks.on_create", "hooks.on_launch", "hooks.on_destroy"]
         );
     }
+
+    #[test]
+    fn mux_fields_appear_in_global_tmux_tab_and_stay_hidden_in_repo_scope() {
+        let global = Config::default();
+        let profile = ProfileConfig::default();
+
+        let global_fields = build_fields_for_category(
+            SettingsCategory::Tmux,
+            SettingsScope::Global,
+            &global,
+            &profile,
+        );
+        let idents: Vec<String> = global_fields.iter().map(|f| f.ident()).collect();
+        for expected in [
+            "mux.backend",
+            "mux.vt_engine",
+            "mux.detach_key",
+            "mux.scrollback_lines",
+        ] {
+            assert!(
+                idents.contains(&expected.to_string()),
+                "Global Tmux tab missing {expected}; got {idents:?}"
+            );
+        }
+
+        let repo_fields = build_fields_for_category(
+            SettingsCategory::Tmux,
+            SettingsScope::Repo,
+            &global,
+            &profile,
+        );
+        assert!(
+            repo_fields.is_empty(),
+            "Repo scope must not expose mux or tmux fields"
+        );
+    }
 }

@@ -388,14 +388,17 @@ fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
 /// the two writers don't interleave. Gating on liveness means a dead channel
 /// reports `None` and input falls back to `send-keys` rather than vanishing.
 pub(crate) fn input_mode(session: &str) -> Option<bool> {
-    lookup(session)
-        .filter(|c| c.is_alive())
-        .map(|c| c.app_cursor.load(Ordering::Relaxed))
+    lookup(session).filter(|c| c.is_alive()).map(|c| {
+        c.native
+            .as_ref()
+            .map(|n| n.application_cursor())
+            .unwrap_or_else(|| c.app_cursor.load(Ordering::Relaxed))
+    })
 }
 
 /// Deliver raw `bytes` to `session`'s pane via its channel. Returns `true` if
 /// written, `false` if no channel is armed or the forwarder hasn't connected.
-pub(crate) fn try_send_input(session: &str, bytes: &[u8]) -> bool {
+pub fn try_send_input(session: &str, bytes: &[u8]) -> bool {
     lookup(session)
         .map(|c| c.write_input(bytes))
         .unwrap_or(false)
@@ -1929,7 +1932,7 @@ fn run_reader(listener: UnixListener, ctx: ReaderCtx) {
 /// One shared pane channel: a vt100 grid fed by a `pipe-pane -IO` byte stream,
 /// plus the writable half of the same socket for keystroke injection. Methods
 /// take `&self` (interior mutability) so many viewers share one `Arc`.
-pub(crate) struct VtChannel {
+pub struct VtChannel {
     /// tmux session name; the registry key.
     name: String,
     /// `name:^.0`, the pane target for tmux commands.
@@ -1997,6 +2000,9 @@ pub(crate) struct VtChannel {
     /// so `sample` refreshes at a fraction of `VT_OWNER_TTL` instead of
     /// forking `set-option` every call.
     last_owner_hb: Mutex<Instant>,
+    /// Native mux daemon preview stream when `crate::mux::is_native()` is active.
+    /// Bypassing `tmux pipe-pane` gives multi-viewer fan-out with zero contention.
+    native: Option<crate::mux::client::MuxPreviewStream>,
 }
 
 /// One cached [`VtChannel::sample`] assembly, valid while the grid
@@ -2016,7 +2022,7 @@ impl VtChannel {
     /// step fails; callers then use the legacy capture/send-keys path. The
     /// returned `Arc` keeps the channel alive; drop it to release this viewer's
     /// hold (the channel tears down when the last `Arc` drops).
-    pub(crate) fn acquire(session: &str) -> Option<Arc<VtChannel>> {
+    pub fn acquire(session: &str) -> Option<Arc<VtChannel>> {
         // Only a LIVE registry entry is reusable. A dead one (its pane was
         // killed and the tmux session recreated under the same name, e.g. a
         // session restart) must not be handed out: a viewer that received it
@@ -2071,6 +2077,60 @@ impl VtChannel {
     }
 
     fn arm(name: &str) -> Option<Self> {
+        if crate::mux::is_native() {
+            let mut client = crate::tmux::native_connect_existing().ok()??;
+            let meta = client
+                .metadata(Some(vec![name.to_string()]))
+                .ok()?
+                .into_iter()
+                .next()?;
+            let stream = crate::mux::client::MuxPreviewStream::connect_with_options(
+                &crate::mux::socket_path(),
+                name,
+                meta.cols,
+                meta.rows,
+                SCROLLBACK_LINES,
+                crate::mux::active_vt_engine(),
+                false,
+            )
+            .ok()?;
+            let (cols, rows) = stream.size();
+            tracing::info!(
+                session = %name,
+                cols,
+                rows,
+                pid = std::process::id(),
+                "vt channel armed (native mux preview stream)"
+            );
+            return Some(Self {
+                name: name.to_string(),
+                target: format!("{name}:^.0"),
+                parser: Arc::new(Mutex::new(vt100::Parser::new(2, 1, 0))),
+                stream: Arc::new(Mutex::new(None)),
+                app_cursor: Arc::new(AtomicBool::new(stream.application_cursor())),
+                alive: Arc::new(AtomicBool::new(true)),
+                wakeup: Arc::new(Mutex::new(None)),
+                clipboard: Arc::new(Mutex::new(None)),
+                chunk_seq: Arc::new(AtomicU64::new(0)),
+                last_chunk_ms: Arc::new(AtomicU64::new(0)),
+                prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
+                sync_update_active: Arc::new(AtomicBool::new(false)),
+                grid_gen: Arc::new(AtomicU64::new(0)),
+                seed_epoch: Arc::new(AtomicU64::new(0)),
+                sample_cache: Mutex::new(None),
+                sock_dir: PathBuf::new(),
+                sock_path: PathBuf::new(),
+                stop: Arc::new(AtomicBool::new(false)),
+                reader: Mutex::new(None),
+                cols: AtomicU16::new(cols),
+                rows: AtomicU16::new(rows),
+                last_size_check: Mutex::new(Instant::now()),
+                pending_drift: Mutex::new(None),
+                last_owner_hb: Mutex::new(Instant::now()),
+                native: Some(stream),
+            });
+        }
+
         if !tmux_supports_pipe_pane_io() {
             return None;
         }
@@ -2270,6 +2330,7 @@ impl VtChannel {
             last_size_check: Mutex::new(Instant::now()),
             pending_drift: Mutex::new(None),
             last_owner_hb: Mutex::new(Instant::now()),
+            native: None,
         })
     }
 
@@ -2361,6 +2422,16 @@ impl VtChannel {
     /// grid and `LiveCaptureWorker` wakes without waiting up to 1s for
     /// `reconcile_grid`'s periodic poll.
     pub(crate) fn apply_known_resize(&self, cols: u16, rows: u16) {
+        if let Some(native) = self.native.as_ref() {
+            if !native.is_alive() || cols == 0 || rows == 0 {
+                return;
+            }
+            if let Ok(mut cache) = self.sample_cache.lock() {
+                *cache = None;
+            }
+            let _ = native.resize(cols, rows);
+            return;
+        }
         if !self.is_alive() || cols == 0 || rows == 0 {
             return;
         }
@@ -2432,6 +2503,9 @@ impl VtChannel {
     /// Returns `false` if the pane could not be captured or live output raced
     /// the snapshot, letting the caller retry on its own cadence.
     pub(crate) fn resync_from_pane(&self) -> bool {
+        if self.native.is_some() {
+            return true;
+        }
         if self.synchronized_update_active() {
             return false;
         }
@@ -2447,7 +2521,43 @@ impl VtChannel {
     /// scrollback depth). `max_lines` mirrors the capture path's window: both
     /// the TUI scroll and the web's virtual scroll spacer need real history
     /// here, not just the visible screen.
-    pub(crate) fn sample(&self, max_lines: usize) -> Option<(String, Option<PaneCursor>)> {
+    pub fn sample(&self, max_lines: usize) -> Option<(String, Option<PaneCursor>)> {
+        if let Some(native) = self.native.as_ref() {
+            if native.synchronized_update_active() {
+                return None;
+            }
+            let (cols, rows) = native.size();
+            let grid_gen = native.grid_gen();
+            if let Ok(guard) = self.sample_cache.lock() {
+                if let Some(c) = guard.as_ref() {
+                    if (c.grid_gen, c.max_lines, c.cols, c.rows)
+                        == (grid_gen, max_lines, cols, rows)
+                    {
+                        return Some((c.content.clone(), Some(c.cursor)));
+                    }
+                }
+            }
+            let (content, _total) = native.render_ansi_rows(Some(max_lines));
+            let cursor = crate::tmux::session::pane_cursor_from_mux(
+                native.cursor(),
+                native.modes(),
+                cols,
+                rows,
+                native.history_size(),
+            );
+            if let Ok(mut guard) = self.sample_cache.lock() {
+                *guard = Some(SampleCache {
+                    grid_gen,
+                    max_lines,
+                    cols,
+                    rows,
+                    content: content.clone(),
+                    cursor,
+                });
+            }
+            return Some((content, Some(cursor)));
+        }
+
         // Fast rejection before the once-a-second reconcile or any grid walk.
         // A second check under the parser lock below closes the race where a
         // synchronized frame begins between this load and sampling.
@@ -2507,6 +2617,25 @@ impl VtChannel {
         want_cols: u16,
         want_rows: u16,
     ) -> Option<(Vec<String>, PaneCursor)> {
+        if let Some(native) = self.native.as_ref() {
+            if native.synchronized_update_active() {
+                return None;
+            }
+            let (cols, rows) = native.size();
+            let want_cols = want_cols.max(1);
+            let want_rows = want_rows.max(1);
+            let (ansi, _) = native.render_ansi_rows(Some(rows.max(1) as usize));
+            let out = capture_rows_padded(ansi.as_bytes(), want_cols, want_rows);
+            let cursor = crate::tmux::session::pane_cursor_from_mux(
+                native.cursor(),
+                native.modes(),
+                cols,
+                rows,
+                native.history_size(),
+            );
+            return Some((out, cursor));
+        }
+
         if self.synchronized_update_active() {
             return None;
         }
@@ -2548,7 +2677,10 @@ impl VtChannel {
     /// channel that never connected, or whose pipe has since closed, reports
     /// `false` so input and capture fall back to the legacy tmux path instead
     /// of writing into a dead socket or sampling a frozen grid.
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
+        if let Some(native) = self.native.as_ref() {
+            return native.is_alive();
+        }
         self.alive.load(Ordering::Relaxed)
     }
 
@@ -2556,6 +2688,9 @@ impl VtChannel {
     /// Samplers use this to retain the last complete frame instead of exposing
     /// a parser grid that the application has explicitly marked incomplete.
     pub(crate) fn synchronized_update_active(&self) -> bool {
+        if let Some(native) = self.native.as_ref() {
+            return native.synchronized_update_active();
+        }
         self.sync_update_active.load(Ordering::Acquire)
     }
 
@@ -2565,7 +2700,10 @@ impl VtChannel {
     /// TUI capture worker, which forwards it to the host clipboard. Queries
     /// and empty writes are filtered out at the scanner, so a taken value is
     /// always non-empty text.
-    pub(crate) fn take_clipboard(&self) -> Option<String> {
+    pub fn take_clipboard(&self) -> Option<String> {
+        if let Some(native) = self.native.as_ref() {
+            return native.take_clipboard();
+        }
         self.clipboard
             .lock()
             .ok()
@@ -2578,6 +2716,10 @@ impl VtChannel {
     /// into an immediate sample instead of letting the echo sit out the
     /// remainder of a poll interval.
     pub(crate) fn set_change_wakeup(&self, wakeup: ChangeWakeup) {
+        if let Some(native) = self.native.as_ref() {
+            native.set_change_wakeup(wakeup);
+            return;
+        }
         if let Ok(mut guard) = self.wakeup.lock() {
             *guard = Some(wakeup);
         }
@@ -2591,6 +2733,9 @@ impl VtChannel {
     /// multi-chunk repaint). `None` until the first chunk arrives, so the caller
     /// leaves frame pacing untouched.
     pub(crate) fn chunk_timing(&self) -> Option<(u64, u64)> {
+        if let Some(native) = self.native.as_ref() {
+            return native.chunk_timing();
+        }
         if self.chunk_seq.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -2599,6 +2744,9 @@ impl VtChannel {
     }
 
     fn write_input(&self, bytes: &[u8]) -> bool {
+        if let Some(native) = self.native.as_ref() {
+            return native.send_input(bytes).is_ok();
+        }
         use std::io::Write;
         let mut guard = self.stream.lock().unwrap();
         match guard.as_mut() {
@@ -2618,6 +2766,10 @@ impl Drop for VtChannel {
             if reg.get(&self.name).is_some_and(|w| w.upgrade().is_none()) {
                 reg.remove(&self.name);
             }
+        }
+        if let Some(native) = self.native.as_ref() {
+            native.detach();
+            return;
         }
         self.stop.store(true, Ordering::Relaxed);
         let _ = crate::tmux::tmux_command()
@@ -2640,7 +2792,7 @@ impl Drop for VtChannel {
 /// A raw `pipe-pane` reader used when a shell preview renders through
 /// `capture-pane`. It observes OSC 52 writes without constructing a terminal
 /// grid, so prompt redraws cannot affect the displayed frame.
-pub(crate) struct Osc52Channel {
+pub struct Osc52Channel {
     name: String,
     target: String,
     clipboard: Arc<Mutex<Option<String>>>,
@@ -2654,13 +2806,15 @@ pub(crate) struct Osc52Channel {
     sock_dir: PathBuf,
     sock_path: PathBuf,
     last_owner_hb: Mutex<Instant>,
+    /// Native mux daemon stream when `crate::mux::is_native()` is active.
+    native: Option<crate::mux::client::MuxPreviewStream>,
 }
 
 impl Osc52Channel {
     /// Arm a read-only observer. `pipe-pane` is exclusive, so this uses the
     /// same cross-process owner lease as a VT grid and only runs when the grid
     /// transport is disabled for the displayed terminal pane.
-    pub(crate) fn acquire(name: &str) -> Option<Arc<Self>> {
+    pub fn acquire(name: &str) -> Option<Arc<Self>> {
         if let Some(channel) = lookup_osc52(name).filter(|channel| channel.is_alive()) {
             return Some(channel);
         }
@@ -2693,6 +2847,38 @@ impl Osc52Channel {
     }
 
     fn arm(name: &str) -> Option<Self> {
+        if crate::mux::is_native() {
+            let mut client = crate::tmux::native_connect_existing().ok()??;
+            let meta = client
+                .metadata(Some(vec![name.to_string()]))
+                .ok()?
+                .into_iter()
+                .next()?;
+            let stream = crate::mux::client::MuxPreviewStream::connect_with_options(
+                &crate::mux::socket_path(),
+                name,
+                meta.cols,
+                meta.rows,
+                64,
+                crate::mux::vt_backend::VtEngineMode::Vt100,
+                false,
+            )
+            .ok()?;
+            return Some(Self {
+                name: name.to_string(),
+                target: format!("{name}:^.0"),
+                clipboard: Arc::new(Mutex::new(None)),
+                clipboard_seq: Arc::new(AtomicU64::new(0)),
+                alive: Arc::new(AtomicBool::new(true)),
+                stop: Arc::new(AtomicBool::new(false)),
+                reader: Mutex::new(None),
+                sock_dir: PathBuf::new(),
+                sock_path: PathBuf::new(),
+                last_owner_hb: Mutex::new(Instant::now()),
+                native: Some(stream),
+            });
+        }
+
         if !tmux_supports_pipe_pane_io() {
             return None;
         }
@@ -2781,24 +2967,34 @@ impl Osc52Channel {
             sock_dir,
             sock_path,
             last_owner_hb: Mutex::new(Instant::now()),
+            native: None,
         })
     }
 
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
+        if let Some(native) = self.native.as_ref() {
+            return native.is_alive();
+        }
         self.alive.load(Ordering::Relaxed)
     }
 
     /// Start a new consumer at the current event sequence. This intentionally
     /// skips a value emitted before the consumer began observing, mirroring the
     /// old per-WebSocket watch receiver's `borrow_and_update` baseline.
-    pub(crate) fn clipboard_sequence(&self) -> u64 {
+    pub fn clipboard_sequence(&self) -> u64 {
+        if let Some(native) = self.native.as_ref() {
+            return native.clipboard_sequence();
+        }
         self.clipboard_seq.load(Ordering::Acquire)
     }
 
     /// Return the latest clipboard write after `seen`, advancing only this
     /// consumer's cursor. Unlike a destructive slot read, every WebSocket can
     /// mark an event seen while only its size owner forwards it.
-    pub(crate) fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
+    pub fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
+        if let Some(native) = self.native.as_ref() {
+            return native.clipboard_after(seen);
+        }
         osc52_clipboard_after(&self.clipboard, &self.clipboard_seq, seen)
     }
 
@@ -2806,6 +3002,9 @@ impl Osc52Channel {
     /// avoid spawning a blocking task on every capture frame.
     #[cfg(feature = "serve")]
     pub(crate) fn needs_owner_heartbeat(&self) -> bool {
+        if self.native.is_some() {
+            return false;
+        }
         self.last_owner_hb
             .lock()
             .is_ok_and(|last| last.elapsed() >= Duration::from_millis(1500))
@@ -2814,6 +3013,9 @@ impl Osc52Channel {
     /// Keep the exclusive pipe owner lease alive while the terminal snapshot
     /// worker still observes this pane.
     pub(crate) fn refresh_owner_heartbeat(&self) {
+        if self.native.is_some() {
+            return;
+        }
         let Ok(mut last) = self.last_owner_hb.lock() else {
             return;
         };
@@ -2884,6 +3086,10 @@ impl Drop for Osc52Channel {
             {
                 registry.remove(&self.name);
             }
+        }
+        if let Some(native) = self.native.as_ref() {
+            native.detach();
+            return;
         }
         self.stop.store(true, Ordering::Relaxed);
         let _ = crate::tmux::tmux_command()
@@ -3420,6 +3626,7 @@ mod tests {
             last_size_check: Mutex::new(Instant::now()),
             pending_drift: Mutex::new(None),
             last_owner_hb: Mutex::new(Instant::now()),
+            native: None,
         });
         (ch, alive)
     }

@@ -84,6 +84,32 @@ impl ToolSession {
         if self.exists() {
             return Ok(());
         }
+        if crate::mux::is_native() {
+            let mut env_map = std::collections::HashMap::new();
+            for (k, v) in crate::session::environment::inherited_host_env(profile) {
+                env_map.insert(k, v);
+            }
+            let (cols, rows) = size.unwrap_or((80, 24));
+            let mut client = crate::tmux::native_connect_or_start()?;
+            let spawn_res = client.spawn(crate::mux::protocol::SpawnRequest {
+                name: self.name.clone(),
+                working_dir: working_dir.to_string(),
+                command: Some(command.to_string()),
+                env: env_map,
+                cols,
+                rows,
+                scrollback_lines: None,
+            });
+            if let Err(e) = spawn_res {
+                if e.to_string().contains("duplicate session") {
+                    refresh_session_cache();
+                    return Ok(());
+                }
+                bail!("Failed to create tool session '{}': {}", self.name, e);
+            }
+            refresh_session_cache();
+            return Ok(());
+        }
         let config = crate::tmux::tmux_option_config(profile);
 
         let mut args = vec![
@@ -168,6 +194,11 @@ impl ToolSession {
             bail!("Tool session does not exist: {}", self.name);
         }
 
+        if crate::mux::is_native() {
+            crate::mux::attach::attach_session_default(&self.name)?;
+            return Ok(());
+        }
+
         if std::env::var("TMUX").is_ok() {
             let status = crate::tmux::tmux_command()
                 .args(["switch-client", "-t", &self.name])
@@ -214,6 +245,20 @@ pub fn kill_all_tool_sessions_for_id(session_id: &str) {
         return;
     }
     let id_suffix = format!("_{}", truncate_id(session_id, 8));
+
+    if crate::mux::is_native() {
+        if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+            if let Ok(names) = client.list_sessions() {
+                for line in names {
+                    if line.starts_with(TOOL_PREFIX) && line.ends_with(&id_suffix) {
+                        let _ = client.kill(&line);
+                    }
+                }
+            }
+        }
+        refresh_session_cache();
+        return;
+    }
 
     let output = crate::tmux::tmux_command()
         .args(["list-sessions", "-F", "#{session_name}"])

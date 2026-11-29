@@ -4,8 +4,9 @@
 
 use super::FieldDescriptor;
 use crate::session::config::{
-    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, SandboxConfig, SessionConfig, SkillsConfig,
-    TelemetryConfig, ThemeConfig, TmuxConfig, UpdatesConfig, WebConfig, WorktreeConfig,
+    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, MuxConfig, SandboxConfig, SessionConfig,
+    SkillsConfig, TelemetryConfig, ThemeConfig, TmuxConfig, UpdatesConfig, WebConfig,
+    WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -18,6 +19,7 @@ pub fn schema() -> Vec<FieldDescriptor> {
     out.extend(TelemetryConfig::settings_descriptors());
     out.extend(WorktreeConfig::settings_descriptors());
     out.extend(SandboxConfig::settings_descriptors());
+    out.extend(MuxConfig::settings_descriptors());
     out.extend(TmuxConfig::settings_descriptors());
     out.extend(SessionConfig::settings_descriptors());
     out.extend(SoundConfig::settings_descriptors());
@@ -164,5 +166,19 @@ mod tests {
         assert!(d.advanced);
         let d = descriptor("acp", "default_agent").unwrap();
         assert!(!d.advanced);
+    }
+
+    #[test]
+    fn mux_section_is_complete_and_global_only() {
+        for field in ["backend", "vt_engine", "detach_key", "scrollback_lines"] {
+            let d = descriptor("mux", field)
+                .unwrap_or_else(|| panic!("mux.{field} missing from registry"));
+            assert!(!d.profile_overridable, "mux.{field} must be global_only");
+        }
+        let backend = descriptor("mux", "backend").unwrap();
+        assert!(
+            matches!(backend.web_write, WebWritePolicy::LocalOnly { .. }),
+            "mux.backend must remain local-only for web writes"
+        );
     }
 }

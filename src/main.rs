@@ -74,8 +74,63 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
     })
 }
 
+/// Apply persisted `[mux]` settings (`backend`, `vt_engine`, `detach_key`) to
+/// the process-global multiplexer selectors. Environment variables (`GATO_MUX`,
+/// `GATO_VT_BACKEND`, `GATO_MUX_DETACH_KEY`) still take precedence over these.
+fn apply_mux_config(cfg: &agent_of_empires::session::Config) {
+    agent_of_empires::mux::set_configured_backend(cfg.mux.backend);
+    agent_of_empires::mux::set_configured_vt_engine(cfg.mux.vt_engine);
+    agent_of_empires::mux::set_configured_detach_key(cfg.mux.detach_key.clone());
+}
+
+/// Best-effort load of persisted `[mux]` settings without creating app dirs if
+/// no config file exists yet.
+fn apply_mux_config_from_disk() {
+    if let Ok(Some(cfg)) = agent_of_empires::session::load_config() {
+        apply_mux_config(&cfg);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Hidden internal daemon entrypoint for the built-in tmux-free Ghostty/PTY
+    // multiplexer: `gato __muxd [--socket <path>]`. Handled before clap so it
+    // never appears on the CLI/docs surface.
+    {
+        let mut a = std::env::args();
+        let _ = a.next();
+        if a.next().as_deref() == Some("__muxd") {
+            let mut socket_override: Option<std::path::PathBuf> = None;
+            while let Some(arg) = a.next() {
+                if arg == "--socket" {
+                    if let Some(val) = a.next() {
+                        socket_override = Some(std::path::PathBuf::from(val));
+                    }
+                } else if let Some(val) = arg.strip_prefix("--socket=") {
+                    socket_override = Some(std::path::PathBuf::from(val));
+                }
+            }
+
+            // Initialize compact stderr logging so `<app_dir>/muxd.log` captures
+            // daemon diagnostics when spawned detached by `ensure_daemon_running`.
+            let default_filter = std::env::var("AOE_LOG_LEVEL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|lvl| format!("mux={lvl},agent_of_empires::mux={lvl}"))
+                .unwrap_or_else(|| "mux=info,agent_of_empires::mux=info".to_string());
+            let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .try_init();
+
+            apply_mux_config_from_disk();
+            return agent_of_empires::mux::daemon::run_daemon_async(socket_override).await;
+        }
+    }
+
     // Hidden internal helper for the VT live-preview path (`[tmux] vt_live`,
     // default on): `aoe __vt-pipe <socket>` forwards a tmux pipe-pane stream to
     // a unix socket. Handled before clap so it never appears on the CLI/docs
@@ -219,6 +274,9 @@ async fn main() -> Result<()> {
                         None
                     }
                 };
+                if let Some(ref cfg) = loaded_config {
+                    apply_mux_config(cfg);
+                }
                 let log_cfg = loaded_config
                     .as_ref()
                     .map(|c| c.logging.clone())
@@ -377,6 +435,10 @@ async fn run(
         }
         Some(Commands::Init(args)) => return cli::init::run(args).await,
         Some(Commands::ExtractSessionId(args)) => return cli::extract_session_id::run(args).await,
+        Some(Commands::Mux { command }) => {
+            apply_mux_config_from_disk();
+            return cli::mux::run(command);
+        }
         Some(Commands::Tmux { command }) => {
             use cli::tmux::TmuxCommands;
             return match command {
@@ -430,6 +492,13 @@ async fn run(
     // TUI mode handles migrations with a spinner; CLI runs them silently
     if cli.command.is_some() {
         migrations::run_migrations()?;
+    }
+
+    // Ensure one-shot CLI commands (which skip logging init and therefore did
+    // not load `config.toml` above) still apply `[mux]` settings before hitting
+    // `crate::mux::*` or `crate::tmux::*`.
+    if !should_init {
+        apply_mux_config_from_disk();
     }
 
     // Surface config diagnostics on stderr for user-visible CLI commands

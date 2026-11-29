@@ -239,6 +239,22 @@ pub(crate) async fn wait_for_tmux_ready(tmux_name: &str) -> PaneReadiness {
 async fn probe_tmux_readiness(tmux_name: &str) -> PaneReadiness {
     let name = tmux_name.to_string();
     tokio::task::spawn_blocking(move || {
+        if crate::mux::is_native() {
+            let Ok(mut client) =
+                crate::mux::client::MuxClient::connect_existing(crate::mux::socket_path())
+            else {
+                return PaneReadiness::NotReady;
+            };
+            let Ok(metas) = client.metadata(Some(vec![name])) else {
+                return PaneReadiness::NotReady;
+            };
+            return match metas.into_iter().next() {
+                None => PaneReadiness::NotReady,
+                Some(meta) if meta.dead => PaneReadiness::Dead,
+                Some(_) => PaneReadiness::Ready,
+            };
+        }
+
         let has_session = crate::tmux::tmux_command()
             .args(["has-session", "-t", &name])
             .output();

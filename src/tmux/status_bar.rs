@@ -22,6 +22,23 @@ fn color_to_tmux(color: Color) -> String {
 ///
 /// Sets tmux user options (@aoe_title, @aoe_branch, @aoe_sandbox) and configures
 /// the status-right to display session information using theme colors.
+fn store_native_session_metadata(
+    session_name: &str,
+    title: &str,
+    branch: Option<&str>,
+    sandbox: Option<&SandboxDisplay>,
+) {
+    if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+        let _ = client.set_option(session_name, "@aoe_title", Some(title.to_string()));
+        let _ = client.set_option(session_name, "@aoe_branch", branch.map(str::to_string));
+        let _ = client.set_option(
+            session_name,
+            "@aoe_sandbox",
+            sandbox.map(|s| s.container_name.clone()),
+        );
+    }
+}
+
 pub fn apply_status_bar(
     session_name: &str,
     title: &str,
@@ -29,6 +46,11 @@ pub fn apply_status_bar(
     sandbox: Option<&SandboxDisplay>,
     theme: &Theme,
 ) -> Result<()> {
+    if crate::mux::is_native() {
+        store_native_session_metadata(session_name, title, branch, sandbox);
+        return Ok(());
+    }
+
     let accent = color_to_tmux(theme.accent);
     let fg = color_to_tmux(theme.text);
     let bg = color_to_tmux(theme.background);
@@ -135,6 +157,9 @@ fn set_session_option(session_name: &str, option: &str, value: &str) -> Result<(
 /// Apply mouse support option to a tmux session.
 /// When enabled, scrolling with the mouse wheel enters copy mode.
 pub fn apply_mouse_option(session_name: &str, enabled: bool) -> Result<()> {
+    if crate::mux::is_native() {
+        return Ok(());
+    }
     let value = if enabled { "on" } else { "off" };
     set_session_option(session_name, "mouse", value)
 }
@@ -152,6 +177,11 @@ pub fn apply_all_tmux_options(
     sandbox: Option<&SandboxDisplay>,
     profile: &str,
 ) {
+    if crate::mux::is_native() {
+        store_native_session_metadata(session_name, title, branch, sandbox);
+        return;
+    }
+
     use crate::session::config::{resolve_tmux_setting, TmuxSetting, TmuxSettingAction};
     use crate::tui::styles::load_theme;
 
@@ -218,6 +248,28 @@ pub struct SessionInfo {
 /// Get session info for the current tmux session (used by `aoe tmux-status` command).
 /// Returns structured session info for use in user's custom tmux status bar.
 pub fn get_session_info_for_current() -> Option<SessionInfo> {
+    if crate::mux::is_native() {
+        let session_name = crate::tmux::get_current_session_name()?;
+        let mut client = crate::tmux::native_connect_existing().ok()??;
+        let title = client
+            .get_option(&session_name, "@aoe_title")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let branch = client
+            .get_option(&session_name, "@aoe_branch")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let sandbox = client
+            .get_option(&session_name, "@aoe_sandbox")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let line = format!("{session_name}|{title}|{branch}|{sandbox}");
+        return parse_current_session_info(&line);
+    }
+
     // Query session name and all three user options in one `display-message`
     // fork instead of 4 sequential tmux subprocesses.
     let output = crate::tmux::tmux_command()

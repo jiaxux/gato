@@ -32,9 +32,12 @@ pub use utils::tmux_prefix_display;
 #[doc(hidden)]
 pub mod test_support {
     pub use super::env::{
-        get_hidden_env, get_hidden_env_batch, remove_hidden_env, set_hidden_env,
+        get_env_uncached, get_hidden_env, get_hidden_env_batch, remove_hidden_env, set_hidden_env,
         set_hidden_env_batch, AOE_CAPTURED_SESSION_ID_KEY, AOE_INSTANCE_ID_KEY,
     };
+    pub use super::utils::{probe_pane, PaneProbe};
+    #[cfg(unix)]
+    pub use super::vt::{try_send_input, Osc52Channel, VtChannel};
 }
 
 use std::collections::{HashMap, HashSet};
@@ -387,8 +390,108 @@ fn tmux_no_server_running(stderr: &[u8]) -> bool {
     })
 }
 
+/// Connect to an already-running native mux daemon without spawning one.
+///
+/// Returns `Ok(None)` when the daemon socket does not exist or refuses
+/// connections (equivalent to `tmux_no_server_running`), while preserving real
+/// I/O or sandbox permission failures as `Err`.
+pub(crate) fn native_connect_existing() -> anyhow::Result<Option<crate::mux::client::MuxClient>> {
+    let sock = crate::mux::socket_path();
+    match crate::mux::client::MuxClient::connect_existing(sock) {
+        Ok(client) => Ok(Some(client)),
+        Err(err) => {
+            let no_daemon = err.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
+                    matches!(
+                        ioe.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    )
+                })
+            });
+            if no_daemon {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Connect to the native mux daemon, auto-starting `gato __muxd` if needed.
+pub(crate) fn native_connect_or_start() -> anyhow::Result<crate::mux::client::MuxClient> {
+    crate::mux::client::MuxClient::connect_default()
+}
+
+/// List all live multiplexer session names (both native mux and legacy tmux).
+pub fn list_session_names() -> anyhow::Result<Vec<String>> {
+    if crate::mux::is_native() {
+        let Some(mut client) = native_connect_existing()? else {
+            return Ok(Vec::new());
+        };
+        return client.list_sessions();
+    }
+
+    let mut command = tmux_query_command();
+    command.args(["list-sessions", "-F", "#{session_name}"]);
+    let output = run_tmux_command_with_timeout(&mut command)?;
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect())
+    } else if tmux_no_server_running(&output.stderr) {
+        Ok(Vec::new())
+    } else {
+        anyhow::bail!(
+            "tmux list-sessions returned non-zero status: {:?}",
+            output.status
+        )
+    }
+}
+
 pub fn refresh_session_cache() -> SessionCacheRefresh {
     let start = Instant::now();
+    if crate::mux::is_native() {
+        let (new_data, outcome) = match native_connect_existing() {
+            Ok(Some(mut client)) => match client.metadata(None) {
+                Ok(metas) => {
+                    let mut map = HashMap::with_capacity(metas.len());
+                    for m in metas {
+                        map.insert(m.name, m.last_activity_secs);
+                    }
+                    (Some(map), SessionCacheRefresh::Populated)
+                }
+                Err(e) => {
+                    tracing::warn!(target: "tmux.cache", error = %e, "native mux metadata failed; cache state unknown");
+                    (None, SessionCacheRefresh::Unknown)
+                }
+            },
+            Ok(None) => {
+                tracing::trace!(target: "tmux.cache", "no native mux daemon running; cache cleared");
+                (None, SessionCacheRefresh::NoServer)
+            }
+            Err(e) => {
+                tracing::warn!(target: "tmux.cache", error = %e, "native mux connect failed; cache state unknown");
+                (None, SessionCacheRefresh::Unknown)
+            }
+        };
+        let sessions = new_data.as_ref().map(|m| m.len()).unwrap_or(0);
+        tracing::trace!(
+            target: "tmux.cache",
+            sessions,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "session cache refreshed (native mux)",
+        );
+        if let Ok(mut cache) = SESSION_CACHE.write() {
+            cache.data = new_data;
+            cache.time = Some(Instant::now());
+        }
+        return outcome;
+    }
+
     let mut command = tmux_query_command();
     command.args(["list-sessions", "-F", "#{session_name}|#{session_activity}"]);
     let output = run_tmux_command_with_timeout(&mut command);
@@ -683,6 +786,21 @@ pub(crate) fn cached_poller_agent_present(session_id: &str) -> bool {
 /// Pollers must follow a unique live agent, never a surviving paired terminal.
 /// Legacy names with auxiliary prefixes are ambiguous and deliberately refused.
 pub(crate) fn live_poller_agent_name(session_id: &str) -> Option<String> {
+    if crate::mux::is_native() {
+        let mut client = native_connect_existing().ok()??;
+        let metas = client.metadata(None).ok()?;
+        let alive_names: Vec<String> = metas
+            .into_iter()
+            .filter(|m| !m.dead)
+            .map(|m| m.name)
+            .collect();
+        return unique_poller_agent_name(
+            alive_names.iter().map(String::as_str),
+            session_id,
+            |_| true,
+        );
+    }
+
     let output = tmux_query_command()
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
@@ -847,6 +965,19 @@ fn session_name_from_cache(derived: &str, shape: &NameShape) -> Option<String> {
 /// for a panic button with a handful of sessions; if counts grow, batch the
 /// SIGTERM across all pids, wait once, then SIGKILL survivors.
 pub fn stop_all_sessions() -> anyhow::Result<usize> {
+    if crate::mux::is_native() {
+        let Some(mut client) = native_connect_existing()? else {
+            return Ok(0);
+        };
+        let names = client.list_sessions()?;
+        let count = names.iter().filter(|name| is_aoe_session(name)).count();
+        if count > 0 {
+            client.kill_all(SESSION_PREFIX)?;
+            refresh_session_cache();
+        }
+        return Ok(count);
+    }
+
     let output = tmux_command()
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
@@ -880,6 +1011,38 @@ pub fn stop_all_sessions() -> anyhow::Result<usize> {
 /// successful empty map is authoritative and means there are no panes.
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
+    if crate::mux::is_native() {
+        let result = match native_connect_existing() {
+            Ok(Some(mut client)) => client.metadata(None).map(|metas| {
+                let mut map = HashMap::new();
+                for m in metas {
+                    if !m.name.starts_with(SESSION_PREFIX) {
+                        continue;
+                    }
+                    let cmd = m.current_command.trim().to_string();
+                    map.insert(
+                        m.name,
+                        PaneMetadata {
+                            pane_dead: m.dead,
+                            pane_current_command: (!cmd.is_empty()).then_some(cmd),
+                            pane_start_command_is_protected: false,
+                        },
+                    );
+                }
+                map
+            }),
+            Ok(None) => Ok(HashMap::new()),
+            Err(e) => Err(e),
+        };
+        tracing::trace!(
+            target: "tmux.pane",
+            sessions = result.as_ref().map(|m| m.len()).unwrap_or(0),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "batch pane metadata fetched (native mux)",
+        );
+        return result;
+    }
+
     let mut command = tmux_query_command();
     command.args([
         "list-panes",
@@ -933,6 +1096,27 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
 /// `tmux list-panes -a` invocation, avoiding N per-session `display-message`
 /// forks in [`crate::process::metrics::MetricsSampler`].
 pub(crate) fn batch_pane_pids() -> HashMap<String, u32> {
+    if crate::mux::is_native() {
+        let Ok(Some(mut client)) = native_connect_existing() else {
+            return HashMap::new();
+        };
+        let Ok(metas) = client.metadata(None) else {
+            return HashMap::new();
+        };
+        let mut map = HashMap::new();
+        for m in metas {
+            if !m.name.starts_with(SESSION_PREFIX) || m.dead {
+                continue;
+            }
+            if let Some(pid) = m.pid {
+                if pid > 1 {
+                    map.insert(m.name, pid);
+                }
+            }
+        }
+        return map;
+    }
+
     let mut command = tmux_query_command();
     command.args([
         "list-panes",
@@ -981,6 +1165,19 @@ fn parse_batch_pane_pids(output: &str) -> HashMap<String, u32> {
 /// pass" rather than "nothing attached", so a transient tmux glitch cannot
 /// kill a pane the user is sitting in.
 pub fn attached_session_names() -> anyhow::Result<HashSet<String>> {
+    if crate::mux::is_native() {
+        let Some(mut client) = native_connect_existing()? else {
+            return Ok(HashSet::new());
+        };
+        let metas = client.metadata(None)?;
+        let attached = metas
+            .into_iter()
+            .filter(|m| m.name.starts_with(SESSION_PREFIX) && m.attached_clients > 0)
+            .map(|m| m.name)
+            .collect();
+        return Ok(attached);
+    }
+
     let mut command = tmux_query_command();
     command.args(["list-sessions", "-F", "#{session_name}|#{session_attached}"]);
     let output = run_tmux_command_with_timeout(&mut command);
@@ -1361,6 +1558,14 @@ pub fn session_exists(name: &str) -> bool {
         return true;
     }
 
+    if crate::mux::is_native() {
+        return native_connect_existing()
+            .ok()
+            .flatten()
+            .and_then(|mut client| client.exists(name).ok())
+            .unwrap_or(false);
+    }
+
     tmux_command()
         .args(["has-session", "-t", name])
         .output()
@@ -1369,6 +1574,16 @@ pub fn session_exists(name: &str) -> bool {
 }
 
 pub fn get_current_session_name() -> Option<String> {
+    if let Ok(name) = std::env::var(crate::mux::GATO_MUX_SESSION_ENV) {
+        let trimmed = name.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if crate::mux::is_native() {
+        return None;
+    }
+
     let output = tmux_command()
         .args(["display-message", "-p", "#{session_name}"])
         .output()

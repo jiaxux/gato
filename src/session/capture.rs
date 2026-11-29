@@ -1059,17 +1059,30 @@ pub(crate) fn compose_exclusion_with_persisted_peers(
 /// [`compose_exclusion`] instead, which composes this function with the
 /// per-instance exclusion list.
 fn build_exclusion_set(current_instance_id: &str) -> HashSet<String> {
-    let output = match crate::tmux::tmux_command()
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return HashSet::new(),
+    let all_sessions: Vec<String> = if crate::mux::is_native() {
+        match crate::mux::client::MuxClient::connect_existing(crate::mux::socket_path())
+            .and_then(|mut client| client.list_sessions())
+        {
+            Ok(names) => names,
+            Err(_) => return HashSet::new(),
+        }
+    } else {
+        let output = match crate::tmux::tmux_command()
+            .args(["list-sessions", "-F", "#{session_name}"])
+            .output()
+        {
+            Ok(o) if o.status.success() => o,
+            _ => return HashSet::new(),
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let aoe_sessions: Vec<&str> = stdout
-        .lines()
+    let aoe_sessions: Vec<&str> = all_sessions
+        .iter()
+        .map(String::as_str)
         .filter(|name| {
             name.starts_with(crate::tmux::SESSION_PREFIX)
                 && !name.starts_with(crate::tmux::TOOL_PREFIX)

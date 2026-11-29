@@ -274,14 +274,21 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         }
     }
 
-    // Check for tmux
-    if !crate::tmux::is_tmux_available() {
-        eprintln!("Error: tmux not found in PATH");
-        eprintln!();
-        eprintln!("Agent of Empires requires tmux. Install with:");
-        eprintln!("  brew install tmux     # macOS");
-        eprintln!("  apt install tmux      # Debian/Ubuntu");
-        eprintln!("  pacman -S tmux        # Arch");
+    // Check that the active terminal multiplexer backend is available.
+    // Under the default `native` backend no external `tmux` binary is required.
+    if !crate::mux::is_available() {
+        if crate::mux::is_native() {
+            eprintln!("Error: native multiplexer is not supported on this platform");
+        } else {
+            eprintln!("Error: tmux not found in PATH");
+            eprintln!();
+            eprintln!(
+                "Install tmux or switch to the built-in native multiplexer (GATO_MUX=native):"
+            );
+            eprintln!("  brew install tmux     # macOS");
+            eprintln!("  apt install tmux      # Debian/Ubuntu");
+            eprintln!("  pacman -S tmux        # Arch");
+        }
         std::process::exit(1);
     }
 

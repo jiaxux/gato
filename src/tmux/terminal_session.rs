@@ -210,6 +210,34 @@ impl PairedTerminal {
             Vec::new()
         };
         env_pairs.extend(pinned_pairs);
+
+        if crate::mux::is_native() {
+            let mut env_map = std::collections::HashMap::with_capacity(env_pairs.len());
+            for (k, v) in env_pairs {
+                env_map.insert(k, v);
+            }
+            let (cols, rows) = size.unwrap_or((80, 24));
+            let mut client = crate::tmux::native_connect_or_start()?;
+            let spawn_res = client.spawn(crate::mux::protocol::SpawnRequest {
+                name: self.name.clone(),
+                working_dir: working_dir.to_string(),
+                command: effective_cmd,
+                env: env_map,
+                cols,
+                rows,
+                scrollback_lines: None,
+            });
+            if let Err(e) = spawn_res {
+                if e.to_string().contains("duplicate session") {
+                    refresh_session_cache();
+                    return Ok(());
+                }
+                bail!("Failed to create {}: {}", self.kind.label(), e);
+            }
+            refresh_session_cache();
+            return Ok(());
+        }
+
         let env_refs: Vec<(&str, &str)> = env_pairs
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -269,6 +297,11 @@ impl PairedTerminal {
     fn attach(&self) -> Result<()> {
         if !self.exists() {
             bail!("{} does not exist: {}", self.kind.label(), self.name);
+        }
+
+        if crate::mux::is_native() {
+            crate::mux::attach::attach_session_default(&self.name)?;
+            return Ok(());
         }
 
         if std::env::var("TMUX").is_ok() {
@@ -476,6 +509,30 @@ pub fn kill_all_terminals_for_id(id: &str) {
         return;
     }
     let needle = format!("_{}", truncate_id(id, 8));
+
+    if crate::mux::is_native() {
+        if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+            if let Ok(names) = client.list_sessions() {
+                for line in names {
+                    if !line.starts_with(TERMINAL_PREFIX)
+                        && !line.starts_with(CONTAINER_TERMINAL_PREFIX)
+                    {
+                        continue;
+                    }
+                    let Some(pos) = line.rfind(&needle) else {
+                        continue;
+                    };
+                    let after = &line[pos + needle.len()..];
+                    if !after.is_empty() && !after.starts_with("_t") {
+                        continue;
+                    }
+                    let _ = client.kill(&line);
+                }
+            }
+        }
+        refresh_session_cache();
+        return;
+    }
 
     let output = crate::tmux::tmux_command()
         .args(["list-sessions", "-F", "#{session_name}"])

@@ -1290,6 +1290,35 @@ fn tty_and_terminal_id_for_tmux(tmux_session_name: &str) -> Result<(String, Stri
 
 fn load_omp_capture_metadata(tmux_session_name: &str) -> Result<OmpCaptureMetadata> {
     let key = crate::tmux::env::AOE_OMP_CAPTURE_META_KEY;
+    if crate::mux::is_native() {
+        let mut client = crate::mux::client::MuxClient::connect_existing(crate::mux::socket_path())
+            .context("Failed to connect to native mux daemon for OMP capture metadata")?;
+        let encoded = client
+            .get_env(tmux_session_name, key)
+            .context("Failed to read OMP capture metadata from native mux")?
+            .context("OMP capture metadata is unavailable in native mux")?;
+        if encoded.contains('\r') || encoded.contains('\n') {
+            anyhow::bail!("native mux returned trailing OMP capture metadata");
+        }
+        let metadata: OmpCaptureMetadata = serde_json::from_str(&encoded)
+            .context("native mux returned invalid OMP capture metadata")?;
+        validate_omp_capture_metadata(&metadata)?;
+        if !metadata.launch_marker.is_empty() {
+            let ready = client
+                .get_env(
+                    tmux_session_name,
+                    crate::tmux::env::AOE_OMP_CAPTURE_READY_KEY,
+                )
+                .ok()
+                .flatten();
+            anyhow::ensure!(
+                ready.as_deref() == Some(metadata.launch_id.as_str()),
+                "OMP capture metadata generation is not ready"
+            );
+        }
+        return Ok(metadata);
+    }
+
     let output = crate::tmux::tmux_command()
         .args(["show-environment", "-h", "-t", tmux_session_name, key])
         .output()

@@ -21,6 +21,7 @@ use super::list::ListArgs;
 use super::log_level::LogLevelArgs;
 use super::logs::LogsArgs;
 use super::mcp::McpCommands;
+use super::mux::MuxCommands;
 use super::plugin::PluginCommands;
 use super::profile::ProfileCommands;
 use super::project::ProjectCommands;
@@ -170,6 +171,12 @@ pub enum Commands {
         command: WorktreeCommands,
     },
 
+    /// Manage the native Ghostty/PTY terminal multiplexer daemon
+    Mux {
+        #[command(subcommand)]
+        command: MuxCommands,
+    },
+
     /// tmux integration utilities
     Tmux {
         #[command(subcommand)]
@@ -289,6 +296,7 @@ pub const CLI_COMMAND_NAMES: &[&str] = &[
     "profile",
     "project",
     "worktree",
+    "mux",
     "tmux",
     "sounds",
     "theme",
@@ -339,6 +347,7 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
         Commands::Profile { .. } => "profile",
         Commands::Project { .. } => "project",
         Commands::Worktree { .. } => "worktree",
+        Commands::Mux { .. } => "mux",
         Commands::Tmux { .. } => "tmux",
         Commands::Sounds { .. } => "sounds",
         Commands::Theme { .. } => "theme",
@@ -382,6 +391,7 @@ mod tests {
             (&["aoe", "rm", "demo"], "remove"),
             (&["aoe", "chat", "peers"], "chat"),
             (&["aoe", "session", "current"], "session"),
+            (&["aoe", "mux", "status"], "mux"),
             (&["aoe", "telemetry", "status"], "telemetry"),
             (&["aoe", "update"], "update"),
             (&["aoe", "completion", "bash"], "completion"),

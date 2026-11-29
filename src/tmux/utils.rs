@@ -252,7 +252,7 @@ pub fn append_window_size_args(args: &mut Vec<String>, target: &str) {
 /// and "there is no such session" are only separable by looking at whether
 /// the format expanded to anything at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PaneProbe {
+pub enum PaneProbe {
     /// `#{pane_dead}` expanded to `0`.
     Alive,
     /// `#{pane_dead}` expanded to `1`: the pane exists and its process exited.
@@ -308,7 +308,7 @@ pub(crate) fn exact_pane_target(session_name: &str) -> Option<String> {
     exact_session_target(session_name).map(|target| format!("{target}:^.0"))
 }
 
-pub(crate) fn probe_pane(session_name: &str) -> PaneProbe {
+pub fn probe_pane(session_name: &str) -> PaneProbe {
     // An empty name would make the target `:^.0`, which tmux resolves against
     // whatever session is current: an unrelated live pane would then answer
     // `Alive` and a poller seeded with no name would never terminate. Nothing
@@ -316,6 +316,20 @@ pub(crate) fn probe_pane(session_name: &str) -> PaneProbe {
     let Some(target) = exact_pane_target(session_name) else {
         return PaneProbe::Missing;
     };
+    if crate::mux::is_native() {
+        return match crate::tmux::native_connect_existing() {
+            Ok(Some(mut client)) => match client.metadata(Some(vec![session_name.to_string()])) {
+                Ok(metas) => match metas.into_iter().next() {
+                    Some(m) if m.dead => PaneProbe::Dead,
+                    Some(_) => PaneProbe::Alive,
+                    None => PaneProbe::Missing,
+                },
+                Err(_) => PaneProbe::Unknown,
+            },
+            Ok(None) => PaneProbe::Missing,
+            Err(_) => PaneProbe::Unknown,
+        };
+    }
     // `tmux_query_command`, not `tmux_command`: `classify_pane_probe` matches
     // the ENOENT marker in tmux's `error connecting to <socket> (<strerror>)`,
     // and glibc localizes `strerror` by `LC_MESSAGES`.
@@ -358,6 +372,17 @@ pub fn is_pane_dead(session_name: &str) -> bool {
 }
 
 pub(crate) fn pane_current_command(session_name: &str) -> Option<String> {
+    if crate::mux::is_native() {
+        let mut client = crate::tmux::native_connect_existing().ok()??;
+        let meta = client
+            .metadata(Some(vec![session_name.to_string()]))
+            .ok()?
+            .into_iter()
+            .next()?;
+        let cmd = meta.current_command.trim().to_string();
+        return (!cmd.is_empty()).then_some(cmd);
+    }
+
     // Use `=<session>:^.0` to exact-match the session and target the first
     // window's first pane regardless of base-index or which pane is active.
     // See #435, #488.
@@ -396,6 +421,12 @@ pub(crate) fn is_pane_running_shell_command(
 }
 
 pub fn is_pane_running_shell(session_name: &str) -> bool {
+    if crate::mux::is_native() {
+        return pane_current_command(session_name)
+            .as_deref()
+            .is_some_and(is_shell_command);
+    }
+
     // Query both `#{pane_current_command}` and `#{pane_start_command}` in one
     // `display-message` fork instead of two sequential probes.
     let Some(target) = exact_pane_target(session_name) else {
@@ -443,6 +474,9 @@ pub fn is_pane_running_shell(session_name: &str) -> bool {
 /// be parsed. The prefix can't change while AOE is running, so caching avoids
 /// per-render-frame subprocess calls from the welcome dialog.
 pub fn tmux_prefix_display() -> &'static str {
+    if crate::mux::is_native() {
+        return crate::mux::detach_prefix_display();
+    }
     static CACHE: OnceLock<String> = OnceLock::new();
     CACHE.get_or_init(|| {
         let raw = crate::tmux::tmux_command()
@@ -493,6 +527,11 @@ pub(crate) fn parse_live_pane_pids(stdout: &str) -> Vec<(u32, u32)> {
 /// verifying each pane PID is still a direct child of that tmux server so dead
 /// or recycled PIDs can never kill another chat or the tmux server itself.
 pub(crate) fn kill_live_pane_trees(name: &str) {
+    if crate::mux::is_native() {
+        // The native mux daemon owns each child process group directly and
+        // terminates live pane trees safely inside `Kill` (skipping dead panes).
+        return;
+    }
     let Some(target) = exact_session_target(name) else {
         return;
     };
@@ -531,6 +570,12 @@ pub(crate) fn kill_session_if_present(name: &str) -> Result<()> {
     let Some(target) = exact_session_target(name) else {
         return Ok(());
     };
+    if crate::mux::is_native() {
+        let Some(mut client) = crate::tmux::native_connect_existing()? else {
+            return Ok(());
+        };
+        return client.kill(name);
+    }
     let output = crate::tmux::tmux_query_command()
         .args(["kill-session", "-t", &target])
         .output()?;

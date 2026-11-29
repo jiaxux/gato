@@ -1549,6 +1549,23 @@ async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the current multiplexer session name from `$GATO_MUX_SESSION` first,
+/// falling back to `$TMUX_PANE` only when the legacy tmux backend is active.
+fn detect_current_mux_session_name() -> Option<String> {
+    if let Ok(name) = std::env::var(crate::mux::GATO_MUX_SESSION_ENV) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if crate::mux::is_native() {
+        return None;
+    }
+    std::env::var("TMUX_PANE")
+        .ok()
+        .and_then(|_| crate::tmux::get_current_session_name())
+}
+
 async fn show_session(profile: &str, args: ShowArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let (instances, _) = storage.load_with_groups()?;
@@ -1556,19 +1573,17 @@ async fn show_session(profile: &str, args: ShowArgs) -> Result<()> {
     let mut inst = if let Some(id) = &args.identifier {
         super::resolve_session(id, &instances)?.clone()
     } else {
-        // Auto-detect from tmux
-        let current_session = std::env::var("TMUX_PANE")
-            .ok()
-            .and_then(|_| crate::tmux::get_current_session_name());
+        // Auto-detect from native mux (`$GATO_MUX_SESSION`) or tmux (`$TMUX_PANE`)
+        let current_session = detect_current_mux_session_name();
 
         if let Some(session_name) = current_session {
             instances
                 .iter()
                 .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| anyhow::anyhow!("Current tmux session is not a Gato session"))?
+                .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))?
                 .clone()
         } else {
-            bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
+            bail!("Not in a Gato or tmux session. Specify a session ID or run inside a managed session.");
         }
     };
     inst.source_profile = storage.profile().to_string();
@@ -1621,17 +1636,15 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
     let inst = if let Some(id) = &args.identifier {
         super::resolve_session(id, &instances)?
     } else {
-        let current_session = std::env::var("TMUX_PANE")
-            .ok()
-            .and_then(|_| crate::tmux::get_current_session_name());
+        let current_session = detect_current_mux_session_name();
 
         if let Some(session_name) = current_session {
             instances
                 .iter()
                 .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| anyhow::anyhow!("Current tmux session is not a Gato session"))?
+                .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))?
         } else {
-            bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
+            bail!("Not in a Gato or tmux session. Specify a session ID or run inside a managed session.");
         }
     };
 
@@ -1719,18 +1732,16 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
     let inst = if let Some(id) = &args.identifier {
         super::resolve_session(id, &instances)?.clone()
     } else {
-        let current_session = std::env::var("TMUX_PANE")
-            .ok()
-            .and_then(|_| crate::tmux::get_current_session_name());
+        let current_session = detect_current_mux_session_name();
 
         if let Some(session_name) = current_session {
             instances
                 .iter()
                 .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Current tmux session is not a Gato session"))?
+                .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))?
         } else {
-            bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
+            bail!("Not in a Gato or tmux session. Specify a session ID or run inside a managed session.");
         }
     };
 
@@ -2492,16 +2503,14 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
     let inst = if let Some(id) = &args.identifier {
         super::resolve_session(id, &instances)?
     } else {
-        let current_session = std::env::var("TMUX_PANE")
-            .ok()
-            .and_then(|_| crate::tmux::get_current_session_name());
+        let current_session = detect_current_mux_session_name();
         if let Some(session_name) = current_session {
             instances
                 .iter()
                 .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| anyhow::anyhow!("Current tmux session is not a Gato session"))?
+                .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))?
         } else {
-            bail!("Not in a tmux session. Specify a session ID or run inside tmux.");
+            bail!("Not in a Gato or tmux session. Specify a session ID or run inside a managed session.");
         }
     };
 
@@ -2648,13 +2657,16 @@ async fn current_session(args: CurrentArgs) -> Result<()> {
         return Ok(());
     }
 
-    let in_tmux = std::env::var("TMUX_PANE")
+    let in_mux = std::env::var(crate::mux::GATO_MUX_SESSION_ENV)
         .ok()
-        .is_some_and(|v| !v.trim().is_empty());
+        .is_some_and(|v| !v.trim().is_empty())
+        || std::env::var("TMUX_PANE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
     let has_env_id = std::env::var(crate::tmux::env::AOE_INSTANCE_ID_KEY)
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
-    if !in_tmux && !has_env_id {
+    if !in_mux && !has_env_id {
         bail!("Not in a tmux or Gato session");
     }
     bail!("Current session is not a Gato session")
@@ -3513,5 +3525,50 @@ mod show_json_tests {
         assert!(!serialized.contains("trashed_at"), "{serialized}");
         assert!(!serialized.contains("archived_at"), "{serialized}");
         assert!(serialized.contains("\"state\":\"live\""), "{serialized}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn detect_current_mux_session_name_prefers_gato_mux_session() {
+        let prev_mux = std::env::var_os(crate::mux::GATO_MUX_SESSION_ENV);
+        let prev_backend = std::env::var_os(crate::mux::GATO_MUX_ENV);
+        let prev_pane = std::env::var_os("TMUX_PANE");
+
+        struct Restore {
+            prev_mux: Option<std::ffi::OsString>,
+            prev_backend: Option<std::ffi::OsString>,
+            prev_pane: Option<std::ffi::OsString>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in [
+                    (crate::mux::GATO_MUX_SESSION_ENV, &self.prev_mux),
+                    (crate::mux::GATO_MUX_ENV, &self.prev_backend),
+                    ("TMUX_PANE", &self.prev_pane),
+                ] {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = Restore {
+            prev_mux,
+            prev_backend,
+            prev_pane,
+        };
+
+        std::env::set_var(crate::mux::GATO_MUX_SESSION_ENV, "aoe_demo_abcdef12");
+        std::env::set_var(crate::mux::GATO_MUX_ENV, "native");
+        std::env::remove_var("TMUX_PANE");
+        assert_eq!(
+            detect_current_mux_session_name().as_deref(),
+            Some("aoe_demo_abcdef12")
+        );
+
+        std::env::remove_var(crate::mux::GATO_MUX_SESSION_ENV);
+        std::env::set_var("TMUX_PANE", "%99");
+        assert_eq!(detect_current_mux_session_name(), None);
     }
 }

@@ -18,6 +18,7 @@ pub mod list;
 pub mod log_level;
 pub mod logs;
 pub mod mcp;
+pub mod mux;
 pub mod output;
 pub mod plugin;
 pub mod profile;
