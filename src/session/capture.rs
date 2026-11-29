@@ -1060,11 +1060,9 @@ pub(crate) fn compose_exclusion_with_persisted_peers(
 /// per-instance exclusion list.
 fn build_exclusion_set(current_instance_id: &str) -> HashSet<String> {
     let all_sessions: Vec<String> = if crate::mux::is_native() {
-        match crate::mux::client::MuxClient::connect_existing(crate::mux::socket_path())
-            .and_then(|mut client| client.list_sessions())
-        {
-            Ok(names) => names,
-            Err(_) => return HashSet::new(),
+        match crate::mux::client::with_pooled_existing(|client| client.list_sessions()) {
+            Ok(Some(names)) => names,
+            _ => return HashSet::new(),
         }
     } else {
         let output = match crate::tmux::tmux_command()

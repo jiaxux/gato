@@ -2078,18 +2078,15 @@ impl VtChannel {
 
     fn arm(name: &str) -> Option<Self> {
         if crate::mux::is_native() {
-            let mut client = crate::tmux::native_connect_existing().ok()??;
-            let meta = client
-                .metadata(Some(vec![name.to_string()]))
-                .ok()?
-                .into_iter()
-                .next()?;
+            // Pass cols=0, rows=0 so the daemon preserves the pane's current
+            // geometry and returns it authoritatively in the initial Snapshot
+            // (avoiding a throwaway `metadata()` socket connection).
             let stream = crate::mux::client::MuxPreviewStream::connect_with_options(
                 &crate::mux::socket_path(),
                 name,
-                meta.cols,
-                meta.rows,
-                SCROLLBACK_LINES,
+                0,
+                0,
+                crate::mux::configured_scrollback_lines(),
                 crate::mux::active_vt_engine(),
                 false,
             )
@@ -2537,14 +2534,18 @@ impl VtChannel {
                     }
                 }
             }
-            let (content, _total) = native.render_ansi_rows(Some(max_lines));
-            let cursor = crate::tmux::session::pane_cursor_from_mux(
-                native.cursor(),
-                native.modes(),
-                cols,
-                rows,
-                native.history_size(),
-            );
+            let (content, cols, rows, cursor) = native.with_vt(|vt| {
+                let (c, r) = vt.size();
+                let (ansi, _total) = vt.render_ansi_rows(Some(max_lines));
+                let cur = crate::tmux::session::pane_cursor_from_mux(
+                    vt.cursor(),
+                    vt.modes(),
+                    c,
+                    r,
+                    vt.history_size(),
+                );
+                (ansi, c, r, cur)
+            })?;
             if let Ok(mut guard) = self.sample_cache.lock() {
                 *guard = Some(SampleCache {
                     grid_gen,
@@ -2621,18 +2622,21 @@ impl VtChannel {
             if native.synchronized_update_active() {
                 return None;
             }
-            let (cols, rows) = native.size();
             let want_cols = want_cols.max(1);
             let want_rows = want_rows.max(1);
-            let (ansi, _) = native.render_ansi_rows(Some(rows.max(1) as usize));
+            let (ansi, cursor) = native.with_vt(|vt| {
+                let (cols, rows) = vt.size();
+                let (ansi, _) = vt.render_ansi_rows(Some(rows.max(1) as usize));
+                let cursor = crate::tmux::session::pane_cursor_from_mux(
+                    vt.cursor(),
+                    vt.modes(),
+                    cols,
+                    rows,
+                    vt.history_size(),
+                );
+                (ansi, cursor)
+            })?;
             let out = capture_rows_padded(ansi.as_bytes(), want_cols, want_rows);
-            let cursor = crate::tmux::session::pane_cursor_from_mux(
-                native.cursor(),
-                native.modes(),
-                cols,
-                rows,
-                native.history_size(),
-            );
             return Some((out, cursor));
         }
 
@@ -2848,20 +2852,11 @@ impl Osc52Channel {
 
     fn arm(name: &str) -> Option<Self> {
         if crate::mux::is_native() {
-            let mut client = crate::tmux::native_connect_existing().ok()??;
-            let meta = client
-                .metadata(Some(vec![name.to_string()]))
-                .ok()?
-                .into_iter()
-                .next()?;
-            let stream = crate::mux::client::MuxPreviewStream::connect_with_options(
+            // Grid-free clipboard-only attach (`want_snapshot: false`, zero
+            // local VT parser overhead, zero throwaway `metadata()` socket).
+            let stream = crate::mux::client::MuxPreviewStream::connect_clipboard_only(
                 &crate::mux::socket_path(),
                 name,
-                meta.cols,
-                meta.rows,
-                64,
-                crate::mux::vt_backend::VtEngineMode::Vt100,
-                false,
             )
             .ok()?;
             return Some(Self {

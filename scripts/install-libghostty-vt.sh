@@ -16,6 +16,14 @@ PREFIX="${PREFIX:-$HOME/.local}"
 VERSION="${LIBGHOSTTY_VT_VERSION:-1.0.0}"
 FROM_SOURCE=""
 CHECK_ONLY=0
+TMP_DIR=""
+
+cleanup_tmp() {
+    if [[ -n "${TMP_DIR:-}" ]]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup_tmp EXIT
 
 usage() {
     cat <<'EOF'
@@ -40,14 +48,29 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --prefix)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --prefix requires a directory argument" >&2
+                usage >&2
+                exit 2
+            fi
             PREFIX="$2"
             shift 2
             ;;
         --version)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --version requires a version argument" >&2
+                usage >&2
+                exit 2
+            fi
             VERSION="$2"
             shift 2
             ;;
         --from-source)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --from-source requires a directory argument" >&2
+                usage >&2
+                exit 2
+            fi
             FROM_SOURCE="$2"
             shift 2
             ;;
@@ -144,9 +167,8 @@ install_from_source() {
 }
 
 install_prebuilt() {
-    local tmp_dir
-    tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "$tmp_dir"' EXIT
+    TMP_DIR="$(mktemp -d)"
+    local tmp_dir="$TMP_DIR"
 
     local url=""
     if [[ "$OS" == "Darwin" ]]; then

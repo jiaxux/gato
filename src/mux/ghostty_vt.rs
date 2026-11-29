@@ -9,9 +9,7 @@
 
 use std::path::PathBuf;
 
-use crate::mux::vt_backend::{
-    Osc52Scanner, SyncUpdateScanner, VtBackend, VtCursor, VtEffects, VtModes,
-};
+use crate::mux::vt_backend::{VtBackend, VtCursor, VtEffects, VtModes};
 
 /// Return the resolved path/name of the loaded `libghostty-vt` shared library
 /// if available and ABI-compatible on this machine, or `None` otherwise.
@@ -116,19 +114,35 @@ pub(crate) const fn ghostty_mode_dec(mode: u16) -> u16 {
     mode & 0x7fff
 }
 
+/// Combine DEC alternate-screen mode queries (`?1049`, `?1047`, `?47`) using
+/// logical OR whenever at least one query succeeded, falling back to `fallback`
+/// only if every query failed.
+#[inline]
+pub(crate) fn combine_alt_screen_modes(
+    m1049: Option<bool>,
+    m1047: Option<bool>,
+    m47: Option<bool>,
+    fallback: bool,
+) -> bool {
+    if m1049.is_none() && m1047.is_none() && m47.is_none() {
+        return fallback;
+    }
+    m1049.unwrap_or(false) || m1047.unwrap_or(false) || m47.unwrap_or(false)
+}
+
 #[cfg(unix)]
 mod unix_ffi {
     use super::*;
     use std::ffi::{c_char, c_int, c_void, CString};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
 
-    // --- libghostty-vt 1.0+ C ABI definitions (<ghostty/vt/*.h>) ---
+    // --- libghostty-vt C ABI definitions (<ghostty/vt/*.h>) ---
 
     type GhosttyResult = c_int;
     type GhosttyTerminal = *mut c_void;
     type GhosttyFormatter = *mut c_void;
     type GhosttyAllocator = c_void;
-    type GhosttyMode = u16;
+    pub(super) type GhosttyMode = u16;
 
     const GHOSTTY_SUCCESS: GhosttyResult = 0;
 
@@ -156,25 +170,18 @@ mod unix_ffi {
     const MODE_MOUSE_ANY: GhosttyMode = ghostty_mode_dec(1003);
     const MODE_MOUSE_SGR: GhosttyMode = ghostty_mode_dec(1006);
     const MODE_ALT_SCREEN_1049: GhosttyMode = ghostty_mode_dec(1049);
+    const MODE_ALT_SCREEN_1047: GhosttyMode = ghostty_mode_dec(1047);
     const MODE_ALT_SCREEN_47: GhosttyMode = ghostty_mode_dec(47);
     const MODE_BRACKETED_PASTE: GhosttyMode = ghostty_mode_dec(2004);
     const MODE_SYNC_OUTPUT: GhosttyMode = ghostty_mode_dec(2026);
 
-    /// Equivalent to C `GhosttyTerminalOptions` (`ghostty/vt/terminal.h`).
+    /// Pre-1.0 C `GhosttyTerminalOptions` (`ghostty/vt/terminal.h`).
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct GhosttyTerminalOptions {
+    pub(super) struct GhosttyTerminalOptions {
         cols: u16,
         rows: u16,
         max_scrollback: usize,
-    }
-
-    /// Equivalent to C `GHOSTTY_INIT_SIZED(T)` helper for sized C ABI structs.
-    #[allow(dead_code)]
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct GhosttySizedHeader {
-        size: usize,
     }
 
     type WritePtyCb = unsafe extern "C" fn(
@@ -184,11 +191,27 @@ mod unix_ffi {
         len: usize,
     );
 
-    type FnTerminalNew = unsafe extern "C" fn(
+    /// `libghostty-vt` 1.0+ signature: `ghostty_terminal_new(alloc, out, cols, rows)`.
+    pub(super) type FnTerminalNewV1 = unsafe extern "C" fn(
+        alloc: *const GhosttyAllocator,
+        out: *mut GhosttyTerminal,
+        cols: u16,
+        rows: u16,
+    ) -> GhosttyResult;
+
+    /// Pre-1.0 signature: `ghostty_terminal_new(alloc, out, opts)`.
+    pub(super) type FnTerminalNewLegacy = unsafe extern "C" fn(
         alloc: *const GhosttyAllocator,
         out: *mut GhosttyTerminal,
         opts: GhosttyTerminalOptions,
     ) -> GhosttyResult;
+
+    #[derive(Clone, Copy)]
+    enum TerminalNewAbi {
+        V1(FnTerminalNewV1),
+        Legacy(FnTerminalNewLegacy),
+    }
+
     type FnTerminalFree = unsafe extern "C" fn(term: GhosttyTerminal);
     type FnTerminalVtWrite =
         unsafe extern "C" fn(term: GhosttyTerminal, data: *const u8, len: usize);
@@ -206,10 +229,12 @@ mod unix_ffi {
         opt: c_int,
         value: *const c_void,
     ) -> GhosttyResult;
+    /// Use `*mut u8` rather than `*mut bool` across FFI so an unexpected
+    /// non-0/1 byte from C can never trigger Rust `bool` validity UB.
     type FnTerminalModeGet = unsafe extern "C" fn(
         term: GhosttyTerminal,
         mode: GhosttyMode,
-        out: *mut bool,
+        out: *mut u8,
     ) -> GhosttyResult;
 
     type FnFormatterTerminalNew = unsafe extern "C" fn(
@@ -234,7 +259,7 @@ mod unix_ffi {
     pub(super) struct GhosttyVtApi {
         pub(super) library_path: String,
         _handle: *mut c_void,
-        terminal_new: FnTerminalNew,
+        terminal_new: TerminalNewAbi,
         terminal_free: FnTerminalFree,
         terminal_vt_write: FnTerminalVtWrite,
         terminal_resize: FnTerminalResize,
@@ -248,6 +273,34 @@ mod unix_ffi {
         ghostty_free: FnFree,
     }
 
+    impl GhosttyVtApi {
+        unsafe fn create_terminal(
+            &self,
+            cols: u16,
+            rows: u16,
+            max_scrollback: usize,
+        ) -> Option<GhosttyTerminal> {
+            let mut term: GhosttyTerminal = std::ptr::null_mut();
+            let rc = match self.terminal_new {
+                TerminalNewAbi::V1(f) => f(std::ptr::null(), &mut term, cols, rows),
+                TerminalNewAbi::Legacy(f) => f(
+                    std::ptr::null(),
+                    &mut term,
+                    GhosttyTerminalOptions {
+                        cols,
+                        rows,
+                        max_scrollback,
+                    },
+                ),
+            };
+            if rc == GHOSTTY_SUCCESS && !term.is_null() {
+                Some(term)
+            } else {
+                None
+            }
+        }
+    }
+
     // SAFETY: Function pointers loaded from a permanently-resident dlopen
     // handle are immutable and thread-safe to share across threads.
     unsafe impl Send for GhosttyVtApi {}
@@ -259,7 +312,84 @@ mod unix_ffi {
         LOADED_API.get_or_init(try_load_api).as_ref()
     }
 
-    unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+    /// RAII guard guaranteeing `ghostty_terminal_free` runs on early return or panic.
+    struct TerminalGuard<'a> {
+        api: &'a GhosttyVtApi,
+        term: GhosttyTerminal,
+    }
+
+    impl<'a> TerminalGuard<'a> {
+        fn new(api: &'a GhosttyVtApi, term: GhosttyTerminal) -> Self {
+            Self { api, term }
+        }
+
+        fn into_raw(mut self) -> GhosttyTerminal {
+            let term = self.term;
+            self.term = std::ptr::null_mut();
+            term
+        }
+    }
+
+    impl Drop for TerminalGuard<'_> {
+        fn drop(&mut self) {
+            if !self.term.is_null() {
+                // SAFETY: `self.term` was created by `terminal_new` and is freed once.
+                unsafe {
+                    (self.api.terminal_free)(self.term);
+                }
+                self.term = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// RAII guard guaranteeing `ghostty_formatter_free` runs on panic or early return.
+    struct FormatterGuard<'a> {
+        api: &'a GhosttyVtApi,
+        fmt: GhosttyFormatter,
+    }
+
+    impl Drop for FormatterGuard<'_> {
+        fn drop(&mut self) {
+            if !self.fmt.is_null() {
+                // SAFETY: `self.fmt` was created by `formatter_terminal_new` and freed once.
+                unsafe {
+                    (self.api.formatter_free)(self.fmt);
+                }
+                self.fmt = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// RAII guard guaranteeing `ghostty_free` runs even if copying into Rust panics.
+    struct GhosttyBufGuard<'a> {
+        api: &'a GhosttyVtApi,
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl Drop for GhosttyBufGuard<'_> {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `self.ptr`/`self.len` were returned by `formatter_format_alloc`.
+                unsafe {
+                    (self.api.ghostty_free)(std::ptr::null(), self.ptr, self.len);
+                }
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        const {
+            assert!(
+                std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>(),
+                "load_sym target must be pointer-sized"
+            );
+            assert!(
+                std::mem::align_of::<T>() <= std::mem::align_of::<*mut c_void>(),
+                "load_sym target alignment exceeds pointer alignment"
+            );
+        }
         let c_name = CString::new(name).ok()?;
         let ptr = libc::dlsym(handle, c_name.as_ptr());
         if ptr.is_null() {
@@ -293,7 +423,10 @@ mod unix_ffi {
 
             // SAFETY: Resolve required and optional `libghostty-vt` C ABI symbols.
             let resolved = unsafe {
-                let terminal_new: Option<FnTerminalNew> = load_sym(handle, b"ghostty_terminal_new");
+                let terminal_new_v1: Option<FnTerminalNewV1> =
+                    load_sym(handle, b"ghostty_terminal_new");
+                let terminal_new_legacy: Option<FnTerminalNewLegacy> =
+                    load_sym(handle, b"ghostty_terminal_new");
                 let terminal_free: Option<FnTerminalFree> =
                     load_sym(handle, b"ghostty_terminal_free");
                 let terminal_vt_write: Option<FnTerminalVtWrite> =
@@ -315,7 +448,8 @@ mod unix_ffi {
                 let ghostty_free: Option<FnFree> = load_sym(handle, b"ghostty_free");
 
                 match (
-                    terminal_new,
+                    terminal_new_v1,
+                    terminal_new_legacy,
                     terminal_free,
                     terminal_vt_write,
                     terminal_resize,
@@ -327,7 +461,8 @@ mod unix_ffi {
                     ghostty_free,
                 ) {
                     (
-                        Some(terminal_new),
+                        Some(terminal_new_v1),
+                        Some(terminal_new_legacy),
                         Some(terminal_free),
                         Some(terminal_vt_write),
                         Some(terminal_resize),
@@ -337,33 +472,53 @@ mod unix_ffi {
                         Some(formatter_format_alloc),
                         Some(formatter_free),
                         Some(ghostty_free),
-                    ) => Some(GhosttyVtApi {
-                        library_path: path_str.clone(),
-                        _handle: handle,
-                        terminal_new,
-                        terminal_free,
-                        terminal_vt_write,
-                        terminal_resize,
-                        terminal_get,
-                        terminal_set,
-                        terminal_mode_get,
-                        formatter_terminal_new,
-                        formatter_set,
-                        formatter_format_alloc,
-                        formatter_free,
-                        ghostty_free,
-                    }),
+                    ) => {
+                        let mk = |terminal_new: TerminalNewAbi| GhosttyVtApi {
+                            library_path: path_str.clone(),
+                            _handle: handle,
+                            terminal_new,
+                            terminal_free,
+                            terminal_vt_write,
+                            terminal_resize,
+                            terminal_get,
+                            terminal_set,
+                            terminal_mode_get,
+                            formatter_terminal_new,
+                            formatter_set,
+                            formatter_format_alloc,
+                            formatter_free,
+                            ghostty_free,
+                        };
+                        Some((
+                            mk(TerminalNewAbi::V1(terminal_new_v1)),
+                            mk(TerminalNewAbi::Legacy(terminal_new_legacy)),
+                        ))
+                    }
                     _ => None,
                 }
             };
 
-            if let Some(api) = resolved {
-                if abi_smoke_check(&api) {
-                    tracing::info!(path = %api.library_path, "loaded libghostty-vt dynamically");
-                    return Some(api);
+            if let Some((api_v1, api_legacy)) = resolved {
+                // Probe 1.0 4-arg `ghostty_terminal_new` first; fall back to
+                // pre-1.0 3-arg `GhosttyTerminalOptions` ABI if needed.
+                if abi_smoke_check(&api_v1) {
+                    tracing::info!(
+                        path = %api_v1.library_path,
+                        abi = "v1",
+                        "loaded libghostty-vt dynamically"
+                    );
+                    return Some(api_v1);
+                }
+                if abi_smoke_check(&api_legacy) {
+                    tracing::info!(
+                        path = %api_legacy.library_path,
+                        abi = "legacy-opts",
+                        "loaded libghostty-vt dynamically"
+                    );
+                    return Some(api_legacy);
                 }
                 tracing::warn!(
-                    path = %api.library_path,
+                    path = %path_str,
                     "loaded libghostty-vt failed ABI smoke check; skipping"
                 );
             }
@@ -376,21 +531,7 @@ mod unix_ffi {
         None
     }
 
-    /// Create and immediately inspect a tiny terminal instance to verify that
-    /// the loaded `.dylib`/`.so` matches our `GhosttyTerminalOptions` /
-    /// `GhosttyTerminalData` ABI before trusting it for live panes.
-    fn abi_smoke_check(api: &GhosttyVtApi) -> bool {
-        let opts = GhosttyTerminalOptions {
-            cols: 20,
-            rows: 5,
-            max_scrollback: 4096,
-        };
-        let mut term: GhosttyTerminal = std::ptr::null_mut();
-        // SAFETY: Valid pointers and initialized options struct.
-        let rc = unsafe { (api.terminal_new)(std::ptr::null(), &mut term, opts) };
-        if rc != GHOSTTY_SUCCESS || term.is_null() {
-            return false;
-        }
+    fn query_term_dims(api: &GhosttyVtApi, term: GhosttyTerminal) -> Option<(u16, u16)> {
         let mut cols: u16 = 0;
         let mut rows: u16 = 0;
         // SAFETY: Valid initialized terminal handle and output pointers.
@@ -408,10 +549,113 @@ mod unix_ffi {
                 (&mut rows as *mut u16).cast::<c_void>(),
             )
         };
-        unsafe {
-            (api.terminal_free)(term);
+        if rc_c == GHOSTTY_SUCCESS && rc_r == GHOSTTY_SUCCESS {
+            Some((cols, rows))
+        } else {
+            None
         }
-        rc_c == GHOSTTY_SUCCESS && rc_r == GHOSTTY_SUCCESS && cols == 20 && rows == 5
+    }
+
+    fn format_terminal_raw(
+        api: &GhosttyVtApi,
+        term: GhosttyTerminal,
+        format: c_int,
+        trim: bool,
+    ) -> Option<Vec<u8>> {
+        let mut fmt: GhosttyFormatter = std::ptr::null_mut();
+        // SAFETY: Valid terminal handle; `FormatterGuard` frees `fmt` on every path.
+        let rc = unsafe { (api.formatter_terminal_new)(std::ptr::null(), &mut fmt, term) };
+        if rc != GHOSTTY_SUCCESS || fmt.is_null() {
+            return None;
+        }
+        let fmt_guard = FormatterGuard { api, fmt };
+
+        // SAFETY: Valid formatter handle and initialized option values.
+        unsafe {
+            if (api.formatter_set)(
+                fmt_guard.fmt,
+                GHOSTTY_FORMATTER_OPT_EMIT,
+                (&format as *const c_int).cast::<c_void>(),
+            ) != GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            if (api.formatter_set)(
+                fmt_guard.fmt,
+                GHOSTTY_FORMATTER_OPT_TRIM,
+                (&trim as *const bool).cast::<c_void>(),
+            ) != GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len: usize = 0;
+            let frc =
+                (api.formatter_format_alloc)(fmt_guard.fmt, std::ptr::null(), &mut ptr, &mut len);
+            if frc != GHOSTTY_SUCCESS {
+                return None;
+            }
+            if len == 0 {
+                let _buf_guard = GhosttyBufGuard { api, ptr, len };
+                return Some(Vec::new());
+            }
+            if ptr.is_null() {
+                return None;
+            }
+            let _buf_guard = GhosttyBufGuard { api, ptr, len };
+            let slice = std::slice::from_raw_parts(ptr, len);
+            Some(slice.to_vec())
+        }
+    }
+
+    /// Create and exercise a tiny terminal instance across `terminal_new`,
+    /// `terminal_get(COLS/ROWS)`, `terminal_vt_write`, `terminal_mode_get`,
+    /// `formatter_*` + `ghostty_free`, and `terminal_resize` before trusting
+    /// a dynamically loaded `.dylib`/`.so` for live panes.
+    fn abi_smoke_check(api: &GhosttyVtApi) -> bool {
+        // SAFETY: Probing C ABI with valid dimensions and pointers.
+        let Some(term) = (unsafe { api.create_terminal(20, 5, 4096) }) else {
+            return false;
+        };
+        let guard = TerminalGuard::new(api, term);
+
+        if query_term_dims(api, guard.term) != Some((20, 5)) {
+            return false;
+        }
+
+        // Exercise VT input + DEC private mode query (`?2004h` bracketed paste).
+        let probe = b"ok\x1b[?2004h";
+        // SAFETY: Valid initialized terminal and byte slice.
+        unsafe {
+            (api.terminal_vt_write)(guard.term, probe.as_ptr(), probe.len());
+        }
+        if let Some(mode_get) = api.terminal_mode_get {
+            let mut raw: u8 = 0;
+            // SAFETY: Valid terminal handle and `u8` output pointer.
+            let mrc = unsafe { mode_get(guard.term, MODE_BRACKETED_PASTE, &mut raw) };
+            if mrc != GHOSTTY_SUCCESS || raw == 0 {
+                return false;
+            }
+        }
+
+        // Exercise formatter create/set/format_alloc/free and `ghostty_free`.
+        let Some(plain) =
+            format_terminal_raw(api, guard.term, GHOSTTY_FORMATTER_FORMAT_PLAIN, true)
+        else {
+            return false;
+        };
+        if !String::from_utf8_lossy(&plain).contains("ok") {
+            return false;
+        }
+
+        // Exercise resize and confirm updated dimensions.
+        // SAFETY: Valid terminal handle and non-zero geometry.
+        let rrc = unsafe { (api.terminal_resize)(guard.term, 40, 10, 8, 16) };
+        if rrc != GHOSTTY_SUCCESS || query_term_dims(api, guard.term) != Some((40, 10)) {
+            return false;
+        }
+
+        true
     }
 
     struct WritePtySink {
@@ -427,99 +671,66 @@ mod unix_ffi {
         if userdata.is_null() || data.is_null() || len == 0 {
             return;
         }
+        // SAFETY: `userdata` is a raw `*mut WritePtySink` allocated via
+        // `Box::into_raw` with no aliasing Rust references live during
+        // `terminal_vt_write`.
         let sink = &mut *(userdata.cast::<WritePtySink>());
         let slice = std::slice::from_raw_parts(data, len);
         sink.pending.push(slice.to_vec());
     }
 
-    struct GhosttyInner {
+    /// Virtual terminal backend powered by `libghostty-vt` via runtime `dlopen`.
+    ///
+    /// Owns `GhosttyTerminal` and raw `*mut WritePtySink` exclusively (`Send`,
+    /// `!Sync`) so callers synchronize via their outer `Mutex<Box<dyn VtBackend>>`
+    /// with zero nested locking.
+    pub struct GhosttyVtBackend {
         api: &'static GhosttyVtApi,
         term: GhosttyTerminal,
-        /// Heap-pinned sink for `GHOSTTY_TERMINAL_OPT_WRITE_PTY` callbacks.
-        write_sink: Box<WritePtySink>,
+        /// Heap-allocated sink registered as `GHOSTTY_TERMINAL_OPT_USERDATA`
+        /// via `Box::into_raw` so no `Box` `noalias` / Stacked Borrows conflict
+        /// occurs when `write_pty_trampoline` mutates it during FFI callbacks.
+        write_sink: *mut WritePtySink,
         cols: u16,
         rows: u16,
-        /// Lightweight shadow parser used for cursor/title/history/ANSI-row
-        /// extraction when a loaded `libghostty-vt` build does not expose
-        /// every optional inspection key, while `GhosttyTerminal` remains the
-        /// authoritative engine for VT parsing, reflow, mode queries, and
-        /// `FORMAT_VT` / `FORMAT_PLAIN` snapshots.
+        /// Shadow parser used for cursor/title/history/ANSI-row extraction when
+        /// a loaded `libghostty-vt` build does not expose every inspection key,
+        /// while `GhosttyTerminal` remains authoritative for VT parsing, reflow,
+        /// mode queries, and `FORMAT_VT` / `FORMAT_PLAIN` snapshots.
         shadow: crate::mux::vt_backend::Vt100Backend,
-        osc52: Osc52Scanner,
-        sync_update: SyncUpdateScanner,
     }
 
-    // SAFETY: All access to raw `GhosttyTerminal` pointers is serialized by the
-    // surrounding `Mutex<GhosttyInner>`.
-    unsafe impl Send for GhosttyInner {}
+    // SAFETY: `GhosttyVtBackend` has unique ownership of `term` and `write_sink`
+    // and is `!Sync`, so moving it between threads is sound.
+    unsafe impl Send for GhosttyVtBackend {}
 
-    impl Drop for GhosttyInner {
+    impl Drop for GhosttyVtBackend {
         fn drop(&mut self) {
             if !self.term.is_null() {
+                // Disarm callback pointers before freeing `term`, then free
+                // `term` BEFORE reclaiming `write_sink`.
+                if let Some(set_fn) = self.api.terminal_set {
+                    // SAFETY: Clearing callback & userdata pointers on valid `term`.
+                    unsafe {
+                        let _ = set_fn(self.term, GHOSTTY_TERMINAL_OPT_WRITE_PTY, std::ptr::null());
+                        let _ = set_fn(self.term, GHOSTTY_TERMINAL_OPT_USERDATA, std::ptr::null());
+                    }
+                }
                 // SAFETY: `self.term` was created by `terminal_new` and is freed once.
                 unsafe {
                     (self.api.terminal_free)(self.term);
                 }
                 self.term = std::ptr::null_mut();
             }
-        }
-    }
-
-    impl GhosttyInner {
-        fn query_mode(&self, mode: GhosttyMode) -> Option<bool> {
-            let f = self.api.terminal_mode_get?;
-            let mut enabled = false;
-            // SAFETY: Valid `self.term` and output `bool` pointer.
-            let rc = unsafe { f(self.term, mode, &mut enabled) };
-            if rc == GHOSTTY_SUCCESS {
-                Some(enabled)
-            } else {
-                None
+            if !self.write_sink.is_null() {
+                // SAFETY: `self.term` is already freed so no C callback can
+                // reference `write_sink`; reclaim the `Box::into_raw` allocation.
+                unsafe {
+                    drop(Box::from_raw(self.write_sink));
+                }
+                self.write_sink = std::ptr::null_mut();
             }
         }
-
-        fn format_terminal(&self, format: c_int, trim: bool) -> Option<Vec<u8>> {
-            let mut fmt: GhosttyFormatter = std::ptr::null_mut();
-            // SAFETY: Valid terminal handle; formatter is freed before returning.
-            let rc =
-                unsafe { (self.api.formatter_terminal_new)(std::ptr::null(), &mut fmt, self.term) };
-            if rc != GHOSTTY_SUCCESS || fmt.is_null() {
-                return None;
-            }
-
-            let res = unsafe {
-                let _ = (self.api.formatter_set)(
-                    fmt,
-                    GHOSTTY_FORMATTER_OPT_EMIT,
-                    (&format as *const c_int).cast::<c_void>(),
-                );
-                let _ = (self.api.formatter_set)(
-                    fmt,
-                    GHOSTTY_FORMATTER_OPT_TRIM,
-                    (&trim as *const bool).cast::<c_void>(),
-                );
-                let mut ptr: *mut u8 = std::ptr::null_mut();
-                let mut len: usize = 0;
-                let frc =
-                    (self.api.formatter_format_alloc)(fmt, std::ptr::null(), &mut ptr, &mut len);
-                let bytes = if frc == GHOSTTY_SUCCESS && !ptr.is_null() {
-                    let slice = std::slice::from_raw_parts(ptr, len);
-                    let owned = slice.to_vec();
-                    (self.api.ghostty_free)(std::ptr::null(), ptr, len);
-                    Some(owned)
-                } else {
-                    None
-                };
-                (self.api.formatter_free)(fmt);
-                bytes
-            };
-            res
-        }
-    }
-
-    /// Virtual terminal backend powered by `libghostty-vt` via runtime `dlopen`.
-    pub struct GhosttyVtBackend {
-        inner: Mutex<GhosttyInner>,
     }
 
     impl GhosttyVtBackend {
@@ -527,57 +738,56 @@ mod unix_ffi {
             let api = loaded_api()?;
             let cols = cols.max(1);
             let rows = rows.max(1);
-            // `GhosttyTerminalOptions.max_scrollback` is a byte budget.
+            // `GhosttyTerminalOptions.max_scrollback` (legacy ABI) is a byte budget.
             let scrollback_bytes = scrollback_lines
                 .saturating_mul(usize::from(cols.max(80)))
                 .saturating_mul(16)
                 .clamp(64 * 1024, 64 * 1024 * 1024);
 
-            let opts = GhosttyTerminalOptions {
-                cols,
-                rows,
-                max_scrollback: scrollback_bytes,
-            };
-            let mut term: GhosttyTerminal = std::ptr::null_mut();
-            // SAFETY: Valid pointers and options struct.
-            let rc = unsafe { (api.terminal_new)(std::ptr::null(), &mut term, opts) };
-            if rc != GHOSTTY_SUCCESS || term.is_null() {
-                return None;
-            }
+            // SAFETY: Valid dimensions; `TerminalGuard` frees `term` on any early exit.
+            let term = unsafe { api.create_terminal(cols, rows, scrollback_bytes) }?;
+            let term_guard = TerminalGuard::new(api, term);
 
-            let mut write_sink = Box::new(WritePtySink {
+            let shadow = crate::mux::vt_backend::Vt100Backend::new(cols, rows, scrollback_lines);
+            let write_sink = Box::into_raw(Box::new(WritePtySink {
                 pending: Vec::new(),
-            });
+            }));
 
             if let Some(set_fn) = api.terminal_set {
-                let ud_ptr = (&mut *write_sink as *mut WritePtySink).cast::<c_void>();
+                let ud_ptr = write_sink.cast::<c_void>();
                 let cb: WritePtyCb = write_pty_trampoline;
-                // SAFETY: `write_sink` stays heap-pinned for the lifetime of `GhosttyInner`,
-                // and `GhosttyInner::drop` frees `term` before `write_sink` is dropped.
+                // SAFETY: `write_sink` is raw heap memory freed in `Drop` AFTER
+                // `terminal_free`; no Rust `&mut` aliases exist during FFI calls.
                 unsafe {
-                    let _ = set_fn(term, GHOSTTY_TERMINAL_OPT_USERDATA, ud_ptr);
+                    let _ = set_fn(term_guard.term, GHOSTTY_TERMINAL_OPT_USERDATA, ud_ptr);
                     let _ = set_fn(
-                        term,
+                        term_guard.term,
                         GHOSTTY_TERMINAL_OPT_WRITE_PTY,
                         (cb as *const ()).cast::<c_void>(),
                     );
                 }
             }
 
-            let shadow = crate::mux::vt_backend::Vt100Backend::new(cols, rows, scrollback_lines);
-
             Some(Self {
-                inner: Mutex::new(GhosttyInner {
-                    api,
-                    term,
-                    write_sink,
-                    cols,
-                    rows,
-                    shadow,
-                    osc52: Osc52Scanner::new(),
-                    sync_update: SyncUpdateScanner::default(),
-                }),
+                api,
+                term: term_guard.into_raw(),
+                write_sink,
+                cols,
+                rows,
+                shadow,
             })
+        }
+
+        fn query_mode(&self, mode: GhosttyMode) -> Option<bool> {
+            let f = self.api.terminal_mode_get?;
+            let mut raw: u8 = 0;
+            // SAFETY: Valid `self.term` and output `u8` pointer (avoids Rust `bool` UB).
+            let rc = unsafe { f(self.term, mode, &mut raw) };
+            if rc == GHOSTTY_SUCCESS {
+                Some(raw != 0)
+            } else {
+                None
+            }
         }
     }
 
@@ -586,25 +796,21 @@ mod unix_ffi {
             if bytes.is_empty() {
                 return VtEffects::default();
             }
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let clipboard = inner.osc52.feed(bytes);
-            inner.sync_update.feed(bytes);
 
             // Feed libghostty-vt first so it processes VT queries & updates grid/reflow.
-            // SAFETY: `inner.term` is valid and serialized by `Mutex`.
+            // SAFETY: `self.term` is valid; no Rust reference to `*self.write_sink`
+            // exists during this FFI call, so `write_pty_trampoline` has exclusive access.
             unsafe {
-                (inner.api.terminal_vt_write)(inner.term, bytes.as_ptr(), bytes.len());
+                (self.api.terminal_vt_write)(self.term, bytes.as_ptr(), bytes.len());
             }
-            let ghostty_writes = std::mem::take(&mut inner.write_sink.pending);
+            // SAFETY: `terminal_vt_write` has returned, so C no longer accesses `write_sink`.
+            let ghostty_writes = unsafe { std::mem::take(&mut (*self.write_sink).pending) };
 
-            let mut effects = inner.shadow.process(bytes);
+            let mut effects = self.shadow.process(bytes);
             // Prefer libghostty-vt's own `WRITE_PTY` responses when it emitted any
             // (avoid sending duplicate DSR/DA replies to the PTY).
             if !ghostty_writes.is_empty() {
                 effects.write_pty = ghostty_writes;
-            }
-            if clipboard.is_some() {
-                effects.clipboard = clipboard;
             }
             effects
         }
@@ -612,61 +818,59 @@ mod unix_ffi {
         fn resize(&mut self, cols: u16, rows: u16) {
             let cols = cols.max(1);
             let rows = rows.max(1);
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if cols == inner.cols && rows == inner.rows {
+            if cols == self.cols && rows == self.rows {
                 return;
             }
-            inner.cols = cols;
-            inner.rows = rows;
-            // SAFETY: `inner.term` is valid; default 8x16 cell pixel geometry.
+            self.cols = cols;
+            self.rows = rows;
+            // SAFETY: `self.term` is valid; default 8x16 cell pixel geometry.
             unsafe {
-                let _ = (inner.api.terminal_resize)(inner.term, cols, rows, 8, 16);
+                let _ = (self.api.terminal_resize)(self.term, cols, rows, 8, 16);
             }
-            inner.shadow.resize(cols, rows);
+            self.shadow.resize(cols, rows);
         }
 
         fn size(&self) -> (u16, u16) {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (inner.cols, inner.rows)
+            (self.cols, self.rows)
         }
 
         fn cursor(&self) -> VtCursor {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cur = inner.shadow.cursor();
-            if let Some(vis) = inner.query_mode(MODE_CURSOR_VISIBLE) {
+            let mut cur = self.shadow.cursor();
+            if let Some(vis) = self.query_mode(MODE_CURSOR_VISIBLE) {
                 cur.visible = vis;
             }
             cur
         }
 
         fn modes(&self) -> VtModes {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let fallback = inner.shadow.modes();
-            let alt = inner
-                .query_mode(MODE_ALT_SCREEN_1049)
-                .or_else(|| inner.query_mode(MODE_ALT_SCREEN_47))
-                .unwrap_or(fallback.alternate_screen);
-            let app_cursor = inner
+            let fallback = self.shadow.modes();
+            let alt = combine_alt_screen_modes(
+                self.query_mode(MODE_ALT_SCREEN_1049),
+                self.query_mode(MODE_ALT_SCREEN_1047),
+                self.query_mode(MODE_ALT_SCREEN_47),
+                fallback.alternate_screen,
+            );
+            let app_cursor = self
                 .query_mode(MODE_APP_CURSOR)
                 .unwrap_or(fallback.application_cursor);
-            let bp = inner
+            let bp = self
                 .query_mode(MODE_BRACKETED_PASTE)
                 .unwrap_or(fallback.bracketed_paste);
             let mouse_any = match (
-                inner.query_mode(MODE_MOUSE_X10),
-                inner.query_mode(MODE_MOUSE_BUTTON),
-                inner.query_mode(MODE_MOUSE_ANY),
+                self.query_mode(MODE_MOUSE_X10),
+                self.query_mode(MODE_MOUSE_BUTTON),
+                self.query_mode(MODE_MOUSE_ANY),
             ) {
-                (Some(a), Some(b), Some(c)) => a || b || c,
-                _ => fallback.mouse_any,
+                (None, None, None) => fallback.mouse_any,
+                (a, b, c) => a.unwrap_or(false) || b.unwrap_or(false) || c.unwrap_or(false),
             };
-            let mouse_sgr = inner
+            let mouse_sgr = self
                 .query_mode(MODE_MOUSE_SGR)
                 .unwrap_or(fallback.mouse_sgr);
-            let sync_update = inner
+            let sync_update = self
                 .query_mode(MODE_SYNC_OUTPUT)
-                .unwrap_or_else(|| inner.sync_update.is_active() || fallback.synchronized_update);
-            let cursor_visible = inner
+                .unwrap_or(fallback.synchronized_update);
+            let cursor_visible = self
                 .query_mode(MODE_CURSOR_VISIBLE)
                 .unwrap_or(fallback.cursor_visible);
 
@@ -682,28 +886,26 @@ mod unix_ffi {
         }
 
         fn title(&self) -> String {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shadow.title()
+            self.shadow.title()
         }
 
-        fn history_size(&self) -> usize {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shadow.history_size()
+        fn history_size(&mut self) -> usize {
+            self.shadow.history_size()
         }
 
-        fn render_ansi_rows(&self, max_lines: Option<usize>) -> (String, usize) {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shadow.render_ansi_rows(max_lines)
+        fn render_ansi_rows(&mut self, max_lines: Option<usize>) -> (String, usize) {
+            self.shadow.render_ansi_rows(max_lines)
         }
 
-        fn render_plain(&self, max_lines: Option<usize>) -> String {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bytes) = inner.format_terminal(GHOSTTY_FORMATTER_FORMAT_PLAIN, true) {
+        fn render_plain(&mut self, max_lines: Option<usize>) -> String {
+            if let Some(bytes) =
+                format_terminal_raw(self.api, self.term, GHOSTTY_FORMATTER_FORMAT_PLAIN, true)
+            {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 return match max_lines {
                     Some(n) => {
                         let lines: Vec<&str> = text.lines().collect();
-                        let min_h = usize::from(inner.rows).min(lines.len());
+                        let min_h = usize::from(self.rows).min(lines.len());
                         let want = n.clamp(min_h, lines.len());
                         let start = lines.len().saturating_sub(want);
                         lines[start..].join("\n")
@@ -711,17 +913,18 @@ mod unix_ffi {
                     None => text,
                 };
             }
-            inner.shadow.render_plain(max_lines)
+            self.shadow.render_plain(max_lines)
         }
 
-        fn rehydrate_vt(&self) -> Vec<u8> {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(vt_bytes) = inner.format_terminal(GHOSTTY_FORMATTER_FORMAT_VT, false) {
+        fn rehydrate_vt(&mut self) -> Vec<u8> {
+            if let Some(vt_bytes) =
+                format_terminal_raw(self.api, self.term, GHOSTTY_FORMATTER_FORMAT_VT, false)
+            {
                 if !vt_bytes.is_empty() {
                     return vt_bytes;
                 }
             }
-            inner.shadow.rehydrate_vt()
+            self.shadow.rehydrate_vt()
         }
 
         fn backend_name(&self) -> &'static str {
@@ -758,5 +961,58 @@ mod tests {
         assert_eq!(ghostty_mode_dec(2004), 2004);
         assert_eq!(ghostty_mode_dec(1049), 1049);
         assert_eq!(ghostty_mode_dec(0x8000 | 4), 4);
+    }
+
+    #[test]
+    fn combine_alt_screen_modes_ors_1049_1047_and_47_without_short_circuiting() {
+        // Regression test: `Some(false)` for 1049 must NOT mask `Some(true)` for 1047 or 47.
+        assert!(combine_alt_screen_modes(
+            Some(false),
+            Some(true),
+            Some(false),
+            false
+        ));
+        assert!(combine_alt_screen_modes(
+            Some(false),
+            Some(false),
+            Some(true),
+            false
+        ));
+        assert!(combine_alt_screen_modes(
+            Some(true),
+            Some(false),
+            Some(false),
+            false
+        ));
+        assert!(!combine_alt_screen_modes(
+            Some(false),
+            Some(false),
+            Some(false),
+            true
+        ));
+        assert!(combine_alt_screen_modes(None, None, None, true));
+        assert!(!combine_alt_screen_modes(None, None, None, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffi_abi_types_match_c_pointer_and_option_layout() {
+        assert_eq!(std::mem::size_of::<unix_ffi::GhosttyMode>(), 2);
+        assert_eq!(
+            std::mem::align_of::<unix_ffi::GhosttyTerminalOptions>(),
+            std::mem::align_of::<usize>()
+        );
+        assert!(
+            std::mem::size_of::<unix_ffi::GhosttyTerminalOptions>()
+                >= std::mem::size_of::<usize>() + 4
+        );
+        assert_eq!(
+            std::mem::size_of::<unix_ffi::FnTerminalNewV1>(),
+            std::mem::size_of::<*mut std::ffi::c_void>()
+        );
+        assert_eq!(
+            std::mem::size_of::<unix_ffi::FnTerminalNewLegacy>(),
+            std::mem::size_of::<*mut std::ffi::c_void>()
+        );
     }
 }

@@ -28,7 +28,7 @@ fn store_native_session_metadata(
     branch: Option<&str>,
     sandbox: Option<&SandboxDisplay>,
 ) {
-    if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+    let _ = crate::tmux::with_native_existing(|client| {
         let _ = client.set_option(session_name, "@aoe_title", Some(title.to_string()));
         let _ = client.set_option(session_name, "@aoe_branch", branch.map(str::to_string));
         let _ = client.set_option(
@@ -36,7 +36,8 @@ fn store_native_session_metadata(
             "@aoe_sandbox",
             sandbox.map(|s| s.container_name.clone()),
         );
-    }
+        Ok(())
+    });
 }
 
 pub fn apply_status_bar(
@@ -250,23 +251,25 @@ pub struct SessionInfo {
 pub fn get_session_info_for_current() -> Option<SessionInfo> {
     if crate::mux::is_native() {
         let session_name = crate::tmux::get_current_session_name()?;
-        let mut client = crate::tmux::native_connect_existing().ok()??;
-        let title = client
-            .get_option(&session_name, "@aoe_title")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let branch = client
-            .get_option(&session_name, "@aoe_branch")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let sandbox = client
-            .get_option(&session_name, "@aoe_sandbox")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let line = format!("{session_name}|{title}|{branch}|{sandbox}");
+        let line = crate::tmux::with_native_existing(|client| {
+            let title = client
+                .get_option(&session_name, "@aoe_title")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let branch = client
+                .get_option(&session_name, "@aoe_branch")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let sandbox = client
+                .get_option(&session_name, "@aoe_sandbox")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            Ok(format!("{session_name}|{title}|{branch}|{sandbox}"))
+        })
+        .ok()??;
         return parse_current_session_info(&line);
     }
 

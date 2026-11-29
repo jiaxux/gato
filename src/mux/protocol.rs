@@ -9,7 +9,7 @@
 //!   from client to daemon, or PTY stdout from daemon to attached clients).
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -81,6 +81,11 @@ pub struct PaneMeta {
     pub modes: VtModes,
     pub cursor: VtCursor,
     pub history_size: usize,
+    /// `true` when the pane was launched through a protected `EphemeralEnvFile`
+    /// wrapper script (so a live `/bin/sh` wrapper is not mistaken for an exited
+    /// agent returned to a shell prompt).
+    #[serde(default)]
+    pub start_command_protected: bool,
 }
 
 /// Parameters for spawning a new managed PTY session in the daemon.
@@ -93,6 +98,16 @@ pub struct SpawnRequest {
     pub cols: u16,
     pub rows: u16,
     pub scrollback_lines: Option<usize>,
+    /// Explicit environment variable names to remove from the spawned child's
+    /// inherited daemon environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset_env: Vec<String>,
+    /// When `true` (e.g. container terminals), strip host desktop/session vars
+    /// (`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`,
+    /// `SSH_AUTH_SOCK`, `XDG_*`) inherited from the daemon unless explicitly
+    /// listed in `env`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_desktop_env: bool,
 }
 
 /// Request sent from a client to `gato __muxd`.
@@ -209,7 +224,9 @@ pub enum DaemonResp {
     OptionValue(Option<String>),
     Snapshot {
         vt_bytes: Vec<u8>,
+        #[serde(default)]
         ansi_rows: String,
+        #[serde(default)]
         total_lines: usize,
         cursor: VtCursor,
         modes: VtModes,
@@ -218,6 +235,12 @@ pub enum DaemonResp {
         history_size: usize,
         dead: bool,
         exit_code: Option<i32>,
+    },
+    /// Authoritative pane geometry update broadcast to preview subscribers when
+    /// a resize is accepted or arbitrated by the daemon.
+    Resized {
+        cols: u16,
+        rows: u16,
     },
     Clipboard {
         name: String,
@@ -309,11 +332,61 @@ pub fn decode_control<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
     serde_json::from_slice(payload).context("deserialize mux control message")
 }
 
-/// Write a single length-prefixed frame synchronously and flush.
+/// Write a single length-prefixed frame synchronously and flush without
+/// allocating an intermediate frame buffer.
 pub fn write_frame_sync<W: Write>(writer: &mut W, tag: u8, payload: &[u8]) -> Result<()> {
-    let frame = encode_frame(tag, payload)?;
-    writer.write_all(&frame).context("write mux frame")?;
+    let body_len = payload
+        .len()
+        .checked_add(1)
+        .context("mux frame length overflow")?;
+    if body_len > MAX_FRAME_LEN {
+        bail!(
+            "mux frame too large: {} bytes (max {})",
+            body_len,
+            MAX_FRAME_LEN
+        );
+    }
+    let len_bytes = (body_len as u32).to_be_bytes();
+    let header = [len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3], tag];
+    write_all_vectored(writer, &header, payload).context("write mux frame")?;
     writer.flush().context("flush mux frame")?;
+    Ok(())
+}
+
+fn write_all_vectored<W: Write>(
+    writer: &mut W,
+    mut head: &[u8],
+    mut body: &[u8],
+) -> std::io::Result<()> {
+    while !head.is_empty() || !body.is_empty() {
+        let written = if head.is_empty() {
+            writer.write(body)
+        } else if body.is_empty() {
+            writer.write(head)
+        } else {
+            let bufs = [IoSlice::new(head), IoSlice::new(body)];
+            writer.write_vectored(&bufs)
+        };
+        match written {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole mux frame",
+                ));
+            }
+            Ok(n) => {
+                if n >= head.len() {
+                    let rem = n - head.len();
+                    head = &[];
+                    body = &body[rem..];
+                } else {
+                    head = &head[n..];
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
@@ -360,12 +433,22 @@ pub fn read_frame_sync<R: Read>(reader: &mut R) -> Result<Option<(u8, Vec<u8>)>>
         );
     }
 
-    let mut body = vec![0u8; body_len];
+    let mut tag_buf = [0u8; 1];
     reader
-        .read_exact(&mut body)
-        .context("read mux frame payload")?;
-    let (tag, payload) = decode_frame(&body)?;
-    Ok(Some((tag, payload.to_vec())))
+        .read_exact(&mut tag_buf)
+        .context("read mux frame tag")?;
+    let tag = tag_buf[0];
+    if tag != FRAME_CONTROL && tag != FRAME_RAW {
+        bail!("unknown mux frame tag: 0x{:02x}", tag);
+    }
+
+    let mut payload = vec![0u8; body_len - 1];
+    if !payload.is_empty() {
+        reader
+            .read_exact(&mut payload)
+            .context("read mux frame payload")?;
+    }
+    Ok(Some((tag, payload)))
 }
 
 /// Read and deserialize the next control frame synchronously.
@@ -421,6 +504,8 @@ mod tests {
                 cols: 120,
                 rows: 40,
                 scrollback_lines: Some(2000),
+                unset_env: vec!["DISPLAY".to_string()],
+                exclude_desktop_env: true,
             }),
             ClientReq::Respawn {
                 name: "aoe_demo_12345678".to_string(),
@@ -534,6 +619,7 @@ mod tests {
                 modes: VtModes::default(),
                 cursor: VtCursor::default(),
                 history_size: 12,
+                start_command_protected: false,
             }]),
             DaemonResp::Captured {
                 text: "hello\n".to_string(),
@@ -569,6 +655,10 @@ mod tests {
                 history_size: 0,
                 dead: false,
                 exit_code: None,
+            },
+            DaemonResp::Resized {
+                cols: 100,
+                rows: 30,
             },
             DaemonResp::Clipboard {
                 name: "a".to_string(),

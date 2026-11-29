@@ -17,7 +17,7 @@
 //!   watchers never shrink an active fullscreen or web session.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -28,23 +28,36 @@ use fs2::FileExt;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio_util::bytes::BytesMut;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio_util::bytes::{Buf, BytesMut};
 
 use super::ghostty_vt::probe_ghostty_vt_library;
-use super::keys::{encode_named_key, wrap_bracketed_paste};
+use super::keys::{encode_tmux_key_or_literal, wrap_bracketed_paste};
 use super::protocol::{
-    decode_control, decode_frame, encode_frame, CaptureFormat, ClientReq, ClientRole, DaemonResp,
-    PaneMeta, SpawnRequest, FRAME_CONTROL, FRAME_RAW, MAX_FRAME_LEN,
+    decode_control, CaptureFormat, ClientReq, ClientRole, DaemonResp, PaneMeta, SpawnRequest,
+    FRAME_CONTROL, FRAME_RAW, MAX_FRAME_LEN,
 };
 use super::vt_backend::{active_vt_backend_name, create_vt_backend, VtBackend, VtEngineMode};
-use super::{lock_path_for, pid_path_for, socket_path, GATO_MUX_SESSION_ENV};
+use super::{
+    configured_scrollback_lines, lock_path_for, pid_path_for, socket_path, GATO_MUX_SESSION_ENV,
+};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
-const DEFAULT_SCROLLBACK_LINES: usize = 2000;
 const SUBSCRIBER_QUEUE_FULLSCREEN: usize = 1024;
 const SUBSCRIBER_QUEUE_PREVIEW: usize = 256;
+const PTY_WRITER_QUEUE_CAP: usize = 256;
+const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Host desktop/session environment variables stripped when a pane requests
+/// `exclude_desktop_env` (e.g. container terminals, #3075).
+const EXCLUDED_DESKTOP_VARS: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+];
 
 /// Size-owner option names shared with `src/tmux/session.rs` so cross-process
 /// ownership leases work identically under both backends.
@@ -68,27 +81,61 @@ fn now_ms() -> i64 {
 
 #[derive(Debug, Clone)]
 enum SubscriberMsg {
-    Raw(Vec<u8>),
+    Raw(Arc<[u8]>),
     Control(DaemonResp),
 }
 
 struct Subscriber {
     id: u64,
     role: ClientRole,
+    want_snapshot: bool,
+    lagged: Arc<AtomicBool>,
     tx: mpsc::Sender<SubscriberMsg>,
+}
+
+/// RAII guard ensuring a freshly spawned child is killed and reaped if setup
+/// fails before ownership transfers to `pty_reader_loop`.
+struct ChildCleanupGuard {
+    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+}
+
+impl ChildCleanupGuard {
+    fn new(child: Box<dyn portable_pty::Child + Send + Sync>) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn take(&mut self) -> Box<dyn portable_pty::Child + Send + Sync> {
+        self.child.take().expect("child already taken")
+    }
+}
+
+impl Drop for ChildCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 struct ManagedPane {
     name: Mutex<String>,
     vt: Mutex<Box<dyn VtBackend>>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    /// Bounded sender to this pane's dedicated blocking PTY writer thread so
+    /// Tokio async tasks and `pty_reader_loop` never block or deadlock on PTY writes.
+    writer_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child_pid: AtomicU32,
     slave_tty: Mutex<Option<String>>,
     initial_command: Mutex<String>,
     last_command: Mutex<String>,
+    start_command_protected: AtomicBool,
+    spawn_env: Mutex<HashMap<String, String>>,
+    spawn_unset_env: Mutex<Vec<String>>,
+    exclude_desktop_env: AtomicBool,
     dead: AtomicBool,
     exit_code: Mutex<Option<i32>>,
+    exited_notify: Notify,
     created_at_ms: i64,
     last_activity_secs: AtomicI64,
     cols: AtomicU16,
@@ -117,14 +164,19 @@ impl ManagedPane {
         Self {
             name: Mutex::new(name),
             vt: Mutex::new(vt),
-            writer: Mutex::new(None),
+            writer_tx: Mutex::new(None),
             master: Mutex::new(None),
             child_pid: AtomicU32::new(0),
             slave_tty: Mutex::new(None),
             initial_command: Mutex::new(String::new()),
             last_command: Mutex::new(String::new()),
+            start_command_protected: AtomicBool::new(false),
+            spawn_env: Mutex::new(HashMap::new()),
+            spawn_unset_env: Mutex::new(Vec::new()),
+            exclude_desktop_env: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             exit_code: Mutex::new(None),
+            exited_notify: Notify::new(),
             created_at_ms: created,
             last_activity_secs: AtomicI64::new(activity),
             cols: AtomicU16::new(cols),
@@ -142,11 +194,14 @@ impl ManagedPane {
         self.name.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_process(
         self: &Arc<Self>,
         working_dir: &str,
         command: Option<&str>,
         env: &HashMap<String, String>,
+        unset_env: &[String],
+        exclude_desktop_env: bool,
         reset_vt: bool,
     ) -> Result<()> {
         let wd = Path::new(working_dir);
@@ -172,7 +227,14 @@ impl ManagedPane {
             })
             .context("openpty failed")?;
 
-        let (mut cmd, initial_cmd) = build_command(working_dir, command, env, &pane_name);
+        let (mut cmd, initial_cmd) = build_command(
+            working_dir,
+            command,
+            env,
+            unset_env,
+            exclude_desktop_env,
+            &pane_name,
+        );
         // Never leak an enclosing outer tmux environment into native mux panes.
         cmd.env_remove("TMUX");
         cmd.env_remove("TMUX_PANE");
@@ -182,23 +244,45 @@ impl ManagedPane {
         #[cfg(not(unix))]
         let slave_tty: Option<String> = None;
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .with_context(|| format!("spawn pane process for '{}'", pane_name))?;
+        let mut child_guard = ChildCleanupGuard::new(
+            pair.slave
+                .spawn_command(cmd)
+                .with_context(|| format!("spawn pane process for '{}'", pane_name))?,
+        );
         // Critical: drop slave immediately in parent so master observes EOF when
         // the child exits, enabling reliable remain-on-exit detection.
         drop(pair.slave);
 
-        let pid = child.process_id().unwrap_or(0);
+        let pid = child_guard
+            .child
+            .as_ref()
+            .and_then(|c| c.process_id())
+            .unwrap_or(0);
         let reader = pair
             .master
             .try_clone_reader()
             .context("clone PTY master reader")?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .context("take PTY master writer")?;
+
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(PTY_WRITER_QUEUE_CAP);
+        let writer_thread_name = format!(
+            "mux-pty-wr-{}",
+            pane_name.chars().take(20).collect::<String>()
+        );
+        std::thread::Builder::new()
+            .name(writer_thread_name)
+            .spawn(move || {
+                while let Some(chunk) = writer_rx.blocking_recv() {
+                    if writer.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            })
+            .context("spawn PTY writer thread")?;
 
         let my_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
 
@@ -207,7 +291,7 @@ impl ManagedPane {
             *self.vt.lock().unwrap_or_else(|p| p.into_inner()) = fresh_vt;
         }
         *self.master.lock().unwrap_or_else(|p| p.into_inner()) = Some(pair.master);
-        *self.writer.lock().unwrap_or_else(|p| p.into_inner()) = Some(writer);
+        *self.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(writer_tx);
         self.child_pid.store(pid, Ordering::Release);
         *self.slave_tty.lock().unwrap_or_else(|p| p.into_inner()) = slave_tty;
         *self
@@ -215,66 +299,189 @@ impl ManagedPane {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = initial_cmd.clone();
         *self.last_command.lock().unwrap_or_else(|p| p.into_inner()) = initial_cmd;
+        self.start_command_protected.store(
+            command.is_some_and(|c| c.contains(crate::tmux::utils::PANE_ENV_FILE_PREFIX)),
+            Ordering::Release,
+        );
+        *self.spawn_env.lock().unwrap_or_else(|p| p.into_inner()) = env.clone();
+        *self
+            .spawn_unset_env
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = unset_env.to_vec();
+        self.exclude_desktop_env
+            .store(exclude_desktop_env, Ordering::Release);
         self.dead.store(false, Ordering::Release);
         *self.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.last_activity_secs.store(now_secs(), Ordering::Release);
 
         let pane = Arc::clone(self);
         let thread_name = format!("mux-pty-{}", pane_name.chars().take(24).collect::<String>());
-        std::thread::Builder::new()
+        let child = child_guard.take();
+        if let Err(err) = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || pty_reader_loop(pane, my_gen, reader, child))
-            .context("spawn PTY reader thread")?;
+        {
+            *self.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *self.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            self.dead.store(true, Ordering::Release);
+            return Err(err).context("spawn PTY reader thread");
+        }
 
         Ok(())
     }
 
-    fn write_pty(&self, bytes: &[u8]) -> Result<()> {
+    async fn write_pty_async(&self, bytes: Vec<u8>) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
         if self.dead.load(Ordering::Acquire) {
             bail!("pane '{}' is dead", self.current_name());
         }
-        let mut guard = self.writer.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(writer) = guard.as_mut() else {
+        let tx = self
+            .writer_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(tx) = tx else {
             bail!("pane '{}' has no active PTY writer", self.current_name());
         };
-        writer.write_all(bytes).with_context(|| {
-            format!(
-                "write {} bytes to pane '{}'",
-                bytes.len(),
+        let len = bytes.len();
+        match tokio::time::timeout(PTY_WRITE_TIMEOUT, tx.send(bytes)).await {
+            Ok(Ok(())) => {
+                self.last_activity_secs.store(now_secs(), Ordering::Release);
+                Ok(())
+            }
+            Ok(Err(_)) => bail!(
+                "write {} bytes to pane '{}': PTY writer closed",
+                len,
                 self.current_name()
-            )
-        })?;
-        let _ = writer.flush();
-        self.last_activity_secs.store(now_secs(), Ordering::Release);
-        Ok(())
+            ),
+            Err(_) => bail!(
+                "write {} bytes to pane '{}': timed out waiting for PTY input queue",
+                len,
+                self.current_name()
+            ),
+        }
     }
 
-    fn broadcast(&self, msg: SubscriberMsg) {
-        let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
-        subs.retain(|sub| match sub.tx.try_send(msg.clone()) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Keep subscriber registered; drop overflow frame for stalled consumer
-                // so the PTY reader thread never blocks.
-                true
+    /// Non-blocking write path used by `pty_reader_loop` for VT query replies
+    /// (DSR/DA/OSC 10/11) so the reader can never deadlock against a stalled paste.
+    fn try_write_pty(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() || self.dead.load(Ordering::Acquire) {
+            return;
+        }
+        let tx = self
+            .writer_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(tx) = tx {
+            if tx.try_send(bytes).is_ok() {
+                self.last_activity_secs.store(now_secs(), Ordering::Release);
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn broadcast_raw(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        if subs.is_empty() {
+            return;
+        }
+        let shared: Arc<[u8]> = Arc::from(chunk);
+        subs.retain(|sub| {
+            // If a snapshot-capable preview subscriber is already flagged lagged,
+            // skip enqueuing torn raw fragments until its resync Snapshot runs.
+            if sub.want_snapshot && sub.lagged.load(Ordering::Relaxed) {
+                return !sub.tx.is_closed();
+            }
+            match sub.tx.try_send(SubscriberMsg::Raw(Arc::clone(&shared))) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    if sub.role == ClientRole::Preview && sub.want_snapshot {
+                        // Mark lagged so the attach loop sends a fresh Snapshot
+                        // instead of feeding corrupted mid-ANSI fragments.
+                        sub.lagged.store(true, Ordering::Release);
+                        true
+                    } else {
+                        // Drop hopelessly stalled fullscreen/web/raw subscribers so
+                        // they reconnect cleanly instead of seeing corrupted VT state.
+                        false
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
         });
     }
 
-    fn add_subscriber(&self, id: u64, role: ClientRole) -> mpsc::Receiver<SubscriberMsg> {
+    fn broadcast_control(&self, resp: DaemonResp) {
+        let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        if subs.is_empty() {
+            return;
+        }
+        subs.retain(
+            |sub| match sub.tx.try_send(SubscriberMsg::Control(resp.clone())) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    if sub.role == ClientRole::Preview && sub.want_snapshot {
+                        sub.lagged.store(true, Ordering::Release);
+                    }
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            },
+        );
+    }
+
+    fn has_preview_snapshot_subscribers(&self) -> bool {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|s| s.role == ClientRole::Preview && s.want_snapshot)
+    }
+
+    fn broadcast_preview_snapshot(&self, snap: DaemonResp) {
+        let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        subs.retain(|sub| {
+            if sub.role != ClientRole::Preview || !sub.want_snapshot {
+                return !sub.tx.is_closed();
+            }
+            match sub.tx.try_send(SubscriberMsg::Control(snap.clone())) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    sub.lagged.store(true, Ordering::Release);
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
+        });
+    }
+
+    fn add_subscriber(
+        &self,
+        id: u64,
+        role: ClientRole,
+        want_snapshot: bool,
+    ) -> (mpsc::Receiver<SubscriberMsg>, Arc<AtomicBool>) {
         let cap = if role == ClientRole::Fullscreen {
             SUBSCRIBER_QUEUE_FULLSCREEN
         } else {
             SUBSCRIBER_QUEUE_PREVIEW
         };
         let (tx, rx) = mpsc::channel(cap);
+        let lagged = Arc::new(AtomicBool::new(false));
         let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
-        subs.push(Subscriber { id, role, tx });
-        rx
+        subs.push(Subscriber {
+            id,
+            role,
+            want_snapshot,
+            lagged: Arc::clone(&lagged),
+            tx,
+        });
+        (rx, lagged)
     }
 
     fn remove_subscriber(&self, id: u64) {
@@ -298,22 +505,24 @@ impl ManagedPane {
 
     /// Resize the PTY and VT grid if `role` wins resize arbitration
     /// (`Fullscreen > Web > Preview`) and respects any active `@aoe_size_owner`.
+    ///
+    /// Returns `Ok(true)` when the pane geometry actually changed.
     fn resize_arbitrated(
         &self,
         cols: u16,
         rows: u16,
         role: ClientRole,
         owner: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if cols == 0 || rows == 0 {
-            return Ok(());
+            return Ok(false);
         }
 
         // Priority arbitration: never allow a lower-priority client (e.g. Preview)
         // to shrink or stomp a higher-priority active client (Fullscreen or Web).
         if let Some(highest) = self.max_subscriber_role() {
             if role < highest {
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -321,7 +530,7 @@ impl ManagedPane {
         if role != ClientRole::Fullscreen {
             if let Some(active_owner) = self.active_size_owner() {
                 if owner != Some(active_owner.as_str()) {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -329,7 +538,7 @@ impl ManagedPane {
         let prev_cols = self.cols.load(Ordering::Acquire);
         let prev_rows = self.rows.load(Ordering::Acquire);
         if prev_cols == cols && prev_rows == rows {
-            return Ok(());
+            return Ok(false);
         }
 
         if let Some(master) = self
@@ -351,7 +560,15 @@ impl ManagedPane {
         }
         self.cols.store(cols, Ordering::Release);
         self.rows.store(rows, Ordering::Release);
-        Ok(())
+
+        // Push the authoritative post-reflow snapshot to preview subscribers so
+        // their local VT grids never drift out of sync with the daemon geometry.
+        if self.has_preview_snapshot_subscribers() {
+            let snap = self.snapshot();
+            self.broadcast_preview_snapshot(snap);
+        }
+
+        Ok(true)
     }
 
     fn active_size_owner(&self) -> Option<String> {
@@ -420,7 +637,7 @@ impl ManagedPane {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let (title, cursor, modes, history_size, cols, rows) = {
-            let vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+            let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
             let (c, r) = vt.size();
             (vt.title(), vt.cursor(), vt.modes(), vt.history_size(), c, r)
         };
@@ -441,25 +658,29 @@ impl ManagedPane {
             modes,
             cursor,
             history_size,
+            start_command_protected: self.start_command_protected.load(Ordering::Acquire),
         }
     }
 
     fn snapshot(&self) -> DaemonResp {
         let dead = self.dead.load(Ordering::Acquire);
         let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
-        let vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+        let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
         let (cols, rows) = vt.size();
         let vt_bytes = vt.rehydrate_vt();
-        let (ansi_rows, total_lines) = vt.render_ansi_rows(None);
+        let history_size = vt.history_size();
+        let total_lines = history_size + usize::from(rows);
+        // Leave `ansi_rows` empty: all attach/preview clients rehydrate from
+        // `vt_bytes`, avoiding wasted full-scrollback ANSI rendering under lock.
         DaemonResp::Snapshot {
             vt_bytes,
-            ansi_rows,
+            ansi_rows: String::new(),
             total_lines,
             cursor: vt.cursor(),
             modes: vt.modes(),
             cols,
             rows,
-            history_size: vt.history_size(),
+            history_size,
             dead,
             exit_code,
         }
@@ -473,7 +694,7 @@ impl ManagedPane {
     ) -> DaemonResp {
         let dead = self.dead.load(Ordering::Acquire);
         let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
-        let vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+        let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
         let (cols, rows) = vt.size();
         let effective_lines = if include_scrollback {
             lines
@@ -514,13 +735,14 @@ impl ManagedPane {
     fn kill_live_child_blocking(&self) {
         if self.dead.load(Ordering::Acquire) {
             // Pane already exited: never signal a potentially recycled PID.
-            *self.writer.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *self.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
             *self.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
             return;
         }
         let pid = self.child_pid.load(Ordering::Acquire);
-        // Close writer first so cooperative processes receive EOF/SIGHUP.
-        *self.writer.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // Drop writer sender first so the writer thread drops the master write fd
+        // and cooperative processes receive EOF/SIGHUP.
+        *self.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if pid > 1 {
             crate::process::kill_process_tree_with_parent(pid, std::process::id());
         }
@@ -532,6 +754,8 @@ fn build_command(
     working_dir: &str,
     command: Option<&str>,
     env: &HashMap<String, String>,
+    unset_env: &[String],
+    exclude_desktop_env: bool,
     pane_name: &str,
 ) -> (CommandBuilder, String) {
     let (mut cmd, initial_cmd) = match command.map(str::trim).filter(|c| !c.is_empty()) {
@@ -562,6 +786,35 @@ fn build_command(
             (b, label)
         }
     };
+
+    // Strip daemon-internal AOE_*/AGENT_OF_EMPIRES_* vars unless explicitly
+    // provided in `env`, and strip host desktop vars for isolated panes
+    // (e.g. container terminals, #3075).
+    for (k, _) in std::env::vars_os() {
+        let Ok(key) = k.into_string() else {
+            continue;
+        };
+        if env.contains_key(&key) {
+            continue;
+        }
+        if key.starts_with("AOE_") || key.starts_with("AGENT_OF_EMPIRES_") {
+            cmd.env_remove(&key);
+        } else if exclude_desktop_env
+            && (key.starts_with("XDG_") || EXCLUDED_DESKTOP_VARS.contains(&key.as_str()))
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    if exclude_desktop_env {
+        for key in EXCLUDED_DESKTOP_VARS {
+            if !env.contains_key(*key) {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    for key in unset_env {
+        cmd.env_remove(key);
+    }
 
     cmd.cwd(working_dir);
     cmd.env("TERM", "xterm-256color");
@@ -596,16 +849,16 @@ fn pty_reader_loop(
                 };
 
                 for reply in effects.write_pty {
-                    let _ = pane.write_pty(&reply);
+                    pane.try_write_pty(reply);
                 }
 
-                pane.broadcast(SubscriberMsg::Raw(chunk.to_vec()));
+                pane.broadcast_raw(chunk);
 
                 if let Some(clip) = effects.clipboard {
-                    pane.broadcast(SubscriberMsg::Control(DaemonResp::Clipboard {
+                    pane.broadcast_control(DaemonResp::Clipboard {
                         name: pane.current_name(),
                         text: clip,
-                    }));
+                    });
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -621,12 +874,14 @@ fn pty_reader_loop(
     if pane.generation.load(Ordering::Acquire) == my_gen {
         *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit_code;
         pane.dead.store(true, Ordering::Release);
-        *pane.writer.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *pane.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *pane.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        pane.broadcast(SubscriberMsg::Control(DaemonResp::Exited {
+        pane.broadcast_control(DaemonResp::Exited {
             name: pane.current_name(),
             exit_code,
-        }));
+        });
+        // Guarantee exit delivery even if a subscriber's bounded queue was full.
+        pane.exited_notify.notify_waiters();
     }
 }
 
@@ -884,21 +1139,66 @@ pub async fn run_daemon_async(socket_override: Option<PathBuf>) -> Result<()> {
         "gato __muxd listening"
     );
 
-    serve_listener(listener, vt_mode).await
+    serve_listener_inner(listener, vt_mode, true).await
 }
 
 /// Core accept loop over a bound [`UnixListener`]. Exposed for in-process tests.
+#[allow(dead_code)]
 pub(crate) async fn serve_listener(listener: UnixListener, vt_mode: VtEngineMode) -> Result<()> {
+    serve_listener_inner(listener, vt_mode, false).await
+}
+
+async fn serve_listener_inner(
+    listener: UnixListener,
+    vt_mode: VtEngineMode,
+    handle_signals: bool,
+) -> Result<()> {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let state = Arc::new(DaemonState::new(vt_mode, shutdown_tx));
-    serve_listener_with_state(listener, state, shutdown_rx).await
+    serve_listener_with_state(listener, state, shutdown_rx, handle_signals).await
+}
+
+async fn wait_termination_signal(enabled: bool) {
+    if !enabled {
+        std::future::pending::<()>().await;
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(t), Some(i)) => {
+                tokio::select! {
+                    _ = t.recv() => {}
+                    _ = i.recv() => {}
+                }
+            }
+            (Some(t), None) => {
+                let _ = t.recv().await;
+            }
+            (None, Some(i)) => {
+                let _ = i.recv().await;
+            }
+            (None, None) => std::future::pending::<()>().await,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn serve_listener_with_state(
     listener: UnixListener,
     state: Arc<DaemonState>,
     mut shutdown_rx: oneshot::Receiver<()>,
+    handle_signals: bool,
 ) -> Result<()> {
+    let term_fut = wait_termination_signal(handle_signals);
+    tokio::pin!(term_fut);
+
     loop {
         tokio::select! {
             accept_res = listener.accept() => {
@@ -919,6 +1219,10 @@ async fn serve_listener_with_state(
             }
             _ = &mut shutdown_rx => {
                 tracing::info!(target: "mux.daemon", "shutdown requested; terminating managed panes");
+                break;
+            }
+            _ = &mut term_fut => {
+                tracing::info!(target: "mux.daemon", "termination signal received; terminating managed panes");
                 break;
             }
         }
@@ -957,10 +1261,16 @@ impl AsyncFrameReader {
                     bail!("mux frame length {} exceeds maximum {}", len, MAX_FRAME_LEN);
                 }
                 if self.buf.len() >= 4 + len {
-                    let _ = self.buf.split_to(4);
-                    let body = self.buf.split_to(len);
-                    let (tag, payload) = decode_frame(&body)?;
-                    return Ok(Some((tag, payload.to_vec())));
+                    let tag = self.buf[4];
+                    if tag != FRAME_CONTROL && tag != FRAME_RAW {
+                        bail!("unknown mux frame tag: 0x{:02x}", tag);
+                    }
+                    let payload = self.buf[5..4 + len].to_vec();
+                    self.buf.advance(4 + len);
+                    if self.buf.is_empty() && self.buf.capacity() > 64 * 1024 {
+                        self.buf = BytesMut::with_capacity(8192);
+                    }
+                    return Ok(Some((tag, payload)));
                 }
             }
             let n = reader
@@ -980,17 +1290,61 @@ impl AsyncFrameReader {
     }
 }
 
+async fn write_frame_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    tag: u8,
+    payload: &[u8],
+) -> Result<()> {
+    let body_len = payload
+        .len()
+        .checked_add(1)
+        .context("mux frame length overflow")?;
+    if body_len > MAX_FRAME_LEN {
+        bail!(
+            "mux frame too large: {} bytes (max {})",
+            body_len,
+            MAX_FRAME_LEN
+        );
+    }
+    let len_bytes = (body_len as u32).to_be_bytes();
+    let header = [len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3], tag];
+    let mut head: &[u8] = &header;
+    let mut body: &[u8] = payload;
+    while !head.is_empty() || !body.is_empty() {
+        let written = if head.is_empty() {
+            writer.write(body).await
+        } else if body.is_empty() {
+            writer.write(head).await
+        } else {
+            let bufs = [IoSlice::new(head), IoSlice::new(body)];
+            writer.write_vectored(&bufs).await
+        }
+        .context("write mux frame")?;
+        if written == 0 {
+            bail!("unexpected write zero on mux socket");
+        }
+        if written >= head.len() {
+            let rem = written - head.len();
+            head = &[];
+            body = &body[rem..];
+        } else {
+            head = &head[written..];
+        }
+    }
+    writer.flush().await.context("flush mux frame")
+}
+
 async fn send_control<W: AsyncWrite + Unpin>(writer: &mut W, resp: &DaemonResp) -> Result<()> {
     let json = serde_json::to_vec(resp).context("serialize mux control response")?;
-    let wire = encode_frame(FRAME_CONTROL, &json)?;
-    writer.write_all(&wire).await.context("send control")?;
-    writer.flush().await.context("flush control")
+    write_frame_async(writer, FRAME_CONTROL, &json)
+        .await
+        .context("send control")
 }
 
 async fn send_raw<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> Result<()> {
-    let wire = encode_frame(FRAME_RAW, data)?;
-    writer.write_all(&wire).await.context("send raw")?;
-    writer.flush().await.context("flush raw")
+    write_frame_async(writer, FRAME_RAW, data)
+        .await
+        .context("send raw")
 }
 
 async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
@@ -1098,35 +1452,81 @@ async fn handle_attached_session<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
     // Subscribe BEFORE snapshotting so no concurrent output bytes are missed.
     let sub_id = state.next_sub_id.fetch_add(1, Ordering::Relaxed);
-    let mut sub_rx = pane.add_subscriber(sub_id, role);
+    let (mut sub_rx, lagged) = pane.add_subscriber(sub_id, role, want_snapshot);
     let _guard = SubGuard {
         pane: Arc::clone(&pane),
         sub_id,
     };
 
     if cols > 0 && rows > 0 {
-        let _ = pane.resize_arbitrated(cols, rows, role, None);
+        let p = Arc::clone(&pane);
+        let _ =
+            tokio::task::spawn_blocking(move || p.resize_arbitrated(cols, rows, role, None)).await;
     }
 
+    let mut sent_exit_gen: u64 = if pane.dead.load(Ordering::Acquire) {
+        pane.generation.load(Ordering::Acquire)
+    } else {
+        0
+    };
+
     if want_snapshot {
-        let snap = pane.snapshot();
+        let p = Arc::clone(&pane);
+        let snap = tokio::task::spawn_blocking(move || p.snapshot())
+            .await
+            .context("snapshot task panicked")?;
         send_control(writer, &snap).await?;
     } else {
         send_control(writer, &DaemonResp::Ok).await?;
     }
 
     loop {
+        // If a preview subscriber lagged behind an output burst, discard torn
+        // queued raw fragments and send a clean authoritative Snapshot resync.
+        if want_snapshot && lagged.swap(false, Ordering::AcqRel) {
+            while sub_rx.try_recv().is_ok() {}
+            let p = Arc::clone(&pane);
+            let snap = tokio::task::spawn_blocking(move || p.snapshot())
+                .await
+                .context("resync snapshot task panicked")?;
+            send_control(writer, &snap).await?;
+        }
+
+        let exit_notified = pane.exited_notify.notified();
         tokio::select! {
-            biased;
             maybe_out = sub_rx.recv() => {
                 match maybe_out {
                     Some(SubscriberMsg::Raw(bytes)) => {
                         send_raw(writer, &bytes).await?;
                     }
                     Some(SubscriberMsg::Control(resp)) => {
+                        if matches!(resp, DaemonResp::Exited { .. }) {
+                            let cur_gen = pane.generation.load(Ordering::Acquire);
+                            if sent_exit_gen == cur_gen {
+                                continue;
+                            }
+                            sent_exit_gen = cur_gen;
+                        }
                         send_control(writer, &resp).await?;
                     }
                     None => break,
+                }
+            }
+            _ = exit_notified => {
+                if pane.dead.load(Ordering::Acquire) {
+                    let cur_gen = pane.generation.load(Ordering::Acquire);
+                    if sent_exit_gen != cur_gen {
+                        sent_exit_gen = cur_gen;
+                        let exit_code = *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+                        send_control(
+                            writer,
+                            &DaemonResp::Exited {
+                                name: pane.current_name(),
+                                exit_code,
+                            },
+                        )
+                        .await?;
+                    }
                 }
             }
             maybe_in = frame_reader.next_frame(reader) => {
@@ -1135,7 +1535,7 @@ async fn handle_attached_session<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 };
                 match tag {
                     FRAME_RAW => {
-                        let _ = pane.write_pty(&payload);
+                        let _ = pane.write_pty_async(payload).await;
                     }
                     FRAME_CONTROL => {
                         let req: ClientReq = match decode_control(&payload) {
@@ -1163,12 +1563,11 @@ async fn handle_attached_session<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                                 owner,
                                 ..
                             } => {
-                                let _ = pane.resize_arbitrated(
-                                    cols,
-                                    rows,
-                                    req_role,
-                                    owner.as_deref(),
-                                );
+                                let p = Arc::clone(&pane);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    p.resize_arbitrated(cols, rows, req_role, owner.as_deref())
+                                })
+                                .await;
                                 send_control(writer, &DaemonResp::Ok).await?;
                             }
                             other => {
@@ -1203,7 +1602,7 @@ async fn dispatch_rpc(state: &Arc<DaemonState>, req: ClientReq) -> DaemonResp {
             }
         }
         ClientReq::Shutdown => DaemonResp::Ok,
-        ClientReq::Spawn(spawn_req) => handle_spawn(state, spawn_req),
+        ClientReq::Spawn(spawn_req) => handle_spawn(state, spawn_req).await,
         ClientReq::Respawn {
             name,
             working_dir,
@@ -1236,8 +1635,16 @@ async fn dispatch_rpc(state: &Arc<DaemonState>, req: ClientReq) -> DaemonResp {
                     }
                 }
             };
-            let metas = panes.iter().map(|p| p.metadata()).collect();
-            DaemonResp::MetadataBatch(metas)
+            match tokio::task::spawn_blocking(move || {
+                panes.iter().map(|p| p.metadata()).collect::<Vec<_>>()
+            })
+            .await
+            {
+                Ok(metas) => DaemonResp::MetadataBatch(metas),
+                Err(e) => DaemonResp::Err {
+                    message: format!("metadata task failed: {e}"),
+                },
+            }
         }
         ClientReq::Capture {
             name,
@@ -1245,13 +1652,24 @@ async fn dispatch_rpc(state: &Arc<DaemonState>, req: ClientReq) -> DaemonResp {
             format,
             include_scrollback,
         } => match state.get_pane(&name) {
-            Some(pane) => pane.capture(lines, format, include_scrollback),
+            Some(pane) => {
+                match tokio::task::spawn_blocking(move || {
+                    pane.capture(lines, format, include_scrollback)
+                })
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) => DaemonResp::Err {
+                        message: format!("capture task failed: {e}"),
+                    },
+                }
+            }
             None => DaemonResp::Err {
                 message: format!("session not found: {name}"),
             },
         },
         ClientReq::SendBytes { name, data } => match state.get_pane(&name) {
-            Some(pane) => match pane.write_pty(&data) {
+            Some(pane) => match pane.write_pty_async(data).await {
                 Ok(()) => DaemonResp::Ok,
                 Err(e) => DaemonResp::Err {
                     message: e.to_string(),
@@ -1279,12 +1697,21 @@ async fn dispatch_rpc(state: &Arc<DaemonState>, req: ClientReq) -> DaemonResp {
             role,
             owner,
         } => match state.get_pane(&name) {
-            Some(pane) => match pane.resize_arbitrated(cols, rows, role, owner.as_deref()) {
-                Ok(()) => DaemonResp::Ok,
-                Err(e) => DaemonResp::Err {
-                    message: e.to_string(),
-                },
-            },
+            Some(pane) => {
+                match tokio::task::spawn_blocking(move || {
+                    pane.resize_arbitrated(cols, rows, role, owner.as_deref())
+                })
+                .await
+                {
+                    Ok(Ok(_)) => DaemonResp::Ok,
+                    Ok(Err(e)) => DaemonResp::Err {
+                        message: e.to_string(),
+                    },
+                    Err(e) => DaemonResp::Err {
+                        message: format!("resize task failed: {e}"),
+                    },
+                }
+            }
             None => DaemonResp::Err {
                 message: format!("session not found: {name}"),
             },
@@ -1355,7 +1782,7 @@ async fn dispatch_rpc(state: &Arc<DaemonState>, req: ClientReq) -> DaemonResp {
     }
 }
 
-fn handle_spawn(state: &Arc<DaemonState>, req: SpawnRequest) -> DaemonResp {
+async fn handle_spawn(state: &Arc<DaemonState>, req: SpawnRequest) -> DaemonResp {
     let name = req.name.trim().to_string();
     if name.is_empty() {
         return DaemonResp::Err {
@@ -1372,7 +1799,9 @@ fn handle_spawn(state: &Arc<DaemonState>, req: SpawnRequest) -> DaemonResp {
         }
     }
 
-    let scrollback = req.scrollback_lines.unwrap_or(DEFAULT_SCROLLBACK_LINES);
+    let scrollback = req
+        .scrollback_lines
+        .unwrap_or_else(configured_scrollback_lines);
     let pane = Arc::new(ManagedPane::new_shell_state(
         name.clone(),
         req.cols,
@@ -1381,10 +1810,31 @@ fn handle_spawn(state: &Arc<DaemonState>, req: SpawnRequest) -> DaemonResp {
         state.vt_mode,
     ));
 
-    if let Err(e) = pane.spawn_process(&req.working_dir, req.command.as_deref(), &req.env, false) {
-        return DaemonResp::Err {
-            message: e.to_string(),
-        };
+    let p = Arc::clone(&pane);
+    let spawn_res = tokio::task::spawn_blocking(move || {
+        p.spawn_process(
+            &req.working_dir,
+            req.command.as_deref(),
+            &req.env,
+            &req.unset_env,
+            req.exclude_desktop_env,
+            false,
+        )
+    })
+    .await;
+
+    match spawn_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return DaemonResp::Err {
+                message: e.to_string(),
+            };
+        }
+        Err(e) => {
+            return DaemonResp::Err {
+                message: format!("spawn task failed: {e}"),
+            };
+        }
     }
 
     let mut map = state.panes.write().unwrap_or_else(|p| p.into_inner());
@@ -1417,10 +1867,50 @@ async fn handle_respawn(
         let _ = tokio::task::spawn_blocking(move || p.kill_live_child_blocking()).await;
     }
 
-    match pane.spawn_process(working_dir, command, env, true) {
-        Ok(()) => DaemonResp::Ok,
-        Err(e) => DaemonResp::Err {
+    // Preserve the pane's original launch environment (with any explicit respawn
+    // overrides layered on top) so `respawn_dead_pane` matches tmux semantics.
+    let mut merged_env = pane
+        .spawn_env
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    for (k, v) in env {
+        merged_env.insert(k.clone(), v.clone());
+    }
+    let unset_env = pane
+        .spawn_unset_env
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let exclude_desktop_env = pane.exclude_desktop_env.load(Ordering::Acquire);
+
+    let p = Arc::clone(&pane);
+    let wd = working_dir.to_string();
+    let cmd_owned = command.map(str::to_string);
+    let res = tokio::task::spawn_blocking(move || {
+        p.spawn_process(
+            &wd,
+            cmd_owned.as_deref(),
+            &merged_env,
+            &unset_env,
+            exclude_desktop_env,
+            true,
+        )?;
+        if p.has_preview_snapshot_subscribers() {
+            let snap = p.snapshot();
+            p.broadcast_preview_snapshot(snap);
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => DaemonResp::Ok,
+        Ok(Err(e)) => DaemonResp::Err {
             message: e.to_string(),
+        },
+        Err(e) => DaemonResp::Err {
+            message: format!("respawn task failed: {e}"),
         },
     }
 }
@@ -1516,7 +2006,7 @@ async fn handle_paste(
         normalized.into_bytes()
     };
 
-    if let Err(e) = pane.write_pty(&payload) {
+    if let Err(e) = pane.write_pty_async(payload).await {
         return DaemonResp::Err {
             message: e.to_string(),
         };
@@ -1526,7 +2016,7 @@ async fn handle_paste(
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        if let Err(e) = pane.write_pty(b"\r") {
+        if let Err(e) = pane.write_pty_async(b"\r".to_vec()).await {
             return DaemonResp::Err {
                 message: e.to_string(),
             };
@@ -1556,15 +2046,11 @@ async fn handle_send_keys(
 
     let mut payload = Vec::new();
     for tok in tokens {
-        if literal {
-            payload.extend_from_slice(tok.as_bytes());
-        } else {
-            payload.extend_from_slice(&encode_named_key(tok, app_cursor));
-        }
+        payload.extend_from_slice(&encode_tmux_key_or_literal(tok, literal, app_cursor));
     }
 
     if !payload.is_empty() {
-        if let Err(e) = pane.write_pty(&payload) {
+        if let Err(e) = pane.write_pty_async(payload).await {
             return DaemonResp::Err {
                 message: e.to_string(),
             };
@@ -1575,7 +2061,7 @@ async fn handle_send_keys(
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        if let Err(e) = pane.write_pty(b"\r") {
+        if let Err(e) = pane.write_pty_async(b"\r".to_vec()).await {
             return DaemonResp::Err {
                 message: e.to_string(),
             };
@@ -1615,7 +2101,7 @@ mod tests {
             let state = Arc::new(DaemonState::new(VtEngineMode::Vt100, shutdown_tx));
             let state_bg = Arc::clone(&state);
             let handle = tokio::spawn(async move {
-                serve_listener_with_state(listener, state_bg, shutdown_rx).await
+                serve_listener_with_state(listener, state_bg, shutdown_rx, false).await
             });
             Self {
                 sock_path,
@@ -1715,6 +2201,8 @@ mod tests {
                 cols: 100,
                 rows: 30,
                 scrollback_lines: Some(500),
+                unset_env: Vec::new(),
+                exclude_desktop_env: false,
             })),
             DaemonResp::Ok
         );
@@ -1828,6 +2316,8 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 scrollback_lines: Some(200),
+                unset_env: Vec::new(),
+                exclude_desktop_env: false,
             })),
             DaemonResp::Ok
         );
@@ -1909,6 +2399,8 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 scrollback_lines: Some(200),
+                unset_env: Vec::new(),
+                exclude_desktop_env: false,
             })),
             DaemonResp::Ok
         );
@@ -2012,6 +2504,254 @@ mod tests {
             }
         }
         assert!(detached, "expected Detach Ok ack");
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_send_keys_non_literal_delivers_named_and_literal_tokens() {
+        let daemon = TestDaemon::start().await;
+
+        assert_eq!(
+            daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                name: "aoe_test_keys_44444444".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some("cat".to_string()),
+                env: HashMap::new(),
+                unset_env: Vec::new(),
+                exclude_desktop_env: false,
+                cols: 80,
+                rows: 24,
+                scrollback_lines: Some(200),
+            })),
+            DaemonResp::Ok
+        );
+
+        // Regression test: non-literal SendKeys must deliver single-char/literal
+        // tokens like "y" and "1" alongside named tokens like "Enter" rather than
+        // dropping unknown tokens.
+        assert_eq!(
+            daemon.rpc(&ClientReq::SendKeys {
+                name: "aoe_test_keys_44444444".to_string(),
+                tokens: vec!["y".to_string(), "1".to_string(), "Enter".to_string()],
+                literal: false,
+                enter_delay_ms: None,
+            }),
+            DaemonResp::Ok
+        );
+
+        let saw_keys = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Capture {
+                name: "aoe_test_keys_44444444".to_string(),
+                lines: Some(20),
+                format: CaptureFormat::Plain,
+                include_scrollback: true,
+            }) {
+                DaemonResp::Captured { text, .. } => text.contains("y1"),
+                _ => false,
+            }
+        });
+        assert!(saw_keys, "expected 'y1' delivered by non-literal SendKeys");
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_spawn_env_unset_exclude_desktop_and_protected_flag() {
+        let daemon = TestDaemon::start().await;
+
+        let mut env = HashMap::new();
+        env.insert("KEEP_ME".to_string(), "yes".to_string());
+        assert_eq!(
+            daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                name: "aoe_test_env_55555555".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some(
+                    "printf 'KEEP=%s UNSET=%s DISP=%s\\n' \"$KEEP_ME\" \"${DROP_ME:-<unset>}\" \"${DISPLAY:-<unset>}\"; sleep 30"
+                        .to_string(),
+                ),
+                env,
+                unset_env: vec!["DROP_ME".to_string()],
+                exclude_desktop_env: true,
+                cols: 120,
+                rows: 24,
+                scrollback_lines: Some(200),
+            })),
+            DaemonResp::Ok
+        );
+
+        let env_ok = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Capture {
+                name: "aoe_test_env_55555555".to_string(),
+                lines: Some(20),
+                format: CaptureFormat::Plain,
+                include_scrollback: true,
+            }) {
+                DaemonResp::Captured { text, .. } => {
+                    text.contains("KEEP=yes UNSET=<unset> DISP=<unset>")
+                }
+                _ => false,
+            }
+        });
+        assert!(
+            env_ok,
+            "expected KEEP=yes, DROP_ME unset, and DISPLAY excluded"
+        );
+
+        // Verify `start_command_protected` is false for normal commands and true
+        // for commands launched via the protected ephemeral env-file wrapper.
+        assert_eq!(
+            daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                name: "aoe_test_prot_66666666".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some(format!(
+                    "# {}; sleep 30",
+                    crate::tmux::utils::PANE_ENV_FILE_PREFIX
+                )),
+                env: HashMap::new(),
+                unset_env: Vec::new(),
+                exclude_desktop_env: false,
+                cols: 80,
+                rows: 24,
+                scrollback_lines: Some(200),
+            })),
+            DaemonResp::Ok
+        );
+
+        match daemon.rpc(&ClientReq::Metadata {
+            names: Some(vec![
+                "aoe_test_env_55555555".to_string(),
+                "aoe_test_prot_66666666".to_string(),
+            ]),
+        }) {
+            DaemonResp::MetadataBatch(metas) => {
+                let normal = metas
+                    .iter()
+                    .find(|m| m.name == "aoe_test_env_55555555")
+                    .expect("normal meta");
+                let protected = metas
+                    .iter()
+                    .find(|m| m.name == "aoe_test_prot_66666666")
+                    .expect("protected meta");
+                assert!(!normal.start_command_protected);
+                assert!(protected.start_command_protected);
+            }
+            other => panic!("expected MetadataBatch, got {other:?}"),
+        }
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_preview_subscriber_gets_snapshot_on_resize_and_respawn() {
+        let daemon = TestDaemon::start().await;
+
+        assert_eq!(
+            daemon.rpc(&ClientReq::Spawn(SpawnRequest {
+                name: "aoe_test_prev_77777777".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some("printf 'GEN1\\n'; exit 3".to_string()),
+                env: HashMap::new(),
+                unset_env: Vec::new(),
+                exclude_desktop_env: false,
+                cols: 80,
+                rows: 24,
+                scrollback_lines: Some(200),
+            })),
+            DaemonResp::Ok
+        );
+
+        let mut prev_stream = daemon.connect();
+        prev_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write_control_sync(
+            &mut prev_stream,
+            &ClientReq::Attach {
+                name: "aoe_test_prev_77777777".to_string(),
+                role: ClientRole::Preview,
+                cols: 0,
+                rows: 0,
+                want_snapshot: true,
+            },
+        )
+        .unwrap();
+
+        // Initial snapshot must preserve pane geometry (80x24) and skip unused ansi_rows.
+        match read_control_sync::<_, DaemonResp>(&mut prev_stream).unwrap() {
+            DaemonResp::Snapshot {
+                cols,
+                rows,
+                ansi_rows,
+                ..
+            } => {
+                assert_eq!((cols, rows), (80, 24));
+                assert!(ansi_rows.is_empty(), "snapshot should skip eager ansi_rows");
+            }
+            other => panic!("expected initial Snapshot, got {other:?}"),
+        }
+
+        // Wait until pane exits (either via Exited control frame or metadata).
+        let is_dead = poll_until(Duration::from_secs(3), || {
+            match daemon.rpc(&ClientReq::Metadata {
+                names: Some(vec!["aoe_test_prev_77777777".to_string()]),
+            }) {
+                DaemonResp::MetadataBatch(m) => m.first().is_some_and(|x| x.dead),
+                _ => false,
+            }
+        });
+        assert!(is_dead, "pane should exit with code 3");
+
+        // Trigger a resize and respawn; preview subscriber must receive fresh
+        // Snapshot frames reflecting the new size and revived state.
+        assert_eq!(
+            daemon.rpc(&ClientReq::Resize {
+                name: "aoe_test_prev_77777777".to_string(),
+                cols: 110,
+                rows: 32,
+                role: ClientRole::Preview,
+                owner: None,
+            }),
+            DaemonResp::Ok
+        );
+        assert_eq!(
+            daemon.rpc(&ClientReq::Respawn {
+                name: "aoe_test_prev_77777777".to_string(),
+                working_dir: "/tmp".to_string(),
+                command: Some("printf 'GEN2\\n'; sleep 30".to_string()),
+                env: HashMap::new(),
+            }),
+            DaemonResp::Ok
+        );
+
+        let mut saw_resized_snap = false;
+        let mut saw_respawned_snap = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && (!saw_resized_snap || !saw_respawned_snap) {
+            if let Some((tag, payload)) = read_frame_sync(&mut prev_stream).unwrap() {
+                if tag == FRAME_CONTROL {
+                    if let Ok(DaemonResp::Snapshot {
+                        cols, rows, dead, ..
+                    }) = decode_control::<DaemonResp>(&payload)
+                    {
+                        if (cols, rows) == (110, 32) {
+                            saw_resized_snap = true;
+                            if !dead {
+                                saw_respawned_snap = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_resized_snap,
+            "preview subscriber must receive Snapshot with resized 110x32 geometry"
+        );
+        assert!(
+            saw_respawned_snap,
+            "preview subscriber must receive live Snapshot after respawn"
+        );
 
         daemon.shutdown().await;
     }

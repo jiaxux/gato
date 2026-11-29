@@ -358,6 +358,8 @@ fn cli_mux_status_start_persist_ls_and_stop_zero_tmux() {
             working_dir: harness.home.to_string_lossy().into_owned(),
             command: Some("sh -c 'sleep 30'".to_string()),
             env: HashMap::new(),
+            unset_env: Vec::new(),
+            exclude_desktop_env: false,
             cols: 90,
             rows: 28,
             scrollback_lines: None,

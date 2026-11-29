@@ -240,12 +240,9 @@ async fn probe_tmux_readiness(tmux_name: &str) -> PaneReadiness {
     let name = tmux_name.to_string();
     tokio::task::spawn_blocking(move || {
         if crate::mux::is_native() {
-            let Ok(mut client) =
-                crate::mux::client::MuxClient::connect_existing(crate::mux::socket_path())
-            else {
-                return PaneReadiness::NotReady;
-            };
-            let Ok(metas) = client.metadata(Some(vec![name])) else {
+            let Ok(Some(metas)) = crate::mux::client::with_pooled_existing(|client| {
+                client.metadata(Some(vec![name]))
+            }) else {
                 return PaneReadiness::NotReady;
             };
             return match metas.into_iter().next() {

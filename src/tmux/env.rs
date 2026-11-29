@@ -34,10 +34,12 @@ static ENV_CACHE: RwLock<EnvCache> = RwLock::new(EnvCache { entries: None });
 /// Hidden variables (set with `-h`) are not inherited by child processes.
 pub fn set_hidden_env(session_name: &str, key: &str, value: &str) -> anyhow::Result<()> {
     if crate::mux::is_native() {
-        let Some(mut client) = crate::tmux::native_connect_existing()? else {
+        let Some(()) = crate::tmux::with_native_existing(|client| {
+            client.set_env(session_name, key, Some(value.to_string()))
+        })?
+        else {
             bail!("native mux daemon is not running");
         };
-        client.set_env(session_name, key, Some(value.to_string()))?;
         invalidate_cache_entry(session_name, key);
         return Ok(());
     }
@@ -116,8 +118,9 @@ pub fn get_env_uncached(session_name: &str, key: &str) -> Option<String> {
 
 fn fetch_env_uncached(session_name: &str, key: &str, hidden: bool) -> Option<String> {
     if crate::mux::is_native() {
-        let mut client = crate::tmux::native_connect_existing().ok()??;
-        return client.get_env(session_name, key).ok().flatten();
+        return crate::tmux::with_native_existing(|client| client.get_env(session_name, key))
+            .ok()?
+            .flatten();
     }
 
     let mut command = crate::tmux::tmux_command();
@@ -142,10 +145,11 @@ fn fetch_env_uncached(session_name: &str, key: &str, hidden: bool) -> Option<Str
 /// Remove a hidden environment variable from a tmux session
 pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
     if crate::mux::is_native() {
-        let Some(mut client) = crate::tmux::native_connect_existing()? else {
+        let Some(()) =
+            crate::tmux::with_native_existing(|client| client.set_env(session_name, key, None))?
+        else {
             bail!("native mux daemon is not running");
         };
-        client.set_env(session_name, key, None)?;
         invalidate_cache_entry(session_name, key);
         return Ok(());
     }
@@ -174,7 +178,7 @@ pub fn remove_hidden_env_batch(entries: &[(&str, &str)]) -> anyhow::Result<()> {
     }
 
     if crate::mux::is_native() {
-        if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+        let _ = crate::tmux::with_native_existing(|client| {
             for &(session_name, key) in entries {
                 if let Err(e) = client.set_env(session_name, key, None) {
                     tracing::debug!(
@@ -188,7 +192,8 @@ pub fn remove_hidden_env_batch(entries: &[(&str, &str)]) -> anyhow::Result<()> {
                     invalidate_cache_entry(session_name, key);
                 }
             }
-        }
+            Ok(())
+        });
         return Ok(());
     }
 
@@ -258,7 +263,7 @@ pub fn set_hidden_env_batch(entries: &[(&str, &str, &str)]) -> anyhow::Result<()
     }
 
     if crate::mux::is_native() {
-        if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+        let _ = crate::tmux::with_native_existing(|client| {
             for &(session_name, key, value) in entries {
                 if let Err(e) = client.set_env(session_name, key, Some(value.to_string())) {
                     tracing::debug!(
@@ -272,7 +277,8 @@ pub fn set_hidden_env_batch(entries: &[(&str, &str, &str)]) -> anyhow::Result<()
                     invalidate_cache_entry(session_name, key);
                 }
             }
-        }
+            Ok(())
+        });
         return Ok(());
     }
 
@@ -351,19 +357,22 @@ pub fn get_hidden_env_batch(session_names: &[&str], key: &str) -> Vec<(String, O
     }
 
     if crate::mux::is_native() {
-        let results: Vec<(String, Option<String>)> = match crate::tmux::native_connect_existing() {
-            Ok(Some(mut client)) => session_names
-                .iter()
-                .map(|&name| {
-                    let val = client.get_env(name, key).ok().flatten();
-                    (name.to_string(), val)
-                })
-                .collect(),
-            _ => session_names
-                .iter()
-                .map(|&name| (name.to_string(), None))
-                .collect(),
-        };
+        let results: Vec<(String, Option<String>)> =
+            match crate::tmux::with_native_existing(|client| {
+                Ok(session_names
+                    .iter()
+                    .map(|&name| {
+                        let val = client.get_env(name, key).ok().flatten();
+                        (name.to_string(), val)
+                    })
+                    .collect())
+            }) {
+                Ok(Some(rows)) => rows,
+                _ => session_names
+                    .iter()
+                    .map(|&name| (name.to_string(), None))
+                    .collect(),
+            };
         if let Ok(mut cache) = ENV_CACHE.write() {
             let entries = cache.entries.get_or_insert_with(HashMap::new);
             let now = Instant::now();

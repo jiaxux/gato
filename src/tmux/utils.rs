@@ -317,14 +317,13 @@ pub fn probe_pane(session_name: &str) -> PaneProbe {
         return PaneProbe::Missing;
     };
     if crate::mux::is_native() {
-        return match crate::tmux::native_connect_existing() {
-            Ok(Some(mut client)) => match client.metadata(Some(vec![session_name.to_string()])) {
-                Ok(metas) => match metas.into_iter().next() {
-                    Some(m) if m.dead => PaneProbe::Dead,
-                    Some(_) => PaneProbe::Alive,
-                    None => PaneProbe::Missing,
-                },
-                Err(_) => PaneProbe::Unknown,
+        return match crate::tmux::with_native_existing(|client| {
+            client.metadata(Some(vec![session_name.to_string()]))
+        }) {
+            Ok(Some(metas)) => match metas.into_iter().next() {
+                Some(m) if m.dead => PaneProbe::Dead,
+                Some(_) => PaneProbe::Alive,
+                None => PaneProbe::Missing,
             },
             Ok(None) => PaneProbe::Missing,
             Err(_) => PaneProbe::Unknown,
@@ -373,12 +372,12 @@ pub fn is_pane_dead(session_name: &str) -> bool {
 
 pub(crate) fn pane_current_command(session_name: &str) -> Option<String> {
     if crate::mux::is_native() {
-        let mut client = crate::tmux::native_connect_existing().ok()??;
-        let meta = client
-            .metadata(Some(vec![session_name.to_string()]))
-            .ok()?
-            .into_iter()
-            .next()?;
+        let meta = crate::tmux::with_native_existing(|client| {
+            client.metadata(Some(vec![session_name.to_string()]))
+        })
+        .ok()??
+        .into_iter()
+        .next()?;
         let cmd = meta.current_command.trim().to_string();
         return (!cmd.is_empty()).then_some(cmd);
     }
@@ -422,9 +421,16 @@ pub(crate) fn is_pane_running_shell_command(
 
 pub fn is_pane_running_shell(session_name: &str) -> bool {
     if crate::mux::is_native() {
-        return pane_current_command(session_name)
-            .as_deref()
-            .is_some_and(is_shell_command);
+        let Some(meta) = crate::tmux::with_native_existing(|client| {
+            client.metadata(Some(vec![session_name.to_string()]))
+        })
+        .ok()
+        .flatten()
+        .and_then(|v| v.into_iter().next()) else {
+            return false;
+        };
+        let cmd = meta.current_command.trim();
+        return !cmd.is_empty() && is_pane_running_shell_command(cmd, meta.start_command_protected);
     }
 
     // Query both `#{pane_current_command}` and `#{pane_start_command}` in one
@@ -571,10 +577,8 @@ pub(crate) fn kill_session_if_present(name: &str) -> Result<()> {
         return Ok(());
     };
     if crate::mux::is_native() {
-        let Some(mut client) = crate::tmux::native_connect_existing()? else {
-            return Ok(());
-        };
-        return client.kill(name);
+        let _ = crate::tmux::with_native_existing(|client| client.kill(name))?;
+        return Ok(());
     }
     let output = crate::tmux::tmux_query_command()
         .args(["kill-session", "-t", &target])

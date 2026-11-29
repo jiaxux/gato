@@ -81,6 +81,7 @@ fn apply_mux_config(cfg: &agent_of_empires::session::Config) {
     agent_of_empires::mux::set_configured_backend(cfg.mux.backend);
     agent_of_empires::mux::set_configured_vt_engine(cfg.mux.vt_engine);
     agent_of_empires::mux::set_configured_detach_key(cfg.mux.detach_key.clone());
+    agent_of_empires::mux::set_configured_scrollback_lines(cfg.mux.scrollback_lines);
 }
 
 /// Best-effort load of persisted `[mux]` settings without creating app dirs if

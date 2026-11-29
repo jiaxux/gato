@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use nix::errno::Errno;
-use nix::poll::{poll, PollFd, PollFlags};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use serde::{Deserialize, Serialize};
 
 use super::client::ensure_daemon_running;
@@ -228,6 +228,7 @@ struct AltScreenTracker {
     active: bool,
     state: AltScanState,
     param: u16,
+    alt_seen: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +246,7 @@ impl AltScreenTracker {
             active: initial_active,
             state: AltScanState::Normal,
             param: 0,
+            alt_seen: false,
         }
     }
 
@@ -272,6 +274,7 @@ impl AltScreenTracker {
                 AltScanState::Csi => {
                     if b == b'?' {
                         self.param = 0;
+                        self.alt_seen = false;
                         self.state = AltScanState::DecPrivate;
                     } else if b == 0x1b {
                         self.state = AltScanState::Esc;
@@ -286,22 +289,29 @@ impl AltScreenTracker {
                             .saturating_mul(10)
                             .saturating_add(u16::from(b - b'0'));
                     } else if b == b';' {
-                        // Multi-param private mode CSI (e.g. `?1049;1h`): ignore
-                        // intermediate reset of param after checking only final h/l.
+                        // Record alt-screen mode before resetting for next param
+                        // in multi-param CSI sequences (e.g. `CSI ? 1049 ; 2004 h`).
+                        if matches!(self.param, 47 | 1047 | 1049) {
+                            self.alt_seen = true;
+                        }
                         self.param = 0;
                     } else if b == b'h' {
-                        if matches!(self.param, 47 | 1047 | 1049) {
+                        if self.alt_seen || matches!(self.param, 47 | 1047 | 1049) {
                             self.active = true;
                         }
+                        self.alt_seen = false;
                         self.state = AltScanState::Normal;
                     } else if b == b'l' {
-                        if matches!(self.param, 47 | 1047 | 1049) {
+                        if self.alt_seen || matches!(self.param, 47 | 1047 | 1049) {
                             self.active = false;
                         }
+                        self.alt_seen = false;
                         self.state = AltScanState::Normal;
                     } else if b == 0x1b {
+                        self.alt_seen = false;
                         self.state = AltScanState::Esc;
                     } else {
+                        self.alt_seen = false;
                         self.state = AltScanState::Normal;
                     }
                 }
@@ -509,43 +519,70 @@ fn drain_nonblocking_fd(fd: RawFd) {
     }
 }
 
-/// Incremental non-blocking frame decoder for `UnixStream`.
+/// Maximum pending bytes buffered in [`WriteQueue`] before backpressure errors
+/// out instead of growing unboundedly.
+const MAX_WRITE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+const QUEUE_COMPACT_THRESHOLD: usize = 32 * 1024;
+
+/// Incremental non-blocking frame decoder for `UnixStream` using an O(1) read
+/// cursor (avoiding quadratic `Vec::drain` shifts on batched reads).
 #[derive(Debug, Default)]
 struct FrameReader {
     buf: Vec<u8>,
+    offset: usize,
 }
 
 impl FrameReader {
+    fn unread_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.offset)
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.offset >= self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+            if self.buf.capacity() > 64 * 1024 {
+                self.buf.shrink_to(16 * 1024);
+            }
+        } else if self.offset >= QUEUE_COMPACT_THRESHOLD && self.offset * 2 >= self.buf.len() {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.compact_if_needed();
         self.buf.extend_from_slice(bytes);
     }
 
     fn next_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
-        if self.buf.len() < 4 {
+        if self.unread_len() < 4 {
             return Ok(None);
         }
-        let body_len =
-            u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let head = &self.buf[self.offset..];
+        let body_len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         if body_len == 0 {
             bail!("zero-length mux wire frame");
         }
         if body_len > MAX_FRAME_LEN {
             bail!("mux frame length {body_len} exceeds maximum {MAX_FRAME_LEN}");
         }
-        if self.buf.len() < 4 + body_len {
+        if self.unread_len() < 4 + body_len {
             return Ok(None);
         }
-        let (tag, payload) = decode_frame(&self.buf[4..4 + body_len])?;
+        let body_start = self.offset + 4;
+        let (tag, payload) = decode_frame(&self.buf[body_start..body_start + body_len])?;
         let owned = payload.to_vec();
-        self.buf.drain(..4 + body_len);
-        if self.buf.is_empty() && self.buf.capacity() > 64 * 1024 {
-            self.buf.shrink_to(16 * 1024);
-        }
+        self.offset = body_start + body_len;
+        self.compact_if_needed();
         Ok(Some((tag, owned)))
     }
 }
 
-/// Non-blocking outbound byte buffer for `UnixStream`.
+/// Bounded non-blocking outbound byte buffer for `UnixStream`.
 #[derive(Debug, Default)]
 struct WriteQueue {
     buf: Vec<u8>,
@@ -557,17 +594,42 @@ impl WriteQueue {
         self.offset >= self.buf.len()
     }
 
-    fn enqueue(&mut self, bytes: &[u8]) {
+    fn pending_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.offset)
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.offset >= self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+            if self.buf.capacity() > 64 * 1024 {
+                self.buf.shrink_to(16 * 1024);
+            }
+        } else if self.offset >= QUEUE_COMPACT_THRESHOLD && self.offset * 2 >= self.buf.len() {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+    }
+
+    fn enqueue(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
-            return;
+            return Ok(());
+        }
+        self.compact_if_needed();
+        let next_len = self.pending_len().saturating_add(bytes.len());
+        if next_len > MAX_WRITE_QUEUE_BYTES {
+            bail!(
+                "mux attach outbound queue exceeded {} bytes",
+                MAX_WRITE_QUEUE_BYTES
+            );
         }
         self.buf.extend_from_slice(bytes);
+        Ok(())
     }
 
     fn enqueue_frame(&mut self, tag: u8, payload: &[u8]) -> Result<()> {
         let frame = encode_frame(tag, payload)?;
-        self.enqueue(&frame);
-        Ok(())
+        self.enqueue(&frame)
     }
 
     fn enqueue_control(&mut self, req: &ClientReq) -> Result<()> {
@@ -590,14 +652,22 @@ impl WriteQueue {
                 Err(e) => return Err(e),
             }
         }
-        if self.offset >= self.buf.len() {
-            self.buf.clear();
-            self.offset = 0;
-            if self.buf.capacity() > 64 * 1024 {
-                self.buf.shrink_to(16 * 1024);
-            }
-        }
+        self.compact_if_needed();
         Ok(())
+    }
+
+    /// Best-effort bounded flush of any remaining partial frame before writing
+    /// `ClientReq::Detach` so framing stays aligned on teardown.
+    fn flush_best_effort_blocking(&mut self, stream: &mut UnixStream, timeout: Duration) {
+        if self.is_empty() {
+            return;
+        }
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = stream.write_all(&self.buf[self.offset..]);
+        let _ = stream.flush();
+        self.buf.clear();
+        self.offset = 0;
     }
 }
 
@@ -799,7 +869,7 @@ where
                 PollFd::new(stream.as_fd(), sock_events),
                 PollFd::new(winch_fd, PollFlags::POLLIN),
             ];
-            match poll(&mut pfds, 250u16) {
+            match poll(&mut pfds, PollTimeout::NONE) {
                 Ok(_) => (
                     pfds[0].revents().unwrap_or_else(PollFlags::empty),
                     pfds[1].revents().unwrap_or_else(PollFlags::empty),
@@ -930,7 +1000,8 @@ where
                 return Err(err).context("read stdin during mux attach");
             }
             if n == 0 {
-                // Stdin EOF.
+                // Stdin EOF: flush any partial outbound frame before detach.
+                out_q.flush_best_effort_blocking(stream, Duration::from_millis(50));
                 return Ok(match pending_exit {
                     Some(code) => AttachOutcome::Exited(code),
                     None => AttachOutcome::Detached,
@@ -941,6 +1012,7 @@ where
             if let Some(exit_code) = pending_exit {
                 // Any keypress dismisses the dead-pane exit banner and detaches.
                 let _ = chunk;
+                out_q.flush_best_effort_blocking(stream, Duration::from_millis(50));
                 return Ok(AttachOutcome::Exited(exit_code));
             }
 
@@ -953,6 +1025,7 @@ where
                 }
             }
             if res.detach {
+                out_q.flush_best_effort_blocking(stream, Duration::from_millis(50));
                 return Ok(AttachOutcome::Detached);
             }
         }
@@ -1095,6 +1168,54 @@ mod tests {
         // Exit alt screen.
         tracker.feed(b"\x1b[?1049l");
         assert!(!tracker.is_active());
+
+        // Multi-parameter DECSET / DECRST sequences must not lose 1049/1047/47
+        // when combined with other private modes like bracketed paste (2004).
+        tracker.feed(b"\x1b[?1049;2004h");
+        assert!(tracker.is_active());
+        tracker.feed(b"\x1b[?2004;1049l");
+        assert!(!tracker.is_active());
+        tracker.feed(b"\x1b[?2004;47h");
+        assert!(tracker.is_active());
+        tracker.feed(b"\x1b[?1047;25l");
+        assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn write_queue_enforces_byte_cap_and_compacts_cursor() {
+        let mut q = WriteQueue::default();
+        let chunk = vec![b'x'; 20 * 1024];
+        q.enqueue(&chunk).expect("enqueue 20 KiB");
+        q.enqueue(&chunk).expect("enqueue 40 KiB");
+        // Simulate partial drain past QUEUE_COMPACT_THRESHOLD (32 KiB).
+        q.offset = 36 * 1024;
+        q.compact_if_needed();
+        assert_eq!(q.offset, 0);
+        assert_eq!(q.pending_len(), 4 * 1024);
+
+        // Enqueueing beyond MAX_WRITE_QUEUE_BYTES must fail cleanly.
+        let oversized = vec![b'y'; MAX_WRITE_QUEUE_BYTES];
+        let err = q.enqueue(&oversized).unwrap_err();
+        assert!(err.to_string().contains("outbound queue exceeded"));
+    }
+
+    #[test]
+    fn frame_reader_cursor_compacts_after_draining_many_frames() {
+        let mut reader = FrameReader::default();
+        let payload = vec![b'a'; 1024];
+        let frame = encode_frame(FRAME_RAW, &payload).expect("encode");
+        for _ in 0..40 {
+            reader.push(&frame);
+        }
+        let mut count = 0;
+        while let Some((tag, body)) = reader.next_frame().expect("next_frame") {
+            assert_eq!(tag, FRAME_RAW);
+            assert_eq!(body.len(), 1024);
+            count += 1;
+        }
+        assert_eq!(count, 40);
+        assert_eq!(reader.offset, 0);
+        assert!(reader.buf.is_empty());
     }
 
     #[test]

@@ -292,21 +292,51 @@ fn reset_signals_default_for_daemon() -> std::io::Result<()> {
     Ok(())
 }
 
+fn is_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|ioe| ioe.kind() == ErrorKind::PermissionDenied)
+    })
+}
+
+fn is_daemon_absent_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
+            matches!(
+                ioe.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            )
+        })
+    })
+}
+
+fn cleanup_failed_child(child: &mut Option<Child>) {
+    if let Some(ref mut proc_child) = child {
+        let _ = proc_child.kill();
+        let _ = proc_child.wait();
+    }
+}
+
 fn ensure_daemon_running_with<F>(sock: &Path, timeout: Duration, spawn: F) -> Result<()>
 where
     F: FnOnce(&Path) -> Result<Option<Child>>,
 {
-    // Fast path: daemon already running.
-    if probe_daemon(sock).is_ok() {
-        return Ok(());
+    // Fast path: daemon already running (or fail fast on OS/sandbox permission block).
+    match probe_daemon(sock) {
+        Ok(_) => return Ok(()),
+        Err(err) if is_permission_denied(&err) => return Err(err),
+        Err(_) => {}
     }
 
     // Cold start: serialize startup with `<sock>.lock.start`.
     let _lock = StartLockGuard::acquire(sock)?;
 
     // Re-check after acquiring lock to avoid stampeding if a peer just won.
-    if probe_daemon(sock).is_ok() {
-        return Ok(());
+    match probe_daemon(sock) {
+        Ok(_) => return Ok(()),
+        Err(err) if is_permission_denied(&err) => return Err(err),
+        Err(_) => {}
     }
 
     let mut child = spawn(sock)?;
@@ -322,6 +352,10 @@ where
                 // daemon keeps running after we exit.
                 drop(child);
                 return Ok(());
+            }
+            Err(err) if is_permission_denied(&err) => {
+                cleanup_failed_child(&mut child);
+                return Err(err);
             }
             Err(err) => err,
         };
@@ -339,6 +373,7 @@ where
 
         let now = Instant::now();
         if now >= deadline {
+            cleanup_failed_child(&mut child);
             let log_path = daemon_log_path(sock);
             bail!(
                 "timed out waiting {}ms for mux daemon on {} (see {}): {last_err:#}",
@@ -351,6 +386,75 @@ where
         std::thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
         backoff = (backoff + Duration::from_millis(10)).min(max_backoff);
     }
+}
+
+/// Process-wide idle connection pool for [`MuxClient`] RPCs.
+///
+/// Callers check out an idle keepalive client for the active socket path, run
+/// their RPC without holding the pool lock, and return it on success. Bounded
+/// to 4 idle connections so concurrent callers never contend and FDs stay bounded.
+const RPC_POOL_MAX_IDLE: usize = 4;
+static RPC_CLIENT_POOL: LazyLock<Mutex<Vec<MuxClient>>> =
+    LazyLock::new(|| Mutex::new(Vec::with_capacity(RPC_POOL_MAX_IDLE)));
+
+fn checkout_pooled_client(sock: &Path, auto_start: bool) -> Option<MuxClient> {
+    let mut pool = RPC_CLIENT_POOL.lock().unwrap_or_else(|p| p.into_inner());
+    // Discard stale entries pointing at a different socket path (e.g. test overrides).
+    pool.retain(|c| c.socket_path == sock && c.stream.is_some());
+    let mut client = pool.pop()?;
+    client.auto_start = auto_start;
+    Some(client)
+}
+
+fn return_pooled_client(client: MuxClient) {
+    if client.stream.is_none() {
+        return;
+    }
+    let mut pool = RPC_CLIENT_POOL.lock().unwrap_or_else(|p| p.into_inner());
+    if pool.len() < RPC_POOL_MAX_IDLE {
+        pool.push(client);
+    }
+}
+
+/// Run an RPC closure against a pooled keepalive [`MuxClient`] targeting the
+/// active mux socket WITHOUT auto-starting the daemon.
+///
+/// Returns `Ok(None)` when no daemon is running (`NotFound` / `ConnectionRefused`),
+/// preserving real I/O or permission errors as `Err`.
+pub fn with_pooled_existing<T>(f: impl FnOnce(&mut MuxClient) -> Result<T>) -> Result<Option<T>> {
+    let sock = super::socket_path();
+    let (mut client, from_pool) = match checkout_pooled_client(&sock, false) {
+        Some(c) => (c, true),
+        None => match MuxClient::connect_existing(&sock) {
+            Ok(c) => (c, false),
+            Err(err) if is_daemon_absent_error(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        },
+    };
+    match f(&mut client) {
+        Ok(val) => {
+            return_pooled_client(client);
+            Ok(Some(val))
+        }
+        Err(err) if from_pool && is_daemon_absent_error(&err) => Ok(None),
+        Err(err) => {
+            return_pooled_client(client);
+            Err(err)
+        }
+    }
+}
+
+/// Run an RPC closure against a pooled keepalive [`MuxClient`] targeting the
+/// active mux socket, auto-starting `gato __muxd` if needed.
+pub fn with_pooled_client<T>(f: impl FnOnce(&mut MuxClient) -> Result<T>) -> Result<T> {
+    let sock = super::socket_path();
+    let mut client = match checkout_pooled_client(&sock, true) {
+        Some(c) => c,
+        None => MuxClient::connect(&sock)?,
+    };
+    let res = f(&mut client);
+    return_pooled_client(client);
+    res
 }
 
 /// Synchronous RPC client talking to `gato __muxd` over a Unix domain socket.
@@ -369,10 +473,19 @@ impl MuxClient {
     }
 
     /// Connect to `sock`, auto-starting the detached daemon if needed.
+    ///
+    /// Fast path: attempts `UnixStream::connect` directly first, avoiding a
+    /// redundant `Ping` socket when the daemon is already up.
     pub fn connect(sock: impl Into<PathBuf>) -> Result<Self> {
         let socket_path = sock.into();
-        ensure_daemon_running(&socket_path)?;
-        let stream = open_rpc_stream(&socket_path, DEFAULT_RPC_TIMEOUT)?;
+        let stream = match open_rpc_stream(&socket_path, DEFAULT_RPC_TIMEOUT) {
+            Ok(s) => s,
+            Err(err) if is_daemon_absent_error(&err) => {
+                ensure_daemon_running(&socket_path)?;
+                open_rpc_stream(&socket_path, DEFAULT_RPC_TIMEOUT)?
+            }
+            Err(err) => return Err(err),
+        };
         Ok(Self {
             socket_path,
             stream: Some(stream),
@@ -472,12 +585,18 @@ impl MuxClient {
                         self.socket_path.display()
                     )
                 })?;
-                self.send_and_recv(req, extra_delay_ms).with_context(|| {
-                    format!(
-                        "mux RPC {op} failed after reconnect on {}",
-                        self.socket_path.display()
-                    )
-                })
+                match self.send_and_recv(req, extra_delay_ms) {
+                    Ok(resp) => Ok(resp),
+                    Err(retry_err) => {
+                        self.stream = None;
+                        Err(retry_err).with_context(|| {
+                            format!(
+                                "mux RPC {op} failed after reconnect on {}",
+                                self.socket_path.display()
+                            )
+                        })
+                    }
+                }
             }
             Err(err) => {
                 // Drop potentially desynchronized stream so future calls reconnect cleanly.
@@ -801,7 +920,8 @@ fn is_reconnectable_error(err: &anyhow::Error) -> bool {
 
 /// Shared inner state updated by [`MuxPreviewStream`]'s background reader thread.
 struct PreviewShared {
-    vt: Mutex<Box<dyn VtBackend>>,
+    /// Optional local VT backend (`None` for grid-free clipboard-only observers).
+    vt: Mutex<Option<Box<dyn VtBackend>>>,
     writer: Mutex<UnixStream>,
     cols: AtomicU16,
     rows: AtomicU16,
@@ -900,7 +1020,104 @@ impl MuxPreviewStream {
         )
     }
 
+    /// Connect a lightweight, grid-free clipboard/event observer (`want_snapshot: false`)
+    /// to an already-running daemon on `sock`. Receives authoritative `DaemonResp::Clipboard`
+    /// and `DaemonResp::Exited` frames without constructing or feeding a local VT grid.
+    pub fn connect_clipboard_only(sock: &Path, name: &str) -> Result<Self> {
+        let mut stream = UnixStream::connect(sock)
+            .with_context(|| format!("connect clipboard stream to {}", sock.display()))?;
+        stream
+            .set_read_timeout(Some(DEFAULT_RPC_TIMEOUT))
+            .context("set clipboard handshake read timeout")?;
+        stream
+            .set_write_timeout(Some(DEFAULT_RPC_TIMEOUT))
+            .context("set clipboard handshake write timeout")?;
+
+        let req = ClientReq::Attach {
+            name: name.to_string(),
+            role: ClientRole::Preview,
+            cols: 0,
+            rows: 0,
+            want_snapshot: false,
+        };
+        write_control_sync(&mut stream, &req)
+            .with_context(|| format!("send Attach(Preview, no-snapshot) for '{name}'"))?;
+
+        match read_control_sync::<_, DaemonResp>(&mut stream)
+            .with_context(|| format!("read Attach ack for '{name}'"))?
+        {
+            DaemonResp::Ok => {}
+            DaemonResp::Err { message } => {
+                bail!("mux attach clipboard '{name}' failed: {message}");
+            }
+            other => {
+                bail!("mux attach clipboard '{name}': expected Ok, got {other:?}");
+            }
+        }
+
+        stream
+            .set_read_timeout(None)
+            .context("clear clipboard stream read timeout")?;
+
+        let writer = stream
+            .try_clone()
+            .context("clone clipboard UnixStream for writer")?;
+
+        let shared = Arc::new(PreviewShared {
+            vt: Mutex::new(None),
+            writer: Mutex::new(writer),
+            cols: AtomicU16::new(0),
+            rows: AtomicU16::new(0),
+            alive: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            exit_code: Mutex::new(None),
+            app_cursor: AtomicBool::new(false),
+            sync_update_active: AtomicBool::new(false),
+            grid_gen: AtomicU64::new(0),
+            chunk_seq: AtomicU64::new(0),
+            last_chunk_ms: AtomicU64::new(0),
+            prev_gap_ms: AtomicU64::new(0),
+            clipboard: Mutex::new(None),
+            clipboard_seq: AtomicU64::new(0),
+            wakeup: Mutex::new(None),
+            event_sink: Mutex::new(None),
+        });
+
+        let reader_shared = Arc::clone(&shared);
+        let reader_name = name.to_string();
+        let reader_handle = std::thread::Builder::new()
+            .name(format!("mux-clip-{name}"))
+            .spawn(move || {
+                run_preview_reader(stream, reader_shared, 0, VtEngineMode::Vt100, &reader_name);
+            })
+            .context("spawn mux clipboard reader thread")?;
+
+        let empty_snap = PreviewSnapshot {
+            vt_bytes: Vec::new(),
+            ansi_rows: String::new(),
+            total_lines: 0,
+            cursor: VtCursor::default(),
+            modes: VtModes::default(),
+            cols: 0,
+            rows: 0,
+            history_size: 0,
+            dead: false,
+            exit_code: None,
+        };
+
+        Ok(Self {
+            name: name.to_string(),
+            initial_snapshot: empty_snap,
+            shared,
+            reader: Mutex::new(Some(reader_handle)),
+        })
+    }
+
     /// Connect with explicit scrollback depth, VT engine mode, and auto-start control.
+    ///
+    /// Pass `cols = 0, rows = 0` to inherit the daemon pane's current geometry
+    /// without issuing a preview resize.
     pub fn connect_with_options(
         sock: &Path,
         name: &str,
@@ -926,14 +1143,14 @@ impl MuxPreviewStream {
         let req = ClientReq::Attach {
             name: name.to_string(),
             role: ClientRole::Preview,
-            cols: cols.max(1),
-            rows: rows.max(1),
+            cols,
+            rows,
             want_snapshot: true,
         };
         write_control_sync(&mut stream, &req)
             .with_context(|| format!("send Attach(Preview) for '{name}'"))?;
 
-        let snapshot = match read_control_sync::<_, DaemonResp>(&mut stream)
+        let mut snapshot = match read_control_sync::<_, DaemonResp>(&mut stream)
             .with_context(|| format!("read initial Snapshot for '{name}'"))?
         {
             DaemonResp::Snapshot {
@@ -978,6 +1195,10 @@ impl MuxPreviewStream {
         if !snapshot.vt_bytes.is_empty() {
             let _ = vt.process(&snapshot.vt_bytes);
         }
+        // Release potentially large snapshot byte/ANSI buffers now that `vt` is rehydrated.
+        snapshot.vt_bytes = Vec::new();
+        snapshot.ansi_rows = String::new();
+
         let vt_modes = vt.modes();
         let app_cursor = snapshot.modes.application_cursor || vt_modes.application_cursor;
         let sync_update = snapshot.modes.synchronized_update || vt_modes.synchronized_update;
@@ -987,7 +1208,7 @@ impl MuxPreviewStream {
             .context("clone preview UnixStream for writer")?;
 
         let shared = Arc::new(PreviewShared {
-            vt: Mutex::new(vt),
+            vt: Mutex::new(Some(vt)),
             writer: Mutex::new(writer),
             cols: AtomicU16::new(init_cols),
             rows: AtomicU16::new(init_rows),
@@ -1068,7 +1289,8 @@ impl MuxPreviewStream {
         self.shared
             .vt
             .lock()
-            .map(|vt| vt.cursor())
+            .ok()
+            .and_then(|g| g.as_ref().map(|vt| vt.cursor()))
             .unwrap_or_default()
     }
 
@@ -1077,7 +1299,8 @@ impl MuxPreviewStream {
         self.shared
             .vt
             .lock()
-            .map(|vt| vt.modes())
+            .ok()
+            .and_then(|g| g.as_ref().map(|vt| vt.modes()))
             .unwrap_or_default()
     }
 
@@ -1101,7 +1324,8 @@ impl MuxPreviewStream {
         self.shared
             .vt
             .lock()
-            .map(|vt| vt.history_size())
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|vt| vt.history_size()))
             .unwrap_or(0)
     }
 
@@ -1122,7 +1346,8 @@ impl MuxPreviewStream {
         self.shared
             .vt
             .lock()
-            .map(|vt| vt.render_ansi_rows(max_lines))
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|vt| vt.render_ansi_rows(max_lines)))
             .unwrap_or_default()
     }
 
@@ -1131,18 +1356,20 @@ impl MuxPreviewStream {
         self.shared
             .vt
             .lock()
-            .map(|vt| vt.render_plain(max_lines))
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|vt| vt.render_plain(max_lines)))
             .unwrap_or_default()
     }
 
-    /// Run a read-only closure against the local [`VtBackend`].
-    pub fn with_vt<R>(&self, f: impl FnOnce(&dyn VtBackend) -> R) -> R {
-        let guard = self
+    /// Run a closure atomically under the local [`VtBackend`] lock (returns `None`
+    /// for grid-free clipboard-only streams).
+    pub fn with_vt<R>(&self, f: impl FnOnce(&mut (dyn VtBackend + 'static)) -> R) -> Option<R> {
+        let mut guard = self
             .shared
             .vt
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        f(&**guard)
+        guard.as_deref_mut().map(f)
     }
 
     /// Consume and return the newest OSC 52 clipboard write, if any.
@@ -1209,7 +1436,10 @@ impl MuxPreviewStream {
     }
 
     /// Request a preview-priority resize (`ClientRole::Preview`) over the open
-    /// socket and resize the local VT grid accordingly.
+    /// socket. The local VT grid is updated only when the daemon accepts the
+    /// resize and pushes back an authoritative `Snapshot` or `Resized` frame,
+    /// preventing geometry drift when a higher-priority `Fullscreen`/`Web`
+    /// client holds the pane.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -1226,23 +1456,13 @@ impl MuxPreviewStream {
             role: ClientRole::Preview,
             owner: None,
         };
-        {
-            let mut writer = self
-                .shared
-                .writer
-                .lock()
-                .map_err(|_| anyhow!("mux preview writer lock poisoned"))?;
-            write_control_sync(&mut *writer, &req)
-                .with_context(|| format!("send preview resize for '{}'", self.name))?;
-        }
-        if let Ok(mut vt) = self.shared.vt.lock() {
-            vt.resize(cols, rows);
-            self.shared.cols.store(cols, Ordering::Relaxed);
-            self.shared.rows.store(rows, Ordering::Relaxed);
-            self.shared.grid_gen.fetch_add(1, Ordering::Release);
-        }
-        self.shared.notify_wakeup();
-        Ok(())
+        let mut writer = self
+            .shared
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("mux preview writer lock poisoned"))?;
+        write_control_sync(&mut *writer, &req)
+            .with_context(|| format!("send preview resize for '{}'", self.name))
     }
 
     /// Cleanly detach from the daemon and stop the background reader thread.
@@ -1290,26 +1510,36 @@ fn run_preview_reader(
                         .store(now.saturating_sub(prev_ms), Ordering::Relaxed);
                 }
 
-                let mut extracted_clip = None;
-                if let Ok(mut vt) = shared.vt.lock() {
-                    let effects = vt.process(&data);
-                    let modes = vt.modes();
-                    shared
-                        .app_cursor
-                        .store(modes.application_cursor, Ordering::Relaxed);
-                    shared
-                        .sync_update_active
-                        .store(modes.synchronized_update, Ordering::Release);
-                    let (cols, rows) = vt.size();
-                    shared.cols.store(cols, Ordering::Relaxed);
-                    shared.rows.store(rows, Ordering::Relaxed);
-                    extracted_clip = effects.clipboard;
-                }
-                shared.grid_gen.fetch_add(1, Ordering::Release);
-                shared.emit_event(PreviewEvent::Raw(data));
-                if let Some(clip) = extracted_clip {
-                    shared.publish_clipboard(clip);
+                // Feed local VT grid when present; skip VT parsing entirely for
+                // grid-free clipboard-only streams. Do NOT re-publish OSC 52
+                // clipboard from `vt.process`: the daemon emits authoritative
+                // `DaemonResp::Clipboard` frames, so publishing here too would
+                // duplicate every copy event.
+                let had_vt = if let Ok(mut guard) = shared.vt.lock() {
+                    if let Some(vt) = guard.as_mut() {
+                        let _ = vt.process(&data);
+                        let modes = vt.modes();
+                        shared
+                            .app_cursor
+                            .store(modes.application_cursor, Ordering::Relaxed);
+                        shared
+                            .sync_update_active
+                            .store(modes.synchronized_update, Ordering::Release);
+                        let (cols, rows) = vt.size();
+                        shared.cols.store(cols, Ordering::Relaxed);
+                        shared.rows.store(rows, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
+                    false
+                };
+                if had_vt {
+                    shared.grid_gen.fetch_add(1, Ordering::Release);
+                }
+                shared.emit_event(PreviewEvent::Raw(data));
+                if had_vt {
                     shared.notify_wakeup();
                 }
             }
@@ -1325,6 +1555,19 @@ fn run_preview_reader(
                     shared.emit_event(PreviewEvent::Exited(exit_code));
                     shared.notify_wakeup();
                 }
+                Ok(DaemonResp::Resized { cols, rows }) => {
+                    let cols = cols.max(1);
+                    let rows = rows.max(1);
+                    if let Ok(mut guard) = shared.vt.lock() {
+                        if let Some(vt) = guard.as_mut() {
+                            vt.resize(cols, rows);
+                        }
+                    }
+                    shared.cols.store(cols, Ordering::Relaxed);
+                    shared.rows.store(rows, Ordering::Relaxed);
+                    shared.grid_gen.fetch_add(1, Ordering::Release);
+                    shared.notify_wakeup();
+                }
                 Ok(DaemonResp::Snapshot {
                     vt_bytes,
                     modes,
@@ -1336,13 +1579,24 @@ fn run_preview_reader(
                 }) => {
                     let cols = cols.max(1);
                     let rows = rows.max(1);
-                    let mut fresh = create_vt_backend(cols, rows, scrollback_lines, vt_mode);
-                    if !vt_bytes.is_empty() {
-                        let _ = fresh.process(&vt_bytes);
-                    }
-                    let fresh_modes = fresh.modes();
-                    if let Ok(mut vt) = shared.vt.lock() {
-                        *vt = fresh;
+                    let has_grid = shared.vt.lock().ok().is_some_and(|g| g.is_some());
+                    if has_grid {
+                        let mut fresh = create_vt_backend(cols, rows, scrollback_lines, vt_mode);
+                        if !vt_bytes.is_empty() {
+                            let _ = fresh.process(&vt_bytes);
+                        }
+                        let fresh_modes = fresh.modes();
+                        if let Ok(mut vt) = shared.vt.lock() {
+                            *vt = Some(fresh);
+                        }
+                        shared.app_cursor.store(
+                            modes.application_cursor || fresh_modes.application_cursor,
+                            Ordering::Relaxed,
+                        );
+                        shared.sync_update_active.store(
+                            modes.synchronized_update || fresh_modes.synchronized_update,
+                            Ordering::Release,
+                        );
                     }
                     shared.cols.store(cols, Ordering::Relaxed);
                     shared.rows.store(rows, Ordering::Relaxed);
@@ -1350,14 +1604,6 @@ fn run_preview_reader(
                     if let Ok(mut code) = shared.exit_code.lock() {
                         *code = exit_code;
                     }
-                    shared.app_cursor.store(
-                        modes.application_cursor || fresh_modes.application_cursor,
-                        Ordering::Relaxed,
-                    );
-                    shared.sync_update_active.store(
-                        modes.synchronized_update || fresh_modes.synchronized_update,
-                        Ordering::Release,
-                    );
                     shared.grid_gen.fetch_add(1, Ordering::Release);
                     shared.notify_wakeup();
                 }
@@ -1600,6 +1846,7 @@ mod tests {
                         modes: VtModes::default(),
                         cursor: VtCursor::default(),
                         history_size: 0,
+                        start_command_protected: false,
                     }]),
                     ClientReq::Spawn(_)
                     | ClientReq::Respawn { .. }
@@ -1751,6 +1998,10 @@ mod tests {
                             match ctrl {
                                 ClientReq::Resize { cols, rows, .. } => {
                                     *received_resize_srv.lock().unwrap() = Some((cols, rows));
+                                    let _ = write_control_sync(
+                                        &mut stream,
+                                        &DaemonResp::Resized { cols, rows },
+                                    );
                                     let _ = write_control_sync(&mut stream, &DaemonResp::Ok);
                                 }
                                 ClientReq::Detach => break,
@@ -1793,19 +2044,62 @@ mod tests {
 
         preview.send_input(b"ls\r").expect("send_input");
         preview.resize(100, 30).expect("resize");
-        assert_eq!(preview.size(), (100, 30));
 
-        // Give server a moment to read input + resize before dropping.
+        // Give server a moment to read input + resize and push Resized back before dropping.
         let deadline = Instant::now() + Duration::from_secs(1);
         while (received_input.lock().unwrap().is_empty()
-            || received_resize.lock().unwrap().is_none())
+            || received_resize.lock().unwrap().is_none()
+            || preview.size() != (100, 30))
             && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(preview.size(), (100, 30));
         assert_eq!(&*received_input.lock().unwrap(), b"ls\r");
         assert_eq!(*received_resize.lock().unwrap(), Some((100, 30)));
 
         drop(preview);
+    }
+
+    #[test]
+    fn error_classifiers_detect_wrapped_io_errors() {
+        let perm = anyhow::Error::from(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "seatbelt blocked connect",
+        ))
+        .context("outer context");
+        assert!(is_permission_denied(&perm));
+        assert!(!is_daemon_absent_error(&perm));
+
+        let missing = anyhow::Error::from(std::io::Error::new(
+            ErrorKind::NotFound,
+            "no such file or directory",
+        ))
+        .context("outer context");
+        assert!(is_daemon_absent_error(&missing));
+        assert!(!is_permission_denied(&missing));
+
+        let refused = anyhow::Error::from(std::io::Error::new(
+            ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        assert!(is_daemon_absent_error(&refused));
+    }
+
+    #[test]
+    fn cleanup_failed_child_kills_and_reaps_process() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        let mut opt = Some(child);
+        cleanup_failed_child(&mut opt);
+        // After kill + wait, the PID must no longer exist (ESRCH).
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_ne!(rc, 0, "failed child pid {pid} should be killed and reaped");
     }
 }

@@ -331,9 +331,10 @@ pub fn get_pane_pid(session_name: &str) -> Option<u32> {
         if session_name.trim().is_empty() {
             return None;
         }
-        let mut client =
-            crate::mux::client::MuxClient::connect_existing(crate::mux::socket_path()).ok()?;
-        let metas = client.metadata(Some(vec![session_name.to_string()])).ok()?;
+        let metas = crate::mux::client::with_pooled_existing(|client| {
+            client.metadata(Some(vec![session_name.to_string()]))
+        })
+        .ok()??;
         let pid = metas
             .into_iter()
             .next()

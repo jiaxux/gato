@@ -473,7 +473,7 @@ impl Session {
             for (key, value) in &inherited_env {
                 env_map.insert(key.clone(), value.clone());
             }
-            let mut has_unset = false;
+            let mut unset_env = Vec::new();
             let mut omp_launch_id: Option<String> = None;
             let mut protected_env = Vec::new();
             for mutation in extra_env {
@@ -490,7 +490,7 @@ impl Session {
                         env_map.insert(key.clone(), value.clone());
                     }
                     PaneEnvMutation::Unset { key } => {
-                        has_unset = true;
+                        unset_env.push(key.clone());
                         env_map.remove(key);
                         protected_env.push(mutation.clone());
                     }
@@ -498,7 +498,7 @@ impl Session {
             }
 
             let mut env_file_opt = None;
-            let effective_command = if !container_env.is_empty() || has_unset {
+            let effective_command = if !container_env.is_empty() || !unset_env.is_empty() {
                 let ef = EphemeralEnvFile::create(&protected_env, container_env)?;
                 let wrapped = ef.wrap_command(command)?;
                 env_file_opt = Some(ef);
@@ -508,24 +508,28 @@ impl Session {
             };
 
             let (cols, rows) = size.unwrap_or((80, 24));
-            let mut client = super::native_connect_or_start()?;
-            client.spawn(crate::mux::protocol::SpawnRequest {
-                name: self.name.clone(),
-                working_dir: working_dir.to_string(),
-                command: effective_command,
-                env: env_map,
-                cols,
-                rows,
-                scrollback_lines: None,
-            })?;
+            super::with_native_or_start(|client| {
+                client.spawn(crate::mux::protocol::SpawnRequest {
+                    name: self.name.clone(),
+                    working_dir: working_dir.to_string(),
+                    command: effective_command,
+                    env: env_map,
+                    unset_env,
+                    exclude_desktop_env: false,
+                    cols,
+                    rows,
+                    scrollback_lines: Some(crate::mux::configured_scrollback_lines()),
+                })?;
 
-            if let Some(launch_id) = omp_launch_id {
-                let _ = client.set_env(
-                    &self.name,
-                    crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY,
-                    Some(launch_id),
-                );
-            }
+                if let Some(launch_id) = omp_launch_id {
+                    let _ = client.set_env(
+                        &self.name,
+                        crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY,
+                        Some(launch_id),
+                    );
+                }
+                Ok(())
+            })?;
 
             if let Some(mut env_file) = env_file_opt {
                 if !env_file.wait_until_consumed(Duration::from_secs(5)) {
@@ -641,13 +645,14 @@ impl Session {
         }
 
         if crate::mux::is_native() {
-            let mut client = super::native_connect_or_start()?;
-            client.respawn(
-                &self.name,
-                working_dir,
-                command.map(str::to_string),
-                std::collections::HashMap::new(),
-            )?;
+            super::with_native_or_start(|client| {
+                client.respawn(
+                    &self.name,
+                    working_dir,
+                    command.map(str::to_string),
+                    std::collections::HashMap::new(),
+                )
+            })?;
             super::refresh_session_cache();
             return Ok(true);
         }
@@ -698,15 +703,15 @@ impl Session {
     }
 
     pub fn rename(&self, new_name: &str) -> Result<()> {
-        if !self.exists() {
-            return Ok(());
+        if crate::mux::is_native() {
+            match super::with_native_existing(|client| client.rename(&self.name, new_name)) {
+                Ok(Some(())) | Ok(None) => return Ok(()),
+                Err(err) if err.to_string().contains("session not found:") => return Ok(()),
+                Err(err) => return Err(err),
+            }
         }
 
-        if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
-                return Ok(());
-            };
-            client.rename(&self.name, new_name)?;
+        if !self.exists() {
             return Ok(());
         }
 
@@ -813,19 +818,18 @@ impl Session {
     /// deliberately not proof that OMP rewrote it after launch.
     pub fn created_at_ms(&self) -> Result<u64> {
         if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
+            let Some(metas) = super::with_native_existing(|client| {
+                client.metadata(Some(vec![self.name.clone()]))
+            })?
+            else {
                 bail!("native mux daemon is not running");
             };
-            let meta = client
-                .metadata(Some(vec![self.name.clone()]))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Failed to read creation time for mux session '{}'",
-                        self.name
-                    )
-                })?;
+            let meta = metas.into_iter().next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Failed to read creation time for mux session '{}'",
+                    self.name
+                )
+            })?;
             return Ok(meta.created_at_ms.max(0) as u64);
         }
 
@@ -863,16 +867,15 @@ impl Session {
     /// first window's first pane for the same reason as [`Self::capture_pane`].
     pub fn pane_tty(&self) -> Result<String> {
         if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
+            let Some(metas) = super::with_native_existing(|client| {
+                client.metadata(Some(vec![self.name.clone()]))
+            })?
+            else {
                 bail!("native mux daemon is not running");
             };
-            let meta = client
-                .metadata(Some(vec![self.name.clone()]))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Failed to read pane TTY for mux session '{}'", self.name)
-                })?;
+            let meta = metas.into_iter().next().ok_or_else(|| {
+                anyhow::anyhow!("Failed to read pane TTY for mux session '{}'", self.name)
+            })?;
             let tty = meta.slave_tty.unwrap_or_default();
             if tty.trim().is_empty() {
                 bail!("mux session '{}' reported an empty pane TTY", self.name);
@@ -895,23 +898,22 @@ impl Session {
     }
 
     pub fn capture_pane(&self, lines: usize) -> Result<String> {
-        if !self.exists() {
-            return Ok(String::new());
+        if crate::mux::is_native() {
+            return match super::with_native_existing(|client| {
+                client.capture(
+                    &self.name,
+                    Some(lines),
+                    crate::mux::protocol::CaptureFormat::Ansi,
+                    true,
+                )
+            }) {
+                Ok(Some(cap)) => Ok(cap.text),
+                Ok(None) | Err(_) => Ok(String::new()),
+            };
         }
 
-        if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
-                return Ok(String::new());
-            };
-            return match client.capture(
-                &self.name,
-                Some(lines),
-                crate::mux::protocol::CaptureFormat::Ansi,
-                true,
-            ) {
-                Ok(cap) => Ok(cap.text),
-                Err(_) => Ok(String::new()),
-            };
+        if !self.exists() {
+            return Ok(String::new());
         }
 
         // Use `^.0` to target the first window's first pane regardless of
@@ -1308,22 +1310,21 @@ impl Session {
     /// this uses `-S -` so a first prompt that has scrolled up is still
     /// included.
     pub fn capture_pane_full(&self) -> Result<String> {
+        if crate::mux::is_native() {
+            return match super::with_native_existing(|client| {
+                client.capture(
+                    &self.name,
+                    None,
+                    crate::mux::protocol::CaptureFormat::Plain,
+                    true,
+                )
+            }) {
+                Ok(Some(cap)) => Ok(cap.text),
+                Ok(None) | Err(_) => Ok(String::new()),
+            };
+        }
         if !self.exists() {
             return Ok(String::new());
-        }
-        if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
-                return Ok(String::new());
-            };
-            return match client.capture(
-                &self.name,
-                None,
-                crate::mux::protocol::CaptureFormat::Plain,
-                true,
-            ) {
-                Ok(cap) => Ok(cap.text),
-                Err(_) => Ok(String::new()),
-            };
         }
         let target = format!("{}:^.0", self.name);
         let output = crate::tmux::tmux_command()
@@ -1355,21 +1356,16 @@ impl Session {
     /// which beats painting it on the wrong row. At rest the first try
     /// agrees and the cursor never blinks.
     pub fn capture_pane_with_cursor(&self, lines: usize) -> Result<(String, Option<PaneCursor>)> {
-        if !self.exists() {
-            return Ok((String::new(), None));
-        }
-
         if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
-                return Ok((String::new(), None));
-            };
-            return match client.capture(
-                &self.name,
-                Some(lines),
-                crate::mux::protocol::CaptureFormat::Ansi,
-                true,
-            ) {
-                Ok(cap) => {
+            return match super::with_native_existing(|client| {
+                client.capture(
+                    &self.name,
+                    Some(lines),
+                    crate::mux::protocol::CaptureFormat::Ansi,
+                    true,
+                )
+            }) {
+                Ok(Some(cap)) => {
                     let cursor = pane_cursor_from_mux(
                         cap.cursor,
                         cap.modes,
@@ -1379,8 +1375,12 @@ impl Session {
                     );
                     Ok((cap.text, Some(cursor)))
                 }
-                Err(_) => Ok((String::new(), None)),
+                Ok(None) | Err(_) => Ok((String::new(), None)),
             };
+        }
+
+        if !self.exists() {
+            return Ok((String::new(), None));
         }
 
         let target = format!("{}:^.0", self.name);
@@ -1458,10 +1458,12 @@ impl Session {
     /// control bytes) all ride the same encoding.
     pub fn send_raw_bytes(&self, bytes: &[u8]) -> Result<()> {
         if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
+            let Some(()) =
+                super::with_native_existing(|client| client.send_bytes(&self.name, bytes))?
+            else {
                 bail!("native mux daemon is not running");
             };
-            return client.send_bytes(&self.name, bytes);
+            return Ok(());
         }
 
         // `^.0` pins the first window's first pane, matching capture_pane:
@@ -1495,10 +1497,12 @@ impl Session {
     /// the raw-byte encoding this replaces.
     pub fn paste_text(&self, text: &str) -> Result<()> {
         if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
+            let Some(()) =
+                super::with_native_existing(|client| client.paste(&self.name, text, None))?
+            else {
                 bail!("native mux daemon is not running");
             };
-            return client.paste(&self.name, text, None);
+            return Ok(());
         }
         let target = format!("{}:^.0", self.name);
         Self::send_via_paste_buffer(&target, text)
@@ -1536,11 +1540,6 @@ impl Session {
     /// treating them as newlines instead of submit. The delay lets the
     /// suppression window expire before Enter is sent.
     pub fn send_keys_with_delay(&self, text: &str, enter_delay_ms: u64) -> Result<()> {
-        if !self.exists() {
-            bail!("Session does not exist: {}", self.name);
-        }
-
-        let target = format!("{}:^.0", self.name);
         let byte_len = text.len();
         let line_count = text.lines().count();
         let max_line = text.lines().map(str::len).max().unwrap_or(0);
@@ -1568,6 +1567,7 @@ impl Session {
         const PASTE_BYTE_THRESHOLD: usize = 16;
         let use_paste_buffer = byte_len >= PASTE_BYTE_THRESHOLD || text.contains('\n');
 
+        let target = format!("{}:^.0", self.name);
         tracing::debug!(target: "tmux.command",
             "send_keys_with_delay: bytes={} lines={} max_line={} use_paste_buffer={} target={}",
             byte_len,
@@ -1578,21 +1578,30 @@ impl Session {
         );
 
         if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
-                bail!("native mux daemon is not running");
-            };
-            if use_paste_buffer {
-                client.paste(&self.name, text, Some(enter_delay_ms))?;
-            } else {
-                let payload = pad_slash_command_for_autocomplete(text);
-                client.send_keys(
-                    &self.name,
-                    vec![payload.into_owned()],
-                    true,
-                    Some(enter_delay_ms),
-                )?;
+            match super::with_native_existing(|client| {
+                if use_paste_buffer {
+                    client.paste(&self.name, text, Some(enter_delay_ms))
+                } else {
+                    let payload = pad_slash_command_for_autocomplete(text);
+                    client.send_keys(
+                        &self.name,
+                        vec![payload.into_owned()],
+                        true,
+                        Some(enter_delay_ms),
+                    )
+                }
+            }) {
+                Ok(Some(())) => return Ok(()),
+                Ok(None) => bail!("Session does not exist: {}", self.name),
+                Err(err) if err.to_string().contains("session not found:") => {
+                    bail!("Session does not exist: {}", self.name);
+                }
+                Err(err) => return Err(err),
             }
-            return Ok(());
+        }
+
+        if !self.exists() {
+            bail!("Session does not exist: {}", self.name);
         }
 
         if use_paste_buffer {
@@ -1625,25 +1634,37 @@ impl Session {
     /// own interactive permission prompt; see
     /// [`crate::agents::PermissionResponse`].
     pub fn send_key_tokens(&self, tokens: &[crate::agents::KeyToken]) -> Result<()> {
-        if !self.exists() {
-            bail!("Session does not exist: {}", self.name);
-        }
-
         if crate::mux::is_native() {
-            let Some(mut client) = super::native_connect_existing()? else {
-                bail!("native mux daemon is not running");
-            };
-            for token in tokens {
-                match token {
-                    crate::agents::KeyToken::Literal(text) => {
-                        client.send_keys(&self.name, vec![(*text).to_string()], true, None)?;
-                    }
-                    crate::agents::KeyToken::Named(name) => {
-                        client.send_keys(&self.name, vec![(*name).to_string()], false, None)?;
+            if tokens.is_empty() {
+                if !self.exists() {
+                    bail!("Session does not exist: {}", self.name);
+                }
+                return Ok(());
+            }
+            match super::with_native_existing(|client| {
+                for token in tokens {
+                    match token {
+                        crate::agents::KeyToken::Literal(text) => {
+                            client.send_keys(&self.name, vec![(*text).to_string()], true, None)?;
+                        }
+                        crate::agents::KeyToken::Named(name) => {
+                            client.send_keys(&self.name, vec![(*name).to_string()], false, None)?;
+                        }
                     }
                 }
+                Ok(())
+            }) {
+                Ok(Some(())) => return Ok(()),
+                Ok(None) => bail!("Session does not exist: {}", self.name),
+                Err(err) if err.to_string().contains("session not found:") => {
+                    bail!("Session does not exist: {}", self.name);
+                }
+                Err(err) => return Err(err),
             }
-            return Ok(());
+        }
+
+        if !self.exists() {
+            bail!("Session does not exist: {}", self.name);
         }
 
         let target = format!("{}:^.0", self.name);
@@ -1707,21 +1728,22 @@ impl Session {
     /// [`reset_size_to_latest_client`](Self::reset_size_to_latest_client) first
     /// or the window stays pinned at these preview dimensions.
     pub fn resize_window(&self, cols: u16, rows: u16) {
-        if cols == 0 || rows == 0 || !self.exists() {
+        if cols == 0 || rows == 0 {
             return;
         }
         if crate::mux::is_native() {
-            if let Ok(Some(mut client)) = super::native_connect_existing() {
-                let _ = client.resize(
+            let _ = super::with_native_existing(|client| {
+                client.resize(
                     &self.name,
                     cols,
                     rows,
                     crate::mux::protocol::ClientRole::Preview,
                     None,
-                );
-            }
-            #[cfg(unix)]
-            crate::tmux::vt::notify_resized(&self.name, cols, rows);
+                )
+            });
+            return;
+        }
+        if !self.exists() {
             return;
         }
         // Query the same window/pane the capture streams (`:^.0`), so the
@@ -1832,19 +1854,25 @@ impl Session {
 
     fn owner_at(&self, opt: &str, hb_opt: &str) -> Option<(String, u64)> {
         if crate::mux::is_native() {
-            let mut client = super::native_connect_existing().ok()??;
-            let id = client.get_option(&self.name, opt).ok()??;
-            let id = id.trim().to_string();
-            if id.is_empty() {
-                return None;
-            }
-            let hb = client
-                .get_option(&self.name, hb_opt)
-                .ok()
-                .flatten()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            return Some((id, hb));
+            return super::with_native_existing(|client| {
+                let Some(id) = client.get_option(&self.name, opt).ok().flatten() else {
+                    return Ok(None);
+                };
+                let id = id.trim().to_string();
+                if id.is_empty() {
+                    return Ok(None);
+                }
+                let hb = client
+                    .get_option(&self.name, hb_opt)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                Ok(Some((id, hb)))
+            })
+            .ok()
+            .flatten()
+            .flatten();
         }
 
         // Read both user options in one `display-message` fork instead of two
@@ -1906,23 +1934,33 @@ impl Session {
     /// the new owner's grid (the flap this lock exists to kill). Re-reading
     /// the lock here closes that window; the caller demotes itself on false.
     pub fn resize_window_if_owner(&self, owner_id: &str, cols: u16, rows: u16) -> bool {
-        if self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id) {
-            if crate::mux::is_native() {
-                if cols > 0 && rows > 0 {
-                    if let Ok(Some(mut client)) = super::native_connect_existing() {
-                        let _ = client.resize(
-                            &self.name,
-                            cols,
-                            rows,
-                            crate::mux::protocol::ClientRole::Web,
-                            Some(owner_id.to_string()),
-                        );
-                    }
-                    #[cfg(unix)]
-                    crate::tmux::vt::notify_resized(&self.name, cols, rows);
+        if crate::mux::is_native() {
+            return super::with_native_existing(|client| {
+                let current = client
+                    .get_option(&self.name, SIZE_OWNER_OPT)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                if current.as_deref() != Some(owner_id) {
+                    return Ok(false);
                 }
-                return true;
-            }
+                if cols > 0 && rows > 0 {
+                    let _ = client.resize(
+                        &self.name,
+                        cols,
+                        rows,
+                        crate::mux::protocol::ClientRole::Web,
+                        Some(owner_id.to_string()),
+                    );
+                }
+                Ok(true)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        }
+        if self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id) {
             self.resize_window(cols, rows);
             true
         } else {
@@ -1946,12 +1984,13 @@ impl Session {
     /// interval of a clipped preview rather than wedging the resize forever.
     pub fn is_attached(&self) -> bool {
         if crate::mux::is_native() {
-            return super::native_connect_existing()
-                .ok()
-                .flatten()
-                .and_then(|mut client| client.metadata(Some(vec![self.name.clone()])).ok())
-                .and_then(|metas| metas.into_iter().next())
-                .is_some_and(|m| m.attached_clients > 0);
+            return super::with_native_existing(|client| {
+                client.metadata(Some(vec![self.name.clone()]))
+            })
+            .ok()
+            .flatten()
+            .and_then(|metas| metas.into_iter().next())
+            .is_some_and(|m| m.attached_clients > 0);
         }
 
         let out = crate::tmux::tmux_command()
@@ -1992,11 +2031,23 @@ impl Session {
     /// lock is vacant so a later out-of-band `tmux attach` from a real terminal
     /// sizes the window to itself instead of staying pinned at our grid.
     pub fn release_size_owner(&self, owner_id: &str) {
+        if crate::mux::is_native() {
+            let _ = super::with_native_existing(|client| {
+                let current = client
+                    .get_option(&self.name, SIZE_OWNER_OPT)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                if current.as_deref() == Some(owner_id) {
+                    let _ = client.set_option(&self.name, SIZE_OWNER_OPT, None);
+                    let _ = client.set_option(&self.name, SIZE_OWNER_HB_OPT, None);
+                }
+                Ok(())
+            });
+            return;
+        }
         if self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id) {
-            if crate::mux::is_native() {
-                self.unset_user_option_pair(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT);
-                return;
-            }
             let _ = crate::tmux::tmux_command()
                 .args([
                     "set-option",
@@ -2025,10 +2076,12 @@ impl Session {
 
     fn show_user_option(&self, opt: &str) -> Option<String> {
         if crate::mux::is_native() {
-            let mut client = super::native_connect_existing().ok()??;
-            let value = client.get_option(&self.name, opt).ok()??;
-            let trimmed = value.trim().to_string();
-            return (!trimmed.is_empty()).then_some(trimmed);
+            return super::with_native_existing(|client| client.get_option(&self.name, opt))
+                .ok()
+                .flatten()
+                .flatten()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
         }
 
         let out = crate::tmux::tmux_command()
@@ -2048,9 +2101,9 @@ impl Session {
 
     fn set_user_option(&self, opt: &str, value: &str) {
         if crate::mux::is_native() {
-            if let Ok(Some(mut client)) = super::native_connect_existing() {
-                let _ = client.set_option(&self.name, opt, Some(value.to_string()));
-            }
+            let _ = super::with_native_existing(|client| {
+                client.set_option(&self.name, opt, Some(value.to_string()))
+            });
             return;
         }
         let _ = crate::tmux::tmux_command()
@@ -2060,10 +2113,11 @@ impl Session {
 
     fn set_user_option_pair(&self, opt1: &str, val1: &str, opt2: &str, val2: &str) {
         if crate::mux::is_native() {
-            if let Ok(Some(mut client)) = super::native_connect_existing() {
+            let _ = super::with_native_existing(|client| {
                 let _ = client.set_option(&self.name, opt1, Some(val1.to_string()));
                 let _ = client.set_option(&self.name, opt2, Some(val2.to_string()));
-            }
+                Ok(())
+            });
             return;
         }
         let _ = crate::tmux::tmux_command()
@@ -2085,10 +2139,11 @@ impl Session {
 
     fn unset_user_option_pair(&self, opt1: &str, opt2: &str) {
         if crate::mux::is_native() {
-            if let Ok(Some(mut client)) = super::native_connect_existing() {
+            let _ = super::with_native_existing(|client| {
                 let _ = client.set_option(&self.name, opt1, None);
                 let _ = client.set_option(&self.name, opt2, None);
-            }
+                Ok(())
+            });
             return;
         }
         let _ = crate::tmux::tmux_command()

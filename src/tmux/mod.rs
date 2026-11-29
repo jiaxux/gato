@@ -390,45 +390,27 @@ fn tmux_no_server_running(stderr: &[u8]) -> bool {
     })
 }
 
-/// Connect to an already-running native mux daemon without spawning one.
-///
-/// Returns `Ok(None)` when the daemon socket does not exist or refuses
-/// connections (equivalent to `tmux_no_server_running`), while preserving real
-/// I/O or sandbox permission failures as `Err`.
-pub(crate) fn native_connect_existing() -> anyhow::Result<Option<crate::mux::client::MuxClient>> {
-    let sock = crate::mux::socket_path();
-    match crate::mux::client::MuxClient::connect_existing(sock) {
-        Ok(client) => Ok(Some(client)),
-        Err(err) => {
-            let no_daemon = err.chain().any(|cause| {
-                cause.downcast_ref::<std::io::Error>().is_some_and(|ioe| {
-                    matches!(
-                        ioe.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    )
-                })
-            });
-            if no_daemon {
-                Ok(None)
-            } else {
-                Err(err)
-            }
-        }
-    }
+/// Run an RPC closure against a pooled keepalive native mux client without
+/// spawning a daemon. Returns `Ok(None)` when no daemon is running, while
+/// preserving real I/O or sandbox permission failures as `Err`.
+pub(crate) fn with_native_existing<T>(
+    f: impl FnOnce(&mut crate::mux::client::MuxClient) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    crate::mux::client::with_pooled_existing(f)
 }
 
-/// Connect to the native mux daemon, auto-starting `gato __muxd` if needed.
-pub(crate) fn native_connect_or_start() -> anyhow::Result<crate::mux::client::MuxClient> {
-    crate::mux::client::MuxClient::connect_default()
+/// Run an RPC closure against a pooled keepalive native mux client,
+/// auto-starting `gato __muxd` if needed.
+pub(crate) fn with_native_or_start<T>(
+    f: impl FnOnce(&mut crate::mux::client::MuxClient) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    crate::mux::client::with_pooled_client(f)
 }
 
 /// List all live multiplexer session names (both native mux and legacy tmux).
 pub fn list_session_names() -> anyhow::Result<Vec<String>> {
     if crate::mux::is_native() {
-        let Some(mut client) = native_connect_existing()? else {
-            return Ok(Vec::new());
-        };
-        return client.list_sessions();
+        return Ok(with_native_existing(|client| client.list_sessions())?.unwrap_or_default());
     }
 
     let mut command = tmux_query_command();
@@ -455,26 +437,20 @@ pub fn list_session_names() -> anyhow::Result<Vec<String>> {
 pub fn refresh_session_cache() -> SessionCacheRefresh {
     let start = Instant::now();
     if crate::mux::is_native() {
-        let (new_data, outcome) = match native_connect_existing() {
-            Ok(Some(mut client)) => match client.metadata(None) {
-                Ok(metas) => {
-                    let mut map = HashMap::with_capacity(metas.len());
-                    for m in metas {
-                        map.insert(m.name, m.last_activity_secs);
-                    }
-                    (Some(map), SessionCacheRefresh::Populated)
+        let (new_data, outcome) = match with_native_existing(|client| client.metadata(None)) {
+            Ok(Some(metas)) => {
+                let mut map = HashMap::with_capacity(metas.len());
+                for m in metas {
+                    map.insert(m.name, m.last_activity_secs);
                 }
-                Err(e) => {
-                    tracing::warn!(target: "tmux.cache", error = %e, "native mux metadata failed; cache state unknown");
-                    (None, SessionCacheRefresh::Unknown)
-                }
-            },
+                (Some(map), SessionCacheRefresh::Populated)
+            }
             Ok(None) => {
                 tracing::trace!(target: "tmux.cache", "no native mux daemon running; cache cleared");
                 (None, SessionCacheRefresh::NoServer)
             }
             Err(e) => {
-                tracing::warn!(target: "tmux.cache", error = %e, "native mux connect failed; cache state unknown");
+                tracing::warn!(target: "tmux.cache", error = %e, "native mux metadata failed; cache state unknown");
                 (None, SessionCacheRefresh::Unknown)
             }
         };
@@ -787,8 +763,7 @@ pub(crate) fn cached_poller_agent_present(session_id: &str) -> bool {
 /// Legacy names with auxiliary prefixes are ambiguous and deliberately refused.
 pub(crate) fn live_poller_agent_name(session_id: &str) -> Option<String> {
     if crate::mux::is_native() {
-        let mut client = native_connect_existing().ok()??;
-        let metas = client.metadata(None).ok()?;
+        let metas = with_native_existing(|client| client.metadata(None)).ok()??;
         let alive_names: Vec<String> = metas
             .into_iter()
             .filter(|m| !m.dead)
@@ -966,13 +941,16 @@ fn session_name_from_cache(derived: &str, shape: &NameShape) -> Option<String> {
 /// SIGTERM across all pids, wait once, then SIGKILL survivors.
 pub fn stop_all_sessions() -> anyhow::Result<usize> {
     if crate::mux::is_native() {
-        let Some(mut client) = native_connect_existing()? else {
-            return Ok(0);
-        };
-        let names = client.list_sessions()?;
-        let count = names.iter().filter(|name| is_aoe_session(name)).count();
+        let count = with_native_existing(|client| {
+            let names = client.list_sessions()?;
+            let count = names.iter().filter(|name| is_aoe_session(name)).count();
+            if count > 0 {
+                client.kill_all(SESSION_PREFIX)?;
+            }
+            Ok(count)
+        })?
+        .unwrap_or(0);
         if count > 0 {
-            client.kill_all(SESSION_PREFIX)?;
             refresh_session_cache();
         }
         return Ok(count);
@@ -1012,8 +990,8 @@ pub fn stop_all_sessions() -> anyhow::Result<usize> {
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
     if crate::mux::is_native() {
-        let result = match native_connect_existing() {
-            Ok(Some(mut client)) => client.metadata(None).map(|metas| {
+        let result = match with_native_existing(|client| client.metadata(None)) {
+            Ok(Some(metas)) => {
                 let mut map = HashMap::new();
                 for m in metas {
                     if !m.name.starts_with(SESSION_PREFIX) {
@@ -1025,12 +1003,12 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
                         PaneMetadata {
                             pane_dead: m.dead,
                             pane_current_command: (!cmd.is_empty()).then_some(cmd),
-                            pane_start_command_is_protected: false,
+                            pane_start_command_is_protected: m.start_command_protected,
                         },
                     );
                 }
-                map
-            }),
+                Ok(map)
+            }
             Ok(None) => Ok(HashMap::new()),
             Err(e) => Err(e),
         };
@@ -1097,10 +1075,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
 /// forks in [`crate::process::metrics::MetricsSampler`].
 pub(crate) fn batch_pane_pids() -> HashMap<String, u32> {
     if crate::mux::is_native() {
-        let Ok(Some(mut client)) = native_connect_existing() else {
-            return HashMap::new();
-        };
-        let Ok(metas) = client.metadata(None) else {
+        let Ok(Some(metas)) = with_native_existing(|client| client.metadata(None)) else {
             return HashMap::new();
         };
         let mut map = HashMap::new();
@@ -1166,10 +1141,9 @@ fn parse_batch_pane_pids(output: &str) -> HashMap<String, u32> {
 /// kill a pane the user is sitting in.
 pub fn attached_session_names() -> anyhow::Result<HashSet<String>> {
     if crate::mux::is_native() {
-        let Some(mut client) = native_connect_existing()? else {
+        let Some(metas) = with_native_existing(|client| client.metadata(None))? else {
             return Ok(HashSet::new());
         };
-        let metas = client.metadata(None)?;
         let attached = metas
             .into_iter()
             .filter(|m| m.name.starts_with(SESSION_PREFIX) && m.attached_clients > 0)
@@ -1559,10 +1533,9 @@ pub fn session_exists(name: &str) -> bool {
     }
 
     if crate::mux::is_native() {
-        return native_connect_existing()
+        return with_native_existing(|client| client.exists(name))
             .ok()
             .flatten()
-            .and_then(|mut client| client.exists(name).ok())
             .unwrap_or(false);
     }
 

@@ -90,15 +90,18 @@ impl ToolSession {
                 env_map.insert(k, v);
             }
             let (cols, rows) = size.unwrap_or((80, 24));
-            let mut client = crate::tmux::native_connect_or_start()?;
-            let spawn_res = client.spawn(crate::mux::protocol::SpawnRequest {
-                name: self.name.clone(),
-                working_dir: working_dir.to_string(),
-                command: Some(command.to_string()),
-                env: env_map,
-                cols,
-                rows,
-                scrollback_lines: None,
+            let spawn_res = crate::tmux::with_native_or_start(|client| {
+                client.spawn(crate::mux::protocol::SpawnRequest {
+                    name: self.name.clone(),
+                    working_dir: working_dir.to_string(),
+                    command: Some(command.to_string()),
+                    env: env_map,
+                    cols,
+                    rows,
+                    scrollback_lines: Some(crate::mux::configured_scrollback_lines()),
+                    unset_env: Vec::new(),
+                    exclude_desktop_env: false,
+                })
             });
             if let Err(e) = spawn_res {
                 if e.to_string().contains("duplicate session") {
@@ -247,7 +250,7 @@ pub fn kill_all_tool_sessions_for_id(session_id: &str) {
     let id_suffix = format!("_{}", truncate_id(session_id, 8));
 
     if crate::mux::is_native() {
-        if let Ok(Some(mut client)) = crate::tmux::native_connect_existing() {
+        let _ = crate::tmux::with_native_existing(|client| {
             if let Ok(names) = client.list_sessions() {
                 for line in names {
                     if line.starts_with(TOOL_PREFIX) && line.ends_with(&id_suffix) {
@@ -255,7 +258,8 @@ pub fn kill_all_tool_sessions_for_id(session_id: &str) {
                     }
                 }
             }
-        }
+            Ok(())
+        });
         refresh_session_cache();
         return;
     }

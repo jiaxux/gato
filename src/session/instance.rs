@@ -1729,26 +1729,30 @@ fn override_if_distinct(stored: Option<&str>, fresh: String) -> Option<String> {
 
 fn tmux_env_session_name_for_instance_id(instance_id: &str) -> Option<String> {
     if crate::mux::is_native() {
-        let mut client =
-            crate::mux::client::MuxClient::connect_existing(crate::mux::socket_path()).ok()?;
-        let names = client.list_sessions().ok()?;
-        if let Some(matched) =
-            crate::tmux::live_any_kind_name_for_id(names.iter().map(String::as_str), instance_id)
-        {
-            return Some(matched);
-        }
-        for name in &names {
-            if client
-                .get_env(name, crate::tmux::env::AOE_INSTANCE_ID_KEY)
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some(instance_id)
-            {
-                return Some(name.clone());
+        return crate::mux::client::with_pooled_existing(|client| {
+            let names = client.list_sessions()?;
+            if let Some(matched) = crate::tmux::live_any_kind_name_for_id(
+                names.iter().map(String::as_str),
+                instance_id,
+            ) {
+                return Ok(Some(matched));
             }
-        }
-        return None;
+            for name in &names {
+                if client
+                    .get_env(name, crate::tmux::env::AOE_INSTANCE_ID_KEY)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(instance_id)
+                {
+                    return Ok(Some(name.clone()));
+                }
+            }
+            Ok(None)
+        })
+        .ok()
+        .flatten()
+        .flatten();
     }
     let output = crate::tmux::tmux_command()
         .args(["list-sessions", "-F", "#{session_name}"])

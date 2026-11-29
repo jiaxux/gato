@@ -19,11 +19,16 @@ pub mod protocol;
 pub mod vt_backend;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::mux::vt_backend::VtEngineMode;
+
+/// Default maximum scrollback lines retained per native mux pane.
+pub const DEFAULT_SCROLLBACK_LINES: usize = 2000;
+const MIN_SCROLLBACK_LINES: usize = 100;
 
 /// Environment variable selecting the multiplexer backend (`native` or `tmux`).
 pub const GATO_MUX_ENV: &str = "GATO_MUX";
@@ -76,6 +81,7 @@ impl MuxBackendKind {
 static CONFIGURED_BACKEND: RwLock<Option<MuxBackendKind>> = RwLock::new(None);
 static CONFIGURED_VT_ENGINE: RwLock<Option<VtEngineMode>> = RwLock::new(None);
 static CONFIGURED_DETACH_KEY: RwLock<Option<String>> = RwLock::new(None);
+static CONFIGURED_SCROLLBACK_LINES: AtomicUsize = AtomicUsize::new(DEFAULT_SCROLLBACK_LINES);
 
 /// Install the multiplexer backend loaded from user config (`[mux] backend`).
 /// The `GATO_MUX` environment variable still takes precedence when set.
@@ -86,6 +92,11 @@ pub fn set_configured_backend(kind: MuxBackendKind) {
 }
 
 /// Resolve the active multiplexer backend.
+///
+/// Under `#[cfg(test)]`, defaults to [`MuxBackendKind::Tmux`] so unit tests in
+/// `src/tmux/*` do not attempt to spawn `current_exe() __muxd` against the
+/// `libtest` runner binary; tests can still opt into native mode explicitly via
+/// `GATO_MUX=native` or [`set_configured_backend`].
 pub fn active_backend() -> MuxBackendKind {
     if let Ok(raw) = std::env::var(GATO_MUX_ENV) {
         if let Some(kind) = MuxBackendKind::parse(&raw) {
@@ -97,7 +108,14 @@ pub fn active_backend() -> MuxBackendKind {
             return kind;
         }
     }
-    MuxBackendKind::default()
+    #[cfg(test)]
+    {
+        MuxBackendKind::Tmux
+    }
+    #[cfg(not(test))]
+    {
+        MuxBackendKind::default()
+    }
 }
 
 /// True when the built-in tmux-free native multiplexer is active.
@@ -143,6 +161,18 @@ pub fn set_configured_detach_key(key: String) {
     if let Ok(mut guard) = CONFIGURED_DETACH_KEY.write() {
         *guard = Some(key);
     }
+}
+
+/// Install the scrollback depth loaded from user config (`[mux] scrollback_lines`).
+pub fn set_configured_scrollback_lines(lines: usize) {
+    CONFIGURED_SCROLLBACK_LINES.store(lines.max(MIN_SCROLLBACK_LINES), Ordering::Release);
+}
+
+/// Configured scrollback depth in lines for newly spawned native mux panes.
+pub fn configured_scrollback_lines() -> usize {
+    CONFIGURED_SCROLLBACK_LINES
+        .load(Ordering::Acquire)
+        .max(MIN_SCROLLBACK_LINES)
 }
 
 /// Raw configured detach key identifier (`"ctrl-b"`, `"ctrl-a"`, or `"ctrl-backslash"`).
@@ -279,5 +309,25 @@ mod tests {
             "socket path too long: {}",
             path.display()
         );
+    }
+
+    #[test]
+    fn scrollback_lines_config_clamps_minimum_and_updates() {
+        let prev = configured_scrollback_lines();
+        set_configured_scrollback_lines(10);
+        assert_eq!(configured_scrollback_lines(), MIN_SCROLLBACK_LINES);
+        set_configured_scrollback_lines(4096);
+        assert_eq!(configured_scrollback_lines(), 4096);
+        set_configured_scrollback_lines(prev);
+    }
+
+    #[test]
+    fn unit_test_default_backend_is_tmux_unless_overridden() {
+        if std::env::var(GATO_MUX_ENV).is_err()
+            && CONFIGURED_BACKEND.read().ok().and_then(|g| *g).is_none()
+        {
+            assert_eq!(active_backend(), MuxBackendKind::Tmux);
+            assert!(!is_native());
+        }
     }
 }

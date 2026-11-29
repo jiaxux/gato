@@ -6,7 +6,6 @@
 //! `libghostty-vt` dynamically when available and enabled.
 
 use std::fmt::Write as _;
-use std::sync::Mutex;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -143,7 +142,7 @@ pub trait VtBackend: Send {
     fn title(&self) -> String;
 
     /// Number of lines currently stored in scrollback history.
-    fn history_size(&self) -> usize;
+    fn history_size(&mut self) -> usize;
 
     /// Render scrollback + visible rows as newline-joined ANSI SGR strings.
     ///
@@ -152,19 +151,19 @@ pub trait VtBackend: Send {
     /// (`rows` lines) and caps scrollback so at most `n.max(rows)` trailing
     /// lines are returned (matching `tmux capture-pane` and `VtChannel` semantics
     /// so cursor row coordinates always stay valid).
-    fn render_ansi_rows(&self, max_lines: Option<usize>) -> (String, usize);
+    fn render_ansi_rows(&mut self, max_lines: Option<usize>) -> (String, usize);
 
     /// Render scrollback + visible rows as plain UTF-8 text (no SGR escapes).
     ///
     /// When `max_lines` is `Some(n)`, includes at least the visible viewport
     /// (`rows` lines) and caps scrollback so at most `n.max(rows)` trailing
     /// lines are returned.
-    fn render_plain(&self, max_lines: Option<usize>) -> String;
+    fn render_plain(&mut self, max_lines: Option<usize>) -> String;
 
     /// Serialize a self-contained VT escape stream that reproduces the current
     /// screen contents, SGR styling, active DEC modes, title, and cursor on a
     /// freshly attached host terminal.
-    fn rehydrate_vt(&self) -> Vec<u8>;
+    fn rehydrate_vt(&mut self) -> Vec<u8>;
 
     /// Static identifier for the active implementation (`"libghostty-vt"` or `"vt100"`).
     fn backend_name(&self) -> &'static str;
@@ -266,6 +265,9 @@ impl Osc52Scanner {
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Option<String> {
         use Osc52State::*;
+        if self.state == Idle && !chunk.contains(&0x1b) {
+            return None;
+        }
         let mut found = None;
         for &b in chunk {
             self.state = match (self.state, b) {
@@ -362,6 +364,9 @@ pub(crate) struct SyncUpdateScanner {
 
 impl SyncUpdateScanner {
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        if self.prefix_len == 0 && !bytes.contains(&0x1b) {
+            return;
+        }
         for &byte in bytes {
             if self.prefix_len < SYNC_UPDATE_PREFIX.len() {
                 if byte == SYNC_UPDATE_PREFIX[self.prefix_len] {
@@ -506,9 +511,7 @@ impl vt100::Callbacks for Vt100Callbacks {
 
 /// Built-in pure-Rust virtual terminal backend powered by `vt100`.
 pub struct Vt100Backend {
-    /// Wrapped in a `Mutex` so `&self` rendering methods can safely adjust
-    /// `vt100`'s scrollback viewport offset and restore it before returning.
-    parser: Mutex<vt100::Parser<Vt100Callbacks>>,
+    parser: vt100::Parser<Vt100Callbacks>,
     cols: u16,
     rows: u16,
     osc52: Osc52Scanner,
@@ -531,7 +534,7 @@ impl Vt100Backend {
             Vt100Callbacks::default(),
         );
         Self {
-            parser: Mutex::new(parser),
+            parser,
             cols,
             rows,
             osc52: Osc52Scanner::new(),
@@ -548,9 +551,8 @@ impl VtBackend for Vt100Backend {
         let clipboard = self.osc52.feed(bytes);
         self.sync_update.feed(bytes);
 
-        let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        parser.process(bytes);
-        let mut effects = parser.callbacks_mut().take_effects();
+        self.parser.process(bytes);
+        let mut effects = self.parser.callbacks_mut().take_effects();
         if clipboard.is_some() {
             effects.clipboard = clipboard;
         }
@@ -565,8 +567,7 @@ impl VtBackend for Vt100Backend {
         }
         self.cols = cols;
         self.rows = rows;
-        let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        parser.screen_mut().set_size(rows.max(2), cols);
+        self.parser.screen_mut().set_size(rows.max(2), cols);
     }
 
     fn size(&self) -> (u16, u16) {
@@ -574,8 +575,7 @@ impl VtBackend for Vt100Backend {
     }
 
     fn cursor(&self) -> VtCursor {
-        let parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        let screen = parser.screen();
+        let screen = self.parser.screen();
         let (row, col) = screen.cursor_position();
         VtCursor {
             row: row.min(self.rows.saturating_sub(1)),
@@ -585,9 +585,8 @@ impl VtBackend for Vt100Backend {
     }
 
     fn modes(&self) -> VtModes {
-        let parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        let screen = parser.screen();
-        let cb = parser.callbacks();
+        let screen = self.parser.screen();
+        let cb = self.parser.callbacks();
         VtModes {
             alternate_screen: screen.alternate_screen(),
             application_cursor: screen.application_cursor(),
@@ -600,84 +599,98 @@ impl VtBackend for Vt100Backend {
     }
 
     fn title(&self) -> String {
-        let parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        parser.callbacks().title.clone()
+        self.parser.callbacks().title.clone()
     }
 
-    fn history_size(&self) -> usize {
-        let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        let saved = parser.screen().scrollback();
-        parser.screen_mut().set_scrollback(usize::MAX >> 4);
-        let total_sb = parser.screen().scrollback();
-        parser.screen_mut().set_scrollback(saved);
+    fn history_size(&mut self) -> usize {
+        let saved = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(usize::MAX >> 4);
+        let total_sb = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(saved);
         total_sb
     }
 
-    fn render_ansi_rows(&self, max_lines: Option<usize>) -> (String, usize) {
-        let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        render_grid_rows(&mut parser, self.cols, self.rows, max_lines, true)
+    fn render_ansi_rows(&mut self, max_lines: Option<usize>) -> (String, usize) {
+        render_grid_rows(&mut self.parser, self.cols, self.rows, max_lines, true)
     }
 
-    fn render_plain(&self, max_lines: Option<usize>) -> String {
-        let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        render_grid_rows(&mut parser, self.cols, self.rows, max_lines, false).0
+    fn render_plain(&mut self, max_lines: Option<usize>) -> String {
+        render_grid_rows(&mut self.parser, self.cols, self.rows, max_lines, false).0
     }
 
-    fn rehydrate_vt(&self) -> Vec<u8> {
-        let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
+    fn rehydrate_vt(&mut self) -> Vec<u8> {
         let h = self.rows as usize;
         let cols = self.cols;
 
-        let saved = parser.screen().scrollback();
-        parser.screen_mut().set_scrollback(usize::MAX >> 4);
-        let total_sb = parser.screen().scrollback();
-        parser.screen_mut().set_scrollback(0);
+        let saved = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(usize::MAX >> 4);
+        let total_sb = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(0);
 
-        let alt_screen = parser.screen().alternate_screen();
-        let app_cursor = parser.screen().application_cursor();
-        let bracketed_paste = parser.screen().bracketed_paste();
-        let mouse_mode = parser.screen().mouse_protocol_mode();
-        let mouse_enc = parser.screen().mouse_protocol_encoding();
-        let cursor_visible = !parser.screen().hide_cursor();
-        let (cur_row, cur_col) = parser.screen().cursor_position();
+        let alt_screen = self.parser.screen().alternate_screen();
+        let app_cursor = self.parser.screen().application_cursor();
+        let bracketed_paste = self.parser.screen().bracketed_paste();
+        let mouse_mode = self.parser.screen().mouse_protocol_mode();
+        let mouse_enc = self.parser.screen().mouse_protocol_encoding();
+        let cursor_visible = !self.parser.screen().hide_cursor();
+        let (cur_row, cur_col) = self.parser.screen().cursor_position();
         let cur_row = cur_row.min(self.rows.saturating_sub(1));
         let cur_col = cur_col.min(self.cols.saturating_sub(1));
-        let title = parser.callbacks().title.clone();
+        let title = self.parser.callbacks().title.clone();
 
-        let mut out = String::with_capacity(h * usize::from(cols) + 256);
+        let sb_keep = if alt_screen {
+            0
+        } else {
+            total_sb.min(REHYDRATE_MAX_SCROLLBACK)
+        };
+        let mut out = String::with_capacity((sb_keep + h) * usize::from(cols) + 256);
 
         // Reset SGR and hide cursor during repaint to eliminate flicker.
         out.push_str("\x1b[0m\x1b[?25l");
 
         if alt_screen {
             out.push_str("\x1b[?1049h\x1b[2J\x1b[H");
-            let screen = parser.screen();
+            let screen = self.parser.screen();
             for row in 0..self.rows {
                 let _ = write!(out, "\x1b[{};1H", row + 1);
                 append_row_ansi(&mut out, screen, row, cols);
                 out.push_str("\x1b[0m\x1b[K");
             }
-        } else if total_sb > 0 {
+        } else if sb_keep > 0 {
             // Replay up to REHYDRATE_MAX_SCROLLBACK lines of history followed by
-            // the live viewport so the host terminal gets native scrollback AND
-            // the exact current viewport lands at rows 1..=self.rows.
-            let sb_keep = total_sb.min(REHYDRATE_MAX_SCROLLBACK);
-            let lines_to_read = sb_keep + h;
-            let (all_rows, _) =
-                render_grid_rows(&mut parser, cols, self.rows, Some(lines_to_read), true);
+            // the live viewport directly into `out` (zero per-row String allocs).
             out.push_str("\x1b[?1049l\x1b[2J\x1b[H");
+            let parser_h = usize::from(self.parser.screen().size().0.max(1));
+            let mut next_abs = total_sb - sb_keep;
             let mut first = true;
-            for line in all_rows.split('\n') {
+            while next_abs < total_sb {
+                let real = total_sb - next_abs;
+                self.parser.screen_mut().set_scrollback(real);
+                let count = parser_h.min(real);
+                let screen = self.parser.screen();
+                for r in 0..count {
+                    if !first {
+                        out.push_str("\x1b[0m\r\n");
+                    }
+                    first = false;
+                    append_row_ansi(&mut out, screen, r as u16, cols);
+                    out.push_str("\x1b[0m\x1b[K");
+                }
+                next_abs += count;
+            }
+            self.parser.screen_mut().set_scrollback(0);
+            let screen = self.parser.screen();
+            for row in 0..self.rows {
                 if !first {
                     out.push_str("\x1b[0m\r\n");
                 }
                 first = false;
-                out.push_str(line);
+                append_row_ansi(&mut out, screen, row, cols);
                 out.push_str("\x1b[0m\x1b[K");
             }
         } else {
             out.push_str("\x1b[?1049l\x1b[2J\x1b[H");
-            let screen = parser.screen();
+            let screen = self.parser.screen();
             for row in 0..self.rows {
                 let _ = write!(out, "\x1b[{};1H", row + 1);
                 append_row_ansi(&mut out, screen, row, cols);
@@ -685,7 +698,7 @@ impl VtBackend for Vt100Backend {
             }
         }
 
-        parser.screen_mut().set_scrollback(saved);
+        self.parser.screen_mut().set_scrollback(saved);
 
         // Restore DEC modes so attached input/mouse/paste works immediately.
         out.push_str(if app_cursor { "\x1b[?1h" } else { "\x1b[?1l" });
@@ -838,18 +851,20 @@ fn write_cell_sgr(out: &mut String, style: CellStyle) {
 }
 
 fn row_last_col(screen: &vt100::Screen, row: u16, cols: u16, include_styled_blanks: bool) -> u16 {
-    let mut last = 0u16;
-    for col in 0..cols {
+    for col in (0..cols).rev() {
         if let Some(cell) = screen.cell(row, col) {
+            if cell.is_wide_continuation() {
+                continue;
+            }
             let has_content = cell.has_contents()
                 || (include_styled_blanks && CellStyle::from_cell(cell).has_style());
             if has_content {
                 let width = if cell.is_wide() { 2 } else { 1 };
-                last = col.saturating_add(width).min(cols);
+                return col.saturating_add(width).min(cols);
             }
         }
     }
-    last
+    0
 }
 
 fn append_row_ansi(out: &mut String, screen: &vt100::Screen, row: u16, cols: u16) {
@@ -886,15 +901,9 @@ fn append_row_ansi(out: &mut String, screen: &vt100::Screen, row: u16, cols: u16
     }
 }
 
-fn row_to_ansi(screen: &vt100::Screen, row: u16, cols: u16) -> String {
-    let mut out = String::new();
-    append_row_ansi(&mut out, screen, row, cols);
-    out
-}
-
-fn row_to_plain(screen: &vt100::Screen, row: u16, cols: u16) -> String {
+fn append_row_plain(out: &mut String, screen: &vt100::Screen, row: u16, cols: u16) {
+    let start_len = out.len();
     let last = row_last_col(screen, row, cols, false);
-    let mut out = String::with_capacity(usize::from(last));
     let mut col = 0u16;
     while col < last {
         let Some(cell) = screen.cell(row, col) else {
@@ -913,10 +922,12 @@ fn row_to_plain(screen: &vt100::Screen, row: u16, cols: u16) -> String {
         }
         col += if cell.is_wide() { 2 } else { 1 };
     }
-    out.trim_end().to_string()
+    let trimmed_len = start_len + out[start_len..].trim_end().len();
+    out.truncate(trimmed_len);
 }
 
-/// Stitch scrollback + live visible rows in chronological order (oldest first).
+/// Stitch scrollback + live visible rows in chronological order (oldest first)
+/// directly into a single pre-sized buffer with zero per-row heap allocations.
 fn render_grid_rows(
     parser: &mut vt100::Parser<Vt100Callbacks>,
     cols: u16,
@@ -936,48 +947,49 @@ fn render_grid_rows(
         None => total,
     };
     let target_low = total - want;
-
-    // `vt100`'s viewport window height is `parser_rows` (which is `rows.max(2)`).
     let parser_h = usize::from(parser.screen().size().0.max(1));
 
-    let mut lines: Vec<Option<String>> = vec![None; want];
-    let mut offset = 0usize;
-    loop {
-        let real = offset.min(total_sb);
+    let est_per_row = usize::from(cols.min(120)) + if ansi { 16 } else { 1 };
+    let mut out = String::with_capacity(want.saturating_mul(est_per_row).min(2 * 1024 * 1024));
+    let mut first = true;
+
+    let mut next_abs = target_low;
+    while next_abs < total_sb {
+        let real = total_sb - next_abs;
         parser.screen_mut().set_scrollback(real);
-        // Absolute row index of row 0 in this scrolled window:
-        // When `real == 0`, row 0 is `total_sb`, and rows `0..h` cover the
-        // logical visible screen.
-        let base = total_sb - real;
+        let count = parser_h.min(real);
         let screen = parser.screen();
-        let window_rows = if real == 0 { h } else { parser_h };
-        for r in 0..window_rows {
-            let abs_idx = base + r;
-            if abs_idx >= target_low && abs_idx < total {
-                let slot = abs_idx - target_low;
-                if lines[slot].is_none() {
-                    lines[slot] = Some(if ansi {
-                        row_to_ansi(screen, r as u16, cols)
-                    } else {
-                        row_to_plain(screen, r as u16, cols)
-                    });
-                }
+        for r in 0..count {
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            if ansi {
+                append_row_ansi(&mut out, screen, r as u16, cols);
+            } else {
+                append_row_plain(&mut out, screen, r as u16, cols);
             }
         }
-        if real >= total_sb || base <= target_low {
-            break;
+        next_abs += count;
+    }
+
+    parser.screen_mut().set_scrollback(0);
+    let screen = parser.screen();
+    let live_start = next_abs.saturating_sub(total_sb);
+    for r in live_start..h {
+        if !first {
+            out.push('\n');
         }
-        offset += h;
+        first = false;
+        if ansi {
+            append_row_ansi(&mut out, screen, r as u16, cols);
+        } else {
+            append_row_plain(&mut out, screen, r as u16, cols);
+        }
     }
 
     parser.screen_mut().set_scrollback(saved);
-
-    let joined = lines
-        .into_iter()
-        .map(Option::unwrap_or_default)
-        .collect::<Vec<_>>()
-        .join("\n");
-    (joined, total)
+    (out, total)
 }
 
 #[cfg(test)]
