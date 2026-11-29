@@ -626,11 +626,18 @@ fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
 /// `DEFAULT_CHAT_ACTIVE_WINDOW_SECS`.
 const CHAT_BADGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+type SharedChatBadgeMap = Arc<HashMap<String, crate::session::chat::SessionChatBadge>>;
+
 struct CachedChatBadges {
     sig: crate::session::chat::ChatActivitySignature,
     computed_at: std::time::Instant,
-    instances_fp: Vec<(String, String, bool)>,
-    badges: HashMap<String, crate::session::chat::SessionChatBadge>,
+    instances_fp: (usize, u64, u64),
+    badges: SharedChatBadgeMap,
+}
+
+fn empty_chat_badges() -> SharedChatBadgeMap {
+    static EMPTY: std::sync::OnceLock<SharedChatBadgeMap> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(HashMap::new())))
 }
 
 fn session_chat_badge_cache() -> &'static std::sync::Mutex<HashMap<String, CachedChatBadges>> {
@@ -643,43 +650,75 @@ fn session_chat_badge_cache() -> &'static std::sync::Mutex<HashMap<String, Cache
 static CHAT_BADGE_CACHE_MISSES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Zero-allocation, order-independent 128-bit fingerprint `(count, h1, h2)`
+/// over non-trashed `(id, group_path, is_live)` tuples. Uses wrapping addition
+/// rather than XOR so duplicate entries cannot cancel each other out.
+fn fingerprint_chat_badge_instances(instances: &[&Instance]) -> (usize, u64, u64) {
+    let mut count = 0usize;
+    let mut acc1 = 0u64;
+    let mut acc2 = 0u64;
+    for inst in instances {
+        let bucket = inst.effective_bucket();
+        if bucket == crate::session::SessionBucket::Trashed {
+            continue;
+        }
+        let is_live = u64::from(bucket == crate::session::SessionBucket::Active);
+        let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+        let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+        for &b in inst.id.as_bytes() {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2 ^ u64::from(b)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        }
+        h1 = (h1 ^ 0xff).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = (h2 ^ 0xfe).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        for &b in inst.group_path.as_bytes() {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2 ^ u64::from(b)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        }
+        h1 = splitmix64(h1 ^ (is_live.wrapping_mul(0x517c_c1b7_2722_0a95)));
+        h2 = splitmix64(h2 ^ ((is_live + 1).wrapping_mul(0x2545_f491_4f6c_dd1d)));
+        acc1 = acc1.wrapping_add(h1);
+        acc2 = acc2.wrapping_add(h2);
+        count += 1;
+    }
+    (count, acc1, acc2)
+}
+
 /// Return cached per-session chat badges for `profile`, doing ZERO `chat.jsonl`
-/// opens or JSON parses when idle (unchanged `stat()` signature and either no
-/// active badges to decay or within `CHAT_BADGE_CACHE_TTL`).
-fn cached_profile_chat_badges(
-    profile: &str,
-    instances: &[&Instance],
-) -> HashMap<String, crate::session::chat::SessionChatBadge> {
+/// opens, ZERO JSON parses, ZERO string allocations, and ZERO map clones when
+/// idle (unchanged `stat()` signature and either no active badges to decay or
+/// within `CHAT_BADGE_CACHE_TTL`).
+fn cached_profile_chat_badges(profile: &str, instances: &[&Instance]) -> SharedChatBadgeMap {
     use crate::session::chat::{
-        chat_activity_signature, compute_session_chat_badges, DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+        chat_activity_signature, compute_session_chat_badges_for_targets, ChatBadgeTarget,
+        DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
     };
 
-    if instances.is_empty() || instances.iter().all(|i| i.is_trashed()) {
-        return HashMap::new();
+    if instances.is_empty() {
+        return empty_chat_badges();
+    }
+    let instances_fp = fingerprint_chat_badge_instances(instances);
+    if instances_fp.0 == 0 {
+        return empty_chat_badges();
     }
 
     let Some(sig) = chat_activity_signature(profile) else {
-        return HashMap::new();
+        return empty_chat_badges();
     };
     if sig.log.is_none() {
         if let Ok(mut guard) = session_chat_badge_cache().lock() {
             guard.remove(profile);
         }
-        return HashMap::new();
+        return empty_chat_badges();
     }
-
-    let mut instances_fp: Vec<(String, String, bool)> = instances
-        .iter()
-        .filter(|i| !i.is_trashed())
-        .map(|i| {
-            (
-                i.id.clone(),
-                i.group_path.clone(),
-                i.effective_bucket() == crate::session::SessionBucket::Active,
-            )
-        })
-        .collect();
-    instances_fp.sort_unstable();
 
     let now = std::time::Instant::now();
     if let Ok(guard) = session_chat_badge_cache().lock() {
@@ -688,7 +727,7 @@ fn cached_profile_chat_badges(
             let ttl_ok = !has_active
                 || now.saturating_duration_since(entry.computed_at) < CHAT_BADGE_CACHE_TTL;
             if entry.sig == sig && entry.instances_fp == instances_fp && ttl_ok {
-                return entry.badges.clone();
+                return Arc::clone(&entry.badges);
             }
         }
     }
@@ -696,10 +735,22 @@ fn cached_profile_chat_badges(
     #[cfg(test)]
     CHAT_BADGE_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let owned: Vec<Instance> = instances.iter().map(|i| (*i).clone()).collect();
-    let badges = match compute_session_chat_badges(profile, &owned, DEFAULT_CHAT_ACTIVE_WINDOW_SECS)
-    {
-        Ok(map) => map,
+    let targets: Vec<ChatBadgeTarget> = instances
+        .iter()
+        .filter_map(|i| ChatBadgeTarget::from_instance(i))
+        .collect();
+    let badges = match compute_session_chat_badges_for_targets(
+        profile,
+        &targets,
+        DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
+    ) {
+        Ok(map) => {
+            if map.is_empty() {
+                empty_chat_badges()
+            } else {
+                Arc::new(map)
+            }
+        }
         Err(err) => {
             tracing::warn!(
                 target: "http.api.sessions",
@@ -707,7 +758,7 @@ fn cached_profile_chat_badges(
                 error = %err,
                 "failed to compute session chat badges"
             );
-            return HashMap::new();
+            return empty_chat_badges();
         }
     };
 
@@ -718,7 +769,7 @@ fn cached_profile_chat_badges(
                 sig,
                 computed_at: now,
                 instances_fp,
-                badges: badges.clone(),
+                badges: Arc::clone(&badges),
             },
         );
     }
@@ -1076,10 +1127,8 @@ pub async fn list_sessions(
                     .or_default()
                     .push(inst);
             }
-            let mut badges_by_profile: HashMap<
-                &str,
-                HashMap<String, crate::session::chat::SessionChatBadge>,
-            > = HashMap::with_capacity(by_profile.len());
+            let mut badges_by_profile: HashMap<&str, SharedChatBadgeMap> =
+                HashMap::with_capacity(by_profile.len());
             for (profile, prof_instances) in by_profile {
                 let prof_badges = cached_profile_chat_badges(profile, &prof_instances);
                 if !prof_badges.is_empty() {
@@ -12691,9 +12740,19 @@ mod chat_badge_session_response_tests {
             1
         );
 
-        // Second idle poll hits the cache (still 1 miss total).
+        // Second idle poll hits the cache (still 1 miss total) and shares the Arc without cloning.
         let b2 = cached_profile_chat_badges(profile, &refs);
         assert_eq!(b2, b1);
+        assert!(Arc::ptr_eq(&b1, &b2));
+        assert_eq!(
+            CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // Reordered instance slice still produces the identical order-independent fingerprint -> cache hit.
+        let reversed = [&p2, &p1];
+        let b2_rev = cached_profile_chat_badges(profile, &reversed);
+        assert!(Arc::ptr_eq(&b1, &b2_rev));
         assert_eq!(
             CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
             1
@@ -12707,6 +12766,16 @@ mod chat_badge_session_response_tests {
         assert_eq!(
             CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
             2
+        );
+
+        // Changing a session's group_path invalidates the 128-bit instance fingerprint.
+        let mut p1_moved = p1.clone();
+        p1_moved.group_path = "backend-team".to_string();
+        let moved_refs = [&p1_moved, &p2];
+        let _b4 = cached_profile_chat_badges(profile, &moved_refs);
+        assert_eq!(
+            CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+            3
         );
     }
 }

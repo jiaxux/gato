@@ -1131,9 +1131,11 @@ impl AgentChatDialog {
     }
 
     fn rebuild_feed(&mut self, width: usize) {
-        self.wrapped.clear();
-        self.msg_ranges.clear();
-        let messages: Vec<ChatMessage> = self.filtered_messages().into_iter().cloned().collect();
+        let mut wrapped = std::mem::take(&mut self.wrapped);
+        wrapped.clear();
+        let mut msg_ranges = std::mem::take(&mut self.msg_ranges);
+        msg_ranges.clear();
+        let messages = self.filtered_messages();
 
         if messages.is_empty() {
             let empty_msg = if self.loading {
@@ -1151,7 +1153,7 @@ impl AgentChatDialog {
                 )
             };
             for row in wrap_text(&empty_msg, width) {
-                self.wrapped.push(CachedFeedLine {
+                wrapped.push(CachedFeedLine {
                     msg_seq: None,
                     rail_tone: None,
                     is_header: false,
@@ -1161,6 +1163,8 @@ impl AgentChatDialog {
                     }],
                 });
             }
+            self.wrapped = wrapped;
+            self.msg_ranges = msg_ranges;
             self.wrap_width = width;
             self.cached_revision = self.revision;
             return;
@@ -1168,8 +1172,8 @@ impl AgentChatDialog {
 
         // Reserve 2 columns for the colored per-agent left rail (`┃ `).
         let body_width = width.saturating_sub(2).max(1);
-        for msg in &messages {
-            let start_line = self.wrapped.len();
+        for msg in messages {
+            let start_line = wrapped.len();
             let ts = msg.ts.with_timezone(&chrono::Local).format("%H:%M:%S");
             let from_tone = actor_tone(&msg.from_id);
             let to_tone = match msg.to_id.as_deref() {
@@ -1224,7 +1228,7 @@ impl AgentChatDialog {
                 });
             }
 
-            self.wrapped.push(CachedFeedLine {
+            wrapped.push(CachedFeedLine {
                 msg_seq: Some(msg.seq),
                 rail_tone: Some(from_tone),
                 is_header: true,
@@ -1235,7 +1239,7 @@ impl AgentChatDialog {
             for logical_line in msg.body.lines() {
                 pushed_body = true;
                 if logical_line.is_empty() {
-                    self.wrapped.push(CachedFeedLine {
+                    wrapped.push(CachedFeedLine {
                         msg_seq: Some(msg.seq),
                         rail_tone: Some(from_tone),
                         is_header: false,
@@ -1245,7 +1249,7 @@ impl AgentChatDialog {
                 }
                 let tokens = tokenize_inline_body(logical_line);
                 for wrapped_row in wrap_styled_segments(tokens, body_width) {
-                    self.wrapped.push(CachedFeedLine {
+                    wrapped.push(CachedFeedLine {
                         msg_seq: Some(msg.seq),
                         rail_tone: Some(from_tone),
                         is_header: false,
@@ -1254,7 +1258,7 @@ impl AgentChatDialog {
                 }
             }
             if !pushed_body {
-                self.wrapped.push(CachedFeedLine {
+                wrapped.push(CachedFeedLine {
                     msg_seq: Some(msg.seq),
                     rail_tone: Some(from_tone),
                     is_header: false,
@@ -1262,10 +1266,10 @@ impl AgentChatDialog {
                 });
             }
 
-            let end_line = self.wrapped.len().saturating_sub(1);
-            self.msg_ranges.push((msg.seq, start_line, end_line));
+            let end_line = wrapped.len().saturating_sub(1);
+            msg_ranges.push((msg.seq, start_line, end_line));
 
-            self.wrapped.push(CachedFeedLine {
+            wrapped.push(CachedFeedLine {
                 msg_seq: None,
                 rail_tone: None,
                 is_header: false,
@@ -1274,14 +1278,15 @@ impl AgentChatDialog {
         }
 
         // Remove trailing blank spacer so `follow_tail` lands cleanly on the last message line.
-        if self
-            .wrapped
+        if wrapped
             .last()
             .is_some_and(|line| line.msg_seq.is_none() && line.segments.is_empty())
         {
-            self.wrapped.pop();
+            wrapped.pop();
         }
 
+        self.wrapped = wrapped;
+        self.msg_ranges = msg_ranges;
         self.wrap_width = width;
         self.cached_revision = self.revision;
     }
@@ -1499,6 +1504,10 @@ fn is_path_start_boundary(bytes: &[u8], i: usize) -> bool {
         return true;
     }
     let prev = bytes[i - 1];
+    // Never treat `://` in URLs (`https://host/a.rs`) as a start boundary for `//host/a.rs`.
+    if prev == b':' && bytes.get(i..i + 2) == Some(b"//") {
+        return false;
+    }
     prev.is_ascii_whitespace()
         || matches!(
             prev,
@@ -1701,11 +1710,28 @@ fn match_mention(bytes: &[u8], start: usize) -> Option<usize> {
 fn match_file_path(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut end = start;
+    // Exclude `:` from the main path-body scan so `:` start boundaries cannot
+    // cause O(N²) re-scanning on colon-heavy inputs (e.g. `a:a:a:...` or hex dumps).
     while end < bytes.len() {
         let b = bytes[end];
-        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'~' | b':' | b'+')
-        {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'~' | b'+') {
             end += 1;
+        } else {
+            break;
+        }
+    }
+    // Optionally consume up to two `:digits` (`:line` or `:line:col`) suffixes,
+    // bounding cross-colon lookahead to O(1) per token.
+    for _ in 0..2 {
+        if end + 1 < bytes.len() && bytes[end] == b':' && bytes[end + 1].is_ascii_digit() {
+            let mut next = end + 1;
+            while next < bytes.len() && bytes[next].is_ascii_digit() {
+                next += 1;
+            }
+            if next < bytes.len() && (bytes[next].is_ascii_alphanumeric() || bytes[next] == b'_') {
+                break;
+            }
+            end = next;
         } else {
             break;
         }
@@ -2367,8 +2393,8 @@ mod tests {
         assert!(
             !tokens
                 .iter()
-                .any(|t| t.tone == SpanTone::FilePath && t.text.contains("https://")),
-            "URL must not highlight as file path: {tokens:?}"
+                .any(|t| t.tone == SpanTone::FilePath && t.text.contains("a.co")),
+            "URL must not highlight any slice as file path: {tokens:?}"
         );
 
         // Styled wrapping preserves tones across line splits and handles Unicode cleanly.
@@ -2386,6 +2412,44 @@ mod tests {
             .iter()
             .flatten()
             .any(|seg| seg.tone == SpanTone::FilePath));
+    }
+
+    #[test]
+    fn inline_tokenizer_stays_linear_on_64k_colon_runs_and_rejects_url_paths() {
+        // Pathological 64 KiB colon-heavy inputs must finish in linear time (O(N)),
+        // not O(N²), and preserve exact text round-trip.
+        for payload in [
+            "a:".repeat(32_000),
+            "1:".repeat(32_000),
+            format!("{} file:src/foo/bar.rs:42:7", "ab:".repeat(20_000)),
+        ] {
+            let started = std::time::Instant::now();
+            let tokens = tokenize_inline_body(&payload);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(250),
+                "tokenize_inline_body took {elapsed:?} on {} bytes (expected linear O(N))",
+                payload.len()
+            );
+            let rejoined: String = tokens.iter().map(|t| t.text.as_str()).collect();
+            assert_eq!(rejoined, payload);
+        }
+
+        // Prefix `file:` still yields `src/foo/bar.rs:42:7` as a FilePath.
+        let prefixed = tokenize_inline_body("file:src/foo/bar.rs:42:7");
+        assert!(
+            prefixed
+                .iter()
+                .any(|t| t.tone == SpanTone::FilePath && t.text == "src/foo/bar.rs:42:7"),
+            "expected colon-prefixed path:line:col in {prefixed:?}"
+        );
+
+        // Full URL must never re-match `//host/a.rs` as a FilePath.
+        let url_tokens = tokenize_inline_body("see https://host/a.rs and http://example.com/b.ts");
+        assert!(
+            !url_tokens.iter().any(|t| t.tone == SpanTone::FilePath),
+            "URLs must not produce FilePath tokens: {url_tokens:?}"
+        );
     }
 
     #[test]

@@ -571,22 +571,23 @@ impl AskAgentDialog {
             let full_tools_need = tool_cols(src_tool_full) + tool_cols(dst_tool_full);
             let titles_need = source.title.width() + target.title.width();
 
-            let (src_tool_str, dst_tool_str) = if titles_need + full_tools_need <= content_budget {
-                (src_tool_full.to_string(), dst_tool_full.to_string())
-            } else {
-                let src_short = compact_tool_name(src_tool_full);
-                let dst_short = compact_tool_name(dst_tool_full);
-                let short_tools_need = tool_cols(src_short) + tool_cols(dst_short);
-                if titles_need + short_tools_need <= content_budget
-                    || content_budget.saturating_sub(short_tools_need) >= 16
-                {
-                    (src_short.to_string(), dst_short.to_string())
+            let (src_tool_str, dst_tool_str): (&str, &str) =
+                if titles_need + full_tools_need <= content_budget {
+                    (src_tool_full, dst_tool_full)
                 } else {
-                    (String::new(), String::new())
-                }
-            };
+                    let src_short = compact_tool_name(src_tool_full);
+                    let dst_short = compact_tool_name(dst_tool_full);
+                    let short_tools_need = tool_cols(src_short) + tool_cols(dst_short);
+                    if titles_need + short_tools_need <= content_budget
+                        || content_budget.saturating_sub(short_tools_need) >= 16
+                    {
+                        (src_short, dst_short)
+                    } else {
+                        ("", "")
+                    }
+                };
 
-            let used_tools = tool_cols(&src_tool_str) + tool_cols(&dst_tool_str);
+            let used_tools = tool_cols(src_tool_str) + tool_cols(dst_tool_str);
             let title_budget = content_budget.saturating_sub(used_tools).max(4);
             let (src_budget, dst_budget) =
                 split_pair_budget(source.title.width(), target.title.width(), title_budget);
@@ -805,11 +806,9 @@ impl AskAgentDialog {
                         "  "
                     };
                     // Subtle `1`..`9` index marker for `Alt+1`..`Alt+9` quick-pick on the first 9 rows.
-                    let idx_marker = if peer_idx < 9 {
-                        format!("{} ", peer_idx + 1)
-                    } else {
-                        "  ".to_string()
-                    };
+                    const QUICK_PICK_MARKERS: [&str; 9] =
+                        ["1 ", "2 ", "3 ", "4 ", "5 ", "6 ", "7 ", "8 ", "9 "];
+                    let idx_marker = QUICK_PICK_MARKERS.get(peer_idx).copied().unwrap_or("  ");
                     let dot = "● ";
                     let title_budget = avail_w
                         .saturating_sub(
@@ -1014,7 +1013,7 @@ impl AskAgentDialog {
             );
             // Overlay live `@peer` and `#N` highlights directly onto rendered cells
             // without disturbing `tui_input` cursor positioning or horizontal scrolling.
-            if !self.prompt_input.value().is_empty() {
+            if self.prompt_input.value().contains(['@', '#']) {
                 paint_prompt_token_highlights(frame.buffer_mut(), field_rect, 2, theme);
             }
         }
@@ -1106,23 +1105,32 @@ fn state_rank(state: &str) -> u8 {
 }
 
 fn compact_tool_name(tool: &str) -> &str {
-    match tool.to_ascii_lowercase().as_str() {
-        "antigravity" => "agy",
-        "opencode" => "ocode",
-        "copilot" => "cop",
-        _ => tool,
+    if tool.eq_ignore_ascii_case("antigravity") {
+        "agy"
+    } else if tool.eq_ignore_ascii_case("opencode") {
+        "ocode"
+    } else if tool.eq_ignore_ascii_case("copilot") {
+        "cop"
+    } else {
+        tool
     }
 }
 
 fn tool_color(tool: &str, theme: &Theme) -> Color {
-    match tool.to_ascii_lowercase().as_str() {
-        "claude" => theme.waiting,
-        "codex" | "openai" => theme.running,
-        "antigravity" | "gemini" => theme.terminal_active,
-        "opencode" => theme.branch,
-        "cursor" => theme.sandbox,
-        "copilot" => theme.title,
-        _ => theme.accent,
+    if tool.eq_ignore_ascii_case("claude") {
+        theme.waiting
+    } else if tool.eq_ignore_ascii_case("codex") || tool.eq_ignore_ascii_case("openai") {
+        theme.running
+    } else if tool.eq_ignore_ascii_case("antigravity") || tool.eq_ignore_ascii_case("gemini") {
+        theme.terminal_active
+    } else if tool.eq_ignore_ascii_case("opencode") {
+        theme.branch
+    } else if tool.eq_ignore_ascii_case("cursor") {
+        theme.sandbox
+    } else if tool.eq_ignore_ascii_case("copilot") {
+        theme.title
+    } else {
+        theme.accent
     }
 }
 
@@ -1140,59 +1148,60 @@ fn split_pair_budget(a_need: usize, b_need: usize, total: usize) -> (usize, usiz
     }
 }
 
+#[inline]
+fn cell_ascii(buf: &Buffer, x: u16, y: u16) -> Option<u8> {
+    let bytes = buf[(x, y)].symbol().as_bytes();
+    (bytes.len() == 1 && bytes[0].is_ascii()).then_some(bytes[0])
+}
+
 /// Overlay crisp live highlighting for `@peer` mentions and `#N` message refs
 /// onto the already-rendered prompt input row, leaving the inverse cursor cell
 /// (`bg == theme.accent`) and `tui_input` cursor positioning completely intact.
+///
+/// Scans `Buffer` cells inline with zero heap allocations.
 fn paint_prompt_token_highlights(
     buf: &mut Buffer,
     field_rect: Rect,
     prefix_cols: u16,
     theme: &Theme,
 ) {
-    if field_rect.height == 0 || field_rect.width <= prefix_cols {
+    let area = field_rect.intersection(buf.area);
+    if area.height == 0 || area.width <= prefix_cols {
         return;
     }
-    let y = field_rect.y;
-    let start_x = field_rect.x.saturating_add(prefix_cols);
-    let end_x = field_rect.right();
+    let y = area.y;
+    let start_x = area.x.saturating_add(prefix_cols);
+    let end_x = area.right();
     let cols = usize::from(end_x.saturating_sub(start_x));
     if cols == 0 {
         return;
     }
 
-    let mut ascii: Vec<Option<u8>> = Vec::with_capacity(cols);
-    for offset in 0..cols {
-        let sym = buf[(start_x + offset as u16, y)].symbol();
-        let bytes = sym.as_bytes();
-        if bytes.len() == 1 && bytes[0].is_ascii() {
-            ascii.push(Some(bytes[0]));
-        } else {
-            ascii.push(None);
-        }
-    }
-
     let mut i = 0usize;
     while i < cols {
-        match ascii[i] {
+        match cell_ascii(buf, start_x + i as u16, y) {
             Some(b'@') => {
                 let boundary = i == 0
-                    || ascii[i - 1].is_none_or(|prev| {
+                    || cell_ascii(buf, start_x + (i - 1) as u16, y).is_none_or(|prev| {
                         !(prev.is_ascii_alphanumeric()
                             || matches!(prev, b'_' | b'.' | b'-' | b'/' | b'+'))
                     });
                 if boundary
                     && i + 1 < cols
-                    && ascii[i + 1].is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && cell_ascii(buf, start_x + (i + 1) as u16, y)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
                 {
                     let mut end = i + 2;
                     while end < cols
-                        && ascii[end].is_some_and(|c| {
+                        && cell_ascii(buf, start_x + end as u16, y).is_some_and(|c| {
                             c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')
                         })
                     {
                         end += 1;
                     }
-                    while end > i + 1 && ascii[end - 1] == Some(b'.') {
+                    while end > i + 1
+                        && cell_ascii(buf, start_x + (end - 1) as u16, y) == Some(b'.')
+                    {
                         end -= 1;
                     }
                     if end > i + 1 {
@@ -1211,18 +1220,22 @@ fn paint_prompt_token_highlights(
             }
             Some(b'#') => {
                 let boundary = i == 0
-                    || ascii[i - 1].is_none_or(|prev| {
+                    || cell_ascii(buf, start_x + (i - 1) as u16, y).is_none_or(|prev| {
                         !(prev.is_ascii_alphanumeric()
                             || matches!(prev, b'_' | b'/' | b'.' | b'-' | b'&' | b':'))
                     });
                 if boundary {
                     let mut end = i + 1;
-                    while end < cols && ascii[end].is_some_and(|c| c.is_ascii_digit()) {
+                    while end < cols
+                        && cell_ascii(buf, start_x + end as u16, y)
+                            .is_some_and(|c| c.is_ascii_digit())
+                    {
                         end += 1;
                     }
                     let digits = end - (i + 1);
                     let trailing_ok = end == cols
-                        || ascii[end].is_none_or(|c| !(c.is_ascii_alphanumeric() || c == b'_'));
+                        || cell_ascii(buf, start_x + end as u16, y)
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == b'_'));
                     if (1..=6).contains(&digits) && trailing_ok {
                         for idx in i..end {
                             let cell = &mut buf[(start_x + idx as u16, y)];

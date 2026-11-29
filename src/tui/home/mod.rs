@@ -9219,7 +9219,7 @@ impl HomeView {
             return false;
         }
 
-        let decay_due = !self.chat_badges.is_empty()
+        let decay_due = self.chat_badges.values().any(|b| b.recently_active)
             && self
                 .last_chat_badge_refresh
                 .is_none_or(|t| now.saturating_duration_since(t) >= CHAT_BADGE_DECAY_INTERVAL);
@@ -9301,28 +9301,43 @@ impl HomeView {
             self.last_chat_badge_extra_sigs = sigs.into_iter().collect();
         }
 
-        let default_profile = self.config_profile();
-        let mut work_items: Vec<(String, Vec<Instance>)> =
+        let mut work_items: Vec<(String, Vec<crate::session::chat::ChatBadgeTarget>)> =
             Vec::with_capacity(profiles_with_logs.len());
-        for profile in profiles_with_logs {
-            let matching: Vec<Instance> = if self.active_profile.is_some() {
-                self.instances.values().cloned().collect()
-            } else {
-                self.instances
+        if self.active_profile.is_some() {
+            if let Some(profile) = profiles_with_logs.into_iter().next() {
+                let targets: Vec<crate::session::chat::ChatBadgeTarget> = self
+                    .instances
                     .values()
-                    .filter(|inst| {
-                        let inst_profile = if inst.source_profile.is_empty() {
-                            default_profile.as_str()
-                        } else {
-                            inst.source_profile.as_str()
-                        };
-                        inst_profile == profile
-                    })
-                    .cloned()
-                    .collect()
-            };
-            if !matching.is_empty() {
-                work_items.push((profile, matching));
+                    .filter_map(crate::session::chat::ChatBadgeTarget::from_instance)
+                    .collect();
+                if !targets.is_empty() {
+                    work_items.push((profile, targets));
+                }
+            }
+        } else {
+            let default_profile = self.config_profile();
+            let mut buckets: HashMap<String, Vec<crate::session::chat::ChatBadgeTarget>> =
+                profiles_with_logs
+                    .into_iter()
+                    .map(|p| (p, Vec::new()))
+                    .collect();
+            for inst in self.instances.values() {
+                let inst_profile = if inst.source_profile.is_empty() {
+                    default_profile.as_str()
+                } else {
+                    inst.source_profile.as_str()
+                };
+                if let Some(bucket) = buckets.get_mut(inst_profile) {
+                    if let Some(target) = crate::session::chat::ChatBadgeTarget::from_instance(inst)
+                    {
+                        bucket.push(target);
+                    }
+                }
+            }
+            for (profile, targets) in buckets {
+                if !targets.is_empty() {
+                    work_items.push((profile, targets));
+                }
             }
         }
 
@@ -9345,10 +9360,10 @@ impl HomeView {
             let mut merged: HashMap<String, crate::session::chat::SessionChatBadge> =
                 HashMap::new();
             let mut any_ok = false;
-            for (profile, instances) in work_items {
-                match crate::session::chat::compute_session_chat_badges(
+            for (profile, targets) in work_items {
+                match crate::session::chat::compute_session_chat_badges_for_targets(
                     &profile,
-                    &instances,
+                    &targets,
                     crate::session::chat::DEFAULT_CHAT_ACTIVE_WINDOW_SECS,
                 ) {
                     Ok(map) => {

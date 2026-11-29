@@ -680,4 +680,112 @@ describe("AgentChatDrawer", () => {
     expect(msg2.getAttribute("data-thread-state")).toBe("active");
     expect(msg4.getAttribute("data-thread-state")).toBe("dimmed");
   });
+
+  it("tokenizes pathological 60 KB alphanumeric, slash, and unclosed-backtick bodies in linear time", async () => {
+    const pathologicalBody = [
+      "a".repeat(60_000),
+      `a${"/b".repeat(5_000)}`,
+      `\`${"x".repeat(10_000)}`,
+      "See src/app.ts for @backend about #1.",
+    ].join("\n");
+
+    const heavyMessages: ChatMessage[] = [
+      INITIAL_MESSAGES[0]!,
+      {
+        ...INITIAL_MESSAGES[1]!,
+        seq: 2,
+        reply_to: null,
+        kind: "message",
+        body: pathologicalBody,
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return jsonResponse({ profile: "main", peers: PEERS });
+      }
+      return jsonResponse({ profile: "main", messages: heavyMessages, latest_seq: 2 });
+    });
+
+    const t0 = performance.now();
+    const { getByTestId } = render(<AgentChatDrawer onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-2")).toBeTruthy();
+    });
+    const elapsedMs = performance.now() - t0;
+
+    // Linear tokenization finishes in a few ms (previously >1,500 ms due to O(N²) backtracking).
+    expect(elapsedMs).toBeLessThan(1000);
+
+    const msg2 = getByTestId("chat-message-2");
+    expect(Array.from(msg2.querySelectorAll('[data-chat-token="path"]')).map((el) => el.textContent)).toEqual([
+      "src/app.ts",
+    ]);
+    expect(Array.from(msg2.querySelectorAll('[data-chat-token="mention"]')).map((el) => el.textContent)).toEqual([
+      "@backend",
+    ]);
+    expect(Array.from(msg2.querySelectorAll('[data-chat-token="ref"]')).map((el) => el.textContent)).toEqual(["#1"]);
+  });
+
+  it("ignores card hover while a thread is pinned and clears cleanly on unpin", async () => {
+    const threadedMessages: ChatMessage[] = [
+      ...INITIAL_MESSAGES,
+      {
+        seq: 3,
+        ts: "2026-11-29T10:02:00Z",
+        from_id: "peer-frontend",
+        from_title: "frontend",
+        from_tool: "codex",
+        to_id: null,
+        to_group: null,
+        to_title: "@all",
+        reply_to: null,
+        kind: "broadcast",
+        body: "Unrelated note.",
+        delivered: true,
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return jsonResponse({ profile: "main", peers: PEERS });
+      }
+      return jsonResponse({ profile: "main", messages: threadedMessages, latest_seq: 3 });
+    });
+
+    const { getByTestId } = render(<AgentChatDrawer onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-3")).toBeTruthy();
+    });
+
+    const msg1 = getByTestId("chat-message-1");
+    const msg2 = getByTestId("chat-message-2");
+    const msg3 = getByTestId("chat-message-3");
+
+    // Hover #1, then click #2 to pin thread {1, 2}.
+    fireEvent.mouseEnter(msg1);
+    fireEvent.click(msg2);
+    expect(msg2.getAttribute("data-thread-pinned")).toBe("true");
+    expect(msg1.getAttribute("data-thread-state")).toBe("active");
+    expect(msg2.getAttribute("data-thread-state")).toBe("active");
+    expect(msg3.getAttribute("data-thread-state")).toBe("dimmed");
+
+    // Hovering unrelated #3 while #2 is pinned must not disturb the pinned highlight.
+    fireEvent.mouseEnter(msg3);
+    expect(msg2.getAttribute("data-thread-pinned")).toBe("true");
+    expect(msg1.getAttribute("data-thread-state")).toBe("active");
+    expect(msg2.getAttribute("data-thread-state")).toBe("active");
+    expect(msg3.getAttribute("data-thread-state")).toBe("dimmed");
+
+    // Unpinning #2 returns all cards cleanly to idle (no stale hover on #1 or #3).
+    fireEvent.click(msg2);
+    expect(msg2.getAttribute("data-thread-pinned")).toBeNull();
+    expect(msg1.getAttribute("data-thread-state")).toBe("idle");
+    expect(msg2.getAttribute("data-thread-state")).toBe("idle");
+    expect(msg3.getAttribute("data-thread-state")).toBe("idle");
+  });
 });

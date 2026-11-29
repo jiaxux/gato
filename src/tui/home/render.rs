@@ -1788,18 +1788,39 @@ fn activity_column_padding(
 /// Format a session's sidebar chat badge `(text, is_unread)` when it has
 /// unread chat messages (`✦{unread}`) or recent chat activity (`✦`).
 /// Archived/trashed rows stay quiet.
+///
+/// Uses borrowed static literals for `recently_active` and unread counts
+/// `1..=9` so the 60fps sidebar loop allocates zero heap strings on common rows.
 fn format_chat_badge(
     badge: Option<&crate::session::chat::SessionChatBadge>,
     archived_or_trashed: bool,
-) -> Option<(String, bool)> {
+    leading_space: bool,
+) -> Option<(Cow<'static, str>, bool)> {
+    const UNREAD_WITH_SPACE: [&str; 9] = [
+        " ✦1", " ✦2", " ✦3", " ✦4", " ✦5", " ✦6", " ✦7", " ✦8", " ✦9",
+    ];
+    const UNREAD_NO_SPACE: [&str; 9] = ["✦1", "✦2", "✦3", "✦4", "✦5", "✦6", "✦7", "✦8", "✦9"];
+
     if archived_or_trashed {
         return None;
     }
     let b = badge?;
     if b.unread > 0 {
-        Some((format!("✦{}", b.unread), true))
+        let text = if b.unread <= 9 {
+            let table = if leading_space {
+                &UNREAD_WITH_SPACE
+            } else {
+                &UNREAD_NO_SPACE
+            };
+            Cow::Borrowed(table[b.unread - 1])
+        } else if leading_space {
+            Cow::Owned(format!(" ✦{}", b.unread))
+        } else {
+            Cow::Owned(format!("✦{}", b.unread))
+        };
+        Some((text, true))
     } else if b.recently_active {
-        Some(("✦".to_string(), false))
+        Some((Cow::Borrowed(if leading_space { " ✦" } else { "✦" }), false))
     } else {
         None
     }
@@ -3438,6 +3459,7 @@ impl HomeView {
                 if let Some((badge_str, is_unread)) = format_chat_badge(
                     self.chat_badges.get(&inst.id),
                     inst.is_archived() || inst.is_trashed(),
+                    true,
                 ) {
                     let list_w = list_width as usize;
                     let ssh_min_reserve = if inst.ssh_host().is_some()
@@ -3448,16 +3470,15 @@ impl HomeView {
                         0
                     };
                     let chat_budget = list_w.saturating_sub(used_width + ssh_min_reserve);
-                    let full_w = 1 + unicode_width::UnicodeWidthStr::width(badge_str.as_str());
-                    let chosen: Option<Cow<'static, str>> = if full_w <= chat_budget {
-                        Some(Cow::Owned(format!(" {badge_str}")))
+                    let full_w = unicode_width::UnicodeWidthStr::width(badge_str.as_ref());
+                    let chosen: Option<(Cow<'static, str>, usize)> = if full_w <= chat_budget {
+                        Some((badge_str, full_w))
                     } else if is_unread && 2 <= chat_budget {
-                        Some(Cow::Borrowed(" ✦"))
+                        Some((Cow::Borrowed(" ✦"), 2))
                     } else {
                         None
                     };
-                    if let Some(rendered) = chosen {
-                        let w = unicode_width::UnicodeWidthStr::width(rendered.as_ref());
+                    if let Some((rendered, w)) = chosen {
                         let style = chat_badge_style(is_unread, is_selected, theme);
                         line_spans.push(Span::styled(rendered, style));
                         used_width += w;
@@ -3827,21 +3848,21 @@ impl HomeView {
         // title; coexists cleanly with SSH / branch subtitles on Row 2.
         let raw_title_w = unicode_width::UnicodeWidthStr::width(raw_title.as_ref());
         let min_title_keep = raw_title_w.min(4);
-        let card_chat_badge: Option<(Cow<'static, str>, bool, usize)> = format_chat_badge(
-            self.chat_badges.get(&inst.id),
-            archived_or_trashed,
-        )
-        .and_then(|(badge_str, is_unread)| {
-            let full_w = unicode_width::UnicodeWidthStr::width(badge_str.as_str());
-            if used_prefix + min_title_keep + 1 + (full_w + 1) + trailing_status <= list_w {
-                Some((Cow::Owned(badge_str), is_unread, full_w))
-            } else if is_unread && used_prefix + min_title_keep + 1 + 2 + trailing_status <= list_w
-            {
-                Some((Cow::Borrowed("✦"), true, 1))
-            } else {
-                None
-            }
-        });
+        let card_chat_badge: Option<(Cow<'static, str>, bool, usize)> =
+            format_chat_badge(self.chat_badges.get(&inst.id), archived_or_trashed, false).and_then(
+                |(badge_str, is_unread)| {
+                    let full_w = unicode_width::UnicodeWidthStr::width(badge_str.as_ref());
+                    if used_prefix + min_title_keep + 1 + (full_w + 1) + trailing_status <= list_w {
+                        Some((badge_str, is_unread, full_w))
+                    } else if is_unread
+                        && used_prefix + min_title_keep + 1 + 2 + trailing_status <= list_w
+                    {
+                        Some((Cow::Borrowed("✦"), true, 1))
+                    } else {
+                        None
+                    }
+                },
+            );
         let chat_reserve = card_chat_badge.as_ref().map_or(0, |(_, _, w)| w + 1);
         let trailing_right = chat_reserve + trailing_status;
         let max_title_cols = list_w.saturating_sub(used_prefix + trailing_right + 1);

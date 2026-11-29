@@ -43,6 +43,7 @@ pub(crate) struct LazygitPopup {
     parser: Arc<Mutex<vt100::Parser>>,
     exited: Arc<AtomicBool>,
     seen_output: Arc<AtomicBool>,
+    cursor_hidden: Arc<AtomicBool>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -118,11 +119,13 @@ impl LazygitPopup {
         let parser = Arc::new(Mutex::new(vt100::Parser::new(init_rows, init_cols, 0)));
         let exited = Arc::new(AtomicBool::new(false));
         let seen_output = Arc::new(AtomicBool::new(false));
+        let cursor_hidden = Arc::new(AtomicBool::new(false));
         let pty_size = Arc::new(Mutex::new((init_cols, init_rows)));
 
         let parser_bg = Arc::clone(&parser);
         let exited_bg = Arc::clone(&exited);
         let seen_output_bg = Arc::clone(&seen_output);
+        let cursor_hidden_bg = Arc::clone(&cursor_hidden);
         let writer_bg = Arc::clone(&writer);
         let pty_size_bg = Arc::clone(&pty_size);
         let wake_bg = Arc::clone(&wake);
@@ -132,18 +135,24 @@ impl LazygitPopup {
             .spawn(move || {
                 let mut buf = [0u8; 8192];
                 let mut query_tail = Vec::new();
+                let mut saw_output = false;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             let cursor_1based = if let Ok(mut p) = parser_bg.lock() {
                                 p.process(&buf[..n]);
-                                let (r, c) = p.screen().cursor_position();
+                                let screen = p.screen();
+                                cursor_hidden_bg.store(screen.hide_cursor(), Ordering::Release);
+                                let (r, c) = screen.cursor_position();
                                 (r.saturating_add(1), c.saturating_add(1))
                             } else {
                                 (1, 1)
                             };
-                            seen_output_bg.store(true, Ordering::Release);
+                            if !saw_output {
+                                seen_output_bg.store(true, Ordering::Release);
+                                saw_output = true;
+                            }
                             let (cols, rows) = pty_size_bg
                                 .lock()
                                 .map(|sz| *sz)
@@ -178,6 +187,7 @@ impl LazygitPopup {
             parser,
             exited,
             seen_output,
+            cursor_hidden,
             writer,
             master: pair.master,
             child,
@@ -202,15 +212,17 @@ impl LazygitPopup {
     /// (`Ctrl+G`, or plain `q` outside active text inputs), otherwise forwards
     /// the encoded VT bytes to the PTY.
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        let seen_output = self.seen_output.load(Ordering::Acquire);
-        let cursor_hidden = self
-            .parser
-            .lock()
-            .ok()
-            .map(|p| p.screen().hide_cursor())
-            .unwrap_or(false);
-        if should_close_on_key(key, seen_output, cursor_hidden) {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('g' | 'G'))
+        {
             return true;
+        }
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('q')) {
+            let seen_output = self.seen_output.load(Ordering::Acquire);
+            let cursor_hidden = self.cursor_hidden.load(Ordering::Acquire);
+            if should_close_on_key(key, seen_output, cursor_hidden) {
+                return true;
+            }
         }
         if let Some(bytes) = encode_key_event(key) {
             if let Ok(mut w) = self.writer.lock() {
