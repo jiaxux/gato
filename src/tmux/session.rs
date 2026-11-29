@@ -814,22 +814,34 @@ impl Session {
         let deadline = std::time::Instant::now() + max_wait;
         let ready_marker = ready_marker.map(str::to_lowercase);
         let mut last: Option<String> = None;
-        while std::time::Instant::now() < deadline {
-            std::thread::sleep(poll_interval);
+        let mut first_attempt = true;
+        loop {
+            if !first_attempt {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                std::thread::sleep(poll_interval.min(deadline - now));
+            }
+            first_attempt = false;
             let Ok(now) = self.capture_pane(5) else {
                 continue;
             };
+            // `capture_pane` includes ANSI escape codes (`-e`); strip them before
+            // matching `ready_marker` so styled footers (e.g. Antigravity's
+            // `? for shortcuts`) match immediately instead of burning `max_wait`.
             if let Some(marker) = ready_marker.as_deref() {
-                if now.to_lowercase().contains(marker) {
+                if pane_matches_ready_marker(&now, marker) {
                     return;
                 }
                 continue;
             }
-            if now.trim().len() > 20 {
-                if last.as_deref() == Some(now.as_str()) {
+            let plain = super::utils::strip_ansi(&now);
+            if plain.trim().len() > 20 {
+                if last.as_deref() == Some(plain.as_str()) {
                     return;
                 }
-                last = Some(now);
+                last = Some(plain);
             }
         }
     }
@@ -1363,9 +1375,11 @@ impl Session {
             Self::send_via_paste_buffer(&target, text)?;
         } else {
             let payload = pad_slash_command_for_autocomplete(text);
+            // Exit tmux copy-mode (if active) and send literal keys in a single
+            // tmux invocation (`;` chains commands in one client-server roundtrip).
             // `--` ends option parsing so lines beginning with `-` (markdown
             // bullets, CLI flags in prompts) are not misread as tmux flags.
-            Self::tmux_send(&target, &["-l", "--", &payload])?;
+            Self::tmux_cancel_copy_mode_and_send(&target, &["-l", "--", &payload])?;
         }
 
         if enter_delay_ms > 0 {
@@ -1802,8 +1816,26 @@ impl Session {
             bail!("tmux load-buffer failed (status={:?})", status.code());
         }
 
+        // Exit tmux copy-mode (or any other pane mode) and paste with
+        // bracketed-paste markers in a single tmux client-server roundtrip:
+        // a scrolled-back pane in copy-mode drops bracketed-paste markers on
+        // `paste-buffer -p` and swallows the trailing `Enter` inside copy-mode.
+        // `copy-mode -q` is a no-op when the pane is not in any mode.
         let output = crate::tmux::tmux_command()
-            .args(["paste-buffer", "-d", "-p", "-b", &buf_name, "-t", target])
+            .args([
+                "copy-mode",
+                "-q",
+                "-t",
+                target,
+                ";",
+                "paste-buffer",
+                "-d",
+                "-p",
+                "-b",
+                &buf_name,
+                "-t",
+                target,
+            ])
             .output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1814,6 +1846,29 @@ impl Session {
                 .args(["delete-buffer", "-b", &buf_name])
                 .output();
             bail!("tmux paste-buffer failed: {}", stderr);
+        }
+
+        Ok(())
+    }
+
+    fn tmux_cancel_copy_mode_and_send(target: &str, args: &[&str]) -> Result<()> {
+        let output = crate::tmux::tmux_command()
+            .args([
+                "copy-mode",
+                "-q",
+                "-t",
+                target,
+                ";",
+                "send-keys",
+                "-t",
+                target,
+            ])
+            .args(args)
+            .output()?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("Failed to send keys: {}", stderr);
         }
 
         Ok(())
@@ -2030,6 +2085,15 @@ impl Drop for EphemeralEnvFile {
 /// single quotes here and must survive environment transport.
 fn script_shell_escape(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Match a lowercase `ready_marker` against a raw `-e` tmux pane capture after
+/// stripping ANSI escape sequences (so styled footers such as Antigravity's
+/// bold `?` + dim ` for shortcuts` match reliably).
+fn pane_matches_ready_marker(raw_capture: &str, marker_lower: &str) -> bool {
+    super::utils::strip_ansi(raw_capture)
+        .to_lowercase()
+        .contains(marker_lower)
 }
 
 /// Whether `text` should get a trailing space appended before being typed
@@ -2274,6 +2338,20 @@ mod tests {
     }
 
     #[test]
+    fn pane_matches_ready_marker_strips_ansi_sequences() {
+        let styled = "\x1b[1m?\x1b[0m\x1b[2m for shortcuts\x1b[0m\n";
+        assert!(pane_matches_ready_marker(styled, "? for shortcuts"));
+        assert!(pane_matches_ready_marker(
+            "\x1b[36mAsk Anything\x1b[0m",
+            "ask anything"
+        ));
+        assert!(!pane_matches_ready_marker(
+            "booting...\n",
+            "? for shortcuts"
+        ));
+    }
+
+    #[test]
     fn pads_slash_prefixed_messages_only() {
         let cases = [
             ("/audit", "/audit "),
@@ -2349,6 +2427,113 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "should have returned promptly once the marker appeared, not idled toward the bound: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn wait_until_ready_matches_ansi_styled_marker_promptly() {
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let guard = TmuxTestSession::new("aoe_test_ansi_ready_marker");
+        let name = guard.name().to_string();
+        let status = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &name,
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "sh",
+                "-c",
+                "printf '\\033[1m?\\033[0m\\033[2m for shortcuts\\033[0m\\n'; sleep 30",
+                ";",
+                "set-option",
+                "-t",
+                &name,
+                "pane-base-index",
+                "0",
+            ])
+            .status()
+            .expect("tmux new-session");
+        assert!(status.success());
+        refresh_session_cache();
+
+        let session = Session::from_name(&name);
+        wait_for_pane_text(&session, "for shortcuts");
+
+        let start = std::time::Instant::now();
+        session.wait_until_ready(std::time::Duration::from_secs(3), Some("? for shortcuts"));
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "ANSI-styled marker should match immediately without timing out: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn send_keys_with_delay_cancels_copy_mode_and_delivers_bracketed_paste() {
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let guard = TmuxTestSession::new("aoe_test_copymode_paste");
+        let name = guard.name().to_string();
+        let status = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &name,
+                "-x",
+                "120",
+                "-y",
+                "24",
+                "sh",
+                "-c",
+                "stty raw -echo; printf '\\033[?2004hREADY\\r\\n'; exec cat -v",
+                ";",
+                "set-option",
+                "-t",
+                &name,
+                "pane-base-index",
+                "0",
+            ])
+            .status()
+            .expect("tmux new-session");
+        assert!(status.success());
+        refresh_session_cache();
+
+        let session = Session::from_name(&name);
+        wait_for_pane_text(&session, "READY");
+
+        let pane_target = format!("{name}:^.0");
+        let cm = crate::tmux::tmux_command()
+            .args(["copy-mode", "-t", &pane_target])
+            .status()
+            .expect("tmux copy-mode");
+        assert!(cm.success());
+
+        session
+            .send_keys_with_delay("[gato chat #1]\nline2\n(Reply)", 50)
+            .expect("send_keys_with_delay should succeed even from copy-mode");
+
+        wait_for_pane_text(&session, "^[[200~[gato chat #1]^Mline2^M(Reply)^[[201~^M");
+        let mode_out = crate::tmux::tmux_command()
+            .args([
+                "display-message",
+                "-t",
+                &pane_target,
+                "-p",
+                "#{pane_in_mode}",
+            ])
+            .output()
+            .expect("query pane_in_mode");
+        assert_eq!(String::from_utf8_lossy(&mode_out.stdout).trim(), "0");
     }
 
     #[test]

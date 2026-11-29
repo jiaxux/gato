@@ -63,6 +63,14 @@ pub struct SessionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
     pub is_sandboxed: bool,
+    /// Display host for Remote SSH sessions (e.g. `gpu-box` or
+    /// `ubuntu@gpu-box:2222`), omitted for local/sandboxed sessions. Drives
+    /// the web sidebar's `ssh:<host>` pill badge and skips local git/diff UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    /// True when this Remote SSH session wraps its remote process in `tmux -L gato`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_remote_tmux: bool,
     /// True when the session was created with `--scratch`; the
     /// `project_path` points at an auto-provisioned directory under
     /// `<app_dir>/scratch/<id>/` that the deletion path removes. The web
@@ -401,6 +409,8 @@ impl SessionResponse {
                 .and_then(|w| w.base_branch.clone()),
             base_branch_override: inst.base_branch_override.clone(),
             is_sandboxed: inst.is_sandboxed(),
+            ssh_host: inst.ssh_display_host(),
+            ssh_remote_tmux: inst.ssh_info.as_ref().is_some_and(|s| s.remote_tmux),
             scratch: inst.scratch,
             favorited: inst.is_favorited(),
             color: inst.color.clone(),
@@ -462,7 +472,9 @@ impl SessionResponse {
             // config; the list and create handlers overlay that without a
             // per-row config read.
             #[cfg(feature = "serve")]
-            acp_capable: {
+            acp_capable: if inst.is_ssh() {
+                false
+            } else {
                 let resolved = inst
                     .agent_name
                     .as_deref()
@@ -514,7 +526,7 @@ impl SessionResponse {
             .iter()
             .map(|s| s.to_string())
             .collect(),
-            claude_fullscreen: claude_fullscreen && inst.tool == "claude",
+            claude_fullscreen: !inst.is_ssh() && claude_fullscreen && inst.tool == "claude",
             // A session converted by `attach_project` (#3103) has a real
             // `workspace_info`, so this lists both repos with no special case:
             // the structured view's repo-relative path rendering, the diff-repo
@@ -784,7 +796,7 @@ pub async fn list_sessions(
         #[cfg(feature = "serve")]
         {
             for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter()) {
-                if resp.acp_capable {
+                if resp.acp_capable || inst.is_ssh() {
                     continue;
                 }
                 let cfg = resolve_session_cfg(
@@ -844,6 +856,9 @@ pub async fn list_sessions(
             };
             for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter()) {
                 resp.default_name = crate::session::civilizations::is_default_civ_name(&inst.title);
+                if inst.is_ssh() {
+                    continue;
+                }
                 if inflight.contains(&inst.id) {
                     resp.smart_rename = SmartRenameState::Running;
                     continue;
@@ -884,6 +899,11 @@ pub async fn list_sessions(
             if let Some(defaults) = defaults_map.get(&session.profile) {
                 session.cleanup_defaults = defaults.clone();
             }
+            // Remote SSH sessions point at a remote filesystem path; never
+            // probe local git repositories for them.
+            if session.ssh_host.is_some() {
+                continue;
+            }
             let repo_path = session
                 .main_repo_path
                 .as_deref()
@@ -906,6 +926,9 @@ pub async fn list_sessions(
                 new_remote_owners.push((path, resolved));
             }
             for session in &mut sessions {
+                if session.ssh_host.is_some() {
+                    continue;
+                }
                 if session.remote_owner.is_none() {
                     let repo_path = session
                         .main_repo_path
@@ -5154,6 +5177,18 @@ pub struct CreateSessionBody {
     /// duplicate. See #3156.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Optional SSH host alias/destination to create a Remote SSH session.
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    /// Optional SSH username override.
+    #[serde(default)]
+    pub ssh_user: Option<String>,
+    /// Optional SSH port override.
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    /// Optional remote tmux persistence flag for Remote SSH sessions.
+    #[serde(default)]
+    pub ssh_remote_tmux: bool,
 }
 
 /// Hard cap on a single `idempotency_key`'s length, so one request cannot
@@ -5354,6 +5389,15 @@ pub(crate) struct CreateHookPlan {
     /// caller passed `trust_hooks: true` and a surface needed approval. `None`
     /// when nothing new needs recording (already trusted, or no hooks/MCP).
     trust_write: Option<(Option<String>, Option<String>)>,
+}
+
+impl CreateHookPlan {
+    pub(crate) fn empty() -> Self {
+        Self {
+            on_create: Vec::new(),
+            trust_write: None,
+        }
+    }
 }
 
 /// Resolve the repo's `on_create` hooks and the trust decision for a web-API
@@ -5678,6 +5722,10 @@ pub async fn create_session(
         body.base_branch = None;
         body.sandbox = false;
         body.sandbox_image = None;
+        body.ssh_host = None;
+        body.ssh_user = None;
+        body.ssh_port = None;
+        body.ssh_remote_tmux = false;
         // Do not let the client approve the repo's `on_create` host hooks: that
         // would run (and persist durable trust for) operator-repo commands from
         // a locked-down user. Reset to the untrusted default. See #7 review.
@@ -5717,6 +5765,102 @@ pub async fn create_session(
                     .into_response();
             }
         }
+    }
+
+    let ssh_info = match body
+        .ssh_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_host) => match crate::session::SshInfo::from_input(
+            raw_host,
+            body.ssh_user.clone(),
+            body.ssh_port,
+            None,
+            body.ssh_remote_tmux,
+        ) {
+            Ok(info) => Some(info),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "validation_failed",
+                        "message": e.to_string(),
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    let is_ssh = ssh_info.is_some();
+
+    if is_ssh {
+        if create_body_uses_worktree(&body) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "validation_failed",
+                    "message": "Cannot combine Remote SSH with worktree mode"
+                })),
+            )
+                .into_response();
+        }
+        if body.sandbox {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "validation_failed",
+                    "message": "Cannot combine Remote SSH with sandbox mode"
+                })),
+            )
+                .into_response();
+        }
+        if body.scratch {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "validation_failed",
+                    "message": "Cannot combine Remote SSH with scratch mode"
+                })),
+            )
+                .into_response();
+        }
+        if !body.extra_repo_paths.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "validation_failed",
+                    "message": "Cannot combine Remote SSH with extra_repo_paths"
+                })),
+            )
+                .into_response();
+        }
+        #[cfg(feature = "serve")]
+        {
+            if body.view == crate::session::View::Structured {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "validation_failed",
+                        "message": "Remote SSH sessions must use terminal view"
+                    })),
+                )
+                    .into_response();
+            }
+            if body.fork_from.is_some() || body.import_acp_session_id.is_some() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "validation_failed",
+                        "message": "Remote SSH sessions cannot be forked or imported"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        body.path = crate::session::ssh::normalize_remote_path(&body.path);
     }
 
     // Scratch sessions are server-provisioned; the worktree path is the
@@ -5832,11 +5976,15 @@ pub async fn create_session(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&state.profile);
-    if !validate_session_tool_identity(
-        &body.tool,
-        validation_profile,
-        std::path::Path::new(&body.path),
-    ) {
+    let is_remote_shell = is_ssh && body.tool == crate::session::SSH_SHELL_TOOL;
+    let tool_config_path = if is_ssh {
+        std::path::Path::new("")
+    } else {
+        std::path::Path::new(&body.path)
+    };
+    if !is_remote_shell
+        && !validate_session_tool_identity(&body.tool, validation_profile, tool_config_path)
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -6089,6 +6237,7 @@ pub async fn create_session(
             .map(|r| (r.repo, r.base_branch))
             .collect(),
         scratch: body.scratch,
+        ssh: ssh_info,
         trust_hooks: body.trust_hooks,
         custom_instruction: body.custom_instruction,
         callback_url: body.callback_url,
@@ -6139,7 +6288,7 @@ pub async fn create_session(
                         .session
                         .tie_workdir_to_name;
                 }
-                if !resp.acp_capable {
+                if !resp.acp_capable && !instance.is_ssh() {
                     let session = crate::session::repo_config::resolve_config_with_repo_or_warn(
                         &instance.source_profile,
                         std::path::Path::new(&instance.project_path),
@@ -7004,6 +7153,11 @@ async fn resolve_diff_repos(
 /// The repo entries for one session, split out of [`resolve_diff_repos`] so the
 /// per-repo base plumbing is testable without an `AppState`.
 fn diff_repos_of(inst: &crate::session::Instance) -> Vec<DiffRepo> {
+    // Remote SSH sessions point at a remote filesystem path; never probe local
+    // git repositories or serve local files from a colliding path.
+    if inst.is_ssh() {
+        return Vec::new();
+    }
     // A session with any repo record (a creation-time workspace, repos attached
     // later, or both) lists one entry per repo. A session with none falls back
     // to its project_path, which is the single-repo flow unchanged.
@@ -7189,25 +7343,34 @@ pub async fn session_diff_file(
     // session's primary repo). When the named repo doesn't exist, the
     // request is rejected so a stale link doesn't quietly diff the
     // wrong repo. See #1047.
-    let selected_repo =
-        match query.repo.as_deref() {
-            Some(name) => match ctx.repos.iter().find(|r| r.name.as_deref() == Some(name)) {
-                Some(r) => r.clone(),
-                None => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": "bad_request",
-                            "message": "unknown workspace repo"
-                        })),
-                    )
-                        .into_response();
-                }
-            },
-            None => ctx.repos.first().cloned().expect(
-                "resolve_diff_repos always returns at least one entry (single-repo fallback)",
-            ),
-        };
+    let selected_repo = match query.repo.as_deref() {
+        Some(name) => match ctx.repos.iter().find(|r| r.name.as_deref() == Some(name)) {
+            Some(r) => r.clone(),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "bad_request",
+                        "message": "unknown workspace repo"
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => match ctx.repos.first().cloned() {
+            Some(r) => r,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "remote_ssh_unsupported",
+                        "message": "Local diff is not available for Remote SSH sessions"
+                    })),
+                )
+                    .into_response();
+            }
+        },
+    };
     let project_path = selected_repo.path;
     let selected_repo_name = selected_repo.name;
     let base_override = selected_repo.base_override;
@@ -11619,6 +11782,17 @@ pub async fn paste_image(
     };
     drop(instances);
 
+    if instance.is_ssh() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "remote_ssh_unsupported",
+                "message": "Image paste into project directory is not available for Remote SSH sessions"
+            })),
+        )
+            .into_response();
+    }
+
     let bytes = match base64::engine::general_purpose::STANDARD.decode(req.data.as_bytes()) {
         Ok(b) => b,
         Err(_) => {
@@ -11885,6 +12059,8 @@ mod workspace_ordering_tests {
             archived_at: None,
             snoozed_until: None,
             unread: false,
+            ssh_host: None,
+            ssh_remote_tmux: false,
         }
     }
 
@@ -12224,5 +12400,47 @@ mod session_media_tests {
             resolve_session_media_path(&roots, Some(home.path()), escaped.to_str().unwrap())
                 .unwrap_err();
         assert_eq!(err_outside.0, StatusCode::FORBIDDEN);
+    }
+}
+
+#[cfg(test)]
+mod ssh_session_response_tests {
+    use super::*;
+    use crate::session::SshInfo;
+
+    #[test]
+    fn session_response_includes_ssh_fields_and_disables_local_only_flags() {
+        let mut ssh_inst = Instance::new("remote-dev", "~/work/repo");
+        ssh_inst.tool = "claude".to_string();
+        ssh_inst.ssh_info = Some(SshInfo {
+            host: "gpu-box".to_string(),
+            user: Some("alice".to_string()),
+            port: Some(2222),
+            extra_ssh_args: None,
+            remote_tmux: true,
+        });
+
+        let resp = SessionResponse::from_instance(&ssh_inst, true);
+        assert_eq!(resp.ssh_host.as_deref(), Some("alice@gpu-box:2222"));
+        assert!(resp.ssh_remote_tmux);
+        assert!(!resp.acp_capable);
+        assert!(!resp.claude_fullscreen);
+
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["ssh_host"], "alice@gpu-box:2222");
+        assert_eq!(json["ssh_remote_tmux"], true);
+
+        let mut local_inst = Instance::new("local-dev", "/tmp/project");
+        local_inst.tool = "claude".to_string();
+        let local_resp = SessionResponse::from_instance(&local_inst, true);
+        assert!(local_resp.ssh_host.is_none());
+        assert!(!local_resp.ssh_remote_tmux);
+
+        let local_json = serde_json::to_value(&local_resp).unwrap();
+        assert!(local_json.get("ssh_host").is_none());
+        assert!(local_json.get("ssh_remote_tmux").is_none());
+
+        assert!(diff_repos_of(&ssh_inst).is_empty());
+        assert_eq!(diff_repos_of(&local_inst).len(), 1);
     }
 }

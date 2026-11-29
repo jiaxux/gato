@@ -533,6 +533,16 @@ body {
     transform: translate3d(0, 0, 0);
   }
 }
+@keyframes liquid-glass-pop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -3px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
 
 .animate-fade-in {
   animation: fade-in 180ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
@@ -546,6 +556,9 @@ body {
 .animate-slide-in-right {
   animation: slide-in-right 220ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
+.animate-liquid-glass-pop {
+  animation: liquid-glass-pop 190ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
 /* Reduced-motion users get the settled end state (elements default to opacity 1
    / no transform) with no entrance movement or fade. Matches the per-animation
    opt-out used by the blink and settings-highlight utilities below. */
@@ -553,7 +566,8 @@ body {
   .animate-fade-in,
   .animate-slide-up,
   .animate-sheet-up,
-  .animate-slide-in-right {
+  .animate-slide-in-right,
+  .animate-liquid-glass-pop {
     animation: none;
   }
 }
@@ -827,5 +841,158 @@ select:focus-visible,
   }
   .rounded-full.bg-status-unread {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-status-unread) 28%, transparent);
+  }
+}
+
+/* Apple Liquid Glass floating surfaces (context menus and harmonized dialogs).
+   Theme-aware tokens adapt seamlessly to every dark theme and switch to crisp
+   milky frost when `data-theme-appearance="light"` is active on `<html>`. */
+:root {
+  --liquid-glass-menu-bg: color-mix(in srgb, var(--color-surface-800) 68%, transparent);
+  --liquid-glass-surface-bg: color-mix(in srgb, var(--color-surface-900) 76%, transparent);
+  --liquid-glass-sheen: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.13) 0%,
+    rgba(255, 255, 255, 0.04) 28%,
+    rgba(255, 255, 255, 0) 62%,
+    rgba(255, 255, 255, 0.04) 100%
+  );
+  --liquid-glass-border: rgba(255, 255, 255, 0.16);
+  --liquid-glass-shadow:
+    0 24px 48px -12px rgba(0, 0, 0, 0.62), 0 8px 20px -6px rgba(0, 0, 0, 0.44), 0 0 0 0.5px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.28), inset 0 1px 12px 0 rgba(255, 255, 255, 0.06),
+    inset 0 -1px 0 0 rgba(255, 255, 255, 0.07);
+  --liquid-glass-item-hover-bg: rgba(255, 255, 255, 0.11);
+  --liquid-glass-item-active-bg: rgba(255, 255, 255, 0.16);
+  --liquid-glass-item-hover-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.16), 0 1px 3px rgba(0, 0, 0, 0.18);
+  --liquid-glass-danger-hover-bg: color-mix(in srgb, var(--color-status-error) 18%, transparent);
+  --liquid-glass-danger-active-bg: color-mix(in srgb, var(--color-status-error) 26%, transparent);
+  --liquid-glass-danger-hover-shadow: inset 0 1px 0 0
+    color-mix(in srgb, var(--color-status-error) 32%, rgba(255, 255, 255, 0.12));
+  --liquid-glass-separator: rgba(255, 255, 255, 0.11);
+  --liquid-glass-subsurface-bg: rgba(255, 255, 255, 0.04);
+  --liquid-glass-field-bg: color-mix(in srgb, var(--color-surface-950) 58%, transparent);
+}
+
+:root[data-theme-appearance="light"] {
+  --liquid-glass-menu-bg: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--color-surface-850) 60%, #ffffff) 74%,
+    transparent
+  );
+  --liquid-glass-surface-bg: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--color-surface-850) 65%, #ffffff) 80%,
+    transparent
+  );
+  --liquid-glass-sheen: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(255, 255, 255, 0.24) 32%,
+    rgba(255, 255, 255, 0.04) 64%,
+    rgba(255, 255, 255, 0.22) 100%
+  );
+  --liquid-glass-border: rgba(255, 255, 255, 0.78);
+  --liquid-glass-shadow:
+    0 24px 48px -12px rgba(15, 23, 42, 0.18), 0 8px 20px -6px rgba(15, 23, 42, 0.1), 0 0 0 1px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.85), inset 0 1px 12px 0 rgba(255, 255, 255, 0.45),
+    inset 0 -1px 0 0 rgba(15, 23, 42, 0.05);
+  --liquid-glass-item-hover-bg: rgba(15, 23, 42, 0.07);
+  --liquid-glass-item-active-bg: rgba(15, 23, 42, 0.11);
+  --liquid-glass-item-hover-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.65), 0 1px 2px rgba(15, 23, 42, 0.05);
+  --liquid-glass-danger-hover-bg: color-mix(in srgb, var(--color-status-error) 12%, transparent);
+  --liquid-glass-danger-active-bg: color-mix(in srgb, var(--color-status-error) 18%, transparent);
+  --liquid-glass-danger-hover-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.55);
+  --liquid-glass-separator: rgba(15, 23, 42, 0.1);
+  --liquid-glass-subsurface-bg: rgba(15, 23, 42, 0.035);
+  --liquid-glass-field-bg: rgba(255, 255, 255, 0.58);
+}
+
+@layer components {
+  .liquid-glass-menu {
+    background-color: var(--liquid-glass-menu-bg);
+    background-image: var(--liquid-glass-sheen);
+    border: 1px solid var(--liquid-glass-border);
+    box-shadow: var(--liquid-glass-shadow);
+    -webkit-backdrop-filter: blur(24px) saturate(185%);
+    backdrop-filter: blur(24px) saturate(185%);
+    isolation: isolate;
+  }
+
+  .liquid-glass-surface {
+    background-color: var(--liquid-glass-surface-bg);
+    background-image: var(--liquid-glass-sheen);
+    border: 1px solid var(--liquid-glass-border);
+    box-shadow: var(--liquid-glass-shadow);
+    -webkit-backdrop-filter: blur(24px) saturate(185%);
+    backdrop-filter: blur(24px) saturate(185%);
+    isolation: isolate;
+  }
+
+  .liquid-glass-subsurface {
+    background-color: var(--liquid-glass-subsurface-bg);
+  }
+
+  .liquid-glass-field {
+    background-color: var(--liquid-glass-field-bg);
+  }
+
+  .liquid-glass-divider {
+    border-color: var(--liquid-glass-separator);
+  }
+
+  .liquid-glass-separator {
+    height: 1px;
+    margin: 0.375rem 0.5rem;
+    background: var(--liquid-glass-separator);
+  }
+
+  .liquid-glass-item {
+    border-radius: 0.75rem;
+    transition:
+      background-color 140ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+      color 140ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+      box-shadow 140ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .liquid-glass-item:hover:not(:disabled),
+  .liquid-glass-item:focus-visible:not(:disabled) {
+    background-color: var(--liquid-glass-item-hover-bg);
+    color: var(--color-text-primary);
+    box-shadow: var(--liquid-glass-item-hover-shadow);
+  }
+
+  .liquid-glass-item:active:not(:disabled) {
+    background-color: var(--liquid-glass-item-active-bg);
+  }
+
+  .liquid-glass-item-danger {
+    border-radius: 0.75rem;
+    color: var(--color-status-error);
+    transition:
+      background-color 140ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+      color 140ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+      box-shadow 140ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .liquid-glass-item-danger:hover:not(:disabled),
+  .liquid-glass-item-danger:focus-visible:not(:disabled) {
+    background-color: var(--liquid-glass-danger-hover-bg);
+    box-shadow: var(--liquid-glass-danger-hover-shadow);
+  }
+
+  .liquid-glass-item-danger:active:not(:disabled) {
+    background-color: var(--liquid-glass-danger-active-bg);
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --liquid-glass-menu-bg: color-mix(in srgb, var(--color-surface-800) 94%, transparent);
+    --liquid-glass-surface-bg: color-mix(in srgb, var(--color-surface-900) 96%, transparent);
+  }
+  :root[data-theme-appearance="light"] {
+    --liquid-glass-menu-bg: color-mix(in srgb, var(--color-surface-850) 95%, #ffffff);
+    --liquid-glass-surface-bg: color-mix(in srgb, var(--color-surface-850) 96%, #ffffff);
   }
 }

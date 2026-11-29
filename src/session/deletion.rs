@@ -1219,6 +1219,11 @@ fn deletion_messages_for(
 /// the same trust verification as on_launch: if the hooks hash has changed
 /// since the user last approved, repo hooks are silently skipped.
 fn run_on_destroy_hooks(instance: &Instance, detach: bool) {
+    // Remote SSH sessions have no local project_path; never probe repo trust
+    // or spawn local destroy hooks against a remote path.
+    if instance.is_ssh() {
+        return;
+    }
     let profile = crate::session::config::effective_profile(&instance.source_profile);
 
     let project_path = Path::new(&instance.project_path);

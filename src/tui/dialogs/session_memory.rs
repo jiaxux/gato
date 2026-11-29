@@ -12,7 +12,6 @@ pub enum MemoryDialogResult {
     Continue,
     Cancel,
     Share,
-    Converse,
 }
 
 pub struct SessionMemoryDialog {
@@ -91,14 +90,6 @@ impl SessionMemoryDialog {
         match key.code {
             KeyCode::Esc => MemoryDialogResult::Cancel,
             KeyCode::Char('s' | 'S') if self.memory.is_some() => MemoryDialogResult::Share,
-            KeyCode::Char('c' | 'C')
-                if self
-                    .memory
-                    .as_ref()
-                    .is_some_and(|memory| memory.source.supports_dialogue()) =>
-            {
-                MemoryDialogResult::Converse
-            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll_by(-1);
                 MemoryDialogResult::Continue
@@ -134,24 +125,15 @@ impl SessionMemoryDialog {
         let dialog_area = super::centered_rect(area, width, height);
         frame.render_widget(Clear, dialog_area);
 
-        let footer = if let Some(memory) = &self.memory {
-            let mut spans = vec![
+        let footer = if self.memory.is_some() {
+            Line::from(vec![
                 Span::styled(" j/k", Style::default().fg(theme.accent)),
                 Span::styled(" scroll  ", Style::default().fg(theme.dimmed)),
                 Span::styled("s", Style::default().fg(theme.accent)),
                 Span::styled(" share  ", Style::default().fg(theme.dimmed)),
-            ];
-            if memory.source.supports_dialogue() {
-                spans.extend([
-                    Span::styled("c", Style::default().fg(theme.accent)),
-                    Span::styled(" converse  ", Style::default().fg(theme.dimmed)),
-                ]);
-            }
-            spans.extend([
                 Span::styled("Esc", Style::default().fg(theme.accent)),
                 Span::styled(" close ", Style::default().fg(theme.dimmed)),
-            ]);
-            Line::from(spans)
+            ])
         } else {
             Line::from(vec![
                 Span::styled(" Esc", Style::default().fg(theme.accent)),
@@ -226,30 +208,14 @@ pub struct MemoryTargetDialog {
     items: Vec<MemoryTarget>,
     selected: usize,
     visible_rows: usize,
-    title: &'static str,
-    submit_label: &'static str,
 }
 
 impl MemoryTargetDialog {
     pub fn new(items: Vec<MemoryTarget>) -> Self {
-        Self::with_labels(items, " Share context with… ", " send  ")
-    }
-
-    pub fn dialogue(items: Vec<MemoryTarget>) -> Self {
-        Self::with_labels(items, " Converse with… ", " choose  ")
-    }
-
-    fn with_labels(
-        items: Vec<MemoryTarget>,
-        title: &'static str,
-        submit_label: &'static str,
-    ) -> Self {
         Self {
             items,
             selected: 0,
             visible_rows: 1,
-            title,
-            submit_label,
         }
     }
 
@@ -305,14 +271,14 @@ impl MemoryTargetDialog {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.accent))
-            .title(self.title)
+            .title(" Share context with… ")
             .title_style(Style::default().fg(theme.title).bold())
             .title_bottom(
                 Line::from(vec![
                     Span::styled(" j/k", Style::default().fg(theme.accent)),
                     Span::styled(" move  ", Style::default().fg(theme.dimmed)),
                     Span::styled("Enter", Style::default().fg(theme.accent)),
-                    Span::styled(self.submit_label, Style::default().fg(theme.dimmed)),
+                    Span::styled(" send  ", Style::default().fg(theme.dimmed)),
                     Span::styled("Esc", Style::default().fg(theme.accent)),
                     Span::styled(" back ", Style::default().fg(theme.dimmed)),
                 ])
@@ -388,7 +354,6 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::memory::MemorySource;
     use crossterm::event::KeyModifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -420,31 +385,6 @@ mod tests {
         assert!(matches!(
             dialog.handle_key(key(KeyCode::Esc)),
             MemoryTargetResult::Cancel
-        ));
-    }
-
-    #[test]
-    fn converse_requires_a_role_bounded_transcript() {
-        let memory = |source| SessionMemory {
-            session_id: "a".into(),
-            title: "A".into(),
-            tool: "claude".into(),
-            source,
-            content: "reply".into(),
-            partial: true,
-        };
-        let mut native = SessionMemoryDialog::loading(1, "a".into(), "A".into());
-        native.finish(Ok(memory(MemorySource::ClaudeTranscript)));
-        assert!(matches!(
-            native.handle_key(key(KeyCode::Char('c'))),
-            MemoryDialogResult::Converse
-        ));
-
-        let mut pane = SessionMemoryDialog::loading(2, "a".into(), "A".into());
-        pane.finish(Ok(memory(MemorySource::PaneHistory)));
-        assert!(matches!(
-            pane.handle_key(key(KeyCode::Char('c'))),
-            MemoryDialogResult::Continue
         ));
     }
 }

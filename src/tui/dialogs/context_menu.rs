@@ -3,7 +3,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
-use ratatui::widgets::*;
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use super::DialogResult;
 use crate::tui::styles::Theme;
@@ -43,8 +44,11 @@ pub enum ContextMenuAction {
     AddProject,
     /// Open the selected session's bounded read-only context (mirrors `y`).
     SessionMemory,
-    /// Start or view a supervised dialogue involving the selected session.
-    AgentDialogue,
+    /// Open the quick "Chat with agent..." modal to tell one session to ask a
+    /// sibling peer via `gato chat` (works for every agent type, instant open).
+    AskAgent,
+    /// Open the floating interactive lazygit popup for this session's repo (`Ctrl+G`).
+    Lazygit,
     /// Open the group-by mode picker (mirrors `'g'`).
     OpenGroupPicker,
     /// Pin or unpin the project header (project view only; mirrors `'p'`). The
@@ -79,15 +83,79 @@ pub struct ContextMenuDialog {
     last_area: Rect,
 }
 
+/// Visual row rendered inside [`ContextMenuDialog`]: either an interactive
+/// menu item (indexed into `items`) or a non-interactive etched hairline
+/// divider separating destructive actions from neighboring groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuRow {
+    Item(usize),
+    Separator,
+}
+
+fn is_destructive(action: ContextMenuAction) -> bool {
+    matches!(
+        action,
+        ContextMenuAction::Delete | ContextMenuAction::EmptyTrash
+    )
+}
+
+/// Single-key quick-pick hint mirrored from [`ContextMenuDialog::handle_key`],
+/// rendered right-aligned inside the menu card like macOS menu shortcuts.
+fn shortcut_hint(action: ContextMenuAction) -> Option<&'static str> {
+    match action {
+        ContextMenuAction::NewSession | ContextMenuAction::NewFromSelection => Some("n"),
+        ContextMenuAction::Rename => Some("r"),
+        ContextMenuAction::ToggleArchive => Some("z"),
+        ContextMenuAction::ToggleSnooze => Some("h"),
+        ContextMenuAction::ToggleUnread => Some("u"),
+        ContextMenuAction::Delete => Some("d"),
+        ContextMenuAction::OpenSortPicker => Some("o"),
+        ContextMenuAction::OpenGroupPicker | ContextMenuAction::Lazygit => Some("g"),
+        ContextMenuAction::TogglePin => Some("p"),
+        ContextMenuAction::EmptyTrash => Some("e"),
+        ContextMenuAction::SessionMemory => Some("y"),
+        ContextMenuAction::AskAgent => Some("c"),
+        ContextMenuAction::AddProject
+        | ContextMenuAction::Fork
+        | ContextMenuAction::SwitchView
+        | ContextMenuAction::RestoreAll
+        | ContextMenuAction::ToggleSectionCollapse => None,
+    }
+}
+
+/// Build the ordered visual rows for a menu, inserting subtle hairline
+/// dividers around destructive actions so Delete / Empty Trash sit visually
+/// isolated without reordering `items` or changing keyboard indices.
+fn layout_rows(items: &[(ContextMenuAction, &'static str)]) -> Vec<MenuRow> {
+    let mut rows = Vec::with_capacity(items.len() + 2);
+    for (idx, (action, _)) in items.iter().enumerate() {
+        let destructive = is_destructive(*action);
+        if destructive && idx > 0 && !matches!(rows.last(), Some(MenuRow::Separator)) {
+            rows.push(MenuRow::Separator);
+        }
+        rows.push(MenuRow::Item(idx));
+        if destructive && idx + 1 < items.len() {
+            rows.push(MenuRow::Separator);
+        }
+    }
+    rows
+}
+
 /// Resolve a `(col, row)` mouse position to the menu item index it
-/// would hit, given the last rendered `area` and the number of items.
-/// `None` for clicks on any border (top, bottom, or vertical), inside
-/// the menu but past the last item, or anywhere outside the menu area.
+/// would hit, given the last rendered `area` and the menu items.
+/// `None` for clicks on any border (top, bottom, or vertical), on a
+/// hairline separator row, inside the menu but past the last row, or
+/// anywhere outside the menu area.
 /// All four border directions must be excluded; otherwise a click on
 /// the right-hand vertical border at an item's row would dispatch
 /// Rename/Delete the same as clicking the item text, which is not
 /// what the user intends when they target the border.
-fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<usize> {
+fn row_to_item_idx(
+    area: Rect,
+    items: &[(ContextMenuAction, &'static str)],
+    col: u16,
+    row: u16,
+) -> Option<usize> {
     if !area.contains(Position::from((col, row))) {
         return None;
     }
@@ -97,11 +165,15 @@ fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<u
         return None;
     }
     let inner_y = area.y.saturating_add(1);
-    let last_item_y = inner_y.saturating_add(items_len as u16);
-    if row < inner_y || row >= last_item_y {
+    let last_inner_y = area.bottom().saturating_sub(1);
+    if row < inner_y || row >= last_inner_y {
         return None;
     }
-    Some((row - inner_y) as usize)
+    let offset = (row - inner_y) as usize;
+    match layout_rows(items).get(offset).copied() {
+        Some(MenuRow::Item(idx)) => Some(idx),
+        Some(MenuRow::Separator) | None => None,
+    }
 }
 
 impl ContextMenuDialog {
@@ -165,7 +237,10 @@ impl ContextMenuDialog {
             };
             items.push((ContextMenuAction::SwitchView, label));
         }
-        items.push((ContextMenuAction::AgentDialogue, "Agent dialogue"));
+        if !is_archived {
+            items.push((ContextMenuAction::AskAgent, "Chat with agent..."));
+        }
+        items.push((ContextMenuAction::Lazygit, "Lazygit (Ctrl+G)"));
         items.push((ContextMenuAction::SessionMemory, "Open context"));
         Self::new(anchor, items)
     }
@@ -308,11 +383,11 @@ impl ContextMenuDialog {
         if !self.last_area.contains(Position::from((col, row))) {
             return None;
         }
-        match row_to_item_idx(self.last_area, self.items.len(), col, row) {
+        match row_to_item_idx(self.last_area, &self.items, col, row) {
             None => {
-                // Click on top/bottom border or anywhere inside the menu
-                // that isn't an item row. Keep the menu open so the user
-                // can try again without re-opening it.
+                // Click on top/bottom border, hairline divider, or anywhere
+                // inside the menu that isn't an item row. Keep the menu open
+                // so the user can try again without re-opening it.
                 Some(DialogResult::Continue)
             }
             Some(idx) => {
@@ -337,7 +412,7 @@ impl ContextMenuDialog {
     /// and nothing is armed, so an accidental near-miss can't leave a
     /// misleading row lit for `Enter`.
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        let next = row_to_item_idx(self.last_area, self.items.len(), col, row);
+        let next = row_to_item_idx(self.last_area, &self.items, col, row);
         if self.highlight == next {
             return false;
         }
@@ -401,11 +476,21 @@ impl ContextMenuDialog {
                         }
                     }
                     'o' | 'O' => Some(ContextMenuAction::OpenSortPicker),
-                    'g' | 'G' => Some(ContextMenuAction::OpenGroupPicker),
+                    'g' | 'G' => {
+                        if self
+                            .items
+                            .iter()
+                            .any(|(item, _)| *item == ContextMenuAction::Lazygit)
+                        {
+                            Some(ContextMenuAction::Lazygit)
+                        } else {
+                            Some(ContextMenuAction::OpenGroupPicker)
+                        }
+                    }
                     'p' | 'P' => Some(ContextMenuAction::TogglePin),
                     'e' | 'E' => Some(ContextMenuAction::EmptyTrash),
                     'y' | 'Y' => Some(ContextMenuAction::SessionMemory),
-                    'c' | 'C' => Some(ContextMenuAction::AgentDialogue),
+                    'c' | 'C' => Some(ContextMenuAction::AskAgent),
                     _ => None,
                 };
                 match action {
@@ -420,23 +505,29 @@ impl ContextMenuDialog {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let visual_rows = layout_rows(&self.items);
         let label_width = self
             .items
             .iter()
-            .map(|(_, label)| label.chars().count() as u16)
+            .map(|(_, label)| label.width() as u16)
             .max()
             .unwrap_or(0);
-        // Border columns (2) + horizontal Padding (2) + breathing
-        // room for the selection chevron (2).
-        let width = (label_width + 6).max(16);
-        let height = self.items.len() as u16 + 2;
+        let has_hints = self
+            .items
+            .iter()
+            .any(|(action, _)| shortcut_hint(*action).is_some());
+        // Outer rounded border (2) + horizontal padding (2) + label + optional
+        // gap + right-aligned 1-char shortcut hint.
+        let extra_cols: u16 = if has_hints { 8 } else { 4 };
+        let width = (label_width + extra_cols).max(18);
+        let height = visual_rows.len() as u16 + 2;
 
         let mut x = self.anchor.0;
         let mut y = self.anchor.1;
-        if x + width > area.right() {
+        if x.saturating_add(width) > area.right() {
             x = area.right().saturating_sub(width);
         }
-        if y + height > area.bottom() {
+        if y.saturating_add(height) > area.bottom() {
             y = area.bottom().saturating_sub(height);
         }
         x = x.max(area.x);
@@ -456,28 +547,69 @@ impl ContextMenuDialog {
             .border_type(BorderType::Rounded)
             .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(theme.accent));
-
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
-        let rows: Vec<Line> = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(idx, (_, label))| {
-                let style = if Some(idx) == self.highlight {
-                    Style::default()
-                        .fg(theme.background)
-                        .bg(theme.accent)
-                        .bold()
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                Line::from(format!(" {label} ")).style(style)
-            })
-            .collect();
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
 
-        frame.render_widget(Paragraph::new(rows), inner);
+        let max_inner_rows = inner.height as usize;
+        let avail = inner.width as usize;
+
+        for (offset, row_kind) in visual_rows.iter().take(max_inner_rows).enumerate() {
+            let row_y = inner.y + offset as u16;
+            let row_rect = Rect::new(inner.x, row_y, inner.width, 1);
+
+            match *row_kind {
+                MenuRow::Separator => {
+                    let rule = "─".repeat(avail);
+                    let line = Line::from(Span::styled(rule, Style::default().fg(theme.border)));
+                    frame.render_widget(Paragraph::new(line), row_rect);
+                }
+                MenuRow::Item(idx) => {
+                    let (action, label) = self.items[idx];
+                    let is_highlighted = Some(idx) == self.highlight;
+                    let hint_str = shortcut_hint(action).unwrap_or("");
+                    let hint_w = hint_str.width();
+
+                    let (label_style, fill_style, hint_style) = if is_highlighted {
+                        (
+                            Style::default()
+                                .fg(theme.background)
+                                .bg(theme.accent)
+                                .bold(),
+                            Style::default().fg(theme.background).bg(theme.accent),
+                            Style::default().fg(theme.background).bg(theme.accent),
+                        )
+                    } else {
+                        (
+                            Style::default().fg(theme.text),
+                            Style::default(),
+                            Style::default().fg(theme.dimmed),
+                        )
+                    };
+
+                    let mut spans = Vec::with_capacity(3);
+                    spans.push(Span::styled(label, label_style));
+                    if !hint_str.is_empty() && avail >= label.width() + 2 + hint_w {
+                        let gap = avail.saturating_sub(label.width() + hint_w);
+                        spans.push(Span::styled(" ".repeat(gap), fill_style));
+                        spans.push(Span::styled(hint_str, hint_style));
+                    } else {
+                        let pad = avail.saturating_sub(label.width());
+                        if pad > 0 {
+                            spans.push(Span::styled(" ".repeat(pad), fill_style));
+                        }
+                    }
+
+                    frame.render_widget(
+                        Paragraph::new(Line::from(spans)).style(fill_style),
+                        row_rect,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -596,7 +728,7 @@ mod tests {
                 "Add project",
                 "Delete",
                 "Fork session",
-                "Agent dialogue",
+                "Lazygit (Ctrl+G)",
                 "Open context"
             ]
         );
@@ -616,7 +748,8 @@ mod tests {
                 "Add project",
                 "Delete",
                 "Fork session",
-                "Agent dialogue",
+                "Chat with agent...",
+                "Lazygit (Ctrl+G)",
                 "Open context"
             ]
         );
@@ -636,7 +769,8 @@ mod tests {
                 ContextMenuAction::AddProject,
                 ContextMenuAction::Delete,
                 ContextMenuAction::Fork,
-                ContextMenuAction::AgentDialogue,
+                ContextMenuAction::AskAgent,
+                ContextMenuAction::Lazygit,
                 ContextMenuAction::SessionMemory,
             ]
         );
@@ -646,7 +780,11 @@ mod tests {
         ));
         assert!(matches!(
             menu.handle_key(key(KeyCode::Char('c'))),
-            DialogResult::Submit(ContextMenuAction::AgentDialogue)
+            DialogResult::Submit(ContextMenuAction::AskAgent)
+        ));
+        assert!(matches!(
+            menu.handle_key(key(KeyCode::Char('g'))),
+            DialogResult::Submit(ContextMenuAction::Lazygit)
         ));
     }
 
@@ -680,7 +818,8 @@ mod tests {
                 "Add project",
                 "Delete",
                 "Fork session",
-                "Agent dialogue",
+                "Chat with agent...",
+                "Lazygit (Ctrl+G)",
                 "Open context"
             ]
         );
@@ -697,7 +836,8 @@ mod tests {
                 "Add project",
                 "Delete",
                 "Fork session",
-                "Agent dialogue",
+                "Chat with agent...",
+                "Lazygit (Ctrl+G)",
                 "Open context"
             ]
         );
@@ -714,7 +854,8 @@ mod tests {
                 "Add project",
                 "Delete",
                 "Fork session",
-                "Agent dialogue",
+                "Chat with agent...",
+                "Lazygit (Ctrl+G)",
                 "Open context"
             ]
         );
@@ -764,7 +905,8 @@ mod tests {
                 "Add project",
                 "Delete",
                 "Fork session",
-                "Agent dialogue",
+                "Chat with agent...",
+                "Lazygit (Ctrl+G)",
                 "Open context"
             ]
         );
@@ -815,8 +957,8 @@ mod tests {
     #[test]
     fn down_wraps_from_last_to_first() {
         let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false), None, true, None);
-        // 9 items: Down x9 walks through every action and wraps to NewSession.
-        for _ in 0..9 {
+        // 10 items: Down x10 walks through every action and wraps to NewSession.
+        for _ in 0..10 {
             menu.handle_key(key(KeyCode::Down));
         }
         let result = menu.handle_key(key(KeyCode::Enter));
@@ -824,6 +966,15 @@ mod tests {
             result,
             DialogResult::Submit(ContextMenuAction::NewFromSelection)
         ));
+    }
+
+    #[test]
+    fn archived_session_menu_hides_ask_agent() {
+        let menu = ContextMenuDialog::for_session((0, 0), true, Some(false), None, true, None);
+        assert!(!menu
+            .items_for_test()
+            .iter()
+            .any(|(a, _)| *a == ContextMenuAction::AskAgent));
     }
 
     #[test]
@@ -1106,5 +1257,172 @@ mod switch_view_tests {
         let structured_row =
             ContextMenuDialog::for_session((0, 0), false, None, None, false, Some(true));
         assert!(labels(&structured_row).contains(&"Switch to terminal"));
+    }
+}
+
+#[cfg(test)]
+mod theme_render_tests {
+    use super::*;
+    use crate::tui::styles::load_theme;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::Terminal;
+
+    fn render_menu_with_backdrop<F>(
+        menu: &mut ContextMenuDialog,
+        w: u16,
+        h: u16,
+        theme: &Theme,
+        paint_bg: F,
+    ) -> Buffer
+    where
+        F: FnOnce(&mut Frame),
+    {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                paint_bg(f);
+                menu.render(f, f.area(), theme);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn renders_original_theme_accent_rounded_border_and_row_colors() {
+        let theme = load_theme("kanagawa-wave");
+        let mut menu = ContextMenuDialog::for_group((4, 3));
+        // Default highlight is index 0 ("New Session"); index 1 ("Rename Group") is normal.
+        let buf = render_menu_with_backdrop(&mut menu, 50, 20, &theme, |_| {});
+        let rect = menu.last_area_for_test();
+
+        // Rounded border in `theme.accent`.
+        assert_eq!(buf[(rect.x, rect.y)].symbol(), "╭");
+        assert_eq!(buf[(rect.right() - 1, rect.y)].symbol(), "╮");
+        assert_eq!(buf[(rect.x, rect.bottom() - 1)].symbol(), "╰");
+        assert_eq!(buf[(rect.right() - 1, rect.bottom() - 1)].symbol(), "╯");
+        assert_eq!(buf[(rect.x, rect.y)].fg, theme.accent);
+        assert_eq!(buf[(rect.x + 2, rect.bottom() - 1)].fg, theme.accent);
+
+        // Highlighted row (y + 1) fills full inner padded width with
+        // fg(theme.background) + bg(theme.accent) + bold on label, and
+        // fg(theme.background) + bg(theme.accent) on right-aligned shortcut hint.
+        let hi_y = rect.y + 1;
+        let inner_x = rect.x + 2;
+        let inner_right = rect.right() - 2;
+        assert_eq!(buf[(inner_x, hi_y)].symbol(), "N");
+        assert_eq!(buf[(inner_x, hi_y)].fg, theme.background);
+        assert_eq!(buf[(inner_x, hi_y)].bg, theme.accent);
+        assert!(buf[(inner_x, hi_y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(inner_right - 1, hi_y)].symbol(), "n");
+        assert_eq!(buf[(inner_right - 1, hi_y)].fg, theme.background);
+        assert_eq!(buf[(inner_right - 1, hi_y)].bg, theme.accent);
+
+        // Normal row (y + 2) renders label in `theme.text` and shortcut in `theme.dimmed`.
+        let norm_y = rect.y + 2;
+        assert_eq!(buf[(inner_x, norm_y)].symbol(), "R");
+        assert_eq!(buf[(inner_x, norm_y)].fg, theme.text);
+        assert_eq!(buf[(inner_right - 1, norm_y)].symbol(), "r");
+        assert_eq!(buf[(inner_right - 1, norm_y)].fg, theme.dimmed);
+    }
+
+    #[test]
+    fn renders_theme_border_separator_and_zero_bleed_outside_last_area() {
+        let theme = load_theme("kanagawa-wave");
+        let base_bg = Color::Rgb(42, 48, 66);
+        let mut menu = ContextMenuDialog::for_group((6, 4));
+        // Move highlight onto Delete Group (index 2, below separator).
+        menu.handle_key(KeyEvent::new(
+            KeyCode::Up,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(menu.selected_action(), ContextMenuAction::Delete);
+
+        let buf = render_menu_with_backdrop(&mut menu, 60, 24, &theme, |f| {
+            let area = f.area();
+            let b = f.buffer_mut();
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    b[(x, y)].set_symbol(".").set_bg(base_bg).set_fg(theme.text);
+                }
+            }
+        });
+        let rect = menu.last_area_for_test();
+        // 3 items + 1 separator + 2 border rows = 6 rows.
+        assert_eq!(rect.height, 6);
+
+        // Separator row draws `─` in `theme.border` and ignores click/hover.
+        let sep_y = rect.y + 3;
+        let delete_y = rect.y + 4;
+        assert_eq!(buf[(rect.x + 2, sep_y)].symbol(), "─");
+        assert_eq!(buf[(rect.x + 2, sep_y)].fg, theme.border);
+        assert!(matches!(
+            menu.handle_click(rect.x + 4, sep_y),
+            Some(DialogResult::Continue)
+        ));
+        assert!(menu.handle_hover(rect.x + 4, sep_y));
+        assert_eq!(menu.highlight_for_test(), None);
+
+        // Highlighted Delete row uses theme.accent highlight and submits Delete on click.
+        assert_eq!(buf[(rect.x + 2, delete_y)].fg, theme.background);
+        assert_eq!(buf[(rect.x + 2, delete_y)].bg, theme.accent);
+        assert!(matches!(
+            menu.handle_click(rect.x + 4, delete_y),
+            Some(DialogResult::Submit(ContextMenuAction::Delete))
+        ));
+
+        // Zero bleed / drop shadow outside `last_area`: adjacent exterior cells stay untouched.
+        for (ox, oy) in [
+            (rect.right(), rect.y + 2),
+            (rect.x + 3, rect.bottom()),
+            (rect.right(), rect.bottom()),
+        ] {
+            assert_eq!(buf[(ox, oy)].symbol(), ".");
+            assert_eq!(buf[(ox, oy)].bg, base_bg);
+            assert!(menu.click_is_outside(ox, oy));
+        }
+
+        // Bottom-right anchor clamps cleanly inside frame bounds without panicking.
+        let mut edge_menu =
+            ContextMenuDialog::for_session((120, 40), false, None, None, true, None);
+        let edge_buf = render_menu_with_backdrop(&mut edge_menu, 40, 18, &theme, |_| {});
+        let edge_rect = edge_menu.last_area_for_test();
+        assert!(edge_rect.right() <= edge_buf.area.right());
+        assert!(edge_rect.bottom() <= edge_buf.area.bottom());
+    }
+
+    #[test]
+    fn session_context_menu_includes_lazygit_and_routes_g_hotkey() {
+        let mut session_menu =
+            ContextMenuDialog::for_session((4, 3), false, None, None, false, None);
+        assert!(
+            session_menu
+                .items_for_test()
+                .iter()
+                .any(|(a, label)| *a == ContextMenuAction::Lazygit && *label == "Lazygit (Ctrl+G)"),
+            "session context menu should list Lazygit (Ctrl+G)"
+        );
+        let res = session_menu.handle_key(KeyEvent::new(
+            KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(
+            matches!(res, DialogResult::Submit(ContextMenuAction::Lazygit)),
+            "pressing `g` in session menu must submit ContextMenuAction::Lazygit"
+        );
+
+        let mut empty_menu = ContextMenuDialog::for_empty_sidebar((4, 3));
+        let empty_res = empty_menu.handle_key(KeyEvent::new(
+            KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(
+            matches!(
+                empty_res,
+                DialogResult::Submit(ContextMenuAction::OpenGroupPicker)
+            ),
+            "pressing `g` in empty sidebar menu must still submit OpenGroupPicker"
+        );
     }
 }

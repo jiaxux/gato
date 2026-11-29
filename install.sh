@@ -228,21 +228,27 @@ if have yazi; then
   fi
 fi
 
-# Install the gato-media skill so AI coding agents print clean clickable
-# image/PDF/video paths in chat for Gato's inline side-by-side previewer.
-skill_src="$REPO_DIR/skills/gato-media/SKILL.md"
-if [ -f "$skill_src" ]; then
-  mkdir -p "$HOME/.agents/skills/gato-media"
-  cp "$skill_src" "$HOME/.agents/skills/gato-media/SKILL.md"
-  ok "installed gato-media skill to $HOME/.agents/skills/gato-media/SKILL.md"
-  for agent_dir in "$HOME/.claude" "$HOME/.codex"; do
+# Install bundled Gato skills (gato-media, gato-chat, etc.) into ~/.agents/skills
+# and each detected AI coding agent's skills directory.
+for skill_src in "$REPO_DIR"/skills/*/SKILL.md; do
+  [ -f "$skill_src" ] || continue
+  skill_name="$(basename "$(dirname "$skill_src")")"
+  mkdir -p "$HOME/.agents/skills/$skill_name"
+  cp "$skill_src" "$HOME/.agents/skills/$skill_name/SKILL.md"
+  ok "installed $skill_name skill to $HOME/.agents/skills/$skill_name/SKILL.md"
+  for agent_dir in \
+    "$HOME/.claude" \
+    "$HOME/.codex" \
+    "$HOME/.gemini/config" \
+    "$HOME/.gemini" \
+    "$HOME/.config/opencode"; do
     if [ -d "$agent_dir" ]; then
-      mkdir -p "$agent_dir/skills/gato-media"
-      cp "$skill_src" "$agent_dir/skills/gato-media/SKILL.md"
-      ok "installed gato-media skill to $agent_dir/skills/gato-media/SKILL.md"
+      mkdir -p "$agent_dir/skills/$skill_name"
+      cp "$skill_src" "$agent_dir/skills/$skill_name/SKILL.md"
+      ok "installed $skill_name skill to $agent_dir/skills/$skill_name/SKILL.md"
     fi
   done
-fi
+done
 
 new_shell=0
 case ":$PATH:" in

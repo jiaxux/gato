@@ -442,10 +442,10 @@ fn hook_command_with_write(write: &str, base: &str, target: HookInstallTarget) -
 /// detectable on uninstall.
 ///
 /// Host-variant silent-failure modes (acceptable, equivalent to a `jq`
-/// absence in the sandbox variant): `aoe` not on PATH at hook-exec time,
-/// or a stale `aoe` on PATH that predates `__extract-session-id`. Both
-/// yield no sidecar without surfacing an error; session resume falls
-/// back to the filesystem scan.
+/// absence in the sandbox variant): neither `gato` nor `aoe` on PATH at
+/// hook-exec time, or a stale binary on PATH that predates
+/// `__extract-session-id`. Both yield no sidecar without surfacing an error;
+/// session resume falls back to the filesystem scan (where available).
 fn hook_command_session_id(target: HookInstallTarget) -> String {
     match target {
         HookInstallTarget::Host => hook_command_session_id_host(),
@@ -464,11 +464,24 @@ pub(crate) fn canonical_session_id_command(target: HookInstallTarget) -> String 
     hook_command_session_id(target)
 }
 
+/// Host shell snippet that invokes `gato __extract-session-id` when `gato` is
+/// on `PATH`, falling back to the legacy `aoe` binary name so installs under
+/// either binary name keep capturing session IDs.
+fn host_extract_session_id_snippet(suppress_stdout: bool) -> &'static str {
+    if suppress_stdout {
+        "if command -v gato >/dev/null 2>&1; then gato __extract-session-id >/dev/null 2>&1; \
+         elif command -v aoe >/dev/null 2>&1; then aoe __extract-session-id >/dev/null 2>&1; fi"
+    } else {
+        "if command -v gato >/dev/null 2>&1; then gato __extract-session-id 2>/dev/null; \
+         elif command -v aoe >/dev/null 2>&1; then aoe __extract-session-id 2>/dev/null; fi"
+    }
+}
+
 fn hook_command_session_id_host() -> String {
+    let extract = host_extract_session_id_snippet(false);
     format!(
         "sh -c '[ -n \"$AOE_INSTANCE_ID\" ] || exit 0; \
-         command -v aoe >/dev/null 2>&1 || exit 0; \
-         aoe __extract-session-id 2>/dev/null; exit 0 # {AOE_HOOK_MARKER}'"
+         {extract}; exit 0 # {AOE_HOOK_MARKER}'"
     )
 }
 
@@ -1728,11 +1741,13 @@ fn antigravity_status_hook_command(status: &str, target: HookInstallTarget) -> S
 /// printing `{}` to stdout.
 fn antigravity_session_id_hook_command(target: HookInstallTarget) -> String {
     match target {
-        HookInstallTarget::Host => format!(
-            "sh -c 'printf {{}}; [ -n \"$AOE_INSTANCE_ID\" ] || exit 0; \
-             command -v aoe >/dev/null 2>&1 || exit 0; \
-             aoe __extract-session-id >/dev/null 2>&1; exit 0 # {AOE_HOOK_MARKER}'"
-        ),
+        HookInstallTarget::Host => {
+            let extract = host_extract_session_id_snippet(true);
+            format!(
+                "sh -c 'printf {{}}; [ -n \"$AOE_INSTANCE_ID\" ] || exit 0; \
+                 {extract}; exit 0 # {AOE_HOOK_MARKER}'"
+            )
+        }
         HookInstallTarget::Sandbox => {
             let sandbox = hook_command_session_id_sandbox(HOOK_STATUS_BASE_IN_CONTAINER);
             sandbox.replacen("sh -c '", "sh -c 'printf {}; ", 1)
@@ -1749,10 +1764,10 @@ fn antigravity_status_and_session_id_hook_command(
 ) -> String {
     let base = hook_base_for_target(target);
     let write = match target {
-        HookInstallTarget::Host => format!(
-            "printf {status} > \"$D/status\" 2>/dev/null; \
-             if command -v aoe >/dev/null 2>&1; then aoe __extract-session-id >/dev/null 2>&1; fi; "
-        ),
+        HookInstallTarget::Host => {
+            let extract = host_extract_session_id_snippet(true);
+            format!("printf {status} > \"$D/status\" 2>/dev/null; {extract}; ")
+        }
         HookInstallTarget::Sandbox => format!(
             "printf {status} > \"$D/status\" 2>/dev/null; \
              if command -v jq >/dev/null 2>&1; then \
@@ -4915,11 +4930,19 @@ hooks_auto_accept: false
     }
 
     #[test]
-    fn test_hook_command_session_id_host_invokes_aoe_subcommand() {
+    fn test_hook_command_session_id_host_invokes_gato_with_aoe_fallback() {
         let cmd = hook_command_session_id(HookInstallTarget::Host);
         assert!(
+            cmd.contains("gato __extract-session-id"),
+            "host hook should prefer `gato __extract-session-id`, got: {cmd}"
+        );
+        assert!(
+            cmd.contains("command -v gato"),
+            "host hook should guard on `gato` being on PATH, got: {cmd}"
+        );
+        assert!(
             cmd.contains("aoe __extract-session-id"),
-            "host hook should invoke the Rust subcommand, got: {cmd}"
+            "host hook should fall back to `aoe __extract-session-id`, got: {cmd}"
         );
         assert!(
             cmd.contains("command -v aoe"),
@@ -4932,6 +4955,152 @@ hooks_auto_accept: false
         assert!(
             !cmd.contains("grep -oE"),
             "host hook must not use the legacy GNU/BSD grep pipeline, got: {cmd}"
+        );
+
+        let agy_pre =
+            antigravity_status_and_session_id_hook_command("running", HookInstallTarget::Host);
+        assert!(
+            agy_pre.contains("command -v gato") && agy_pre.contains("gato __extract-session-id"),
+            "antigravity PreInvocation hook should prefer `gato __extract-session-id`, got: {agy_pre}"
+        );
+        assert!(
+            agy_pre.contains("command -v aoe") && agy_pre.contains("aoe __extract-session-id"),
+            "antigravity PreInvocation hook should fall back to `aoe __extract-session-id`, got: {agy_pre}"
+        );
+    }
+
+    #[test]
+    fn test_host_session_id_hooks_execute_with_gato_only_and_aoe_only_path() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let make_fake_bin = |dir_name: &str, bin_name: &str, out_file: &std::path::Path| {
+            let bin_dir = tmp.path().join(dir_name);
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let bin_path = bin_dir.join(bin_name);
+            let script = format!(
+                "#!/bin/sh\nprintf '%s|' \"$*\" > \"{}\"\ncat >> \"{}\"\n",
+                out_file.display(),
+                out_file.display(),
+            );
+            std::fs::write(&bin_path, script).unwrap();
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin_dir
+        };
+
+        let run_hook = |cmd: &str, bin_dir: &std::path::Path, payload: &str| {
+            // Keep /bin and /usr/bin on PATH so standard POSIX utilities
+            // (`printf`, `ls`, `id`, `mkdir`) work while isolating `gato`/`aoe`.
+            let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", cmd])
+                .env("PATH", path_env)
+                .env("AOE_INSTANCE_ID", "test-inst-1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let payload = r#"{"conversationId":"11111111-2222-4333-8444-555555555555"}"#;
+
+        // 1. Claude + Antigravity SessionStart with `gato`-only PATH.
+        let gato_out = tmp.path().join("gato_out.txt");
+        let gato_bin = make_fake_bin("gato-only", "gato", &gato_out);
+        for (label, cmd, want_stdout) in [
+            (
+                "claude host session-id",
+                hook_command_session_id(HookInstallTarget::Host),
+                "",
+            ),
+            (
+                "antigravity host session-id",
+                antigravity_session_id_hook_command(HookInstallTarget::Host),
+                "{}",
+            ),
+        ] {
+            let _ = std::fs::remove_file(&gato_out);
+            let output = run_hook(&cmd, &gato_bin, payload);
+            assert!(output.status.success(), "{label} failed");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                want_stdout,
+                "{label} stdout mismatch"
+            );
+            let recorded = std::fs::read_to_string(&gato_out).unwrap();
+            assert_eq!(
+                recorded,
+                format!("__extract-session-id|{payload}"),
+                "{label}"
+            );
+        }
+
+        // 2. Fallback to legacy `aoe` when only `aoe` is on PATH.
+        let aoe_out = tmp.path().join("aoe_out.txt");
+        let aoe_bin = make_fake_bin("aoe-only", "aoe", &aoe_out);
+        for (label, cmd, want_stdout) in [
+            (
+                "claude host session-id (aoe fallback)",
+                hook_command_session_id(HookInstallTarget::Host),
+                "",
+            ),
+            (
+                "antigravity host session-id (aoe fallback)",
+                antigravity_session_id_hook_command(HookInstallTarget::Host),
+                "{}",
+            ),
+        ] {
+            let _ = std::fs::remove_file(&aoe_out);
+            let output = run_hook(&cmd, &aoe_bin, payload);
+            assert!(output.status.success(), "{label} failed");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                want_stdout,
+                "{label} stdout mismatch"
+            );
+            let recorded = std::fs::read_to_string(&aoe_out).unwrap();
+            assert_eq!(
+                recorded,
+                format!("__extract-session-id|{payload}"),
+                "{label}"
+            );
+        }
+
+        // 3. Antigravity PreInvocation (status + session-id) with `gato`-only
+        //    PATH writes status AND invokes `gato __extract-session-id` with
+        //    strict `{}` stdout (using a temp hook base so we never touch /tmp).
+        let pre_base = tmp.path().join("hook-base");
+        std::fs::create_dir_all(&pre_base).unwrap();
+        std::fs::set_permissions(&pre_base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pre_out = tmp.path().join("pre_out.txt");
+        let pre_bin = make_fake_bin("gato-pre", "gato", &pre_out);
+        let extract = host_extract_session_id_snippet(true);
+        let pre_write = format!("printf running > \"$D/status\" 2>/dev/null; {extract}; ");
+        let pre_cmd = hook_command_with_write(
+            &pre_write,
+            pre_base.to_str().unwrap(),
+            HookInstallTarget::Host,
+        )
+        .replacen("sh -c '", "sh -c 'printf {}; ", 1);
+        let output = run_hook(&pre_cmd, &pre_bin, payload);
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "{}");
+        assert_eq!(
+            std::fs::read_to_string(pre_base.join("test-inst-1").join("status")).unwrap(),
+            "running"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pre_out).unwrap(),
+            format!("__extract-session-id|{payload}")
         );
     }
 
@@ -4951,7 +5120,7 @@ hooks_auto_accept: false
             "sandbox hook must not use the legacy GNU/BSD grep pipeline, got: {cmd}"
         );
         assert!(
-            !cmd.contains("aoe __extract-session-id"),
+            !cmd.contains("__extract-session-id"),
             "sandbox hook must not invoke the Rust subcommand (not in the image), got: {cmd}"
         );
         assert!(

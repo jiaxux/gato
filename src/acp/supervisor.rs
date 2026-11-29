@@ -760,6 +760,27 @@ fn refresh_spawn_model_effort(
     config.default_effort = effort;
 }
 
+/// Inject `AOE_INSTANCE_ID` (and `AOE_PROFILE` when known) into a host ACP
+/// worker's environment so tools like `gato chat` and `gato session current`
+/// can identify the calling session without tmux.
+fn inject_session_identity_env(
+    host_environment: &mut Vec<(String, String)>,
+    session_id: &str,
+    source_profile: Option<&str>,
+) {
+    if !session_id.is_empty() {
+        host_environment.retain(|(k, _)| k != crate::tmux::env::AOE_INSTANCE_ID_KEY);
+        host_environment.push((
+            crate::tmux::env::AOE_INSTANCE_ID_KEY.to_string(),
+            session_id.to_string(),
+        ));
+    }
+    if let Some(profile) = source_profile.map(str::trim).filter(|p| !p.is_empty()) {
+        host_environment.retain(|(k, _)| k != "AOE_PROFILE");
+        host_environment.push(("AOE_PROFILE".to_string(), profile.to_string()));
+    }
+}
+
 impl<S: BroadcastSink> Supervisor<S> {
     /// Constructor with no concurrency cap. Used in tests; production
     /// callers should use [`Supervisor::with_capacity`] so the
@@ -1817,6 +1838,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                 host_environment.push((key, value));
             }
         }
+        if sandbox_info.is_none() {
+            inject_session_identity_env(
+                &mut host_environment,
+                &session_id,
+                source_profile.as_deref(),
+            );
+        }
 
         let mut env = provider_env;
         if let Some(model) = model {
@@ -2448,6 +2476,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                                     respawn_config.host_environment.retain(|(k, _)| k != &key);
                                     respawn_config.host_environment.push((key, value));
                                 }
+                                inject_session_identity_env(
+                                    &mut respawn_config.host_environment,
+                                    &session_id,
+                                    respawn_config.source_profile.as_deref(),
+                                );
                             }
                             Ok(Err(e)) => {
                                 warn!(

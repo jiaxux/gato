@@ -1319,6 +1319,15 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
     field("command_override", &spec.command_override);
     field("extra_repo_paths", &spec.extra_repo_paths.join("\x1f"));
     field("scratch", &spec.scratch.to_string());
+    if let Some(ref ssh) = spec.ssh {
+        field("ssh_host", &ssh.host);
+        field("ssh_user", ssh.user.as_deref().unwrap_or_default());
+        field(
+            "ssh_port",
+            &ssh.port.map(|p| p.to_string()).unwrap_or_default(),
+        );
+        field("ssh_remote_tmux", &ssh.remote_tmux.to_string());
+    }
     field(
         "custom_instruction",
         spec.custom_instruction.as_deref().unwrap_or_default(),
@@ -1391,6 +1400,7 @@ mod tests {
             extra_repo_paths: Vec::new(),
             repo_base_branches: Vec::new(),
             scratch: false,
+            ssh: None,
             trust_hooks: None,
             custom_instruction: None,
             callback_url: None,

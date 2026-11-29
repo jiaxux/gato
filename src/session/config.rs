@@ -900,6 +900,31 @@ pub struct AppStateConfig {
     /// shape. See `GET`/`PATCH /api/app-state/web-ui-state`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub web_ui_state: std::collections::BTreeMap<String, String>,
+
+    /// Most-recently-used SSH host aliases/destinations (newest first, capped
+    /// at [`MAX_RECENT_SSH_HOSTS`]). Merged ahead of `~/.ssh/config` entries
+    /// in the Remote (SSH) host autocomplete picker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_ssh_hosts: Vec<String>,
+}
+
+const MAX_RECENT_SSH_HOSTS: usize = 20;
+
+/// Record an SSH host destination as most-recently-used in `state.toml`.
+/// Deduplicates case-insensitively and caps the list at 20 entries.
+pub fn record_recent_ssh_host(host: &str) -> Result<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let entry = trimmed.to_string();
+    update_app_state(|state| {
+        state
+            .recent_ssh_hosts
+            .retain(|existing| !existing.eq_ignore_ascii_case(&entry));
+        state.recent_ssh_hosts.insert(0, entry);
+        state.recent_ssh_hosts.truncate(MAX_RECENT_SSH_HOSTS);
+    })
 }
 
 /// Session-related configuration defaults
@@ -2569,6 +2594,19 @@ pub struct TmuxConfig {
     )]
     pub clipboard: TmuxSettingMode,
 
+    /// Reduce tmux's `escape-time` from its 500ms default to 10ms so `Esc`
+    /// presses (especially inside Remote SSH sessions, Claude/Codex interrupts,
+    /// and Vim) respond immediately without splitting WAN CSI sequences. Auto
+    /// steps aside when your own tmux config sets `escape-time`.
+    #[serde(default)]
+    #[setting(
+        label = "Escape Time",
+        widget = "select",
+        options = "auto:Auto,enabled:Enabled,disabled:Disabled",
+        advanced
+    )]
+    pub escape_time: TmuxSettingMode,
+
     /// Run aoe's sessions on a private tmux server with this socket name (tmux
     /// `-L`), so your own `tmux ls` and hand-managed sessions stay separate
     /// from aoe's. Leave empty to share the default tmux server (the current
@@ -2598,6 +2636,7 @@ impl Default for TmuxConfig {
             status_bar: TmuxSettingMode::Auto,
             mouse: TmuxSettingMode::Auto,
             clipboard: TmuxSettingMode::Auto,
+            escape_time: TmuxSettingMode::Auto,
             socket_name: None,
             vt_live: true,
         }
@@ -2678,6 +2717,9 @@ pub enum TmuxSetting {
     /// `allow-passthrough`. Without it, "select to copy" inside the agent
     /// silently fails because tmux swallows the escape sequence (#897).
     Clipboard,
+    /// Server-scoped `escape-time 10` (10ms) to eliminate tmux's 500ms `Esc`
+    /// stall without breaking split CSI sequences over WAN SSH links.
+    EscapeTime,
 }
 
 /// What makes [`TmuxSettingMode::Auto`] step aside for a given setting.
@@ -2754,7 +2796,12 @@ impl TmuxSetting {
     /// create path has always used. Not exhaustive by construction: a variant
     /// added without an `ALL` entry compiles and is silently skipped, so keep
     /// the list in step with the enum (a tripwire test enforces it).
-    pub(crate) const ALL: [TmuxSetting; 3] = [Self::StatusBar, Self::Mouse, Self::Clipboard];
+    pub(crate) const ALL: [TmuxSetting; 4] = [
+        Self::StatusBar,
+        Self::Mouse,
+        Self::Clipboard,
+        Self::EscapeTime,
+    ];
 
     /// The single source of truth for how each managed setting resolves and
     /// applies. Every fact of the row lives in one arm so they cannot drift
@@ -2809,6 +2856,21 @@ impl TmuxSetting {
                         quiet: true,
                     },
                 ],
+                force_off: &[],
+            },
+            // Server-scoped `escape-time 10` removes tmux's default 500ms Esc
+            // stall while keeping enough grace (10ms) so split CSI sequences
+            // arriving over high-RTT SSH links are not torn apart. Like
+            // Clipboard, `force_off` stays empty so `disabled` never mutates
+            // the user's shared server.
+            Self::EscapeTime => TmuxManagedSetting {
+                mode: |tmux| tmux.escape_time,
+                defer: TmuxAutoDefer::WhenUserSets(&["escape-time"]),
+                apply: &[TmuxOptionWrite::Server {
+                    option: "escape-time",
+                    value: "10",
+                    quiet: true,
+                }],
                 force_off: &[],
             },
         }
@@ -3771,13 +3833,15 @@ mod tests {
             TmuxSetting::StatusBar => {}
             TmuxSetting::Mouse => {}
             TmuxSetting::Clipboard => {}
+            TmuxSetting::EscapeTime => {}
         }
         assert_eq!(
             TmuxSetting::ALL,
             [
                 TmuxSetting::StatusBar,
                 TmuxSetting::Mouse,
-                TmuxSetting::Clipboard
+                TmuxSetting::Clipboard,
+                TmuxSetting::EscapeTime,
             ],
             "ALL must list every variant exactly once, in emission order"
         );
@@ -4403,22 +4467,31 @@ mod tests {
     #[test]
     fn test_tmux_config_modes_deserialize() {
         use TmuxSettingMode::{Auto, Disabled, Enabled};
-        let modes = |tmux: &TmuxConfig| (tmux.status_bar, tmux.mouse, tmux.clipboard);
-        assert_eq!(modes(&TmuxConfig::default()), (Auto, Auto, Auto));
+        let modes = |tmux: &TmuxConfig| {
+            (
+                tmux.status_bar,
+                tmux.mouse,
+                tmux.clipboard,
+                tmux.escape_time,
+            )
+        };
+        assert_eq!(modes(&TmuxConfig::default()), (Auto, Auto, Auto, Auto));
 
         let cases = [
             // Absent fields fall back to `auto` through `#[serde(default)]`.
-            ("", (Auto, Auto, Auto)),
-            (r#"status_bar = "enabled""#, (Enabled, Auto, Auto)),
-            (r#"status_bar = "disabled""#, (Disabled, Auto, Auto)),
-            (r#"status_bar = "auto""#, (Auto, Auto, Auto)),
-            (r#"mouse = "enabled""#, (Auto, Enabled, Auto)),
-            (r#"mouse = "disabled""#, (Auto, Disabled, Auto)),
-            (r#"clipboard = "enabled""#, (Auto, Auto, Enabled)),
-            (r#"clipboard = "disabled""#, (Auto, Auto, Disabled)),
+            ("", (Auto, Auto, Auto, Auto)),
+            (r#"status_bar = "enabled""#, (Enabled, Auto, Auto, Auto)),
+            (r#"status_bar = "disabled""#, (Disabled, Auto, Auto, Auto)),
+            (r#"status_bar = "auto""#, (Auto, Auto, Auto, Auto)),
+            (r#"mouse = "enabled""#, (Auto, Enabled, Auto, Auto)),
+            (r#"mouse = "disabled""#, (Auto, Disabled, Auto, Auto)),
+            (r#"clipboard = "enabled""#, (Auto, Auto, Enabled, Auto)),
+            (r#"clipboard = "disabled""#, (Auto, Auto, Disabled, Auto)),
+            (r#"escape_time = "enabled""#, (Auto, Auto, Auto, Enabled)),
+            (r#"escape_time = "disabled""#, (Auto, Auto, Auto, Disabled)),
             (
-                "status_bar = \"enabled\"\nmouse = \"enabled\"\nclipboard = \"disabled\"",
-                (Enabled, Enabled, Disabled),
+                "status_bar = \"enabled\"\nmouse = \"enabled\"\nclipboard = \"disabled\"\nescape_time = \"disabled\"",
+                (Enabled, Enabled, Disabled, Disabled),
             ),
         ];
         for (toml_src, expected) in cases {
@@ -5305,6 +5378,23 @@ volume_ignores_strategy = "named"
         let loaded = AppStateConfig::load().unwrap();
         assert!(loaded.has_seen_welcome);
         assert_eq!(loaded.tips_seen, vec!["new-from-selection".to_string()]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn record_recent_ssh_host_dedupes_and_orders_mru() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+
+        record_recent_ssh_host("gpu-box").unwrap();
+        record_recent_ssh_host("dev-server").unwrap();
+        record_recent_ssh_host("GPU-BOX").unwrap();
+        record_recent_ssh_host("   ").unwrap();
+
+        let loaded = AppStateConfig::load().unwrap();
+        assert_eq!(
+            loaded.recent_ssh_hosts,
+            vec!["GPU-BOX".to_string(), "dev-server".to_string()]
+        );
     }
 
     #[test]

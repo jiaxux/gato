@@ -2152,6 +2152,7 @@ mod tests {
             ("tmux", "status_bar", false),
             ("tmux", "mouse", false),
             ("tmux", "clipboard", false),
+            ("tmux", "escape_time", false),
             ("tmux", "socket_name", false),
             ("tmux", "vt_live", false),
             ("sound", "enabled", false),

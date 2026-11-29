@@ -4740,107 +4740,6 @@ fn session_memory_uses_y_and_strict_shift_y_without_stealing_typing() {
 
 #[test]
 #[serial]
-fn dialogue_viewer_is_keyboard_controlled_and_keeps_state_when_closed() {
-    use crate::tui::agent_dialogue::{AgentDialogue, DialogueParticipant};
-    use crate::tui::dialogs::AgentDialogueDialog;
-
-    let mut env = create_test_env_with_sessions(2);
-    let participants = env
-        .view
-        .instances
-        .values()
-        .take(2)
-        .map(|instance| DialogueParticipant {
-            id: instance.id.clone(),
-            title: instance.title.clone(),
-            tool: instance.tool.clone(),
-        })
-        .collect::<Vec<_>>();
-    env.view.agent_dialogue = Some(AgentDialogue::new(
-        1,
-        participants[0].clone(),
-        participants[1].clone(),
-        "compare findings".to_string(),
-    ));
-    env.view.agent_dialogue_dialog = Some(AgentDialogueDialog::new());
-
-    assert!(env.view.has_dialog());
-    assert!(env.view.has_non_live_send_overlay());
-    assert!(!env.view.wants_paste_burst());
-    let screen = render_home_to_string(&mut env.view, 120, 36);
-    assert!(screen.contains("Dialogue"));
-    assert!(screen.contains("compare findings"));
-    env.view.handle_key(key(KeyCode::Char('p')), None);
-    assert!(env.view.agent_dialogue.as_ref().unwrap().paused());
-    env.view.handle_key(key(KeyCode::Esc), None);
-    assert!(env.view.agent_dialogue_dialog.is_none());
-    assert!(env.view.agent_dialogue.is_some());
-}
-
-#[test]
-#[serial]
-fn context_c_opens_vim_target_picker_then_paste_aware_objective_editor() {
-    use crate::session::memory::{MemorySource, SessionMemory};
-    use crate::tui::dialogs::SessionMemoryDialog;
-
-    let mut env = create_test_env_with_sessions(2);
-    let source_id = env.view.selected_session.clone().unwrap();
-    let source = env.view.get_instance(&source_id).unwrap().clone();
-    let mut context = SessionMemoryDialog::loading(1, source_id.clone(), source.title.clone());
-    context.finish(Ok(SessionMemory {
-        session_id: source_id,
-        title: source.title,
-        tool: source.tool,
-        source: MemorySource::ClaudeTranscript,
-        content: "bounded context".to_string(),
-        partial: true,
-    }));
-    env.view.session_memory_dialog = Some(context);
-
-    env.view.handle_key(key(KeyCode::Char('c')), None);
-    assert!(env.view.dialogue_target_dialog.is_some());
-    env.view.handle_key(key(KeyCode::Enter), None);
-    assert!(env.view.dialogue_target_dialog.is_none());
-    assert!(env.view.dialogue_goal_dialog.is_some());
-    assert!(env.view.wants_paste_burst());
-}
-
-#[test]
-#[serial]
-fn entering_live_send_pauses_a_participating_dialogue_without_per_key_work() {
-    use crate::tui::agent_dialogue::{AgentDialogue, DialogueParticipant};
-
-    let mut env = create_test_env_with_sessions(2);
-    let selected = env.view.selected_session.clone().unwrap();
-    let mut participants = env
-        .view
-        .instances
-        .values()
-        .take(2)
-        .map(|instance| DialogueParticipant {
-            id: instance.id.clone(),
-            title: instance.title.clone(),
-            tool: instance.tool.clone(),
-        })
-        .collect::<Vec<_>>();
-    if participants[0].id != selected {
-        participants.swap(0, 1);
-    }
-    env.view.agent_dialogue = Some(AgentDialogue::new(
-        2,
-        participants[0].clone(),
-        participants[1].clone(),
-        "review".to_string(),
-    ));
-
-    assert!(env.view.start_live_send().is_some());
-    let dialogue = env.view.agent_dialogue.as_ref().unwrap();
-    assert!(dialogue.paused());
-    assert_eq!(dialogue.pause_reason(), Some("manual live-send opened"));
-}
-
-#[test]
-#[serial]
 fn test_bare_lowercase_o_does_not_cycle_sort_in_strict_mode() {
     // Regression guard (2026-04-22): in strict_hotkeys mode, plain lowercase 'o'
     // MUST NOT cycle sort; it must fall through to the typing-guard catch-all
@@ -6314,6 +6213,7 @@ fn test_create_session_in_all_mode_is_findable() {
         fork_seed: None,
         checkpoint_seed: None,
         structured: false,
+        ssh: None,
     };
 
     let session_id = view.create_session(data).unwrap();
@@ -7798,6 +7698,7 @@ fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> New
         fork_seed: None,
         checkpoint_seed: None,
         structured: false,
+        ssh: None,
     }
 }
 
@@ -17779,6 +17680,7 @@ mod post_create_attach_mode {
             fork_seed: None,
             checkpoint_seed: None,
             structured: false,
+            ssh: None,
         }
     }
 
@@ -19531,7 +19433,7 @@ mod right_click_context_menu {
         // tool is claude (a forkable terminal agent), so the Fork row shows;
         // `right_click_session_menu_hides_fork_for_unforkable_agent` covers the
         // gated-off case. Menu is New Session / Rename / Unarchive / Mark unread
-        // / Add project / Delete / Fork / Agent dialogue / Open context.
+        // / Add project / Delete / Fork / Open context.
         assert_eq!(
             labels,
             vec![
@@ -19542,7 +19444,7 @@ mod right_click_context_menu {
                 "Add project",
                 "Delete",
                 "Fork session",
-                "Agent dialogue",
+                "Lazygit (Ctrl+G)",
                 "Open context"
             ]
         );

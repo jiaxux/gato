@@ -1,6 +1,5 @@
 //! Terminal User Interface module
 
-mod agent_dialogue;
 pub(crate) mod agent_icons;
 mod app;
 mod attach_project_poller;
@@ -20,6 +19,7 @@ pub(crate) mod fleet_poller;
 pub(crate) mod fleet_state;
 pub(crate) mod home;
 mod host_title;
+pub(crate) mod lazygit_popup;
 pub(crate) mod markdown;
 pub(crate) mod media_preview;
 mod memory_poller;

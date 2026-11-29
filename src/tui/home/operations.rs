@@ -262,13 +262,16 @@ impl HomeView {
             .filter_map(|i| i.worktree_info.as_ref().map(|w| w.branch.as_str()))
             .collect();
 
-        // `structured` is applied post-build (mirrors the web create
-        // handler); read it off before the params conversion consumes data.
+        // `structured` and `ssh` are consumed outside `InstanceParams`:
+        // `structured` is applied post-build, and `ssh` goes directly into
+        // `build_instance_with_ssh`.
         let structured = data.structured;
+        let ssh = data.ssh.clone();
         let params = InstanceParams::from(data);
 
-        let build_result = builder::build_instance(
+        let build_result = builder::build_instance_with_ssh(
             params,
+            ssh.clone(),
             &existing_titles,
             &existing_branches,
             &target_profile,
@@ -276,7 +279,7 @@ impl HomeView {
         let mut instance = build_result.instance;
         instance.source_profile = target_profile.clone();
         #[cfg(feature = "serve")]
-        if structured {
+        if structured && !instance.is_ssh() {
             builder::structured::apply_structured_choice(&mut instance);
         }
         #[cfg(not(feature = "serve"))]
@@ -299,6 +302,10 @@ impl HomeView {
             }
         }
         self.save()?;
+
+        if let Some(ref ssh_info) = ssh {
+            let _ = crate::session::record_recent_ssh_host(&ssh_info.display_host());
+        }
 
         self.reload()?;
         // Same rationale as the async branch in apply_creation_results:

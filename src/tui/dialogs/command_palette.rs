@@ -851,4 +851,19 @@ mod tests {
         // overflowed the row.
         assert_eq!(truncate_with_ellipsis("anything", 0), "");
     }
+
+    #[test]
+    fn builtin_commands_include_lazygit_with_ctrl_g_hotkey() {
+        let cmds = builtin_commands(false, false);
+        let lg = cmds
+            .iter()
+            .find(|c| c.id == "lazygit")
+            .expect("lazygit command should be registered in palette");
+        assert_eq!(lg.title, "Open lazygit");
+        assert_eq!(lg.hotkey, "Ctrl+G");
+        assert!(
+            matches!(lg.payload, PaletteAction::Invoke(ActionId::Lazygit)),
+            "lazygit palette entry must invoke ActionId::Lazygit"
+        );
+    }
 }

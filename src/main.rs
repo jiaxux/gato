@@ -417,7 +417,15 @@ async fn run(
     }
 
     let profile_explicit = cli.profile.is_some();
-    let profile = cli.profile.unwrap_or_default();
+    let profile = cli
+        .profile
+        .or_else(|| {
+            std::env::var("AOE_PROFILE")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default();
 
     // TUI mode handles migrations with a spinner; CLI runs them silently
     if cli.command.is_some() {
@@ -457,6 +465,10 @@ async fn run(
         Some(Commands::Ps(args)) => cli::ps::run(&profile, profile_explicit, args).await,
         Some(Commands::Remove(args)) => cli::remove::run(&profile, args).await,
         Some(Commands::Send(args)) => cli::send::run(&profile, args).await,
+        Some(Commands::Chat { command }) => {
+            let explicit = (!profile.is_empty()).then_some(profile.as_str());
+            cli::chat::run(explicit, command).await
+        }
         Some(Commands::Status(args)) => cli::status::run(&profile, args).await,
         Some(Commands::Fleet(args)) => cli::fleet::run(&profile, args),
         Some(Commands::Killall(args)) => cli::killall::run(args).await,

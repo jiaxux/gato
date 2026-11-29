@@ -38,6 +38,13 @@ export interface SessionResponse {
    *  diff header. See #970. */
   base_branch_override?: string | null;
   is_sandboxed: boolean;
+  /** Display host for Remote SSH sessions (e.g. `gpu-box` or
+   *  `ubuntu@gpu-box:2222`), omitted for local/sandboxed sessions. Drives
+   *  the sidebar's `ssh:<host>` pill badge. */
+  ssh_host?: string;
+  /** True when this Remote SSH session wraps its remote process in
+   *  `tmux -L gato`, omitted when false or local. */
+  ssh_remote_tmux?: boolean;
   /** True when the session was created in scratch mode (`aoe add
    *  --scratch` or the wizard toggle). The `project_path` points
    *  at an auto-provisioned directory under `<app_dir>/scratch/<id>/`,
@@ -574,6 +581,14 @@ export interface CreateSessionRequest {
    *  new session continues that conversation independently; the original is
    *  untouched. Server picks terminal vs structured from `view` + tool. */
   fork_from?: string;
+  /** Optional SSH host alias/destination to create a Remote SSH session. */
+  ssh_host?: string;
+  /** Optional SSH username override for Remote SSH sessions. */
+  ssh_user?: string;
+  /** Optional SSH port override for Remote SSH sessions. */
+  ssh_port?: number;
+  /** Optional remote tmux persistence flag for Remote SSH sessions. */
+  ssh_remote_tmux?: boolean;
 }
 
 /** A discoverable existing Claude Code session on disk, returned by

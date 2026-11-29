@@ -1628,6 +1628,10 @@ impl App {
                                 let mut media_handled = false;
                                 let mut any_redraw = false;
                                 for ev in scroll_batch {
+                                    if self.home.handle_lazygit_mouse(ev) {
+                                        any_redraw = true;
+                                        continue;
+                                    }
                                     if self.home.handle_media_preview_mouse(ev) {
                                         media_handled = true;
                                         any_redraw = true;
@@ -1708,6 +1712,14 @@ impl App {
 
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 refresh_tui_activity(&mut last_tui_activity_write);
+                            }
+                            if self.home.handle_lazygit_mouse(mouse) {
+                                if !matches!(mouse.kind, MouseEventKind::Moved)
+                                    && !self.needs_redraw
+                                {
+                                    self.draw(terminal)?;
+                                }
+                                continue;
                             }
                             if self.home.handle_media_preview_mouse(mouse) {
                                 self.sync_mouse_capture(terminal)?;
@@ -2418,6 +2430,9 @@ impl App {
             }
 
             if self.home.apply_memory_results() {
+                if let Some(msg) = self.home.take_pending_status_toast() {
+                    self.update_status = Some(UpdateStatus::transient(msg));
+                }
                 refresh_needed = true;
                 needs_full_refresh = true;
             }
@@ -2642,9 +2657,16 @@ impl App {
             let was_animating_before_tick =
                 self.home.is_media_animating() || self.home.is_sidebar_sliding();
             let media_polled = self.home.poll_media_preview();
+            let lazygit_polled = self.home.poll_lazygit_popup()
+                || (woke_via_preview && self.home.has_lazygit_popup());
             let animation_ticked = self.home.tick_media_animation();
             let sidebar_sliding = self.home.is_sidebar_sliding();
-            if media_polled || animation_ticked || sidebar_sliding || woke_via_post_settle {
+            if media_polled
+                || lazygit_polled
+                || animation_ticked
+                || sidebar_sliding
+                || woke_via_post_settle
+            {
                 refresh_needed = true;
                 needs_full_refresh = true;
             }
@@ -3452,6 +3474,13 @@ impl App {
         key: KeyEvent,
         terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     ) -> Result<()> {
+        // Floating interactive lazygit popup owns all keyboard input (including
+        // Ctrl+C / q / arrows) until closed via Ctrl+G or child exit.
+        if self.home.has_lazygit_popup() {
+            let _ = self.home.handle_key(key, None);
+            return Ok(());
+        }
+
         // An ACTIVE embedded structured view owns the keyboard, just as
         // the full-screen view owned the whole event stream: letters must
         // reach the composer, not home-view shortcuts (q, n, d…). A merely

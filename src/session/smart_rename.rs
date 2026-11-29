@@ -647,7 +647,11 @@ const CONTEXT_TAIL_BYTES: usize = 1024;
 /// snapshot the poller held. Called from both status pollers on the
 /// `Running -> Idle` edge.
 pub fn maybe_spawn_terminal_smart_rename(inst: &crate::session::instance::Instance) {
-    if inst.is_structured() || inst.smart_rename_attempted || !is_default_civ_name(&inst.title) {
+    if inst.is_structured()
+        || inst.is_ssh()
+        || inst.smart_rename_attempted
+        || !is_default_civ_name(&inst.title)
+    {
         return;
     }
     // Resolve config and run the FULL eligibility check on the (rare)
@@ -1062,6 +1066,7 @@ pub async fn run_terminal_rename(
         detect_as,
         already,
         structured,
+        is_ssh,
     )) = instances.iter().find(|i| i.id == session_id).map(|i| {
         (
             i.title.clone(),
@@ -1073,6 +1078,7 @@ pub async fn run_terminal_rename(
             i.detect_as.clone(),
             i.smart_rename_attempted,
             i.is_structured(),
+            i.is_ssh(),
         )
     })
     else {
@@ -1085,7 +1091,7 @@ pub async fn run_terminal_rename(
     // one-shot already ran but produced no usable title can be re-run, mirroring
     // how the structured endpoint clears its attempted set. The NameNotDefault
     // gate below and title_is_auto_overwritable still protect a named session.
-    if (already && !force) || structured {
+    if (already && !force) || structured || is_ssh {
         return Ok(());
     }
 
@@ -1284,6 +1290,7 @@ mod serve {
             container_workdir,
             title,
             structured,
+            is_ssh,
         )) = ({
             let instances = state.instances.read().await;
             instances.iter().find(|i| i.id == session_id).map(|i| {
@@ -1296,12 +1303,16 @@ mod serve {
                     i.container_workdir(),
                     i.title.clone(),
                     i.is_structured(),
+                    i.is_ssh(),
                 )
             })
         })
         else {
             return;
         };
+        if is_ssh {
+            return;
+        }
 
         let resolved = crate::session::repo_config::resolve_config_with_repo_or_warn(
             &profile,

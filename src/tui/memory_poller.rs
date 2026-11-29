@@ -17,20 +17,6 @@ pub enum MemoryRequest {
         source: SessionMemory,
         target: Box<Instance>,
     },
-    DialogueSend {
-        dialogue_id: u64,
-        operation_id: u64,
-        speaker_id: String,
-        prompt: String,
-        target: Box<Instance>,
-    },
-    DialogueCapture {
-        dialogue_id: u64,
-        operation_id: u64,
-        speaker_id: String,
-        baseline: Option<u64>,
-        target: Box<Instance>,
-    },
 }
 
 pub enum MemoryResult {
@@ -43,20 +29,6 @@ pub enum MemoryResult {
         before: Box<Instance>,
         target: Box<Instance>,
         result: Result<(), String>,
-    },
-    DialogueSent {
-        dialogue_id: u64,
-        operation_id: u64,
-        speaker_id: String,
-        before: Box<Instance>,
-        target: Box<Instance>,
-        result: Result<Option<u64>, String>,
-    },
-    DialogueCaptured {
-        dialogue_id: u64,
-        operation_id: u64,
-        speaker_id: String,
-        result: Result<String, String>,
     },
 }
 
@@ -81,40 +53,6 @@ impl MemoryPoller {
     pub fn request_share(&self, source: SessionMemory, target: Instance) {
         self.worker.request(MemoryRequest::Share {
             source,
-            target: Box::new(target),
-        });
-    }
-
-    pub fn request_dialogue_send(
-        &self,
-        dialogue_id: u64,
-        operation_id: u64,
-        speaker_id: String,
-        prompt: String,
-        target: Instance,
-    ) {
-        self.worker.request(MemoryRequest::DialogueSend {
-            dialogue_id,
-            operation_id,
-            speaker_id,
-            prompt,
-            target: Box::new(target),
-        });
-    }
-
-    pub fn request_dialogue_capture(
-        &self,
-        dialogue_id: u64,
-        operation_id: u64,
-        speaker_id: String,
-        baseline: Option<u64>,
-        target: Instance,
-    ) {
-        self.worker.request(MemoryRequest::DialogueCapture {
-            dialogue_id,
-            operation_id,
-            speaker_id,
-            baseline,
             target: Box::new(target),
         });
     }
@@ -145,57 +83,6 @@ fn handle_request(request: MemoryRequest) -> MemoryResult {
             MemoryResult::Shared {
                 before: Box::new(before),
                 target: Box::new(target),
-                result,
-            }
-        }
-        MemoryRequest::DialogueSend {
-            dialogue_id,
-            operation_id,
-            speaker_id,
-            prompt,
-            target,
-        } => {
-            let mut target = *target;
-            let before = target.clone();
-            let result = crate::session::memory::latest_assistant_turn(&target)
-                .and_then(|baseline| {
-                    send_prompt(&mut target, &prompt)?;
-                    Ok(baseline.marker)
-                })
-                .map_err(|error| error.to_string());
-            MemoryResult::DialogueSent {
-                dialogue_id,
-                operation_id,
-                speaker_id,
-                before: Box::new(before),
-                target: Box::new(target),
-                result,
-            }
-        }
-        MemoryRequest::DialogueCapture {
-            dialogue_id,
-            operation_id,
-            speaker_id,
-            baseline,
-            target,
-        } => {
-            let result = crate::session::memory::latest_assistant_turn(&target)
-                .and_then(|latest| {
-                    let reply = latest.content.ok_or_else(|| {
-                        anyhow::anyhow!("No assistant reply was recorded for the completed turn.")
-                    })?;
-                    if latest.marker == baseline {
-                        anyhow::bail!(
-                            "The native transcript did not contain a new assistant reply."
-                        );
-                    }
-                    Ok(reply)
-                })
-                .map_err(|error| error.to_string());
-            MemoryResult::DialogueCaptured {
-                dialogue_id,
-                operation_id,
-                speaker_id,
                 result,
             }
         }

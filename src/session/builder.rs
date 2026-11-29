@@ -16,7 +16,8 @@ use crate::git::error::GitError;
 use crate::git::GitWorktree;
 
 use super::{
-    civilizations, Config, Instance, SandboxInfo, WorkspaceInfo, WorkspaceRepo, WorktreeInfo,
+    civilizations, Config, Instance, SandboxInfo, SshInfo, WorkspaceInfo, WorkspaceRepo,
+    WorktreeInfo, SSH_SHELL_TOOL,
 };
 
 /// Parameters for creating a new session instance.
@@ -458,6 +459,41 @@ pub fn build_instance(
     existing_branches: &[&str],
     profile: &str,
 ) -> Result<BuildResult> {
+    build_instance_with_ssh(params, None, existing_titles, existing_branches, profile)
+}
+
+/// Build an instance, optionally configured as a Remote SSH session.
+///
+/// Remote SSH sessions bypass local filesystem validation, canonicalization,
+/// git worktree probing, and repo-scoped config resolution because `path`
+/// refers to a directory on the remote host.
+pub fn build_instance_with_ssh(
+    params: InstanceParams,
+    ssh: Option<SshInfo>,
+    existing_titles: &[&str],
+    existing_branches: &[&str],
+    profile: &str,
+) -> Result<BuildResult> {
+    if let Some(ref ssh_info) = ssh {
+        ssh_info.validate()?;
+        if params.worktree_enabled || params.worktree_branch.is_some() {
+            bail!("Cannot combine Remote SSH with worktree mode");
+        }
+        if params.sandbox {
+            bail!("Cannot combine Remote SSH with sandbox mode");
+        }
+        if params.scratch {
+            bail!("Cannot combine Remote SSH with scratch mode");
+        }
+        if !params.extra_repo_paths.is_empty() {
+            bail!("Cannot combine Remote SSH with extra repository paths");
+        }
+        if params.fork_seed.is_some() {
+            bail!("Cannot combine Remote SSH with session forking");
+        }
+    }
+    let is_ssh = ssh.is_some();
+
     // Host-only agents (e.g. settl) cannot run in a sandbox or use worktrees.
     let is_host_only = crate::agents::get_agent(&params.tool).is_some_and(|a| a.host_only);
     if is_host_only && params.sandbox {
@@ -489,10 +525,10 @@ pub fn build_instance(
         }
     }
 
-    // Scratch sessions have no project repo, so config resolution falls
-    // back to global+profile defaults (`Path::new("")` makes
+    // Scratch and Remote SSH sessions have no local project repo, so config
+    // resolution falls back to global+profile defaults (`Path::new("")` makes
     // `resolve_config_with_repo` skip the repo-config layer cleanly).
-    let config_path = if params.scratch {
+    let config_path = if params.scratch || is_ssh {
         std::path::PathBuf::new()
     } else {
         std::path::PathBuf::from(&params.path)
@@ -509,6 +545,10 @@ pub fn build_instance(
         // for now; the worktree/workspace and path-existence blocks below
         // are gated on the same flag.
         String::new()
+    } else if is_ssh {
+        // Remote path lives on the SSH host: preserve verbatim (defaulting to
+        // `~`) and never canonicalize against the local filesystem.
+        super::ssh::normalize_remote_path(&params.path)
     } else {
         PathBuf::from(&params.path)
             .canonicalize()
@@ -727,10 +767,11 @@ pub fn build_instance(
 
     // For scratch sessions, `final_path` is intentionally empty here; the
     // scratch directory is provisioned below after `Instance::new` runs (we
-    // need the instance id to name the directory). For all other sessions,
-    // catch the typed-a-bad-path case before tmux silently falls back to
-    // the home directory.
-    if !params.scratch {
+    // need the instance id to name the directory). For Remote SSH sessions,
+    // `final_path` lives on the remote host and must not be checked locally.
+    // For all other sessions, catch the typed-a-bad-path case before tmux
+    // silently falls back to the home directory.
+    if !params.scratch && !is_ssh {
         let final_path_buf = PathBuf::from(&final_path);
         if !final_path_buf.exists() {
             bail!("Project path does not exist: {}", final_path);
@@ -741,6 +782,7 @@ pub fn build_instance(
     }
 
     let mut instance = Instance::new(&final_title, &final_path);
+    instance.ssh_info = ssh;
     if params.scratch {
         let dir = super::scratch::provision_scratch_dir(&instance.id)?;
         instance.project_path = dir.to_string_lossy().to_string();
@@ -766,13 +808,17 @@ pub fn build_instance(
     // Priority: per-session params > agent_command_override > custom_agents > AgentDef default.
     if !params.command_override.is_empty() {
         instance.command = params.command_override;
-    } else {
+    } else if !is_ssh || params.tool != SSH_SHELL_TOOL {
         let resolved = config.session.resolve_tool_command(&params.tool);
         if !resolved.is_empty() {
             instance.command = resolved;
         }
     }
-    if instance.command.trim().is_empty() && crate::agents::get_agent(&params.tool).is_none() {
+    let is_remote_shell = is_ssh && params.tool == SSH_SHELL_TOOL;
+    if instance.command.trim().is_empty()
+        && !is_remote_shell
+        && crate::agents::get_agent(&params.tool).is_none()
+    {
         bail!(
             "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
             params.tool
@@ -2545,5 +2591,64 @@ mod tests {
                 .any(|g| matches!(g, crate::git::error::GitError::NotAGitRepo)),
             "expected a typed GitError::NotAGitRepo in the chain, got: {err:#}"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn build_instance_with_ssh_allows_nonexistent_remote_path_and_shell_tool() {
+        let _app_dir_guard = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("config.toml"), "").unwrap();
+
+        let ssh = SshInfo::from_input("ubuntu@gpu-box:2222", None, None, None, false).unwrap();
+        let params = custom_agent_params(
+            std::path::Path::new("/remote/does/not/exist"),
+            SSH_SHELL_TOOL,
+        );
+        let inst = build_instance_with_ssh(params, Some(ssh.clone()), &[], &[], "default")
+            .unwrap()
+            .instance;
+
+        assert_eq!(inst.project_path, "/remote/does/not/exist");
+        assert_eq!(inst.tool, SSH_SHELL_TOOL);
+        assert_eq!(inst.ssh_info, Some(ssh));
+        assert!(inst.is_ssh());
+
+        // Blank path defaults to "~".
+        let ssh2 = SshInfo::from_input("devbox", None, None, None, true).unwrap();
+        let params2 = custom_agent_params(std::path::Path::new("   "), "claude");
+        let inst2 = build_instance_with_ssh(params2, Some(ssh2), &[], &[], "default")
+            .unwrap()
+            .instance;
+        assert_eq!(inst2.project_path, "~");
+        assert_eq!(inst2.tool, "claude");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn build_instance_with_ssh_rejects_worktree_sandbox_and_scratch() {
+        let _app_dir_guard = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("config.toml"), "").unwrap();
+
+        let ssh = SshInfo::from_input("devbox", None, None, None, false).unwrap();
+
+        let mut wt_params = custom_agent_params(std::path::Path::new("~"), "claude");
+        wt_params.worktree_enabled = true;
+        assert!(
+            build_instance_with_ssh(wt_params, Some(ssh.clone()), &[], &[], "default").is_err()
+        );
+
+        let mut sb_params = custom_agent_params(std::path::Path::new("~"), "claude");
+        sb_params.sandbox = true;
+        assert!(
+            build_instance_with_ssh(sb_params, Some(ssh.clone()), &[], &[], "default").is_err()
+        );
+
+        let mut sc_params = custom_agent_params(std::path::Path::new("~"), "claude");
+        sc_params.scratch = true;
+        assert!(build_instance_with_ssh(sc_params, Some(ssh), &[], &[], "default").is_err());
     }
 }

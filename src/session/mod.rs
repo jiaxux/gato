@@ -6,6 +6,7 @@ pub mod artifacts;
 pub mod attach_project;
 pub mod builder;
 pub(crate) mod capture;
+pub mod chat;
 pub mod cityhall_bundle;
 pub mod civilizations;
 pub(crate) mod claim;
@@ -43,6 +44,8 @@ pub(crate) mod serde_helpers;
 pub mod settings_schema;
 pub mod skills_model;
 pub mod smart_rename;
+pub mod ssh;
+pub mod ssh_config;
 pub mod stop;
 mod storage;
 pub(crate) mod sync;
@@ -55,11 +58,12 @@ pub use crate::sound::SoundConfig;
 pub use crate::status_hooks::StatusHookConfig;
 pub(crate) use capture::is_valid_session_id;
 pub use config::{
-    get_telemetry_settings, get_update_settings, load_config, resolve_approval_autopilot,
-    update_app_state, update_config, validate_snooze_duration, AgentRuntimeConfig, AttachMode,
-    CapabilityGrant, ClickAction, Config, ContainerRuntimeName, DefaultTerminalMode, GroupByMode,
-    PluginConfig, RowTagMode, SandboxConfig, SessionConfig, TelemetryConfig, ThemeConfig,
-    TmuxSettingMode, UpdatesConfig, VolumeIgnoresStrategy, WorktreeConfig,
+    get_telemetry_settings, get_update_settings, load_config, record_recent_ssh_host,
+    resolve_approval_autopilot, update_app_state, update_config, validate_snooze_duration,
+    AgentRuntimeConfig, AttachMode, CapabilityGrant, ClickAction, Config, ContainerRuntimeName,
+    DefaultTerminalMode, GroupByMode, PluginConfig, RowTagMode, SandboxConfig, SessionConfig,
+    TelemetryConfig, ThemeConfig, TmuxSettingMode, UpdatesConfig, VolumeIgnoresStrategy,
+    WorktreeConfig,
 };
 pub(crate) use environment::user_shell;
 pub use environment::{validate_env_entries, validate_env_entry};
@@ -89,6 +93,7 @@ pub use instance::{
     SandboxInfo, SessionBucket, StartOutcome, Status, TerminalInfo, View, WorkspaceInfo,
     WorkspaceRepo, WorktreeInfo, SESSION_COLORS, TMUX_SESSION_GONE_ERROR,
 };
+pub use ssh::{SshInfo, DEFAULT_REMOTE_PATH, REMOTE_SSH_TOOLS, SSH_SHELL_TOOL};
 pub(crate) use storage::acquire_session_identity_lock;
 
 use std::sync::atomic::{AtomicBool, Ordering};

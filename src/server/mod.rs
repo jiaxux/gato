@@ -2116,7 +2116,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         // Profile-scoped agent-to-agent chat bus.
         .route("/api/chat/peers", get(api::list_chat_peers))
         .route("/api/chat/messages", get(api::list_chat_messages))
-        .route("/api/chat/send", post(api::send_chat_message));
+        .route("/api/chat/send", post(api::send_chat_message))
+        .route("/api/chat/instruct", post(api::instruct_chat_message));
 
     app
         // Static assets (Vite build output: assets/, manifest.json, sw.js, icons)
@@ -2716,6 +2717,7 @@ const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PUT", "/api/workspace-ordering"),
     // Profile-scoped agent-to-agent chat (can inject into tmux panes / sibling sessions).
     ("POST", "/api/chat/send"),
+    ("POST", "/api/chat/instruct"),
 ];
 
 /// Default-deny CityHall reachability boundary. A no-op outside CityHall mode

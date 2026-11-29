@@ -2620,50 +2620,44 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
 }
 
 async fn current_session(args: CurrentArgs) -> Result<()> {
-    // Auto-detect profile and session from tmux
-    let current_session = std::env::var("TMUX_PANE")
-        .ok()
-        .and_then(|_| crate::tmux::get_current_session_name());
+    // Auto-detect profile and session via `$AOE_INSTANCE_ID` first (works in
+    // tmux, subshells, ACP workers, and containers), then `$TMUX_PANE`.
+    let found = crate::session::chat::detect_current_session_across_profiles()?;
 
-    let session_name = current_session.ok_or_else(|| anyhow::anyhow!("Not in a tmux session"))?;
-
-    // Search all profiles for this session
-    let profiles = crate::session::list_profiles()?;
-
-    for profile_name in &profiles {
-        if let Ok(storage) = Storage::open_unwatched(profile_name) {
-            if let Ok((instances, _)) = storage.load_with_groups() {
-                if let Some(inst) = instances
-                    .iter()
-                    .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                {
-                    if args.json {
-                        #[derive(Serialize)]
-                        struct CurrentInfo {
-                            session: String,
-                            profile: String,
-                            id: String,
-                        }
-                        let info = CurrentInfo {
-                            session: inst.title.clone(),
-                            profile: profile_name.clone(),
-                            id: inst.id.clone(),
-                        };
-                        super::output::print_json(&info)?;
-                    } else if args.quiet {
-                        println!("{}", inst.title);
-                    } else {
-                        println!("Session: {}", inst.title);
-                        println!("Profile: {}", profile_name);
-                        println!("ID:      {}", inst.id);
-                    }
-                    return Ok(());
-                }
+    if let Some((profile_name, inst)) = found {
+        if args.json {
+            #[derive(Serialize)]
+            struct CurrentInfo {
+                session: String,
+                profile: String,
+                id: String,
             }
+            let info = CurrentInfo {
+                session: inst.title.clone(),
+                profile: profile_name,
+                id: inst.id.clone(),
+            };
+            super::output::print_json(&info)?;
+        } else if args.quiet {
+            println!("{}", inst.title);
+        } else {
+            println!("Session: {}", inst.title);
+            println!("Profile: {}", profile_name);
+            println!("ID:      {}", inst.id);
         }
+        return Ok(());
     }
 
-    bail!("Current tmux session is not a Gato session")
+    let in_tmux = std::env::var("TMUX_PANE")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_env_id = std::env::var(crate::tmux::env::AOE_INSTANCE_ID_KEY)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if !in_tmux && !has_env_id {
+        bail!("Not in a tmux or Gato session");
+    }
+    bail!("Current session is not a Gato session")
 }
 
 async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {

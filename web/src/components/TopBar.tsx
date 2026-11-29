@@ -23,6 +23,7 @@ interface Props {
   onTogglePane: (id: string) => void;
   onOpenHelp: () => void;
   onOpenFleet?: () => void;
+  onOpenAgentChat?: () => void;
   onOpenAbout: () => void;
   onStartTutorial: () => void;
   onLogout: () => void;
@@ -62,6 +63,7 @@ export function TopBar({
   onTogglePane,
   onOpenHelp,
   onOpenFleet,
+  onOpenAgentChat,
   onOpenAbout,
   onStartTutorial,
   onLogout,
@@ -75,6 +77,7 @@ export function TopBar({
 }: Props) {
   const overflowItems = useMemo<OverflowItem[]>(() => {
     const items: OverflowItem[] = [
+      ...(onOpenAgentChat ? [{ label: "Agent Chat", onClick: onOpenAgentChat }] : []),
       ...(onOpenFleet ? [{ label: "Fleet Operations", onClick: onOpenFleet }] : []),
       { label: "Help", onClick: onOpenHelp },
       { label: "Show tutorial", onClick: onStartTutorial },
@@ -83,7 +86,7 @@ export function TopBar({
     ];
     if (loginRequired) items.push({ label: "Sign out", onClick: onLogout });
     return items;
-  }, [onOpenFleet, onOpenHelp, onStartTutorial, onOpenTips, onOpenAbout, onLogout, loginRequired]);
+  }, [onOpenAgentChat, onOpenFleet, onOpenHelp, onStartTutorial, onOpenTips, onOpenAbout, onLogout, loginRequired]);
 
   // The left zone only borrows the sidebar's width while that column is
   // visible, so the compact rail only crowds the wordmark in that combination.

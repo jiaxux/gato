@@ -31,18 +31,18 @@ use crate::session::{
 };
 use crate::tmux::AvailableTools;
 
-use super::agent_dialogue::AgentDialogue;
 use super::creation_poller::{CreatedWorktreeInfo, CreationPoller, CreationRequest};
 use super::deletion_poller::DeletionPoller;
 #[cfg(feature = "serve")]
 use super::dialogs::ServeView;
 use super::dialogs::{
-    AgentDialogueDialog, AttachProjectDialog, ChangelogDialog, CommandPaletteDialog, ConfirmDialog,
-    ContextMenuDialog, GroupDeleteOptionsDialog, GroupPickerDialog, HooksInstallDialog, InfoDialog,
-    IntroDialog, MemoryTargetDialog, NewSessionData, NewSessionDialog, NoAgentsDialog,
-    ProfilePickerDialog, ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog,
-    RestartDialog, SendMessageDialog, SessionMemoryDialog, SnoozeDurationDialog, SortPickerDialog,
-    UnifiedDeleteDialog, UpdateConfirmDialog, WorktreeNameDialog,
+    AgentChatDialog, AgentChatTarget, AskAgentDialog, AttachProjectDialog, ChangelogDialog,
+    CommandPaletteDialog, ConfirmDialog, ContextMenuDialog, GroupDeleteOptionsDialog,
+    GroupPickerDialog, HooksInstallDialog, InfoDialog, IntroDialog, MemoryTargetDialog,
+    NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
+    ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog, RestartDialog,
+    SessionMemoryDialog, SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog,
+    UpdateConfirmDialog, WorktreeNameDialog,
 };
 use super::diff::DiffView;
 use super::restart_poller::RestartPoller;
@@ -149,6 +149,9 @@ pub(super) struct SessionMutationGuards {
 /// a user's own repo named `scratch` keeps a distinct identity (#3237); the
 /// bucket's display name is seeded separately in `build_flat_items_by_project`.
 fn project_group_key(inst: &Instance) -> String {
+    if let Some(host) = inst.ssh_host() {
+        return format!("ssh:{host}");
+    }
     if inst.scratch {
         return crate::session::SCRATCH_GROUP_PATH.to_string();
     }
@@ -597,6 +600,31 @@ struct RecoveryUpdate {
     result: Result<crate::session::StartOutcome, String>,
 }
 
+/// Background load/send result for [`AgentChatDialog`].
+enum AgentChatEvent {
+    Loaded {
+        open_gen: u64,
+        request_id: u64,
+        result: Result<
+            (
+                Vec<crate::session::chat::PeerSummary>,
+                Vec<crate::session::chat::ChatMessage>,
+            ),
+            String,
+        >,
+    },
+    Sent {
+        open_gen: u64,
+        summary: Result<String, String>,
+        draft_on_error: String,
+    },
+    Instructed {
+        open_gen: u64,
+        source_id: String,
+        summary: Result<String, String>,
+    },
+}
+
 pub struct HomeView {
     pub(super) storages: HashMap<String, Storage>,
     pub(super) active_profile: Option<String>,
@@ -728,19 +756,17 @@ pub struct HomeView {
     pub(super) session_memory_dialog: Option<SessionMemoryDialog>,
     /// Target picker layered over `session_memory_dialog` after `s`.
     pub(super) memory_target_dialog: Option<MemoryTargetDialog>,
-    /// One supervised, bounded two-session relay. It remains active when its
-    /// viewer is closed and advances only on worker/status events.
-    pub(super) agent_dialogue: Option<AgentDialogue>,
-    pub(super) agent_dialogue_dialog: Option<AgentDialogueDialog>,
-    /// Target picker layered over context after `c`.
-    pub(super) dialogue_target_dialog: Option<MemoryTargetDialog>,
-    /// Paste-aware objective editor shown after choosing the peer.
-    pub(super) dialogue_goal_dialog: Option<SendMessageDialog>,
-    pub(super) pending_dialogue_pair: Option<(String, String)>,
-    /// Palette/context entry opens context first, then continues setup once
-    /// its native transcript finishes loading.
-    pub(super) open_dialogue_after_memory_load: bool,
-    pub(super) next_dialogue_id: u64,
+    /// Unified Agent Chat modal (lazy-loaded on open; zero I/O when closed).
+    pub(super) agent_chat_dialog: Option<AgentChatDialog>,
+    /// Quick single-view modal instructing one agent session to ask a peer via
+    /// `gato chat` (opened from right-click "Chat with agent..." or palette).
+    pub(super) ask_agent_dialog: Option<AskAgentDialog>,
+    pub(super) ask_agent_open_gen: u64,
+    pending_status_toast: Option<String>,
+    agent_chat_tx: std::sync::mpsc::Sender<AgentChatEvent>,
+    agent_chat_rx: std::sync::mpsc::Receiver<AgentChatEvent>,
+    pub(super) agent_chat_open_gen: u64,
+    agent_chat_request_id: u64,
     #[cfg(feature = "serve")]
     pub(super) serve_view: Option<ServeView>,
     pub(super) update_confirm_dialog: Option<UpdateConfirmDialog>,
@@ -1288,6 +1314,10 @@ pub struct HomeView {
     // Diff view
     pub(super) diff_view: Option<DiffView>,
     pub(super) media_preview: Option<super::media_preview::MediaPreviewView>,
+    pub(super) lazygit_popup: Option<super::lazygit_popup::LazygitPopup>,
+    /// Last full frame area captured by `HomeView::render`, used to size
+    /// floating popups (such as `lazygit_popup`) on spawn.
+    pub(super) last_render_area: Rect,
 
     // Resizable list column width (percentage-like units)
     pub(super) list_width: u16,
@@ -2489,6 +2519,8 @@ impl HomeView {
             handles: HashMap::new(),
         };
 
+        let (agent_chat_tx, agent_chat_rx) = std::sync::mpsc::channel();
+
         let mut view = Self {
             storages,
             active_profile,
@@ -2567,13 +2599,14 @@ impl HomeView {
             command_palette: None,
             session_memory_dialog: None,
             memory_target_dialog: None,
-            agent_dialogue: None,
-            agent_dialogue_dialog: None,
-            dialogue_target_dialog: None,
-            dialogue_goal_dialog: None,
-            pending_dialogue_pair: None,
-            open_dialogue_after_memory_load: false,
-            next_dialogue_id: 0,
+            agent_chat_dialog: None,
+            ask_agent_dialog: None,
+            ask_agent_open_gen: 0,
+            pending_status_toast: None,
+            agent_chat_tx,
+            agent_chat_rx,
+            agent_chat_open_gen: 0,
+            agent_chat_request_id: 0,
             #[cfg(feature = "serve")]
             serve_view: None,
             update_confirm_dialog: None,
@@ -2756,6 +2789,8 @@ impl HomeView {
             settings_close_confirm: false,
             diff_view: None,
             media_preview: None,
+            lazygit_popup: None,
+            last_render_area: Rect::default(),
             list_width: user_config
                 .as_ref()
                 .and_then(|c| c.app_state.home_list_width)
@@ -3602,11 +3637,6 @@ impl HomeView {
     fn apply_status_update(&mut self, update: StatusUpdate, play_sound: bool, run_hooks: bool) {
         use crate::session::Status;
 
-        if let Some(dialogue) = &mut self.agent_dialogue {
-            if dialogue.includes(&update.id) {
-                dialogue.check_deadline();
-            }
-        }
         let old_status = self.get_instance(&update.id).map(|i| i.status);
         let should_update = old_status.is_some_and(|s| {
             s != Status::Deleting
@@ -3757,7 +3787,6 @@ impl HomeView {
             let hook_config = self.status_hook_config_for(inst);
             crate::status_hooks::run_for_transition(inst, old, new, &hook_config);
         }
-        self.handle_agent_dialogue_status_transition(inst, old, new);
     }
 
     fn status_hook_config_for(&self, inst: &Instance) -> crate::status_hooks::StatusHookConfig {
@@ -4576,7 +4605,7 @@ impl HomeView {
                 &data.extra_repo_paths,
                 data.worktree_enabled,
                 data.create_new_branch,
-                data.scratch,
+                data.scratch || data.ssh.is_some(),
             );
             if let Ok(title) = crate::session::builder::resolve_title(
                 &data.title,
@@ -4599,6 +4628,7 @@ impl HomeView {
         stub.status = crate::session::Status::Creating;
         stub.yolo_mode = data.yolo_mode;
         stub.source_profile = data.profile.clone();
+        stub.ssh_info = data.ssh.clone();
         if let Some((trial_id, contender_id, checkpoint_id)) = &trial_context {
             stub.source_checkpoint_id = Some(checkpoint_id.clone());
             stub.source_trial_id = Some(trial_id.clone());
@@ -4878,7 +4908,11 @@ impl HomeView {
                     Ok(CreationCommit::Inserted)
                 });
                 match persist_result {
-                    Ok(CreationCommit::Inserted) => {}
+                    Ok(CreationCommit::Inserted) => {
+                        if let Some(host) = instance.ssh_display_host() {
+                            let _ = crate::session::record_recent_ssh_host(&host);
+                        }
+                    }
                     Ok(CreationCommit::Duplicate(owner)) => {
                         cleanup_creation_resources(
                             &instance,
@@ -5312,7 +5346,7 @@ impl HomeView {
         serve_open
             || self.info_dialog.is_some()
             || self.session_memory_dialog.is_some()
-            || self.agent_dialogue_dialog.is_some()
+            || self.agent_chat_dialog.is_some()
             || self.changelog_dialog.is_some()
             || self
                 .intro_dialog
@@ -5348,6 +5382,42 @@ impl HomeView {
         self.media_preview
             .as_mut()
             .is_some_and(super::media_preview::MediaPreviewView::poll)
+    }
+
+    pub(in crate::tui) fn has_lazygit_popup(&self) -> bool {
+        self.lazygit_popup.is_some()
+    }
+
+    pub(in crate::tui) fn close_lazygit_popup(&mut self) {
+        if self.lazygit_popup.take().is_some() {
+            self.preview_cache = PreviewCache::default();
+            self.preview_wake.notify_one();
+        }
+    }
+
+    pub(in crate::tui) fn poll_lazygit_popup(&mut self) -> bool {
+        if self
+            .lazygit_popup
+            .as_ref()
+            .is_some_and(super::lazygit_popup::LazygitPopup::is_exited)
+        {
+            self.close_lazygit_popup();
+            return true;
+        }
+        false
+    }
+
+    pub(in crate::tui) fn handle_lazygit_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+    ) -> bool {
+        if let Some(ref mut popup) = self.lazygit_popup {
+            if popup.is_exited() || popup.handle_mouse(mouse) {
+                self.close_lazygit_popup();
+            }
+            return true;
+        }
+        false
     }
 
     pub(in crate::tui) fn is_media_animating(&self) -> bool {
@@ -5445,6 +5515,9 @@ impl HomeView {
             .selected_session
             .as_ref()
             .and_then(|id| self.get_instance(id))?;
+        if inst.is_ssh() {
+            return None;
+        }
         let root = std::path::Path::new(&inst.project_path);
         let line_idx = view.abs_line_at_row(row);
         let col_off = col.saturating_sub(view.pane.x) as usize;
@@ -5502,9 +5575,8 @@ impl HomeView {
             || self.session_memory_dialog.is_some()
             || self.fleet_dialog.is_some()
             || self.memory_target_dialog.is_some()
-            || self.agent_dialogue_dialog.is_some()
-            || self.dialogue_target_dialog.is_some()
-            || self.dialogue_goal_dialog.is_some()
+            || self.agent_chat_dialog.is_some()
+            || self.ask_agent_dialog.is_some()
             || self.tool_picker_dialog.is_some()
             || self.send_message_dialog.is_some()
             || self.permission_response_dialog.is_some()
@@ -5515,6 +5587,7 @@ impl HomeView {
             || self.settings_view.is_some()
             || self.diff_view.is_some()
             || self.media_preview.as_ref().is_some_and(|m| m.is_full())
+            || self.lazygit_popup.is_some()
     }
 
     /// True when live-send owns the keyboard: live mode is active and no
@@ -5576,9 +5649,8 @@ impl HomeView {
             || self.session_memory_dialog.is_some()
             || self.fleet_dialog.is_some()
             || self.memory_target_dialog.is_some()
-            || self.agent_dialogue_dialog.is_some()
-            || self.dialogue_target_dialog.is_some()
-            || self.dialogue_goal_dialog.is_some()
+            || self.agent_chat_dialog.is_some()
+            || self.ask_agent_dialog.is_some()
             || self.tool_picker_dialog.is_some()
             || self.send_message_dialog.is_some()
             || self.permission_response_dialog.is_some()
@@ -5589,6 +5661,7 @@ impl HomeView {
             || self.settings_view.is_some()
             || self.diff_view.is_some()
             || self.media_preview.as_ref().is_some_and(|m| m.is_full())
+            || self.lazygit_popup.is_some()
     }
 
     /// Whether the paste-burst detector should fire for incoming key events.
@@ -5618,8 +5691,12 @@ impl HomeView {
         // commands.
         self.live_send.is_some()
             || self.rename_dialog.is_some()
-            || self.dialogue_goal_dialog.is_some()
             || self.send_message_dialog.is_some()
+            || self
+                .agent_chat_dialog
+                .as_ref()
+                .is_some_and(AgentChatDialog::is_composing)
+            || self.ask_agent_dialog.is_some()
             || self.new_dialog.is_some()
             || self.settings_view.is_some()
     }
@@ -6186,6 +6263,12 @@ impl HomeView {
     /// `None` for them and they fall into the "No organization" bucket for
     /// free, same as any other repo with no hosted `origin` remote.
     fn resolve_org(&self, inst: &Instance) -> (String, String) {
+        if inst.is_ssh() {
+            return (
+                NO_ORG_GROUP_LABEL.to_string(),
+                NO_ORG_GROUP_LABEL.to_string(),
+            );
+        }
         let repo_path = inst.repo_path();
         if let Some(cached) = self.remote_owner_cache.borrow().get(repo_path) {
             return match cached {
@@ -6439,7 +6522,13 @@ impl HomeView {
         // worktree nothing is going to read. `for_session` offers the row
         // unconditionally, so the refusal has to live here.
         let shelved = self.get_instance(&id).and_then(|inst| {
-            if inst.scratch {
+            if inst.is_ssh() {
+                Some((
+                    "Remote SSH Session",
+                    "Attaching a local project is not supported for remote SSH sessions."
+                        .to_string(),
+                ))
+            } else if inst.scratch {
                 // No repo of its own to widen: a scratch session's cwd is a
                 // throwaway directory under the app dir. `attach_project::plan`
                 // refuses it too; catching it here means the picker never opens
@@ -6608,155 +6697,6 @@ impl HomeView {
             }
         }
         touched
-    }
-
-    /// Queue the next bounded relay prompt. All transcript and pane work stays
-    /// on the lazy memory worker; this method only clones one Instance and
-    /// advances in-memory state.
-    pub(super) fn queue_agent_dialogue_send(&mut self) {
-        let operation = self
-            .agent_dialogue
-            .as_mut()
-            .and_then(AgentDialogue::begin_send);
-        let Some(operation) = operation else {
-            return;
-        };
-        let Some(target) = self.get_instance(&operation.speaker_id).cloned() else {
-            if let Some(dialogue) = &mut self.agent_dialogue {
-                dialogue.fail("the next dialogue participant no longer exists");
-            }
-            return;
-        };
-        if matches!(
-            target.status,
-            crate::session::Status::Creating | crate::session::Status::Deleting
-        ) {
-            if let Some(dialogue) = &mut self.agent_dialogue {
-                dialogue.fail("the next dialogue participant is changing lifecycle state");
-            }
-            return;
-        }
-        let poller = self
-            .memory_poller
-            .get_or_insert_with(crate::tui::memory_poller::MemoryPoller::new);
-        self.memory_requests_in_flight = self.memory_requests_in_flight.saturating_add(1);
-        poller.request_dialogue_send(
-            operation.dialogue_id,
-            operation.operation_id,
-            operation.speaker_id,
-            operation.prompt,
-            target,
-        );
-    }
-
-    fn queue_agent_dialogue_capture(&mut self, speaker_id: &str) {
-        let operation = self
-            .agent_dialogue
-            .as_mut()
-            .and_then(|dialogue| dialogue.begin_capture(speaker_id));
-        let Some(operation) = operation else {
-            return;
-        };
-        let baseline = self
-            .agent_dialogue
-            .as_ref()
-            .and_then(|dialogue| {
-                dialogue.capture_baseline(operation.operation_id, &operation.speaker_id)
-            })
-            .flatten();
-        let Some(target) = self.get_instance(&operation.speaker_id).cloned() else {
-            if let Some(dialogue) = &mut self.agent_dialogue {
-                dialogue.fail("the replying dialogue participant no longer exists");
-            }
-            return;
-        };
-        let poller = self
-            .memory_poller
-            .get_or_insert_with(crate::tui::memory_poller::MemoryPoller::new);
-        self.memory_requests_in_flight = self.memory_requests_in_flight.saturating_add(1);
-        poller.request_dialogue_capture(
-            operation.dialogue_id,
-            operation.operation_id,
-            operation.speaker_id,
-            baseline,
-            target,
-        );
-    }
-
-    pub(super) fn pause_agent_dialogue_for_session(&mut self, id: &str, reason: &str) {
-        if let Some(dialogue) = &mut self.agent_dialogue {
-            if dialogue.includes(id) {
-                dialogue.pause(reason);
-            }
-        }
-    }
-
-    pub(super) fn resume_agent_dialogue_work(&mut self) {
-        use super::agent_dialogue::DialoguePhase;
-        use crate::session::Status;
-
-        let next = self.agent_dialogue.as_ref().and_then(|dialogue| {
-            if dialogue.paused() || dialogue.is_finished() {
-                return None;
-            }
-            match dialogue.phase() {
-                DialoguePhase::ReadyToSend { .. } => Some((true, String::new())),
-                DialoguePhase::AwaitingReply { speaker_id, .. }
-                    if self
-                        .get_instance(speaker_id)
-                        .is_some_and(|instance| instance.status == Status::Idle) =>
-                {
-                    Some((false, speaker_id.clone()))
-                }
-                _ => None,
-            }
-        });
-        match next {
-            Some((true, _)) => self.queue_agent_dialogue_send(),
-            Some((false, speaker_id)) => self.queue_agent_dialogue_capture(&speaker_id),
-            None => {}
-        }
-    }
-
-    fn handle_agent_dialogue_status_transition(
-        &mut self,
-        inst: &Instance,
-        _old: crate::session::Status,
-        new: crate::session::Status,
-    ) {
-        use crate::session::Status;
-
-        let awaiting = self
-            .agent_dialogue
-            .as_ref()
-            .is_some_and(|dialogue| dialogue.awaiting_speaker() == Some(inst.id.as_str()));
-        if !awaiting {
-            return;
-        }
-        match new {
-            Status::Idle => {
-                let paused = self
-                    .agent_dialogue
-                    .as_ref()
-                    .is_some_and(AgentDialogue::paused);
-                if !paused {
-                    self.queue_agent_dialogue_capture(&inst.id);
-                }
-            }
-            Status::Waiting => {
-                self.pause_agent_dialogue_for_session(
-                    &inst.id,
-                    "participant needs permission or user input",
-                );
-            }
-            Status::Error | Status::Stopped | Status::Deleting => {
-                self.pause_agent_dialogue_for_session(
-                    &inst.id,
-                    "participant stopped or entered an error state",
-                );
-            }
-            _ => {}
-        }
     }
 
     fn merge_memory_worker_target(&mut self, before: &Instance, target: &Instance) {
@@ -7588,6 +7528,7 @@ impl HomeView {
             // path has a non-blocking detached prompt transport. Structured
             // source checkpoints still provide the exact same code seed.
             structured: false,
+            ssh: None,
         };
         self.request_creation(data, hooks);
 
@@ -8441,6 +8382,7 @@ impl HomeView {
             fork_seed: None,
             checkpoint_seed: Some(plan.seed),
             structured: source.is_structured(),
+            ssh: None,
         };
         self.info_dialog = None;
         self.continue_prepared_checkpoint_fork(data);
@@ -8750,10 +8692,11 @@ impl HomeView {
         use crate::tui::memory_poller::MemoryResult;
         use std::sync::mpsc::TryRecvError;
 
+        let chat_touched = self.apply_agent_chat_results();
         if self.memory_requests_in_flight == 0 {
-            return false;
+            return chat_touched;
         }
-        let mut touched = false;
+        let mut touched = chat_touched;
         while let Some(poller) = self.memory_poller.as_ref() {
             let result = poller.try_recv_result();
             match result {
@@ -8766,23 +8709,8 @@ impl HomeView {
                         self.memory_requests_in_flight.saturating_sub(1);
                     if let Some(dialog) = &mut self.session_memory_dialog {
                         if dialog.request_id() == request_id && dialog.session_id() == session_id {
-                            let dialogue_supported = result
-                                .as_ref()
-                                .is_ok_and(|memory| memory.source.supports_dialogue());
-                            let load_failed = result.is_err();
                             dialog.finish(result);
                             touched = true;
-                            if self.open_dialogue_after_memory_load {
-                                self.open_dialogue_after_memory_load = false;
-                                if dialogue_supported {
-                                    self.open_dialogue_target_dialog();
-                                } else if !load_failed {
-                                    self.info_dialog = Some(InfoDialog::new(
-                                        "Dialogue Unavailable",
-                                        "This session only exposes pane history, which has no reliable assistant-turn boundary.",
-                                    ));
-                                }
-                            }
                         }
                     }
                 }
@@ -8826,73 +8754,6 @@ impl HomeView {
                         }
                     }
                 }
-                Ok(MemoryResult::DialogueSent {
-                    dialogue_id,
-                    operation_id,
-                    speaker_id,
-                    before,
-                    target,
-                    result,
-                }) => {
-                    self.memory_requests_in_flight =
-                        self.memory_requests_in_flight.saturating_sub(1);
-                    touched = true;
-                    self.merge_memory_worker_target(&before, &target);
-
-                    let matches = self.agent_dialogue.as_ref().is_some_and(|dialogue| {
-                        dialogue.id == dialogue_id
-                            && dialogue.operation_matches(operation_id, &speaker_id)
-                    });
-                    match result {
-                        Ok(baseline) => {
-                            if matches {
-                                if let Some(dialogue) = &mut self.agent_dialogue {
-                                    dialogue.mark_sent(operation_id, &speaker_id, baseline);
-                                }
-                            }
-                            // The prompt was delivered even if the viewer was
-                            // stopped while the worker ran, so status must still
-                            // reflect the real session activity.
-                            self.stamp_last_accessed(&speaker_id);
-                            self.set_instance_status(&speaker_id, crate::session::Status::Running);
-                        }
-                        Err(error) if matches => {
-                            if let Some(dialogue) = &mut self.agent_dialogue {
-                                dialogue.fail(error);
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-                Ok(MemoryResult::DialogueCaptured {
-                    dialogue_id,
-                    operation_id,
-                    speaker_id,
-                    result,
-                }) => {
-                    self.memory_requests_in_flight =
-                        self.memory_requests_in_flight.saturating_sub(1);
-                    touched = true;
-                    let matches = self.agent_dialogue.as_ref().is_some_and(|dialogue| {
-                        dialogue.id == dialogue_id
-                            && dialogue.operation_matches(operation_id, &speaker_id)
-                    });
-                    if matches {
-                        match result {
-                            Ok(reply) => {
-                                if let Some(dialogue) = &mut self.agent_dialogue {
-                                    dialogue.record_reply(operation_id, &speaker_id, reply);
-                                }
-                                self.queue_agent_dialogue_send();
-                            }
-                            Err(error) => {
-                                if let Some(dialogue) = &mut self.agent_dialogue {
-                                    dialogue.fail(error);
-                                }
-                            }
-                        }
-                    }
-                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     tracing::error!(
@@ -8910,15 +8771,331 @@ impl HomeView {
                             touched = true;
                         }
                     }
-                    if let Some(dialogue) = &mut self.agent_dialogue {
-                        if !dialogue.is_finished() {
-                            dialogue.fail("the background memory worker stopped unexpectedly");
-                            touched = true;
-                        }
-                    }
                     break;
                 }
             }
+        }
+        touched
+    }
+
+    /// Spawn a lazy background load of peers and messages for the open
+    /// [`AgentChatDialog`]. Never called while the modal is closed.
+    pub(super) fn request_agent_chat_load(&mut self) {
+        let Some(dialog) = self.agent_chat_dialog.as_mut() else {
+            return;
+        };
+        self.agent_chat_request_id = self.agent_chat_request_id.wrapping_add(1).max(1);
+        let open_gen = self.agent_chat_open_gen;
+        let request_id = self.agent_chat_request_id;
+        let profile = dialog.profile().to_string();
+        dialog.set_loading(true);
+        let tx = self.agent_chat_tx.clone();
+        let wake = self.preview_wake.clone();
+
+        let work = move || {
+            let result = crate::session::chat::load_chat_view(
+                &profile,
+                false,
+                &crate::session::chat::MessageQuery::default(),
+            )
+            .map(|(_resolved, _actor, peers, messages)| (peers, messages))
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AgentChatEvent::Loaded {
+                open_gen,
+                request_id,
+                result,
+            });
+            wake.notify_one();
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else {
+            std::thread::spawn(work);
+        }
+    }
+
+    /// Spawn a background async send (`chat::send_direct` or `chat::broadcast`)
+    /// from the TUI inline composer with `ChatActor::human("tui")`.
+    pub(super) fn request_agent_chat_send(&mut self, target: AgentChatTarget, body: String) {
+        let Some(dialog) = self.agent_chat_dialog.as_ref() else {
+            return;
+        };
+        let profile = dialog.profile().to_string();
+        let open_gen = self.agent_chat_open_gen;
+        let target_instance = match &target {
+            AgentChatTarget::Peer { id, .. } => self.get_instance(id).cloned(),
+            AgentChatTarget::BroadcastAll => None,
+        };
+        let tx = self.agent_chat_tx.clone();
+        let wake = self.preview_wake.clone();
+        let draft_on_error = body.clone();
+
+        let fut = async move {
+            let actor = crate::session::chat::ChatActor::human("tui");
+            let summary: Result<String, String> = match target {
+                AgentChatTarget::BroadcastAll => {
+                    match crate::session::chat::broadcast(&profile, &actor, &body, None, None, true)
+                        .await
+                    {
+                        Ok(res) => {
+                            let total = res.recipients.len();
+                            let delivered = res.recipients.iter().filter(|r| r.delivered).count();
+                            if total == 0 {
+                                Ok(format!(
+                                    "Broadcast #{} recorded (no active peers)",
+                                    res.message.seq
+                                ))
+                            } else {
+                                Ok(format!(
+                                    "Broadcast #{} to @all ({delivered}/{total} delivered)",
+                                    res.message.seq
+                                ))
+                            }
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+                AgentChatTarget::Peer { id, title, .. } => {
+                    let resolved_inst = match target_instance {
+                        Some(inst) => Ok(inst),
+                        None => crate::session::Storage::open_unwatched(&profile)
+                            .and_then(|storage| storage.load_with_groups())
+                            .map_err(|e| e.to_string())
+                            .and_then(|(instances, _)| {
+                                instances
+                                    .into_iter()
+                                    .find(|i| i.id == id)
+                                    .ok_or_else(|| format!("Peer '{title}' no longer exists"))
+                            }),
+                    };
+                    match resolved_inst {
+                        Ok(inst) => {
+                            match crate::session::chat::send_direct(
+                                &profile,
+                                &actor,
+                                &inst,
+                                &body,
+                                crate::session::chat::ChatKind::Message,
+                                None,
+                                crate::session::chat::DeliveryMode::Deliver { revive: true },
+                            )
+                            .await
+                            {
+                                Ok(res) => {
+                                    let status = if res.delivery.woke_waiter {
+                                        "woke waiting peer"
+                                    } else if res.delivery.delivered {
+                                        "delivered"
+                                    } else {
+                                        "inbox"
+                                    };
+                                    Ok(format!("Sent #{} to {} ({status})", res.message.seq, title))
+                                }
+                                Err(err) => Err(err.to_string()),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            };
+            let _ = tx.send(AgentChatEvent::Sent {
+                open_gen,
+                summary,
+                draft_on_error,
+            });
+            wake.notify_one();
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else {
+            std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(fut),
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "tui.chat",
+                            ?err,
+                            "failed to build fallback runtime for agent chat send"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Spawn a background async `chat::instruct_agent_chat` telling `source` to
+    /// talk directly to `target` via `gato chat` for `goal`.
+    pub(super) fn request_ask_agent_submit(
+        &mut self,
+        source_id: String,
+        source_title: String,
+        target_id: String,
+        target_title: String,
+        goal: String,
+    ) {
+        let Some(dialog) = self.ask_agent_dialog.as_ref() else {
+            return;
+        };
+        let profile = dialog.profile().to_string();
+        let open_gen = self.ask_agent_open_gen;
+        let source_inst = self.get_instance(&source_id).cloned();
+        let target_inst = self.get_instance(&target_id).cloned();
+        let tx = self.agent_chat_tx.clone();
+        let wake = self.preview_wake.clone();
+
+        let fut = async move {
+            let actor = crate::session::chat::ChatActor::human("tui");
+            let resolved_pair: Result<(Instance, Instance), String> =
+                match (source_inst, target_inst) {
+                    (Some(src), Some(dst)) => Ok((src, dst)),
+                    (src_opt, dst_opt) => crate::session::Storage::open_unwatched(&profile)
+                        .and_then(|storage| storage.load_with_groups())
+                        .map_err(|e| e.to_string())
+                        .and_then(|(instances, _)| {
+                            let src = src_opt
+                                .or_else(|| instances.iter().find(|i| i.id == source_id).cloned())
+                                .ok_or_else(|| {
+                                    format!("Session '{source_title}' no longer exists")
+                                })?;
+                            let dst = dst_opt
+                                .or_else(|| instances.iter().find(|i| i.id == target_id).cloned())
+                                .ok_or_else(|| {
+                                    format!("Session '{target_title}' no longer exists")
+                                })?;
+                            Ok((src, dst))
+                        }),
+                };
+
+            let summary = match resolved_pair {
+                Ok((src, dst)) => match crate::session::chat::instruct_agent_chat(
+                    &profile, &actor, &src, &dst, &goal, true,
+                )
+                .await
+                {
+                    Ok(res) => Ok(format!(
+                        "Told '{}' to ask '{}' (#{})",
+                        src.title, dst.title, res.message.seq
+                    )),
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err),
+            };
+
+            let _ = tx.send(AgentChatEvent::Instructed {
+                open_gen,
+                source_id,
+                summary,
+            });
+            wake.notify_one();
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else {
+            std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(fut),
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "tui.chat",
+                            ?err,
+                            "failed to build fallback runtime for ask-agent submit"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Drain a queued one-shot status confirmation produced by a background
+    /// TUI action (such as `AskAgentDialog` delivery completion).
+    pub fn take_pending_status_toast(&mut self) -> Option<String> {
+        self.pending_status_toast.take()
+    }
+
+    /// Drain completed background loads and sends for [`AgentChatDialog`] and
+    /// [`AskAgentDialog`]. Single non-blocking channel check when closed — zero
+    /// overhead.
+    pub(super) fn apply_agent_chat_results(&mut self) -> bool {
+        let mut touched = false;
+        let mut reload_after_send = false;
+        while let Ok(event) = self.agent_chat_rx.try_recv() {
+            match event {
+                AgentChatEvent::Loaded {
+                    open_gen,
+                    request_id,
+                    result,
+                } => {
+                    let Some(dialog) = self.agent_chat_dialog.as_mut() else {
+                        continue;
+                    };
+                    if open_gen != self.agent_chat_open_gen
+                        || request_id != self.agent_chat_request_id
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok((peers, messages)) => dialog.apply_loaded(peers, messages),
+                        Err(err) => dialog.apply_load_error(err),
+                    }
+                    touched = true;
+                }
+                AgentChatEvent::Sent {
+                    open_gen,
+                    summary,
+                    draft_on_error,
+                } => {
+                    let Some(dialog) = self.agent_chat_dialog.as_mut() else {
+                        continue;
+                    };
+                    if open_gen != self.agent_chat_open_gen {
+                        continue;
+                    }
+                    dialog.finish_send(summary, draft_on_error);
+                    reload_after_send = true;
+                    touched = true;
+                }
+                AgentChatEvent::Instructed {
+                    open_gen,
+                    source_id,
+                    summary,
+                } => {
+                    touched = true;
+                    match summary {
+                        Ok(msg) => {
+                            self.stamp_last_accessed(&source_id);
+                            self.set_instance_status(&source_id, crate::session::Status::Running);
+                            if open_gen == self.ask_agent_open_gen {
+                                self.ask_agent_dialog = None;
+                            }
+                            self.pending_status_toast = Some(msg);
+                            if self.agent_chat_dialog.is_some() {
+                                reload_after_send = true;
+                            }
+                        }
+                        Err(err) => {
+                            if open_gen == self.ask_agent_open_gen {
+                                if let Some(dialog) = self.ask_agent_dialog.as_mut() {
+                                    dialog.finish_error(err);
+                                    continue;
+                                }
+                            }
+                            self.pending_status_toast = Some(format!("Chat task failed: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        if reload_after_send {
+            self.request_agent_chat_load();
         }
         touched
     }
@@ -10611,7 +10788,7 @@ impl HomeView {
     pub(super) fn project_header_repo_path(&self, label: &str) -> Option<String> {
         self.instances
             .values()
-            .find(|i| !i.is_archived() && project_group_key(i) == label)
+            .find(|i| !i.is_archived() && !i.is_ssh() && project_group_key(i) == label)
             .map(|i| crate::session::projects::canonical_key(i.repo_path()))
     }
 
@@ -10647,7 +10824,8 @@ impl HomeView {
         }
         match self.flat_items.get(self.cursor) {
             Some(Item::Group { path, name, .. })
-                if !crate::session::is_synthetic_project_header(path) =>
+                if !crate::session::is_synthetic_project_header(path)
+                    && !path.starts_with("ssh:") =>
             {
                 Some(name.clone())
             }

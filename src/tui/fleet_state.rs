@@ -56,10 +56,17 @@ impl FleetSessionInput {
             return None;
         }
         let worktree = instance.worktree_info.as_ref();
-        let repo_identity = worktree
-            .map(|info| info.main_repo_path.clone())
-            .or_else(|| Some(instance.project_path.clone()))
-            .filter(|path| !path.is_empty());
+        // Remote SSH sessions live on a remote host; never queue local git
+        // diff scans against a remote `project_path`.
+        let (repo_identity, scan_path) = if instance.is_ssh() {
+            (None, String::new())
+        } else {
+            let repo_identity = worktree
+                .map(|info| info.main_repo_path.clone())
+                .or_else(|| Some(instance.project_path.clone()))
+                .filter(|path| !path.is_empty());
+            (repo_identity, instance.project_path.clone())
+        };
         let since = instance
             .idle_entered_at
             .or(instance.last_accessed_at)
@@ -70,7 +77,7 @@ impl FleetSessionInput {
             status: instance.status,
             unread: instance.unread,
             repo_identity,
-            scan_path: instance.project_path.clone(),
+            scan_path,
             base_branch: instance
                 .base_branch_override
                 .clone()
@@ -1671,5 +1678,31 @@ mod tests {
         assert_eq!(snapshot.checkpoints[0].state, CheckpointState::Complete);
         assert_eq!(snapshot.checkpoints[0].title, "one-title");
         assert!(!snapshot.checkpoints[0].session_available);
+    }
+
+    #[test]
+    fn ssh_session_skips_local_git_scan_while_keeping_attention() {
+        let mut ssh_inst = Instance::new("remote-gpu", "/remote/only/repo");
+        ssh_inst.status = Status::Waiting;
+        ssh_inst.ssh_info = Some(
+            crate::session::SshInfo::from_input("ubuntu@gpu-box", None, None, None, false).unwrap(),
+        );
+
+        let fleet_input = FleetSessionInput::from_instance(&ssh_inst)
+            .expect("active SSH session should stay visible in fleet state");
+        assert_eq!(fleet_input.repo_identity, None);
+        assert!(fleet_input.scan_path.is_empty());
+
+        let mut state = FleetOpsState::new(4);
+        state.sync_sessions(vec![fleet_input]);
+        assert!(
+            state.pending_scans().is_empty(),
+            "Remote SSH session must never queue a local git scan"
+        );
+        assert_eq!(
+            state.snapshot().attention.len(),
+            1,
+            "Waiting Remote SSH session should still surface in fleet attention inbox"
+        );
     }
 }

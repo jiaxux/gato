@@ -76,6 +76,7 @@ interface Args {
   hasAttentionSession: boolean;
   onSessionStateAction: (sessionId: string, action: SessionStateAction) => void;
   onToggleDiff: () => void;
+  onOpenAgentChat?: () => void;
   onOpenSettings: () => void;
   onOpenHelp: () => void;
   onOpenAbout: () => void;
@@ -98,6 +99,7 @@ export function useCommandActions({
   hasAttentionSession,
   onSessionStateAction,
   onToggleDiff,
+  onOpenAgentChat,
   onOpenSettings,
   onOpenHelp,
   onOpenAbout,
@@ -140,6 +142,16 @@ export function useCommandActions({
       keywords: ["home", "overview"],
       perform: onGoDashboard,
     });
+
+    if (onOpenAgentChat) {
+      actions.push({
+        id: "action:agent-chat",
+        title: "Open agent chat",
+        group: "Actions",
+        keywords: ["chat", "message", "agent", "peers", "broadcast", "ask", "dialogue"],
+        perform: onOpenAgentChat,
+      });
+    }
 
     // Only offered when something actually needs attention, so the command
     // never dead-ends. Shares the jump handler with the `a` shortcut.
@@ -273,6 +285,7 @@ export function useCommandActions({
     hasAttentionSession,
     onSessionStateAction,
     onToggleDiff,
+    onOpenAgentChat,
     onOpenSettings,
     onOpenHelp,
     onOpenAbout,

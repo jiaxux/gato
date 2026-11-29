@@ -49,17 +49,19 @@ impl NewSessionDialog {
             return;
         }
 
-        let has_profile_selection = self.has_profile_selection();
-        let has_tool_selection = self.available_tools.len() > 1;
-        let is_host_only = self.selected_tool_host_only();
-        let has_sandbox = self.docker_available && !is_host_only;
-        let has_yolo = !self.selected_tool_always_yolo();
-        let has_structured = self.structured_capable;
+        let fields = self.form_fields();
+        let has_profile_selection = fields.profile != usize::MAX;
+        let has_tool_selection = fields.tool != usize::MAX;
+        let has_structured = fields.structured != usize::MAX;
+        let has_yolo = fields.yolo != usize::MAX;
+        let has_worktree = fields.worktree != usize::MAX;
+        let has_sandbox = fields.sandbox != usize::MAX;
+        let has_remote_tmux = fields.remote_tmux != usize::MAX;
         let dialog_width = 80;
         // Capture the full overlay area up front so the centered-pop
         // pickers at the bottom of this function don't accidentally
         // use a per-field `area` that the loop below shadows on every
-        // row. Without this the dir / group / branch / projects
+        // row. Without this the dir / group / branch / projects / ssh
         // pickers anchor against whichever Layout chunk the local
         // `area` last pointed at (typically the Group row) and render
         // as a tiny strip inside the underlying dialog.
@@ -76,25 +78,38 @@ impl NewSessionDialog {
 
         // Build constraints dynamically based on visible fields only
         let mut constraints = Vec::new();
+        constraints.push(Constraint::Length(2)); // Mode (Local / Remote SSH)
         if has_profile_selection {
             constraints.push(Constraint::Length(profile_field_height)); // Profile
         }
-        constraints.extend([
-            Constraint::Length(2), // Title
-            Constraint::Length(2), // Path
-            Constraint::Length(2), // Tool (always shown, interactive or not)
-        ]);
+        if self.remote_ssh {
+            constraints.extend([
+                Constraint::Length(2), // Host
+                Constraint::Length(2), // Remote Path
+                Constraint::Length(2), // Title
+                Constraint::Length(2), // Tool
+            ]);
+        } else {
+            constraints.extend([
+                Constraint::Length(2), // Path
+                Constraint::Length(2), // Title
+                Constraint::Length(2), // Tool (always shown, interactive or not)
+            ]);
+        }
         if has_structured {
             constraints.push(Constraint::Length(2)); // Structured view checkbox
         }
         if has_yolo {
             constraints.push(Constraint::Length(2)); // YOLO mode checkbox
         }
-        if !is_host_only {
-            constraints.push(Constraint::Length(2)); // Worktree Branch
+        if has_worktree {
+            constraints.push(Constraint::Length(2)); // Worktree checkbox
         }
         if has_sandbox {
             constraints.push(Constraint::Length(2)); // Sandbox checkbox (summary only)
+        }
+        if has_remote_tmux {
+            constraints.push(Constraint::Length(2)); // Remote tmux checkbox
         }
         constraints.push(Constraint::Length(2)); // Group (always, at the bottom)
 
@@ -102,7 +117,7 @@ impl NewSessionDialog {
         // Inner width = dialog_width - 2 (border) - 2 (margin) = 76.
         // The regular hint line reserves 2 rows so the per-field keybind
         // hints can wrap (e.g. when both path-shortcut hints and the global
-        // Ctrl+T scratch chip are present at once) instead of getting
+        // Ctrl+T / Ctrl+R chips are present at once) instead of getting
         // truncated mid-word at the modal edge.
         let error_lines: u16 = if let Some(error) = &self.error_message {
             let inner_width = (dialog_width - 4) as usize;
@@ -129,11 +144,16 @@ impl NewSessionDialog {
 
         frame.render_widget(Clear, dialog_area);
 
+        let dialog_title = if self.remote_ssh {
+            " New Remote SSH Session "
+        } else {
+            " New Session "
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.accent))
-            .title(" New Session ")
+            .title(dialog_title)
             .title_style(Style::default().fg(theme.title).bold());
 
         let inner = block.inner(dialog_area);
@@ -148,61 +168,69 @@ impl NewSessionDialog {
         // Render fields sequentially, tracking chunk index to match dynamic constraints
         let mut ci = 0; // chunk index
 
-        // Field index calculations (must match handle_key).
-        // Field order: [profile], path, title, [tool], [structured], ...
-        let base = if has_profile_selection { 1 } else { 0 };
-        let title_field = base + 1;
-        let mut fi = base + 2 + if has_tool_selection { 1 } else { 0 };
-        let structured_field = if has_structured {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let yolo_mode_field = if has_yolo {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let worktree_field = if !is_host_only {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let sandbox_field = if has_sandbox {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let group_field = fi;
+        // Mode toggle row (always at the top: field 0)
+        {
+            let area = chunks[ci];
+            self.render_mode_field(frame, area, self.focused_field == fields.mode, theme);
+            self.focusable_rects.push((fields.mode, area));
+            ci += 1;
+        }
 
         // Profile picker (only when multiple profiles)
         if has_profile_selection {
             let area = chunks[ci];
-            self.render_profile_field(frame, area, theme);
-            self.focusable_rects.push((0, area));
+            self.render_profile_field(frame, area, self.focused_field == fields.profile, theme);
+            self.focusable_rects.push((fields.profile, area));
             ci += 1;
         }
 
-        // Path (rendered first so the user picks the working directory
-        // before naming the session).
-        let path_field_idx = self.path_field();
-        let path_placeholder = if self.focused_field == path_field_idx {
-            Some("(Ctrl+P to browse directories)")
+        if self.remote_ssh {
+            // Host (Remote SSH target)
+            let host_placeholder = if self.focused_field == fields.ssh_host {
+                Some("(alias or user@host — Ctrl+P to browse)")
+            } else {
+                Some("(alias or user@host)")
+            };
+            let area = chunks[ci];
+            render_text_field_with_ghost(
+                frame,
+                area,
+                "Host:",
+                &self.ssh_host,
+                self.focused_field == fields.ssh_host,
+                host_placeholder,
+                self.ssh_host_ghost_text(),
+                theme,
+            );
+            self.focusable_rects.push((fields.ssh_host, area));
+            ci += 1;
+
+            // Remote Path (defaults to ~)
+            let area = chunks[ci];
+            render_text_field(
+                frame,
+                area,
+                "Remote Path:",
+                &self.remote_path,
+                self.focused_field == fields.remote_path,
+                Some("~"),
+                theme,
+            );
+            self.focusable_rects.push((fields.remote_path, area));
+            ci += 1;
         } else {
-            None
-        };
-        let area = chunks[ci];
-        self.render_path_field(frame, area, path_placeholder, theme);
-        self.focusable_rects.push((path_field_idx, area));
-        ci += 1;
+            // Path (rendered first so the user picks the working directory
+            // before naming the session).
+            let path_placeholder = if self.focused_field == fields.path {
+                Some("(Ctrl+P to browse directories)")
+            } else {
+                None
+            };
+            let area = chunks[ci];
+            self.render_path_field(frame, area, path_placeholder, theme);
+            self.focusable_rects.push((fields.path, area));
+            ci += 1;
+        }
 
         // Title
         let area = chunks[ci];
@@ -211,23 +239,24 @@ impl NewSessionDialog {
             area,
             "Title:",
             &self.title,
-            self.focused_field == title_field,
+            self.focused_field == fields.title,
             Some("(random civ)"),
             theme,
         );
-        self.focusable_rects.push((title_field, area));
+        self.focusable_rects.push((fields.title, area));
         ci += 1;
 
         // Tool (always shown, interactive or read-only). The cycler itself is
         // shared with the Restart dialog via `tool_cycler_spans`; the New
         // dialog appends its own config summary and Ctrl+P hint afterwards.
-        let tool_field = base + 2;
-        let is_tool_focused = has_tool_selection && self.focused_field == tool_field;
+        let is_tool_focused = has_tool_selection && self.focused_field == fields.tool;
+        let active_tools = self.active_tools();
+        let active_tool_idx = self.active_tool_index();
         let mut tool_spans = tool_cycler_spans(
             "Tool:",
-            self.available_tools[self.tool_index].as_str(),
-            self.tool_index,
-            self.available_tools.len(),
+            self.selected_tool_name(),
+            active_tool_idx,
+            active_tools.len().max(1),
             is_tool_focused,
             theme,
         );
@@ -239,13 +268,13 @@ impl NewSessionDialog {
         // Push the tool rect only when interactive (multiple tools).
         // A read-only tool row shouldn't accept focus on click.
         if has_tool_selection {
-            self.focusable_rects.push((tool_field, area));
+            self.focusable_rects.push((fields.tool, area));
         }
         ci += 1;
 
-        // Structured view checkbox (only for ACP-capable tools on serve builds)
+        // Structured view checkbox (Local only, ACP-capable tools on serve builds)
         if has_structured {
-            let is_focused = self.focused_field == structured_field;
+            let is_focused = self.focused_field == fields.structured;
             let label_style = if is_focused {
                 Style::default().fg(theme.accent).underlined()
             } else {
@@ -280,13 +309,13 @@ impl NewSessionDialog {
             }
             let area = chunks[ci];
             frame.render_widget(Paragraph::new(Line::from(spans)), area);
-            self.focusable_rects.push((structured_field, area));
+            self.focusable_rects.push((fields.structured, area));
             ci += 1;
         }
 
-        // YOLO Mode checkbox (hidden for AlwaysYolo agents like pi)
+        // YOLO Mode checkbox (hidden for AlwaysYolo agents and remote `shell`)
         if has_yolo {
-            let is_yolo_focused = self.focused_field == yolo_mode_field;
+            let is_yolo_focused = self.focused_field == fields.yolo;
             let yolo_label_style = if is_yolo_focused {
                 Style::default().fg(theme.accent).underlined()
             } else {
@@ -315,13 +344,13 @@ impl NewSessionDialog {
             ]);
             let area = chunks[ci];
             frame.render_widget(Paragraph::new(yolo_line), area);
-            self.focusable_rects.push((yolo_mode_field, area));
+            self.focusable_rects.push((fields.yolo, area));
             ci += 1;
         }
 
-        // Worktree checkbox (with config summary) -- hidden for host-only agents
-        if !is_host_only {
-            let is_wt_focused = self.focused_field == worktree_field;
+        // Worktree checkbox (Local only, hidden for host-only agents)
+        if has_worktree {
+            let is_wt_focused = self.focused_field == fields.worktree;
             let label_style = if is_wt_focused {
                 Style::default().fg(theme.accent).underlined()
             } else {
@@ -374,13 +403,13 @@ impl NewSessionDialog {
 
             let area = chunks[ci];
             frame.render_widget(Paragraph::new(Line::from(spans)), area);
-            self.focusable_rects.push((worktree_field, area));
+            self.focusable_rects.push((fields.worktree, area));
             ci += 1;
         }
 
-        // Sandbox checkbox with summary (only when a container runtime is available)
+        // Sandbox checkbox with summary (Local only, when container runtime available)
         if has_sandbox {
-            let is_sandbox_focused = self.focused_field == sandbox_field;
+            let is_sandbox_focused = self.focused_field == fields.sandbox;
             let sandbox_label_style = if is_sandbox_focused {
                 Style::default().fg(theme.accent).underlined()
             } else {
@@ -417,13 +446,44 @@ impl NewSessionDialog {
 
             let area = chunks[ci];
             frame.render_widget(Paragraph::new(Line::from(spans)), area);
-            self.focusable_rects.push((sandbox_field, area));
+            self.focusable_rects.push((fields.sandbox, area));
+            ci += 1;
+        }
+
+        // Remote tmux persistence checkbox (Remote SSH only, opt-in default false)
+        if has_remote_tmux {
+            let is_focused = self.focused_field == fields.remote_tmux;
+            let label_style = if is_focused {
+                Style::default().fg(theme.accent).underlined()
+            } else {
+                Style::default().fg(theme.text)
+            };
+            let checkbox = if self.remote_tmux { "[x]" } else { "[ ]" };
+            let checkbox_style = if self.remote_tmux {
+                Style::default().fg(theme.accent).bold()
+            } else {
+                Style::default().fg(theme.dimmed)
+            };
+            let text_style = if self.remote_tmux {
+                Style::default().fg(theme.accent)
+            } else {
+                Style::default().fg(theme.dimmed)
+            };
+            let line = Line::from(vec![
+                Span::styled("Remote tmux:", label_style),
+                Span::raw(" "),
+                Span::styled(checkbox, checkbox_style),
+                Span::styled(" Persist session in remote tmux", text_style),
+            ]);
+            let area = chunks[ci];
+            frame.render_widget(Paragraph::new(line), area);
+            self.focusable_rects.push((fields.remote_tmux, area));
             ci += 1;
         }
 
         // Group (always visible, at the bottom before hints)
         let group_placeholder =
-            if !self.existing_groups.is_empty() && self.focused_field == group_field {
+            if !self.existing_groups.is_empty() && self.focused_field == fields.group {
                 Some("(Ctrl+P to browse groups)")
             } else {
                 None
@@ -434,12 +494,12 @@ impl NewSessionDialog {
             area,
             "Group:",
             &self.group,
-            self.focused_field == group_field,
+            self.focused_field == fields.group,
             group_placeholder,
             self.group_ghost_text(),
             theme,
         );
-        self.focusable_rects.push((group_field, area));
+        self.focusable_rects.push((fields.group, area));
         ci += 1;
 
         // Hints/errors (last chunk)
@@ -476,11 +536,22 @@ impl NewSessionDialog {
             let mut hint_spans = Vec::new();
             hint_spans.push(Span::styled("Tab", Style::default().fg(theme.hint)));
             hint_spans.push(Span::raw(" next  "));
-            if has_tool_selection {
+            if self.focused_field == fields.mode {
+                hint_spans.push(Span::styled("←/→", Style::default().fg(theme.hint)));
+                hint_spans.push(Span::raw(" mode  "));
+            } else if has_tool_selection && self.focused_field == fields.tool {
                 hint_spans.push(Span::styled("←/→", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" tool  "));
             }
-            if self.focused_field == self.path_field() {
+            if self.focused_field == fields.ssh_host {
+                if self.ssh_host_ghost_text().is_some() {
+                    hint_spans.push(Span::styled("→", Style::default().fg(theme.hint)));
+                    hint_spans.push(Span::raw(" accept  "));
+                }
+                hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
+                hint_spans.push(Span::raw(" hosts  "));
+            }
+            if self.focused_field == fields.path {
                 if self.ghost_text().is_some() {
                     hint_spans.push(Span::styled("→", Style::default().fg(theme.hint)));
                     hint_spans.push(Span::raw(" accept  "));
@@ -492,7 +563,7 @@ impl NewSessionDialog {
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" browse  "));
             }
-            if self.focused_field == group_field && !self.existing_groups.is_empty() {
+            if self.focused_field == fields.group && !self.existing_groups.is_empty() {
                 if self.group_ghost_text().is_some() {
                     hint_spans.push(Span::styled("→", Style::default().fg(theme.hint)));
                     hint_spans.push(Span::raw(" accept  "));
@@ -500,33 +571,40 @@ impl NewSessionDialog {
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" groups  "));
             }
-            if self.focused_field == tool_field {
+            if self.focused_field == fields.tool {
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" configure  "));
             }
-            if self.focused_field == worktree_field && self.worktree_enabled {
+            if self.focused_field == fields.worktree && self.worktree_enabled {
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" configure  "));
             }
-            // Ctrl+T scratch chip. Always present so the binding is
-            // discoverable without opening the `?` overlay. When focus is on
-            // the Path row the chip is emphasized (bold accent) so users
-            // about to type a path can see "you can skip this entirely with
-            // Ctrl+T". When scratch is already on, the chip flips to the
-            // undo verb and styles as accent so it reads as the active state.
-            let path_focused = self.focused_field == self.path_field();
-            let (scratch_key_style, scratch_label) = if self.scratch {
-                (
-                    Style::default().fg(theme.accent).bold(),
-                    " scratch on (undo)  ",
-                )
-            } else if path_focused {
-                (Style::default().fg(theme.accent).bold(), " scratch  ")
+
+            // Ctrl+R mode toggle chip (always visible).
+            let (remote_key_style, remote_label) = if self.remote_ssh {
+                (Style::default().fg(theme.accent).bold(), " local  ")
             } else {
-                (Style::default().fg(theme.hint), " scratch  ")
+                (Style::default().fg(theme.hint), " remote SSH  ")
             };
-            hint_spans.push(Span::styled("Ctrl+T", scratch_key_style));
-            hint_spans.push(Span::raw(scratch_label));
+            hint_spans.push(Span::styled("Ctrl+R", remote_key_style));
+            hint_spans.push(Span::raw(remote_label));
+
+            // Ctrl+T scratch chip (Local mode only).
+            if !self.remote_ssh {
+                let path_focused = self.focused_field == fields.path;
+                let (scratch_key_style, scratch_label) = if self.scratch {
+                    (
+                        Style::default().fg(theme.accent).bold(),
+                        " scratch on (undo)  ",
+                    )
+                } else if path_focused {
+                    (Style::default().fg(theme.accent).bold(), " scratch  ")
+                } else {
+                    (Style::default().fg(theme.hint), " scratch  ")
+                };
+                hint_spans.push(Span::styled("Ctrl+T", scratch_key_style));
+                hint_spans.push(Span::raw(scratch_label));
+            }
 
             hint_spans.push(Span::styled("Enter", Style::default().fg(theme.hint)));
             hint_spans.push(Span::raw(" create  "));
@@ -542,6 +620,10 @@ impl NewSessionDialog {
 
         if self.show_help {
             self.render_help_overlay(frame, full_area, theme);
+        }
+
+        if self.ssh_host_picker.is_active() {
+            self.ssh_host_picker.render(frame, full_area, theme);
         }
 
         if self.group_picker.is_active() {
@@ -561,12 +643,50 @@ impl NewSessionDialog {
         }
     }
 
-    fn render_profile_field(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_mode_field(&self, frame: &mut Frame, area: Rect, is_focused: bool, theme: &Theme) {
+        let label_style = if is_focused {
+            Style::default().fg(theme.accent).underlined()
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let active_style = if is_focused {
+            Style::default().fg(theme.accent).bold()
+        } else {
+            Style::default().fg(theme.title).bold()
+        };
+        let inactive_style = Style::default().fg(theme.dimmed);
+        let arrow_style = if is_focused {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().fg(theme.dimmed)
+        };
+
+        let mut spans = vec![Span::styled("Mode:", label_style), Span::raw(" ")];
+        if !self.remote_ssh {
+            spans.push(Span::styled("◀ ", arrow_style));
+            spans.push(Span::styled("Local", active_style));
+            spans.push(Span::styled(" ▶", arrow_style));
+            spans.push(Span::styled("  /  Remote (SSH)", inactive_style));
+        } else {
+            spans.push(Span::styled("Local  /  ", inactive_style));
+            spans.push(Span::styled("◀ ", arrow_style));
+            spans.push(Span::styled("Remote (SSH)", active_style));
+            spans.push(Span::styled(" ▶", arrow_style));
+        }
+        spans.push(Span::styled(
+            "  (Ctrl+R)",
+            Style::default().fg(theme.dimmed),
+        ));
+
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn render_profile_field(&self, frame: &mut Frame, area: Rect, is_focused: bool, theme: &Theme) {
         let spans = profile_cycler_spans(
             "Profile:",
             self.selected_profile(),
             self.available_profiles.len(),
-            self.focused_field == 0,
+            is_focused,
             theme,
         );
 
@@ -782,12 +902,7 @@ impl NewSessionDialog {
     }
 
     fn render_tool_config(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let selected_tool = self
-            .available_tools
-            .get(self.tool_index)
-            .or_else(|| self.available_tools.first())
-            .map(|s| s.as_str())
-            .unwrap_or("claude");
+        let selected_tool = self.selected_tool_name();
         self.tool_config_rects = render_tool_config_overlay(
             frame,
             area,
@@ -1286,19 +1401,30 @@ impl NewSessionDialog {
     }
 
     fn render_help_overlay(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let has_tool_selection = self.available_tools.len() > 1;
-        let has_sandbox = self.docker_available;
+        let has_tool_selection = self.active_tools().len() > 1;
+        let has_sandbox = !self.remote_ssh && self.docker_available;
         let show_sandbox_options_help = has_sandbox && self.sandbox_enabled;
+        let has_yolo = !self.selected_tool_is_shell() && !self.selected_tool_always_yolo();
 
         let dialog_width: u16 = HELP_DIALOG_WIDTH;
         let has_profile_selection = self.has_profile_selection();
-        // Base fields: Scratch, Title, Path, YOLO, Worktree, Group + close hint
-        let base_height: u16 = 20;
-        let dialog_height: u16 = base_height
-            + if has_profile_selection { 3 } else { 0 }
-            + if has_tool_selection { 3 } else { 0 }
-            + if has_sandbox { 3 } else { 0 }
-            + if show_sandbox_options_help { 12 } else { 0 };
+        let shown_entries: Vec<&super::FieldHelp> = FIELD_HELP
+            .iter()
+            .filter(|help| match help.name {
+                "Mode" | "Title" | "Group" => true,
+                "Profile" => has_profile_selection,
+                "Tool" => has_tool_selection,
+                "YOLO Mode" => has_yolo,
+                "Host" | "Remote Path" | "Remote tmux" => self.remote_ssh,
+                "Scratch" | "Path" | "Worktree" => !self.remote_ssh,
+                "Structured" => !self.remote_ssh && self.structured_capable,
+                "Sandbox" => has_sandbox,
+                "Image" | "Environment" => show_sandbox_options_help,
+                _ => true,
+            })
+            .collect();
+
+        let dialog_height: u16 = ((shown_entries.len() as u16) * 3 + 4).min(area.height);
 
         let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
 
@@ -1316,20 +1442,7 @@ impl NewSessionDialog {
 
         let mut lines: Vec<Line> = Vec::new();
 
-        // Gate by name (not index) so inserting a new FIELD_HELP entry does
-        // not silently shift every condition by one.
-        for help in FIELD_HELP {
-            let show = match help.name {
-                "Profile" => has_profile_selection,
-                "Tool" => has_tool_selection,
-                "YOLO Mode" => !self.selected_tool_always_yolo(),
-                "Sandbox" => has_sandbox,
-                "Image" | "Environment" => show_sandbox_options_help,
-                _ => true,
-            };
-            if !show {
-                continue;
-            }
+        for help in shown_entries {
             lines.push(Line::from(Span::styled(
                 help.name,
                 Style::default().fg(theme.accent).bold(),

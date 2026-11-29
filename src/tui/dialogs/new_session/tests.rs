@@ -35,10 +35,11 @@ fn test_initial_state() {
     assert_eq!(dialog.title.value(), "");
     assert_eq!(dialog.path.value(), TEST_PATH);
     assert_eq!(dialog.group.value(), "");
-    assert_eq!(dialog.focused_field, 0);
+    assert_eq!(dialog.focused_field, dialog.form_fields().path);
     assert_eq!(dialog.tool_index, 0);
     assert_eq!(dialog.profile_index, 0);
     assert_eq!(dialog.selected_profile(), "default");
+    assert!(!dialog.is_remote_ssh());
 }
 
 #[test]
@@ -80,22 +81,26 @@ fn test_enter_preserves_custom_title() {
 #[test]
 fn test_tab_cycles_fields_single_tool() {
     let mut dialog = single_tool_dialog();
-    assert_eq!(dialog.focused_field, 0); // path (single profile, no profile field)
+    let f = dialog.form_fields();
+    assert_eq!(dialog.focused_field, f.path); // path (mode=0, single profile)
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 1); // title
+    assert_eq!(dialog.focused_field, f.title);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 2); // yolo mode
+    assert_eq!(dialog.focused_field, f.yolo);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 3); // worktree
+    assert_eq!(dialog.focused_field, f.worktree);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 4); // group
+    assert_eq!(dialog.focused_field, f.group);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 0); // wrap to start
+    assert_eq!(dialog.focused_field, f.mode); // wrap to mode (0)
+
+    dialog.handle_key(key(KeyCode::Tab));
+    assert_eq!(dialog.focused_field, f.path);
 }
 
 #[test]
@@ -103,74 +108,80 @@ fn test_tab_cycles_fields_single_tool_with_worktree() {
     // Even with worktree enabled, name, new_branch, and extra_repos are in a Ctrl+P overlay,
     // so the main form has the same tab stops as without worktree.
     let mut dialog = single_tool_dialog();
+    let f = dialog.form_fields();
     dialog.worktree_enabled = true;
-    assert_eq!(dialog.focused_field, 0); // path
+    assert_eq!(dialog.focused_field, f.path);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 1); // title
+    assert_eq!(dialog.focused_field, f.title);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 2); // yolo mode
+    assert_eq!(dialog.focused_field, f.yolo);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 3); // worktree
+    assert_eq!(dialog.focused_field, f.worktree);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 4); // group
+    assert_eq!(dialog.focused_field, f.group);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 0); // wrap to start
+    assert_eq!(dialog.focused_field, f.mode); // wrap to start
 }
 
 #[test]
 fn test_tab_cycles_fields_multi_tool() {
     let mut dialog = multi_tool_dialog();
-    assert_eq!(dialog.focused_field, 0); // path
+    let f = dialog.form_fields();
+    assert_eq!(dialog.focused_field, f.path);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 1); // title
+    assert_eq!(dialog.focused_field, f.title);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 2); // tool selection
+    assert_eq!(dialog.focused_field, f.tool);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 3); // yolo mode
+    assert_eq!(dialog.focused_field, f.yolo);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 4); // worktree branch
+    assert_eq!(dialog.focused_field, f.worktree);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 5); // group
+    assert_eq!(dialog.focused_field, f.group);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 0); // wrap to start (no new_branch without worktree)
+    assert_eq!(dialog.focused_field, f.mode); // wrap to start
 }
 
 #[test]
 fn test_backtab_cycles_fields_reverse() {
     let mut dialog = single_tool_dialog();
-    assert_eq!(dialog.focused_field, 0); // path
+    let f = dialog.form_fields();
+    assert_eq!(dialog.focused_field, f.path);
 
     dialog.handle_key(shift_key(KeyCode::BackTab));
-    assert_eq!(dialog.focused_field, 4); // group (last field without worktree/docker)
+    assert_eq!(dialog.focused_field, f.mode);
 
     dialog.handle_key(shift_key(KeyCode::BackTab));
-    assert_eq!(dialog.focused_field, 3); // worktree branch
+    assert_eq!(dialog.focused_field, f.group); // last field without docker
 
     dialog.handle_key(shift_key(KeyCode::BackTab));
-    assert_eq!(dialog.focused_field, 2); // yolo mode
+    assert_eq!(dialog.focused_field, f.worktree);
 
     dialog.handle_key(shift_key(KeyCode::BackTab));
-    assert_eq!(dialog.focused_field, 1); // title
+    assert_eq!(dialog.focused_field, f.yolo);
 
     dialog.handle_key(shift_key(KeyCode::BackTab));
-    assert_eq!(dialog.focused_field, 0); // path
+    assert_eq!(dialog.focused_field, f.title);
+
+    dialog.handle_key(shift_key(KeyCode::BackTab));
+    assert_eq!(dialog.focused_field, f.path);
 }
 
 #[test]
 fn test_char_input_to_title() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 1; // title
+    dialog.focused_field = dialog.form_fields().title;
     dialog.handle_key(key(KeyCode::Char('H')));
     dialog.handle_key(key(KeyCode::Char('i')));
     assert_eq!(dialog.title.value(), "Hi");
@@ -179,7 +190,7 @@ fn test_char_input_to_title() {
 #[test]
 fn test_char_input_to_path() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.handle_key(key(KeyCode::Char('/')));
     dialog.handle_key(key(KeyCode::Char('a')));
     assert_eq!(dialog.path.value(), format!("{TEST_PATH}/a"));
@@ -192,7 +203,7 @@ fn test_ghost_text_appears_for_single_match() {
     fs::write(tmp.path().join("project-file"), "not a directory").expect("failed to write file");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/pro", tmp.path().display()));
     dialog.recompute_path_ghost();
 
@@ -206,7 +217,7 @@ fn test_ghost_text_shows_common_prefix_for_multiple_matches() {
     fs::create_dir(tmp.path().join("client-web")).expect("failed to create directory");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/cl", tmp.path().display()));
     dialog.recompute_path_ghost();
 
@@ -218,7 +229,7 @@ fn test_ghost_text_none_when_no_matches() {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/zzz_nonexistent", tmp.path().display()));
     dialog.recompute_path_ghost();
 
@@ -231,7 +242,7 @@ fn test_ghost_shows_slash_for_exact_directory_match() {
     fs::create_dir(tmp.path().join("alpha")).expect("failed to create directory");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/alpha", tmp.path().display()));
     dialog.recompute_path_ghost();
 
@@ -244,7 +255,7 @@ fn test_right_arrow_accepts_ghost_text() {
     fs::create_dir(tmp.path().join("project-alpha")).expect("failed to create directory");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/pro", tmp.path().display()));
     dialog.recompute_path_ghost();
     assert!(dialog.ghost_text().is_some());
@@ -263,7 +274,7 @@ fn test_end_key_accepts_ghost_text() {
     fs::create_dir(tmp.path().join("project-alpha")).expect("failed to create directory");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/pro", tmp.path().display()));
     dialog.recompute_path_ghost();
     assert!(dialog.ghost_text().is_some());
@@ -279,7 +290,7 @@ fn test_end_key_accepts_ghost_text() {
 #[test]
 fn test_right_arrow_at_mid_input_moves_cursor_normally() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new("/tmp/alpha/beta".to_string());
     // Move cursor to start
     dialog.handle_key(ctrl_key(KeyCode::Char('a')));
@@ -299,7 +310,7 @@ fn test_ghost_recomputes_after_accepting() {
     fs::create_dir(tmp.path().join("alpha").join("inner")).expect("failed to create directory");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/alp", tmp.path().display()));
     dialog.recompute_path_ghost();
     assert_eq!(dialog.ghost_text(), Some("ha/"));
@@ -320,7 +331,7 @@ fn test_tab_always_navigates_from_path_field() {
     fs::create_dir(tmp.path().join("project-alpha")).expect("failed to create directory");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/pro", tmp.path().display()));
     dialog.recompute_path_ghost();
     assert!(dialog.ghost_text().is_some());
@@ -328,7 +339,7 @@ fn test_tab_always_navigates_from_path_field() {
     dialog.handle_key(key(KeyCode::Tab));
 
     // Tab should navigate to next field, not accept ghost
-    assert_eq!(dialog.focused_field, 1); // title
+    assert_eq!(dialog.focused_field, dialog.form_fields().title);
 }
 
 #[test]
@@ -337,7 +348,7 @@ fn test_ghost_cleared_when_leaving_path_field() {
     fs::create_dir(tmp.path().join("project-alpha")).expect("failed to create directory");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/pro", tmp.path().display()));
     dialog.recompute_path_ghost();
     assert!(dialog.ghost_text().is_some());
@@ -353,7 +364,7 @@ fn test_ghost_not_shown_when_cursor_not_at_end() {
     fs::create_dir(tmp.path().join("alpha")).expect("failed to create directory");
 
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new(format!("{}/alp", tmp.path().display()));
     // Move cursor to start
     dialog.handle_key(ctrl_key(KeyCode::Char('a')));
@@ -365,7 +376,7 @@ fn test_ghost_not_shown_when_cursor_not_at_end() {
 #[test]
 fn test_invalid_path_flash_expires_after_tick() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path_invalid_flash_until =
         Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
     assert!(dialog.tick());
@@ -375,7 +386,7 @@ fn test_invalid_path_flash_expires_after_tick() {
 #[test]
 fn test_ctrl_left_jumps_to_previous_path_segment() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new("/tmp/alpha/beta".to_string());
 
     dialog.handle_key(ctrl_key(KeyCode::Left));
@@ -387,7 +398,7 @@ fn test_ctrl_left_jumps_to_previous_path_segment() {
 #[test]
 fn test_alt_b_jumps_to_previous_path_segment() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new("/tmp/alpha/beta".to_string());
 
     dialog.handle_key(alt_key(KeyCode::Char('b')));
@@ -399,7 +410,7 @@ fn test_alt_b_jumps_to_previous_path_segment() {
 #[test]
 fn test_ctrl_a_jumps_to_start_of_path() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 0; // path
+    dialog.focused_field = dialog.form_fields().path;
     dialog.path = Input::new("/tmp/alpha/beta".to_string());
 
     dialog.handle_key(ctrl_key(KeyCode::Char('a')));
@@ -411,7 +422,7 @@ fn test_ctrl_a_jumps_to_start_of_path() {
 #[test]
 fn test_char_input_to_group() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 4; // group (single tool, single profile: path=0, title=1, yolo=2, worktree=3, group=4)
+    dialog.focused_field = dialog.form_fields().group;
     dialog.handle_key(key(KeyCode::Char('w')));
     dialog.handle_key(key(KeyCode::Char('o')));
     dialog.handle_key(key(KeyCode::Char('r')));
@@ -422,7 +433,7 @@ fn test_char_input_to_group() {
 #[test]
 fn test_backspace_removes_char() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 1; // title
+    dialog.focused_field = dialog.form_fields().title;
     dialog.title = Input::new("Hello".to_string());
     dialog.handle_key(key(KeyCode::Backspace));
     assert_eq!(dialog.title.value(), "Hell");
@@ -431,7 +442,7 @@ fn test_backspace_removes_char() {
 #[test]
 fn test_backspace_on_empty_field() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 1; // title
+    dialog.focused_field = dialog.form_fields().title;
     dialog.handle_key(key(KeyCode::Backspace));
     assert_eq!(dialog.title.value(), "");
 }
@@ -439,7 +450,7 @@ fn test_backspace_on_empty_field() {
 #[test]
 fn test_tool_selection_left_right() {
     let mut dialog = multi_tool_dialog();
-    dialog.focused_field = 2; // tool field (single profile: path=0, title=1, tool=2)
+    dialog.focused_field = dialog.form_fields().tool;
     assert_eq!(dialog.tool_index, 0);
 
     dialog.handle_key(key(KeyCode::Right));
@@ -458,7 +469,7 @@ fn test_tool_selection_left_right_three_tools() {
         vec!["claude", "opencode", "codex"],
         TEST_PATH.to_string(),
     );
-    dialog.focused_field = 2; // tool field
+    dialog.focused_field = dialog.form_fields().tool;
     assert_eq!(dialog.tool_index, 0);
 
     dialog.handle_key(key(KeyCode::Right));
@@ -479,7 +490,7 @@ fn test_tool_selection_left_right_three_tools() {
 #[test]
 fn test_tool_selection_space() {
     let mut dialog = multi_tool_dialog();
-    dialog.focused_field = 2; // tool field
+    dialog.focused_field = dialog.form_fields().tool;
     assert_eq!(dialog.tool_index, 0);
 
     dialog.handle_key(key(KeyCode::Char(' ')));
@@ -492,7 +503,7 @@ fn test_tool_selection_space() {
 #[test]
 fn test_tool_selection_ignored_on_text_field() {
     let mut dialog = multi_tool_dialog();
-    dialog.focused_field = 1; // title
+    dialog.focused_field = dialog.form_fields().title;
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert_eq!(dialog.title.value(), " ");
     assert_eq!(dialog.tool_index, 0);
@@ -501,7 +512,7 @@ fn test_tool_selection_ignored_on_text_field() {
 #[test]
 fn test_tool_selection_ignored_single_tool() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 2; // yolo in single-tool mode (tool not interactive)
+    dialog.focused_field = dialog.form_fields().yolo;
     dialog.handle_key(key(KeyCode::Left));
     assert_eq!(dialog.tool_index, 0);
 }
@@ -509,7 +520,7 @@ fn test_tool_selection_ignored_single_tool() {
 #[test]
 fn test_submit_with_selected_tool() {
     let mut dialog = multi_tool_dialog();
-    dialog.focused_field = 2; // tool field
+    dialog.focused_field = dialog.form_fields().tool;
     dialog.handle_key(key(KeyCode::Right));
     dialog.title = Input::new("Test".to_string());
 
@@ -532,7 +543,7 @@ fn test_unknown_key_continues() {
 #[test]
 fn test_error_clears_on_input() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 1; // title
+    dialog.focused_field = dialog.form_fields().title;
     dialog.error_message = Some("Some error".to_string());
 
     dialog.handle_key(key(KeyCode::Char('a')));
@@ -559,7 +570,7 @@ fn test_new_branch_checkbox_default_true() {
 fn test_new_branch_checkbox_toggle() {
     let mut dialog = single_tool_dialog();
     // New branch is now in the worktree config overlay (Ctrl+P on worktree field)
-    dialog.focused_field = 3; // worktree field
+    dialog.focused_field = dialog.form_fields().worktree;
     dialog.handle_key(ctrl_key(KeyCode::Char('p'))); // Open config overlay
     assert!(dialog.worktree_config_mode);
     assert_eq!(dialog.worktree_config_focused_field, 0); // name
@@ -580,7 +591,7 @@ fn test_submit_respects_create_new_branch() {
     dialog.worktree_enabled = true;
     dialog.worktree_branch = Input::new("feature-branch".to_string());
     // Toggle new_branch off via config overlay
-    dialog.focused_field = 3; // worktree field
+    dialog.focused_field = dialog.form_fields().worktree;
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     dialog.handle_key(key(KeyCode::Tab)); // Focus new_branch
     dialog.handle_key(key(KeyCode::Char(' '))); // Toggle off
@@ -600,16 +611,17 @@ fn test_submit_respects_create_new_branch() {
 #[test]
 fn test_new_branch_field_hidden_without_worktree() {
     let mut dialog = single_tool_dialog();
-    assert_eq!(dialog.focused_field, 0);
+    let f = dialog.form_fields();
+    assert_eq!(dialog.focused_field, f.path);
 
-    // Tab through (single profile): title(0) -> path(1) -> yolo(2) -> worktree(3) -> group(4) -> wrap to 0
-    dialog.handle_key(key(KeyCode::Tab)); // 1 (path)
-    dialog.handle_key(key(KeyCode::Tab)); // 2 (yolo)
-    dialog.handle_key(key(KeyCode::Tab)); // 3 (worktree)
-    dialog.handle_key(key(KeyCode::Tab)); // 4 (group)
-    assert_eq!(dialog.focused_field, 4);
-    dialog.handle_key(key(KeyCode::Tab)); // Should wrap to 0
-    assert_eq!(dialog.focused_field, 0);
+    // Tab through (single profile): path -> title -> yolo -> worktree -> group -> wrap to mode
+    dialog.handle_key(key(KeyCode::Tab)); // title
+    dialog.handle_key(key(KeyCode::Tab)); // yolo
+    dialog.handle_key(key(KeyCode::Tab)); // worktree
+    dialog.handle_key(key(KeyCode::Tab)); // group
+    assert_eq!(dialog.focused_field, f.group);
+    dialog.handle_key(key(KeyCode::Tab)); // Should wrap to mode (0)
+    assert_eq!(dialog.focused_field, f.mode);
 }
 
 #[test]
@@ -649,7 +661,7 @@ fn test_sandbox_image_from_config() {
 #[test]
 fn test_worktree_toggle_submit_without_name() {
     let mut dialog = single_tool_dialog();
-    dialog.focused_field = 3; // worktree field
+    dialog.focused_field = dialog.form_fields().worktree;
 
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.worktree_enabled);
@@ -669,7 +681,7 @@ fn test_worktree_toggle_submit_without_name() {
 fn test_worktree_config_name_field_sets_branch_override() {
     let mut dialog = single_tool_dialog();
     dialog.worktree_enabled = true;
-    dialog.focused_field = 3; // worktree field
+    dialog.focused_field = dialog.form_fields().worktree;
 
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(dialog.worktree_config_mode);
@@ -705,19 +717,20 @@ fn test_tab_skips_sandbox_options_in_main_form() {
     let mut dialog = multi_tool_dialog();
     dialog.docker_available = true;
     dialog.sandbox_enabled = true;
+    let f = dialog.form_fields();
 
     // With sandbox enabled, sandbox sub-options are in separate mode now.
-    // Main form (single profile): title(0), path(1), tool(2), yolo(3), worktree(4), sandbox(5), group(6)
+    // Main form (single profile): mode(0), path(1), title(2), tool(3), yolo(4), worktree(5), sandbox(6), group(7)
     for _ in 0..5 {
         dialog.handle_key(key(KeyCode::Tab));
     }
-    assert_eq!(dialog.focused_field, 5); // sandbox field
+    assert_eq!(dialog.focused_field, f.sandbox);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 6); // group field (no sandbox sub-options inline)
+    assert_eq!(dialog.focused_field, f.group);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 0); // wrap to start
+    assert_eq!(dialog.focused_field, f.mode); // wrap to start
 }
 
 #[test]
@@ -725,18 +738,18 @@ fn test_tab_skips_sandbox_when_disabled() {
     let mut dialog = multi_tool_dialog();
     dialog.docker_available = true;
     dialog.sandbox_enabled = false;
+    let f = dialog.form_fields();
 
-    // Single profile: title(0), path(1), tool(2), yolo(3), worktree(4), sandbox(5), group(6)
     for _ in 0..5 {
         dialog.handle_key(key(KeyCode::Tab));
     }
-    assert_eq!(dialog.focused_field, 5); // sandbox field
+    assert_eq!(dialog.focused_field, f.sandbox);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 6); // group field
+    assert_eq!(dialog.focused_field, f.group);
 
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(dialog.focused_field, 0); // wrap to start
+    assert_eq!(dialog.focused_field, f.mode); // wrap to start
 }
 
 #[test]
@@ -845,7 +858,7 @@ fn test_yolo_mode_toggle() {
     let mut dialog = multi_tool_dialog();
     dialog.docker_available = true;
     dialog.sandbox_enabled = true;
-    dialog.focused_field = 3; // yolo mode field (single profile: path=0, title=1, tool=2, yolo=3)
+    dialog.focused_field = dialog.form_fields().yolo;
     assert!(!dialog.yolo_mode);
 
     dialog.handle_key(key(KeyCode::Char(' ')));
@@ -897,8 +910,7 @@ fn test_disabling_sandbox_does_not_reset_yolo_mode() {
     dialog.docker_available = true;
     dialog.sandbox_enabled = true;
     dialog.yolo_mode = true;
-    // sandbox field (single profile): title=0, path=1, tool=2, yolo=3, worktree=4, sandbox=5
-    dialog.focused_field = 5;
+    dialog.focused_field = dialog.form_fields().sandbox;
 
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(!dialog.sandbox_enabled);
@@ -1106,7 +1118,7 @@ fn test_profile_cycling() {
     ];
     dialog.profile_descriptions = vec![None, None, None];
     dialog.profile_index = 0;
-    dialog.focused_field = 0; // profile field
+    dialog.focused_field = dialog.form_fields().profile;
 
     // Right cycles forward
     dialog.handle_key(key(KeyCode::Right));
@@ -1130,7 +1142,7 @@ fn test_profile_single_profile_no_cycle() {
     dialog.available_profiles = vec!["default".to_string()];
     dialog.profile_descriptions = vec![None];
     dialog.profile_index = 0;
-    dialog.focused_field = 0;
+    dialog.focused_field = dialog.form_fields().path;
 
     dialog.handle_key(key(KeyCode::Right));
     assert_eq!(dialog.selected_profile(), "default");
@@ -1142,7 +1154,7 @@ fn test_profile_included_in_submit() {
     let mut dialog = single_tool_dialog();
     dialog.available_profiles = vec!["default".to_string(), "work".to_string()];
     dialog.profile_descriptions = vec![None, None];
-    dialog.focused_field = 0;
+    dialog.focused_field = dialog.form_fields().profile;
 
     dialog.handle_key(key(KeyCode::Right)); // switch to "work"
     let result = dialog.handle_key(key(KeyCode::Enter));
@@ -1198,7 +1210,7 @@ environment = ["THING=$NEW_THING"]
     dialog.reload_config_defaults();
     assert_eq!(dialog.extra_env, vec!["THING=$OLD_THING".to_string()]);
 
-    dialog.focused_field = 0;
+    dialog.focused_field = dialog.form_fields().profile;
     dialog.handle_key(key(KeyCode::Right));
 
     assert_eq!(dialog.selected_profile(), "aoe");
@@ -1312,12 +1324,7 @@ environment = ["THING=$REPO_THING"]
     assert_eq!(dialog.extra_env, vec!["THING=$OLD_THING".to_string()]);
 
     dialog.path = Input::new(repo.path().to_string_lossy().to_string());
-    // Field order (no profile picker, single tool): path 0, title 1, then
-    // the Structured row only when the serve build makes claude
-    // ACP-capable (reload_config_defaults recomputed it), then yolo,
-    // worktree, sandbox. Derive the offset so both feature builds target
-    // the sandbox row.
-    dialog.focused_field = 4 + usize::from(dialog.structured_capable);
+    dialog.focused_field = dialog.form_fields().sandbox;
     let result = dialog.handle_key(ctrl_key(KeyCode::Char('p')));
 
     assert!(matches!(result, DialogResult::Continue));
@@ -1370,8 +1377,7 @@ fn test_ctrl_p_on_sandbox_enters_config_mode() {
     let mut dialog = multi_tool_dialog();
     dialog.docker_available = true;
     dialog.sandbox_enabled = true;
-    // sandbox field (single profile): title=0, path=1, tool=2, yolo=3, worktree=4, sandbox=5
-    dialog.focused_field = 5;
+    dialog.focused_field = dialog.form_fields().sandbox;
 
     let result = dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(matches!(result, DialogResult::Continue));
@@ -1384,7 +1390,7 @@ fn test_enter_on_sandbox_submits() {
     let mut dialog = multi_tool_dialog();
     dialog.docker_available = true;
     dialog.sandbox_enabled = true;
-    dialog.focused_field = 6; // sandbox field
+    dialog.focused_field = dialog.form_fields().sandbox;
 
     let result = dialog.handle_key(key(KeyCode::Enter));
     // Enter should submit, not enter config mode
@@ -1397,7 +1403,7 @@ fn test_ctrl_p_on_disabled_sandbox_does_not_open_config() {
     let mut dialog = multi_tool_dialog();
     dialog.docker_available = true;
     dialog.sandbox_enabled = false;
-    dialog.focused_field = 6; // sandbox field
+    dialog.focused_field = dialog.form_fields().sandbox;
 
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(!dialog.sandbox_config_mode);
@@ -1515,8 +1521,7 @@ fn test_worktree_toggle_blocked_when_scratch_on() {
     assert!(dialog.scratch);
     assert!(!dialog.worktree_enabled);
 
-    // Single-tool, no-profile layout: path=0, title=1, yolo=2, worktree=3.
-    dialog.focused_field = 3;
+    dialog.focused_field = dialog.form_fields().worktree;
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(
         !dialog.worktree_enabled,
@@ -1543,24 +1548,25 @@ fn click_on_unstaged_dialog_returns_none() {
 #[test]
 fn click_on_yolo_row_toggles_yolo() {
     let mut dialog = single_tool_dialog();
-    // Single-tool, no-profile layout: path=0, title=1, yolo=2.
-    stage_focusable(&mut dialog, 2, ratatui::layout::Rect::new(0, 5, 30, 1));
+    let yolo = dialog.form_fields().yolo;
+    stage_focusable(&mut dialog, yolo, ratatui::layout::Rect::new(0, 5, 30, 1));
     let before = dialog.yolo_mode;
     let result = dialog.handle_click(10, 5).expect("click should hit yolo");
     assert!(matches!(result, DialogResult::Continue));
-    assert_eq!(dialog.focused_field, 2);
+    assert_eq!(dialog.focused_field, yolo);
     assert_eq!(dialog.yolo_mode, !before);
 }
 
 #[test]
 fn click_on_path_field_just_moves_focus() {
     let mut dialog = single_tool_dialog();
-    stage_focusable(&mut dialog, 0, ratatui::layout::Rect::new(0, 3, 30, 1));
-    dialog.focused_field = 1; // start elsewhere
+    let f = dialog.form_fields();
+    stage_focusable(&mut dialog, f.path, ratatui::layout::Rect::new(0, 3, 30, 1));
+    dialog.focused_field = f.title; // start elsewhere
     let path_before = dialog.path.value().to_string();
     let result = dialog.handle_click(10, 3).expect("click should hit path");
     assert!(matches!(result, DialogResult::Continue));
-    assert_eq!(dialog.focused_field, 0);
+    assert_eq!(dialog.focused_field, f.path);
     assert_eq!(
         dialog.path.value(),
         path_before,
@@ -1571,8 +1577,8 @@ fn click_on_path_field_just_moves_focus() {
 #[test]
 fn click_on_tool_cycles_when_multi_tool() {
     let mut dialog = multi_tool_dialog();
-    // Multi-tool, no-profile layout: path=0, title=1, tool=2.
-    stage_focusable(&mut dialog, 2, ratatui::layout::Rect::new(0, 5, 30, 1));
+    let tool = dialog.form_fields().tool;
+    stage_focusable(&mut dialog, tool, ratatui::layout::Rect::new(0, 5, 30, 1));
     let before = dialog.tool_index;
     dialog.handle_click(10, 5).expect("click should hit tool");
     assert_eq!(
@@ -1580,7 +1586,7 @@ fn click_on_tool_cycles_when_multi_tool() {
         (before + 1) % dialog.available_tools.len(),
         "clicking the tool row should cycle to the next tool"
     );
-    assert_eq!(dialog.focused_field, 2);
+    assert_eq!(dialog.focused_field, tool);
 }
 
 #[test]
@@ -1590,10 +1596,11 @@ fn hover_over_field_does_not_move_focus() {
     // to whatever row the cursor crossed, and the next keystroke goes
     // somewhere unexpected.
     let mut dialog = single_tool_dialog();
-    stage_focusable(&mut dialog, 2, ratatui::layout::Rect::new(0, 5, 30, 1));
+    let yolo = dialog.form_fields().yolo;
+    stage_focusable(&mut dialog, yolo, ratatui::layout::Rect::new(0, 5, 30, 1));
     let yolo_before = dialog.yolo_mode;
     let focus_before = dialog.focused_field;
-    assert_ne!(focus_before, 2);
+    assert_ne!(focus_before, yolo);
     let changed = dialog.handle_hover(10, 5);
     assert!(!changed, "hover must not report a focus change");
     assert_eq!(
@@ -1609,10 +1616,11 @@ fn hover_over_field_does_not_move_focus() {
 #[test]
 fn hover_off_focusables_does_not_change_focus() {
     let mut dialog = single_tool_dialog();
-    stage_focusable(&mut dialog, 0, ratatui::layout::Rect::new(0, 3, 30, 1));
-    dialog.focused_field = 1;
+    let f = dialog.form_fields();
+    stage_focusable(&mut dialog, f.path, ratatui::layout::Rect::new(0, 3, 30, 1));
+    dialog.focused_field = f.title;
     assert!(!dialog.handle_hover(80, 80));
-    assert_eq!(dialog.focused_field, 1);
+    assert_eq!(dialog.focused_field, f.title);
 }
 
 #[test]
@@ -1623,8 +1631,12 @@ fn click_on_worktree_while_scratch_on_surfaces_error_not_toggle() {
     dialog.handle_key(ctrl_key(KeyCode::Char('t')));
     assert!(dialog.scratch);
     assert!(!dialog.worktree_enabled);
-    // Single-tool layout: path=0, title=1, yolo=2, worktree=3.
-    stage_focusable(&mut dialog, 3, ratatui::layout::Rect::new(0, 7, 30, 1));
+    let worktree = dialog.form_fields().worktree;
+    stage_focusable(
+        &mut dialog,
+        worktree,
+        ratatui::layout::Rect::new(0, 7, 30, 1),
+    );
     dialog.error_message = None;
     dialog.handle_click(10, 7);
     assert!(
@@ -1638,9 +1650,7 @@ fn click_on_worktree_while_scratch_on_surfaces_error_not_toggle() {
 fn structured_field_hidden_without_capability() {
     let mut dialog = single_tool_dialog();
     assert!(!dialog.structured_capable);
-    // Single-tool layout without the structured row: path=0, title=1,
-    // yolo=2. Toggling index 2 must hit YOLO, not Structured.
-    dialog.focused_field = 2;
+    dialog.focused_field = dialog.form_fields().yolo;
     dialog.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
     assert!(dialog.yolo_mode);
     assert!(!dialog.structured_enabled);
@@ -1650,9 +1660,7 @@ fn structured_field_hidden_without_capability() {
 fn structured_field_toggles_and_submits_when_capable() {
     let mut dialog = single_tool_dialog();
     dialog.set_structured_capable(true);
-    // Single-tool layout with the structured row: path=0, title=1,
-    // structured=2, yolo=3, worktree=4, group follows.
-    dialog.focused_field = 2;
+    dialog.focused_field = dialog.form_fields().structured;
     dialog.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
     assert!(dialog.structured_enabled);
     assert!(!dialog.yolo_mode, "space on structured must not hit yolo");
@@ -1698,7 +1706,7 @@ fn branch_picker_repo_in(parent: &std::path::Path) -> std::path::PathBuf {
 fn worktree_config_dialog(path: String) -> NewSessionDialog {
     let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], path);
     dialog.worktree_enabled = true;
-    dialog.focused_field = 3; // worktree field
+    dialog.focused_field = dialog.form_fields().worktree;
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(dialog.worktree_config_mode);
     dialog
@@ -1855,4 +1863,338 @@ fn branch_picker_mouse_selection_routes_to_the_focused_field() {
         "Name must stay untouched, got {:?}",
         dialog.worktree_branch.value()
     );
+}
+
+// --- Remote (SSH) mode tests ---
+
+fn sample_ssh_entries() -> Vec<SshHostEntry> {
+    vec![
+        SshHostEntry {
+            alias: "gpu-box".to_string(),
+            hostname: Some("10.0.0.42".to_string()),
+            user: Some("ubuntu".to_string()),
+            port: None,
+            recent: true,
+        },
+        SshHostEntry {
+            alias: "gpu-dev".to_string(),
+            hostname: Some("10.0.0.43".to_string()),
+            user: Some("alice".to_string()),
+            port: Some(2222),
+            recent: false,
+        },
+        SshHostEntry {
+            alias: "prod-web".to_string(),
+            hostname: None,
+            user: None,
+            port: None,
+            recent: false,
+        },
+    ]
+}
+
+#[test]
+fn ssh_mode_toggle_via_mode_row_and_ctrl_r() {
+    let mut dialog = single_tool_dialog();
+    assert!(!dialog.is_remote_ssh());
+
+    // Navigate up from Path to Mode (field 0) and cycle with Right / Space / Left.
+    dialog.handle_key(key(KeyCode::Up));
+    assert_eq!(dialog.focused_field, dialog.form_fields().mode);
+
+    dialog.handle_key(key(KeyCode::Right));
+    assert!(dialog.is_remote_ssh());
+    assert_eq!(
+        dialog.focused_field,
+        dialog.form_fields().mode,
+        "cycling Mode with Right keeps focus on Mode"
+    );
+
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(!dialog.is_remote_ssh());
+
+    dialog.handle_key(key(KeyCode::Left));
+    assert!(dialog.is_remote_ssh());
+
+    // Ctrl+R toggles from any field and jumps straight to Path / Host.
+    dialog.focused_field = dialog.form_fields().group;
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+    assert!(!dialog.is_remote_ssh());
+    assert_eq!(dialog.focused_field, dialog.form_fields().path);
+
+    dialog.focused_field = dialog.form_fields().title;
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+    assert!(dialog.is_remote_ssh());
+    assert_eq!(dialog.focused_field, dialog.form_fields().ssh_host);
+    assert_eq!(dialog.remote_path_value(), DEFAULT_REMOTE_PATH);
+}
+
+#[test]
+fn ssh_host_ghost_autocomplete_accepts_with_right_and_end() {
+    let mut dialog = single_tool_dialog();
+    dialog.set_ssh_host_entries(sample_ssh_entries());
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+    assert_eq!(dialog.focused_field, dialog.form_fields().ssh_host);
+
+    // Typing "gp" suggests the recent host "gpu-box" first (ahead of "gpu-dev").
+    dialog.handle_key(key(KeyCode::Char('g')));
+    dialog.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(dialog.ssh_host_ghost_text(), Some("u-box"));
+
+    // Right arrow accepts ghost completion.
+    dialog.handle_key(key(KeyCode::Right));
+    assert_eq!(dialog.ssh_host_value(), "gpu-box");
+    assert_eq!(dialog.ssh_host_ghost_text(), None);
+
+    // Case-insensitive prefix match + End key acceptance.
+    dialog.ssh_host = Input::new("PROD".to_string());
+    dialog.recompute_ssh_host_ghost();
+    assert_eq!(dialog.ssh_host_ghost_text(), Some("-web"));
+    dialog.handle_key(key(KeyCode::End));
+    assert_eq!(dialog.ssh_host_value(), "prod-web");
+
+    // Cursor not at end suppresses ghost text.
+    dialog.ssh_host = Input::new("gp".to_string());
+    dialog.handle_key(key(KeyCode::Left));
+    dialog.recompute_ssh_host_ghost();
+    assert_eq!(dialog.ssh_host_ghost_text(), None);
+}
+
+#[test]
+fn ssh_host_ctrl_p_picker_shows_labels_and_selects_alias() {
+    let mut dialog = single_tool_dialog();
+    let entries = sample_ssh_entries();
+    dialog.set_ssh_host_entries(entries.clone());
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+    assert_eq!(dialog.focused_field, dialog.form_fields().ssh_host);
+
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert!(dialog.ssh_host_picker.is_active());
+    let items: Vec<String> = dialog
+        .ssh_host_picker
+        .filtered_items()
+        .into_iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        items,
+        entries
+            .iter()
+            .map(SshHostEntry::picker_label)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        items[0].contains("ubuntu@10.0.0.42"),
+        "picker label should include user@hostname hint: {:?}",
+        items[0]
+    );
+
+    // Move down to second entry ("gpu-dev  (alice@10.0.0.43:2222)") and press Enter.
+    dialog.handle_key(key(KeyCode::Down));
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(!dialog.ssh_host_picker.is_active());
+    assert_eq!(dialog.ssh_host_value(), "gpu-dev");
+}
+
+#[test]
+fn ssh_remote_path_defaults_to_tilde_and_skips_local_fs_check() {
+    let mut dialog = single_tool_dialog();
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+    assert_eq!(dialog.remote_path_value(), "~");
+
+    // Type a host and submit with default "~".
+    dialog.ssh_host = Input::new("ubuntu@gpu-box:2222".to_string());
+    match dialog.handle_key(key(KeyCode::Enter)) {
+        DialogResult::Submit(data) => {
+            assert_eq!(data.path, "~");
+            let ssh = data.ssh.expect("expected Some(SshInfo)");
+            assert_eq!(ssh.host, "gpu-box");
+            assert_eq!(ssh.user.as_deref(), Some("ubuntu"));
+            assert_eq!(ssh.port, Some(2222));
+            assert!(!ssh.remote_tmux);
+            assert!(!data.worktree_enabled);
+            assert!(!data.sandbox);
+            assert!(!data.scratch);
+            assert!(!data.structured);
+        }
+        other => panic!("Expected Submit, got {:?}", std::mem::discriminant(&other)),
+    }
+
+    // Nonexistent remote path must submit directly without `confirm_create_dir`.
+    dialog.remote_path = Input::new("/srv/does/not/exist/remotely".to_string());
+    match dialog.handle_key(key(KeyCode::Enter)) {
+        DialogResult::Submit(data) => {
+            assert_eq!(data.path, "/srv/does/not/exist/remotely");
+            assert!(dialog.confirm_create_dir.is_none());
+        }
+        other => panic!("Expected Submit, got {:?}", std::mem::discriminant(&other)),
+    }
+
+    // Blank remote path normalizes to "~".
+    dialog.remote_path = Input::new("   ".to_string());
+    match dialog.handle_key(key(KeyCode::Enter)) {
+        DialogResult::Submit(data) => assert_eq!(data.path, "~"),
+        other => panic!("Expected Submit, got {:?}", std::mem::discriminant(&other)),
+    }
+}
+
+#[test]
+fn ssh_shell_tool_hides_yolo_and_remote_tmux_toggles() {
+    let mut dialog = single_tool_dialog();
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+    dialog.ssh_host = Input::new("devbox".to_string());
+
+    // Tool roster in Remote mode matches REMOTE_SSH_TOOLS regardless of local tools.
+    assert_eq!(
+        dialog.active_tools(),
+        REMOTE_SSH_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_ne!(
+        dialog.form_fields().yolo,
+        usize::MAX,
+        "claude should show YOLO checkbox"
+    );
+    dialog.yolo_mode = true;
+
+    // Select `shell` tool: YOLO row disappears and yolo_mode resets to false.
+    dialog.set_tool(SSH_SHELL_TOOL);
+    assert_eq!(dialog.selected_tool(), SSH_SHELL_TOOL);
+    assert_eq!(
+        dialog.form_fields().yolo,
+        usize::MAX,
+        "YOLO row must be hidden when tool == shell"
+    );
+    assert!(!dialog.yolo_mode);
+
+    // Toggle Remote tmux checkbox on.
+    assert!(!dialog.remote_tmux_enabled());
+    dialog.focused_field = dialog.form_fields().remote_tmux;
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(dialog.remote_tmux_enabled());
+
+    match dialog.handle_key(key(KeyCode::Enter)) {
+        DialogResult::Submit(data) => {
+            assert_eq!(data.tool, SSH_SHELL_TOOL);
+            assert!(!data.yolo_mode);
+            let ssh = data.ssh.expect("expected Some(SshInfo)");
+            assert!(ssh.remote_tmux);
+        }
+        other => panic!("Expected Submit, got {:?}", std::mem::discriminant(&other)),
+    }
+}
+
+#[test]
+fn ssh_invalid_host_validation_errors_surface_inline_and_focus_host() {
+    let mut dialog = single_tool_dialog();
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+
+    for bad_host in [
+        "",
+        "   ",
+        "-oProxyCommand=evil",
+        "host;rm -rf /",
+        "box:99999",
+    ] {
+        dialog.ssh_host = Input::new(bad_host.to_string());
+        dialog.focused_field = dialog.form_fields().title;
+        let result = dialog.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(result, DialogResult::Continue),
+            "invalid host {bad_host:?} must not submit"
+        );
+        assert!(
+            dialog.error_message.is_some(),
+            "invalid host {bad_host:?} must set inline error_message"
+        );
+        assert_eq!(
+            dialog.focused_field,
+            dialog.form_fields().ssh_host,
+            "invalid host {bad_host:?} must refocus Host field"
+        );
+    }
+}
+
+#[test]
+fn ssh_open_remote_prefocuses_host_and_works_without_local_agents() {
+    let empty_tools = AvailableTools::with_tools(&[]);
+    let mut dialog = NewSessionDialog::open_remote(
+        empty_tools,
+        vec!["infra".to_string()],
+        "default",
+        vec!["default".to_string(), "work".to_string()],
+        vec!["gpu-box".to_string()],
+    );
+
+    assert!(dialog.is_remote_ssh());
+    // Even with multiple profiles, open_remote lands straight on Host!
+    assert_eq!(dialog.focused_field, dialog.form_fields().ssh_host);
+    assert_eq!(dialog.remote_path_value(), "~");
+    assert!(!dialog.remote_tmux_enabled());
+
+    // Local-only fields are absent in Remote SSH mode.
+    let f = dialog.form_fields();
+    assert_eq!(f.path, usize::MAX);
+    assert_eq!(f.worktree, usize::MAX);
+    assert_eq!(f.sandbox, usize::MAX);
+    assert_eq!(f.structured, usize::MAX);
+    assert_ne!(f.remote_tmux, usize::MAX);
+
+    // Ctrl+T (Scratch) is refused cleanly in Remote mode.
+    dialog.handle_key(ctrl_key(KeyCode::Char('t')));
+    assert!(!dialog.scratch);
+    assert!(dialog.error_message.is_some());
+
+    // Switching back to Local when no local agents are installed is refused safely.
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+    assert!(dialog.is_remote_ssh());
+    assert!(dialog.error_message.is_some());
+
+    // Prefill helper (used by `N` on an existing SSH session) populates fields and focuses Title.
+    dialog.set_ssh_prefill("ubuntu@gpu-box:2222".into(), "/srv/app".into(), true);
+    dialog.set_tool("codex");
+    dialog.set_group("infra".into());
+    dialog.focus_title();
+    assert_eq!(dialog.focused_field, dialog.form_fields().title);
+    assert_eq!(dialog.ssh_host_value(), "ubuntu@gpu-box:2222");
+    assert_eq!(dialog.remote_path_value(), "/srv/app");
+    assert!(dialog.remote_tmux_enabled());
+    assert_eq!(dialog.selected_tool(), "codex");
+    assert_eq!(dialog.group_value(), "infra");
+}
+
+#[test]
+fn ssh_remote_dialog_renders_mode_host_remote_path_and_hides_local_fields() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.set_ssh_host_entries(sample_ssh_entries());
+    dialog.handle_key(ctrl_key(KeyCode::Char('r')));
+    dialog.handle_key(key(KeyCode::Char('g')));
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).expect("terminal");
+    let theme = crate::tui::styles::Theme::default();
+    terminal
+        .draw(|frame| dialog.render(frame, frame.area(), &theme))
+        .expect("render");
+    let screen = screen_text(terminal.backend().buffer());
+
+    assert!(
+        screen.contains("New Remote SSH Session"),
+        "screen: {screen}"
+    );
+    assert!(screen.contains("Mode:"), "screen: {screen}");
+    assert!(screen.contains("Remote (SSH)"), "screen: {screen}");
+    assert!(screen.contains("Host:"), "screen: {screen}");
+    assert!(
+        screen.contains("Host: g pu-box"),
+        "ghost completion should render after cursor cell: {screen}"
+    );
+    assert!(screen.contains("Remote Path:"), "screen: {screen}");
+    assert!(screen.contains("Remote tmux:"), "screen: {screen}");
+    assert!(!screen.contains("Worktree:"), "screen: {screen}");
+    assert!(!screen.contains("Sandbox:"), "screen: {screen}");
 }

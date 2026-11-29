@@ -10,7 +10,7 @@ use crate::session::builder;
 use crate::session::repo_config;
 use crate::session::{
     acquire_session_identity_lock, civilizations, duplicate_session_error, is_duplicate_session,
-    GroupTree, Instance, SandboxInfo, Storage,
+    record_recent_ssh_host, GroupTree, Instance, SandboxInfo, SshInfo, Storage, SSH_SHELL_TOOL,
 };
 
 /// Parse one `--repo-base <repo>=<branch>` pair. Split on the first `=` so a
@@ -170,6 +170,37 @@ pub struct AddArgs {
         ]
     )]
     scratch: bool,
+
+    /// Run this session over SSH on a remote host (alias from ~/.ssh/config,
+    /// hostname, `user@host`, or `user@host:port`). Path defaults to `~` on
+    /// the remote host and `--tool shell` opens a plain remote login shell.
+    #[arg(
+        long = "ssh",
+        value_name = "HOST",
+        conflicts_with_all = [
+            "worktree_branch",
+            "create_branch",
+            "base_branch",
+            "repo_bases",
+            "extra_repos",
+            "projects",
+            "no_submodules",
+            "sandbox",
+            "sandbox_image",
+            "scratch",
+            "fork_from",
+        ]
+    )]
+    ssh: Option<String>,
+
+    /// Explicit SSH port override (requires `--ssh`).
+    #[arg(long = "ssh-port", requires = "ssh")]
+    ssh_port: Option<u16>,
+
+    /// Keep the remote process alive in a lightweight remote `tmux -L gato`
+    /// session across disconnects (requires `--ssh`).
+    #[arg(long = "remote-tmux", requires = "ssh")]
+    remote_tmux: bool,
 }
 
 #[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
@@ -191,10 +222,31 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         );
     }
 
+    // Validate Remote SSH configuration up front before any filesystem work.
+    let ssh_info: Option<SshInfo> = match args.ssh.as_deref() {
+        Some(raw_host) => Some(SshInfo::from_input(
+            raw_host,
+            None,
+            args.ssh_port,
+            None,
+            args.remote_tmux,
+        )?),
+        None => None,
+    };
+    let is_ssh = ssh_info.is_some();
+
     let mut path = if args.scratch {
         // Placeholder; the real path is set after `Instance::new` runs and
         // `scratch::provision_scratch_dir` returns a fresh scratch dir.
         PathBuf::new()
+    } else if is_ssh {
+        // Remote path lives on the SSH host; preserve verbatim and default to `~`.
+        let raw = args
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        PathBuf::from(crate::session::ssh::normalize_remote_path(&raw))
     } else {
         let raw = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
         if raw.as_os_str() == "." {
@@ -208,7 +260,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         }
     };
 
-    if !args.scratch && !path.is_dir() {
+    if !args.scratch && !is_ssh && !path.is_dir() {
         bail!("Path is not a directory: {}", path.display());
     }
 
@@ -234,13 +286,10 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     all_extra_repos.extend(args.extra_repos.iter().cloned());
     all_extra_repos.extend(resolved_project_paths);
 
-    // Scratch sessions have no project repo, so repo-scoped config
-    // overrides have nothing to anchor on. Resolving the repo-aware
-    // variant against the launch directory would silently pick up
-    // `.agent-of-empires/config.toml` from whatever folder the user
-    // happened to run `aoe add --scratch` in, which breaks the
-    // project-less contract. Fall back to the profile-only resolver.
-    let config = if args.scratch {
+    // Scratch and Remote SSH sessions have no local project repo, so
+    // repo-scoped config overrides have nothing to anchor on. Fall back to the
+    // profile-only resolver.
+    let config = if args.scratch || is_ssh {
         crate::session::profile_config::resolve_config_or_warn(profile)
     } else {
         repo_config::resolve_config_with_repo_or_warn(profile, &path)
@@ -294,6 +343,12 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         bail!(
             "`--fork-from` performs a terminal fork and cannot be combined with \
              --structured-view or --agent; structured fork is available from the web dashboard."
+        );
+    }
+    if is_ssh && wants_structured {
+        bail!(
+            "`--ssh` sessions run in a terminal pane over SSH and cannot be combined with \
+             --structured-view or --agent."
         );
     }
 
@@ -406,7 +461,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         if !user_chose_tool {
             resolved_tool = source.tool.clone();
         }
-        let parent_agent_session_id = source.agent_session_id.clone();
+        let parent_agent_session_id = source.fork_parent_session_id();
         let seed = crate::session::fork::terminal_fork_seed(
             &resolved_tool,
             parent_agent_session_id.as_deref(),
@@ -414,7 +469,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         )
         .map_err(|denied| match denied {
             crate::session::ForkDenied::AgentCannotFork => anyhow::anyhow!(
-                "Agent '{}' does not support forking. Forkable agents: claude, codex, opencode.",
+                "Agent '{}' does not support forking. Forkable agents: claude, codex, opencode, antigravity.",
                 resolved_tool
             ),
             crate::session::ForkDenied::NoParentSession => anyhow::anyhow!(
@@ -650,6 +705,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
 
     let mut instance = Instance::new(&final_title, path.to_str().unwrap_or(""));
     instance.source_profile = profile.to_string();
+    instance.ssh_info = ssh_info.clone();
 
     // Scratch sessions: provision a fresh scratch directory keyed on the
     // freshly-generated instance id. The session layer owns the location
@@ -718,7 +774,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
 
     if let Some(ref cmd) = args.cmd_override {
         instance.command = cmd.clone();
-    } else {
+    } else if !instance.is_ssh() || instance.tool != crate::session::SSH_SHELL_TOOL {
         let resolved = config.session.resolve_tool_command(&instance.tool);
         if !resolved.is_empty() {
             instance.command = resolved;
@@ -922,11 +978,11 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         }
     }
 
-    // Handle sandbox setup
+    // Handle sandbox setup (never auto-sandbox Remote SSH sessions).
     let use_sandbox = args.sandbox || args.sandbox_image.is_some();
 
     let runtime = containers::get_container_runtime();
-    if use_sandbox || config.sandbox.enabled_by_default {
+    if !is_ssh && (use_sandbox || config.sandbox.enabled_by_default) {
         if !runtime.is_available() {
             if use_sandbox {
                 bail!(
@@ -966,7 +1022,11 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     // Use the original project path for trust checking (not the worktree/workspace
     // path, which won't contain `.agent-of-empires/config.toml`).
     let hook_result: Result<()> = (|| {
-        let resolved_hooks: Option<crate::session::HooksConfig> = if args.scratch {
+        let resolved_hooks: Option<crate::session::HooksConfig> = if is_ssh {
+            // Remote SSH sessions have no local project directory; never probe
+            // repo trust or execute local hooks against a remote path.
+            None
+        } else if args.scratch {
             // Scratch sessions never have a `.agent-of-empires/config.toml`
             // anchored on `original_project_path` (the path is either
             // empty or the scratch dir itself). Skip the repo hook
@@ -1196,6 +1256,13 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
 
     println!("✓ Added session: {}", final_title);
     println!("  Profile: {}", storage.profile());
+    if let Some(ref ssh) = instance.ssh_info {
+        println!("  SSH:     {}", ssh.display_host());
+        if ssh.remote_tmux {
+            println!("  Remote tmux: enabled");
+        }
+        let _ = record_recent_ssh_host(&ssh.display_host());
+    }
     println!("  Path:    {}", path.display());
     println!("  Group:   {}", instance.group_path);
     println!("  ID:      {}", instance.id);
@@ -1454,44 +1521,53 @@ fn cleanup_partial_session(
 /// Precedence mirrors the inline create flow: explicit `--tool`, then
 /// `--cmd`, then the resolved config default / first available tool / claude.
 fn resolve_tool_for_add(args: &AddArgs, config: &crate::session::Config) -> Result<String> {
+    let is_ssh = args.ssh.is_some();
     if let Some(tool) = &args.tool {
-        let selection = resolve_named_tool(tool, config)?;
+        let selection = resolve_named_tool(tool, config, is_ssh)?;
         if selection.is_custom() && args.cmd_override.is_some() {
             bail!("--cmd-override cannot be used with configured custom agent --tool selections");
         }
         Ok(selection.name().to_string())
     } else if let Some(cmd) = &args.command {
+        let trimmed = cmd.trim();
+        if is_ssh && trimmed.eq_ignore_ascii_case(SSH_SHELL_TOOL) {
+            return Ok(SSH_SHELL_TOOL.to_string());
+        }
         let tool_name = detect_tool(cmd)?;
-        // Verify the binary that will actually launch is on PATH before
-        // creating the session. A configured session.agent_command_override
-        // (or custom_agents) entry replaces the built-in binary, so check the
-        // resolved command, not the built-in name, otherwise `--cmd opencode`
-        // falsely bails when only the override binary (e.g.
-        // opencode-plannotator) is installed. See #1910.
-        match override_launch_binary(&tool_name, &config.session) {
-            Some(bin) => {
-                // Use the same detection as tmux (login-shell PATH fallback
-                // included) so an override binary visible only after shell
-                // init isn't rejected here while the non-override path accepts
-                // it. See #1910.
-                if !crate::tmux::is_binary_on_path(&bin) {
-                    bail!(
-                        "'{}' (from session.agent_command_override) is not installed or not on $PATH.\n\
-                         See all supported agents: gato agents",
-                        bin
-                    );
-                }
-            }
-            None => {
-                if let Some(agent_def) = crate::agents::get_agent(&tool_name) {
-                    if !crate::tmux::is_agent_available(agent_def) {
+        // Remote SSH sessions run the agent binary on the remote host, so do
+        // not require it to exist on the local $PATH.
+        if !is_ssh {
+            // Verify the binary that will actually launch is on PATH before
+            // creating the session. A configured session.agent_command_override
+            // (or custom_agents) entry replaces the built-in binary, so check the
+            // resolved command, not the built-in name, otherwise `--cmd opencode`
+            // falsely bails when only the override binary (e.g.
+            // opencode-plannotator) is installed. See #1910.
+            match override_launch_binary(&tool_name, &config.session) {
+                Some(bin) => {
+                    // Use the same detection as tmux (login-shell PATH fallback
+                    // included) so an override binary visible only after shell
+                    // init isn't rejected here while the non-override path accepts
+                    // it. See #1910.
+                    if !crate::tmux::is_binary_on_path(&bin) {
                         bail!(
-                            "'{}' is not installed or not on $PATH.\n\
-                             Install with: {}\n\
+                            "'{}' (from session.agent_command_override) is not installed or not on $PATH.\n\
                              See all supported agents: gato agents",
-                            agent_def.binary,
-                            agent_def.install_hint
+                            bin
                         );
+                    }
+                }
+                None => {
+                    if let Some(agent_def) = crate::agents::get_agent(&tool_name) {
+                        if !crate::tmux::is_agent_available(agent_def) {
+                            bail!(
+                                "'{}' is not installed or not on $PATH.\n\
+                                 Install with: {}\n\
+                                 See all supported agents: gato agents",
+                                agent_def.binary,
+                                agent_def.install_hint
+                            );
+                        }
                     }
                 }
             }
@@ -1568,10 +1644,18 @@ impl NamedToolSelection {
     }
 }
 
-fn resolve_named_tool(tool: &str, config: &crate::session::Config) -> Result<NamedToolSelection> {
+fn resolve_named_tool(
+    tool: &str,
+    config: &crate::session::Config,
+    is_ssh: bool,
+) -> Result<NamedToolSelection> {
     let name = tool.trim();
     if name.is_empty() {
         bail!("--tool requires a non-empty agent name");
+    }
+
+    if is_ssh && name.eq_ignore_ascii_case(SSH_SHELL_TOOL) {
+        return Ok(NamedToolSelection::BuiltIn(SSH_SHELL_TOOL.to_string()));
     }
 
     if let Some(command) = config.session.custom_agents.get(name) {
@@ -1596,15 +1680,17 @@ fn resolve_named_tool(tool: &str, config: &crate::session::Config) -> Result<Nam
     }
 
     if let Some(tool_name) = crate::agents::resolve_tool_name(name) {
-        if let Some(agent_def) = crate::agents::get_agent(tool_name) {
-            if !crate::tmux::is_agent_available(agent_def) {
-                bail!(
-                    "'{}' is not installed or not on $PATH.\n\
-                     Install with: {}\n\
-                     See all supported agents: gato agents",
-                    agent_def.binary,
-                    agent_def.install_hint
-                );
+        if !is_ssh {
+            if let Some(agent_def) = crate::agents::get_agent(tool_name) {
+                if !crate::tmux::is_agent_available(agent_def) {
+                    bail!(
+                        "'{}' is not installed or not on $PATH.\n\
+                         Install with: {}\n\
+                         See all supported agents: gato agents",
+                        agent_def.binary,
+                        agent_def.install_hint
+                    );
+                }
             }
         }
         return Ok(NamedToolSelection::BuiltIn(tool_name.to_string()));
@@ -1751,5 +1837,67 @@ mod tests {
     fn empty_merged_falls_back_to_hardcoded() {
         let image = resolve_sandbox_image(None, "", HARDCODED);
         assert_eq!(image, HARDCODED);
+    }
+
+    #[test]
+    fn resolve_named_tool_allows_shell_and_uninstalled_agents_for_ssh() {
+        let cfg = crate::session::Config::default();
+        // Plain shell is allowed for SSH, rejected for local.
+        assert_eq!(
+            super::resolve_named_tool("shell", &cfg, true)
+                .unwrap()
+                .name(),
+            "shell"
+        );
+        assert!(super::resolve_named_tool("shell", &cfg, false).is_err());
+
+        // Built-in aliases like `agy` resolve to `antigravity` without local PATH check for SSH.
+        assert_eq!(
+            super::resolve_named_tool("agy", &cfg, true).unwrap().name(),
+            "antigravity"
+        );
+        assert_eq!(
+            super::resolve_named_tool("codex", &cfg, true)
+                .unwrap()
+                .name(),
+            "codex"
+        );
+    }
+
+    #[test]
+    fn cli_add_parses_ssh_flags_and_rejects_incompatible_modes() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            add: super::AddArgs,
+        }
+
+        let parsed = Wrapper::try_parse_from([
+            "gato",
+            "--ssh",
+            "ubuntu@gpu-box",
+            "--ssh-port",
+            "2222",
+            "--remote-tmux",
+            "--tool",
+            "shell",
+            "/srv/app",
+        ])
+        .unwrap();
+        assert_eq!(parsed.add.ssh.as_deref(), Some("ubuntu@gpu-box"));
+        assert_eq!(parsed.add.ssh_port, Some(2222));
+        assert!(parsed.add.remote_tmux);
+        assert_eq!(parsed.add.tool.as_deref(), Some("shell"));
+        assert_eq!(
+            parsed.add.path.as_deref(),
+            Some(std::path::Path::new("/srv/app"))
+        );
+
+        // Incompatible combinations must be rejected by clap.
+        assert!(Wrapper::try_parse_from(["gato", "--ssh", "dev", "--scratch"]).is_err());
+        assert!(Wrapper::try_parse_from(["gato", "--ssh", "dev", "--sandbox"]).is_err());
+        assert!(Wrapper::try_parse_from(["gato", "--ssh", "dev", "-w", "feat"]).is_err());
+        assert!(Wrapper::try_parse_from(["gato", "--remote-tmux"]).is_err());
     }
 }

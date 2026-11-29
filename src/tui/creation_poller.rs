@@ -137,16 +137,23 @@ impl CreationPoller {
             .filter_map(|i| i.worktree_info.as_ref().map(|w| w.branch.as_str()))
             .collect();
 
-        // `structured` is applied post-build (mirrors the web create
-        // handler); read it off before the params conversion consumes data.
+        // `structured` and `ssh` are consumed outside `InstanceParams`:
+        // `structured` is applied post-build, and `ssh` goes directly into
+        // `build_instance_with_ssh`.
         let structured = data.structured;
+        let ssh = data.ssh.clone();
         let params = InstanceParams::from(data);
 
-        let build_result =
-            match builder::build_instance(params, &existing_titles, &existing_branches, &profile) {
-                Ok(r) => r,
-                Err(e) => return CreationResult::Error(format!("{:#}", e)),
-            };
+        let build_result = match builder::build_instance_with_ssh(
+            params,
+            ssh,
+            &existing_titles,
+            &existing_branches,
+            &profile,
+        ) {
+            Ok(r) => r,
+            Err(e) => return CreationResult::Error(format!("{:#}", e)),
+        };
 
         let mut instance = build_result.instance;
         // Tag the instance with its profile NOW, before container creation or any
@@ -156,7 +163,7 @@ impl CreationPoller {
         // fall back to the global default profile.
         instance.source_profile = profile.clone();
         #[cfg(feature = "serve")]
-        if structured {
+        if structured && !instance.is_ssh() {
             builder::structured::apply_structured_choice(&mut instance);
         }
         #[cfg(not(feature = "serve"))]
@@ -205,8 +212,12 @@ impl CreationPoller {
             warnings.extend(seed.warnings.iter().cloned());
         }
 
-        let has_on_create = hooks.as_ref().is_some_and(|h| !h.on_create.is_empty());
-        let has_on_launch = hooks.as_ref().is_some_and(|h| !h.on_launch.is_empty());
+        // Remote SSH sessions point at a path on the remote host, so local
+        // `on_create`/`on_launch` hooks must never execute against `project_path`.
+        let has_on_create =
+            !instance.is_ssh() && hooks.as_ref().is_some_and(|h| !h.on_create.is_empty());
+        let has_on_launch =
+            !instance.is_ssh() && hooks.as_ref().is_some_and(|h| !h.on_launch.is_empty());
         let mut container_started = false;
         let hook_env = repo_config::lifecycle_env_vars(&instance);
 
@@ -412,6 +423,7 @@ mod tests {
             fork_seed: Some(seed),
             checkpoint_seed: None,
             structured: false,
+            ssh: None,
         }
     }
 
@@ -447,5 +459,66 @@ mod tests {
             "fork intent must carry the parent id, got {:?}",
             instance.resume_intent
         );
+    }
+
+    #[test]
+    fn create_instance_builds_ssh_session_and_skips_local_hooks() {
+        let ssh = crate::session::SshInfo::from_input("ubuntu@gpu-box", None, None, None, true)
+            .expect("valid ssh info");
+        let data = NewSessionData {
+            profile: "default".into(),
+            title: "Remote Box".into(),
+            path: "/remote/does/not/exist".into(),
+            group: String::new(),
+            tool: crate::session::SSH_SHELL_TOOL.into(),
+            worktree_enabled: false,
+            worktree_branch: None,
+            create_new_branch: false,
+            base_branch: None,
+            extra_repo_paths: Vec::new(),
+            sandbox: false,
+            sandbox_image: String::new(),
+            yolo_mode: false,
+            extra_env: Vec::new(),
+            extra_args: String::new(),
+            command_override: String::new(),
+            scratch: false,
+            fork_seed: None,
+            checkpoint_seed: None,
+            structured: false,
+            ssh: Some(ssh.clone()),
+        };
+        let hooks = HooksConfig {
+            on_create: vec!["false".to_string()],
+            on_launch: vec!["false".to_string()],
+            on_destroy: Vec::new(),
+        };
+        let request = CreationRequest {
+            data,
+            existing_instances: Vec::new(),
+            hooks: Some(hooks),
+        };
+        let (progress_tx, _progress_rx) = mpsc::channel();
+
+        let result = CreationPoller::create_instance(request, &progress_tx);
+        match result {
+            CreationResult::Success {
+                instance,
+                on_launch_hooks_ran,
+                ..
+            } => {
+                assert!(instance.is_ssh());
+                assert_eq!(instance.ssh_info, Some(ssh));
+                assert_eq!(instance.project_path, "/remote/does/not/exist");
+                assert_eq!(instance.tool, crate::session::SSH_SHELL_TOOL);
+                assert!(
+                    !on_launch_hooks_ran,
+                    "local on_launch hooks must not run for SSH sessions"
+                );
+            }
+            other => panic!(
+                "expected SSH creation to succeed without running local hooks, got {other:?}"
+            ),
+        }
     }
 }

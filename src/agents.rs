@@ -1201,7 +1201,11 @@ pub const AGENTS: &[AgentDef] = &[
         resume_strategy: ResumeStrategy::Flag("--conversation"),
         fork_strategy: ForkStrategy::AntigravityFork,
         host_only: false,
-        send_keys_enter_delay_ms: 0,
+        // Antigravity's TUI enables bracketed paste (DECSET 2004) and benefits
+        // from letting pasted/multiline input settle before submit-Enter arrives
+        // (matching `spawn_antigravity_fork_trigger`'s 150ms Enter delay and
+        // Claude/Codex's 150ms paste-settle window).
+        send_keys_enter_delay_ms: 150,
         ready_marker: Some("? for shortcuts"),
         install_hint: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         permission_response: Some(PermissionResponse {
@@ -2268,11 +2272,13 @@ mod tests {
         // `[Pasted text]` sits unsubmitted). The Enter must arrive after that
         // 100ms window expires, so claude needs a delay > 100ms.
         assert!(send_keys_enter_delay("claude") > 100);
+        // Antigravity enables bracketed paste and uses a 150ms settle window
+        // before submit-Enter so multiline pastes don't sit unsubmitted.
+        assert!(send_keys_enter_delay("antigravity") >= 150);
         // Other agents have no paste-burst suppression and should not delay
         assert_eq!(send_keys_enter_delay("opencode"), 0);
         assert_eq!(send_keys_enter_delay("hermes"), 0);
         assert_eq!(send_keys_enter_delay("kiro"), 0);
-        assert_eq!(send_keys_enter_delay("antigravity"), 0);
         assert_eq!(send_keys_enter_delay("unknown_agent"), 0);
     }
 

@@ -485,6 +485,7 @@ async fn admit_and_create(
         // no per-repo base to honor.
         repo_base_branches: Vec::new(),
         scratch,
+        ssh: None,
         // The service forces this to Some(false) for plugin callers; set
         // explicitly anyway so the intent is local.
         trust_hooks: Some(false),

@@ -13,6 +13,8 @@ pub(super) use super::AppState;
 #[cfg(feature = "serve")]
 mod acp;
 #[cfg(feature = "serve")]
+mod chat;
+#[cfg(feature = "serve")]
 mod client_log;
 #[cfg(feature = "serve")]
 mod file_provenance;
@@ -44,6 +46,8 @@ pub use acp::{
 #[cfg(feature = "serve")]
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
+#[cfg(feature = "serve")]
+pub use chat::{instruct_chat_message, list_chat_messages, list_chat_peers, send_chat_message};
 #[cfg(feature = "serve")]
 pub use client_log::post_client_log;
 pub use fleet::get_fleet;
@@ -410,6 +414,11 @@ mod tests {
                 include_str!("plugins.rs"),
                 &["invoke_plugin_action"],
             ),
+            (
+                "api/chat.rs",
+                include_str!("chat.rs"),
+                &["send_chat_message", "instruct_chat_message"],
+            ),
         ];
 
         let guard_patterns: &[&str] = &[
@@ -599,6 +608,11 @@ mod tests {
                 "server/push.rs",
                 include_str!("../push.rs"),
                 &["subscribe", "unsubscribe", "test"],
+            ),
+            (
+                "api/chat.rs",
+                include_str!("chat.rs"),
+                &["send_chat_message", "instruct_chat_message"],
             ),
         ];
 

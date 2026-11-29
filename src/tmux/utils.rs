@@ -679,6 +679,11 @@ mod tests {
                 quiet: true,
             },
         ];
+        let escape_time = [Server {
+            option: "escape-time",
+            value: "10",
+            quiet: true,
+        }];
         let cases = [
             // The status bar is painted after creation with dynamic theme
             // values; it declares no creation-time writes for any action.
@@ -694,6 +699,10 @@ mod tests {
             // No expressible "off": unsetting would reach the user's server.
             (TmuxSetting::Clipboard, ForceOff, &[][..]),
             (TmuxSetting::Clipboard, LeaveToUser, &[][..]),
+            (TmuxSetting::EscapeTime, Apply, &escape_time[..]),
+            // Server-scoped like Clipboard: ForceOff writes nothing.
+            (TmuxSetting::EscapeTime, ForceOff, &[][..]),
+            (TmuxSetting::EscapeTime, LeaveToUser, &[][..]),
         ];
         for (setting, action, expected) in cases {
             assert_eq!(
@@ -717,7 +726,8 @@ mod tests {
         let _home = crate::session::test_support::isolate_home(tmp.path());
 
         let mut config = Config::default();
-        let all_on = vec![
+        let escape_time = vec![";", "set-option", "-q", "-s", "escape-time", "10"];
+        let mut all_on = vec![
             ";",
             "set-option",
             "-t",
@@ -739,56 +749,57 @@ mod tests {
             "allow-passthrough",
             "on",
         ];
-        // (status_bar, mouse, clipboard)
+        all_on.extend(escape_time.clone());
+        let mut mouse_off_clip_escape = vec![
+            ";",
+            "set-option",
+            "-t",
+            "aoe_x",
+            "mouse",
+            "off",
+            ";",
+            "set-option",
+            "-q",
+            "-s",
+            "set-clipboard",
+            "on",
+            ";",
+            "set-option",
+            "-q",
+            "-w",
+            "-t",
+            "aoe_x",
+            "allow-passthrough",
+            "on",
+        ];
+        mouse_off_clip_escape.extend(escape_time.clone());
+        // (status_bar, mouse, clipboard, escape_time)
         let cases = [
-            ((Enabled, Enabled, Enabled), all_on.clone()),
+            ((Enabled, Enabled, Enabled, Enabled), all_on.clone()),
             // The status bar never contributes at creation, whatever its mode.
-            ((Disabled, Enabled, Enabled), all_on),
+            ((Disabled, Enabled, Enabled, Enabled), all_on),
+            ((Enabled, Disabled, Enabled, Enabled), mouse_off_clip_escape),
+            // Disabled clipboard + escape_time declare no writes at all.
             (
-                (Enabled, Disabled, Enabled),
-                vec![
-                    ";",
-                    "set-option",
-                    "-t",
-                    "aoe_x",
-                    "mouse",
-                    "off",
-                    ";",
-                    "set-option",
-                    "-q",
-                    "-s",
-                    "set-clipboard",
-                    "on",
-                    ";",
-                    "set-option",
-                    "-q",
-                    "-w",
-                    "-t",
-                    "aoe_x",
-                    "allow-passthrough",
-                    "on",
-                ],
-            ),
-            // A disabled clipboard declares no writes at all.
-            (
-                (Enabled, Disabled, Disabled),
+                (Enabled, Disabled, Disabled, Disabled),
                 vec![";", "set-option", "-t", "aoe_x", "mouse", "off"],
             ),
-            // And a disabled clipboard with mouse on emits just the mouse.
+            // And disabled clipboard + escape_time with mouse on emits just the mouse.
             (
-                (Enabled, Enabled, Disabled),
+                (Enabled, Enabled, Disabled, Disabled),
                 vec![";", "set-option", "-t", "aoe_x", "mouse", "on"],
             ),
         ];
-        for ((status_bar, mouse, clipboard), expected) in cases {
+        for ((status_bar, mouse, clipboard, esc_time), expected) in cases {
             config.tmux.status_bar = status_bar;
             config.tmux.mouse = mouse;
             config.tmux.clipboard = clipboard;
+            config.tmux.escape_time = esc_time;
             let mut args: Vec<String> = Vec::new();
             append_tmux_setting_args(&mut args, "aoe_x", &config);
             assert_eq!(
                 args, expected,
-                "status_bar={status_bar:?} mouse={mouse:?} clipboard={clipboard:?}"
+                "status_bar={status_bar:?} mouse={mouse:?} clipboard={clipboard:?} escape_time={esc_time:?}"
             );
         }
     }
@@ -824,16 +835,18 @@ mod tests {
             "allow-passthrough",
             "on",
         ];
+        let escape_time = vec![";", "set-option", "-q", "-s", "escape-time", "10"];
 
-        // (a) Prefix key only: aoe still applies its mouse and clipboard writes.
+        // (a) Prefix key only: aoe still applies its mouse, clipboard, and escape-time writes.
         std::fs::write(&tmux_conf, "set -g prefix C-a\n").unwrap();
         let mut args: Vec<String> = Vec::new();
         append_tmux_setting_args(&mut args, "aoe_x", &config);
         let mut expected = mouse_on.clone();
         expected.extend(clipboard.clone());
+        expected.extend(escape_time.clone());
         assert_eq!(
             args, expected,
-            "a prefix-only tmux.conf must not defer clipboard"
+            "a prefix-only tmux.conf must not defer clipboard or escape-time"
         );
         // A config existing at all does defer the status bar (coarse by
         // design), pinning its WhenUserHasAnyConfig wiring.
@@ -846,8 +859,10 @@ mod tests {
         std::fs::write(&tmux_conf, "set -g prefix C-a\nset -s set-clipboard on\n").unwrap();
         let mut args: Vec<String> = Vec::new();
         append_tmux_setting_args(&mut args, "aoe_x", &config);
+        let mut expected_no_clip = mouse_on.clone();
+        expected_no_clip.extend(escape_time.clone());
         assert_eq!(
-            args, mouse_on,
+            args, expected_no_clip,
             "set-clipboard must defer only the clipboard writes"
         );
 
@@ -855,7 +870,23 @@ mod tests {
         std::fs::write(&tmux_conf, "set -g prefix C-a\nset -g mouse on\n").unwrap();
         let mut args: Vec<String> = Vec::new();
         append_tmux_setting_args(&mut args, "aoe_x", &config);
-        assert_eq!(args, clipboard, "mouse must defer only the mouse write");
+        let mut expected_no_mouse = clipboard.clone();
+        expected_no_mouse.extend(escape_time.clone());
+        assert_eq!(
+            args, expected_no_mouse,
+            "mouse must defer only the mouse write"
+        );
+
+        // (d) User takes escape-time: only the escape-time write defers.
+        std::fs::write(&tmux_conf, "set -g prefix C-a\nset -s escape-time 0\n").unwrap();
+        let mut args: Vec<String> = Vec::new();
+        append_tmux_setting_args(&mut args, "aoe_x", &config);
+        let mut expected_no_esc = mouse_on.clone();
+        expected_no_esc.extend(clipboard.clone());
+        assert_eq!(
+            args, expected_no_esc,
+            "escape-time in ~/.tmux.conf must defer only the escape-time write"
+        );
     }
 
     #[test]

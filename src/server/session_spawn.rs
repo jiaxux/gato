@@ -36,6 +36,9 @@ pub(crate) struct StructuredSessionSpec {
     /// Per-repo creation bases as `(selector, base)` pairs. See #3329.
     pub repo_base_branches: Vec<(String, String)>,
     pub scratch: bool,
+    /// Optional Remote SSH configuration. Mutually exclusive with worktree,
+    /// sandbox, scratch, structured view, and fork.
+    pub ssh: Option<crate::session::SshInfo>,
     pub trust_hooks: Option<bool>,
     pub custom_instruction: Option<String>,
     /// External work-queue dispatcher completion callback, persisted onto
@@ -138,6 +141,7 @@ pub(crate) async fn spawn_structured_session(
             extra_repo_paths,
             repo_base_branches,
             scratch,
+            ssh,
             trust_hooks,
             custom_instruction,
             callback_url,
@@ -185,12 +189,16 @@ pub(crate) async fn spawn_structured_session(
         // repo, so a worktree created from an already-trusted repo inherits its
         // trust without a separate prompt.
         let original_path = path.clone();
-        let hook_plan = crate::server::api::sessions::resolve_create_hook_plan(
-            &profile,
-            std::path::Path::new(&original_path),
-            scratch,
-            trust_hooks.unwrap_or(false),
-        )?;
+        let hook_plan = if ssh.is_some() {
+            crate::server::api::sessions::CreateHookPlan::empty()
+        } else {
+            crate::server::api::sessions::resolve_create_hook_plan(
+                &profile,
+                std::path::Path::new(&original_path),
+                scratch,
+                trust_hooks.unwrap_or(false),
+            )?
+        };
 
         let title = title.unwrap_or_default();
         let worktree_branch = worktree_branch
@@ -234,7 +242,12 @@ pub(crate) async fn spawn_structured_session(
             fork_seed: None,
         };
 
-        let build_result = builder::build_instance(params, &title_refs, &branch_refs, &profile)?;
+        let recent_ssh_host = ssh.as_ref().map(crate::session::SshInfo::display_host);
+        let build_result =
+            builder::build_instance_with_ssh(params, ssh, &title_refs, &branch_refs, &profile)?;
+        if let Some(host) = recent_ssh_host {
+            let _ = crate::session::record_recent_ssh_host(&host);
+        }
         let mut instance = build_result.instance;
         instance.source_profile = profile.clone();
         instance.created_by_plugin = created_by_plugin;
@@ -274,10 +287,14 @@ pub(crate) async fn spawn_structured_session(
                 instance.import_pending = Some(true);
             }
             instance.agent_name = agent_name;
-            let resolved_config = crate::session::repo_config::resolve_config_with_repo_or_warn(
-                &instance.source_profile,
-                std::path::Path::new(&instance.project_path),
-            );
+            let resolved_config = if instance.is_ssh() {
+                crate::session::profile_config::resolve_config_or_warn(&instance.source_profile)
+            } else {
+                crate::session::repo_config::resolve_config_with_repo_or_warn(
+                    &instance.source_profile,
+                    std::path::Path::new(&instance.project_path),
+                )
+            };
             let acp_registry = crate::acp::AgentRegistry::with_defaults();
             // The defaults, and the pin, are keyed by the agent the spawn
             // runs, resolved the way the supervisor resolves it.
@@ -326,6 +343,13 @@ pub(crate) async fn spawn_structured_session(
             // whether this agent can actually run in structured view; a custom
             // agent without an `agent_acp_cmd` (or any non-ACP tool)
             // falls back to tmux here rather than erroring at spawn time.
+            if instance.is_structured() {
+                if instance.is_ssh() {
+                    instance.view = crate::session::View::Terminal;
+                    instance.fork_pending = None;
+                    instance.import_pending = None;
+                }
+            }
             if instance.is_structured() {
                 let resolved = instance
                     .agent_name

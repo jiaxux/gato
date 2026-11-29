@@ -48,18 +48,19 @@ impl<'a> CachedPreview<'a> {
 /// clipped on every frame and the user sees content shifted up.
 pub fn agent_info_height(instance: &Instance) -> u16 {
     let base: u16 = 3; // profile+tool / path / status
+    let ssh_lines: u16 = if instance.is_ssh() { 1 } else { 0 };
     let sandbox_lines: u16 = if instance.is_sandboxed() { 1 } else { 0 };
     if let Some(wt) = instance.worktree_info.as_ref() {
         // blank + header + branch + main (+ optional base)
         let base_branch_line: u16 = if wt.base_branch.is_some() { 1 } else { 0 };
-        base + sandbox_lines + 4 + base_branch_line
+        base + ssh_lines + sandbox_lines + 4 + base_branch_line
     } else {
-        base + sandbox_lines
+        base + ssh_lines + sandbox_lines
     }
 }
 
 /// Row count of the Terminal-view (and Tool-view) info header
-/// (title / path / status, plus one optional sandbox row) for
+/// (title / optional host / path / status, plus one optional sandbox row) for
 /// `instance`.
 ///
 /// Symmetric with [`agent_info_height`]: the live-send sync resize
@@ -68,12 +69,13 @@ pub fn agent_info_height(instance: &Instance) -> u16 {
 /// (info header + one row for the inner ` Terminal Output ` banner).
 pub fn terminal_info_height(instance: &Instance) -> u16 {
     let base: u16 = 3; // title / path / status
+    let ssh_lines: u16 = if instance.is_ssh() { 1 } else { 0 };
     let sandbox_lines: u16 = if instance.sandbox_info.as_ref().is_some_and(|s| s.enabled) {
         1
     } else {
         0
     };
-    base + sandbox_lines
+    base + ssh_lines + sandbox_lines
 }
 
 /// The geometry of the preview body, computed once so every consumer agrees on
@@ -186,23 +188,34 @@ impl Preview {
             } else {
                 ("○ Not started", Style::default().fg(theme.dimmed))
             };
-            let mut info_lines = vec![
-                Line::from(vec![
-                    Span::styled("Title:   ", Style::default().fg(theme.dimmed)),
-                    Span::styled(&instance.title, Style::default().fg(theme.text).bold()),
-                ]),
+            let display_path = if instance.is_ssh() {
+                instance.project_path.clone()
+            } else {
+                shorten_path(&instance.project_path)
+            };
+            let mut info_lines = vec![Line::from(vec![
+                Span::styled("Title:   ", Style::default().fg(theme.dimmed)),
+                Span::styled(&instance.title, Style::default().fg(theme.text).bold()),
+            ])];
+            if let Some(display_host) = instance.ssh_display_host() {
+                info_lines.push(Line::from(vec![
+                    Span::styled("Host:    ", Style::default().fg(theme.dimmed)),
+                    Span::styled(
+                        format!(" {display_host} "),
+                        Style::default().fg(theme.accent).bg(theme.pill_bg()).bold(),
+                    ),
+                ]));
+            }
+            info_lines.extend([
                 Line::from(vec![
                     Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
-                    Span::styled(
-                        shorten_path(&instance.project_path),
-                        Style::default().fg(theme.secondary_text()),
-                    ),
+                    Span::styled(display_path, Style::default().fg(theme.secondary_text())),
                 ]),
                 Line::from(vec![
                     Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
                     Span::styled(status_text, status_style),
                 ]),
-            ];
+            ]);
             if let Some(sandbox) = &instance.sandbox_info {
                 if sandbox.enabled {
                     info_lines.push(Line::from(vec![
@@ -385,13 +398,32 @@ impl Preview {
             Span::styled(status_text, Style::default().fg(status_color))
         };
 
+        if let Some(display_host) = instance.ssh_display_host() {
+            let mut host_spans = vec![
+                Span::styled("Host:    ", Style::default().fg(theme.dimmed)),
+                Span::styled(
+                    format!(" {display_host} "),
+                    Style::default().fg(theme.accent).bg(theme.pill_bg()).bold(),
+                ),
+            ];
+            if instance.ssh_info.as_ref().is_some_and(|s| s.remote_tmux) {
+                host_spans.push(Span::styled(
+                    "  (remote tmux)",
+                    Style::default().fg(theme.dimmed),
+                ));
+            }
+            info_lines.push(Line::from(host_spans));
+        }
+
+        let display_path = if instance.is_ssh() {
+            instance.project_path.clone()
+        } else {
+            shorten_path(&instance.project_path)
+        };
         info_lines.extend([
             Line::from(vec![
                 Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
-                Span::styled(
-                    shorten_path(&instance.project_path),
-                    Style::default().fg(theme.secondary_text()),
-                ),
+                Span::styled(display_path, Style::default().fg(theme.secondary_text())),
             ]),
             Line::from(vec![
                 Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
@@ -1031,6 +1063,16 @@ mod tests {
             inst.sandbox_info = Some(sandbox);
             assert_eq!(agent_info_height(&inst), 3);
         }
+
+        #[test]
+        fn ssh_adds_one_row() {
+            let mut inst = Instance::new("remote", "~");
+            inst.ssh_info = Some(
+                crate::session::SshInfo::from_input("ubuntu@gpu-box", None, None, None, false)
+                    .unwrap(),
+            );
+            assert_eq!(agent_info_height(&inst), 4);
+        }
     }
 
     // Terminal-view counterpart of `agent_info_height`. Same drift-guard
@@ -1090,6 +1132,15 @@ mod tests {
                 base_branch: Some("main".into()),
             });
             assert_eq!(terminal_info_height(&inst), 3);
+        }
+
+        #[test]
+        fn ssh_adds_one_row() {
+            let mut inst = Instance::new("remote", "~");
+            inst.ssh_info = Some(
+                crate::session::SshInfo::from_input("gpu-box", None, None, None, false).unwrap(),
+            );
+            assert_eq!(terminal_info_height(&inst), 4);
         }
     }
 
@@ -1270,5 +1321,49 @@ mod tests {
                 assert_eq!(first, second);
             }
         }
+    }
+
+    #[test]
+    fn render_info_shows_ssh_host_and_raw_remote_path_without_local_shortening() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        // Even if the remote path happens to start with the local user's home
+        // directory, SSH preview must display it verbatim rather than running
+        // local `shorten_path`.
+        let remote_path = dirs::home_dir()
+            .and_then(|h| h.to_str().map(|s| format!("{s}/remote-repo")))
+            .unwrap_or_else(|| "/srv/remote-repo".to_string());
+        let mut inst = Instance::new("remote-dev", &remote_path);
+        inst.ssh_info = Some(
+            crate::session::SshInfo::from_input("ubuntu@gpu-box:2222", None, None, None, true)
+                .unwrap(),
+        );
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        let mut terminal = Terminal::new(TestBackend::new(90, 8)).unwrap();
+        terminal
+            .draw(|f| {
+                Preview::render_info(f, f.area(), &inst, &theme, Duration::from_secs(60));
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|r| {
+                (0..buf.area.width)
+                    .map(|c| buf[(c, r)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            text.contains("Host:") && text.contains("ubuntu@gpu-box:2222"),
+            "SSH preview info must display Host:<display_host>, got:\n{text}"
+        );
+        assert!(
+            text.contains(&remote_path),
+            "SSH preview info must display raw remote path '{remote_path}' without local shorten_path, got:\n{text}"
+        );
     }
 }

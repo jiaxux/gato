@@ -23,6 +23,7 @@
   <a href="#2-click-any-image-pdf-or-video--even-over-ssh"><strong>🖼️ SSH Media</strong></a> &nbsp;·&nbsp;
   <a href="#4-configure-everything-in-lua-neovim-style"><strong>🌙 Lua Config</strong></a> &nbsp;·&nbsp;
   <a href="#5-control-your-fleet-from-iphone-over-tailscale"><strong>📱 iPhone PWA</strong></a> &nbsp;·&nbsp;
+  <a href="#6-let-your-agents-chat-with-each-other"><strong>💬 Agent Chat</strong></a> &nbsp;·&nbsp;
   <a href="#keybindings--mouse"><strong>⌨️ Keybindings</strong></a>
 </p>
 
@@ -78,7 +79,7 @@ Your agent on a remote A100 server just printed `figures/loss.png`, `paper.pdf`,
 - **Instant toggles & workspace Media Browser**: press `Ctrl+B m` inside live-send to toggle the docked split, or hit `M` (`Shift+M`) / `Ctrl+V` from the sidebar to browse every image, PDF, and video in the workspace (with chat-mentioned files pinned at the top with `★`, fuzzy search `/`, and refresh `r`).
 - **PDF page-turning & video scrubbing**: turn PDF pages via `pdftoppm` (`◀ Pg` / `Pg ▶`, scroll wheel, or `f` for Full view with `h`/`l`, `H`/`L` ±5 pages, `g`/`G`), scrub video frames via `ffmpeg`, and toggle **3×3 video contact sheets** (`c`).
 - **Zero-config SSH + remote tmux detection**: automatically probes Kitty Graphics support across local terminals and remote tmux (`client_termtype` + fast `a=q` probe). Override anytime with `GATO_KITTY_ICONS=0|1`.
-- **Auto-installed `gato-media` agent skill**: `./install.sh` automatically installs [`skills/gato-media/SKILL.md`](skills/gato-media/SKILL.md) into `~/.agents/skills`, `~/.claude/skills`, and `~/.codex/skills` so your agents always print clean, clickable image, PDF, and video paths directly in chat.
+- **Auto-installed `gato-media` agent skill**: `./install.sh` automatically installs [`skills/gato-media/SKILL.md`](skills/gato-media/SKILL.md) into `~/.agents/skills` (plus detected Claude, Codex, Gemini, and OpenCode skill directories) so your agents always print clean, clickable image, PDF, and video paths directly in chat.
 
 ---
 
@@ -165,9 +166,28 @@ AOE_SERVE_PASSPHRASE="your-secret" gato serve --remote --daemon
 
 ---
 
+## 6. Let Your Agents Chat with Each Other
+
+Need your `frontend` agent to check an endpoint contract with `backend`, or broadcast a schema freeze across every running session? `gato chat` gives your fleet a zero-daemon, profile-scoped chat bus that works across **every** agent — Antigravity, Claude Code, Codex, Gemini, OpenCode, Cursor, ACP, and sandboxed sessions.
+
+```bash
+gato chat peers                                       # Discover sibling sessions
+gato chat ask backend "Which auth endpoint changed?"  # Ask & print reply on stdout
+gato chat send frontend "API is live on :8080"        # Fire-and-forget attributed message
+gato chat reply 12 "POST /api/v2/token"               # Reply to #12 (or omit ID for latest)
+gato chat broadcast "Freezing schema until merge"     # Notify all live sibling sessions
+gato chat history -f                                  # Live-tail the conversation feed
+```
+
+- **Waiter-aware delivery & durable history**: messages persist per profile in `chat.jsonl` with per-session `inbox` unread tracking; `gato chat ask` waits cleanly for `gato chat reply` on stdout without duplicate pane noise, while async replies deliver straight into the target session. Supports `-` stdin for multiline code/diffs and `gato chat wait` for parallel fan-out.
+- **Inspect or jump in anytime (`Ctrl+Y` / right-click / Web UI)**: right-click any active session and choose **Chat with agent...** to instruct one agent to talk to a peer, or press **`Ctrl+Y`** in the Gato TUI (or open **Agent Chat** from the Web UI / iPhone PWA top-bar menu or `Ctrl+K` palette) to read the unified live feed, filter by session, and send messages.
+- **Auto-installed `gato-chat` agent skill**: `./install.sh` installs [`skills/gato-chat/SKILL.md`](skills/gato-chat/SKILL.md) alongside `gato-media` into `~/.agents/skills` and detected Claude, Codex, Gemini, and OpenCode skill directories so your agents know how to discover peers, ask questions, and reply out of the box. See [Session Context & Agent Chat](docs/guides/session-context.md) for the full guide.
+
+---
+
 ## Quick Install
 
-One command builds and installs `gato` to `~/.local/bin/gato`, initializes your config directory, and wires up `yazi` if present. On macOS, missing prerequisites (`tmux`, Node.js, Rust) are installed automatically via Homebrew.
+One command builds and installs `gato` to `~/.local/bin/gato`, initializes your config directory, installs the bundled `gato-media` and `gato-chat` agent skills, and wires up `yazi` if present. On macOS, missing prerequisites (`tmux`, Node.js, Rust) are installed automatically via Homebrew.
 
 ```bash
 git clone git@github.com:jiaxux/gato.git
@@ -233,6 +253,7 @@ On iPhone Safari, tap **Share → Add to Home Screen** — Gato installs as a st
 | Turn PDF pages / scrub video frames | Scroll wheel, `◀` / `▶`, or `h`/`l` (`H`/`L`, `g`/`G`) |
 | Toggle 3×3 video contact sheet | `c` or click `3x3` |
 | Open `yazi` file manager | `Alt+f` |
+| Open Agent Chat feed & composer | `Ctrl+Y` |
 | Park / unpark session in `Inactive` | `b` |
 | New session / New from project | `n` / `B` |
 | Enter live-send / Attach tmux | `Enter` / `Tab` |

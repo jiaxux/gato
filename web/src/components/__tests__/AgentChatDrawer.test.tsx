@@ -1,0 +1,507 @@
+// @vitest-environment jsdom
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+
+import { AgentChatDrawer } from "../AgentChatDrawer";
+import { TopBar } from "../TopBar";
+import { useCommandActions } from "../../hooks/useCommandActions";
+import { renderHook } from "@testing-library/react";
+import type { ChatMessage, ChatPeerSummary } from "../../lib/api";
+
+const PEERS: ChatPeerSummary[] = [
+  {
+    id: "peer-backend",
+    title: "backend",
+    tool: "claude",
+    status: "running",
+    state: "live",
+    group: "api",
+    path: "/repo/backend",
+    is_self: false,
+    is_structured: false,
+    unread: 2,
+  },
+  {
+    id: "peer-frontend",
+    title: "frontend",
+    tool: "codex",
+    status: "idle",
+    state: "live",
+    group: "web",
+    path: "/repo/frontend",
+    is_self: false,
+    is_structured: true,
+    unread: 0,
+  },
+];
+
+const INITIAL_MESSAGES: ChatMessage[] = [
+  {
+    seq: 1,
+    ts: "2026-11-29T10:00:00Z",
+    from_id: "peer-backend",
+    from_title: "backend",
+    from_tool: "claude",
+    to_id: "peer-frontend",
+    to_group: null,
+    to_title: "frontend",
+    reply_to: null,
+    kind: "ask",
+    body: "Which API port are you using?",
+    delivered: true,
+  },
+  {
+    seq: 2,
+    ts: "2026-11-29T10:01:00Z",
+    from_id: "peer-frontend",
+    from_title: "frontend",
+    from_tool: "codex",
+    to_id: "peer-backend",
+    to_group: null,
+    to_title: "backend",
+    reply_to: 1,
+    kind: "reply",
+    body: "Port 8081.",
+    delivered: true,
+  },
+];
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("AgentChatDrawer", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("loads peers and messages, supports peer filtering, 1-click reply, and sending", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return jsonResponse({ profile: "main", peers: PEERS });
+      }
+      if (url.startsWith("/api/chat/messages")) {
+        return jsonResponse({ profile: "main", messages: INITIAL_MESSAGES, latest_seq: 2 });
+      }
+      if (url === "/api/chat/send" && init?.method === "POST") {
+        const sent = JSON.parse(String(init.body)) as {
+          to?: string;
+          body: string;
+          kind?: string;
+          reply_to?: number;
+        };
+        return jsonResponse({
+          profile: "main",
+          message: {
+            seq: 3,
+            ts: "2026-11-29T10:02:00Z",
+            from_id: "human",
+            from_title: "user",
+            from_tool: "web",
+            to_id: sent.to ?? "peer-backend",
+            to_title: "backend",
+            reply_to: sent.reply_to ?? null,
+            kind: sent.kind ?? "reply",
+            body: sent.body,
+            delivered: true,
+          },
+          delivery: { delivered: true, woke_waiter: false },
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const onClose = vi.fn();
+    const { getByTestId, getByRole, getByLabelText, getByText, queryByTestId } = render(
+      <AgentChatDrawer onClose={onClose} />,
+    );
+
+    await waitFor(() => {
+      expect(getByTestId("agent-chat-peer-count").textContent).toBe("2 active peers");
+      expect(getByTestId("chat-message-1")).toBeTruthy();
+      expect(getByTestId("chat-message-2")).toBeTruthy();
+    });
+
+    // Unread count chip renders on backend peer.
+    expect(getByLabelText("2 unread")).toBeTruthy();
+    expect(getByText("ask")).toBeTruthy();
+    expect(getByText("reply #1")).toBeTruthy();
+
+    // 1-click Reply pre-fills reply_to #1 and targets backend.
+    fireEvent.click(getByRole("button", { name: "Reply to #1" }));
+    expect(getByTestId("agent-chat-reply-badge").textContent).toContain("Reply #1");
+    expect((getByLabelText("Target peer") as HTMLSelectElement).value).toBe("peer-backend");
+
+    // Send reply via Ctrl+Enter.
+    const textarea = getByLabelText("Chat message") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Confirmed 8081" } });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-3")).toBeTruthy();
+      expect(getByText("Confirmed 8081")).toBeTruthy();
+      expect(queryByTestId("agent-chat-reply-badge")).toBeNull();
+    });
+
+    // Verify POST payload carried reply_to + target peer.
+    const sendCall = fetchMock.mock.calls.find(([u]) => String(u) === "/api/chat/send");
+    expect(sendCall).toBeDefined();
+    const payload = JSON.parse(String(sendCall?.[1]?.body));
+    expect(payload).toMatchObject({
+      to: "peer-backend",
+      body: "Confirmed 8081",
+      kind: "reply",
+      reply_to: 1,
+      deliver: true,
+      revive: true,
+    });
+
+    // Escape closes the drawer.
+    fireEvent.keyDown(getByTestId("agent-chat-drawer"), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides composer and reply buttons in read-only mode", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return jsonResponse({ profile: "main", peers: PEERS });
+      }
+      return jsonResponse({ profile: "main", messages: INITIAL_MESSAGES, latest_seq: 2 });
+    });
+
+    const { getByTestId, queryByLabelText, queryByRole } = render(<AgentChatDrawer onClose={vi.fn()} readOnly />);
+
+    await waitFor(() => {
+      expect(getByTestId("chat-message-1")).toBeTruthy();
+    });
+
+    expect(getByTestId("agent-chat-readonly")).toBeTruthy();
+    expect(queryByLabelText("Chat message")).toBeNull();
+    expect(queryByRole("button", { name: "Reply to #1" })).toBeNull();
+  });
+
+  it("polls incrementally with since_seq only while mounted and stops on unmount", async () => {
+    vi.useFakeTimers();
+    const messageUrls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return jsonResponse({ profile: "main", peers: PEERS });
+      }
+      messageUrls.push(url);
+      if (url.includes("since_seq=2")) {
+        return jsonResponse({
+          profile: "main",
+          messages: [
+            {
+              seq: 3,
+              ts: "2026-11-29T10:03:00Z",
+              from_id: "peer-backend",
+              from_title: "backend",
+              from_tool: "claude",
+              to_id: null,
+              to_group: null,
+              to_title: "@all",
+              reply_to: null,
+              kind: "broadcast",
+              body: "Build passed",
+              delivered: true,
+            },
+          ],
+          latest_seq: 3,
+        });
+      }
+      return jsonResponse({ profile: "main", messages: INITIAL_MESSAGES, latest_seq: 2 });
+    });
+
+    const { getByTestId, unmount } = render(<AgentChatDrawer onClose={vi.fn()} />);
+
+    // Flush initial load microtasks.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(messageUrls).toHaveLength(1);
+    expect(messageUrls[0]).not.toContain("since_seq=");
+
+    // Advance one poll tick (2.5s) -> sends since_seq=2 and appends #3.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(messageUrls).toHaveLength(2);
+    expect(messageUrls[1]).toContain("since_seq=2");
+    expect(getByTestId("chat-message-3")).toBeTruthy();
+
+    // Unmount -> zero further polling when closed.
+    const countBeforeUnmount = messageUrls.length;
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10000);
+    });
+    expect(messageUrls).toHaveLength(countBeforeUnmount);
+  });
+
+  it("pauses polling while document.visibilityState is hidden and runs a catch-up poll on visible", async () => {
+    vi.useFakeTimers();
+    const originalDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => state,
+      });
+    };
+
+    try {
+      setVisibility("visible");
+      const messageUrls: string[] = [];
+      let peerFetches = 0;
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("/api/chat/peers")) {
+          peerFetches += 1;
+          return jsonResponse({ profile: "main", peers: PEERS });
+        }
+        messageUrls.push(url);
+        if (url.includes("since_seq=2")) {
+          return jsonResponse({
+            profile: "main",
+            messages: [
+              {
+                seq: 3,
+                ts: "2026-11-29T10:04:00Z",
+                from_id: "peer-backend",
+                from_title: "backend",
+                from_tool: "claude",
+                to_id: null,
+                to_group: null,
+                to_title: "@all",
+                reply_to: null,
+                kind: "broadcast",
+                body: "Resumed update",
+                delivered: true,
+              },
+            ],
+            latest_seq: 3,
+          });
+        }
+        return jsonResponse({ profile: "main", messages: INITIAL_MESSAGES, latest_seq: 2 });
+      });
+
+      const { getByTestId } = render(<AgentChatDrawer onClose={vi.fn()} />);
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(messageUrls).toHaveLength(1);
+      expect(peerFetches).toBe(1);
+
+      // Hide tab -> polling stops completely (0 fetches over 10s).
+      act(() => {
+        setVisibility("hidden");
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      expect(messageUrls).toHaveLength(1);
+      expect(peerFetches).toBe(1);
+
+      // Show tab -> single immediate catch-up poll runs with since_seq=2.
+      await act(async () => {
+        setVisibility("visible");
+        document.dispatchEvent(new Event("visibilitychange"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(messageUrls).toHaveLength(2);
+      expect(messageUrls[1]).toContain("since_seq=2");
+      expect(getByTestId("chat-message-3")).toBeTruthy();
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(document, "visibilityState", originalDescriptor);
+      } else {
+        delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
+      }
+    }
+  });
+
+  it("caps retained in-memory messages at 250 across incremental polls", async () => {
+    vi.useFakeTimers();
+
+    const makeBatch = (startSeq: number, count: number): ChatMessage[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const seq = startSeq + idx;
+        return {
+          seq,
+          ts: "2026-11-29T10:00:00Z",
+          from_id: "peer-backend",
+          from_title: "backend",
+          from_tool: "claude",
+          to_id: "peer-frontend",
+          to_group: null,
+          to_title: "frontend",
+          reply_to: null,
+          kind: "message",
+          body: `msg ${seq}`,
+          delivered: true,
+        };
+      });
+
+    let batchIndex = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return jsonResponse({ profile: "main", peers: PEERS });
+      }
+      const startSeq = batchIndex * 50 + 1;
+      batchIndex += 1;
+      const batch = makeBatch(startSeq, 50);
+      return jsonResponse({
+        profile: "main",
+        messages: batch,
+        latest_seq: startSeq + 49,
+      });
+    });
+
+    const { container, getByTestId, queryByTestId } = render(<AgentChatDrawer onClose={vi.fn()} />);
+
+    // Initial 50 messages (1..50).
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelectorAll("article")).toHaveLength(50);
+
+    // Five incremental polls -> 300 total messages received, capped to newest 250 (51..300).
+    for (let i = 0; i < 5; i += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+    }
+
+    expect(container.querySelectorAll("article")).toHaveLength(250);
+    expect(queryByTestId("chat-message-1")).toBeNull();
+    expect(queryByTestId("chat-message-50")).toBeNull();
+    expect(getByTestId("chat-message-51")).toBeTruthy();
+    expect(getByTestId("chat-message-300")).toBeTruthy();
+  });
+
+  it("does not overlap a poll tick while loadInitial is still in flight", async () => {
+    vi.useFakeTimers();
+    let resolveInitialMessages!: (res: Response) => void;
+    const messageUrls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return Promise.resolve(jsonResponse({ profile: "main", peers: PEERS }));
+      }
+      messageUrls.push(url);
+      if (messageUrls.length === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveInitialMessages = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({ profile: "main", messages: [], latest_seq: 2 }));
+    });
+
+    render(<AgentChatDrawer onClose={vi.fn()} />);
+
+    // Advance past two poll intervals while loadInitial is still pending.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(messageUrls).toHaveLength(1);
+
+    // Once loadInitial settles, subsequent ticks resume normally with since_seq=2.
+    await act(async () => {
+      resolveInitialMessages(jsonResponse({ profile: "main", messages: INITIAL_MESSAGES, latest_seq: 2 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(messageUrls).toHaveLength(2);
+    expect(messageUrls[1]).toContain("since_seq=2");
+  });
+
+  it("wires Agent Chat into TopBar overflow menu and command palette", () => {
+    const onOpenAgentChat = vi.fn();
+    const { getByRole } = render(
+      <TopBar
+        activeWorkspace={undefined}
+        activeSession={null}
+        onToggleSidebar={vi.fn()}
+        onOpenPalette={vi.fn()}
+        onToggleDiff={vi.fn()}
+        paneIds={[]}
+        paneDescriptor={(id) => ({ title: id, icon: (() => null) as never })}
+        isPaneOpen={() => false}
+        onTogglePane={vi.fn()}
+        onOpenHelp={vi.fn()}
+        onOpenAgentChat={onOpenAgentChat}
+        onOpenAbout={vi.fn()}
+        onStartTutorial={vi.fn()}
+        onLogout={vi.fn()}
+        loginRequired={false}
+        isOffline={false}
+        isDevBuild={false}
+        onOpenTips={vi.fn()}
+        onGoDashboard={vi.fn()}
+        sidebarColumnVisible={false}
+        rightColumnVisible={false}
+      />,
+    );
+
+    fireEvent.click(getByRole("button", { name: "More options" }));
+    fireEvent.click(getByRole("menuitem", { name: "Agent Chat" }));
+    expect(onOpenAgentChat).toHaveBeenCalledTimes(1);
+
+    const onPaletteOpen = vi.fn();
+    const { result } = renderHook(() =>
+      useCommandActions({
+        sessions: [],
+        activeSessionId: null,
+        activeSession: null,
+        loginRequired: false,
+        hasActiveSession: false,
+        readOnly: false,
+        onNewSession: vi.fn(),
+        onNewScratch: vi.fn(),
+        onSelectSession: vi.fn(),
+        onJumpToAttention: vi.fn(),
+        hasAttentionSession: false,
+        onSessionStateAction: vi.fn(),
+        onToggleDiff: vi.fn(),
+        onOpenAgentChat: onPaletteOpen,
+        onOpenSettings: vi.fn(),
+        onOpenHelp: vi.fn(),
+        onOpenAbout: vi.fn(),
+        onGoDashboard: vi.fn(),
+        onToggleSidebar: vi.fn(),
+        onLogout: vi.fn(),
+      }),
+    );
+
+    const action = result.current.find((a) => a.id === "action:agent-chat");
+    expect(action).toBeDefined();
+    expect(action?.title).toBe("Open agent chat");
+    action?.perform();
+    expect(onPaletteOpen).toHaveBeenCalledTimes(1);
+  });
+});

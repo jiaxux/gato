@@ -2874,3 +2874,205 @@ export async function syncSkills(options?: {
     };
   }
 }
+
+// --- Agent Chat ---
+
+export type ChatKind = "message" | "ask" | "reply" | "broadcast";
+
+export interface ChatPeerSummary {
+  id: string;
+  title: string;
+  tool: string;
+  status: string;
+  state: string;
+  group: string;
+  path: string;
+  is_self: boolean;
+  is_structured: boolean;
+  unread: number;
+}
+
+export interface ChatMessage {
+  seq: number;
+  ts: string;
+  from_id: string;
+  from_title: string;
+  from_tool: string;
+  to_id?: string | null;
+  to_group?: string | null;
+  to_title: string;
+  reply_to?: number | null;
+  kind: ChatKind;
+  body: string;
+  delivered: boolean;
+}
+
+export interface ChatDeliveryOutcome {
+  delivered: boolean;
+  woke_waiter: boolean;
+  note?: string | null;
+}
+
+export interface ChatBroadcastRecipient {
+  id: string;
+  title: string;
+  delivered: boolean;
+  error?: string | null;
+}
+
+export interface ChatPeersResponse {
+  profile: string;
+  peers: ChatPeerSummary[];
+}
+
+export interface ChatMessagesResponse {
+  profile: string;
+  messages: ChatMessage[];
+  latest_seq: number;
+}
+
+export interface SendChatMessageRequest {
+  to?: string;
+  body: string;
+  kind?: ChatKind;
+  reply_to?: number;
+  group?: string;
+  tool?: string;
+  deliver?: boolean;
+  revive?: boolean;
+}
+
+export interface SendChatMessageResult {
+  ok: boolean;
+  profile?: string;
+  message?: ChatMessage;
+  delivery?: ChatDeliveryOutcome;
+  recipients?: ChatBroadcastRecipient[];
+  error?: string;
+  status?: number;
+}
+
+export interface InstructAgentChatRequest {
+  from: string;
+  to: string;
+  goal: string;
+  revive?: boolean;
+}
+
+export interface InstructAgentChatResult {
+  ok: boolean;
+  profile?: string;
+  message?: ChatMessage;
+  delivery?: ChatDeliveryOutcome;
+  error?: string;
+  status?: number;
+}
+
+export async function fetchChatPeers(options?: {
+  includeInactive?: boolean;
+  signal?: AbortSignal;
+}): Promise<ChatPeersResponse> {
+  const params = new URLSearchParams();
+  if (options?.includeInactive) params.set("include_inactive", "true");
+  const qs = params.toString();
+  const response = await fetch(`/api/chat/peers${qs ? `?${qs}` : ""}`, { signal: options?.signal });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { message?: string } | null;
+    throw new Error(body?.message ?? `Failed to load chat peers (HTTP ${response.status})`);
+  }
+  return (await response.json()) as ChatPeersResponse;
+}
+
+export async function fetchChatMessages(options?: {
+  peerId?: string | null;
+  sinceSeq?: number;
+  limit?: number;
+  signal?: AbortSignal;
+}): Promise<ChatMessagesResponse> {
+  const params = new URLSearchParams();
+  if (options?.peerId) params.set("peer_id", options.peerId);
+  if (options?.sinceSeq !== undefined && options.sinceSeq > 0) {
+    params.set("since_seq", String(options.sinceSeq));
+  }
+  params.set("limit", String(options?.limit ?? 50));
+  const response = await fetch(`/api/chat/messages?${params.toString()}`, { signal: options?.signal });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { message?: string } | null;
+    throw new Error(body?.message ?? `Failed to load chat messages (HTTP ${response.status})`);
+  }
+  return (await response.json()) as ChatMessagesResponse;
+}
+
+export async function sendChatMessage(request: SendChatMessageRequest): Promise<SendChatMessageResult> {
+  try {
+    const response = await fetch("/api/chat/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      profile?: string;
+      message?: ChatMessage | string;
+      delivery?: ChatDeliveryOutcome;
+      recipients?: ChatBroadcastRecipient[];
+      error?: string;
+    };
+    if (!response.ok) {
+      const serverMessage = typeof data.message === "string" ? data.message : undefined;
+      return {
+        ok: false,
+        error: serverMessage ?? data.error ?? `Failed to send message (HTTP ${response.status})`,
+        status: response.status,
+      };
+    }
+    return {
+      ok: true,
+      profile: data.profile,
+      message: typeof data.message === "object" && data.message !== null ? data.message : undefined,
+      delivery: data.delivery,
+      recipients: data.recipients,
+      status: response.status,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `Network error: ${error instanceof Error ? error.message : "connection failed"}`,
+    };
+  }
+}
+
+export async function instructAgentChat(request: InstructAgentChatRequest): Promise<InstructAgentChatResult> {
+  try {
+    const response = await fetch("/api/chat/instruct", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      profile?: string;
+      message?: ChatMessage | string;
+      delivery?: ChatDeliveryOutcome;
+      error?: string;
+    };
+    if (!response.ok) {
+      const serverMessage = typeof data.message === "string" ? data.message : undefined;
+      return {
+        ok: false,
+        error: serverMessage ?? data.error ?? `Failed to start agent chat (HTTP ${response.status})`,
+        status: response.status,
+      };
+    }
+    return {
+      ok: true,
+      profile: data.profile,
+      message: typeof data.message === "object" && data.message !== null ? data.message : undefined,
+      delivery: data.delivery,
+      status: response.status,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `Network error: ${error instanceof Error ? error.message : "connection failed"}`,
+    };
+  }
+}

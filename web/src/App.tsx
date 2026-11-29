@@ -124,6 +124,17 @@ const FleetOperations = lazy(() =>
     default: m.FleetOperations,
   })),
 );
+const AgentChatDrawer = lazy(() =>
+  import("./components/AgentChatDrawer").then((m) => ({
+    default: m.AgentChatDrawer,
+  })),
+);
+const AskAgentModal = lazy(() =>
+  import("./components/AskAgentModal").then((m) => ({
+    default: m.AskAgentModal,
+  })),
+);
+import type { AskAgentSessionSeed } from "./components/AskAgentModal";
 import { type PaneDisplay } from "./components/Dock";
 import { DockGroups, type DockGroupView } from "./components/DockGroups";
 import { BottomDock } from "./components/BottomDock";
@@ -716,6 +727,8 @@ function AppContent({
   const [showSessionWizard, setShowSessionWizard] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [showFleet, setShowFleet] = useState(false);
+  const [showAgentChat, setShowAgentChat] = useState(false);
+  const [askAgentSeed, setAskAgentSeed] = useState<AskAgentSessionSeed | null>(null);
   const tipsAutoPoppedRef = useRef(false);
   // Pending `requestAnimationFrame` id for the tips auto-pop, cancelled only on
   // unmount so a dep-change re-render cannot orphan a committed open.
@@ -1645,6 +1658,14 @@ function AppContent({
         // abort. Cancel/stop must stay behind an explicit gesture
         // (the assistant-ui Stop button in the composer).
         onEscape: () => {
+          if (askAgentSeed) {
+            setAskAgentSeed(null);
+            return;
+          }
+          if (showAgentChat) {
+            setShowAgentChat(false);
+            return;
+          }
           if (showFleet) {
             setShowFleet(false);
             return;
@@ -1683,6 +1704,8 @@ function AppContent({
         toggleRightDock,
         showPalette,
         showFleet,
+        askAgentSeed,
+        showAgentChat,
         deletingWorkspaceId,
         stoppingWorkspaceId,
         showSettings,
@@ -1722,6 +1745,16 @@ function AppContent({
     [applySession],
   );
 
+  const handleOpenAgentChat = useMemo(
+    () => (caps.cityhall ? undefined : () => setShowAgentChat(true)),
+    [caps.cityhall],
+  );
+  const handleAskAgent = useMemo(
+    () =>
+      caps.cityhall || serverAbout?.read_only ? undefined : (session: AskAgentSessionSeed) => setAskAgentSeed(session),
+    [caps.cityhall, serverAbout?.read_only],
+  );
+
   const commandActions = useCommandActions({
     sessions,
     activeSessionId,
@@ -1736,6 +1769,7 @@ function AppContent({
     hasAttentionSession: attentionJump.attention.size > 0,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
+    onOpenAgentChat: handleOpenAgentChat,
     onOpenSettings: handleOpenSettings,
     onOpenHelp: handleOpenHelp,
     onOpenAbout: handleOpenAbout,
@@ -2133,6 +2167,8 @@ function AppContent({
     !showSessionWizard &&
     !showHelp &&
     !showFleet &&
+    !askAgentSeed &&
+    !showAgentChat &&
     !showAbout &&
     !showPalette &&
     !projectForm;
@@ -2265,6 +2301,7 @@ function AppContent({
             onTogglePane={togglePaneAny}
             onOpenHelp={handleOpenHelp}
             onOpenFleet={handleOpenFleet}
+            onOpenAgentChat={handleOpenAgentChat}
             onOpenAbout={handleOpenAbout}
             onStartTutorial={tour.startTour}
             onLogout={onLogout}
@@ -2331,6 +2368,7 @@ function AppContent({
               onStopSession={handleStopSession}
               onStartSession={handleStartSession}
               onSwitchView={handleSwitchView}
+              onAskAgent={handleAskAgent}
               readOnly={serverAbout?.read_only}
               canManageProjects={caps.canManageProjects}
               sortMode={sidebarSortMode}
@@ -2388,6 +2426,33 @@ function AppContent({
         {showFleet && (
           <Suspense fallback={null}>
             <FleetOperations onClose={() => setShowFleet(false)} onSelectSession={handleSelectSession} />
+          </Suspense>
+        )}
+
+        {showAgentChat && (
+          <Suspense fallback={null}>
+            <AgentChatDrawer
+              onClose={() => setShowAgentChat(false)}
+              activeSessionId={activeSessionId}
+              readOnly={!!serverAbout?.read_only}
+            />
+          </Suspense>
+        )}
+
+        {askAgentSeed && (
+          <Suspense fallback={null}>
+            <AskAgentModal
+              initialSession={askAgentSeed}
+              onClose={() => setAskAgentSeed(null)}
+              onOpenChatLog={
+                handleOpenAgentChat
+                  ? () => {
+                      setAskAgentSeed(null);
+                      setShowAgentChat(true);
+                    }
+                  : undefined
+              }
+            />
           </Suspense>
         )}
 

@@ -12,6 +12,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useMemo, useRef, type ReactNode } from "react";
 
 import { DragSuppressContext, SessionRow, type RowBulkApi } from "../WorkspaceSidebar";
+import type { AskAgentSessionSeed } from "../AskAgentModal";
 
 // Single-row stub for the bulk-triage bridge: these tests mount one
 // unselected row, so the context menu is always single-scope. See #2312.
@@ -106,11 +107,13 @@ function Row({
   ws,
   readOnly,
   onCreateSession,
+  onAskAgent,
   isActive = false,
 }: {
   ws: Workspace;
   readOnly?: boolean;
   onCreateSession?: (repoPath: string) => void;
+  onAskAgent?: (session: AskAgentSessionSeed) => void;
   isActive?: boolean;
 }) {
   const workspaces = useMemo(() => [ws], [ws]);
@@ -122,6 +125,7 @@ function Row({
       isSelected={false}
       onActivate={() => {}}
       onCreateSession={onCreateSession}
+      onAskAgent={onAskAgent}
       readOnly={readOnly}
       optimistic={triage.optimisticFor(ws.id)}
       onPinToggle={triage.pinToggle}
@@ -901,5 +905,125 @@ describe("SessionRow color label (#2383)", () => {
     for (const key of ["red", "amber", "green", "clear"]) {
       expect(screen.queryByTestId(`sidebar-context-menu-color-${key}`)).toBeNull();
     }
+  });
+});
+
+describe("SessionRow Chat with agent...", () => {
+  it("shows Chat with agent... for both terminal and structured sessions and passes seed info", () => {
+    const onAskAgent = vi.fn();
+    const terminalWs = workspace("w-term", [
+      session({ id: "sess-term", title: "Backend API", tool: "claude", view: "terminal" }),
+    ]);
+    const { unmount } = render(
+      <Wrap>
+        <Row ws={terminalWs} onAskAgent={onAskAgent} />
+      </Wrap>,
+    );
+    fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-chat-with-agent"));
+    expect(onAskAgent).toHaveBeenCalledWith({ id: "sess-term", title: "Backend API", tool: "claude" });
+    unmount();
+
+    onAskAgent.mockClear();
+    const structuredWs = workspace("w-acp", [
+      session({ id: "sess-acp", title: "Frontend UI", tool: "codex", view: "structured" }),
+    ]);
+    render(
+      <Wrap>
+        <Row ws={structuredWs} onAskAgent={onAskAgent} />
+      </Wrap>,
+    );
+    fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-chat-with-agent"));
+    expect(onAskAgent).toHaveBeenCalledWith({ id: "sess-acp", title: "Frontend UI", tool: "codex" });
+  });
+
+  it("hides Chat with agent... in read-only mode, for trashed sessions, or when omitted (CityHall)", () => {
+    const liveWs = workspace("w-live", [session({ id: "sess-live", title: "Live" })]);
+    const { unmount: u1 } = render(
+      <Wrap>
+        <Row ws={liveWs} readOnly onAskAgent={vi.fn()} />
+      </Wrap>,
+    );
+    fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
+    expect(screen.queryByTestId("sidebar-context-menu-chat-with-agent")).toBeNull();
+    u1();
+
+    const { unmount: u2 } = render(
+      <Wrap>
+        <Row ws={liveWs} />
+      </Wrap>,
+    );
+    fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
+    expect(screen.queryByTestId("sidebar-context-menu-chat-with-agent")).toBeNull();
+    u2();
+
+    const trashedWs = workspace("w-trashed", [
+      session({ id: "sess-trashed", title: "Trashed", trashed_at: "2026-01-01T00:00:00Z" }),
+    ]);
+    render(
+      <Wrap>
+        <Row ws={trashedWs} onAskAgent={vi.fn()} />
+      </Wrap>,
+    );
+    fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
+    expect(screen.queryByTestId("sidebar-context-menu-chat-with-agent")).toBeNull();
+  });
+});
+
+describe("SessionRow Remote SSH badge", () => {
+  it("renders a compact ssh:<host> pill badge for Remote SSH sessions", () => {
+    const ws = workspace("w-ssh", [session({ id: "sess-ssh", title: "gpu-train", ssh_host: "gpu-box" })]);
+    render(
+      <Wrap>
+        <Row ws={ws} />
+      </Wrap>,
+    );
+
+    const badge = screen.getByTestId("sidebar-session-ssh-badge");
+    expect(badge.textContent).toBe("ssh:gpu-box");
+    expect(badge.getAttribute("title")).toBe("Remote SSH: gpu-box");
+    expect(badge.getAttribute("aria-label")).toBe("Remote SSH: gpu-box");
+  });
+
+  it("includes remote tmux detail and user@host:port in the SSH badge", () => {
+    const ws = workspace("w-ssh-tmux", [
+      session({
+        id: "sess-ssh-tmux",
+        title: "remote-shell",
+        tool: "shell",
+        ssh_host: "alice@gpu-box:2222",
+        ssh_remote_tmux: true,
+      }),
+    ]);
+    render(
+      <Wrap rowTagMode="none">
+        <Row ws={ws} />
+      </Wrap>,
+    );
+
+    const badge = screen.getByTestId("sidebar-session-ssh-badge");
+    expect(badge.textContent).toBe("ssh:alice@gpu-box:2222");
+    expect(badge.getAttribute("title")).toBe("Remote SSH: alice@gpu-box:2222 (remote tmux)");
+    expect(badge.getAttribute("aria-label")).toBe("Remote SSH: alice@gpu-box:2222 (remote tmux)");
+  });
+
+  it("does not render the SSH badge for local sessions", () => {
+    const ws = workspace("w-local", [session({ id: "sess-local", title: "local-dev" })]);
+    const { unmount } = render(
+      <Wrap>
+        <Row ws={ws} />
+      </Wrap>,
+    );
+    expect(screen.queryByTestId("sidebar-session-ssh-badge")).toBeNull();
+    unmount();
+
+    const blankHostWs = workspace("w-blank-ssh", [session({ id: "sess-blank", ssh_host: "   " })]);
+    render(
+      <Wrap>
+        <Row ws={blankHostWs} />
+      </Wrap>,
+    );
+    expect(screen.queryByTestId("sidebar-session-ssh-badge")).toBeNull();
   });
 });

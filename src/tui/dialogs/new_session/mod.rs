@@ -3,6 +3,7 @@
 mod group_input;
 mod path_input;
 mod render;
+mod ssh_input;
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,10 @@ use crate::containers;
 use crate::session::config::{load_config, update_app_state, DefaultTerminalMode, SandboxConfig};
 use crate::session::profile_config::resolve_config_or_warn;
 use crate::session::repo_config::HookProgress;
+use crate::session::ssh::{
+    normalize_remote_path, SshInfo, DEFAULT_REMOTE_PATH, REMOTE_SSH_TOOLS, SSH_SHELL_TOOL,
+};
+use crate::session::ssh_config::SshHostEntry;
 #[cfg(test)]
 use crate::session::Config;
 use crate::tmux::AvailableTools;
@@ -24,6 +29,7 @@ use crate::tui::components::{
     DirPicker, DirPickerResult, GroupGhostCompletion, ListPicker, ListPickerResult,
 };
 use path_input::PathGhostCompletion;
+use ssh_input::SshHostGhostCompletion;
 
 pub(super) struct FieldHelp {
     pub(super) name: &'static str,
@@ -39,12 +45,24 @@ const WT_BASE_BRANCH_FIELD: usize = 2;
 
 pub(super) const FIELD_HELP: &[FieldHelp] = &[
     FieldHelp {
+        name: "Mode",
+        description: "Local or Remote (SSH) session (Left/Right/Space, or Ctrl+R from any field)",
+    },
+    FieldHelp {
         name: "Scratch",
         description: "Ctrl+T from any field: run in a fresh scratch dir (no project path needed)",
     },
     FieldHelp {
         name: "Profile",
         description: "Settings profile for session defaults (Left/Right to cycle)",
+    },
+    FieldHelp {
+        name: "Host",
+        description: "SSH alias, user@host, or user@host:port (Ctrl+P to browse ~/.ssh/config)",
+    },
+    FieldHelp {
+        name: "Remote Path",
+        description: "Working directory on remote host (defaults to ~)",
     },
     FieldHelp {
         name: "Title",
@@ -68,6 +86,10 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
             "Skip permission prompts for autonomous operation (--dangerously-skip-permissions)",
     },
     FieldHelp {
+        name: "Remote tmux",
+        description: "Wrap remote command in tmux -L gato so it survives network drops",
+    },
+    FieldHelp {
         name: "Worktree",
         description:
             "Create a git worktree (Ctrl+P to configure name, branch mode, and extra repos)",
@@ -89,6 +111,27 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Optional grouping for organization (Ctrl+P to browse existing groups)",
     },
 ];
+
+/// Single source of truth for main-form focusable field indices across Local
+/// and Remote (SSH) modes. Shared by `handle_key`, `activate_focused_field`,
+/// `current_input_mut`, `render`, and unit tests so indices never drift.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FormFields {
+    pub mode: usize,
+    pub profile: usize,
+    pub path: usize,
+    pub ssh_host: usize,
+    pub remote_path: usize,
+    pub title: usize,
+    pub tool: usize,
+    pub structured: usize,
+    pub yolo: usize,
+    pub worktree: usize,
+    pub sandbox: usize,
+    pub remote_tmux: usize,
+    pub group: usize,
+    pub count: usize,
+}
 
 #[derive(Clone)]
 pub struct NewSessionData {
@@ -132,6 +175,9 @@ pub struct NewSessionData {
     /// validated at submit time via
     /// `builder::structured::validate_structured_choice`.
     pub structured: bool,
+    /// Remote SSH connection details when creating a Remote (SSH) session.
+    /// `None` for Local sessions.
+    pub ssh: Option<SshInfo>,
 }
 
 /// Single conversion point for turning wizard output into builder input.
@@ -308,6 +354,30 @@ pub struct NewSessionDialog {
     /// Rects for the worktree-config overlay, keyed by
     /// `worktree_config_focused_field`.
     pub(super) worktree_config_rects: Vec<(usize, ratatui::layout::Rect)>,
+    /// True when creating a Remote (SSH) session rather than a Local session.
+    pub(super) remote_ssh: bool,
+    /// SSH destination input (`alias`, `user@host`, `user@host:port`, ...).
+    pub(super) ssh_host: Input,
+    /// Remote working directory (defaults to `"~"`). Kept separate from `path`
+    /// so toggling Local <-> Remote preserves both values.
+    pub(super) remote_path: Input,
+    /// Opt-in remote `tmux -L gato` persistence wrapper (default `false`).
+    pub(super) remote_tmux: bool,
+    /// Tool roster offered in Remote (SSH) mode (`REMOTE_SSH_TOOLS`).
+    pub(super) remote_tools: Vec<String>,
+    /// Selected index into `remote_tools`.
+    pub(super) remote_tool_index: usize,
+    /// Recently used SSH hosts (persisted + active sessions), merged ahead of
+    /// `~/.ssh/config` aliases.
+    pub(super) recent_ssh_hosts: Vec<String>,
+    /// Discovered `~/.ssh/config` + recent hosts for autocomplete & picker.
+    pub(super) ssh_host_entries: Vec<SshHostEntry>,
+    /// Whether `ssh_host_entries` has been discovered/populated.
+    pub(super) ssh_hosts_loaded: bool,
+    /// Fuzzy host picker (`Ctrl+P` on Host field).
+    pub(super) ssh_host_picker: ListPicker,
+    /// Fish-shell-style inline ghost completion for `ssh_host`.
+    ssh_host_ghost: Option<SshHostGhostCompletion>,
 }
 
 /// Shared logic for handling key events in an editable list (env keys or env values).
@@ -439,6 +509,10 @@ fn build_inherited_settings(sandbox: &SandboxConfig) -> Vec<(String, String)> {
     settings
 }
 
+fn default_remote_tools() -> Vec<String> {
+    REMOTE_SSH_TOOLS.iter().map(|s| (*s).to_string()).collect()
+}
+
 impl NewSessionDialog {
     pub fn new(
         tools: AvailableTools,
@@ -451,6 +525,7 @@ impl NewSessionDialog {
             .unwrap_or_default();
 
         let available_tools: Vec<String> = tools.available_list().to_vec();
+        let remote_tools = default_remote_tools();
         let docker_available = containers::get_container_runtime().is_available();
 
         // Load resolved config (global + profile + repo overrides from cwd)
@@ -458,10 +533,23 @@ impl NewSessionDialog {
             profile,
             std::path::Path::new(&current_dir),
         );
+        let recent_ssh_hosts = load_config()
+            .ok()
+            .flatten()
+            .map(|c| c.app_state.recent_ssh_hosts)
+            .unwrap_or_default();
 
         // Determine default tool index based on config
         let tool_index = if let Some(ref default_tool) = config.session.default_tool {
             available_tools
+                .iter()
+                .position(|t| t == default_tool)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let remote_tool_index = if let Some(ref default_tool) = config.session.default_tool {
+            remote_tools
                 .iter()
                 .position(|t| t == default_tool)
                 .unwrap_or(0)
@@ -519,6 +607,11 @@ impl NewSessionDialog {
             })
             .collect();
 
+        // Start focused on Profile (when multiple profiles exist) or Path so
+        // pressing `n` lands immediately on the primary Local input while `Up`
+        // or `Ctrl+R` reaches the top Mode toggle row.
+        let initial_focus = 1;
+
         Self {
             profile: profile.to_string(),
             available_profiles,
@@ -528,7 +621,7 @@ impl NewSessionDialog {
             path: Input::new(current_dir),
             group: Input::default(),
             tool_index,
-            focused_field: 0,
+            focused_field: initial_focus,
             available_tools,
             existing_groups,
             group_picker: ListPicker::new("Select Group"),
@@ -585,6 +678,122 @@ impl NewSessionDialog {
             sandbox_config_rects: Vec::new(),
             tool_config_rects: Vec::new(),
             worktree_config_rects: Vec::new(),
+            remote_ssh: false,
+            ssh_host: Input::default(),
+            remote_path: Input::new(DEFAULT_REMOTE_PATH.to_string()),
+            remote_tmux: false,
+            remote_tools,
+            remote_tool_index,
+            recent_ssh_hosts,
+            ssh_host_entries: Vec::new(),
+            ssh_hosts_loaded: false,
+            ssh_host_picker: ListPicker::new("Select SSH Host"),
+            ssh_host_ghost: None,
+        }
+    }
+
+    /// Open the dialog directly in **Remote (SSH)** mode, focused on the Host
+    /// field. Works even when no local coding agents are installed because
+    /// Remote mode uses [`REMOTE_SSH_TOOLS`].
+    pub fn open_remote(
+        tools: AvailableTools,
+        existing_groups: Vec<String>,
+        profile: &str,
+        available_profiles: Vec<String>,
+        recent_ssh_hosts: Vec<String>,
+    ) -> Self {
+        let mut dialog = Self::new(tools, existing_groups, profile, available_profiles);
+        dialog.set_recent_ssh_hosts(recent_ssh_hosts);
+        dialog.enter_remote_ssh_mode(true);
+        dialog
+    }
+
+    /// Replace the recent SSH host candidates used ahead of `~/.ssh/config`
+    /// entries in host autocomplete and the `Ctrl+P` picker.
+    pub fn set_recent_ssh_hosts(&mut self, hosts: Vec<String>) {
+        self.recent_ssh_hosts = hosts;
+        self.ssh_hosts_loaded = false;
+        if self.remote_ssh {
+            self.recompute_ssh_host_ghost();
+        }
+    }
+
+    /// Switch into Remote (SSH) mode and pre-fill host, remote path, and
+    /// `remote_tmux` (used by `N` / new-from-selection on an existing SSH
+    /// session).
+    pub fn set_ssh_prefill(&mut self, host: String, remote_path: String, remote_tmux: bool) {
+        if !self.remote_ssh {
+            self.enter_remote_ssh_mode(false);
+        }
+        self.ssh_host = Input::new(host);
+        let normalized_path = normalize_remote_path(&remote_path);
+        self.remote_path = Input::new(normalized_path);
+        self.remote_tmux = remote_tmux;
+        self.clear_ssh_host_ghost();
+    }
+
+    /// Enter Remote (SSH) mode, clearing local-only transient states and
+    /// reloading tool config for the active remote tool.
+    pub(super) fn enter_remote_ssh_mode(&mut self, focus_host: bool) {
+        self.remote_ssh = true;
+        self.scratch = false;
+        self.structured_enabled = false;
+        self.confirm_create_dir = None;
+        self.path_invalid_flash_until = None;
+        self.error_message = None;
+        self.clear_path_ghost();
+        self.clear_group_ghost();
+        self.sandbox_config_mode = false;
+        self.worktree_config_mode = false;
+        self.tool_config_mode = false;
+        if self.remote_path.value().trim().is_empty() {
+            self.remote_path = Input::new(DEFAULT_REMOTE_PATH.to_string());
+        }
+        self.apply_selected_tool_side_effects();
+        self.reload_tool_config();
+        self.ensure_ssh_hosts_loaded();
+        let fields = self.form_fields();
+        if focus_host {
+            self.focused_field = fields.ssh_host;
+            self.recompute_ssh_host_ghost();
+        } else if self.focused_field >= fields.count {
+            self.focused_field = fields.ssh_host;
+        }
+    }
+
+    /// Toggle between Local and Remote (SSH) mode.
+    ///
+    /// When `focus_primary_input` is true (e.g. `Ctrl+R`), focus jumps straight
+    /// to Host (entering Remote) or Path (returning to Local). When false (e.g.
+    /// cycling on the Mode row via Left/Right/Space), focus stays on Mode.
+    pub(super) fn toggle_remote_ssh(&mut self, focus_primary_input: bool) {
+        if !self.remote_ssh {
+            self.enter_remote_ssh_mode(focus_primary_input);
+            return;
+        }
+
+        // Guard: if opened via `Ctrl+K -> New remote SSH session` on a machine
+        // with no locally installed agents, refuse switching to Local rather
+        // than indexing an empty local tool list.
+        if self.available_tools.is_empty() {
+            self.error_message =
+                Some("No local coding agents installed; stay in Remote (SSH) mode.".to_string());
+            return;
+        }
+
+        self.remote_ssh = false;
+        self.error_message = None;
+        self.clear_ssh_host_ghost();
+        self.clear_group_ghost();
+        self.tool_config_mode = false;
+        self.apply_selected_tool_side_effects();
+        self.reload_tool_config();
+        let fields = self.form_fields();
+        if focus_primary_input {
+            self.focused_field = fields.path;
+            self.recompute_path_ghost();
+        } else if self.focused_field >= fields.count {
+            self.focused_field = fields.mode;
         }
     }
 
@@ -611,34 +820,59 @@ impl NewSessionDialog {
         self.fork_seed = Some(seed);
     }
 
-    /// Preselect a specific tool by name (e.g. so a fork opens on the parent's
-    /// agent rather than the configured default, matching the fork seed). No-op
-    /// when the tool isn't in the available list. Applies the same per-tool side
-    /// effects as cycling the tool field: always-yolo agents force the toggle,
-    /// host-only agents clear sandbox and worktree, and the per-tool extra
-    /// args / command override are re-resolved.
+    /// Preselect a specific tool by name (e.g. so a fork or `N` on an SSH
+    /// session opens on the parent's agent rather than the configured default).
+    /// Applies the same per-tool side effects as cycling the tool field.
     pub fn set_tool(&mut self, tool: &str) {
-        let Some(index) = self.available_tools.iter().position(|t| t == tool) else {
-            return;
-        };
-        self.tool_index = index;
-        if self.selected_tool_always_yolo() {
+        if self.remote_ssh {
+            if let Some(index) = self.remote_tools.iter().position(|t| t == tool) {
+                self.remote_tool_index = index;
+            } else if !tool.trim().is_empty() {
+                self.remote_tools.push(tool.trim().to_string());
+                self.remote_tool_index = self.remote_tools.len() - 1;
+            } else {
+                return;
+            }
+        } else {
+            let Some(index) = self.available_tools.iter().position(|t| t == tool) else {
+                return;
+            };
+            self.tool_index = index;
+        }
+        self.apply_selected_tool_side_effects();
+        self.reload_tool_config();
+    }
+
+    fn apply_selected_tool_side_effects(&mut self) {
+        if self.selected_tool_is_shell() {
+            self.yolo_mode = false;
+        } else if self.selected_tool_always_yolo() {
             self.yolo_mode = true;
         } else {
             self.yolo_mode = self.yolo_mode_default;
         }
-        if self.selected_tool_host_only() {
+        if !self.remote_ssh && self.selected_tool_host_only() {
             self.sandbox_enabled = false;
             self.worktree_enabled = false;
             self.worktree_branch.reset();
         }
-        self.reload_tool_config();
     }
 
     /// Move focus to the title field. Used by "new from selection", where the
-    /// path is pre-filled so the user lands directly on naming the session.
+    /// path (or SSH host + remote path) is pre-filled so the user lands
+    /// directly on naming the session.
     pub fn focus_title(&mut self) {
         self.focused_field = self.title_field();
+    }
+
+    /// Move focus directly to the SSH Host field (Remote SSH mode).
+    #[allow(dead_code)]
+    pub fn focus_ssh_host(&mut self) {
+        let fields = self.form_fields();
+        if fields.ssh_host != usize::MAX {
+            self.focused_field = fields.ssh_host;
+            self.recompute_ssh_host_ghost();
+        }
     }
 
     #[cfg(test)]
@@ -649,6 +883,35 @@ impl NewSessionDialog {
     #[cfg(test)]
     pub fn group_value(&self) -> &str {
         self.group.value()
+    }
+
+    #[cfg(test)]
+    pub fn is_remote_ssh(&self) -> bool {
+        self.remote_ssh
+    }
+
+    #[cfg(test)]
+    pub fn ssh_host_value(&self) -> &str {
+        self.ssh_host.value()
+    }
+
+    #[cfg(test)]
+    pub fn remote_path_value(&self) -> &str {
+        self.remote_path.value()
+    }
+
+    #[cfg(test)]
+    pub fn remote_tmux_enabled(&self) -> bool {
+        self.remote_tmux
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_ssh_host_entries(&mut self, entries: Vec<SshHostEntry>) {
+        self.ssh_host_entries = entries;
+        self.ssh_hosts_loaded = true;
+        if self.remote_ssh {
+            self.recompute_ssh_host_ghost();
+        }
     }
 
     #[cfg(test)]
@@ -668,10 +931,40 @@ impl NewSessionDialog {
 
     #[cfg(test)]
     pub fn selected_tool(&self) -> &str {
-        self.available_tools
-            .get(self.tool_index)
+        self.active_tools()
+            .get(self.active_tool_index())
             .map(|s| s.as_str())
             .unwrap_or("")
+    }
+
+    pub(super) fn active_tools(&self) -> &[String] {
+        if self.remote_ssh {
+            &self.remote_tools
+        } else {
+            &self.available_tools
+        }
+    }
+
+    pub(super) fn active_tool_index(&self) -> usize {
+        if self.remote_ssh {
+            self.remote_tool_index
+        } else {
+            self.tool_index
+        }
+    }
+
+    pub(super) fn selected_tool_name(&self) -> &str {
+        let tools = self.active_tools();
+        let idx = self.active_tool_index();
+        tools
+            .get(idx)
+            .or_else(|| tools.first())
+            .map(String::as_str)
+            .unwrap_or("claude")
+    }
+
+    pub(super) fn selected_tool_is_shell(&self) -> bool {
+        self.remote_ssh && self.selected_tool_name() == SSH_SHELL_TOOL
     }
 
     /// Push a hook progress message into the dialog state
@@ -739,6 +1032,9 @@ impl NewSessionDialog {
     }
 
     fn resolve_config_for_path(&self, profile: &str) -> crate::session::Config {
+        if self.remote_ssh {
+            return resolve_config_or_warn(profile);
+        }
         let path = self.path.value().trim();
         if path.is_empty() {
             resolve_config_or_warn(profile)
@@ -760,51 +1056,151 @@ impl NewSessionDialog {
     }
 
     /// Whether the currently selected tool is always in YOLO mode (no opt-in needed).
-    fn selected_tool_always_yolo(&self) -> bool {
-        let tool_name = &self.available_tools[self.tool_index];
+    pub(super) fn selected_tool_always_yolo(&self) -> bool {
+        let tool_name = self.selected_tool_name();
         crate::agents::get_agent(tool_name)
             .and_then(|a| a.yolo.as_ref())
             .is_some_and(|y| matches!(y, crate::agents::YoloMode::AlwaysYolo))
     }
 
     /// Whether the currently selected tool can only run on the host (no sandbox/worktree).
-    fn selected_tool_host_only(&self) -> bool {
-        let tool_name = &self.available_tools[self.tool_index];
+    pub(super) fn selected_tool_host_only(&self) -> bool {
+        let tool_name = self.selected_tool_name();
         crate::agents::get_agent(tool_name).is_some_and(|a| a.host_only)
     }
 
-    /// The field index of the path field. Path comes BEFORE title in the
-    /// dialog so the user picks the working directory before naming the
-    /// session. Shifts based on whether the profile picker is visible at
-    /// field 0.
-    fn path_field(&self) -> usize {
-        if self.has_profile_selection() {
-            1
+    /// Compute the exact focusable field indices for the active dialog mode.
+    ///
+    /// Local order:  `mode(0), [profile], path, title, [tool], [structured], [yolo], [worktree], [sandbox], group`
+    /// Remote order: `mode(0), [profile], ssh_host, remote_path, title, [tool], [yolo], remote_tmux, group`
+    pub(super) fn form_fields(&self) -> FormFields {
+        let mut fi = 0usize;
+        let mode = fi;
+        fi += 1;
+
+        let profile = if self.has_profile_selection() {
+            let f = fi;
+            fi += 1;
+            f
         } else {
-            0
+            usize::MAX
+        };
+
+        let (path, ssh_host, remote_path) = if self.remote_ssh {
+            let host = fi;
+            fi += 1;
+            let rpath = fi;
+            fi += 1;
+            (usize::MAX, host, rpath)
+        } else {
+            let p = fi;
+            fi += 1;
+            (p, usize::MAX, usize::MAX)
+        };
+
+        let title = fi;
+        fi += 1;
+
+        let tool = if self.active_tools().len() > 1 {
+            let f = fi;
+            fi += 1;
+            f
+        } else {
+            usize::MAX
+        };
+
+        let structured = if !self.remote_ssh && self.structured_capable {
+            let f = fi;
+            fi += 1;
+            f
+        } else {
+            usize::MAX
+        };
+
+        let has_yolo = !self.selected_tool_is_shell() && !self.selected_tool_always_yolo();
+        let yolo = if has_yolo {
+            let f = fi;
+            fi += 1;
+            f
+        } else {
+            usize::MAX
+        };
+
+        let is_host_only = self.selected_tool_host_only();
+        let worktree = if !self.remote_ssh && !is_host_only {
+            let f = fi;
+            fi += 1;
+            f
+        } else {
+            usize::MAX
+        };
+
+        let sandbox = if !self.remote_ssh && self.docker_available && !is_host_only {
+            let f = fi;
+            fi += 1;
+            f
+        } else {
+            usize::MAX
+        };
+
+        let remote_tmux = if self.remote_ssh {
+            let f = fi;
+            fi += 1;
+            f
+        } else {
+            usize::MAX
+        };
+
+        let group = fi;
+        fi += 1;
+
+        FormFields {
+            mode,
+            profile,
+            path,
+            ssh_host,
+            remote_path,
+            title,
+            tool,
+            structured,
+            yolo,
+            worktree,
+            sandbox,
+            remote_tmux,
+            group,
+            count: fi,
         }
     }
 
-    /// The field index of the title field. Title sits one slot AFTER path.
-    fn title_field(&self) -> usize {
-        if self.has_profile_selection() {
-            2
-        } else {
-            1
-        }
+    /// The field index of the local path field (`usize::MAX` in Remote SSH mode).
+    pub(super) fn path_field(&self) -> usize {
+        self.form_fields().path
+    }
+
+    /// The field index of the title field.
+    pub(super) fn title_field(&self) -> usize {
+        self.form_fields().title
     }
 
     /// Re-resolve config defaults when the profile changes.
     /// Resets tool, yolo, sandbox, and env settings but preserves user inputs
-    /// (title, path, group, worktree).
+    /// (title, path, host, remote_path, group, worktree).
     fn reload_config_defaults(&mut self) {
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
 
-        // Reset tool index
+        // Reset tool indices
         self.tool_index = if let Some(ref default_tool) = config.session.default_tool {
             self.available_tools
+                .iter()
+                .position(|t| t == default_tool)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.remote_tool_index = if let Some(ref default_tool) = config.session.default_tool {
+            self.remote_tools
                 .iter()
                 .position(|t| t == default_tool)
                 .unwrap_or(0)
@@ -814,42 +1210,46 @@ impl NewSessionDialog {
 
         // Reset sandbox/yolo defaults
         self.yolo_mode_default = config.session.yolo_mode_default;
-        self.yolo_mode = self.yolo_mode_default;
-        self.sandbox_enabled = self.docker_available
-            && config.sandbox.enabled_by_default
-            && !self.selected_tool_host_only();
-        self.worktree_enabled = config.worktree.enabled && !self.selected_tool_host_only();
-
-        // Reset sandbox image from resolved config (includes profile overrides)
-        self.sandbox_image = Input::new(config.sandbox.default_image.clone());
-
-        // Reset env entries and inherited settings
-        if self.sandbox_enabled {
-            self.extra_env = config.sandbox.environment.clone();
-            self.inherited_settings = build_inherited_settings(&config.sandbox);
+        self.yolo_mode = if self.selected_tool_is_shell() {
+            false
+        } else if self.selected_tool_always_yolo() {
+            true
         } else {
-            self.extra_env.clear();
-            self.inherited_settings.clear();
+            self.yolo_mode_default
+        };
+        if !self.remote_ssh {
+            self.sandbox_enabled = self.docker_available
+                && config.sandbox.enabled_by_default
+                && !self.selected_tool_host_only();
+            self.worktree_enabled = config.worktree.enabled && !self.selected_tool_host_only();
+
+            // Reset sandbox image from resolved config (includes profile overrides)
+            self.sandbox_image = Input::new(config.sandbox.default_image.clone());
+
+            // Reset env entries and inherited settings
+            if self.sandbox_enabled {
+                self.extra_env = config.sandbox.environment.clone();
+                self.inherited_settings = build_inherited_settings(&config.sandbox);
+            } else {
+                self.extra_env.clear();
+                self.inherited_settings.clear();
+            }
+            self.extra_env_overridden = false;
         }
-        self.extra_env_overridden = false;
 
         // Reset extra args and command override for new default tool
-        let selected_tool = self
-            .available_tools
-            .get(self.tool_index)
-            .or_else(|| self.available_tools.first())
-            .map(|s| s.as_str())
-            .unwrap_or("claude");
+        let selected_tool = self.selected_tool_name().to_string();
         self.extra_args = Input::new(
             config
                 .session
                 .agent_extra_args
-                .get(selected_tool)
+                .get(&selected_tool)
                 .cloned()
                 .unwrap_or_default(),
         );
-        self.command_override = Input::new(config.session.resolve_tool_command(selected_tool));
-        self.structured_capable = compute_structured_capable(selected_tool, &config);
+        self.command_override = Input::new(config.session.resolve_tool_command(&selected_tool));
+        self.structured_capable =
+            !self.remote_ssh && compute_structured_capable(&selected_tool, &config);
         if !self.structured_capable {
             self.structured_enabled = false;
         }
@@ -868,8 +1268,17 @@ impl NewSessionDialog {
     #[cfg(test)]
     pub(super) fn new_with_config(tools: Vec<&str>, path: String, config: Config) -> Self {
         let tools: Vec<String> = tools.iter().map(|s| s.to_string()).collect();
+        let remote_tools = default_remote_tools();
         let tool_index = if let Some(ref default_tool) = config.session.default_tool {
             tools.iter().position(|t| t == default_tool).unwrap_or(0)
+        } else {
+            0
+        };
+        let remote_tool_index = if let Some(ref default_tool) = config.session.default_tool {
+            remote_tools
+                .iter()
+                .position(|t| t == default_tool)
+                .unwrap_or(0)
         } else {
             0
         };
@@ -883,7 +1292,7 @@ impl NewSessionDialog {
             path: Input::new(path),
             group: Input::default(),
             tool_index,
-            focused_field: 0,
+            focused_field: 1, // path (mode is 0)
             available_tools: tools,
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
@@ -942,6 +1351,17 @@ impl NewSessionDialog {
             sandbox_config_rects: Vec::new(),
             tool_config_rects: Vec::new(),
             worktree_config_rects: Vec::new(),
+            remote_ssh: false,
+            ssh_host: Input::default(),
+            remote_path: Input::new(DEFAULT_REMOTE_PATH.to_string()),
+            remote_tmux: false,
+            remote_tools,
+            remote_tool_index,
+            recent_ssh_hosts: Vec::new(),
+            ssh_host_entries: Vec::new(),
+            ssh_hosts_loaded: true,
+            ssh_host_picker: ListPicker::new("Select SSH Host"),
+            ssh_host_ghost: None,
         }
     }
 
@@ -956,7 +1376,7 @@ impl NewSessionDialog {
             path: Input::new(path),
             group: Input::default(),
             tool_index: 0,
-            focused_field: 0,
+            focused_field: 1, // path (mode is 0)
             available_tools: tools.iter().map(|s| s.to_string()).collect(),
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
@@ -1015,6 +1435,17 @@ impl NewSessionDialog {
             sandbox_config_rects: Vec::new(),
             tool_config_rects: Vec::new(),
             worktree_config_rects: Vec::new(),
+            remote_ssh: false,
+            ssh_host: Input::default(),
+            remote_path: Input::new(DEFAULT_REMOTE_PATH.to_string()),
+            remote_tmux: false,
+            remote_tools: default_remote_tools(),
+            remote_tool_index: 0,
+            recent_ssh_hosts: Vec::new(),
+            ssh_host_entries: Vec::new(),
+            ssh_hosts_loaded: true,
+            ssh_host_picker: ListPicker::new("Select SSH Host"),
+            ssh_host_ghost: None,
         }
     }
 
@@ -1045,11 +1476,22 @@ impl NewSessionDialog {
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<NewSessionData>> {
         let pos = ratatui::layout::Position::from((col, row));
 
-        // List pickers (group / branch / projects) float over every
+        // List pickers (ssh host / group / branch / projects) float over every
         // other surface (main form AND config overlays), so route their
         // clicks first. Otherwise the worktree config overlay below
         // would swallow clicks meant for the branch picker that pops
         // up from inside it.
+        if self.ssh_host_picker.is_active() {
+            match self.ssh_host_picker.handle_click(col, row) {
+                ListPickerResult::Continue | ListPickerResult::Cancelled => {
+                    return Some(DialogResult::Continue);
+                }
+                ListPickerResult::Selected(value) => {
+                    self.apply_picked_ssh_host(&value);
+                    return Some(DialogResult::Continue);
+                }
+            }
+        }
         if self.group_picker.is_active() {
             match self.group_picker.handle_click(col, row) {
                 ListPickerResult::Continue | ListPickerResult::Cancelled => {
@@ -1158,6 +1600,9 @@ impl NewSessionDialog {
     /// because the mouse cursor drifts across the dialog is jarring.
     /// Click still sets focus.
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
+        if self.ssh_host_picker.is_active() {
+            return self.ssh_host_picker.handle_hover(col, row);
+        }
         if self.group_picker.is_active() {
             return self.group_picker.handle_hover(col, row);
         }
@@ -1171,57 +1616,16 @@ impl NewSessionDialog {
     }
 
     /// Perform the focused field's primary action: toggle a checkbox,
-    /// cycle a picker. Text fields (path, title, group) have no primary
-    /// action and are left alone. Mirrors the per-field branches of
+    /// cycle a picker. Text fields (path, host, remote path, title, group) have
+    /// no primary action and are left alone. Mirrors the per-field branches of
     /// `handle_key`'s Space / Left / Right handlers so a click produces
     /// byte-identical state changes.
     fn activate_focused_field(&mut self) {
-        let has_profile_selection = self.available_profiles.len() > 1;
-        let has_tool_selection = self.available_tools.len() > 1;
-        let is_host_only = self.selected_tool_host_only();
-        let has_sandbox = self.docker_available && !is_host_only;
-        let has_yolo = !self.selected_tool_always_yolo();
-        let has_structured = self.structured_capable;
-        let profile_field = if has_profile_selection { 0 } else { usize::MAX };
-        let mut fi = if has_profile_selection { 1 } else { 0 };
-        fi += 2; // title + path
-        let tool_field = if has_tool_selection {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let structured_field = if has_structured {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let yolo_mode_field = if has_yolo {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let worktree_field = if !is_host_only {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let sandbox_field = if has_sandbox {
-            // No `fi += 1` here; sandbox is the last index we need to
-            // resolve, and the unused assignment trips clippy.
-            fi
-        } else {
-            usize::MAX
-        };
+        let fields = self.form_fields();
 
-        if self.focused_field == profile_field {
+        if self.focused_field == fields.mode {
+            self.toggle_remote_ssh(false);
+        } else if self.focused_field == fields.profile {
             if self.available_profiles.len() > 1 {
                 self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
                 // Mirror the keyboard cycle: pick up the new profile's
@@ -1229,30 +1633,15 @@ impl NewSessionDialog {
                 // dialog reflects what a submit would actually create.
                 self.reload_config_defaults();
             }
-        } else if self.focused_field == tool_field {
-            if self.available_tools.len() > 1 {
-                self.tool_index = (self.tool_index + 1) % self.available_tools.len();
-                // Same side effects the Space/Left/Right tool handler
-                // applies: always-yolo tools force the toggle, host-only
-                // tools clear sandbox + worktree, and the per-tool config
-                // overlay (and its branch override) get re-resolved.
-                if self.selected_tool_always_yolo() {
-                    self.yolo_mode = true;
-                } else {
-                    self.yolo_mode = self.yolo_mode_default;
-                }
-                if self.selected_tool_host_only() {
-                    self.sandbox_enabled = false;
-                    self.worktree_enabled = false;
-                    self.worktree_branch.reset();
-                }
-                self.reload_tool_config();
-            }
-        } else if self.focused_field == structured_field {
+        } else if self.focused_field == fields.tool {
+            self.cycle_tool(true);
+        } else if self.focused_field == fields.structured {
             self.structured_enabled = !self.structured_enabled;
-        } else if self.focused_field == yolo_mode_field {
+        } else if self.focused_field == fields.yolo {
             self.yolo_mode = !self.yolo_mode;
-        } else if self.focused_field == worktree_field {
+        } else if self.focused_field == fields.remote_tmux {
+            self.remote_tmux = !self.remote_tmux;
+        } else if self.focused_field == fields.worktree {
             // Mirror the keyboard handler: worktree and scratch are
             // mutually exclusive, so a click on the worktree row while
             // scratch is on surfaces an inline hint rather than
@@ -1268,7 +1657,7 @@ impl NewSessionDialog {
                     self.worktree_config_mode = false;
                 }
             }
-        } else if self.focused_field == sandbox_field {
+        } else if self.focused_field == fields.sandbox {
             self.sandbox_enabled = !self.sandbox_enabled;
             if self.sandbox_enabled {
                 let config = self.resolve_config_for_path(&self.profile);
@@ -1284,7 +1673,37 @@ impl NewSessionDialog {
                 self.sandbox_config_mode = false;
             }
         }
-        // Path / Title / Group: focus change only, no toggle action.
+        // Path / Host / Remote Path / Title / Group: focus change only, no toggle action.
+    }
+
+    fn cycle_tool(&mut self, forward: bool) {
+        if self.remote_ssh {
+            let len = self.remote_tools.len();
+            if len <= 1 {
+                return;
+            }
+            self.remote_tool_index = if forward {
+                (self.remote_tool_index + 1) % len
+            } else if self.remote_tool_index == 0 {
+                len - 1
+            } else {
+                self.remote_tool_index - 1
+            };
+        } else {
+            let len = self.available_tools.len();
+            if len <= 1 {
+                return;
+            }
+            self.tool_index = if forward {
+                (self.tool_index + 1) % len
+            } else if self.tool_index == 0 {
+                len - 1
+            } else {
+                self.tool_index - 1
+            };
+        }
+        self.apply_selected_tool_side_effects();
+        self.reload_tool_config();
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
@@ -1321,6 +1740,13 @@ impl NewSessionDialog {
 
         if self.confirm_create_dir.is_some() {
             return self.handle_confirm_create_dir_key(key);
+        }
+
+        if self.ssh_host_picker.is_active() {
+            if let ListPickerResult::Selected(value) = self.ssh_host_picker.handle_key(key) {
+                self.apply_picked_ssh_host(&value);
+            }
+            return DialogResult::Continue;
         }
 
         if self.group_picker.is_active() {
@@ -1362,12 +1788,23 @@ impl NewSessionDialog {
             return DialogResult::Continue;
         }
 
+        // Ctrl+R toggles Local <-> Remote (SSH) mode from anywhere on the main
+        // form, paralleling Ctrl+T for Scratch.
+        if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.toggle_remote_ssh(true);
+            return DialogResult::Continue;
+        }
+
         // Ctrl+T toggles the scratch-session mode from anywhere in the
-        // form. Mutually exclusive with worktrees AND with extra-repo
-        // workspaces; turning on scratch clears all three so the
-        // submit payload mirrors the user's intent if they toggle
-        // scratch off again later.
+        // Local form. Disabled in Remote (SSH) mode.
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.remote_ssh {
+                self.error_message = Some(
+                    "Scratch mode is only available for Local sessions. Press Ctrl+R to switch to Local."
+                        .to_string(),
+                );
+                return DialogResult::Continue;
+            }
             self.scratch = !self.scratch;
             if self.scratch {
                 self.worktree_enabled = false;
@@ -1378,61 +1815,16 @@ impl NewSessionDialog {
             return DialogResult::Continue;
         }
 
-        let has_profile_selection = self.available_profiles.len() > 1;
-        let has_tool_selection = self.available_tools.len() > 1;
-        let is_host_only = self.selected_tool_host_only();
-        let has_sandbox = self.docker_available && !is_host_only;
-        let has_yolo = !self.selected_tool_always_yolo();
-        let has_structured = self.structured_capable;
-        // Field order: [profile], path, title, [tool], [structured], [yolo], worktree, [sandbox], group
-        // Worktree sub-options (new_branch, extra_repos) are in a Ctrl+P overlay.
-        // Tool config (extra_args, command_override) is in a Ctrl+P overlay on tool field.
-        // Sandbox sub-options are in a separate sandbox_config_mode overlay.
-        let profile_field = if has_profile_selection { 0 } else { usize::MAX };
-        let mut fi = if has_profile_selection { 1 } else { 0 }; // next field index
-        fi += 2; // title + path
-        let tool_field = if has_tool_selection {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let structured_field = if has_structured {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let yolo_mode_field = if has_yolo {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let worktree_field = if !is_host_only {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let sandbox_field = if has_sandbox {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let group_field = fi;
-        fi += 1;
-        let max_field = fi;
+        let fields = self.form_fields();
+        let max_field = fields.count;
 
         // Ctrl+P opens a context-sensitive picker/config overlay
         if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            if self.focused_field == self.path_field() {
+            if self.focused_field == fields.ssh_host {
+                self.open_ssh_host_picker();
+                return DialogResult::Continue;
+            }
+            if self.focused_field == fields.path {
                 let path_value = self.path.value().trim().to_string();
                 let initial = if path_value.is_empty() {
                     last_browse_dir().unwrap_or_default()
@@ -1442,22 +1834,22 @@ impl NewSessionDialog {
                 self.dir_picker.activate(&initial);
                 return DialogResult::Continue;
             }
-            if self.focused_field == tool_field {
+            if self.focused_field == fields.tool {
                 self.tool_config_mode = true;
                 self.tool_config_focused_field = 0;
                 return DialogResult::Continue;
             }
-            if self.focused_field == group_field && !self.existing_groups.is_empty() {
+            if self.focused_field == fields.group && !self.existing_groups.is_empty() {
                 self.group_picker.activate(self.existing_groups.clone());
                 return DialogResult::Continue;
             }
-            if self.focused_field == worktree_field {
+            if self.focused_field == fields.worktree {
                 self.worktree_config_mode = true;
                 self.worktree_config_focused_field = 0;
                 self.error_message = None;
                 return DialogResult::Continue;
             }
-            if self.focused_field == sandbox_field && self.sandbox_enabled {
+            if self.focused_field == fields.sandbox && self.sandbox_enabled {
                 self.refresh_inherited_sandbox_settings();
                 self.sandbox_config_mode = true;
                 self.sandbox_focused_field = 0;
@@ -1469,7 +1861,11 @@ impl NewSessionDialog {
             return DialogResult::Continue;
         }
 
-        if self.handle_group_shortcuts(key, group_field) {
+        if self.handle_ssh_host_shortcuts(key, fields.ssh_host) {
+            return DialogResult::Continue;
+        }
+
+        if self.handle_group_shortcuts(key, fields.group) {
             return DialogResult::Continue;
         }
 
@@ -1484,6 +1880,22 @@ impl NewSessionDialog {
             }
             KeyCode::Enter => {
                 self.error_message = None;
+                if self.remote_ssh {
+                    match SshInfo::from_input(
+                        self.ssh_host.value(),
+                        None,
+                        None,
+                        None,
+                        self.remote_tmux,
+                    ) {
+                        Ok(ssh_info) => return self.build_remote_submit_result(ssh_info),
+                        Err(e) => {
+                            self.error_message = Some(e.to_string());
+                            self.focused_field = fields.ssh_host;
+                            return DialogResult::Continue;
+                        }
+                    }
+                }
                 // Scratch sessions skip the path-existence check: the
                 // server (or `aoe add` CLI) provisions the scratch dir on
                 // submit.
@@ -1501,26 +1913,35 @@ impl NewSessionDialog {
                 self.build_submit_result()
             }
             KeyCode::Tab | KeyCode::Down => {
-                if self.focused_field == self.path_field() {
+                if self.focused_field == fields.path {
                     self.clear_path_ghost();
                 }
-                if self.focused_field == group_field {
+                if self.focused_field == fields.ssh_host {
+                    self.clear_ssh_host_ghost();
+                }
+                if self.focused_field == fields.group {
                     self.clear_group_ghost();
                 }
                 self.focused_field = (self.focused_field + 1) % max_field;
-                if self.focused_field == self.path_field() {
+                if self.focused_field == fields.path {
                     self.recompute_path_ghost();
                 }
-                if self.focused_field == group_field {
+                if self.focused_field == fields.ssh_host {
+                    self.recompute_ssh_host_ghost();
+                }
+                if self.focused_field == fields.group {
                     self.recompute_group_ghost();
                 }
                 DialogResult::Continue
             }
             KeyCode::BackTab | KeyCode::Up => {
-                if self.focused_field == self.path_field() {
+                if self.focused_field == fields.path {
                     self.clear_path_ghost();
                 }
-                if self.focused_field == group_field {
+                if self.focused_field == fields.ssh_host {
+                    self.clear_ssh_host_ghost();
+                }
+                if self.focused_field == fields.group {
                     self.clear_group_ghost();
                 }
                 self.focused_field = if self.focused_field == 0 {
@@ -1528,16 +1949,25 @@ impl NewSessionDialog {
                 } else {
                     self.focused_field - 1
                 };
-                if self.focused_field == self.path_field() {
+                if self.focused_field == fields.path {
                     self.recompute_path_ghost();
                 }
-                if self.focused_field == group_field {
+                if self.focused_field == fields.ssh_host {
+                    self.recompute_ssh_host_ghost();
+                }
+                if self.focused_field == fields.group {
                     self.recompute_group_ghost();
                 }
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-                if self.focused_field == profile_field =>
+                if self.focused_field == fields.mode =>
+            {
+                self.toggle_remote_ssh(false);
+                DialogResult::Continue
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.focused_field == fields.profile =>
             {
                 if self.available_profiles.len() > 1 {
                     if key.code == KeyCode::Left {
@@ -1555,32 +1985,13 @@ impl NewSessionDialog {
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-                if self.focused_field == tool_field =>
+                if self.focused_field == fields.tool =>
             {
-                if key.code == KeyCode::Left {
-                    self.tool_index = if self.tool_index == 0 {
-                        self.available_tools.len() - 1
-                    } else {
-                        self.tool_index - 1
-                    };
-                } else {
-                    self.tool_index = (self.tool_index + 1) % self.available_tools.len();
-                }
-                if self.selected_tool_always_yolo() {
-                    self.yolo_mode = true;
-                } else {
-                    self.yolo_mode = self.yolo_mode_default;
-                }
-                if self.selected_tool_host_only() {
-                    self.sandbox_enabled = false;
-                    self.worktree_enabled = false;
-                    self.worktree_branch.reset();
-                }
-                self.reload_tool_config();
+                self.cycle_tool(key.code != KeyCode::Left);
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-                if self.focused_field == worktree_field =>
+                if self.focused_field == fields.worktree =>
             {
                 // Scratch and worktree are mutually exclusive. Without this
                 // guard the user could Ctrl+T (scratch on, worktree forced
@@ -1601,7 +2012,7 @@ impl NewSessionDialog {
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-                if self.focused_field == sandbox_field =>
+                if self.focused_field == fields.sandbox =>
             {
                 self.sandbox_enabled = !self.sandbox_enabled;
                 if self.sandbox_enabled {
@@ -1620,33 +2031,44 @@ impl NewSessionDialog {
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-                if self.focused_field == yolo_mode_field =>
+                if self.focused_field == fields.yolo =>
             {
                 self.yolo_mode = !self.yolo_mode;
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-                if self.focused_field == structured_field =>
+                if self.focused_field == fields.structured =>
             {
                 self.structured_enabled = !self.structured_enabled;
                 DialogResult::Continue
             }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.focused_field == fields.remote_tmux =>
+            {
+                self.remote_tmux = !self.remote_tmux;
+                DialogResult::Continue
+            }
             _ => {
-                if self.focused_field != profile_field
-                    && self.focused_field != tool_field
-                    && self.focused_field != worktree_field
-                    && self.focused_field != sandbox_field
-                    && self.focused_field != yolo_mode_field
-                    && self.focused_field != structured_field
+                if self.focused_field != fields.mode
+                    && self.focused_field != fields.profile
+                    && self.focused_field != fields.tool
+                    && self.focused_field != fields.worktree
+                    && self.focused_field != fields.sandbox
+                    && self.focused_field != fields.yolo
+                    && self.focused_field != fields.structured
+                    && self.focused_field != fields.remote_tmux
                 {
                     self.current_input_mut()
                         .handle_event(&crossterm::event::Event::Key(key));
                     self.error_message = None;
-                    if self.focused_field == self.path_field() {
+                    if self.focused_field == fields.path {
                         self.path_invalid_flash_until = None;
                         self.recompute_path_ghost();
                     }
-                    if self.focused_field == group_field {
+                    if self.focused_field == fields.ssh_host {
+                        self.recompute_ssh_host_ghost();
+                    }
+                    if self.focused_field == fields.group {
                         self.recompute_group_ghost();
                     }
                 }
@@ -2065,61 +2487,41 @@ impl NewSessionDialog {
     fn reload_tool_config(&mut self) {
         let profile = self.selected_profile().to_string();
         let config = resolve_config_or_warn(&profile);
-        let tool = self
-            .available_tools
-            .get(self.tool_index)
-            .or_else(|| self.available_tools.first())
-            .map(|s| s.as_str())
-            .unwrap_or("claude");
+        let tool = self.selected_tool_name().to_string();
         self.extra_args = Input::new(
             config
                 .session
                 .agent_extra_args
-                .get(tool)
+                .get(&tool)
                 .cloned()
                 .unwrap_or_default(),
         );
-        self.command_override = Input::new(config.session.resolve_tool_command(tool));
-        self.structured_capable = compute_structured_capable(tool, &config);
+        self.command_override = Input::new(config.session.resolve_tool_command(&tool));
+        self.structured_capable = !self.remote_ssh && compute_structured_capable(&tool, &config);
         if !self.structured_capable {
             self.structured_enabled = false;
         }
     }
 
     fn current_input_mut(&mut self) -> &mut Input {
-        let has_tool_selection = self.available_tools.len() > 1;
-        let has_yolo = !self.selected_tool_always_yolo();
-        let base = if self.has_profile_selection() { 1 } else { 0 };
-
-        let is_host_only = self.selected_tool_host_only();
-        // Field layout: [profile], title, path, [tool], [structured], [yolo], [worktree], [sandbox], group
-        let mut fi = base + 2 + if has_tool_selection { 1 } else { 0 };
-        if self.structured_capable {
-            fi += 1; // structured checkbox
-        }
-        if has_yolo {
-            fi += 1;
-        }
-        if !is_host_only {
-            fi += 1; // worktree checkbox
-        }
-        if self.docker_available && !is_host_only {
-            fi += 1; // sandbox checkbox
-        }
-        let group_field = fi;
-
-        let path_field = self.path_field();
-        let title_field = self.title_field();
+        let fields = self.form_fields();
         match self.focused_field {
-            n if n == title_field => &mut self.title,
-            n if n == path_field => &mut self.path,
-            n if n == group_field => &mut self.group,
+            n if n == fields.title => &mut self.title,
+            n if n == fields.path => &mut self.path,
+            n if n == fields.ssh_host => &mut self.ssh_host,
+            n if n == fields.remote_path => &mut self.remote_path,
+            n if n == fields.group => &mut self.group,
             _ => &mut self.title,
         }
     }
 
     pub fn handle_paste(&mut self, text: &str) {
         // Route to the active sub-mode input if one is open
+        let main_form_paste = self.env_editing_input.is_none()
+            && self.workspace_repo_editing_input.is_none()
+            && !self.tool_config_mode
+            && !(self.worktree_config_mode && self.worktree_config_focused_field == 0)
+            && !(self.sandbox_config_mode && self.sandbox_focused_field == 0);
         let target: &mut Input = if let Some(ref mut input) = self.env_editing_input {
             input
         } else if let Some(ref mut input) = self.workspace_repo_editing_input {
@@ -2138,6 +2540,16 @@ impl NewSessionDialog {
             self.current_input_mut()
         };
         super::paste_into_input(target, text);
+        if main_form_paste {
+            let fields = self.form_fields();
+            if self.focused_field == fields.path {
+                self.recompute_path_ghost();
+            } else if self.focused_field == fields.ssh_host {
+                self.recompute_ssh_host_ghost();
+            } else if self.focused_field == fields.group {
+                self.recompute_group_ghost();
+            }
+        }
     }
 
     /// Validate an explicit structured-view choice at submit time (adapter
@@ -2146,15 +2558,16 @@ impl NewSessionDialog {
     /// proceed. Runs before any worktree / scratch / container work so a
     /// refusal can't orphan resources (same ordering as the CLI).
     fn validate_structured(&mut self) -> bool {
-        if !(self.structured_enabled && self.structured_capable) {
+        if self.remote_ssh || !(self.structured_enabled && self.structured_capable) {
             return true;
         }
         #[cfg(feature = "serve")]
         {
             let profile = self.selected_profile().to_string();
             let config = self.resolve_config_for_path(&profile);
+            let tool = self.selected_tool_name().to_string();
             if let Err(msg) = crate::session::builder::structured::validate_structured_choice(
-                &self.available_tools[self.tool_index],
+                &tool,
                 self.command_override.value(),
                 &config,
             ) {
@@ -2163,6 +2576,38 @@ impl NewSessionDialog {
             }
         }
         true
+    }
+
+    fn build_remote_submit_result(&self, ssh_info: SshInfo) -> DialogResult<NewSessionData> {
+        let tool = self.selected_tool_name().to_string();
+        let yolo_mode = if tool == SSH_SHELL_TOOL {
+            false
+        } else {
+            self.yolo_mode || self.selected_tool_always_yolo()
+        };
+        DialogResult::Submit(NewSessionData {
+            profile: self.selected_profile().to_string(),
+            title: self.title.value().trim().to_string(),
+            path: normalize_remote_path(self.remote_path.value()),
+            group: self.group.value().trim().to_string(),
+            tool,
+            worktree_enabled: false,
+            worktree_branch: None,
+            create_new_branch: false,
+            base_branch: None,
+            extra_repo_paths: Vec::new(),
+            sandbox: false,
+            sandbox_image: String::new(),
+            yolo_mode,
+            extra_env: Vec::new(),
+            extra_args: self.extra_args.value().trim().to_string(),
+            command_override: self.command_override.value().trim().to_string(),
+            scratch: false,
+            fork_seed: None,
+            checkpoint_seed: None,
+            structured: false,
+            ssh: Some(ssh_info),
+        })
     }
 
     fn build_submit_result(&self) -> DialogResult<NewSessionData> {
@@ -2192,7 +2637,7 @@ impl NewSessionDialog {
                 self.path.value().trim().to_string()
             },
             group: self.group.value().trim().to_string(),
-            tool: self.available_tools[self.tool_index].clone(),
+            tool: self.selected_tool_name().to_string(),
             worktree_enabled: !self.scratch && self.worktree_enabled,
             worktree_branch,
             create_new_branch: self.create_new_branch,
@@ -2216,6 +2661,7 @@ impl NewSessionDialog {
             fork_seed: self.fork_seed.clone(),
             checkpoint_seed: None,
             structured: self.structured_enabled && self.structured_capable,
+            ssh: None,
         })
     }
 

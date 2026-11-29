@@ -1142,6 +1142,7 @@ pub(crate) fn agent_sidebar_badge(tool: &str) -> &'static str {
         "omp" => "◎",
         "droid" => "▣",
         "aoe-agent" => "♛",
+        "shell" => "$",
         _ => "◇",
     }
 }
@@ -1161,6 +1162,7 @@ fn agent_badge_style(tool: &str, muted: bool, theme: &Theme) -> Style {
         "kimi" | "hermes" => theme.sandbox,
         "qwen" => theme.accent,
         "pi" | "kiro" | "amp" | "vibe" => theme.hint,
+        "shell" => theme.terminal_active,
         _ => theme.dimmed,
     };
     Style::default().fg(color)
@@ -1356,6 +1358,27 @@ const LAST_ACTIVITY_RIGHT_MARGIN: usize = 1;
 
 const SELECTED_ROW_CONTRAST_RATIO: f32 = 3.0;
 
+/// Cell bounding rectangle covered by a Kitty graphics `AgentIconSlot`.
+fn slot_rect(slot: &crate::tui::agent_icons::AgentIconSlot) -> Rect {
+    let (width, height) = if slot.icon_id == crate::tui::agent_icons::ICON_GATO_HERO_ID {
+        (
+            crate::tui::agent_icons::KITTY_BRAND_HERO_COLS,
+            crate::tui::agent_icons::KITTY_BRAND_HERO_ROWS,
+        )
+    } else {
+        (crate::tui::agent_icons::KITTY_ICON_COLS as u16, 1)
+    };
+    Rect::new(slot.x, slot.y, width, height)
+}
+
+/// Returns `true` when `slot`'s Kitty graphics placement intersects `rect`.
+/// Used to keep non-occluded sidebar icons visible around floating popups
+/// (such as `lazygit_popup`) while preventing occluded PNGs from bleeding over
+/// the popup surface.
+fn slot_intersects_rect(slot: &crate::tui::agent_icons::AgentIconSlot, rect: Rect) -> bool {
+    rect.width > 0 && rect.height > 0 && slot_rect(slot).intersects(rect)
+}
+
 /// Returns `true` when any cell covered by `slot`'s Kitty graphics placement
 /// falls inside the rendered `ContextMenuDialog` rect. Used to keep
 /// non-occluded sidebar icons visible while a small right-click popup is open
@@ -1364,18 +1387,11 @@ fn slot_intersects_context_menu(
     slot: &crate::tui::agent_icons::AgentIconSlot,
     menu: &crate::tui::dialogs::ContextMenuDialog,
 ) -> bool {
-    let (cols, rows) = if slot.icon_id == crate::tui::agent_icons::ICON_GATO_HERO_ID {
-        (
-            crate::tui::agent_icons::KITTY_BRAND_HERO_COLS,
-            crate::tui::agent_icons::KITTY_BRAND_HERO_ROWS,
-        )
-    } else {
-        (crate::tui::agent_icons::KITTY_ICON_COLS as u16, 1)
-    };
-    for dy in 0..rows {
-        let y = slot.y.saturating_add(dy);
-        for dx in 0..cols {
-            let x = slot.x.saturating_add(dx);
+    let rect = slot_rect(slot);
+    for dy in 0..rect.height {
+        let y = rect.y.saturating_add(dy);
+        for dx in 0..rect.width {
+            let x = rect.x.saturating_add(dx);
             if !menu.click_is_outside(x, y) {
                 return true;
             }
@@ -1421,6 +1437,47 @@ fn activity_column_padding(
     }
 }
 
+/// Format a compact 1-line sidebar badge ` [ssh:<host>]` fitting within
+/// `max_badge_width` columns (capped so a long FQDN never eats the row).
+/// Returns `None` when not even a 1-cell truncated host fits.
+fn format_compact_ssh_badge(host: &str, max_badge_width: usize) -> Option<String> {
+    const OVERHEAD: usize = 7; // " [ssh:" (6) + "]" (1)
+    const MAX_HOST_COLS: usize = 16;
+    let trimmed = host.trim();
+    if trimmed.is_empty() || max_badge_width <= OVERHEAD {
+        return None;
+    }
+    let host_budget = (max_badge_width - OVERHEAD).min(MAX_HOST_COLS);
+    let shown = truncate_to_width(trimmed, host_budget);
+    if shown.is_empty() {
+        return None;
+    }
+    Some(format!(" [ssh:{shown}]"))
+}
+
+/// Compact remote folder display for the 2-line SSH card subtitle (e.g. `"~"` ->
+/// `"~"`, `"~/app"` -> `"~/app"`, `"/srv/work/backend"` -> `"backend"`).
+/// Omits the folder when it duplicates `title`.
+fn compact_remote_folder<'a>(remote_path: &'a str, title: &str) -> &'a str {
+    let trimmed = remote_path.trim().trim_end_matches('/');
+    let label = if trimmed.is_empty() || trimmed == "~" {
+        "~"
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if !rest.contains('/') {
+            trimmed
+        } else {
+            rest.rsplit('/').next().unwrap_or(trimmed)
+        }
+    } else {
+        trimmed.rsplit('/').next().unwrap_or(trimmed)
+    };
+    if label == title {
+        ""
+    } else {
+        label
+    }
+}
+
 impl HomeView {
     pub fn render(
         &mut self,
@@ -1444,6 +1501,7 @@ impl HomeView {
         self.collapse_button_area = Rect::default();
         self.expand_strip_area = Rect::default();
         self.agent_icon_slots.clear();
+        self.last_render_area = area;
 
         // Settings view takes over the whole screen
         if let Some(ref mut settings) = self.settings_view {
@@ -1735,8 +1793,6 @@ impl HomeView {
             update_confirm_dialog,
             session_memory_dialog,
             memory_target_dialog,
-            dialogue_target_dialog,
-            dialogue_goal_dialog,
         );
         // The fleet view renders the last published snapshot; it never
         // rebuilds an index or touches git from here.
@@ -1745,11 +1801,13 @@ impl HomeView {
             let snapshot = std::sync::Arc::clone(&self.fleet_snapshot);
             dialog.render(frame, area, theme, &snapshot);
         }
-        if let (Some(dialog), Some(dialogue)) =
-            (&mut self.agent_dialogue_dialog, &self.agent_dialogue)
-        {
+        if let Some(dialog) = &mut self.agent_chat_dialog {
             modal_open = true;
-            dialog.render(frame, area, theme, dialogue);
+            dialog.render(frame, area, theme);
+        }
+        if let Some(dialog) = &mut self.ask_agent_dialog {
+            modal_open = true;
+            dialog.render(frame, area, theme);
         }
         // context_menu renders last so its small popup sits on top of any
         // underlying dialog (e.g. an info dialog opened by a gated
@@ -1758,11 +1816,25 @@ impl HomeView {
         if let Some(menu) = &mut self.context_menu {
             menu.render(frame, area, theme);
         }
+        // lazygit_popup floats centered over the viewport without setting
+        // `modal_open = true`, so non-occluded sidebar Kitty icons (sitting to
+        // the left of `popup.outer_area()`) remain visible while occluded ones
+        // are stripped cleanly.
+        if let Some(popup) = &mut self.lazygit_popup {
+            popup.render(frame, area, theme);
+        }
         if modal_open {
             self.agent_icon_slots.clear();
-        } else if let Some(menu) = &self.context_menu {
-            self.agent_icon_slots
-                .retain(|slot| !slot_intersects_context_menu(slot, menu));
+        } else {
+            if let Some(menu) = &self.context_menu {
+                self.agent_icon_slots
+                    .retain(|slot| !slot_intersects_context_menu(slot, menu));
+            }
+            if let Some(popup) = &self.lazygit_popup {
+                let popup_rect = popup.outer_area();
+                self.agent_icon_slots
+                    .retain(|slot| !slot_intersects_rect(slot, popup_rect));
+            }
         }
     }
 
@@ -2502,9 +2574,8 @@ impl HomeView {
             || self.skills_manager_dialog.is_some()
             || self.command_palette.is_some()
             || self.send_message_dialog.is_some()
-            || self.agent_dialogue_dialog.is_some()
-            || self.dialogue_target_dialog.is_some()
-            || self.dialogue_goal_dialog.is_some()
+            || self.agent_chat_dialog.is_some()
+            || self.ask_agent_dialog.is_some()
             || self.update_confirm_dialog.is_some()
             || serve_open
     }
@@ -2976,29 +3047,46 @@ impl HomeView {
                 // existing container/host badge in Structured view; the
                 // Terminal view keeps its existing badging because
                 // the host terminal still works against the worktree.
-                let badge_text: Option<&'static str> =
+                let used_width: usize = line_spans.iter().map(|s| s.width()).sum();
+
+                let mut is_ssh_badge = false;
+                let badge_text: Option<Cow<'static, str>> =
                     if inst.is_structured() && self.view_mode != ViewMode::Terminal {
                         // Renamed from `[web]` now that the TUI renders
                         // structured-view sessions natively; `[structured]`
                         // better describes the view the badge marks.
-                        Some(" [structured]")
+                        Some(Cow::Borrowed(" [structured]"))
                     } else if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
-                        Some(match self.get_terminal_mode(id) {
+                        Some(Cow::Borrowed(match self.get_terminal_mode(id) {
                             TerminalMode::Container => " [container]",
                             TerminalMode::Host => " [host]",
-                        })
+                        }))
                     } else if inst.is_structured() {
                         // Terminal view, non-sandboxed: the container/host
                         // badge doesn't apply, so keep marking structured
                         // rows; without it Enter opening the structured
                         // view (not a tmux attach) comes as a surprise.
-                        Some(" [structured]")
+                        Some(Cow::Borrowed(" [structured]"))
+                    } else if let Some(host) = inst.ssh_host() {
+                        is_ssh_badge = true;
+                        let list_w = list_width as usize;
+                        // Prefer fitting both the activity column and `[ssh:<host>]`;
+                        // on narrower widths fall back to fitting just `[ssh:<host>]`.
+                        let with_col_budget = list_w.saturating_sub(
+                            used_width + LAST_ACTIVITY_SLOT + LAST_ACTIVITY_RIGHT_MARGIN,
+                        );
+                        let without_col_budget =
+                            list_w.saturating_sub(used_width + LAST_ACTIVITY_RIGHT_MARGIN);
+                        format_compact_ssh_badge(host, with_col_budget)
+                            .or_else(|| format_compact_ssh_badge(host, without_col_budget))
+                            .map(Cow::Owned)
                     } else {
                         None
                     };
-                let badge_width = badge_text.map_or(0, |s| s.len());
+                let badge_width = badge_text
+                    .as_deref()
+                    .map_or(0, unicode_width::UnicodeWidthStr::width);
 
-                let used_width: usize = line_spans.iter().map(|s| s.width()).sum();
                 let column_pad = activity_column_padding(used_width, list_width, badge_width);
                 let column_fits = column_pad.is_some();
                 if let Some(pad_len) = column_pad {
@@ -3042,7 +3130,19 @@ impl HomeView {
                 }
 
                 if let Some(badge) = badge_text {
-                    let badge_style = Style::default().fg(theme.sandbox);
+                    if is_ssh_badge && !column_fits {
+                        let right_pad = (list_width as usize)
+                            .saturating_sub(used_width + badge_width + LAST_ACTIVITY_RIGHT_MARGIN);
+                        if right_pad > 0 {
+                            line_spans.push(Span::raw(spaces_cow(right_pad)));
+                        }
+                    }
+                    let badge_color = if is_ssh_badge {
+                        theme.accent
+                    } else {
+                        theme.sandbox
+                    };
+                    let badge_style = Style::default().fg(badge_color);
                     line_spans.push(Span::styled(
                         badge,
                         if is_selected {
@@ -3052,7 +3152,7 @@ impl HomeView {
                         },
                     ));
                 }
-                if column_fits {
+                if column_fits || (is_ssh_badge && badge_width > 0) {
                     line_spans.push(Span::raw(spaces_cow(LAST_ACTIVITY_RIGHT_MARGIN)));
                 }
             }
@@ -3351,6 +3451,90 @@ impl HomeView {
             row2.push(Span::raw(spaces_cow(sub_prefix_w)));
         }
 
+        let snooze_remaining = if in_attention {
+            inst.snooze_remaining()
+        } else {
+            None
+        };
+        let age = if let Some(remaining) = snooze_remaining {
+            format_snooze_remaining(remaining)
+        } else {
+            let age_ts = if inst.status == Status::Idle {
+                inst.idle_entered_at.or(inst.last_accessed_at)
+            } else {
+                inst.last_accessed_at
+            };
+            format_relative_age_at(age_ts, now_utc)
+        };
+
+        let age_style = if is_selected {
+            Style::default().fg(theme.secondary_text())
+        } else {
+            Style::default().fg(theme.dimmed)
+        };
+        let right_margin = 1usize;
+
+        if let Some(host) = inst.ssh_host() {
+            // Remote SSH card Row 2: `ssh:<host>` (accent) · remote folder · age.
+            let ssh_style = if is_selected {
+                selected_row_style(Style::default().fg(theme.accent), theme)
+            } else {
+                Style::default().fg(theme.accent)
+            };
+            let folder_style = if is_selected {
+                Style::default().fg(theme.secondary_text())
+            } else {
+                Style::default().fg(theme.dimmed)
+            };
+
+            let age_reserve = if age.is_empty() { 0 } else { 3 + age.len() };
+            let avail_for_meta = list_w.saturating_sub(sub_prefix_w + age_reserve + right_margin);
+            let raw_ssh = format!("ssh:{host}");
+            let remote_folder = compact_remote_folder(&inst.project_path, &inst.title);
+            let mut used_row2 = sub_prefix_w;
+
+            if avail_for_meta > 0 {
+                let ssh_display = truncate_to_width(&raw_ssh, avail_for_meta);
+                let ssh_w = unicode_width::UnicodeWidthStr::width(ssh_display.as_str());
+                if !ssh_display.is_empty() {
+                    row2.push(Span::styled(ssh_display, ssh_style));
+                    used_row2 += ssh_w;
+                }
+                if !remote_folder.is_empty() {
+                    let rem_for_folder =
+                        list_w.saturating_sub(used_row2 + 3 + age_reserve + right_margin);
+                    if rem_for_folder >= 1 {
+                        let folder_display = truncate_to_width(remote_folder, rem_for_folder);
+                        let folder_w =
+                            unicode_width::UnicodeWidthStr::width(folder_display.as_str());
+                        if !folder_display.is_empty() {
+                            row2.push(Span::styled(
+                                " · ",
+                                Style::default().fg(theme.chrome_border()),
+                            ));
+                            row2.push(Span::styled(folder_display, folder_style));
+                            used_row2 += 3 + folder_w;
+                        }
+                    }
+                }
+            }
+
+            if !age.is_empty() {
+                let sep_w = if used_row2 > sub_prefix_w { 3 } else { 0 };
+                if used_row2 + sep_w + age.len() + right_margin <= list_w {
+                    if sep_w > 0 {
+                        row2.push(Span::styled(
+                            " · ",
+                            Style::default().fg(theme.chrome_border()),
+                        ));
+                    }
+                    row2.push(Span::styled(age, age_style));
+                }
+            }
+
+            return (Line::from(row1), Some(Line::from(row2)));
+        }
+
         let branch_label: Cow<'_, str> =
             compute_row_tag(inst, self.row_tag_mode, self.active_profile.is_none())
                 .and_then(|t| {
@@ -3384,22 +3568,6 @@ impl HomeView {
                     }
                 });
 
-        let snooze_remaining = if in_attention {
-            inst.snooze_remaining()
-        } else {
-            None
-        };
-        let age = if let Some(remaining) = snooze_remaining {
-            format_snooze_remaining(remaining)
-        } else {
-            let age_ts = if inst.status == Status::Idle {
-                inst.idle_entered_at.or(inst.last_accessed_at)
-            } else {
-                inst.last_accessed_at
-            };
-            format_relative_age_at(age_ts, now_utc)
-        };
-
         let badge_text: Option<&'static str> =
             if inst.is_structured() && self.view_mode != ViewMode::Terminal {
                 Some(" [structured]")
@@ -3416,7 +3584,6 @@ impl HomeView {
 
         let age_w = if age.is_empty() { 0 } else { 3 + age.len() }; // " · " + age
         let badge_w = badge_text.map_or(0, str::len);
-        let right_margin = 1usize;
 
         // Prioritize branch + age; include mode badge when it fits cleanly.
         let show_badge =
@@ -3440,11 +3607,6 @@ impl HomeView {
             } else {
                 Style::default().fg(theme.text)
             }
-        } else {
-            Style::default().fg(theme.dimmed)
-        };
-        let age_style = if is_selected {
-            Style::default().fg(theme.secondary_text())
         } else {
             Style::default().fg(theme.dimmed)
         };
@@ -4473,7 +4635,16 @@ impl HomeView {
                     }
                 };
                 right_spans.push(Span::raw(" "));
-                if let Some(br) = branch.filter(|b| !b.is_empty()) {
+                if let Some(host) = inst.ssh_host() {
+                    right_spans.push(Span::styled(
+                        format!("ssh:{host}"),
+                        Style::default().fg(theme.accent),
+                    ));
+                    right_spans.push(Span::styled(
+                        " · ",
+                        Style::default().fg(theme.chrome_border()),
+                    ));
+                } else if let Some(br) = branch.filter(|b| !b.is_empty()) {
                     right_spans.push(Span::styled(br, Style::default().fg(theme.branch)));
                     right_spans.push(Span::styled(
                         " · ",
@@ -4966,6 +5137,11 @@ impl HomeView {
         else {
             return;
         };
+        // Remote SSH sessions point at a remote filesystem path; never stat
+        // local files against a remote `project_path` on the 60fps render loop.
+        if inst.is_ssh() {
+            return;
+        }
         let session_id = inst.id.as_str();
         let project_path = inst.project_path.as_str();
 
@@ -7187,6 +7363,7 @@ mod tests {
             ("codex", "⬡"),
             ("gemini", "✦"),
             ("opencode", "◈"),
+            ("shell", "$"),
             ("custom-long-agent", "◇"),
         ];
         for (tool, expected) in cases {
@@ -7199,6 +7376,32 @@ mod tests {
             );
         }
         assert_eq!(agent_sidebar_badge("   "), "");
+    }
+
+    #[test]
+    fn compact_ssh_badge_truncates_cleanly_on_narrow_widths() {
+        assert_eq!(
+            format_compact_ssh_badge("gpu-box", 30).as_deref(),
+            Some(" [ssh:gpu-box]")
+        );
+        // Tight budget truncates host cleanly without overflowing `max_badge_width`.
+        let narrow = format_compact_ssh_badge("very-long-hostname.example.com", 14).unwrap();
+        assert!(narrow.starts_with(" [ssh:") && narrow.ends_with(']'));
+        assert!(unicode_width::UnicodeWidthStr::width(narrow.as_str()) <= 14);
+        // Too narrow for even 1 host cell omits badge instead of mangling.
+        assert_eq!(format_compact_ssh_badge("gpu-box", 7), None);
+        assert_eq!(format_compact_ssh_badge("   ", 30), None);
+    }
+
+    #[test]
+    fn compact_remote_folder_preserves_tilde_and_dedupes_title() {
+        assert_eq!(compact_remote_folder("~", "dev"), "~");
+        assert_eq!(compact_remote_folder("~/app", "dev"), "~/app");
+        assert_eq!(
+            compact_remote_folder("/srv/work/backend/", "dev"),
+            "backend"
+        );
+        assert_eq!(compact_remote_folder("/srv/work/backend", "backend"), "");
     }
 
     #[test]
@@ -7430,5 +7633,79 @@ mod tests {
             }
         }
         assert_eq!(fancy_unread_indicator(&now, &theme).0, ICON_UNREAD);
+    }
+
+    #[test]
+    fn slot_intersects_rect_preserves_sidebar_icons_outside_lazygit_popup_and_drops_overlapping() {
+        use crate::tui::agent_icons::{AgentIconSlot, ICON_GATO_HERO_ID, ICON_GATO_ID};
+
+        // Centered 90% x 88% lazygit popup on a 120x40 screen starts at x = 6.
+        let popup_outer = Rect::new(6, 2, 108, 35);
+
+        let sidebar_left = AgentIconSlot {
+            x: 1,
+            y: 3,
+            icon_id: ICON_GATO_ID,
+            highlight: 0,
+        };
+        let sidebar_indented = AgentIconSlot {
+            x: 2,
+            y: 5,
+            icon_id: ICON_GATO_ID,
+            highlight: 2,
+        };
+        let touching_border = AgentIconSlot {
+            x: 5,
+            y: 5,
+            icon_id: ICON_GATO_ID,
+            highlight: 0,
+        };
+        let inside_popup = AgentIconSlot {
+            x: 10,
+            y: 10,
+            icon_id: ICON_GATO_ID,
+            highlight: 0,
+        };
+        let overlapping_hero = AgentIconSlot {
+            x: 40,
+            y: 8,
+            icon_id: ICON_GATO_HERO_ID,
+            highlight: 0,
+        };
+        let above_popup_hero = AgentIconSlot {
+            x: 40,
+            y: 0,
+            icon_id: ICON_GATO_HERO_ID,
+            highlight: 0,
+        };
+
+        assert!(
+            !slot_intersects_rect(&sidebar_left, popup_outer),
+            "sidebar icon at x=1..3 must stay visible outside lazygit popup"
+        );
+        assert!(
+            !slot_intersects_rect(&sidebar_indented, popup_outer),
+            "sidebar icon at x=2..4 must stay visible outside lazygit popup"
+        );
+        assert!(
+            slot_intersects_rect(&touching_border, popup_outer),
+            "2-col slot at x=5..7 touches popup left border at x=6 and must be dropped"
+        );
+        assert!(
+            slot_intersects_rect(&inside_popup, popup_outer),
+            "slot inside popup must be dropped"
+        );
+        assert!(
+            slot_intersects_rect(&overlapping_hero, popup_outer),
+            "44x10 hero banner inside popup must be dropped"
+        );
+        assert!(
+            slot_intersects_rect(&above_popup_hero, popup_outer),
+            "44x10 hero banner starting at y=0 spans y=0..10 and overlaps popup at y=2"
+        );
+        assert!(
+            !slot_intersects_rect(&inside_popup, Rect::default()),
+            "empty popup rect must never drop slots"
+        );
     }
 }

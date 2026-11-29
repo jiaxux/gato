@@ -39,6 +39,7 @@ pub enum ActionId {
     SearchStart,
     SearchNext,
     NewSession,
+    NewRemoteSession,
     NewFromSelection,
     NewFromProject,
     AttachTerminal,
@@ -47,9 +48,11 @@ pub enum ActionId {
     SessionMemory,
     /// Open the read-only fleet operations view.
     FleetOps,
-    /// Start or reopen a supervised dialogue. The primary keyboard path is
-    /// `y`, then `c`, so this palette action intentionally has no global key.
-    AgentDialogue,
+    /// Open the unified agent chat modal (`Ctrl+Y` in both modes).
+    AgentChat,
+    /// Open the quick "Chat with another agent..." modal (palette + context menu;
+    /// no default chord).
+    AskAgent,
     RespondToPermission,
     Stop,
     Delete,
@@ -57,6 +60,8 @@ pub enum ActionId {
     SetWorktreeName,
     AddProject,
     Diff,
+    /// Open the floating interactive lazygit popup for the selected session's repo.
+    Lazygit,
     /// Open the inline image/PDF/video previewer for the selected session.
     MediaPreview,
     Serve,
@@ -274,6 +279,7 @@ pub fn action_id_from_name(name: &str) -> Option<ActionId> {
         "search" | "search_start" => Some(ActionId::SearchStart),
         "search_next" => Some(ActionId::SearchNext),
         "new_session" => Some(ActionId::NewSession),
+        "new_remote_session" | "new_ssh_session" | "remote_ssh" => Some(ActionId::NewRemoteSession),
         "new_from_selection" => Some(ActionId::NewFromSelection),
         "new_from_project" => Some(ActionId::NewFromProject),
         "attach_terminal" => Some(ActionId::AttachTerminal),
@@ -281,7 +287,8 @@ pub fn action_id_from_name(name: &str) -> Option<ActionId> {
         "send_message" => Some(ActionId::SendMessage),
         "session_memory" => Some(ActionId::SessionMemory),
         "fleet_ops" => Some(ActionId::FleetOps),
-        "agent_dialogue" => Some(ActionId::AgentDialogue),
+        "agent_chat" | "chat" => Some(ActionId::AgentChat),
+        "ask_agent" | "chat_with_agent" => Some(ActionId::AskAgent),
         "respond_to_permission" => Some(ActionId::RespondToPermission),
         "stop" => Some(ActionId::Stop),
         "delete" => Some(ActionId::Delete),
@@ -289,6 +296,7 @@ pub fn action_id_from_name(name: &str) -> Option<ActionId> {
         "set_worktree_name" => Some(ActionId::SetWorktreeName),
         "add_project" => Some(ActionId::AddProject),
         "diff" => Some(ActionId::Diff),
+        "lazygit" => Some(ActionId::Lazygit),
         "media_preview" => Some(ActionId::MediaPreview),
         "serve" => Some(ActionId::Serve),
         "settings" => Some(ActionId::Settings),
@@ -663,6 +671,19 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     Binding {
+        id: ActionId::NewRemoteSession,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "New remote SSH session",
+            keywords: &["ssh", "remote", "host", "server", "connect"],
+            group: PaletteGroup::Actions,
+            serve_only: false,
+        }),
+    },
+    Binding {
         id: ActionId::NewFromSelection,
         non_strict: &[k('N')],
         strict: &[ctrl('n')],
@@ -789,14 +810,40 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     Binding {
-        id: ActionId::AgentDialogue,
+        id: ActionId::AgentChat,
+        // Ctrl+Y in both modes: pairs directly with `y`/`Y` (session context /
+        // memory) and leaves bare letters untouched for strict typing-guard.
+        non_strict: &[ctrl('y')],
+        strict: &[ctrl('y')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Actions,
+            desc: "Open agent chat",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Open agent chat",
+            keywords: &["chat", "agents", "peer", "message", "broadcast", "inbox"],
+            group: PaletteGroup::Actions,
+            serve_only: false,
+        }),
+    },
+    Binding {
+        id: ActionId::AskAgent,
         non_strict: &[],
         strict: &[],
         context: Context::Always,
         help: None,
         palette: Some(PaletteMeta {
-            title: "Start or view agent dialogue",
-            keywords: &["agents", "peer", "conversation", "relay", "collaborate"],
+            title: "Chat with another agent...",
+            keywords: &[
+                "chat",
+                "ask",
+                "agent",
+                "peer",
+                "learn",
+                "talk",
+                "collaborate",
+            ],
             group: PaletteGroup::Actions,
             serve_only: false,
         }),
@@ -911,6 +958,24 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Open diff view",
             keywords: &["git", "changes"],
+            group: PaletteGroup::Views,
+            serve_only: false,
+        }),
+    },
+    Binding {
+        id: ActionId::Lazygit,
+        non_strict: &[ctrl('g')],
+        strict: &[],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Views,
+            desc: "Lazygit popup (interactive git)",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Open lazygit",
+            keywords: &[
+                "git", "lazygit", "commit", "stage", "branch", "rebase", "diff",
+            ],
             group: PaletteGroup::Views,
             serve_only: false,
         }),
@@ -1255,6 +1320,7 @@ pub static BINDINGS: &[Binding] = &[
 pub fn palette_id(id: ActionId) -> &'static str {
     match id {
         ActionId::NewSession => "new-session",
+        ActionId::NewRemoteSession => "new-remote-session",
         ActionId::NewFromSelection => "new-from-selection",
         ActionId::NewFromProject => "new-from-project",
         ActionId::AttachTerminal => "attach-terminal",
@@ -1262,7 +1328,8 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::SendMessage => "send-message",
         ActionId::SessionMemory => "session-memory",
         ActionId::FleetOps => "fleet-ops",
-        ActionId::AgentDialogue => "agent-dialogue",
+        ActionId::AgentChat => "agent-chat",
+        ActionId::AskAgent => "ask-agent",
         ActionId::RespondToPermission => "respond-to-permission",
         ActionId::Stop => "stop",
         ActionId::Delete => "delete",
@@ -1270,6 +1337,7 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::SetWorktreeName => "set-worktree-name",
         ActionId::AddProject => "add-project",
         ActionId::Diff => "diff",
+        ActionId::Lazygit => "lazygit",
         ActionId::MediaPreview => "media_preview",
         ActionId::Serve => "serve",
         ActionId::Settings => "settings",
@@ -1687,15 +1755,107 @@ mod tests {
     }
 
     #[test]
-    fn agent_dialogue_uses_the_context_viewer_chord_and_palette_entry() {
+    fn agent_chat_uses_ctrl_y_in_both_modes_without_conflicts() {
+        let c = ctx();
+        let chord = ctrl_key('y');
+        for strict in [false, true] {
+            assert_eq!(
+                resolve(&chord, strict, &c),
+                Some(ActionId::AgentChat),
+                "strict={strict}"
+            );
+            assert_eq!(label(ActionId::AgentChat, strict), "Ctrl+Y");
+        }
+        // Bare `y` / `Y` stay SessionMemory.
+        assert_eq!(resolve(&key('y'), false, &c), Some(ActionId::SessionMemory));
+        assert_eq!(resolve(&key('Y'), true, &c), Some(ActionId::SessionMemory));
+        assert_eq!(palette_id(ActionId::AgentChat), "agent-chat");
+        assert_eq!(action_id_from_name("agent_chat"), Some(ActionId::AgentChat));
+
         let binding = BINDINGS
             .iter()
-            .find(|binding| binding.id == ActionId::AgentDialogue)
+            .find(|b| b.id == ActionId::AgentChat)
+            .unwrap();
+        assert_eq!(binding.palette.as_ref().unwrap().title, "Open agent chat");
+
+        // Verify no other binding claims Ctrl+Y in either mode.
+        let ctrl_y = ctrl('y');
+        let claimants: Vec<ActionId> = BINDINGS
+            .iter()
+            .filter(|b| b.non_strict.contains(&ctrl_y) || b.strict.contains(&ctrl_y))
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(claimants, vec![ActionId::AgentChat]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn lazygit_uses_ctrl_g_and_supports_lua_override() {
+        let c = ctx();
+        assert_eq!(
+            resolve(&ctrl_key('g'), false, &c),
+            Some(ActionId::Lazygit),
+            "Ctrl+G must resolve to ActionId::Lazygit in sidebar mode"
+        );
+        assert_eq!(label(ActionId::Lazygit, false), "Ctrl+G");
+        assert_eq!(palette_id(ActionId::Lazygit), "lazygit");
+        assert_eq!(action_id_from_name("lazygit"), Some(ActionId::Lazygit));
+
+        // Strict mode still keeps Ctrl+G on GroupBy.
+        assert_eq!(resolve(&ctrl_key('g'), true, &c), Some(ActionId::GroupBy));
+
+        // Custom init.lua override (`keys = { lazygit = "Ctrl+L" }`) works.
+        let mut overrides = BTreeMap::new();
+        overrides.insert("lazygit".to_string(), "Ctrl+L".to_string());
+        set_keybinding_overrides(&overrides);
+        assert_eq!(resolve(&ctrl_key('l'), false, &c), Some(ActionId::Lazygit));
+        assert_eq!(label(ActionId::Lazygit, false), "Ctrl+L");
+        set_keybinding_overrides(&BTreeMap::new());
+    }
+
+    #[test]
+    fn ask_agent_is_palette_only_with_expected_title_and_id() {
+        let binding = BINDINGS
+            .iter()
+            .find(|b| b.id == ActionId::AskAgent)
             .unwrap();
         assert!(binding.non_strict.is_empty());
         assert!(binding.strict.is_empty());
-        assert_eq!(palette_id(ActionId::AgentDialogue), "agent-dialogue");
-        assert_eq!(label(ActionId::AgentDialogue, false), "");
+        assert_eq!(
+            binding.palette.as_ref().unwrap().title,
+            "Chat with another agent..."
+        );
+        assert_eq!(palette_id(ActionId::AskAgent), "ask-agent");
+        assert_eq!(action_id_from_name("ask_agent"), Some(ActionId::AskAgent));
+        assert_eq!(
+            action_id_from_name("chat-with-agent"),
+            Some(ActionId::AskAgent)
+        );
+    }
+
+    #[test]
+    fn new_remote_session_is_palette_only_with_expected_meta() {
+        let binding = BINDINGS
+            .iter()
+            .find(|b| b.id == ActionId::NewRemoteSession)
+            .unwrap();
+        assert!(binding.non_strict.is_empty());
+        assert!(binding.strict.is_empty());
+        let meta = binding.palette.as_ref().unwrap();
+        assert_eq!(meta.title, "New remote SSH session");
+        assert_eq!(
+            meta.keywords,
+            &["ssh", "remote", "host", "server", "connect"]
+        );
+        assert_eq!(palette_id(ActionId::NewRemoteSession), "new-remote-session");
+        assert_eq!(
+            action_id_from_name("new-remote-session"),
+            Some(ActionId::NewRemoteSession)
+        );
+        assert_eq!(
+            action_id_from_name("new_remote_session"),
+            Some(ActionId::NewRemoteSession)
+        );
     }
 
     #[test]

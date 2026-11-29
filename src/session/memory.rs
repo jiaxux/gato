@@ -14,7 +14,6 @@ use super::Instance;
 
 const MAX_TRANSCRIPT_READ_BYTES: u64 = 256 * 1024;
 const MAX_MEMORY_BYTES: usize = 24 * 1024;
-const MAX_ASSISTANT_TURN_BYTES: usize = 8 * 1024;
 const PANE_HISTORY_LINES: usize = 800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,13 +33,6 @@ impl MemorySource {
             Self::PaneHistory => "recent pane history",
         }
     }
-
-    /// Whether this source has a reliable assistant-turn boundary. Generic
-    /// pane history is useful to read and share, but cannot safely drive an
-    /// autonomous relay because prompts, tools, and replies are interleaved.
-    pub fn supports_dialogue(self) -> bool {
-        !matches!(self, Self::PaneHistory)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,71 +45,6 @@ pub struct SessionMemory {
     /// True when the source is intentionally bounded or may not contain the
     /// full conversation. All current providers are bounded by design.
     pub partial: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LatestAssistantTurn {
-    pub source: MemorySource,
-    pub content: Option<String>,
-    /// Identity of the native assistant record or final ACP chunk. AoE uses
-    /// this instead of reply text so two legitimate identical replies still
-    /// count as distinct turns.
-    pub marker: Option<u64>,
-}
-
-/// Cheap metadata-only capability check used by setup dialogs. It performs no
-/// filesystem access and does not promise that a transcript already exists.
-pub fn supports_automatic_dialogue(instance: &Instance) -> bool {
-    #[cfg(feature = "serve")]
-    if instance.is_structured() {
-        return true;
-    }
-    !instance.is_sandboxed() && matches!(instance.tool.as_str(), "claude" | "codex")
-}
-
-/// Read the most recent bounded assistant turn from a source with reliable
-/// role boundaries. This is called only by the lazy background memory worker.
-pub fn latest_assistant_turn(instance: &Instance) -> Result<LatestAssistantTurn> {
-    #[cfg(feature = "serve")]
-    if instance.is_structured() {
-        let events = load_structured_event_rows(&instance.id)?;
-        let snapshot = latest_structured_assistant_snapshot(&events);
-        return Ok(LatestAssistantTurn {
-            source: MemorySource::StructuredEvents,
-            content: snapshot.as_ref().map(|(content, _)| content.clone()),
-            marker: snapshot.map(|(_, marker)| marker),
-        });
-    }
-
-    if instance.is_sandboxed() {
-        anyhow::bail!(
-            "'{}' only exposes pane history; automatic dialogue needs a native transcript",
-            instance.title
-        );
-    }
-
-    let (source, tail, extract) = match instance.tool.as_str() {
-        "claude" => (
-            MemorySource::ClaudeTranscript,
-            load_claude_transcript_tail(instance)?,
-            extract_claude_message as fn(&serde_json::Value) -> Option<(Role, String)>,
-        ),
-        "codex" => (
-            MemorySource::CodexTranscript,
-            load_codex_transcript_tail(instance)?,
-            extract_codex_message as fn(&serde_json::Value) -> Option<(Role, String)>,
-        ),
-        _ => anyhow::bail!(
-            "'{}' has no supported native transcript for automatic dialogue",
-            instance.title
-        ),
-    };
-    let snapshot = tail.and_then(|tail| latest_jsonl_assistant_snapshot(&tail, extract));
-    Ok(LatestAssistantTurn {
-        source,
-        content: snapshot.as_ref().map(|(content, _)| content.clone()),
-        marker: snapshot.map(|(_, marker)| marker),
-    })
 }
 
 /// Load a bounded read-only snapshot for `instance`.
@@ -328,44 +255,6 @@ fn render_jsonl_memory(
     Some(cap_tail(out.trim(), MAX_MEMORY_BYTES))
 }
 
-#[cfg(test)]
-fn latest_jsonl_assistant_turn(
-    jsonl: &str,
-    extract: fn(&serde_json::Value) -> Option<(Role, String)>,
-) -> Option<String> {
-    latest_jsonl_assistant_snapshot(jsonl, extract).map(|(content, _)| content)
-}
-
-fn latest_jsonl_assistant_snapshot(
-    jsonl: &str,
-    extract: fn(&serde_json::Value) -> Option<(Role, String)>,
-) -> Option<(String, u64)> {
-    use std::hash::{Hash, Hasher};
-
-    let mut latest = None;
-    for line in jsonl.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let Some((role, text)) = extract(&value) else {
-            continue;
-        };
-        let text = text.trim();
-        if text.is_empty() || is_command_wrapper(text) {
-            continue;
-        }
-        match role {
-            Role::User => latest = None,
-            Role::Assistant => {
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                line.hash(&mut hasher);
-                latest = Some((cap_tail(text, MAX_ASSISTANT_TURN_BYTES), hasher.finish()));
-            }
-        }
-    }
-    latest
-}
-
 fn extract_claude_message(value: &serde_json::Value) -> Option<(Role, String)> {
     let role = match value.get("type")?.as_str()? {
         "user" => Role::User,
@@ -523,40 +412,6 @@ fn load_structured_event_rows(session_id: &str) -> Result<Vec<(u64, crate::acp::
     Ok(events)
 }
 
-#[cfg(all(feature = "serve", test))]
-fn latest_structured_assistant_turn(events: &[(u64, crate::acp::state::Event)]) -> Option<String> {
-    latest_structured_assistant_snapshot(events).map(|(content, _)| content)
-}
-
-#[cfg(feature = "serve")]
-fn latest_structured_assistant_snapshot(
-    events: &[(u64, crate::acp::state::Event)],
-) -> Option<(String, u64)> {
-    use crate::acp::state::Event;
-
-    let mut reply = String::new();
-    let mut saw_prompt = false;
-    let mut marker = None;
-    for (seq, event) in events {
-        match event {
-            Event::UserPromptSent { .. } => {
-                saw_prompt = true;
-                reply.clear();
-                marker = None;
-            }
-            Event::AgentMessageChunk { text } if saw_prompt => {
-                reply.push_str(text);
-                marker = Some(*seq);
-            }
-            _ => {}
-        }
-    }
-    let reply = reply.trim();
-    marker
-        .filter(|_| !reply.is_empty())
-        .map(|marker| (cap_tail(reply, MAX_ASSISTANT_TURN_BYTES), marker))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,85 +431,6 @@ mod tests {
         );
         let rendered = render_jsonl_memory(codex, extract_codex_message).unwrap();
         assert_eq!(rendered, "[User]\nCheck tests\n\n[Assistant]\nAll pass");
-    }
-
-    #[test]
-    fn latest_assistant_turn_uses_the_reply_after_the_latest_user_message() {
-        let transcript = concat!(
-            "{\"type\":\"user\",\"message\":{\"content\":\"first\"}}\n",
-            "{\"type\":\"assistant\",\"message\":{\"content\":\"old reply\"}}\n",
-            "{\"type\":\"user\",\"message\":{\"content\":\"second\"}}\n",
-            "{\"type\":\"assistant\",\"message\":{\"content\":\"new reply\"}}\n"
-        );
-        assert_eq!(
-            latest_jsonl_assistant_turn(transcript, extract_claude_message).as_deref(),
-            Some("new reply")
-        );
-
-        let waiting = concat!(
-            "{\"type\":\"assistant\",\"message\":{\"content\":\"old reply\"}}\n",
-            "{\"type\":\"user\",\"message\":{\"content\":\"still running\"}}\n"
-        );
-        assert_eq!(
-            latest_jsonl_assistant_turn(waiting, extract_claude_message),
-            None
-        );
-    }
-
-    #[test]
-    fn native_turn_marker_distinguishes_identical_reply_text() {
-        let old = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"first\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{\"content\":\"same\"}}\n"
-        );
-        let newer = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"first\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{\"content\":\"same\"}}\n",
-            "{\"type\":\"user\",\"uuid\":\"u2\",\"message\":{\"content\":\"second\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"message\":{\"content\":\"same\"}}\n"
-        );
-        let old = latest_jsonl_assistant_snapshot(old, extract_claude_message).unwrap();
-        let newer = latest_jsonl_assistant_snapshot(newer, extract_claude_message).unwrap();
-        assert_eq!(old.0, newer.0);
-        assert_ne!(old.1, newer.1);
-    }
-
-    #[cfg(feature = "serve")]
-    #[test]
-    fn structured_latest_turn_coalesces_only_chunks_after_latest_prompt() {
-        use crate::acp::state::Event;
-
-        let prompt = |text: &str| Event::UserPromptSent {
-            prompt_id: None,
-            text: text.to_string(),
-            attachments: Vec::new(),
-        };
-        let events = vec![
-            (1, prompt("first")),
-            (
-                2,
-                Event::AgentMessageChunk {
-                    text: "old".to_string(),
-                },
-            ),
-            (3, prompt("second")),
-            (
-                4,
-                Event::AgentMessageChunk {
-                    text: "new ".to_string(),
-                },
-            ),
-            (
-                5,
-                Event::AgentMessageChunk {
-                    text: "reply".to_string(),
-                },
-            ),
-        ];
-        assert_eq!(
-            latest_structured_assistant_turn(&events).as_deref(),
-            Some("new reply")
-        );
     }
 
     #[test]

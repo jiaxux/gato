@@ -474,6 +474,35 @@ fn status_hook_env_prefix(
     }
 }
 
+/// Append `AOE_PROFILE` and `AOE_INSTANCE_ID` to a host tmux pane's sourced
+/// launch environment so every agent (hooked or unhooked) can self-identify
+/// in `gato chat` and `gato session current`.
+fn append_host_session_identity_env(
+    env: &mut Vec<tmux::PaneEnvMutation>,
+    profile: &str,
+    instance_id: &str,
+) {
+    let matches_key = |m: &tmux::PaneEnvMutation, target: &str| match m {
+        tmux::PaneEnvMutation::Set { key, .. } | tmux::PaneEnvMutation::Unset { key } => {
+            key == target
+        }
+    };
+    if !profile.is_empty() {
+        env.retain(|m| !matches_key(m, "AOE_PROFILE"));
+        env.push(tmux::PaneEnvMutation::set(
+            "AOE_PROFILE".to_string(),
+            profile.to_string(),
+        ));
+    }
+    if !instance_id.is_empty() {
+        env.retain(|m| !matches_key(m, crate::tmux::env::AOE_INSTANCE_ID_KEY));
+        env.push(tmux::PaneEnvMutation::set(
+            crate::tmux::env::AOE_INSTANCE_ID_KEY.to_string(),
+            instance_id.to_string(),
+        ));
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceInfo {
     pub branch: String,
@@ -957,6 +986,10 @@ pub struct Instance {
     // Docker sandbox integration
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_info: Option<SandboxInfo>,
+
+    // Remote SSH session metadata
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_info: Option<super::SshInfo>,
 
     // Paired terminal session
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1811,6 +1844,7 @@ impl Instance {
             worktree_info: None,
             workspace_info: None,
             sandbox_info: None,
+            ssh_info: None,
             terminal_info: None,
             agent_session_id: None,
             omp_capture_generation: None,
@@ -2087,15 +2121,18 @@ impl Instance {
         *self = disk;
     }
 
-    /// Closes the data-loss window where `/clear` writes the sidecar but
-    /// the daemon crashes before the next poll tick persists it: without
-    /// this step, the next launch's wipe destroys the fresh sid.
+    /// Closes the data-loss window where `/clear` or a fresh turn writes the
+    /// sidecar but the daemon crashes before the next poll tick persists it:
+    /// without this step, the next launch's wipe destroys the fresh sid.
     ///
-    /// Claude-only (sole sidecar tool); `Default` intent only (`Use(X)`
-    /// and `Cleared` override); excluded sids skipped (cascade re-poison
-    /// guard).
+    /// Claude and Antigravity (the sidecar-backed tools); `Default` intent
+    /// only (`Use(X)` and `Cleared` override); excluded sids skipped (cascade
+    /// re-poison guard).
     fn reconcile_sidecar_into_disk(&mut self) {
-        if self.tool != "claude" {
+        if self.is_ssh() {
+            return;
+        }
+        if !matches!(self.tool.as_str(), "claude" | "antigravity") {
             return;
         }
         if !matches!(self.resume_intent, ResumeIntent::Default) {
@@ -2128,6 +2165,34 @@ impl Instance {
             }
             SidWrite::Failed => {}
         }
+    }
+
+    /// Resolve the parent agent session id to fork from.
+    ///
+    /// For sidecar-backed tools (`claude` and `antigravity`) under
+    /// `ResumeIntent::Default`, checks the live hook sidecar
+    /// (`/tmp/aoe-hooks-<euid>/<id>/session_id`) first so forking works
+    /// immediately after a hook write instead of waiting up to
+    /// `POLL_MAX_INTERVAL` (60s) for the adaptive session poller to persist
+    /// it. Excluded ids (cleared or pre-fork parent ids) are skipped, falling
+    /// back to the persisted `agent_session_id`.
+    pub fn fork_parent_session_id(&self) -> Option<String> {
+        if self.is_ssh() {
+            return None;
+        }
+        if matches!(self.tool.as_str(), "claude" | "antigravity")
+            && matches!(self.resume_intent, ResumeIntent::Default)
+        {
+            if let Some(fresh) = crate::hooks::read_hook_session_id(&self.id) {
+                if !self.retroactive_capture_excludes.contains(&fresh) {
+                    return Some(fresh);
+                }
+            }
+        }
+        self.agent_session_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     /// Carry runtime-only state across a storage reload without constructing a
@@ -3109,6 +3174,18 @@ impl Instance {
         self.sandbox_info.as_ref().is_some_and(|s| s.enabled)
     }
 
+    pub fn is_ssh(&self) -> bool {
+        self.ssh_info.is_some()
+    }
+
+    pub fn ssh_host(&self) -> Option<&str> {
+        self.ssh_info.as_ref().map(|s| s.host.as_str())
+    }
+
+    pub fn ssh_display_host(&self) -> Option<String> {
+        self.ssh_info.as_ref().map(super::SshInfo::display_host)
+    }
+
     /// The repo this session groups under: the worktree's main repo when
     /// present (so all branches of a repo group together), else the project
     /// path. Shared by sidebar project grouping and new-session prefill so
@@ -3135,6 +3212,9 @@ impl Instance {
 
     /// Whether this agent uses a session ID poller for live tracking.
     pub fn supports_session_poller(&self) -> bool {
+        if self.is_ssh() {
+            return false;
+        }
         crate::agents::get_agent(&self.tool).is_some_and(|a| {
             !matches!(
                 a.resume_strategy,
@@ -3178,6 +3258,9 @@ impl Instance {
     /// to retroactive capture when no sid is observed, then to a fresh
     /// Claude UUID.
     pub fn acquire_session_id(&mut self) -> (Option<String>, bool) {
+        if self.is_ssh() {
+            return (None, false);
+        }
         // Only opencode has an opt-in preassign path; deciding it here (rather
         // than inside acquire_session_id_with) keeps the config read off every
         // non-opencode launch and keeps the inner fn a pure, testable seam.
@@ -3362,6 +3445,9 @@ impl Instance {
     }
 
     pub(crate) fn try_retroactive_capture(&self) -> Option<String> {
+        if self.is_ssh() {
+            return None;
+        }
         let result: Option<String> = match self.tool.as_str() {
             "claude" => {
                 // Claude additionally extends the common live and parked-id
@@ -3843,7 +3929,8 @@ impl Instance {
     }
 
     pub fn expects_shell(&self) -> bool {
-        crate::tmux::utils::is_shell_command(self.get_tool_command())
+        self.tool == super::SSH_SHELL_TOOL
+            || crate::tmux::utils::is_shell_command(self.get_tool_command())
     }
 
     pub fn get_tool_command(&self) -> &str {
@@ -3927,7 +4014,25 @@ impl Instance {
 
         let is_new = !session.exists();
         if is_new {
-            session.create_with_size(&self.project_path, None, size, &self.effective_profile())?;
+            if let Some(ref ssh) = self.ssh_info {
+                // Paired terminal on a Remote SSH session opens an instant
+                // multiplexed SSH shell to the same host and remote directory.
+                let cmd = super::ssh::build_ssh_shell_command(ssh, &self.project_path)?;
+                let local_dir = super::ssh::local_ssh_working_dir();
+                session.create_with_size(
+                    &local_dir,
+                    Some(&cmd),
+                    size,
+                    &self.effective_profile(),
+                )?;
+            } else {
+                session.create_with_size(
+                    &self.project_path,
+                    None,
+                    size,
+                    &self.effective_profile(),
+                )?;
+            }
             // Apply all configured tmux options to terminal sessions too
             self.apply_terminal_tmux_options(index);
         }
@@ -4546,8 +4651,13 @@ impl Instance {
                 metadata.launch_id.clone(),
             ));
         }
+        let tmux_working_dir = if self.is_ssh() {
+            super::ssh::local_ssh_working_dir()
+        } else {
+            self.project_path.clone()
+        };
         session.create_with_size_env_and_container_env(
-            &self.project_path,
+            &tmux_working_dir,
             prepared.command.as_deref(),
             size,
             profile,
@@ -4581,6 +4691,12 @@ impl Instance {
     }
 
     fn run_launch_hooks(&mut self, skip_on_launch: bool, profile: &str) -> Result<()> {
+        // Remote SSH sessions run on another host: local status hooks, folder
+        // trust edits, skill copies, and repo on_launch hooks do not apply and
+        // must not stat or cd into the remote project_path locally.
+        if self.is_ssh() {
+            return Ok(());
+        }
         if self.tool == "omp" && !self.has_command_override() {
             reject_omp_secret_args(&super::config::quote_model_value_in_args(&self.extra_args))?;
         }
@@ -4755,6 +4871,27 @@ impl Instance {
                     container: env_info.env,
                 },
             )
+        } else if let Some(ssh) = self.ssh_info.clone() {
+            let remote_cmd = self.build_remote_ssh_agent_command(agent);
+            let ssh_cmd = super::ssh::build_ssh_launch_command(
+                &ssh,
+                &self.project_path,
+                remote_cmd.as_deref(),
+                &self.id,
+            )?;
+            let local_workdir = super::ssh::local_ssh_working_dir();
+            let wrapped = wrap_command_ignore_suspend(&ssh_cmd, &local_workdir);
+            let mut env = Vec::new();
+            append_host_session_identity_env(&mut env, &self.effective_profile(), &self.id);
+            (
+                Some(wrapped),
+                false,
+                None,
+                LaunchEnvironment {
+                    pane: env,
+                    container: Vec::new(),
+                },
+            )
         } else {
             let result = self.build_host_command(agent)?;
             let mut env = super::environment::resolve_host_environment_pairs(
@@ -4780,6 +4917,10 @@ impl Instance {
                     &self.resolved_host_environment(),
                 ));
             }
+            // Inject session identity (`AOE_PROFILE`, `AOE_INSTANCE_ID`) for
+            // every host agent (hooked or unhooked) so tools like `gato chat`
+            // and `gato session current` work seamlessly inside any pane.
+            append_host_session_identity_env(&mut env, &self.effective_profile(), &self.id);
             (
                 result.0,
                 result.1,
@@ -5038,6 +5179,50 @@ impl Instance {
                 tracing::warn!(target: "session.store", "Failed to resolve agent hooks path: {}", e)
             }
         }
+    }
+
+    /// Build the command string executed on the remote host for an SSH session.
+    ///
+    /// Returns `None` for plain `shell` sessions without a custom command
+    /// override, which launches the remote user's interactive login shell.
+    fn build_remote_ssh_agent_command(
+        &self,
+        agent: Option<&'static crate::agents::AgentDef>,
+    ) -> Option<String> {
+        let mut cmd = if !self.command.trim().is_empty() {
+            self.command.trim().to_string()
+        } else if self.tool == super::SSH_SHELL_TOOL {
+            return None;
+        } else if let Some(a) = agent {
+            a.launch_base_command()
+        } else {
+            self.tool.clone()
+        };
+
+        if !self.extra_args.trim().is_empty() {
+            let args = if self.command.trim().is_empty() {
+                super::config::quote_model_value_in_args(&self.extra_args)
+            } else {
+                self.extra_args.trim().to_string()
+            };
+            cmd = format!("{cmd} {args}");
+        }
+
+        if self.is_yolo_mode() {
+            if let Some(yolo) = agent.and_then(|a| a.yolo.as_ref()) {
+                match yolo {
+                    crate::agents::YoloMode::CliFlag(flag) => {
+                        cmd = format!("{cmd} {flag}");
+                    }
+                    crate::agents::YoloMode::EnvVar(key, value) => {
+                        cmd = format!("env {key}={} {cmd}", shell_escape(value));
+                    }
+                    crate::agents::YoloMode::AlwaysYolo => {}
+                }
+            }
+        }
+
+        Some(cmd)
     }
 
     /// Build the tmux command for a host session after all launch hooks have
@@ -7326,7 +7511,12 @@ impl Instance {
         };
 
         let idle_hook_tool = hook_tool == "claude" || hook_tool == "codex";
-        let hook_observation = if idle_hook_tool {
+        // Remote SSH sessions run on a remote host, so local `/tmp/aoe-hooks-*`
+        // sidecar files never reflect them; fall straight through to pane-content
+        // status detection (or calm Idle/Error for plain `shell`).
+        let hook_observation = if self.is_ssh() {
+            None
+        } else if idle_hook_tool {
             crate::hooks::read_hook_status_snapshot(&self.id)
                 .map(|snapshot| (snapshot.status, snapshot.modified))
         } else {
@@ -7447,6 +7637,24 @@ impl Instance {
                 } else {
                     hook_status
                 };
+                self.last_error = None;
+            }
+            return;
+        }
+
+        // Plain SSH shells have no agent prompt/spinner to classify: a live
+        // connection stays calm `Idle` (without forking `capture-pane`), and a
+        // disconnected/exited pane becomes `Error` with the captured SSH stderr tail.
+        if self.is_ssh() && self.tool == super::SSH_SHELL_TOOL {
+            if is_dead {
+                self.status = Status::Error;
+                if self.last_error.is_none() {
+                    let pane_content = session.capture_pane(50).unwrap_or_default();
+                    self.last_error = Some(summarize_error_from_pane(&pane_content));
+                    *observed_pane = Some(pane_content);
+                }
+            } else {
+                self.status = Status::Idle;
                 self.last_error = None;
             }
             return;
@@ -12252,6 +12460,36 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn test_host_launch_injects_session_identity_env_for_hooked_and_unhooked_tools() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let temp = tempfile::tempdir().unwrap();
+        for tool in ["claude", "antigravity", "opencode"] {
+            let mut inst = Instance::new("peer", temp.path().to_str().unwrap());
+            inst.id = format!("id-{tool}");
+            inst.tool = tool.to_string();
+            inst.source_profile = "main".to_string();
+            let prepared = inst.prepare_launch_command().unwrap();
+            let has_profile = prepared.launch_env.pane.iter().any(|m| {
+                matches!(
+                    m,
+                    tmux::PaneEnvMutation::Set { key, value }
+                        if key == "AOE_PROFILE" && value == "main"
+                )
+            });
+            let has_id = prepared.launch_env.pane.iter().any(|m| {
+                matches!(
+                    m,
+                    tmux::PaneEnvMutation::Set { key, value }
+                        if key == crate::tmux::env::AOE_INSTANCE_ID_KEY && value == &inst.id
+                )
+            });
+            assert!(has_profile, "tool `{tool}` missing AOE_PROFILE in pane env");
+            assert!(has_id, "tool `{tool}` missing AOE_INSTANCE_ID in pane env");
+        }
+    }
+
+    #[test]
     fn test_has_command_override_extra_args_only() {
         let mut inst = Instance::new("test", "/tmp/test");
         inst.tool = "claude".to_string();
@@ -13907,6 +14145,98 @@ mod tests {
                 on_disk.agent_session_id.as_deref(),
                 Some(SIDECAR_TEST_FRESH_UUID)
             );
+        }
+
+        #[test]
+        #[serial]
+        fn reconcile_sidecar_adopts_fresh_sid_for_antigravity_default() {
+            let _app_dir_guard = crate::session::test_support::isolate_app_dir();
+
+            let profile = "sidecar-adopt-agy";
+            let mut inst = Instance::new("title", "/tmp/x");
+            inst.source_profile = profile.to_string();
+            inst.tool = "antigravity".to_string();
+            inst.resume_intent = ResumeIntent::Default;
+            inst.agent_session_id = None;
+            seed_disk_for_sidecar_test(profile, &inst);
+
+            let dir = write_sidecar(&inst.id, SIDECAR_TEST_FRESH_UUID);
+
+            inst.reconcile_sidecar_into_disk();
+            std::fs::remove_dir_all(&dir).ok();
+
+            assert_eq!(
+                inst.agent_session_id.as_deref(),
+                Some(SIDECAR_TEST_FRESH_UUID)
+            );
+            let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+            let on_disk = storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|i| i.id == inst.id)
+                .unwrap();
+            assert_eq!(
+                on_disk.agent_session_id.as_deref(),
+                Some(SIDECAR_TEST_FRESH_UUID)
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn fork_parent_session_id_reads_live_sidecar_for_antigravity_and_respects_guards() {
+            let mut inst = Instance::new("aoe-smooth", "/tmp/x");
+            inst.tool = "antigravity".to_string();
+            inst.resume_intent = ResumeIntent::Default;
+            inst.agent_session_id = None;
+
+            // Without a sidecar or persisted id, returns None.
+            assert_eq!(inst.fork_parent_session_id(), None);
+
+            // Live sidecar immediately satisfies fork even before poller persists it.
+            let dir = write_sidecar(&inst.id, SIDECAR_TEST_FRESH_UUID);
+            assert_eq!(
+                inst.fork_parent_session_id().as_deref(),
+                Some(SIDECAR_TEST_FRESH_UUID)
+            );
+
+            // Persisted id is overridden by fresher live sidecar under Default intent.
+            inst.agent_session_id = Some("22222222-3333-4444-8555-666666666666".to_string());
+            assert_eq!(
+                inst.fork_parent_session_id().as_deref(),
+                Some(SIDECAR_TEST_FRESH_UUID)
+            );
+
+            // Excluded sidecar falls back to persisted id.
+            inst.retroactive_capture_excludes
+                .insert(SIDECAR_TEST_FRESH_UUID.to_string());
+            assert_eq!(
+                inst.fork_parent_session_id().as_deref(),
+                Some("22222222-3333-4444-8555-666666666666")
+            );
+            inst.retroactive_capture_excludes.clear();
+
+            // Cleared / Use intents ignore stale sidecar.
+            inst.resume_intent = ResumeIntent::Cleared;
+            inst.agent_session_id = None;
+            assert_eq!(inst.fork_parent_session_id(), None);
+
+            inst.resume_intent = ResumeIntent::Use("33333333-4444-4555-8666-777777777777".into());
+            inst.agent_session_id = Some("33333333-4444-4555-8666-777777777777".into());
+            assert_eq!(
+                inst.fork_parent_session_id().as_deref(),
+                Some("33333333-4444-4555-8666-777777777777")
+            );
+
+            // Non-sidecar tool ignores the sidecar.
+            inst.tool = "codex".to_string();
+            inst.resume_intent = ResumeIntent::Default;
+            assert_eq!(
+                inst.fork_parent_session_id().as_deref(),
+                Some("33333333-4444-4555-8666-777777777777")
+            );
+
+            std::fs::remove_dir_all(&dir).ok();
         }
 
         #[test]
@@ -17162,5 +17492,69 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             codex_pane,
             "fully documented contract",
         );
+    }
+
+    #[test]
+    fn ssh_instance_builds_low_latency_launch_command_and_skips_local_poller() {
+        let mut inst = Instance::new("remote-dev", "~/Code/remote-only-repo");
+        inst.tool = "antigravity".to_string();
+        inst.yolo_mode = true;
+        inst.ssh_info = Some(
+            crate::session::SshInfo::from_input("ubuntu@gpu-box:2222", None, None, None, false)
+                .unwrap(),
+        );
+
+        assert!(inst.is_ssh());
+        assert_eq!(inst.ssh_host(), Some("gpu-box"));
+        assert_eq!(
+            inst.ssh_display_host().as_deref(),
+            Some("ubuntu@gpu-box:2222")
+        );
+        assert!(!inst.supports_session_poller());
+        assert!(!inst.session_id_poller_eligible());
+        assert_eq!(inst.acquire_session_id(), (None, false));
+        assert!(inst.try_retroactive_capture().is_none());
+        // run_launch_hooks must be a clean no-op even when project_path does not exist locally.
+        assert!(inst.run_launch_hooks(false, "default").is_ok());
+
+        let (cmd, is_existing, omp_plan, _env) = inst.build_launch_command().unwrap();
+        assert!(!is_existing);
+        assert!(omp_plan.is_none());
+        let cmd = cmd.expect("ssh launch command");
+        assert!(cmd.contains("ControlMaster=auto"), "{cmd}");
+        assert!(cmd.contains("IPQoS=none"), "{cmd}");
+        assert!(cmd.contains("ubuntu@gpu-box"), "{cmd}");
+        assert!(cmd.contains("2222"), "{cmd}");
+        assert!(cmd.contains("agy --dangerously-skip-permissions"), "{cmd}");
+        // Must not cd locally into the remote path.
+        assert!(
+            !cmd.contains("cd '~/Code/remote-only-repo'"),
+            "must not cd locally into remote path: {cmd}"
+        );
+    }
+
+    #[test]
+    fn ssh_shell_instance_expects_shell_and_launches_remote_login_shell() {
+        let mut inst = Instance::new("remote-shell", "/srv/app");
+        inst.tool = crate::session::SSH_SHELL_TOOL.to_string();
+        inst.ssh_info =
+            Some(crate::session::SshInfo::from_input("devbox", None, None, None, true).unwrap());
+
+        assert!(inst.expects_shell());
+        let (cmd, _, _, _) = inst.build_launch_command().unwrap();
+        let cmd = cmd.expect("ssh shell command");
+        assert!(cmd.contains("exec \"${SHELL:-/bin/sh}\" -l"), "{cmd}");
+        assert!(cmd.contains("tmux -L gato"), "{cmd}");
+    }
+
+    #[test]
+    fn legacy_instance_json_without_ssh_info_deserializes_as_local() {
+        let inst = Instance::new("local", "/tmp");
+        let mut val = serde_json::to_value(&inst).unwrap();
+        assert!(val.get("ssh_info").is_none());
+        val.as_object_mut().unwrap().remove("ssh_info");
+        let parsed: Instance = serde_json::from_value(val).unwrap();
+        assert!(!parsed.is_ssh());
+        assert!(parsed.ssh_info.is_none());
     }
 }

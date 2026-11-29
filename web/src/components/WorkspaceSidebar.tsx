@@ -24,6 +24,7 @@ import {
   Hourglass,
   Layers,
   ListFilter,
+  MessageSquare,
   Moon,
   Pencil,
   Pin,
@@ -129,6 +130,7 @@ export { makeOptimisticSnoozedUntil } from "../lib/sidebarOptimistic";
 import { StatusGlyph } from "./StatusGlyph";
 import { OwnerAvatar } from "./OwnerAvatar";
 import { EmptyTrashConfirm } from "./EmptyTrashConfirm";
+import type { AskAgentSessionSeed } from "./AskAgentModal";
 import { SessionGroupModal } from "./SessionGroupModal";
 import { SidebarSortPicker } from "./SidebarSortPicker";
 import { Tooltip } from "./Tooltip";
@@ -177,8 +179,21 @@ export interface RowBulkApi {
   snooze: (workspaces: Workspace[], minutes: number | null) => void;
 }
 
-const CTX_ITEM =
-  "w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2";
+const CTX_MENU_SURFACE =
+  "liquid-glass-menu animate-liquid-glass-pop origin-top-left rounded-2xl p-1.5 min-w-[208px] max-w-[calc(100vw-16px)] overflow-y-auto";
+
+const CTX_ITEM_BASE =
+  "liquid-glass-item w-full text-left px-2.5 py-1.5 md:py-1.5 max-md:py-2.5 rounded-xl text-[13px] leading-snug font-medium cursor-pointer flex items-center gap-2.5";
+
+const CTX_ITEM = `${CTX_ITEM_BASE} text-text-secondary`;
+
+const CTX_ITEM_DANGER =
+  "liquid-glass-item-danger w-full text-left px-2.5 py-1.5 md:py-1.5 max-md:py-2.5 rounded-xl text-[13px] leading-snug font-medium cursor-pointer flex items-center gap-2.5";
+
+const CTX_SECTION_LABEL =
+  "px-2.5 pt-1.5 pb-1 text-[10px] font-mono font-semibold uppercase tracking-[0.12em] text-text-muted";
+
+const CTX_SEPARATOR = "liquid-glass-separator";
 
 /** MVP per-session color palette (#2383). Mirrors the Rust `SESSION_COLORS`
  *  list; each entry maps a palette key to its display label and the Tailwind
@@ -217,14 +232,14 @@ function BulkTriageMenuItems({
   };
   return (
     <>
-      <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">{count} selected</div>
+      <div className={CTX_SECTION_LABEL}>{count} selected</div>
       {buckets.pinnable.length > 0 && (
         <button
           data-testid="sidebar-context-menu-bulk-pin"
           className={CTX_ITEM}
           onClick={() => act(() => api.pin(buckets.pinnable, true))}
         >
-          <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45" />
+          <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45 opacity-75" aria-hidden="true" />
           Pin {buckets.pinnable.length}
         </button>
       )}
@@ -234,7 +249,7 @@ function BulkTriageMenuItems({
           className={CTX_ITEM}
           onClick={() => act(() => api.pin(buckets.unpinnable, false))}
         >
-          <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45" />
+          <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45 opacity-75" aria-hidden="true" />
           Unpin {buckets.unpinnable.length}
         </button>
       )}
@@ -244,7 +259,7 @@ function BulkTriageMenuItems({
           className={CTX_ITEM}
           onClick={() => act(() => api.archive(buckets.archivable, true))}
         >
-          <Archive className="h-3.5 w-3.5 shrink-0" />
+          <Archive className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
           Archive {buckets.archivable.length}
         </button>
       )}
@@ -254,23 +269,22 @@ function BulkTriageMenuItems({
           className={CTX_ITEM}
           onClick={() => act(() => api.archive(buckets.unarchivable, false))}
         >
-          <Archive className="h-3.5 w-3.5 shrink-0" />
+          <Archive className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
           Unarchive {buckets.unarchivable.length}
         </button>
       )}
       {buckets.snoozable.length > 0 && (
         <>
-          <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">
-            Snooze {buckets.snoozable.length}
-          </div>
+          <div className={CTX_SEPARATOR} />
+          <div className={CTX_SECTION_LABEL}>Snooze {buckets.snoozable.length}</div>
           {SNOOZE_PRESETS.map((preset) => (
             <button
               key={preset.minutes}
               data-testid="sidebar-context-menu-bulk-snooze"
-              className={`${CTX_ITEM} pl-6`}
+              className={CTX_ITEM}
               onClick={() => act(() => api.snooze(buckets.snoozable, preset.minutes))}
             >
-              <Moon className="h-3.5 w-3.5 shrink-0" />
+              <Moon className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
               {preset.label}
             </button>
           ))}
@@ -282,7 +296,7 @@ function BulkTriageMenuItems({
           className={CTX_ITEM}
           onClick={() => act(() => api.snooze(buckets.unsnoozable, null))}
         >
-          <Moon className="h-3.5 w-3.5 shrink-0" />
+          <Moon className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
           Unsnooze {buckets.unsnoozable.length}
         </button>
       )}
@@ -360,6 +374,9 @@ interface Props {
   onStopSession?: (workspaceId: string) => void;
   onStartSession?: (workspaceId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean) => void;
+  /** Open the quick "Chat with agent..." modal seeded with the right-clicked session.
+   *  Omitted in CityHall / read-only modes so the menu item stays hidden. */
+  onAskAgent?: (session: AskAgentSessionSeed) => void;
   readOnly?: boolean;
   /** When false (CityHall client mode), the Projects management section is
    *  hidden so end users cannot add, edit, or remove projects. Defaults to
@@ -518,6 +535,23 @@ function MonitorBadge({ description }: { description: string | null | undefined 
     >
       <span aria-hidden="true">👁</span>
       monitoring
+    </span>
+  );
+}
+
+/** Sleek pill badge identifying a Remote SSH session's host (`ssh:<host>`).
+ *  Uses theme-aware accent glass styling so it stays legible across dark and
+ *  light themes while truncating long hostnames cleanly. */
+function SshHostBadge({ host, remoteTmux }: { host: string; remoteTmux?: boolean }) {
+  const title = remoteTmux ? `Remote SSH: ${host} (remote tmux)` : `Remote SSH: ${host}`;
+  return (
+    <span
+      data-testid="sidebar-session-ssh-badge"
+      title={title}
+      aria-label={title}
+      className="inline-flex max-w-[9.5rem] shrink-0 items-center rounded-full border border-accent-500/35 bg-accent-500/12 px-1.5 py-px text-[10px] font-mono font-medium leading-tight text-accent-500 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.14)]"
+    >
+      <span className="truncate">ssh:{host}</span>
     </span>
   );
 }
@@ -708,6 +742,8 @@ function TrashMenu({
                   .map((ws) => {
                     const sessionCount = ws.sessions.length;
                     const sessionLabel = sessionCount === 1 ? "1 session" : `${sessionCount} sessions`;
+                    const sshSession = ws.sessions.find((s) => !!s.ssh_host?.trim());
+                    const sshHost = sshSession?.ssh_host?.trim() || null;
                     return (
                       <div
                         key={ws.id}
@@ -719,6 +755,7 @@ function TrashMenu({
                             {ws.displayName}
                           </div>
                           <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-text-dim">
+                            {sshHost && <SshHostBadge host={sshHost} remoteTmux={sshSession?.ssh_remote_tmux} />}
                             <span className="max-w-full truncate font-mono" title={ws.projectPath}>
                               {ws.projectPath}
                             </span>
@@ -852,6 +889,7 @@ function SortableSessionRow({
   onStart?: (workspaceId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean) => void;
   onCreateSession?: (repoPath: string) => void;
+  onAskAgent?: (session: AskAgentSessionSeed) => void;
   readOnly?: boolean;
   dragDisabled?: boolean;
   optimistic: OptimisticTriage;
@@ -976,6 +1014,7 @@ export const SessionRow = memo(function SessionRow({
   onStart,
   onSwitchView,
   onCreateSession,
+  onAskAgent,
   readOnly,
   indented,
   optimistic,
@@ -1002,6 +1041,8 @@ export const SessionRow = memo(function SessionRow({
   // Open the session wizard prefilled from this row's project (path, agent,
   // and the latest session's options), mirroring the per-project "+" button.
   onCreateSession?: (repoPath: string) => void;
+  // Open the quick agent-to-agent chat prompt seeded with this row's session.
+  onAskAgent?: (session: AskAgentSessionSeed) => void;
   readOnly?: boolean;
   indented?: boolean;
   // Optimistic triage overlay for this row plus the parent-owned mutation
@@ -1034,6 +1075,9 @@ export const SessionRow = memo(function SessionRow({
     idleDecayWindowMs,
   );
   const firstSession = workspace.sessions[0];
+  const sshSession = workspace.sessions.find((s) => !!s.ssh_host?.trim());
+  const sshHost = sshSession?.ssh_host?.trim() || null;
+  const sshRemoteTmux = sshSession?.ssh_remote_tmux === true;
   // Repo path used to prefill a "New Session" launched from this row, matching
   // the per-project "+" button (handleCreateSession keys off this same path).
   const newSessionRepoPath = firstSession?.main_repo_path || firstSession?.project_path || null;
@@ -1434,6 +1478,7 @@ export const SessionRow = memo(function SessionRow({
   // that is merely idle between turns stays attachable.
   const canAddProject =
     !firstSession?.scratch &&
+    !firstSession?.ssh_host &&
     !firstSession?.archived_at &&
     !firstSession?.trashed_at &&
     firstSession?.status !== "Creating" &&
@@ -1477,6 +1522,21 @@ export const SessionRow = memo(function SessionRow({
   // Start is the inverse of Stop: only offered for a stopped session.
   const canStart = sessionStatus === "Stopped";
 
+  const chatSourceSession =
+    (runningSession && !runningSession.trashed_at ? runningSession : null) ??
+    workspace.sessions.find((s) => !s.trashed_at) ??
+    null;
+  const canChatWithAgent = !readOnly && !!onAskAgent && !!chatSourceSession && !workspaceIsTrashed(workspace);
+  const handleChatWithAgent = () => {
+    setContextMenu(null);
+    if (!chatSourceSession || !onAskAgent) return;
+    onAskAgent({
+      id: chatSourceSession.id,
+      title: chatSourceSession.title.trim() || label,
+      tool: chatSourceSession.tool,
+    });
+  };
+
   if (renaming) {
     return (
       <div className={`py-1 ${indented ? "pl-6 pr-3" : "px-3"}`}>
@@ -1497,6 +1557,10 @@ export const SessionRow = memo(function SessionRow({
     );
   }
 
+  const rowTitle = [label, sshHost ? `ssh:${sshHost}` : null, needsAttention ? attentionHint : null]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
     <>
       <a
@@ -1504,7 +1568,7 @@ export const SessionRow = memo(function SessionRow({
         tabIndex={isDeleting ? -1 : undefined}
         aria-disabled={isDeleting || undefined}
         data-testid="sidebar-session-row"
-        title={needsAttention ? `${label} · ${attentionHint}` : label}
+        title={rowTitle}
         draggable={false}
         onClick={(e) => {
           // Let the browser handle non-primary clicks (middle-click still
@@ -1593,6 +1657,7 @@ export const SessionRow = memo(function SessionRow({
               {/* Trailing badges hidden in the compact rail (#2288). */}
               {!compact && (
                 <>
+                  {sshHost && <SshHostBadge host={sshHost} remoteTmux={sshRemoteTmux} />}
                   {rowTag && (
                     <span
                       data-testid="sidebar-session-row-tag"
@@ -1730,309 +1795,315 @@ export const SessionRow = memo(function SessionRow({
         createPortal(
           <div
             ref={menuRef}
-            data-testid="sidebar-context-menu"
-            className="fixed z-50 bg-surface-800 border border-surface-700 rounded-lg shadow-lg py-1 min-w-[180px] overflow-y-auto"
+            className="fixed z-50"
             style={{
               left: contextMenu.x,
               top: contextMenu.y,
-              maxHeight: "calc(100dvh - 16px)",
             }}
           >
-            {contextMenu.scope.kind === "bulk" ? (
-              <BulkTriageMenuItems
-                count={contextMenu.scope.count}
-                buckets={contextMenu.scope.buckets}
-                api={bulkApi}
-                onDone={() => setContextMenu(null)}
-              />
-            ) : (
-              <>
-                {!readOnly && onCreateSession && newSessionRepoPath && (
-                  <button
-                    onClick={() => {
-                      setContextMenu(null);
-                      onCreateSession(newSessionRepoPath);
-                    }}
-                    data-testid="sidebar-context-menu-new-session"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <Plus className="h-3.5 w-3.5 shrink-0" />
-                    New Session
-                  </button>
-                )}
-                <button
-                  onClick={startRename}
-                  data-testid="sidebar-context-menu-rename"
-                  className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
-                >
-                  Rename
-                </button>
-                {!readOnly && canEditWorkdir && (
-                  <button
-                    onClick={openWorkdirModal}
-                    data-testid="sidebar-context-menu-edit-workdir"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
-                  >
-                    Edit workdir name
-                  </button>
-                )}
-                {!readOnly && sessionId && canAddProject && (
-                  <button
-                    onClick={openAddProjectModal}
-                    data-testid="sidebar-context-menu-add-project"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <FolderPlus className="h-3.5 w-3.5 shrink-0" />
-                    Add project
-                  </button>
-                )}
-                {!readOnly && (
-                  <button
-                    onClick={startGroupEdit}
-                    data-testid="sidebar-context-menu-edit-group"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
-                  >
-                    Edit group
-                  </button>
-                )}
-                {!readOnly && firstSession && (firstSession.view === "structured" || firstSession.acp_capable) && (
-                  <button
-                    onClick={handleSwitchView}
-                    data-testid="sidebar-context-menu-switch-view"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <SquareTerminal className="h-3.5 w-3.5 shrink-0" />
-                    {firstSession.view === "structured" ? "Switch to terminal" : "Switch to structured view"}
-                  </button>
-                )}
-                {!readOnly && acpSession && (
-                  <button
-                    onClick={handleSwitchAgent}
-                    data-testid="sidebar-context-menu-switch-agent"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
-                    Switch agent
-                  </button>
-                )}
-                {!readOnly && acpSession?.acp_session_id && acpSession.acp_can_fork && (
-                  <button
-                    onClick={() => void handleFork()}
-                    data-testid="sidebar-context-menu-fork"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <GitFork className="h-3.5 w-3.5 shrink-0" />
-                    Fork session
-                  </button>
-                )}
-                {!readOnly && acpSession?.default_name && (
-                  <button
-                    onClick={() => void handleAutoNameNow()}
-                    data-testid="sidebar-context-menu-auto-name"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                    Auto-name now
-                  </button>
-                )}
-                {!readOnly && acpSession && (
-                  <button
-                    onClick={() => void handleSummarizeNow()}
-                    data-testid="sidebar-context-menu-summarize"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <ScrollText className="h-3.5 w-3.5 shrink-0" />
-                    Summarize conversation
-                  </button>
-                )}
-                {!readOnly && canStop && (
-                  <button
-                    onClick={handleStop}
-                    data-testid="sidebar-context-menu-stop"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <CircleStop className="h-3.5 w-3.5 shrink-0" />
-                    Stop
-                  </button>
-                )}
-                {!readOnly && canStart && (
-                  <button
-                    onClick={handleStart}
-                    data-testid="sidebar-context-menu-start"
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                  >
-                    <Play className="h-3.5 w-3.5 shrink-0" />
-                    Start
-                  </button>
-                )}
-                <div className="border-t border-surface-700/20 my-1" />
-                <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">
-                  Notifications
-                </div>
-                {(["off", "default", "all"] as const).map((preset) => {
-                  const label = preset === "off" ? "Off" : preset === "default" ? "Default" : "All events";
-                  const selected = notifyPreset === preset;
-                  return (
+            <div
+              data-testid="sidebar-context-menu"
+              className={CTX_MENU_SURFACE}
+              style={{
+                maxHeight: "calc(100dvh - 16px)",
+              }}
+            >
+              {contextMenu.scope.kind === "bulk" ? (
+                <BulkTriageMenuItems
+                  count={contextMenu.scope.count}
+                  buckets={contextMenu.scope.buckets}
+                  api={bulkApi}
+                  onDone={() => setContextMenu(null)}
+                />
+              ) : (
+                <>
+                  {!readOnly && onCreateSession && newSessionRepoPath && (
                     <button
-                      key={preset}
-                      onClick={() => void setNotifyPreset(preset)}
-                      className={`w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2 ${
-                        selected ? "text-text-primary" : "text-text-secondary"
-                      }`}
+                      onClick={() => {
+                        setContextMenu(null);
+                        onCreateSession(newSessionRepoPath);
+                      }}
+                      data-testid="sidebar-context-menu-new-session"
+                      className={CTX_ITEM}
                     >
-                      <span className="w-3 text-brand-500">{selected ? "✓" : ""}</span>
-                      {label}
+                      <Plus className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      New Session
                     </button>
-                  );
-                })}
-                {!readOnly && sessionColorsEnabled && (
-                  <>
-                    <div className="border-t border-surface-700/20 my-1" />
-                    <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">
-                      Color
-                    </div>
-                    {SESSION_COLOR_OPTIONS.map((opt) => {
-                      const selected = sessionColor === opt.key;
-                      return (
-                        <button
-                          key={opt.key}
-                          onClick={() => void applyColor(opt.key)}
-                          data-testid={`sidebar-context-menu-color-${opt.key}`}
-                          className={`w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2 ${
-                            selected ? "text-text-primary" : "text-text-secondary"
-                          }`}
-                        >
-                          <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${opt.dotClass}`} />
-                          {opt.label}
-                          {selected && <span className="ml-auto text-brand-500">✓</span>}
-                        </button>
-                      );
-                    })}
-                    {sessionColor && (
+                  )}
+                  {canChatWithAgent && (
+                    <button
+                      onClick={handleChatWithAgent}
+                      data-testid="sidebar-context-menu-chat-with-agent"
+                      className={CTX_ITEM}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Chat with agent...
+                    </button>
+                  )}
+                  <button onClick={startRename} data-testid="sidebar-context-menu-rename" className={CTX_ITEM}>
+                    <Pencil className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                    Rename
+                  </button>
+                  {!readOnly && canEditWorkdir && (
+                    <button
+                      onClick={openWorkdirModal}
+                      data-testid="sidebar-context-menu-edit-workdir"
+                      className={CTX_ITEM}
+                    >
+                      <Folder className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Edit workdir name
+                    </button>
+                  )}
+                  {!readOnly && sessionId && canAddProject && (
+                    <button
+                      onClick={openAddProjectModal}
+                      data-testid="sidebar-context-menu-add-project"
+                      className={CTX_ITEM}
+                    >
+                      <FolderPlus className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Add project
+                    </button>
+                  )}
+                  {!readOnly && (
+                    <button onClick={startGroupEdit} data-testid="sidebar-context-menu-edit-group" className={CTX_ITEM}>
+                      <Layers className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Edit group
+                    </button>
+                  )}
+                  {!readOnly && firstSession && (firstSession.view === "structured" || firstSession.acp_capable) && (
+                    <button
+                      onClick={handleSwitchView}
+                      data-testid="sidebar-context-menu-switch-view"
+                      className={CTX_ITEM}
+                    >
+                      <SquareTerminal className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      {firstSession.view === "structured" ? "Switch to terminal" : "Switch to structured view"}
+                    </button>
+                  )}
+                  {!readOnly && acpSession && (
+                    <button
+                      onClick={handleSwitchAgent}
+                      data-testid="sidebar-context-menu-switch-agent"
+                      className={CTX_ITEM}
+                    >
+                      <ArrowLeftRight className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Switch agent
+                    </button>
+                  )}
+                  {!readOnly && acpSession?.acp_session_id && acpSession.acp_can_fork && (
+                    <button
+                      onClick={() => void handleFork()}
+                      data-testid="sidebar-context-menu-fork"
+                      className={CTX_ITEM}
+                    >
+                      <GitFork className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Fork session
+                    </button>
+                  )}
+                  {!readOnly && acpSession?.default_name && (
+                    <button
+                      onClick={() => void handleAutoNameNow()}
+                      data-testid="sidebar-context-menu-auto-name"
+                      className={CTX_ITEM}
+                    >
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Auto-name now
+                    </button>
+                  )}
+                  {!readOnly && acpSession && (
+                    <button
+                      onClick={() => void handleSummarizeNow()}
+                      data-testid="sidebar-context-menu-summarize"
+                      className={CTX_ITEM}
+                    >
+                      <ScrollText className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Summarize conversation
+                    </button>
+                  )}
+                  {!readOnly && canStop && (
+                    <button onClick={handleStop} data-testid="sidebar-context-menu-stop" className={CTX_ITEM}>
+                      <CircleStop className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Stop
+                    </button>
+                  )}
+                  {!readOnly && canStart && (
+                    <button onClick={handleStart} data-testid="sidebar-context-menu-start" className={CTX_ITEM}>
+                      <Play className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Start
+                    </button>
+                  )}
+                  <div className={CTX_SEPARATOR} />
+                  <div className={CTX_SECTION_LABEL}>Notifications</div>
+                  {(["off", "default", "all"] as const).map((preset) => {
+                    const label = preset === "off" ? "Off" : preset === "default" ? "Default" : "All events";
+                    const selected = notifyPreset === preset;
+                    return (
                       <button
-                        onClick={() => void applyColor(null)}
-                        data-testid="sidebar-context-menu-color-clear"
-                        className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
+                        key={preset}
+                        onClick={() => void setNotifyPreset(preset)}
+                        className={`${CTX_ITEM_BASE} ${selected ? "text-text-primary" : "text-text-secondary"}`}
                       >
-                        <span className="h-2.5 w-2.5 shrink-0 rounded-full border border-surface-600" />
-                        Clear color
+                        <span className="w-3.5 shrink-0 text-center text-brand-400" aria-hidden="true">
+                          {selected ? "✓" : ""}
+                        </span>
+                        {label}
                       </button>
-                    )}
-                  </>
-                )}
-                {!readOnly && (
-                  <>
-                    <div className="border-t border-surface-700/20 my-1" />
-                    <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">
-                      Triage
-                    </div>
-                    {(() => {
-                      // Menu actions are gated by the row's current triage
-                      // state so contradictory toggles never appear in the
-                      // UI: an archived row only offers Unarchive, a snoozed
-                      // row only offers Unsnooze. A pinned row also offers
-                      // Archive/Snooze, since those are valid transitions
-                      // (the backend clears the pin) and match the TUI. The
-                      // shape helper lives in `lib/sidebarSort.ts` so it can
-                      // be unit tested. See #1581.
-                      const shape = triageMenuShape(
-                        triageStateOf({
-                          isPinned: effectivePinned,
-                          isArchived: effectiveArchived,
-                          isSnoozed: effectiveSnoozed,
-                        }),
-                      );
-                      return (
-                        <>
-                          {shape.showPin && (
-                            <button
-                              onClick={() => void togglePin()}
-                              data-testid="sidebar-context-menu-pin"
-                              className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                            >
-                              <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45" />
-                              Pin
-                            </button>
-                          )}
-                          {shape.showUnpin && (
-                            <button
-                              onClick={() => void togglePin()}
-                              data-testid="sidebar-context-menu-pin"
-                              className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                            >
-                              <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45" />
-                              Unpin
-                            </button>
-                          )}
-                          {shape.showArchive && (
-                            <button
-                              onClick={() => void toggleArchive()}
-                              data-testid="sidebar-context-menu-archive"
-                              className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                            >
-                              <Archive className="h-3.5 w-3.5 shrink-0" />
-                              Archive
-                            </button>
-                          )}
-                          {shape.showUnarchive && (
-                            <button
-                              onClick={() => void toggleArchive()}
-                              data-testid="sidebar-context-menu-archive"
-                              className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                            >
-                              <Archive className="h-3.5 w-3.5 shrink-0" />
-                              Unarchive
-                            </button>
-                          )}
-                          {shape.showSnooze && (
-                            <button
-                              onClick={openSnoozeModal}
-                              data-testid="sidebar-context-menu-snooze"
-                              className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                            >
-                              <Moon className="h-3.5 w-3.5 shrink-0" />
-                              Snooze…
-                            </button>
-                          )}
-                          {shape.showUnsnooze && (
-                            <button
-                              onClick={() => void applySnooze(null)}
-                              data-testid="sidebar-context-menu-unsnooze"
-                              className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                            >
-                              <Moon className="h-3.5 w-3.5 shrink-0" />
-                              Unsnooze
-                            </button>
-                          )}
-                          {/* Unlike the others, the unread toggle is always
-                          offered (any sort), gated only on the feature
-                          flag; the label flips to "Mark as read" when the
-                          row already carries a marker. */}
-                          {unreadIndicatorEnabled && (
-                            <button
-                              onClick={() => void toggleUnread()}
-                              data-testid="sidebar-context-menu-unread"
-                              className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
-                            >
-                              <CircleDot className="h-3.5 w-3.5 shrink-0" />
-                              {effectiveUnread ? "Mark as read" : "Mark as unread"}
-                            </button>
-                          )}
-                        </>
-                      );
-                    })()}
-                    <div className="border-t border-surface-700/20 my-1" />
-                    <button
-                      onClick={handleDelete}
-                      data-testid="sidebar-context-menu-delete"
-                      className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-status-error hover:bg-status-error/10 cursor-pointer transition-colors"
-                    >
-                      Delete
-                    </button>
-                  </>
-                )}
-              </>
-            )}
+                    );
+                  })}
+                  {!readOnly && sessionColorsEnabled && (
+                    <>
+                      <div className={CTX_SEPARATOR} />
+                      <div className={CTX_SECTION_LABEL}>Color</div>
+                      {SESSION_COLOR_OPTIONS.map((opt) => {
+                        const selected = sessionColor === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            onClick={() => void applyColor(opt.key)}
+                            data-testid={`sidebar-context-menu-color-${opt.key}`}
+                            className={`${CTX_ITEM_BASE} ${selected ? "text-text-primary" : "text-text-secondary"}`}
+                          >
+                            <span
+                              className={`h-2.5 w-2.5 mx-0.5 shrink-0 rounded-full ring-1 ring-text-primary/15 ${opt.dotClass}`}
+                              aria-hidden="true"
+                            />
+                            {opt.label}
+                            {selected && (
+                              <span className="ml-auto text-brand-400" aria-hidden="true">
+                                ✓
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                      {sessionColor && (
+                        <button
+                          onClick={() => void applyColor(null)}
+                          data-testid="sidebar-context-menu-color-clear"
+                          className={CTX_ITEM}
+                        >
+                          <span
+                            className="h-2.5 w-2.5 mx-0.5 shrink-0 rounded-full border border-surface-500/80"
+                            aria-hidden="true"
+                          />
+                          Clear color
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {!readOnly && (
+                    <>
+                      <div className={CTX_SEPARATOR} />
+                      <div className={CTX_SECTION_LABEL}>Triage</div>
+                      {(() => {
+                        // Menu actions are gated by the row's current triage
+                        // state so contradictory toggles never appear in the
+                        // UI: an archived row only offers Unarchive, a snoozed
+                        // row only offers Unsnooze. A pinned row also offers
+                        // Archive/Snooze, since those are valid transitions
+                        // (the backend clears the pin) and match the TUI. The
+                        // shape helper lives in `lib/sidebarSort.ts` so it can
+                        // be unit tested. See #1581.
+                        const shape = triageMenuShape(
+                          triageStateOf({
+                            isPinned: effectivePinned,
+                            isArchived: effectiveArchived,
+                            isSnoozed: effectiveSnoozed,
+                          }),
+                        );
+                        return (
+                          <>
+                            {shape.showPin && (
+                              <button
+                                onClick={() => void togglePin()}
+                                data-testid="sidebar-context-menu-pin"
+                                className={CTX_ITEM}
+                              >
+                                <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45 opacity-75" aria-hidden="true" />
+                                Pin
+                              </button>
+                            )}
+                            {shape.showUnpin && (
+                              <button
+                                onClick={() => void togglePin()}
+                                data-testid="sidebar-context-menu-pin"
+                                className={CTX_ITEM}
+                              >
+                                <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45 opacity-75" aria-hidden="true" />
+                                Unpin
+                              </button>
+                            )}
+                            {shape.showArchive && (
+                              <button
+                                onClick={() => void toggleArchive()}
+                                data-testid="sidebar-context-menu-archive"
+                                className={CTX_ITEM}
+                              >
+                                <Archive className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                                Archive
+                              </button>
+                            )}
+                            {shape.showUnarchive && (
+                              <button
+                                onClick={() => void toggleArchive()}
+                                data-testid="sidebar-context-menu-archive"
+                                className={CTX_ITEM}
+                              >
+                                <Archive className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                                Unarchive
+                              </button>
+                            )}
+                            {shape.showSnooze && (
+                              <button
+                                onClick={openSnoozeModal}
+                                data-testid="sidebar-context-menu-snooze"
+                                className={CTX_ITEM}
+                              >
+                                <Moon className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                                Snooze…
+                              </button>
+                            )}
+                            {shape.showUnsnooze && (
+                              <button
+                                onClick={() => void applySnooze(null)}
+                                data-testid="sidebar-context-menu-unsnooze"
+                                className={CTX_ITEM}
+                              >
+                                <Moon className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                                Unsnooze
+                              </button>
+                            )}
+                            {/* Unlike the others, the unread toggle is always
+                            offered (any sort), gated only on the feature
+                            flag; the label flips to "Mark as read" when the
+                            row already carries a marker. */}
+                            {unreadIndicatorEnabled && (
+                              <button
+                                onClick={() => void toggleUnread()}
+                                data-testid="sidebar-context-menu-unread"
+                                className={CTX_ITEM}
+                              >
+                                <CircleDot className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                                {effectiveUnread ? "Mark as read" : "Mark as unread"}
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
+                      <div className={CTX_SEPARATOR} />
+                      <button
+                        onClick={handleDelete}
+                        data-testid="sidebar-context-menu-delete"
+                        className={CTX_ITEM_DANGER}
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        Delete
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
           </div>,
           document.body,
         )}
@@ -2941,115 +3012,124 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader({
         createPortal(
           <div
             ref={menuRef}
-            data-testid="sidebar-group-context-menu"
-            className="fixed z-50 bg-surface-800 border border-surface-700 rounded-lg shadow-lg py-1 min-w-[190px] overflow-y-auto"
+            className="fixed z-50"
             style={{
               left: contextMenu.x,
               top: contextMenu.y,
-              maxHeight: "calc(100dvh - 16px)",
             }}
           >
-            {canPin && (
-              <button
-                onClick={() => {
-                  setContextMenu(null);
-                  if (group.repoPath) onPin?.(group.repoPath);
-                }}
-                data-testid="sidebar-group-context-menu-pin"
-                className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
-              >
-                Pin project
-              </button>
-            )}
-            {canUnpin && (
-              <button
-                onClick={() => {
-                  setContextMenu(null);
-                  onUnpin?.(group);
-                }}
-                data-testid="sidebar-group-context-menu-unpin"
-                className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
-              >
-                Unpin project
-              </button>
-            )}
-            {(canPin || canUnpin) && (canArchiveAll || canAppearance) && (
-              <div className="border-t border-surface-700/20 my-1" />
-            )}
-            {canArchiveAll && (
-              <button
-                onClick={() => {
-                  setContextMenu(null);
-                  onArchiveAll?.();
-                }}
-                data-testid="sidebar-group-context-menu-archive-all"
-                className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
-              >
-                {`Archive all (${archivableCount})`}
-              </button>
-            )}
-            {canArchiveAll && canAppearance && <div className="border-t border-surface-700/20 my-1" />}
-            {canAppearance && (
-              <>
+            <div
+              data-testid="sidebar-group-context-menu"
+              className={CTX_MENU_SURFACE}
+              style={{
+                maxHeight: "calc(100dvh - 16px)",
+              }}
+            >
+              {canPin && (
                 <button
                   onClick={() => {
                     setContextMenu(null);
-                    setRenameValue(group.alias ?? group.defaultDisplayName);
-                    setRenaming(true);
-                    requestAnimationFrame(() => renameRef.current?.select());
+                    if (group.repoPath) onPin?.(group.repoPath);
                   }}
-                  data-testid="sidebar-group-context-menu-rename"
-                  className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
+                  data-testid="sidebar-group-context-menu-pin"
+                  className={CTX_ITEM}
                 >
-                  Rename
+                  <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45 opacity-75" aria-hidden="true" />
+                  Pin project
                 </button>
-                {group.alias && (
+              )}
+              {canUnpin && (
+                <button
+                  onClick={() => {
+                    setContextMenu(null);
+                    onUnpin?.(group);
+                  }}
+                  data-testid="sidebar-group-context-menu-unpin"
+                  className={CTX_ITEM}
+                >
+                  <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45 opacity-75" aria-hidden="true" />
+                  Unpin project
+                </button>
+              )}
+              {(canPin || canUnpin) && (canArchiveAll || canAppearance) && <div className={CTX_SEPARATOR} />}
+              {canArchiveAll && (
+                <button
+                  onClick={() => {
+                    setContextMenu(null);
+                    onArchiveAll?.();
+                  }}
+                  data-testid="sidebar-group-context-menu-archive-all"
+                  className={CTX_ITEM}
+                >
+                  <Archive className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                  {`Archive all (${archivableCount})`}
+                </button>
+              )}
+              {canArchiveAll && canAppearance && <div className={CTX_SEPARATOR} />}
+              {canAppearance && (
+                <>
                   <button
                     onClick={() => {
                       setContextMenu(null);
-                      onUpdateAppearance(group.id, { alias: null });
+                      setRenameValue(group.alias ?? group.defaultDisplayName);
+                      setRenaming(true);
+                      requestAnimationFrame(() => renameRef.current?.select());
                     }}
-                    className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
+                    data-testid="sidebar-group-context-menu-rename"
+                    className={CTX_ITEM}
                   >
-                    Clear alias
+                    <Pencil className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                    Rename
                   </button>
-                )}
-                <div className="border-t border-surface-700/20 my-1" />
-                <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">
-                  Background
-                </div>
-                <div className="grid grid-cols-4 gap-1 px-3 py-1.5">
-                  {REPO_COLOR_OPTIONS.map((option) => (
+                  {group.alias && (
                     <button
-                      key={option.id}
+                      onClick={() => {
+                        setContextMenu(null);
+                        onUpdateAppearance(group.id, { alias: null });
+                      }}
+                      className={CTX_ITEM}
+                    >
+                      <X className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      Clear alias
+                    </button>
+                  )}
+                  <div className={CTX_SEPARATOR} />
+                  <div className={CTX_SECTION_LABEL}>Background</div>
+                  <div className="grid grid-cols-4 gap-1.5 px-2 py-1.5">
+                    {REPO_COLOR_OPTIONS.map((option) => (
+                      <button
+                        key={option.id}
+                        type="button"
+                        onClick={() => {
+                          setContextMenu(null);
+                          onUpdateAppearance(group.id, { color: option.id });
+                        }}
+                        data-testid={`sidebar-group-color-${option.id}`}
+                        aria-label={`Set ${option.label} background`}
+                        className={`h-8 rounded-lg border cursor-pointer transition-all hover:scale-105 ${
+                          group.color === option.id
+                            ? "border-text-primary ring-1 ring-text-primary/40"
+                            : "border-surface-700/60"
+                        }`}
+                        style={repoSwatchStyle(option.id)}
+                      />
+                    ))}
+                    <button
                       type="button"
                       onClick={() => {
                         setContextMenu(null);
-                        onUpdateAppearance(group.id, { color: option.id });
+                        onUpdateAppearance(group.id, { color: null });
                       }}
-                      data-testid={`sidebar-group-color-${option.id}`}
-                      aria-label={`Set ${option.label} background`}
-                      className={`h-8 rounded-md border cursor-pointer transition-colors ${
-                        group.color === option.id ? "border-text-primary" : "border-surface-700"
-                      }`}
-                      style={repoSwatchStyle(option.id)}
-                    />
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setContextMenu(null);
-                      onUpdateAppearance(group.id, { color: null });
-                    }}
-                    data-testid="sidebar-group-color-clear"
-                    aria-label="Clear background"
-                    className="h-8 rounded-md border border-surface-700 bg-surface-900 text-[10px] font-mono text-text-dim cursor-pointer hover:bg-surface-700/40"
-                  >
-                    None
-                  </button>
-                </div>
-              </>
-            )}
+                      data-testid="sidebar-group-color-clear"
+                      aria-label="Clear background"
+                      className="liquid-glass-item liquid-glass-field h-8 rounded-lg border border-surface-700/60 text-[10px] font-mono text-text-dim cursor-pointer"
+                    >
+                      None
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           </div>,
           document.body,
         )}
@@ -3063,7 +3143,9 @@ function workspaceMatchesFilter(ws: Workspace, q: string): boolean {
     ws.projectPath.toLowerCase().includes(q) ||
     (ws.branch?.toLowerCase().includes(q) ?? false) ||
     ws.agents.some((a) => a.toLowerCase().includes(q)) ||
-    ws.sessions.some((s) => s.title.toLowerCase().includes(q))
+    ws.sessions.some(
+      (s) => s.title.toLowerCase().includes(q) || (s.ssh_host ? `ssh:${s.ssh_host}`.toLowerCase().includes(q) : false),
+    )
   );
 }
 
@@ -3130,6 +3212,7 @@ export function WorkspaceSidebar({
   onStopSession,
   onStartSession,
   onSwitchView,
+  onAskAgent,
   readOnly,
   canManageProjects = true,
   sortMode,
@@ -3955,6 +4038,7 @@ export function WorkspaceSidebar({
                                     onStart={onStartSession}
                                     onSwitchView={onSwitchView}
                                     onCreateSession={onCreateSession}
+                                    onAskAgent={onAskAgent}
                                     readOnly={readOnly}
                                     optimistic={triage.optimisticFor(v.workspace.id)}
                                     onPinToggle={triage.pinToggle}
@@ -4063,6 +4147,7 @@ export function WorkspaceSidebar({
                                 onStop={onStopSession}
                                 onStart={onStartSession}
                                 onSwitchView={onSwitchView}
+                                onAskAgent={onAskAgent}
                                 readOnly={readOnly}
                                 optimistic={triage.optimisticFor(v.workspace.id)}
                                 onPinToggle={triage.pinToggle}
@@ -4140,6 +4225,7 @@ export function WorkspaceSidebar({
                                 onStop={onStopSession}
                                 onStart={onStartSession}
                                 onSwitchView={onSwitchView}
+                                onAskAgent={onAskAgent}
                                 readOnly={readOnly}
                                 optimistic={triage.optimisticFor(v.workspace.id)}
                                 onPinToggle={triage.pinToggle}
@@ -4226,6 +4312,7 @@ export function WorkspaceSidebar({
                       onStop={onStopSession}
                       onStart={onStartSession}
                       onSwitchView={onSwitchView}
+                      onAskAgent={onAskAgent}
                       readOnly={readOnly}
                       optimistic={triage.optimisticFor(v.workspace.id)}
                       onPinToggle={triage.pinToggle}

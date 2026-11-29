@@ -637,9 +637,15 @@ mod tests {
         global.tmux.mouse = TmuxSettingMode::Enabled;
         global.tmux.status_bar = TmuxSettingMode::Enabled;
         global.tmux.clipboard = TmuxSettingMode::Enabled;
+        global.tmux.escape_time = TmuxSettingMode::Enabled;
 
         let profile = profile_from(json!({
-            "tmux": {"mouse": "disabled", "status_bar": "disabled", "clipboard": "disabled"}
+            "tmux": {
+                "mouse": "disabled",
+                "status_bar": "disabled",
+                "clipboard": "disabled",
+                "escape_time": "disabled"
+            }
         }));
         let merged = merge_configs(global.clone(), &profile);
 

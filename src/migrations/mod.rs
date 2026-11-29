@@ -33,13 +33,14 @@ mod v022_prune_tuning_settings;
 mod v023_clear_structured_container_error;
 mod v024_backfill_detect_as;
 mod v025_reenable_confirm_delete;
+mod v026_rewrite_hook_strings_for_gato_binary;
 
 use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 25;
+const CURRENT_VERSION: u32 = 26;
 const VERSION_FILE: &str = ".schema_version";
 
 struct Migration {
@@ -174,6 +175,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "reenable_confirm_delete",
         run: v025_reenable_confirm_delete::run,
     },
+    Migration {
+        version: 26,
+        name: "rewrite_hook_strings_for_gato_binary",
+        run: v026_rewrite_hook_strings_for_gato_binary::run,
+    },
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -224,7 +230,11 @@ pub fn run_migrations() -> Result<()> {
 
 /// Get the current schema version by checking all possible locations.
 fn get_current_version() -> u32 {
-    for dir in get_all_possible_dirs() {
+    get_current_version_in(&get_all_possible_dirs())
+}
+
+fn get_current_version_in(dirs: &[PathBuf]) -> u32 {
+    for dir in dirs {
         let version_file = dir.join(VERSION_FILE);
         if let Ok(content) = fs::read_to_string(&version_file) {
             if let Ok(version) = content.trim().parse::<u32>() {
@@ -244,20 +254,51 @@ fn set_version(version: u32) -> Result<()> {
     Ok(())
 }
 
-/// Returns all directories where app data might exist (for migration discovery).
+/// Returns all directories where app data might exist (for migration discovery),
+/// including Armada and legacy Agent of Empires fallback locations so installs
+/// upgrading in place (e.g. `~/.agent-of-empires`) do not re-run migrations
+/// from version 0 on every launch.
 fn get_all_possible_dirs() -> Vec<PathBuf> {
+    let home = dirs::home_dir();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let xdg = crate::session::xdg_config_base().ok();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let xdg: Option<PathBuf> = None;
+
+    possible_dirs_from(home.as_deref(), xdg.as_deref())
+}
+
+fn possible_dirs_from(
+    home: Option<&std::path::Path>,
+    xdg: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
-    // Home-dotfile location: the macOS default, the pre-XDG Linux location, and
-    // the only location on Windows.
-    if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join(crate::session::APP_DIR_NAME_OTHER));
-    }
+    // Order matches `session::get_app_dir_path`: newest brand first (gato ->
+    // armada -> legacy agent-of-empires), checking both XDG and home-dotfile
+    // locations without creating any directories.
+    let pairs = [
+        (
+            crate::session::APP_DIR_NAME_XDG,
+            crate::session::APP_DIR_NAME_OTHER,
+        ),
+        (
+            crate::session::ARMADA_APP_DIR_NAME_XDG,
+            crate::session::ARMADA_APP_DIR_NAME_OTHER,
+        ),
+        (
+            crate::session::LEGACY_APP_DIR_NAME_XDG,
+            crate::session::LEGACY_APP_DIR_NAME_OTHER,
+        ),
+    ];
 
-    // XDG location: always current on Linux, and the opt-in layout on macOS.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Ok(base) = crate::session::xdg_config_base() {
-        dirs.push(base.join(crate::session::APP_DIR_NAME_XDG));
+    for (xdg_name, dot_name) in pairs {
+        if let Some(base) = xdg {
+            dirs.push(base.join(xdg_name));
+        }
+        if let Some(h) = home {
+            dirs.push(h.join(dot_name));
+        }
     }
 
     dirs
@@ -286,5 +327,25 @@ mod tests {
         if let Some(last) = MIGRATIONS.last() {
             assert_eq!(CURRENT_VERSION, last.version);
         }
+    }
+
+    #[test]
+    fn test_get_current_version_finds_legacy_agent_of_empires_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let xdg = home.join(".config");
+
+        let legacy = home.join(crate::session::LEGACY_APP_DIR_NAME_OTHER);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(VERSION_FILE), "25").unwrap();
+
+        let dirs = possible_dirs_from(Some(home), Some(&xdg));
+        assert_eq!(get_current_version_in(&dirs), 25);
+
+        // A newer gato dir takes precedence over the legacy fallback.
+        let gato = home.join(crate::session::APP_DIR_NAME_OTHER);
+        fs::create_dir_all(&gato).unwrap();
+        fs::write(gato.join(VERSION_FILE), "26").unwrap();
+        assert_eq!(get_current_version_in(&dirs), 26);
     }
 }
