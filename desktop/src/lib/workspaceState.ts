@@ -1,27 +1,57 @@
 /**
- * Versioned workspace continuity persistence for Gato Desktop.
+ * Versioned workspace & per-session resume continuity store for Gato Desktop.
  *
- * Persists full workspace state in `localStorage["gato.desktop.workspace-state.v1"]`:
+ * Persists full workspace state in `localStorage["gato.desktop.workspace-state.v1"]`
+ * and mirrors debounced snapshots to `<app_dir>/desktop-state/resume-state.json`
+ * (via `registerWorkspaceDiskSaver`):
  * - Active `selectedSessionId` and `selectedProfile`
- * - Bounded LRU (max 60 records) of per-session view state:
- *   `primaryTab`, `secondaryTab`, `splitOpen`, `splitRatio`,
- *   `previewFilePath`, `localhostUrl`
- * - Global layout: `sidebarWidth`, `sidebarCollapsed`, `chatDrawerOpen`
+ * - Bounded LRU (max 120 records) of per-session resume/view state:
+ *   - Stage layout: `primaryTab`, `secondaryTab`, `splitOpen`, `splitRatio`,
+ *     `previewFilePath`, `localhostUrl`
+ *   - Visit/leave timestamps: `lastVisitedAt`, `lastLeftAt`, `updatedAt`
+ *   - Files pane: `fileScrollTop`, `fileTreeScrollTop`, `fileFilter`, `fileShowTree`
+ *   - Diff pane: `diffFilePath`, `diffRepoName`, `diffScrollTop`, `diffShowFileList`,
+ *     unsent queued `diffComments` (cap 50, 4 KiB/body), `diffComposerDraft`
+ *   - Preview pane: `previewViewportMode`, `previewUrlDraft`
+ *   - Chat pane: `chatScroll`, `chatSearchOpen`, `chatSearchQuery`, `hasChatDraft`,
+ *     `chatDraft` (cap 8 KiB)
+ *   - Terminal pane: `terminalScrollByKind` (`agent`, `terminal`, `container_terminal`, `lazygit`)
+ *   - Peer chat drawer: `peerChatSelectedPeerId`, `peerChatTarget`, `peerChatKind`,
+ *     `peerChatDraft` (cap 8 KiB), `peerChatScroll`
+ *   - Derived sidebar cue: `lastSummary` & `summaryKind`
+ * - Global layout: `sidebarWidth`, `sidebarCollapsed`, `chatDrawerOpen`, `chatDrawerWide`
  *
- * Migration & hydration invariants:
- * - Seamlessly migrates existing legacy keys (`SELECTED_SESSION_STORAGE_KEY`,
- *   `SELECTED_PROFILE_STORAGE_KEY`, `SIDEBAR_WIDTH_KEY`, `SIDEBAR_COLLAPSED_KEY`,
- *   `SPLIT_OPEN_KEY`, `SPLIT_RATIO_STORAGE_KEY`) on first load and keeps them
- *   in sync on writes.
- * - Never overwrites a persisted `selectedSessionId` during initial empty-session
- *   hydration before disk/daemon sessions finish loading.
+ * Performance & reactivity invariants:
+ * - In-memory singleton cache avoids repeated `localStorage.getItem` / `JSON.parse`.
+ * - High-frequency scroll/draft patches update RAM in O(1) and debounce `localStorage`
+ *   writes (350ms) and Rust disk mirror writes (1200ms); structural transitions,
+ *   tab/file/comment changes, `visibilitychange:hidden`, and `beforeunload`/`pagehide`
+ *   flush immediately via `flushWorkspaceState()`.
+ * - Per-session `subscribeSessionBookmark` (`useSyncExternalStore`) emits ONLY when
+ *   sidebar-visible bookmark metadata (`lastLeftAt`, `lastSummary`, `summaryKind`,
+ *   `hasDraft`, `diffCommentCount`, etc.) changes — noisy scroll updates cause
+ *   ZERO sidebar re-renders.
  */
 
+import type { PtyPaneKind } from "./ipc";
 import type { SplitRightTab, StageTab } from "./uiTypes";
 
 export const WORKSPACE_STATE_STORAGE_KEY = "gato.desktop.workspace-state.v1";
 export const WORKSPACE_STATE_VERSION = 1 as const;
-export const MAX_SAVED_SESSION_VIEWS = 60;
+export const MAX_SAVED_SESSION_VIEWS = 120;
+
+// Bounded field & payload caps
+export const MAX_DIFF_COMMENTS = 50;
+export const MAX_DIFF_COMMENT_BODY_CHARS = 4096;
+export const MAX_DIFF_SNIPPET_CHARS = 256;
+export const MAX_CHAT_DRAFT_CHARS = 8192;
+export const MAX_PEER_CHAT_DRAFT_CHARS = 8192;
+export const MAX_FILTER_QUERY_CHARS = 256;
+export const MAX_DISK_RESUME_STATE_BYTES = 1024 * 1024; // 1 MiB
+
+// Debounce intervals
+export const LOCAL_STORAGE_DEBOUNCE_MS = 350;
+export const DISK_MIRROR_DEBOUNCE_MS = 1200;
 
 // Legacy localStorage keys migrated & kept in sync for seamless upgrades
 export const LEGACY_SELECTED_SESSION_KEY = "gato.desktop.selectedSessionId";
@@ -62,6 +92,13 @@ const SPLIT_RIGHT_TAB_SET: ReadonlySet<SplitRightTab> = new Set([
   "preview",
 ]);
 
+const PTY_PANE_KIND_SET: ReadonlySet<PtyPaneKind> = new Set([
+  "agent",
+  "terminal",
+  "container_terminal",
+  "lazygit",
+]);
+
 const TAB_ALIASES: Record<string, StageTab> = {
   raw: "agent",
   shell: "terminal",
@@ -69,7 +106,74 @@ const TAB_ALIASES: Record<string, StageTab> = {
   localhost: "preview",
 };
 
+const HIGH_FREQUENCY_PATCH_KEYS: ReadonlySet<string> = new Set([
+  "fileScrollTop",
+  "fileTreeScrollTop",
+  "fileFilter",
+  "diffScrollTop",
+  "diffComposerDraft",
+  "previewUrlDraft",
+  "chatScroll",
+  "chatSearchQuery",
+  "chatDraft",
+  "terminalScrollByKind",
+  "peerChatDraft",
+  "peerChatScroll",
+]);
+
+// ============================================================================
+// Data Model Contracts
+// ============================================================================
+
+export interface ScrollBookmark {
+  atBottom: boolean;
+  /** Pixels from bottom (chat / peer drawer) or lines from bottom (terminal). */
+  offsetFromBottom: number;
+}
+
+export interface PersistedDiffComment {
+  id: string;
+  filePath: string;
+  line: number;
+  side: "new" | "old";
+  codeSnippet: string;
+  body: string;
+}
+
+export interface PersistedDiffComposerDraft {
+  lineKey: string;
+  filePath: string;
+  line: number;
+  side: "new" | "old";
+  codeSnippet: string;
+  text: string;
+}
+
+export type SessionResumeSummaryKind = StageTab;
+
+export interface SessionResumeSummary {
+  summary: string;
+  kind: SessionResumeSummaryKind;
+}
+
+export interface SessionBookmarkSnapshot {
+  sessionId: string;
+  lastLeftAt: number;
+  lastVisitedAt: number;
+  lastSummary: string;
+  summaryKind: SessionResumeSummaryKind;
+  hasDraft: boolean;
+  diffCommentCount: number;
+  primaryTab: StageTab;
+  secondaryTab: SplitRightTab;
+  splitOpen: boolean;
+  previewFilePath: string | null;
+  diffFilePath: string | null;
+  localhostUrl: string | null;
+}
+
 export interface SessionViewState {
+  // Stage tabs & split layout
   primaryTab: StageTab;
   secondaryTab: SplitRightTab;
   splitOpen: boolean;
@@ -77,12 +181,56 @@ export interface SessionViewState {
   previewFilePath: string | null;
   localhostUrl: string | null;
   updatedAt: number;
+
+  // Visit & leave timestamps (Unix epoch ms; 0 when unrecorded)
+  lastVisitedAt: number;
+  lastLeftAt: number;
+
+  // FilePreviewPane state
+  fileScrollTop: number;
+  fileTreeScrollTop: number;
+  fileFilter: string;
+  fileShowTree: boolean | null;
+
+  // DiffReviewPane state (including unsent review comments & inline composer draft)
+  diffFilePath: string | null;
+  diffRepoName: string | null;
+  diffScrollTop: number;
+  diffShowFileList: boolean | null;
+  diffComments: PersistedDiffComment[];
+  diffComposerDraft: PersistedDiffComposerDraft | null;
+
+  // LocalhostPreviewPane state
+  previewViewportMode: "desktop" | "mobile";
+  previewUrlDraft: string | null;
+
+  // SessionChatPane state
+  chatScroll: ScrollBookmark;
+  chatSearchOpen: boolean;
+  chatSearchQuery: string;
+  hasChatDraft: boolean;
+  chatDraft: string;
+
+  // TerminalPane scroll position per pane kind
+  terminalScrollByKind: Partial<Record<PtyPaneKind, ScrollBookmark>>;
+
+  // AgentChatDrawer per-session state
+  peerChatSelectedPeerId: string | null;
+  peerChatTarget: string | null;
+  peerChatKind: "message" | "ask";
+  peerChatDraft: string;
+  peerChatScroll: ScrollBookmark;
+
+  // Derived concise resume summary
+  lastSummary: string;
+  summaryKind: SessionResumeSummaryKind;
 }
 
 export interface GlobalLayoutState {
   sidebarWidth: number;
   sidebarCollapsed: boolean;
   chatDrawerOpen: boolean;
+  chatDrawerWide?: boolean;
 }
 
 export interface WorkspaceState {
@@ -101,13 +249,30 @@ export interface WorkspaceState {
   sessions: Record<string, SessionViewState>;
 }
 
-export type SessionViewPatch = Partial<Omit<SessionViewState, "updatedAt">>;
+export type SessionViewPatch = Partial<
+  Omit<SessionViewState, "updatedAt" | "lastSummary" | "summaryKind">
+>;
 export type GlobalLayoutPatch = Partial<GlobalLayoutState>;
+
+export interface UpdateSessionViewOptions {
+  /** Force immediate synchronous localStorage flush (true) or debounced flush (false). */
+  immediate?: boolean;
+  /** Optional custom Storage (mostly for isolated unit tests). */
+  storage?: Storage | null;
+  /** Optional timestamp override for deterministic tests. */
+  nowMs?: number;
+}
+
+export const DEFAULT_SCROLL_BOOKMARK: ScrollBookmark = {
+  atBottom: true,
+  offsetFromBottom: 0,
+};
 
 export const DEFAULT_GLOBAL_LAYOUT: GlobalLayoutState = {
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
   sidebarCollapsed: false,
   chatDrawerOpen: false,
+  chatDrawerWide: false,
 };
 
 export const DEFAULT_SESSION_VIEW_STATE: SessionViewState = {
@@ -118,15 +283,50 @@ export const DEFAULT_SESSION_VIEW_STATE: SessionViewState = {
   previewFilePath: null,
   localhostUrl: null,
   updatedAt: 0,
+  lastVisitedAt: 0,
+  lastLeftAt: 0,
+  fileScrollTop: 0,
+  fileTreeScrollTop: 0,
+  fileFilter: "",
+  fileShowTree: null,
+  diffFilePath: null,
+  diffRepoName: null,
+  diffScrollTop: 0,
+  diffShowFileList: null,
+  diffComments: [],
+  diffComposerDraft: null,
+  previewViewportMode: "desktop",
+  previewUrlDraft: null,
+  chatScroll: { atBottom: true, offsetFromBottom: 0 },
+  chatSearchOpen: false,
+  chatSearchQuery: "",
+  hasChatDraft: false,
+  chatDraft: "",
+  terminalScrollByKind: {},
+  peerChatSelectedPeerId: null,
+  peerChatTarget: null,
+  peerChatKind: "message",
+  peerChatDraft: "",
+  peerChatScroll: { atBottom: true, offsetFromBottom: 0 },
+  lastSummary: "Chat",
+  summaryKind: "chat",
 };
 
 export function createDefaultSessionViewState(
   overrides?: Partial<SessionViewState>
 ): SessionViewState {
-  return {
+  const base: SessionViewState = {
     ...DEFAULT_SESSION_VIEW_STATE,
+    diffComments: [],
+    chatScroll: { ...DEFAULT_SCROLL_BOOKMARK },
+    terminalScrollByKind: {},
+    peerChatScroll: { ...DEFAULT_SCROLL_BOOKMARK },
     ...overrides,
   };
+  const derived = deriveSessionResumeSummary(base);
+  base.lastSummary = derived.summary;
+  base.summaryKind = derived.kind;
+  return base;
 }
 
 export function createDefaultWorkspaceState(): WorkspaceState {
@@ -141,6 +341,10 @@ export function createDefaultWorkspaceState(): WorkspaceState {
     sessions: {},
   };
 }
+
+// ============================================================================
+// Storage Resolution & Sanitization Helpers
+// ============================================================================
 
 function getDefaultStorage(): Storage | null {
   try {
@@ -239,6 +443,23 @@ export function sanitizeLocalhostUrl(raw: unknown): string | null {
   return trimmed;
 }
 
+function sanitizeOptionalString(
+  raw: unknown,
+  maxLen: number = MAX_STRING_FIELD_LEN
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function sanitizeBoundedText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== "string") return "";
+  if (raw.length === 0) return "";
+  const cleaned = raw.includes("\0") ? raw.replace(/\0/g, "") : raw;
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
 function normalizeTimestamp(raw: unknown): number {
   if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
     return Math.floor(raw);
@@ -246,29 +467,356 @@ function normalizeTimestamp(raw: unknown): number {
   return 0;
 }
 
+function normalizeNonNegInt(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw);
+  }
+  return 0;
+}
+
+function normalizeNullableBool(raw: unknown): boolean | null {
+  return typeof raw === "boolean" ? raw : null;
+}
+
+export function normalizeScrollBookmark(raw: unknown): ScrollBookmark {
+  if (!raw || typeof raw !== "object") {
+    return { atBottom: true, offsetFromBottom: 0 };
+  }
+  const obj = raw as Record<string, unknown>;
+  const atBottom = typeof obj.atBottom === "boolean" ? obj.atBottom : true;
+  if (atBottom) {
+    return { atBottom: true, offsetFromBottom: 0 };
+  }
+  const offset = normalizeNonNegInt(obj.offsetFromBottom);
+  return { atBottom: false, offsetFromBottom: offset };
+}
+
+function normalizeDiffComments(raw: unknown): PersistedDiffComment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PersistedDiffComment[] = [];
+  for (let i = 0; i < raw.length && out.length < MAX_DIFF_COMMENTS; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const id = sanitizeOptionalString(obj.id, 128);
+    const filePath = sanitizePreviewFilePath(obj.filePath);
+    const body = sanitizeBoundedText(obj.body, MAX_DIFF_COMMENT_BODY_CHARS).trim();
+    const line =
+      typeof obj.line === "number" && Number.isFinite(obj.line) && obj.line >= 1
+        ? Math.floor(obj.line)
+        : 0;
+    if (!id || !filePath || !body || line <= 0) continue;
+    const side: "new" | "old" = obj.side === "old" ? "old" : "new";
+    const codeSnippet = sanitizeBoundedText(obj.codeSnippet, MAX_DIFF_SNIPPET_CHARS);
+    out.push({ id, filePath, line, side, codeSnippet, body });
+  }
+  return out;
+}
+
+function normalizeDiffComposerDraft(raw: unknown): PersistedDiffComposerDraft | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const lineKey = sanitizeOptionalString(obj.lineKey, 128);
+  const filePath = sanitizePreviewFilePath(obj.filePath);
+  const text = sanitizeBoundedText(obj.text, MAX_DIFF_COMMENT_BODY_CHARS);
+  const line =
+    typeof obj.line === "number" && Number.isFinite(obj.line) && obj.line >= 1
+      ? Math.floor(obj.line)
+      : 0;
+  if (!lineKey || !filePath || line <= 0 || text.length === 0) {
+    return null;
+  }
+  const side: "new" | "old" = obj.side === "old" ? "old" : "new";
+  const codeSnippet = sanitizeBoundedText(obj.codeSnippet, MAX_DIFF_SNIPPET_CHARS);
+  return { lineKey, filePath, line, side, codeSnippet, text };
+}
+
+function normalizeTerminalScrollMap(
+  raw: unknown
+): Partial<Record<PtyPaneKind, ScrollBookmark>> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Partial<Record<PtyPaneKind, ScrollBookmark>> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!PTY_PANE_KIND_SET.has(k as PtyPaneKind)) continue;
+    const norm = normalizeScrollBookmark(v);
+    out[k as PtyPaneKind] = norm;
+  }
+  return out;
+}
+
+// ============================================================================
+// Resume Summary & Formatting Helpers
+// ============================================================================
+
+function basenameOfPath(rawPath: string | null | undefined): string {
+  if (!rawPath) return "";
+  const cleaned = rawPath.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const idx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+}
+
+function extractPreviewPortLabel(url: string | null | undefined): string {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    if (parsed.port) return `:${parsed.port}`;
+    if (
+      parsed.hostname &&
+      parsed.hostname !== "localhost" &&
+      parsed.hostname !== "127.0.0.1"
+    ) {
+      return parsed.hostname;
+    }
+  } catch {
+    const m = /:(\d{2,5})\b/.exec(url);
+    if (m) return `:${m[1]}`;
+  }
+  return "";
+}
+
+function describeSingleTab(
+  tab: StageTab,
+  state: Pick<SessionViewState, "previewFilePath" | "diffFilePath" | "localhostUrl">
+): SessionResumeSummary {
+  switch (tab) {
+    case "files": {
+      const name = basenameOfPath(state.previewFilePath);
+      return { summary: name ? `Files · ${name}` : "Files", kind: "files" };
+    }
+    case "diff": {
+      const name = basenameOfPath(state.diffFilePath);
+      return { summary: name ? `Diff · ${name}` : "Diff", kind: "diff" };
+    }
+    case "preview": {
+      const port = extractPreviewPortLabel(state.localhostUrl);
+      return { summary: port ? `Preview · ${port}` : "Preview", kind: "preview" };
+    }
+    case "terminal":
+      return { summary: "Shell", kind: "terminal" };
+    case "lazygit":
+      return { summary: "Lazygit", kind: "lazygit" };
+    case "agent":
+      return { summary: "Raw PTY", kind: "agent" };
+    case "chat":
+    default:
+      return { summary: "Chat", kind: "chat" };
+  }
+}
+
+/**
+ * Derive a concise, sidebar-ready "where left off" summary & icon kind from a
+ * session's view state (e.g. `"Files · App.tsx"`, `"Diff · chat.rs"`,
+ * `"Chat + Shell"`, `"Preview · :5173"`, `"Raw PTY"`, `"Chat"`).
+ */
+export function deriveSessionResumeSummary(
+  state: Pick<
+    SessionViewState,
+    | "primaryTab"
+    | "secondaryTab"
+    | "splitOpen"
+    | "previewFilePath"
+    | "diffFilePath"
+    | "localhostUrl"
+  >
+): SessionResumeSummary {
+  if (!state.splitOpen) {
+    return describeSingleTab(state.primaryTab, state);
+  }
+
+  const leftTab: StageTab = state.primaryTab === "agent" ? "agent" : "chat";
+  const rightTab: SplitRightTab =
+    state.secondaryTab === leftTab
+      ? leftTab === "chat"
+        ? "agent"
+        : "chat"
+      : state.secondaryTab;
+
+  const leftLabel = leftTab === "agent" ? "Raw PTY" : "Chat";
+  switch (rightTab) {
+    case "files": {
+      const name = basenameOfPath(state.previewFilePath);
+      return {
+        summary: name ? `Files · ${name}` : `${leftLabel} + Files`,
+        kind: "files",
+      };
+    }
+    case "diff": {
+      const name = basenameOfPath(state.diffFilePath);
+      return {
+        summary: name ? `Diff · ${name}` : `${leftLabel} + Diff`,
+        kind: "diff",
+      };
+    }
+    case "preview": {
+      const port = extractPreviewPortLabel(state.localhostUrl);
+      return {
+        summary: port ? `Preview · ${port}` : `${leftLabel} + Preview`,
+        kind: "preview",
+      };
+    }
+    case "terminal":
+      return { summary: `${leftLabel} + Shell`, kind: "terminal" };
+    case "lazygit":
+      return { summary: `${leftLabel} + Lazygit`, kind: "lazygit" };
+    case "agent":
+      return { summary: "Chat + Raw PTY", kind: "agent" };
+    case "chat":
+      return { summary: "Raw PTY + Chat", kind: "chat" };
+  }
+}
+
+const BOOKMARK_MONTH_DAY_FMT = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+});
+
+const BOOKMARK_FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+/** Format a `lastLeftAt` epoch ms into a crisp relative sidebar label (`Left just now`, `Left 5m`, `Left 2h`, `Left 3d`). */
+export function formatRelativeLeftAge(
+  timestampMs: number,
+  nowMs: number = Date.now()
+): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
+  if (diffSec < 45) return "Left just now";
+  if (diffSec < 3600) return `Left ${Math.max(1, Math.floor(diffSec / 60))}m`;
+  if (diffSec < 86_400) return `Left ${Math.floor(diffSec / 3600)}h`;
+  if (diffSec < 86_400 * 14) return `Left ${Math.floor(diffSec / 86_400)}d`;
+  try {
+    return `Left ${BOOKMARK_MONTH_DAY_FMT.format(new Date(timestampMs))}`;
+  } catch {
+    return "";
+  }
+}
+
+/** Build a rich native hover tooltip describing exact local leave time, full path, and draft state. */
+export function formatSessionBookmarkTooltip(
+  bookmark: SessionBookmarkSnapshot
+): string {
+  const parts: string[] = [];
+  if (bookmark.lastLeftAt > 0) {
+    try {
+      parts.push(`Last left ${BOOKMARK_FULL_TIME_FMT.format(new Date(bookmark.lastLeftAt))}`);
+    } catch {
+      parts.push("Last left recently");
+    }
+  }
+  if (bookmark.splitOpen) {
+    parts.push(`Split · ${bookmark.lastSummary}`);
+  } else {
+    parts.push(bookmark.lastSummary);
+  }
+  if (bookmark.summaryKind === "files" && bookmark.previewFilePath) {
+    parts.push(bookmark.previewFilePath);
+  } else if (bookmark.summaryKind === "diff" && bookmark.diffFilePath) {
+    parts.push(bookmark.diffFilePath);
+  } else if (bookmark.summaryKind === "preview" && bookmark.localhostUrl) {
+    parts.push(bookmark.localhostUrl);
+  }
+  if (bookmark.diffCommentCount > 0) {
+    parts.push(
+      `${bookmark.diffCommentCount} unsent review ${
+        bookmark.diffCommentCount === 1 ? "note" : "notes"
+      }`
+    );
+  }
+  if (bookmark.hasDraft) {
+    parts.push("Unsent draft");
+  }
+  return parts.join(" · ");
+}
+
+// ============================================================================
+// Normalization & LRU Pruning
+// ============================================================================
+
 export function normalizeSessionViewState(
   raw: unknown,
   fallbackSplitRatio: number = DEFAULT_SPLIT_RATIO
 ): SessionViewState {
   const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const splitOpen = typeof obj.splitOpen === "boolean" ? obj.splitOpen : false;
+  const primaryTab = normalizeStageTab(obj.primaryTab, "chat");
+  const secondaryTab = normalizeSplitRightTab(obj.secondaryTab, "terminal");
+  const previewFilePath = sanitizePreviewFilePath(obj.previewFilePath);
+  const localhostUrl = sanitizeLocalhostUrl(obj.localhostUrl);
+  const diffFilePath = sanitizePreviewFilePath(obj.diffFilePath);
+  const chatDraft = sanitizeBoundedText(obj.chatDraft, MAX_CHAT_DRAFT_CHARS);
+  const hasChatDraft = Boolean(obj.hasChatDraft) || chatDraft.trim().length > 0;
+  const peerChatDraft = sanitizeBoundedText(obj.peerChatDraft, MAX_PEER_CHAT_DRAFT_CHARS);
+  const previewViewportMode: "desktop" | "mobile" =
+    obj.previewViewportMode === "mobile" ? "mobile" : "desktop";
+  const peerChatKind: "message" | "ask" =
+    obj.peerChatKind === "ask" ? "ask" : "message";
+
+  const derived = deriveSessionResumeSummary({
+    primaryTab,
+    secondaryTab,
+    splitOpen,
+    previewFilePath,
+    diffFilePath,
+    localhostUrl,
+  });
+
   return {
-    primaryTab: normalizeStageTab(obj.primaryTab, "chat"),
-    secondaryTab: normalizeSplitRightTab(obj.secondaryTab, "terminal"),
+    primaryTab,
+    secondaryTab,
     splitOpen,
     splitRatio:
       obj.splitRatio !== undefined
         ? clampSplitRatio(obj.splitRatio)
         : clampSplitRatio(fallbackSplitRatio),
-    previewFilePath: sanitizePreviewFilePath(obj.previewFilePath),
-    localhostUrl: sanitizeLocalhostUrl(obj.localhostUrl),
+    previewFilePath,
+    localhostUrl,
     updatedAt: normalizeTimestamp(obj.updatedAt),
+    lastVisitedAt: normalizeTimestamp(obj.lastVisitedAt),
+    lastLeftAt: normalizeTimestamp(obj.lastLeftAt),
+    fileScrollTop: normalizeNonNegInt(obj.fileScrollTop),
+    fileTreeScrollTop: normalizeNonNegInt(obj.fileTreeScrollTop),
+    fileFilter: sanitizeBoundedText(obj.fileFilter, MAX_FILTER_QUERY_CHARS),
+    fileShowTree: normalizeNullableBool(obj.fileShowTree),
+    diffFilePath,
+    diffRepoName: sanitizeOptionalString(obj.diffRepoName, 256),
+    diffScrollTop: normalizeNonNegInt(obj.diffScrollTop),
+    diffShowFileList: normalizeNullableBool(obj.diffShowFileList),
+    diffComments: normalizeDiffComments(obj.diffComments),
+    diffComposerDraft: normalizeDiffComposerDraft(obj.diffComposerDraft),
+    previewViewportMode,
+    previewUrlDraft: sanitizeOptionalString(obj.previewUrlDraft, MAX_STRING_FIELD_LEN),
+    chatScroll: normalizeScrollBookmark(obj.chatScroll),
+    chatSearchOpen: typeof obj.chatSearchOpen === "boolean" ? obj.chatSearchOpen : false,
+    chatSearchQuery: sanitizeBoundedText(obj.chatSearchQuery, MAX_FILTER_QUERY_CHARS),
+    hasChatDraft,
+    chatDraft,
+    terminalScrollByKind: normalizeTerminalScrollMap(obj.terminalScrollByKind),
+    peerChatSelectedPeerId: sanitizeSessionId(obj.peerChatSelectedPeerId),
+    peerChatTarget: sanitizeOptionalString(obj.peerChatTarget, 256),
+    peerChatKind,
+    peerChatDraft,
+    peerChatScroll: normalizeScrollBookmark(obj.peerChatScroll),
+    lastSummary: derived.summary,
+    summaryKind: derived.kind,
   };
 }
 
+function sessionRecencyScore(view: SessionViewState | undefined): number {
+  if (!view) return 0;
+  return Math.max(view.updatedAt, view.lastLeftAt, view.lastVisitedAt);
+}
+
 /**
- * Enforce bounded LRU retention (default 60 sessions), ordering newest `updatedAt`
- * first and always preserving any pinned session IDs if present.
+ * Enforce bounded LRU retention (default 120 sessions), ordering newest activity
+ * (`max(updatedAt, lastLeftAt, lastVisitedAt)`) first and always preserving
+ * pinned session IDs if present.
  */
 export function pruneSessionViews(
   sessions: Record<string, SessionViewState>,
@@ -296,7 +844,7 @@ export function pruneSessionViews(
     const bPinned = pinnedSet.has(b);
     if (aPinned && !bPinned) return -1;
     if (bPinned && !aPinned) return 1;
-    const diff = (sessions[b]?.updatedAt ?? 0) - (sessions[a]?.updatedAt ?? 0);
+    const diff = sessionRecencyScore(sessions[b]) - sessionRecencyScore(sessions[a]);
     if (diff !== 0) return diff;
     return a.localeCompare(b);
   });
@@ -334,6 +882,8 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
         : false,
     chatDrawerOpen:
       typeof rawLayout.chatDrawerOpen === "boolean" ? rawLayout.chatDrawerOpen : false,
+    chatDrawerWide:
+      typeof rawLayout.chatDrawerWide === "boolean" ? rawLayout.chatDrawerWide : false,
   };
 
   const sessions: Record<string, SessionViewState> = {};
@@ -345,13 +895,24 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
       if (needsChatDefaultMigration && normalizedView.primaryTab === "agent") {
         // One-time upgrade: migrate legacy `"agent"` default to modern `"chat"`.
         // If the user previously had `Agent | Chat` split, flip secondary to `"agent"` (`Chat | Raw PTY`).
+        const nextSecondary: SplitRightTab =
+          normalizedView.secondaryTab === "chat"
+            ? "agent"
+            : normalizedView.secondaryTab;
+        const derived = deriveSessionResumeSummary({
+          primaryTab: "chat",
+          secondaryTab: nextSecondary,
+          splitOpen: normalizedView.splitOpen,
+          previewFilePath: normalizedView.previewFilePath,
+          diffFilePath: normalizedView.diffFilePath,
+          localhostUrl: normalizedView.localhostUrl,
+        });
         sessions[id] = {
           ...normalizedView,
           primaryTab: "chat",
-          secondaryTab:
-            normalizedView.secondaryTab === "chat"
-              ? "agent"
-              : normalizedView.secondaryTab,
+          secondaryTab: nextSecondary,
+          lastSummary: derived.summary,
+          summaryKind: derived.kind,
         };
       } else {
         sessions[id] = normalizedView;
@@ -369,6 +930,293 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
     defaultSplitRatio,
     sessions: pruneSessionViews(sessions, MAX_SAVED_SESSION_VIEWS, selectedSessionId),
   };
+}
+
+// ============================================================================
+// In-Memory Singleton Cache, Debounced Persistence & Leaf Subscriptions
+// ============================================================================
+
+type DiskMirrorSaver = (stateJson: string) => Promise<void> | void;
+
+let cachedState: WorkspaceState | null = null;
+let cachedStorageRef: Storage | null = null;
+let lastWrittenRaw: string | null = null;
+let hadPersistedLocalOnBoot = false;
+
+let localDirty = false;
+let diskDirty = false;
+let localFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let diskFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let diskMirrorSaver: DiskMirrorSaver | null = null;
+let lastMirroredDiskJson: string | null = null;
+
+const bookmarkSnapshotCache = new Map<string, SessionBookmarkSnapshot>();
+const bookmarkListeners = new Map<string, Set<() => void>>();
+
+function buildBookmarkSnapshot(
+  sessionId: string,
+  view: SessionViewState
+): SessionBookmarkSnapshot {
+  const hasDraft =
+    view.hasChatDraft ||
+    view.chatDraft.trim().length > 0 ||
+    view.peerChatDraft.trim().length > 0 ||
+    Boolean(view.diffComposerDraft && view.diffComposerDraft.text.trim().length > 0);
+  return {
+    sessionId,
+    lastLeftAt: view.lastLeftAt,
+    lastVisitedAt: view.lastVisitedAt,
+    lastSummary: view.lastSummary,
+    summaryKind: view.summaryKind,
+    hasDraft,
+    diffCommentCount: view.diffComments.length,
+    primaryTab: view.primaryTab,
+    secondaryTab: view.secondaryTab,
+    splitOpen: view.splitOpen,
+    previewFilePath: view.previewFilePath,
+    diffFilePath: view.diffFilePath,
+    localhostUrl: view.localhostUrl,
+  };
+}
+
+function bookmarkSnapshotsEqual(
+  a: SessionBookmarkSnapshot | undefined,
+  b: SessionBookmarkSnapshot
+): boolean {
+  if (!a) return false;
+  return (
+    a.sessionId === b.sessionId &&
+    a.lastLeftAt === b.lastLeftAt &&
+    a.lastVisitedAt === b.lastVisitedAt &&
+    a.lastSummary === b.lastSummary &&
+    a.summaryKind === b.summaryKind &&
+    a.hasDraft === b.hasDraft &&
+    a.diffCommentCount === b.diffCommentCount &&
+    a.primaryTab === b.primaryTab &&
+    a.secondaryTab === b.secondaryTab &&
+    a.splitOpen === b.splitOpen &&
+    a.previewFilePath === b.previewFilePath &&
+    a.diffFilePath === b.diffFilePath &&
+    a.localhostUrl === b.localhostUrl
+  );
+}
+
+function notifySessionBookmarkListeners(sessionId: string): void {
+  const set = bookmarkListeners.get(sessionId);
+  if (!set || set.size === 0) return;
+  for (const cb of set) {
+    try {
+      cb();
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
+
+function syncBookmarkCacheForSession(
+  sessionId: string,
+  view: SessionViewState | undefined
+): void {
+  if (!view) {
+    if (bookmarkSnapshotCache.delete(sessionId)) {
+      notifySessionBookmarkListeners(sessionId);
+    }
+    return;
+  }
+  const next = buildBookmarkSnapshot(sessionId, view);
+  const prev = bookmarkSnapshotCache.get(sessionId);
+  if (!bookmarkSnapshotsEqual(prev, next)) {
+    bookmarkSnapshotCache.set(sessionId, next);
+    notifySessionBookmarkListeners(sessionId);
+  }
+}
+
+function syncAllBookmarkCaches(state: WorkspaceState): void {
+  const present = new Set<string>();
+  for (const [id, view] of Object.entries(state.sessions)) {
+    present.add(id);
+    syncBookmarkCacheForSession(id, view);
+  }
+  for (const id of Array.from(bookmarkSnapshotCache.keys())) {
+    if (!present.has(id)) {
+      bookmarkSnapshotCache.delete(id);
+      notifySessionBookmarkListeners(id);
+    }
+  }
+}
+
+function resetCacheIfStorageSwapped(store: Storage | null): void {
+  if (store !== cachedStorageRef) {
+    if (localFlushTimer !== null) {
+      clearTimeout(localFlushTimer);
+      localFlushTimer = null;
+    }
+    if (diskFlushTimer !== null) {
+      clearTimeout(diskFlushTimer);
+      diskFlushTimer = null;
+    }
+    cachedState = null;
+    cachedStorageRef = store;
+    lastWrittenRaw = null;
+    hadPersistedLocalOnBoot = false;
+    localDirty = false;
+    diskDirty = false;
+    lastMirroredDiskJson = null;
+    bookmarkSnapshotCache.clear();
+  }
+}
+
+function clearFlushTimers(): void {
+  if (localFlushTimer !== null) {
+    clearTimeout(localFlushTimer);
+    localFlushTimer = null;
+  }
+  if (diskFlushTimer !== null) {
+    clearTimeout(diskFlushTimer);
+    diskFlushTimer = null;
+  }
+}
+
+/** Test utility to reset in-memory cache, pending timers, listeners, and disk saver. */
+export function resetWorkspaceStateCacheForTests(): void {
+  clearFlushTimers();
+  cachedState = null;
+  cachedStorageRef = null;
+  lastWrittenRaw = null;
+  hadPersistedLocalOnBoot = false;
+  localDirty = false;
+  diskDirty = false;
+  diskMirrorSaver = null;
+  lastMirroredDiskJson = null;
+  bookmarkSnapshotCache.clear();
+  bookmarkListeners.clear();
+}
+
+function serializeCappedForDisk(state: WorkspaceState): string {
+  let candidate = state;
+  let json = JSON.stringify(candidate);
+  // Fast path: 99.9% of states are well under 1 MiB.
+  if (json.length <= MAX_DISK_RESUME_STATE_BYTES / 2) {
+    return json;
+  }
+  const encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+  const byteLen = (s: string) => (encoder ? encoder.encode(s).length : s.length * 2);
+  let limit = Object.keys(candidate.sessions).length;
+  while (byteLen(json) > MAX_DISK_RESUME_STATE_BYTES && limit > 1) {
+    limit = Math.max(1, Math.floor(limit * 0.75));
+    candidate = {
+      ...candidate,
+      sessions: pruneSessionViews(candidate.sessions, limit, candidate.selectedSessionId),
+    };
+    json = JSON.stringify(candidate);
+  }
+  return json;
+}
+
+function writeStateToStorage(state: WorkspaceState, store: Storage | null): void {
+  if (!store) return;
+  const json = JSON.stringify(state);
+  try {
+    store.setItem(WORKSPACE_STATE_STORAGE_KEY, json);
+    if (store === cachedStorageRef) {
+      lastWrittenRaw = json;
+      hadPersistedLocalOnBoot = true;
+    }
+  } catch {
+    // Ignore quota / private-browsing errors
+  }
+  syncLegacyKeys(state, store);
+}
+
+function flushDiskNow(): void {
+  if (diskFlushTimer !== null) {
+    clearTimeout(diskFlushTimer);
+    diskFlushTimer = null;
+  }
+  if (!diskDirty || !diskMirrorSaver || !cachedState) return;
+  diskDirty = false;
+  const json = serializeCappedForDisk(cachedState);
+  if (json === lastMirroredDiskJson) return;
+  lastMirroredDiskJson = json;
+  try {
+    const res = diskMirrorSaver(json);
+    if (res && typeof (res as Promise<void>).catch === "function") {
+      void (res as Promise<void>).catch(() => {
+        // Allow retry on next mutation if IPC failed transiently
+        if (lastMirroredDiskJson === json) {
+          lastMirroredDiskJson = null;
+        }
+      });
+    }
+  } catch {
+    if (lastMirroredDiskJson === json) {
+      lastMirroredDiskJson = null;
+    }
+  }
+}
+
+function scheduleDiskFlush(): void {
+  diskDirty = true;
+  if (!diskMirrorSaver) return;
+  if (diskFlushTimer !== null) {
+    clearTimeout(diskFlushTimer);
+  }
+  diskFlushTimer = setTimeout(() => {
+    diskFlushTimer = null;
+    flushDiskNow();
+  }, DISK_MIRROR_DEBOUNCE_MS);
+}
+
+function flushLocalNow(storeOverride?: Storage | null): void {
+  if (localFlushTimer !== null) {
+    clearTimeout(localFlushTimer);
+    localFlushTimer = null;
+  }
+  if (!localDirty || !cachedState) return;
+  localDirty = false;
+  const store = storeOverride !== undefined ? storeOverride : resolveStorage();
+  writeStateToStorage(cachedState, store);
+}
+
+function scheduleLocalFlush(): void {
+  localDirty = true;
+  if (localFlushTimer !== null) {
+    clearTimeout(localFlushTimer);
+  }
+  localFlushTimer = setTimeout(() => {
+    localFlushTimer = null;
+    flushLocalNow();
+  }, LOCAL_STORAGE_DEBOUNCE_MS);
+  scheduleDiskFlush();
+}
+
+/**
+ * Register (or unregister with `null`) the Tauri disk mirror callback
+ * (`(json) => gatoIpc.saveDesktopResumeState(json)`).
+ */
+export function registerWorkspaceDiskSaver(saver: DiskMirrorSaver | null): void {
+  diskMirrorSaver = saver;
+  if (saver && diskDirty && cachedState) {
+    scheduleDiskFlush();
+  } else if (!saver && diskFlushTimer !== null) {
+    clearTimeout(diskFlushTimer);
+    diskFlushTimer = null;
+  }
+}
+
+/**
+ * Immediately flush any pending debounced writes to `localStorage` and
+ * (by default) to the registered Rust disk mirror. Call on session switch,
+ * `visibilitychange:hidden`, and `beforeunload`/`pagehide`.
+ */
+export function flushWorkspaceState(opts?: {
+  includeDisk?: boolean;
+  storage?: Storage | null;
+}): void {
+  flushLocalNow(opts?.storage);
+  if (opts?.includeDisk !== false) {
+    flushDiskNow();
+  }
 }
 
 function readLegacyWorkspaceState(storage: Storage): {
@@ -419,6 +1267,7 @@ function readLegacyWorkspaceState(storage: Storage): {
         sidebarWidth,
         sidebarCollapsed,
         chatDrawerOpen: false,
+        chatDrawerWide: false,
       },
       defaultSplitOpen: splitOpen,
       defaultSplitRatio: splitRatio,
@@ -451,15 +1300,10 @@ function syncLegacyKeys(state: WorkspaceState, storage: Storage): void {
   }
 }
 
-/**
- * Load persisted workspace state from `localStorage["gato.desktop.workspace-state.v1"]`,
- * migrating legacy keys and one-time Chat-default upgrades transparently on first load
- * and falling back safely on corrupt JSON.
- */
-export function loadWorkspaceState(storage?: Storage | null): WorkspaceState {
-  const store = resolveStorage(storage);
-  if (!store) return createDefaultWorkspaceState();
-
+function loadUncachedFromStorage(store: Storage): {
+  state: WorkspaceState;
+  hadPersisted: boolean;
+} {
   try {
     const raw = store.getItem(WORKSPACE_STATE_STORAGE_KEY);
     if (raw !== null) {
@@ -469,9 +1313,9 @@ export function loadWorkspaceState(storage?: Storage | null): WorkspaceState {
           (parsed as Record<string, unknown>).chatDefaultMigrated !== true;
         const normalized = normalizeWorkspaceState(parsed);
         if (needsMigrationPersist) {
-          saveWorkspaceState(normalized, store);
+          writeStateToStorage(normalized, store);
         }
-        return normalized;
+        return { state: normalized, hadPersisted: true };
       }
     }
   } catch {
@@ -480,13 +1324,112 @@ export function loadWorkspaceState(storage?: Storage | null): WorkspaceState {
 
   const { state, hadLegacyData } = readLegacyWorkspaceState(store);
   if (hadLegacyData) {
-    saveWorkspaceState(state, store);
+    writeStateToStorage(state, store);
   }
+  return { state, hadPersisted: hadLegacyData };
+}
+
+function ensureCachedState(): WorkspaceState {
+  const store = getDefaultStorage();
+  resetCacheIfStorageSwapped(store);
+  if (cachedState !== null) {
+    return cachedState;
+  }
+  if (!store) {
+    cachedState = createDefaultWorkspaceState();
+    return cachedState;
+  }
+  const { state, hadPersisted } = loadUncachedFromStorage(store);
+  cachedState = state;
+  hadPersistedLocalOnBoot = hadPersisted;
+  try {
+    lastWrittenRaw = store.getItem(WORKSPACE_STATE_STORAGE_KEY);
+  } catch {
+    lastWrittenRaw = null;
+  }
+  syncAllBookmarkCaches(state);
   return state;
 }
 
 /**
- * Normalize, prune (LRU max 60), and persist `state` to v1 storage while
+ * Load persisted workspace state from `localStorage["gato.desktop.workspace-state.v1"]`,
+ * migrating legacy keys and one-time Chat-default upgrades transparently on first load
+ * and falling back safely on corrupt JSON.
+ *
+ * Uses the in-memory singleton cache when default storage hasn't been externally mutated.
+ */
+export function loadWorkspaceState(storage?: Storage | null): WorkspaceState {
+  if (storage !== undefined) {
+    if (!storage) return createDefaultWorkspaceState();
+    const defaultStore = getDefaultStorage();
+    if (storage === defaultStore) {
+      resetCacheIfStorageSwapped(storage);
+      let currentRaw: string | null = null;
+      try {
+        currentRaw = storage.getItem(WORKSPACE_STATE_STORAGE_KEY);
+      } catch {
+        currentRaw = null;
+      }
+      if (cachedState !== null && !localDirty && currentRaw === lastWrittenRaw) {
+        return cachedState;
+      }
+      if (cachedState !== null && localDirty) {
+        return cachedState;
+      }
+      const { state, hadPersisted } = loadUncachedFromStorage(storage);
+      cachedState = state;
+      hadPersistedLocalOnBoot = hadPersisted;
+      try {
+        lastWrittenRaw = storage.getItem(WORKSPACE_STATE_STORAGE_KEY);
+      } catch {
+        lastWrittenRaw = null;
+      }
+      syncAllBookmarkCaches(state);
+      return state;
+    }
+    return loadUncachedFromStorage(storage).state;
+  }
+
+  const store = getDefaultStorage();
+  if (!store) {
+    return ensureCachedState();
+  }
+  resetCacheIfStorageSwapped(store);
+
+  if (cachedState !== null) {
+    if (localDirty) {
+      return cachedState;
+    }
+    let currentRaw: string | null = null;
+    try {
+      currentRaw = store.getItem(WORKSPACE_STATE_STORAGE_KEY);
+    } catch {
+      currentRaw = null;
+    }
+    if (currentRaw === lastWrittenRaw) {
+      return cachedState;
+    }
+  }
+
+  const { state, hadPersisted } = loadUncachedFromStorage(store);
+  cachedState = state;
+  hadPersistedLocalOnBoot = hadPersisted;
+  try {
+    lastWrittenRaw = store.getItem(WORKSPACE_STATE_STORAGE_KEY);
+  } catch {
+    lastWrittenRaw = null;
+  }
+  syncAllBookmarkCaches(state);
+  return state;
+}
+
+/** Return the in-memory workspace state snapshot without triggering storage reads. */
+export function getWorkspaceStateSnapshot(): WorkspaceState {
+  return ensureCachedState();
+}
+
+/**
+ * Normalize, prune (LRU max 120), and persist `state` to v1 storage while
  * syncing legacy keys. Always stamps `chatDefaultMigrated: true` so explicit
  * user choices (including switching to Raw PTY `"agent"`) are preserved.
  */
@@ -498,23 +1441,34 @@ export function saveWorkspaceState(
     ...state,
     chatDefaultMigrated: true,
   });
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
   const store = resolveStorage(storage);
-  if (!store) return normalized;
 
-  try {
-    store.setItem(WORKSPACE_STATE_STORAGE_KEY, JSON.stringify(normalized));
-  } catch {
-    // Ignore quota / private-browsing errors
+  if (useSingleton) {
+    resetCacheIfStorageSwapped(store);
+    if (localFlushTimer !== null) {
+      clearTimeout(localFlushTimer);
+      localFlushTimer = null;
+    }
+    localDirty = false;
+    cachedState = normalized;
+    syncAllBookmarkCaches(normalized);
   }
-  syncLegacyKeys(normalized, store);
+
+  writeStateToStorage(normalized, store);
+
+  if (useSingleton) {
+    scheduleDiskFlush();
+  }
   return normalized;
 }
 
-/**
- * Return the persisted view state for `sessionId`, or clean defaults when the
- * session has not yet been visited.
- */
-export function getSessionViewState(
+// ============================================================================
+// Pure + Cached Per-Session View Accessors & Mutators
+// ============================================================================
+
+function getSessionViewFromState(
   state: WorkspaceState,
   sessionId: string | null | undefined
 ): SessionViewState {
@@ -529,10 +1483,39 @@ export function getSessionViewState(
 }
 
 /**
- * Immutably patch one session's view state, bump its LRU `updatedAt`, and
- * enforce the 60-session LRU bound.
+ * Return the persisted view state for `sessionId`, or clean defaults when the
+ * session has not yet been visited.
+ *
+ * Supports both `getSessionViewState(sessionId)` (reads in-memory singleton cache)
+ * and `getSessionViewState(state, sessionId)` (pure lookup on an explicit state).
  */
-export function updateSessionViewState(
+export function getSessionViewState(
+  sessionId: string | null | undefined
+): SessionViewState;
+export function getSessionViewState(
+  state: WorkspaceState,
+  sessionId: string | null | undefined
+): SessionViewState;
+export function getSessionViewState(
+  stateOrSessionId: WorkspaceState | string | null | undefined,
+  maybeSessionId?: string | null | undefined
+): SessionViewState {
+  if (
+    arguments.length >= 2 ||
+    (stateOrSessionId !== null && typeof stateOrSessionId === "object")
+  ) {
+    return getSessionViewFromState(
+      stateOrSessionId as WorkspaceState,
+      maybeSessionId
+    );
+  }
+  return getSessionViewFromState(
+    ensureCachedState(),
+    stateOrSessionId as string | null | undefined
+  );
+}
+
+function applySessionViewPatch(
   state: WorkspaceState,
   sessionId: string,
   patch: SessionViewPatch,
@@ -541,11 +1524,40 @@ export function updateSessionViewState(
   const id = sanitizeSessionId(sessionId);
   if (!id) return state;
 
-  const existing = getSessionViewState(state, id);
+  const existing = getSessionViewFromState(state, id);
+
+  // Merge `terminalScrollByKind` per pane kind instead of wiping sibling kinds.
+  const mergedTerminalScroll =
+    patch.terminalScrollByKind !== undefined
+      ? {
+          ...existing.terminalScrollByKind,
+          ...patch.terminalScrollByKind,
+        }
+      : existing.terminalScrollByKind;
+
+  // Keep `chatDraft` and `hasChatDraft` consistent when only one is supplied.
+  let nextChatDraft =
+    patch.chatDraft !== undefined ? patch.chatDraft : existing.chatDraft;
+  let nextHasChatDraft =
+    patch.hasChatDraft !== undefined
+      ? patch.hasChatDraft
+      : patch.chatDraft !== undefined
+        ? patch.chatDraft.trim().length > 0
+        : existing.hasChatDraft;
+  if (patch.hasChatDraft === false && patch.chatDraft === undefined) {
+    nextChatDraft = "";
+  }
+  if (nextChatDraft.trim().length > 0) {
+    nextHasChatDraft = true;
+  }
+
   const nextView: SessionViewState = normalizeSessionViewState(
     {
       ...existing,
       ...patch,
+      terminalScrollByKind: mergedTerminalScroll,
+      chatDraft: nextChatDraft,
+      hasChatDraft: nextHasChatDraft,
       updatedAt: Math.max(nowMs, existing.updatedAt + 1),
     },
     state.defaultSplitRatio
@@ -570,19 +1582,519 @@ export function updateSessionViewState(
   };
 }
 
-/** Load -> patch one session's view state -> save. */
+function isHighFrequencyOnlyPatch(patch: SessionViewPatch): boolean {
+  const keys = Object.keys(patch).filter(
+    (k) => (patch as Record<string, unknown>)[k] !== undefined
+  );
+  if (keys.length === 0) return true;
+  return keys.every((k) => HIGH_FREQUENCY_PATCH_KEYS.has(k));
+}
+
+function commitCachedSessionPatch(
+  sessionId: string,
+  patch: SessionViewPatch,
+  opts?: UpdateSessionViewOptions
+): { state: WorkspaceState; view: SessionViewState } {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const explicitStorage = opts?.storage;
+  const defaultStore = getDefaultStorage();
+  const useSingleton =
+    explicitStorage === undefined || explicitStorage === defaultStore;
+
+  if (!useSingleton) {
+    const current = loadWorkspaceState(explicitStorage);
+    const next = applySessionViewPatch(current, sessionId, patch, nowMs);
+    const saved = saveWorkspaceState(next, explicitStorage);
+    return { state: saved, view: getSessionViewFromState(saved, sessionId) };
+  }
+
+  const current = ensureCachedState();
+  const next = applySessionViewPatch(current, sessionId, patch, nowMs);
+  cachedState = next;
+
+  const cleanId = sanitizeSessionId(sessionId);
+  if (cleanId) {
+    syncBookmarkCacheForSession(cleanId, next.sessions[cleanId]);
+  }
+  // If LRU evicted an older entry, notify its listeners too.
+  if (Object.keys(current.sessions).length >= MAX_SAVED_SESSION_VIEWS) {
+    syncAllBookmarkCaches(next);
+  }
+
+  const shouldFlushImmediate =
+    opts?.immediate !== undefined
+      ? opts.immediate
+      : !isHighFrequencyOnlyPatch(patch);
+
+  if (shouldFlushImmediate) {
+    if (localFlushTimer !== null) {
+      clearTimeout(localFlushTimer);
+      localFlushTimer = null;
+    }
+    localDirty = false;
+    writeStateToStorage(next, defaultStore);
+    scheduleDiskFlush();
+  } else {
+    scheduleLocalFlush();
+  }
+
+  return { state: next, view: getSessionViewFromState(next, sessionId) };
+}
+
+/**
+ * Update a session's view/resume state.
+ *
+ * Supports TWO overloads:
+ * 1. Store mutator (for Wave 2 panes):
+ *    `updateSessionViewState(sessionId, patch, opts?: { immediate?: boolean }) -> SessionViewState`
+ *    Updates the in-memory singleton cache in O(1), debounces scroll/draft writes
+ *    (350ms local / 1200ms disk) unless `immediate: true` or structural fields changed,
+ *    and notifies sidebar bookmark subscribers ONLY if sidebar-visible fields changed.
+ * 2. Pure immutable reducer (legacy/tests):
+ *    `updateSessionViewState(state, sessionId, patch, nowMs?) -> WorkspaceState`
+ */
+export function updateSessionViewState(
+  sessionId: string,
+  patch: SessionViewPatch,
+  opts?: UpdateSessionViewOptions
+): SessionViewState;
+export function updateSessionViewState(
+  state: WorkspaceState,
+  sessionId: string,
+  patch: SessionViewPatch,
+  nowMs?: number
+): WorkspaceState;
+export function updateSessionViewState(
+  stateOrSessionId: WorkspaceState | string,
+  sessionIdOrPatch: string | SessionViewPatch,
+  patchOrOpts?: SessionViewPatch | UpdateSessionViewOptions,
+  nowMs?: number
+): SessionViewState | WorkspaceState {
+  if (typeof stateOrSessionId === "string") {
+    return commitCachedSessionPatch(
+      stateOrSessionId,
+      sessionIdOrPatch as SessionViewPatch,
+      patchOrOpts as UpdateSessionViewOptions | undefined
+    ).view;
+  }
+  return applySessionViewPatch(
+    stateOrSessionId,
+    sessionIdOrPatch as string,
+    patchOrOpts as SessionViewPatch,
+    nowMs
+  );
+}
+
+/** Load/cache -> patch one session's view state -> save (supports legacy `(id, patch, storage, nowMs)` and options object). */
 export function patchSessionViewState(
   sessionId: string,
   patch: SessionViewPatch,
-  storage?: Storage | null,
-  nowMs: number = Date.now()
+  storageOrOpts?: Storage | null | UpdateSessionViewOptions,
+  nowMs?: number
 ): WorkspaceState {
-  const current = loadWorkspaceState(storage);
-  const next = updateSessionViewState(current, sessionId, patch, nowMs);
+  if (
+    storageOrOpts &&
+    typeof storageOrOpts === "object" &&
+    !("getItem" in storageOrOpts)
+  ) {
+    const opts = storageOrOpts as UpdateSessionViewOptions;
+    return commitCachedSessionPatch(sessionId, patch, {
+      ...opts,
+      nowMs: nowMs ?? opts.nowMs,
+    }).state;
+  }
+
+  return commitCachedSessionPatch(sessionId, patch, {
+    storage: storageOrOpts as Storage | null | undefined,
+    nowMs,
+  }).state;
+}
+
+// ============================================================================
+// Session Visit/Leave Stamping, Disk Reconciliation & Stale Pruning
+// ============================================================================
+
+/**
+ * Record an active session switch `prevSessionId -> nextSessionId`:
+ * - Stamps `lastLeftAt = now` on `prevSessionId` (when distinct from `nextSessionId`)
+ * - Stamps `lastVisitedAt = now` on `nextSessionId` and updates `selectedSessionId`
+ * - Flushes synchronously to `localStorage` and schedules Rust disk mirror.
+ */
+export function markSessionTransition(
+  prevSessionId: string | null,
+  nextSessionId: string | null,
+  nowMs: number = Date.now(),
+  storage?: Storage | null
+): WorkspaceState {
+  const prevId = sanitizeSessionId(prevSessionId);
+  const nextId = sanitizeSessionId(nextSessionId);
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+
+  let state = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
+  let mutated = false;
+
+  if (prevId && prevId !== nextId) {
+    const existingPrev = getSessionViewFromState(state, prevId);
+    const updatedPrev = normalizeSessionViewState(
+      {
+        ...existingPrev,
+        lastLeftAt: Math.max(nowMs, existingPrev.lastLeftAt),
+        updatedAt: Math.max(nowMs, existingPrev.updatedAt + 1),
+      },
+      state.defaultSplitRatio
+    );
+    state = {
+      ...state,
+      sessions: {
+        ...state.sessions,
+        [prevId]: updatedPrev,
+      },
+    };
+    mutated = true;
+  }
+
+  if (nextId) {
+    const existingNext = getSessionViewFromState(state, nextId);
+    const updatedNext = normalizeSessionViewState(
+      {
+        ...existingNext,
+        lastVisitedAt: Math.max(nowMs, existingNext.lastVisitedAt),
+        updatedAt: Math.max(nowMs, existingNext.updatedAt + 1),
+      },
+      state.defaultSplitRatio
+    );
+    state = {
+      ...state,
+      selectedSessionId: nextId,
+      sessions: {
+        ...state.sessions,
+        [nextId]: updatedNext,
+      },
+    };
+    mutated = true;
+  }
+
+  if (!mutated) {
+    return state;
+  }
+
+  state = {
+    ...state,
+    sessions: pruneSessionViews(state.sessions, MAX_SAVED_SESSION_VIEWS, [
+      prevId,
+      nextId,
+      state.selectedSessionId,
+    ]),
+  };
+
+  if (useSingleton) {
+    if (localFlushTimer !== null) {
+      clearTimeout(localFlushTimer);
+      localFlushTimer = null;
+    }
+    localDirty = false;
+    cachedState = state;
+    if (prevId) syncBookmarkCacheForSession(prevId, state.sessions[prevId]);
+    if (nextId) syncBookmarkCacheForSession(nextId, state.sessions[nextId]);
+    if (Object.keys(state.sessions).length >= MAX_SAVED_SESSION_VIEWS) {
+      syncAllBookmarkCaches(state);
+    }
+    writeStateToStorage(state, defaultStore);
+    scheduleDiskFlush();
+    return state;
+  }
+
+  return saveWorkspaceState(state, storage);
+}
+
+/**
+ * Stamp `lastLeftAt = now` on the currently active session and immediately flush
+ * BOTH `localStorage` and the Rust disk mirror (used on `visibilitychange:hidden`,
+ * `beforeunload`, and `pagehide`).
+ */
+export function markSessionLeft(
+  sessionId: string | null,
+  nowMs: number = Date.now(),
+  storage?: Storage | null
+): WorkspaceState {
+  const cleanId = sanitizeSessionId(sessionId);
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+
+  let state = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
+  if (cleanId) {
+    const existing = getSessionViewFromState(state, cleanId);
+    const updated = normalizeSessionViewState(
+      {
+        ...existing,
+        lastLeftAt: Math.max(nowMs, existing.lastLeftAt),
+        updatedAt: Math.max(nowMs, existing.updatedAt + 1),
+      },
+      state.defaultSplitRatio
+    );
+    state = {
+      ...state,
+      sessions: pruneSessionViews(
+        {
+          ...state.sessions,
+          [cleanId]: updated,
+        },
+        MAX_SAVED_SESSION_VIEWS,
+        [state.selectedSessionId, cleanId]
+      ),
+    };
+    if (useSingleton) {
+      cachedState = state;
+      localDirty = true;
+      diskDirty = true;
+      syncBookmarkCacheForSession(cleanId, updated);
+    }
+  }
+
+  if (useSingleton) {
+    flushWorkspaceState({ includeDisk: true, storage: defaultStore });
+    return cachedState ?? state;
+  }
+
+  return saveWorkspaceState(state, storage);
+}
+
+/**
+ * Merge persisted disk mirror (`<app_dir>/desktop-state/resume-state.json`)
+ * into local workspace state on cold boot using newest-wins per session
+ * (`max(updatedAt, lastLeftAt, lastVisitedAt)`).
+ */
+export function reconcileWorkspaceStateWithDisk(
+  diskJson: string | null | undefined,
+  storage?: Storage | null
+): WorkspaceState {
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+  const local = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
+
+  if (!diskJson || typeof diskJson !== "string") {
+    return local;
+  }
+  const trimmed = diskJson.trim();
+  if (!trimmed || trimmed.length > MAX_DISK_RESUME_STATE_BYTES) {
+    return local;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return local;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return local;
+  }
+
+  const disk = normalizeWorkspaceState(parsed);
+  const mergedSessions: Record<string, SessionViewState> = {};
+  const allIds = new Set([
+    ...Object.keys(local.sessions),
+    ...Object.keys(disk.sessions),
+  ]);
+
+  for (const id of allIds) {
+    const l = local.sessions[id];
+    const d = disk.sessions[id];
+    if (l && !d) {
+      mergedSessions[id] = l;
+    } else if (d && !l) {
+      mergedSessions[id] = d;
+    } else if (l && d) {
+      const lScore = sessionRecencyScore(l);
+      const dScore = sessionRecencyScore(d);
+      const winner = dScore > lScore ? d : l;
+      const other = dScore > lScore ? l : d;
+      mergedSessions[id] = {
+        ...winner,
+        lastLeftAt: Math.max(winner.lastLeftAt, other.lastLeftAt),
+        lastVisitedAt: Math.max(winner.lastVisitedAt, other.lastVisitedAt),
+      };
+    }
+  }
+
+  const localIsFreshEmpty =
+    !hadPersistedLocalOnBoot &&
+    local.selectedSessionId === null &&
+    Object.keys(local.sessions).length === 0;
+
+  const selectedSessionId = local.selectedSessionId ?? disk.selectedSessionId;
+  const selectedProfile =
+    localIsFreshEmpty || (local.selectedProfile === "all" && Object.keys(local.sessions).length === 0)
+      ? disk.selectedProfile
+      : local.selectedProfile;
+  const layout: GlobalLayoutState = localIsFreshEmpty
+    ? { ...disk.layout }
+    : {
+        ...local.layout,
+        chatDrawerWide: local.layout.chatDrawerWide ?? disk.layout.chatDrawerWide ?? false,
+      };
+
+  const merged = normalizeWorkspaceState({
+    version: WORKSPACE_STATE_VERSION,
+    chatDefaultMigrated: true,
+    selectedSessionId,
+    selectedProfile,
+    layout,
+    defaultSplitOpen: localIsFreshEmpty ? disk.defaultSplitOpen : local.defaultSplitOpen,
+    defaultSplitRatio: localIsFreshEmpty ? disk.defaultSplitRatio : local.defaultSplitRatio,
+    sessions: pruneSessionViews(
+      mergedSessions,
+      MAX_SAVED_SESSION_VIEWS,
+      selectedSessionId
+    ),
+  });
+
+  if (useSingleton) {
+    cachedState = merged;
+    localDirty = false;
+    if (localFlushTimer !== null) {
+      clearTimeout(localFlushTimer);
+      localFlushTimer = null;
+    }
+    writeStateToStorage(merged, defaultStore);
+    syncAllBookmarkCaches(merged);
+
+    // Avoid echoing back to disk if merged state matches disk JSON identically.
+    const mergedJson = serializeCappedForDisk(merged);
+    if (mergedJson === JSON.stringify(disk)) {
+      lastMirroredDiskJson = mergedJson;
+    } else {
+      scheduleDiskFlush();
+    }
+    return merged;
+  }
+
+  return saveWorkspaceState(merged, storage);
+}
+
+/**
+ * Prune saved view entries for sessions permanently removed from the live daemon
+ * (`listSessions("all")`). No-op if `liveSessionIds` is empty (guards against
+ * transient daemon outages or cold-boot race conditions). Never prunes
+ * `activeSessionId` or `state.selectedSessionId`.
+ */
+export function pruneStaleSessionViews(
+  liveSessionIds: ReadonlySet<string>,
+  activeSessionId: string | null,
+  storage?: Storage | null
+): WorkspaceState {
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+  const current = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
+
+  if (liveSessionIds.size === 0) {
+    return current;
+  }
+
+  const protectedActive = sanitizeSessionId(activeSessionId);
+  let removedAny = false;
+  const nextSessions: Record<string, SessionViewState> = {};
+
+  for (const [id, view] of Object.entries(current.sessions)) {
+    if (
+      liveSessionIds.has(id) ||
+      id === protectedActive ||
+      id === current.selectedSessionId
+    ) {
+      nextSessions[id] = view;
+    } else {
+      removedAny = true;
+    }
+  }
+
+  if (!removedAny) {
+    return current;
+  }
+
+  const next: WorkspaceState = {
+    ...current,
+    sessions: nextSessions,
+  };
+
+  if (useSingleton) {
+    cachedState = next;
+    localDirty = false;
+    if (localFlushTimer !== null) {
+      clearTimeout(localFlushTimer);
+      localFlushTimer = null;
+    }
+    writeStateToStorage(next, defaultStore);
+    syncAllBookmarkCaches(next);
+    scheduleDiskFlush();
+    return next;
+  }
+
   return saveWorkspaceState(next, storage);
 }
 
-/** Immutably patch global layout fields (`sidebarWidth`, `sidebarCollapsed`, `chatDrawerOpen`). */
+// ============================================================================
+// Per-Session Bookmark External Store (for 0-lag Sidebar Cards)
+// ============================================================================
+
+/**
+ * Return a referentially stable `SessionBookmarkSnapshot` for `sessionId`
+ * (or `null` if the session has no saved view record yet). Designed for
+ * `useSyncExternalStore(cb => subscribeSessionBookmark(id, cb), () => getSessionBookmarkSnapshot(id))`.
+ */
+export function getSessionBookmarkSnapshot(
+  sessionId: string | null | undefined
+): SessionBookmarkSnapshot | null {
+  const id = sanitizeSessionId(sessionId);
+  if (!id) return null;
+  const state = ensureCachedState();
+  const view = state.sessions[id];
+  if (!view) return null;
+  const cached = bookmarkSnapshotCache.get(id);
+  if (cached) return cached;
+  const snap = buildBookmarkSnapshot(id, view);
+  bookmarkSnapshotCache.set(id, snap);
+  return snap;
+}
+
+/**
+ * Subscribe to sidebar-visible bookmark changes for ONE `sessionId`.
+ * Only fires when `lastLeftAt`, `lastSummary`, `summaryKind`, `hasDraft`,
+ * `diffCommentCount`, or primary/split targets actually change — scroll ticks
+ * and intermediate typing never trigger notifications.
+ */
+export function subscribeSessionBookmark(
+  sessionId: string | null | undefined,
+  listener: () => void
+): () => void {
+  const id = sanitizeSessionId(sessionId);
+  if (!id) return () => {};
+  let set = bookmarkListeners.get(id);
+  if (!set) {
+    set = new Set();
+    bookmarkListeners.set(id, set);
+  }
+  set.add(listener);
+  return () => {
+    const existing = bookmarkListeners.get(id);
+    if (!existing) return;
+    existing.delete(listener);
+    if (existing.size === 0) {
+      bookmarkListeners.delete(id);
+    }
+  };
+}
+
+// ============================================================================
+// Global Layout & Selection Persistence
+// ============================================================================
+
+/** Read current global layout from the in-memory workspace cache. */
+export function getGlobalLayoutState(): GlobalLayoutState {
+  return ensureCachedState().layout;
+}
+
+/** Immutably patch global layout fields (`sidebarWidth`, `sidebarCollapsed`, `chatDrawerOpen`, `chatDrawerWide`). */
 export function updateGlobalLayout(
   state: WorkspaceState,
   patch: GlobalLayoutPatch
@@ -602,16 +2114,22 @@ export function updateGlobalLayout(
         patch.chatDrawerOpen !== undefined
           ? Boolean(patch.chatDrawerOpen)
           : state.layout.chatDrawerOpen,
+      chatDrawerWide:
+        patch.chatDrawerWide !== undefined
+          ? Boolean(patch.chatDrawerWide)
+          : Boolean(state.layout.chatDrawerWide),
     },
   };
 }
 
-/** Load -> patch global layout -> save. */
+/** Load/cache -> patch global layout -> save. */
 export function patchGlobalLayout(
   patch: GlobalLayoutPatch,
   storage?: Storage | null
 ): WorkspaceState {
-  const current = loadWorkspaceState(storage);
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+  const current = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
   const next = updateGlobalLayout(current, patch);
   return saveWorkspaceState(next, storage);
 }
@@ -629,7 +2147,9 @@ export function persistSelectedSessionId(
   options?: { allowClear?: boolean },
   storage?: Storage | null
 ): WorkspaceState {
-  const current = loadWorkspaceState(storage);
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+  const current = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
   const cleanId = sanitizeSessionId(sessionId);
   if (cleanId === null && !options?.allowClear) {
     return current;
@@ -651,7 +2171,9 @@ export function persistSelectedProfile(
   profile: string,
   storage?: Storage | null
 ): WorkspaceState {
-  const current = loadWorkspaceState(storage);
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+  const current = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
   const cleanProfile = sanitizeProfile(profile);
   if (current.selectedProfile === cleanProfile) {
     return current;
@@ -674,7 +2196,9 @@ export function removeSessionViewState(
   storage?: Storage | null
 ): WorkspaceState {
   const id = sanitizeSessionId(sessionId);
-  const current = loadWorkspaceState(storage);
+  const defaultStore = getDefaultStorage();
+  const useSingleton = storage === undefined || storage === defaultStore;
+  const current = useSingleton ? ensureCachedState() : loadWorkspaceState(storage);
   if (!id) return current;
 
   const hadEntry = id in current.sessions;

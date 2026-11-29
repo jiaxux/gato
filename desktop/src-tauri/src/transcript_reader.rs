@@ -1,16 +1,24 @@
 //! Read-only unified session chat timeline reader for Gato Desktop.
 //!
 //! Produces a normalized [`SessionChatTimeline`] for any Gato session from
-//! three ordered sources:
+//! five ordered sources:
 //! 1. **ACP Structured View** (`view == "structured"`): replays server-folded
-//!    `TranscriptRow`s from `GET /api/sessions/{id}/acp/replay?view=rows`.
+//!    `TranscriptRow`s from `GET /api/sessions/{id}/acp/replay?view=rows` and
+//!    best-effort caches non-empty timelines in the background.
 //! 2. **Live Local JSONL Transcript** (terminal sessions): reads Claude Code,
 //!    Codex, Antigravity, or Gemini local session transcripts using the
 //!    captured `agent_session_id` (tail-bounded to 2 MiB with fast
 //!    `(path, mtime_ns, len)` fingerprint short-circuiting for near-zero idle
-//!    CPU).
-//! 3. **Terminal Output Mirror** (fallback for SSH, shell, or pre-flush
-//!    sessions): wraps ANSI-stripped `get_session_output` into clean blocks.
+//!    CPU) and best-effort caches non-empty timelines in the background.
+//! 3. **Terminal Output Mirror** (live fallback for SSH, shell, or pre-flush
+//!    sessions): wraps ANSI-stripped `get_session_output` into clean blocks
+//!    and best-effort caches non-empty output in the background.
+//! 4. **Cached Chat History** (`<app_dir>/desktop-state/chat-history/<sid>.json`):
+//!    restores the most recently cached structured/mirror chat timeline when
+//!    live sources are unavailable (e.g. stopped/archived/offline sessions).
+//! 5. **Saved Terminal Snapshot** (`<app_dir>/desktop-state/snapshots/<sid>-agent.vt`):
+//!    strips ANSI/VT control codes cleanly and renders non-empty terminal
+//!    history when no structured or cached timeline exists.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -18,10 +26,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use serde_json::Value;
 
 use crate::bridge::GatoBridge;
 use crate::models::{ChatTimelineItem, ChatTimelineToolCall, SessionChatTimeline};
+use crate::resume_state;
+use crate::session_snapshots;
 
 /// Maximum bytes read from the tail of any local transcript file (2 MiB).
 pub const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
@@ -237,6 +249,27 @@ fn extract_file_path_from_args(args: &Value) -> Option<String> {
         "AbsolutePath",
         "DirectoryPath",
         "SearchPath",
+        "output_path",
+        "outputPath",
+        "OutputPath",
+        "save_path",
+        "savePath",
+        "SavePath",
+        "image_path",
+        "imagePath",
+        "ImagePath",
+        "pdf_path",
+        "pdfPath",
+        "video_path",
+        "videoPath",
+        "media_path",
+        "mediaPath",
+        "destination",
+        "Destination",
+        "dest",
+        "filename",
+        "Filename",
+        "file",
     ] {
         if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
             let clean = unquote_json_string(val);
@@ -286,7 +319,7 @@ fn summarize_tool_args(args: &Value) -> Option<String> {
         }
     }
 
-    // 2. File / directory paths — shorten long or absolute paths to basename.
+    // 2. File / directory / media output paths — shorten long or absolute paths to basename.
     for key in [
         "file_path",
         "path",
@@ -297,6 +330,27 @@ fn summarize_tool_args(args: &Value) -> Option<String> {
         "AbsolutePath",
         "DirectoryPath",
         "SearchPath",
+        "output_path",
+        "outputPath",
+        "OutputPath",
+        "save_path",
+        "savePath",
+        "SavePath",
+        "image_path",
+        "imagePath",
+        "ImagePath",
+        "pdf_path",
+        "pdfPath",
+        "video_path",
+        "videoPath",
+        "media_path",
+        "mediaPath",
+        "destination",
+        "Destination",
+        "dest",
+        "filename",
+        "Filename",
+        "file",
     ] {
         if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
             let clean = unquote_json_string(val);
@@ -1110,11 +1164,15 @@ pub fn parse_antigravity_jsonl(raw: &str, limit: usize) -> Vec<ChatTimelineItem>
                     }
                 }
 
-                if markdown.is_empty() && thinking.is_none() && tools.is_empty() {
+                let is_streaming = !status.eq_ignore_ascii_case("DONE")
+                    && !status.eq_ignore_ascii_case("ERROR")
+                    && !status.eq_ignore_ascii_case("CANCELLED")
+                    && !status.eq_ignore_ascii_case("CANCELED");
+
+                if markdown.is_empty() && thinking.is_none() && tools.is_empty() && !is_streaming {
                     continue;
                 }
 
-                let is_streaming = !status.eq_ignore_ascii_case("DONE");
                 let (item_idx, tool_offset) =
                     if let Some(prev) = items.last_mut().filter(|it| it.role == "assistant") {
                         append_optional_paragraph(&mut prev.thinking, thinking);
@@ -1195,6 +1253,8 @@ pub fn parse_codex_jsonl(raw: &str, limit: usize) -> Vec<ChatTimelineItem> {
     let mut items: Vec<ChatTimelineItem> = Vec::new();
     let mut tool_index: HashMap<String, (usize, usize)> = HashMap::new();
     let mut pending_thinking: Option<String> = None;
+    let mut pending_thinking_ts: Option<String> = None;
+    let mut pending_thinking_in_progress = false;
 
     for (line_idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -1225,6 +1285,14 @@ pub fn parse_codex_jsonl(raw: &str, limit: usize) -> Vec<ChatTimelineItem> {
 
         match ptype {
             "reasoning" => {
+                let is_in_progress =
+                    payload
+                        .get("status")
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|st| {
+                            st.eq_ignore_ascii_case("in_progress")
+                                || st.eq_ignore_ascii_case("running")
+                        });
                 if let Some(summary) = payload.get("summary").and_then(|s| s.as_array()) {
                     let text: String = summary
                         .iter()
@@ -1240,6 +1308,10 @@ pub fn parse_codex_jsonl(raw: &str, limit: usize) -> Vec<ChatTimelineItem> {
                             }
                             None => pending_thinking = Some(clean.to_string()),
                         }
+                        if timestamp.is_some() {
+                            pending_thinking_ts = timestamp;
+                        }
+                        pending_thinking_in_progress = is_in_progress;
                     }
                 }
             }
@@ -1259,6 +1331,8 @@ pub fn parse_codex_jsonl(raw: &str, limit: usize) -> Vec<ChatTimelineItem> {
                             continue;
                         }
                         pending_thinking = None;
+                        pending_thinking_ts = None;
+                        pending_thinking_in_progress = false;
                         items.push(ChatTimelineItem {
                             id: pid,
                             role: "user".to_string(),
@@ -1377,6 +1451,29 @@ pub fn parse_codex_jsonl(raw: &str, limit: usize) -> Vec<ChatTimelineItem> {
                 }
             }
             _ => {}
+        }
+    }
+
+    if let Some(thought) = pending_thinking.take() {
+        if let Some(prev) = items.last_mut().filter(|it| it.role == "assistant") {
+            append_optional_paragraph(&mut prev.thinking, Some(thought));
+            if pending_thinking_ts.is_some() {
+                prev.timestamp = pending_thinking_ts.take();
+            }
+            if pending_thinking_in_progress {
+                prev.streaming = true;
+            }
+        } else {
+            items.push(ChatTimelineItem {
+                id: format!("codex-thinking-{}", items.len()),
+                role: "assistant".to_string(),
+                markdown: String::new(),
+                thinking: Some(thought),
+                tool_calls: Vec::new(),
+                timestamp: pending_thinking_ts.take(),
+                turn_id: None,
+                streaming: pending_thinking_in_progress,
+            });
         }
     }
 
@@ -1683,6 +1780,576 @@ pub fn fold_acp_replay_rows(rows: &[Value], limit: usize) -> Vec<ChatTimelineIte
     cap_items(items, limit)
 }
 
+const MAX_SNAPSHOT_TRANSCRIPT_LINES: usize = 400;
+
+/// Metadata context forwarded into offline/stopped timeline fallbacks.
+#[derive(Debug, Clone)]
+pub struct TimelineFallbackContext {
+    pub view_mode: String,
+    pub is_structured: bool,
+    pub agent_running: bool,
+    pub artifact_dir: Option<String>,
+}
+
+/// Strip ANSI/VT escape sequences (CSI, OSC, DCS/SOS/PM/APC, 8-bit C1 CSI,
+/// nF/2-byte ESC codes) and control artifacts from terminal output/snapshots,
+/// preserving readable line structure and valid UTF-8 text.
+pub fn strip_ansi_for_transcript(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut lines: Vec<String> = Vec::new();
+    let mut current_line = String::new();
+    let mut pending_cr = false;
+    let mut last_cup_row: Option<u32> = None;
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1B {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                // CSI: ESC '[' <params 0x30..=0x3F>* <intermediates 0x20..=0x2F>* <final 0x40..=0x7E>
+                b'[' => {
+                    i += 1;
+                    let param_start = i;
+                    while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    let param_end = i;
+                    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+                        let final_b = bytes[i];
+                        i += 1;
+                        apply_csi_spacing(
+                            &raw[param_start..param_end],
+                            final_b,
+                            &mut lines,
+                            &mut current_line,
+                            &mut pending_cr,
+                            &mut last_cup_row,
+                        );
+                    }
+                }
+                // OSC: ESC ']' ... (BEL | ST)
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1B {
+                            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                            }
+                            // Stop before another ESC sequence if ST was omitted.
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // String sequences: DCS (`P`), SOS (`X`), PM (`^`), APC (`_`) terminated by ST.
+                b'P' | b'X' | b'^' | b'_' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // nF sequences: ESC <0x20..=0x2F>+ <0x30..=0x7E> (e.g. `ESC ( B`)
+                0x20..=0x2F => {
+                    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x30..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                // Standard 2-byte ESC sequence (e.g. `ESC 7`, `ESC =`, `ESC M`)
+                0x30..=0x7E => {
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // 8-bit UTF-8 C1 CSI (`U+009B` -> 0xC2 0x9B)
+        if b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9B {
+            i += 2;
+            let param_start = i;
+            while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+                i += 1;
+            }
+            let param_end = i;
+            while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+                let final_b = bytes[i];
+                i += 1;
+                apply_csi_spacing(
+                    &raw[param_start..param_end],
+                    final_b,
+                    &mut lines,
+                    &mut current_line,
+                    &mut pending_cr,
+                    &mut last_cup_row,
+                );
+            }
+            continue;
+        }
+
+        if b == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                lines.push(std::mem::take(&mut current_line));
+                pending_cr = false;
+                last_cup_row = None;
+                i += 2;
+            } else {
+                pending_cr = true;
+                i += 1;
+            }
+            continue;
+        }
+
+        if b == b'\n' {
+            lines.push(std::mem::take(&mut current_line));
+            pending_cr = false;
+            last_cup_row = None;
+            i += 1;
+            continue;
+        }
+
+        if b == 0x08 {
+            if !pending_cr {
+                current_line.pop();
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'\t' {
+            if pending_cr {
+                current_line.clear();
+                pending_cr = false;
+            }
+            current_line.push('\t');
+            i += 1;
+            continue;
+        }
+
+        if b < 0x20 || b == 0x7F {
+            i += 1;
+            continue;
+        }
+
+        if pending_cr {
+            current_line.clear();
+            pending_cr = false;
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            current_line.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    if !current_line.is_empty() || !lines.is_empty() {
+        lines.push(current_line);
+    }
+
+    // Trim trailing spaces, drop leading/trailing blank lines, and collapse
+    // runs of >1 consecutive empty lines into a single blank line.
+    let mut normalized: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut prev_empty = true;
+    for line in &lines {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            if !prev_empty {
+                normalized.push("");
+                prev_empty = true;
+            }
+        } else {
+            normalized.push(trimmed);
+            prev_empty = false;
+        }
+    }
+    while normalized.last().is_some_and(|l| l.is_empty()) {
+        normalized.pop();
+    }
+
+    normalized.join("\n")
+}
+
+fn apply_csi_spacing(
+    params: &str,
+    final_b: u8,
+    lines: &mut Vec<String>,
+    current_line: &mut String,
+    pending_cr: &mut bool,
+    last_cup_row: &mut Option<u32>,
+) {
+    match final_b {
+        // CUP / HVP (`ESC [ row ; col H` or `f`)
+        b'H' | b'f' => {
+            let row = params
+                .split(';')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            if *last_cup_row == Some(row) {
+                if !current_line.is_empty() && !current_line.ends_with([' ', '\t']) {
+                    current_line.push(' ');
+                }
+            } else if !current_line.is_empty() {
+                lines.push(std::mem::take(current_line));
+            }
+            *pending_cr = false;
+            *last_cup_row = Some(row);
+        }
+        // CNL (Cursor Next Line)
+        b'E' => {
+            if !current_line.is_empty() {
+                lines.push(std::mem::take(current_line));
+            }
+            *pending_cr = false;
+            *last_cup_row = None;
+        }
+        // CUF (Cursor Forward) — keep word spacing when cells are skipped.
+        b'C' if !*pending_cr
+            && !current_line.is_empty()
+            && !current_line.ends_with([' ', '\t']) =>
+        {
+            current_line.push(' ');
+        }
+        _ => {}
+    }
+}
+
+/// Step 4 fallback: load previously cached structured/mirror chat history from
+/// `<app_dir>/desktop-state/chat-history/<sid>.json` with fast stat-only
+/// fingerprint short-circuiting.
+pub fn load_cached_history_timeline(
+    app_dir: &Path,
+    session_id: &str,
+    since_fingerprint: Option<&str>,
+    limit: usize,
+    ctx: &TimelineFallbackContext,
+) -> Option<SessionChatTimeline> {
+    let (fp, stat_mtime_ms) = resume_state::cached_chat_history_fingerprint(app_dir, session_id)?;
+    if since_fingerprint.is_some_and(|prev| prev == fp) {
+        return Some(SessionChatTimeline {
+            session_id: session_id.to_string(),
+            source: "cached_history".to_string(),
+            view_mode: ctx.view_mode.clone(),
+            fingerprint: fp,
+            unchanged: true,
+            items: Vec::new(),
+            can_send_acp: ctx.is_structured,
+            can_cancel: ctx.is_structured && ctx.agent_running,
+            agent_running: ctx.agent_running,
+            artifact_dir: ctx.artifact_dir.clone(),
+            transcript_path: None,
+            saved_at_ms: Some(stat_mtime_ms),
+        });
+    }
+
+    let (saved_at_ms, mut items) = resume_state::load_cached_chat_history(app_dir, session_id)?;
+    for item in &mut items {
+        item.streaming = false;
+    }
+    let items = cap_items(items, limit);
+    if items.is_empty() {
+        return None;
+    }
+
+    Some(SessionChatTimeline {
+        session_id: session_id.to_string(),
+        source: "cached_history".to_string(),
+        view_mode: ctx.view_mode.clone(),
+        fingerprint: fp,
+        unchanged: false,
+        items,
+        can_send_acp: ctx.is_structured,
+        can_cancel: ctx.is_structured && ctx.agent_running,
+        agent_running: ctx.agent_running,
+        artifact_dir: ctx.artifact_dir.clone(),
+        transcript_path: None,
+        saved_at_ms: Some(saved_at_ms),
+    })
+}
+
+fn snapshot_file_fingerprint(app_dir: &Path, session_id: &str) -> Option<(String, u64)> {
+    let path = session_snapshots::snapshot_path(app_dir, session_id, "agent")?;
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let mtime_ns = modified.map(|d| d.as_nanos()).unwrap_or(0);
+    let mtime_ms = modified.map(|d| d.as_millis() as u64).unwrap_or(0);
+    let path_hash = fnv1a_64(path.to_string_lossy().as_bytes());
+    Some((
+        format!("snap:{path_hash:016x}:{mtime_ns}:{}", meta.len()),
+        mtime_ms,
+    ))
+}
+
+/// Step 5 fallback: load `<app_dir>/desktop-state/snapshots/<sid>-agent.vt`,
+/// strip ANSI/VT escape sequences cleanly, and render non-empty terminal lines
+/// as a historical timeline item (`source: "saved_snapshot"`).
+pub fn load_saved_snapshot_timeline(
+    app_dir: &Path,
+    session_id: &str,
+    since_fingerprint: Option<&str>,
+    ctx: &TimelineFallbackContext,
+) -> Option<SessionChatTimeline> {
+    let (fp, stat_mtime_ms) = snapshot_file_fingerprint(app_dir, session_id)?;
+    if since_fingerprint.is_some_and(|prev| prev == fp) {
+        return Some(SessionChatTimeline {
+            session_id: session_id.to_string(),
+            source: "saved_snapshot".to_string(),
+            view_mode: ctx.view_mode.clone(),
+            fingerprint: fp,
+            unchanged: true,
+            items: Vec::new(),
+            can_send_acp: ctx.is_structured,
+            can_cancel: ctx.is_structured && ctx.agent_running,
+            agent_running: ctx.agent_running,
+            artifact_dir: ctx.artifact_dir.clone(),
+            transcript_path: None,
+            saved_at_ms: Some(stat_mtime_ms),
+        });
+    }
+
+    let snap = session_snapshots::load_snapshot(app_dir, session_id, "agent")?;
+    let raw_bytes = BASE64.decode(&snap.data).ok()?;
+    let raw_text = String::from_utf8_lossy(&raw_bytes);
+    let cleaned = strip_ansi_for_transcript(&raw_text);
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+
+    // Keep the most recent tail lines matching live terminal mirror bounds.
+    let all_lines: Vec<&str> = cleaned.lines().collect();
+    let start = all_lines
+        .len()
+        .saturating_sub(MAX_SNAPSHOT_TRANSCRIPT_LINES);
+    let bounded = all_lines[start..].join("\n");
+    if bounded.trim().is_empty() {
+        return None;
+    }
+
+    let hash = fnv1a_64(bounded.as_bytes());
+    Some(SessionChatTimeline {
+        session_id: session_id.to_string(),
+        source: "saved_snapshot".to_string(),
+        view_mode: ctx.view_mode.clone(),
+        fingerprint: fp,
+        unchanged: false,
+        items: vec![ChatTimelineItem {
+            id: format!("snap-{hash:016x}"),
+            role: "assistant".to_string(),
+            markdown: bounded,
+            thinking: None,
+            tool_calls: Vec::new(),
+            timestamp: None,
+            turn_id: None,
+            streaming: false,
+        }],
+        can_send_acp: ctx.is_structured,
+        can_cancel: ctx.is_structured && ctx.agent_running,
+        agent_running: ctx.agent_running,
+        artifact_dir: ctx.artifact_dir.clone(),
+        transcript_path: None,
+        saved_at_ms: Some(snap.saved_at_ms),
+    })
+}
+
+/// Ordered offline/stopped fallback chain: cached chat history first, then
+/// ANSI-stripped saved `"agent"` terminal snapshot.
+pub fn load_fallback_chat_timeline(
+    app_dir: &Path,
+    session_id: &str,
+    since_fingerprint: Option<&str>,
+    limit: usize,
+    ctx: &TimelineFallbackContext,
+) -> Option<SessionChatTimeline> {
+    if let Some(cached) =
+        load_cached_history_timeline(app_dir, session_id, since_fingerprint, limit, ctx)
+    {
+        return Some(cached);
+    }
+    load_saved_snapshot_timeline(app_dir, session_id, since_fingerprint, ctx)
+}
+
+/// Maximum age for a live hook `"running"`/`"thinking"` status to override a
+/// daemon-reported `"Idle"` status (covers hook-vs-daemon poll lag while
+/// avoiding stale leftover hook files after a missed Stop hook).
+const LIVE_HOOK_RUNNING_FRESH_SECS: u64 = 90;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveHookStatus {
+    Running,
+    Waiting,
+    Idle,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveHookObservation {
+    pub status: LiveHookStatus,
+    pub age: Option<std::time::Duration>,
+}
+
+fn is_safe_hook_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Safely read `/tmp/aoe-hooks-<euid>/<session_id>/status` (or a test base dir),
+/// rejecting symlinks, unsafe IDs, and foreign-owned paths on Unix.
+pub fn read_live_hook_status_in(
+    hook_base_dir: &Path,
+    session_id: &str,
+) -> Option<LiveHookObservation> {
+    if !is_safe_hook_session_id(session_id) {
+        return None;
+    }
+    let base_meta = fs::symlink_metadata(hook_base_dir).ok()?;
+    if !base_meta.file_type().is_dir() {
+        return None;
+    }
+    let inst_dir = hook_base_dir.join(session_id);
+    let dir_meta = fs::symlink_metadata(&inst_dir).ok()?;
+    if !dir_meta.file_type().is_dir() {
+        return None;
+    }
+    let file_path = inst_dir.join("status");
+    let file_meta = fs::symlink_metadata(&file_path).ok()?;
+    if !file_meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        if base_meta.uid() != my_uid || dir_meta.uid() != my_uid || file_meta.uid() != my_uid {
+            return None;
+        }
+    }
+    let mut file = File::open(&file_path).ok()?;
+    let mut buf = Vec::with_capacity(32);
+    file.by_ref().take(64).read_to_end(&mut buf).ok()?;
+    let raw = std::str::from_utf8(&buf).ok()?.trim();
+    let status = match raw.to_ascii_lowercase().as_str() {
+        "running" | "thinking" | "working" | "starting" => LiveHookStatus::Running,
+        "waiting" => LiveHookStatus::Waiting,
+        "idle" => LiveHookStatus::Idle,
+        "error" => LiveHookStatus::Error,
+        _ => return None,
+    };
+    let age = file_meta.modified().ok().and_then(|m| m.elapsed().ok());
+    Some(LiveHookObservation { status, age })
+}
+
+#[cfg(unix)]
+pub fn read_live_hook_status(session_id: &str) -> Option<LiveHookObservation> {
+    let euid = unsafe { libc::geteuid() };
+    let base = PathBuf::from(format!("/tmp/aoe-hooks-{euid}"));
+    read_live_hook_status_in(&base, session_id)
+}
+
+#[cfg(not(unix))]
+pub fn read_live_hook_status(_session_id: &str) -> Option<LiveHookObservation> {
+    None
+}
+
+fn is_blocked_or_stopped_status(status: Option<&str>) -> bool {
+    status.is_some_and(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "stopped" | "waiting" | "error" | "deleting")
+    })
+}
+
+/// Resolve whether an agent is actively running/thinking from session metadata
+/// (`gato serve` or disk fallback) plus live `/tmp/aoe-hooks-<euid>/<id>/status`.
+pub fn resolve_agent_running_status(
+    session_status: Option<&str>,
+    from_disk_fallback: bool,
+    live_hook: Option<LiveHookObservation>,
+) -> bool {
+    if is_blocked_or_stopped_status(session_status) {
+        return false;
+    }
+
+    let meta_running = session_status.is_some_and(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "running" | "starting" | "creating")
+    });
+
+    if meta_running {
+        if from_disk_fallback
+            && live_hook.is_some_and(|obs| {
+                matches!(
+                    obs.status,
+                    LiveHookStatus::Idle | LiveHookStatus::Waiting | LiveHookStatus::Error
+                )
+            })
+        {
+            return false;
+        }
+        return true;
+    }
+
+    live_hook.is_some_and(|obs| {
+        obs.status == LiveHookStatus::Running
+            && (from_disk_fallback
+                || obs
+                    .age
+                    .is_none_or(|age| age.as_secs() <= LIVE_HOOK_RUNNING_FRESH_SECS))
+    })
+}
+
+/// True when the trailing assistant turn in `items` has an in-progress step
+/// (`streaming == true`, e.g. Antigravity `status != "DONE"`, or a tool call
+/// whose status is `"running"`).
+pub fn timeline_has_in_progress_step(items: &[ChatTimelineItem]) -> bool {
+    let Some(last) = items.last() else {
+        return false;
+    };
+    if last.role != "assistant" {
+        return false;
+    }
+    last.streaming || last.tool_calls.iter().any(|tc| tc.status == "running")
+}
+
+fn strip_in_progress_fp_suffix(fp: &str) -> (&str, bool) {
+    if let Some(base) = fp.strip_suffix(":p1") {
+        (base, true)
+    } else if let Some(base) = fp.strip_suffix(":p0") {
+        (base, false)
+    } else {
+        (fp, false)
+    }
+}
+
 /// Read a discovered local transcript file with fast fingerprint short-circuit.
 pub fn read_discovered_transcript(
     session_id: &str,
@@ -1693,7 +2360,7 @@ pub fn read_discovered_transcript(
     view_mode: &str,
     fallback_artifact_dir: Option<&str>,
 ) -> Option<SessionChatTimeline> {
-    let fp = file_fingerprint(&discovered.path)?;
+    let base_fp = file_fingerprint(&discovered.path)?;
     let artifact_dir = discovered
         .artifact_dir
         .as_ref()
@@ -1706,20 +2373,24 @@ pub fn read_discovered_transcript(
         });
     let transcript_path = Some(discovered.path.to_string_lossy().into_owned());
 
-    if since_fingerprint.is_some_and(|prev| prev == fp) {
-        return Some(SessionChatTimeline {
-            session_id: session_id.to_string(),
-            source: "jsonl".to_string(),
-            view_mode: view_mode.to_string(),
-            fingerprint: fp,
-            unchanged: true,
-            items: Vec::new(),
-            can_send_acp: false,
-            can_cancel: false,
-            agent_running,
-            artifact_dir,
-            transcript_path,
-        });
+    if let Some(prev) = since_fingerprint {
+        let (prev_base, prev_in_progress) = strip_in_progress_fp_suffix(prev);
+        if prev_base == base_fp {
+            return Some(SessionChatTimeline {
+                session_id: session_id.to_string(),
+                source: "jsonl".to_string(),
+                view_mode: view_mode.to_string(),
+                fingerprint: prev.to_string(),
+                unchanged: true,
+                items: Vec::new(),
+                can_send_acp: false,
+                can_cancel: false,
+                agent_running: agent_running || prev_in_progress,
+                artifact_dir,
+                transcript_path,
+                saved_at_ms: None,
+            });
+        }
     }
 
     let raw = read_tail_text(&discovered.path, MAX_TRANSCRIPT_TAIL_BYTES)?;
@@ -1729,6 +2400,8 @@ pub fn read_discovered_transcript(
         TranscriptFormat::Antigravity => parse_antigravity_jsonl(&raw, limit),
         TranscriptFormat::Gemini => parse_gemini_json(&raw, limit),
     };
+    let has_in_progress = timeline_has_in_progress_step(&items);
+    let fp = format!("{base_fp}:p{}", if has_in_progress { 1 } else { 0 });
 
     Some(SessionChatTimeline {
         session_id: session_id.to_string(),
@@ -1739,9 +2412,10 @@ pub fn read_discovered_transcript(
         items,
         can_send_acp: false,
         can_cancel: false,
-        agent_running,
+        agent_running: agent_running || has_in_progress,
         artifact_dir,
         transcript_path,
+        saved_at_ms: None,
     })
 }
 
@@ -1755,11 +2429,12 @@ pub async fn load_session_chat_timeline(
     let eff_limit = limit
         .unwrap_or(DEFAULT_TIMELINE_LIMIT)
         .clamp(1, MAX_TIMELINE_LIMIT);
+    let app_dir = bridge.app_dir().to_path_buf();
 
     // Resolve live session metadata from daemon, falling back to disk cache.
-    let session_meta = match bridge.list_sessions(Some("all")).await {
-        Ok(env) => env.sessions.into_iter().find(|s| s.id == session_id),
-        Err(_) => bridge.lookup_session_from_disk(session_id),
+    let (session_meta, from_disk_fallback) = match bridge.list_sessions(Some("all")).await {
+        Ok(env) => (env.sessions.into_iter().find(|s| s.id == session_id), false),
+        Err(_) => (bridge.lookup_session_from_disk(session_id), true),
     };
 
     let view_mode = session_meta
@@ -1767,15 +2442,25 @@ pub async fn load_session_chat_timeline(
         .map(|s| s.view.clone())
         .unwrap_or_else(|| "terminal".to_string());
     let is_structured = view_mode.eq_ignore_ascii_case("structured");
-    let agent_running = session_meta.as_ref().is_some_and(|s| {
-        s.status.eq_ignore_ascii_case("running") || s.status.eq_ignore_ascii_case("starting")
-    });
+    let is_ssh = session_meta.as_ref().is_some_and(|s| s.ssh_host.is_some());
+    let meta_status = session_meta.as_ref().map(|s| s.status.as_str());
+    let session_blocked_or_stopped = is_blocked_or_stopped_status(meta_status);
+    let live_hook = if !is_ssh {
+        let sid_hook = session_id.to_string();
+        tokio::task::spawn_blocking(move || read_live_hook_status(&sid_hook))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let agent_running = resolve_agent_running_status(meta_status, from_disk_fallback, live_hook);
     let session_artifact_dir = session_meta
         .as_ref()
         .map(|s| s.artifact_dir.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // 1. Structured ACP session -> fetch server-folded replay rows.
+    // 1. Structured ACP session -> fetch server-folded replay rows (non-empty).
     if is_structured {
         if let Ok(replay) = bridge.get_acp_replay_rows(session_id, eff_limit).await {
             let highest_seq = replay
@@ -1787,43 +2472,56 @@ pub async fn load_session_chat_timeline(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let fp = format!("acp:{highest_seq}:{}", rows.len());
-            if since_fingerprint.is_some_and(|prev| prev == fp) {
-                return SessionChatTimeline {
-                    session_id: session_id.to_string(),
-                    source: "acp".to_string(),
-                    view_mode: "structured".to_string(),
-                    fingerprint: fp,
-                    unchanged: true,
-                    items: Vec::new(),
-                    can_send_acp: true,
-                    can_cancel: agent_running,
-                    agent_running,
-                    artifact_dir: session_artifact_dir,
-                    transcript_path: None,
-                };
+            if !rows.is_empty() {
+                let fp = format!("acp:{highest_seq}:{}", rows.len());
+                if since_fingerprint.is_some_and(|prev| prev == fp) {
+                    return SessionChatTimeline {
+                        session_id: session_id.to_string(),
+                        source: "acp".to_string(),
+                        view_mode: "structured".to_string(),
+                        fingerprint: fp,
+                        unchanged: true,
+                        items: Vec::new(),
+                        can_send_acp: true,
+                        can_cancel: agent_running,
+                        agent_running,
+                        artifact_dir: session_artifact_dir,
+                        transcript_path: None,
+                        saved_at_ms: None,
+                    };
+                }
+                let items = fold_acp_replay_rows(&rows, eff_limit);
+                if !items.is_empty() {
+                    let effective_running = !session_blocked_or_stopped
+                        && (agent_running || timeline_has_in_progress_step(&items));
+                    let timeline = SessionChatTimeline {
+                        session_id: session_id.to_string(),
+                        source: "acp".to_string(),
+                        view_mode: "structured".to_string(),
+                        fingerprint: fp,
+                        unchanged: false,
+                        items,
+                        can_send_acp: true,
+                        can_cancel: effective_running,
+                        agent_running: effective_running,
+                        artifact_dir: session_artifact_dir,
+                        transcript_path: None,
+                        saved_at_ms: None,
+                    };
+                    resume_state::save_cached_chat_history_async(
+                        app_dir.clone(),
+                        session_id.to_string(),
+                        timeline.clone(),
+                    );
+                    return timeline;
+                }
             }
-            let items = fold_acp_replay_rows(&rows, eff_limit);
-            return SessionChatTimeline {
-                session_id: session_id.to_string(),
-                source: "acp".to_string(),
-                view_mode: "structured".to_string(),
-                fingerprint: fp,
-                unchanged: false,
-                items,
-                can_send_acp: true,
-                can_cancel: agent_running,
-                agent_running,
-                artifact_dir: session_artifact_dir,
-                transcript_path: None,
-            };
         }
     }
 
     // 2. Local terminal session -> probe native on-disk JSONL transcript.
-    let is_ssh = session_meta.as_ref().is_some_and(|s| s.ssh_host.is_some());
     if !is_ssh {
-        let app_dir = bridge.app_dir().to_path_buf();
+        let app_dir_jsonl = app_dir.clone();
         let sid_owned = session_id.to_string();
         let tool = session_meta
             .as_ref()
@@ -1849,7 +2547,8 @@ pub async fn load_session_chat_timeline(
                 None
             };
             let disk_sid =
-                crate::bridge::lookup_agent_session_id_from_disk(&app_dir, &sid_owned).or(acp_sid);
+                crate::bridge::lookup_agent_session_id_from_disk(&app_dir_jsonl, &sid_owned)
+                    .or(acp_sid);
 
             let discovered = if is_antigravity {
                 let agy_home = crate::antigravity_swarm::default_agy_home()
@@ -1875,92 +2574,128 @@ pub async fn load_session_chat_timeline(
         .ok()
         .flatten();
 
-        if let Some(timeline) = disk_timeline {
-            if timeline.unchanged || !timeline.items.is_empty() {
+        if let Some(mut timeline) = disk_timeline {
+            if session_blocked_or_stopped {
+                timeline.agent_running = false;
+            }
+            if timeline.unchanged {
+                return timeline;
+            }
+            if !timeline.items.is_empty() {
+                resume_state::save_cached_chat_history_async(
+                    app_dir.clone(),
+                    session_id.to_string(),
+                    timeline.clone(),
+                );
                 return timeline;
             }
         }
     }
 
-    // 3. Fallback: ANSI-stripped terminal output mirror.
+    // 3. Live terminal output mirror (when pane is running & non-empty).
+    let mut mirror_err = false;
     match bridge
         .get_session_output(session_id, Some(400), Some("text"))
         .await
     {
         Ok(out) => {
             let trimmed = out.content.trim();
-            if trimmed.is_empty() {
-                let fp = "empty:0".to_string();
-                return SessionChatTimeline {
-                    session_id: session_id.to_string(),
-                    source: "empty".to_string(),
-                    view_mode,
-                    unchanged: since_fingerprint.is_some_and(|prev| prev == fp),
-                    fingerprint: fp,
-                    items: Vec::new(),
-                    can_send_acp: is_structured,
-                    can_cancel: is_structured && agent_running,
-                    agent_running,
-                    artifact_dir: session_artifact_dir,
-                    transcript_path: None,
-                };
-            }
-            let hash = fnv1a_64(trimmed.as_bytes());
-            let fp = format!("term:{hash:016x}:{}", trimmed.len());
-            if since_fingerprint.is_some_and(|prev| prev == fp) {
-                return SessionChatTimeline {
+            if !trimmed.is_empty() {
+                let hash = fnv1a_64(trimmed.as_bytes());
+                let fp = format!("term:{hash:016x}:{}", trimmed.len());
+                if since_fingerprint.is_some_and(|prev| prev == fp) {
+                    return SessionChatTimeline {
+                        session_id: session_id.to_string(),
+                        source: "terminal_mirror".to_string(),
+                        view_mode,
+                        fingerprint: fp,
+                        unchanged: true,
+                        items: Vec::new(),
+                        can_send_acp: is_structured,
+                        can_cancel: is_structured && agent_running,
+                        agent_running,
+                        artifact_dir: session_artifact_dir,
+                        transcript_path: None,
+                        saved_at_ms: None,
+                    };
+                }
+                let timeline = SessionChatTimeline {
                     session_id: session_id.to_string(),
                     source: "terminal_mirror".to_string(),
                     view_mode,
                     fingerprint: fp,
-                    unchanged: true,
-                    items: Vec::new(),
+                    unchanged: false,
+                    items: vec![ChatTimelineItem {
+                        id: format!("term-{hash:016x}"),
+                        role: "assistant".to_string(),
+                        markdown: trimmed.to_string(),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        timestamp: None,
+                        turn_id: None,
+                        streaming: agent_running,
+                    }],
                     can_send_acp: is_structured,
                     can_cancel: is_structured && agent_running,
                     agent_running,
                     artifact_dir: session_artifact_dir,
                     transcript_path: None,
+                    saved_at_ms: None,
                 };
-            }
-            SessionChatTimeline {
-                session_id: session_id.to_string(),
-                source: "terminal_mirror".to_string(),
-                view_mode,
-                fingerprint: fp,
-                unchanged: false,
-                items: vec![ChatTimelineItem {
-                    id: format!("term-{hash:016x}"),
-                    role: "assistant".to_string(),
-                    markdown: trimmed.to_string(),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    timestamp: None,
-                    turn_id: None,
-                    streaming: agent_running,
-                }],
-                can_send_acp: is_structured,
-                can_cancel: is_structured && agent_running,
-                agent_running,
-                artifact_dir: session_artifact_dir,
-                transcript_path: None,
+                resume_state::save_cached_chat_history_async(
+                    app_dir.clone(),
+                    session_id.to_string(),
+                    timeline.clone(),
+                );
+                return timeline;
             }
         }
         Err(_) => {
-            let fp = "empty:err".to_string();
-            SessionChatTimeline {
-                session_id: session_id.to_string(),
-                source: "empty".to_string(),
-                view_mode,
-                unchanged: since_fingerprint.is_some_and(|prev| prev == fp),
-                fingerprint: fp,
-                items: Vec::new(),
-                can_send_acp: is_structured,
-                can_cancel: is_structured && agent_running,
-                agent_running,
-                artifact_dir: session_artifact_dir,
-                transcript_path: None,
-            }
+            mirror_err = true;
         }
+    }
+
+    // 4 & 5. Offline / stopped / archived fallbacks:
+    //        (4) cached chat history -> (5) ANSI-stripped saved "agent" snapshot.
+    let fallback_ctx = TimelineFallbackContext {
+        view_mode: view_mode.clone(),
+        is_structured,
+        agent_running,
+        artifact_dir: session_artifact_dir.clone(),
+    };
+    let sid_fallback = session_id.to_string();
+    let since_fallback = since_fingerprint.map(str::to_string);
+    let fallback_timeline = tokio::task::spawn_blocking(move || {
+        load_fallback_chat_timeline(
+            &app_dir,
+            &sid_fallback,
+            since_fallback.as_deref(),
+            eff_limit,
+            &fallback_ctx,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(timeline) = fallback_timeline {
+        return timeline;
+    }
+
+    let fp = if mirror_err { "empty:err" } else { "empty:0" }.to_string();
+    SessionChatTimeline {
+        session_id: session_id.to_string(),
+        source: "empty".to_string(),
+        view_mode,
+        unchanged: since_fingerprint.is_some_and(|prev| prev == fp),
+        fingerprint: fp,
+        items: Vec::new(),
+        can_send_acp: is_structured,
+        can_cancel: is_structured && agent_running,
+        agent_running,
+        artifact_dir: session_artifact_dir,
+        transcript_path: None,
+        saved_at_ms: None,
     }
 }
 
@@ -2425,5 +3160,474 @@ mod tests {
         assert_eq!(items[1].tool_calls[1].status, "done");
         assert_eq!(items[1].markdown, "Looks good!\n\nVerified.");
         assert_eq!(items[1].timestamp.as_deref(), Some("2026-11-29T10:00:07Z"));
+    }
+
+    #[test]
+    fn extracts_expanded_media_output_path_keys_from_tool_args() {
+        let cases = [
+            (
+                serde_json::json!({"output_path": "figures/loss.png"}),
+                "figures/loss.png",
+                "figures/loss.png",
+            ),
+            (
+                serde_json::json!({"outputPath": "/tmp/render.mp4"}),
+                "/tmp/render.mp4",
+                "render.mp4",
+            ),
+            (
+                serde_json::json!({"save_path": "/repo/out/paper.pdf"}),
+                "/repo/out/paper.pdf",
+                "paper.pdf",
+            ),
+            (
+                serde_json::json!({"savePath": "plots/eval.svg"}),
+                "plots/eval.svg",
+                "plots/eval.svg",
+            ),
+            (
+                serde_json::json!({"image_path": "/tmp/hero.webp"}),
+                "/tmp/hero.webp",
+                "hero.webp",
+            ),
+            (
+                serde_json::json!({"imagePath": "\"/tmp/quoted.png\""}),
+                "/tmp/quoted.png",
+                "quoted.png",
+            ),
+            (
+                serde_json::json!({"pdf_path": "docs/report.pdf"}),
+                "docs/report.pdf",
+                "docs/report.pdf",
+            ),
+            (
+                serde_json::json!({"video_path": "/tmp/rollout.mov"}),
+                "/tmp/rollout.mov",
+                "rollout.mov",
+            ),
+            (
+                serde_json::json!({"media_path": "assets/clip.webm"}),
+                "assets/clip.webm",
+                "clip.webm",
+            ),
+            (
+                serde_json::json!({"destination": "/tmp/exported.pdf"}),
+                "/tmp/exported.pdf",
+                "exported.pdf",
+            ),
+            (
+                serde_json::json!({"dest": "figs/bar.png"}),
+                "figs/bar.png",
+                "figs/bar.png",
+            ),
+            (
+                serde_json::json!({"filename": "summary.pdf"}),
+                "summary.pdf",
+                "summary.pdf",
+            ),
+            (
+                serde_json::json!({"file": "demo.mp4"}),
+                "demo.mp4",
+                "demo.mp4",
+            ),
+        ];
+
+        for (args, expected_path, expected_summary) in cases {
+            assert_eq!(
+                extract_file_path_from_args(&args).as_deref(),
+                Some(expected_path),
+                "failed path extraction for {args}"
+            );
+            let summary = summarize_tool_args(&args);
+            assert!(
+                summary.as_deref() == Some(expected_summary)
+                    || summary.as_deref() == Some(expected_path),
+                "unexpected summary {summary:?} for {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_ansi_vt_sequences_cleanly_for_transcript() {
+        // Rehydration prefix + SGR colors + OSC BEL/ST + UTF-8 emoji + CRLF
+        let raw = "\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\
+                   \x1b]0;🐈 Gato Window\x07\
+                   \x1b]52;c;YWJj\x1b\\\
+                   \x1b(B\x1b[32mclaude>\x1b[0m Fixed the bug! 🐈\r\n\
+                   Downloading 10%\rDownloading 80%\rDownloaded 100%\r\n\
+                   \u{009B}31mhello\x1b[3Cworld\x1b[0m\r\n\
+                   abc\x08d\r\n";
+        let cleaned = strip_ansi_for_transcript(raw);
+        assert_eq!(
+            cleaned,
+            "claude> Fixed the bug! 🐈\nDownloaded 100%\nhello world\nabd"
+        );
+
+        // CUP row/col cursor positioning separates screen rows cleanly.
+        let cup = "\x1b[1;1HRow One\x1b[2;1HRow Two\x1b[2;20H[ok]";
+        assert_eq!(strip_ansi_for_transcript(cup), "Row One\nRow Two [ok]");
+
+        // Pure escape/whitespace payload becomes empty.
+        let noise = "\x1b[2J\x1b[H\x1b]0;title\x07\x1bP+q544e\x1b\\   \r\n\t\x1b[0m";
+        assert!(strip_ansi_for_transcript(noise).is_empty());
+    }
+
+    #[test]
+    fn fallback_loads_cached_history_with_saved_at_and_fingerprint_short_circuit() {
+        let tmp = tempdir().expect("tempdir");
+        let ctx = TimelineFallbackContext {
+            view_mode: "terminal".to_string(),
+            is_structured: false,
+            agent_running: false,
+            artifact_dir: Some("/tmp/art".to_string()),
+        };
+
+        let live_tl = SessionChatTimeline {
+            session_id: "sess-cached-1".to_string(),
+            source: "acp".to_string(),
+            view_mode: "structured".to_string(),
+            fingerprint: "acp:12:2".to_string(),
+            unchanged: false,
+            items: vec![
+                ChatTimelineItem {
+                    id: "u1".into(),
+                    role: "user".into(),
+                    markdown: "Summarize changes".into(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    timestamp: Some("2026-11-29T10:00:00Z".into()),
+                    turn_id: Some("t1".into()),
+                    streaming: false,
+                },
+                ChatTimelineItem {
+                    id: "a1".into(),
+                    role: "assistant".into(),
+                    markdown: "All tests pass.".into(),
+                    thinking: Some("Checked output.".into()),
+                    tool_calls: Vec::new(),
+                    timestamp: Some("2026-11-29T10:00:04Z".into()),
+                    turn_id: Some("t1".into()),
+                    streaming: true,
+                },
+            ],
+            can_send_acp: true,
+            can_cancel: false,
+            agent_running: true,
+            artifact_dir: None,
+            transcript_path: None,
+            saved_at_ms: Some(1_700_000_123_456),
+        };
+        assert!(
+            resume_state::save_cached_chat_history(tmp.path(), "sess-cached-1", &live_tl).unwrap()
+        );
+
+        // Also write a saved snapshot to confirm `cached_history` takes priority over `saved_snapshot`.
+        session_snapshots::save_snapshot_sync(
+            tmp.path(),
+            "sess-cached-1",
+            "agent",
+            b"\x1b[32mraw terminal fallback\x1b[0m\r\n",
+        )
+        .unwrap();
+
+        let restored = load_fallback_chat_timeline(tmp.path(), "sess-cached-1", None, 50, &ctx)
+            .expect("cached fallback");
+        assert_eq!(restored.source, "cached_history");
+        assert_eq!(restored.saved_at_ms, Some(1_700_000_123_456));
+        assert!(!restored.unchanged);
+        assert_eq!(restored.items.len(), 2);
+        assert_eq!(restored.items[0].markdown, "Summarize changes");
+        assert_eq!(restored.items[1].markdown, "All tests pass.");
+        assert!(
+            !restored.items[1].streaming,
+            "cached historical items must not be marked streaming"
+        );
+
+        // Repeat poll with returned fingerprint short-circuits with `unchanged: true`.
+        let second = load_fallback_chat_timeline(
+            tmp.path(),
+            "sess-cached-1",
+            Some(&restored.fingerprint),
+            50,
+            &ctx,
+        )
+        .expect("unchanged cached fallback");
+        assert_eq!(second.source, "cached_history");
+        assert!(second.unchanged);
+        assert!(second.items.is_empty());
+        assert_eq!(second.fingerprint, restored.fingerprint);
+        assert!(second.saved_at_ms.is_some());
+    }
+
+    #[test]
+    fn fallback_loads_saved_snapshot_ansi_stripped_when_no_cached_history_exists() {
+        let tmp = tempdir().expect("tempdir");
+        let ctx = TimelineFallbackContext {
+            view_mode: "terminal".to_string(),
+            is_structured: false,
+            agent_running: false,
+            artifact_dir: None,
+        };
+
+        // Empty/ANSI-only snapshot yields None.
+        session_snapshots::save_snapshot_sync(
+            tmp.path(),
+            "sess-blank-snap",
+            "agent",
+            b"\x1b[2J\x1b[H   \r\n",
+        )
+        .unwrap();
+        assert!(
+            load_fallback_chat_timeline(tmp.path(), "sess-blank-snap", None, 50, &ctx).is_none()
+        );
+
+        // Real colored VT snapshot restores cleanly as `saved_snapshot`.
+        let vt_bytes = b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[36mssh@gpu>\x1b[0m nvidia-smi\r\n\x1b[32mGPU 0: H100 OK\x1b[0m\r\n";
+        session_snapshots::save_snapshot_sync(tmp.path(), "sess-snap-1", "agent", vt_bytes)
+            .unwrap();
+
+        let restored = load_fallback_chat_timeline(tmp.path(), "sess-snap-1", None, 50, &ctx)
+            .expect("saved_snapshot fallback");
+        assert_eq!(restored.source, "saved_snapshot");
+        assert!(restored.saved_at_ms.is_some_and(|ms| ms > 0));
+        assert!(!restored.unchanged);
+        assert_eq!(restored.items.len(), 1);
+        assert_eq!(restored.items[0].role, "assistant");
+        assert!(!restored.items[0].streaming);
+        assert_eq!(
+            restored.items[0].markdown,
+            "ssh@gpu> nvidia-smi\nGPU 0: H100 OK"
+        );
+        assert!(!restored.items[0].markdown.contains('\x1b'));
+
+        // Fingerprint short-circuit on repeat poll.
+        let second = load_fallback_chat_timeline(
+            tmp.path(),
+            "sess-snap-1",
+            Some(&restored.fingerprint),
+            50,
+            &ctx,
+        )
+        .expect("unchanged snapshot fallback");
+        assert_eq!(second.source, "saved_snapshot");
+        assert!(second.unchanged);
+        assert!(second.items.is_empty());
+        assert_eq!(second.fingerprint, restored.fingerprint);
+    }
+
+    #[test]
+    fn live_jsonl_to_cached_history_roundtrip_survives_removed_source() {
+        let tmp = tempdir().expect("tempdir");
+        let jsonl_path = tmp.path().join("claude-live.jsonl");
+        let jsonl = r#"
+{"type":"user","uuid":"u1","timestamp":"2026-11-29T10:00:00Z","message":{"role":"user","content":"Check build"}}
+{"type":"assistant","uuid":"a1","timestamp":"2026-11-29T10:00:02Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Build is green!"}]}}
+"#;
+        fs::write(&jsonl_path, jsonl).expect("write live jsonl");
+
+        let disc = DiscoveredTranscript {
+            format: TranscriptFormat::Claude,
+            path: jsonl_path.clone(),
+            artifact_dir: None,
+        };
+        let live = read_discovered_transcript("sess-rt", &disc, None, 50, false, "terminal", None)
+            .expect("live jsonl read");
+        assert_eq!(live.source, "jsonl");
+        assert_eq!(live.items.len(), 2);
+
+        // Background-cache the live timeline and flush deterministically.
+        resume_state::save_cached_chat_history_async(
+            tmp.path().to_path_buf(),
+            "sess-rt".to_string(),
+            live.clone(),
+        );
+        assert!(resume_state::flush_pending_chat_history_saves(
+            std::time::Duration::from_secs(3)
+        ));
+
+        // Repeated identical poll causes zero extra disk write.
+        assert!(!resume_state::save_cached_chat_history(tmp.path(), "sess-rt", &live).unwrap());
+
+        // Remove the live JSONL (simulating stopped/cleaned-up/unavailable live source).
+        fs::remove_file(&jsonl_path).unwrap();
+        assert!(
+            read_discovered_transcript("sess-rt", &disc, None, 50, false, "terminal", None)
+                .is_none()
+        );
+
+        let ctx = TimelineFallbackContext {
+            view_mode: "terminal".to_string(),
+            is_structured: false,
+            agent_running: false,
+            artifact_dir: None,
+        };
+        let cached = load_fallback_chat_timeline(tmp.path(), "sess-rt", None, 50, &ctx)
+            .expect("roundtripped cached history");
+        assert_eq!(cached.source, "cached_history");
+        assert!(cached.saved_at_ms.is_some_and(|ms| ms > 0));
+        assert_eq!(cached.items.len(), 2);
+        assert_eq!(cached.items[0].markdown, "Check build");
+        assert_eq!(cached.items[1].markdown, "Build is green!");
+    }
+
+    #[test]
+    fn live_hook_status_and_agent_running_resolution_handle_running_thinking_and_staleness() {
+        let tmp = tempdir().expect("tempdir");
+        let hook_base = tmp.path().join("aoe-hooks");
+        let inst_dir = hook_base.join("sess-hook-1");
+        fs::create_dir_all(&inst_dir).expect("mkdir hook inst");
+
+        // Fresh "thinking" hook overrides daemon "Idle" lag.
+        fs::write(inst_dir.join("status"), "thinking\n").expect("write thinking");
+        let obs = read_live_hook_status_in(&hook_base, "sess-hook-1").expect("read hook");
+        assert_eq!(obs.status, LiveHookStatus::Running);
+        assert!(resolve_agent_running_status(Some("Idle"), false, Some(obs)));
+        assert!(resolve_agent_running_status(Some("Idle"), true, Some(obs)));
+
+        // Explicit Stopped / Waiting / Error never falsely report running even if hook says running.
+        assert!(!resolve_agent_running_status(
+            Some("Stopped"),
+            false,
+            Some(obs)
+        ));
+        assert!(!resolve_agent_running_status(
+            Some("Waiting"),
+            false,
+            Some(obs)
+        ));
+        assert!(!resolve_agent_running_status(
+            Some("Error"),
+            false,
+            Some(obs)
+        ));
+
+        // Stale leftover running hook (> LIVE_HOOK_RUNNING_FRESH_SECS) does not override live daemon Idle,
+        // while disk fallback still respects live hook.
+        let stale_obs = LiveHookObservation {
+            status: LiveHookStatus::Running,
+            age: Some(std::time::Duration::from_secs(
+                LIVE_HOOK_RUNNING_FRESH_SECS + 30,
+            )),
+        };
+        assert!(!resolve_agent_running_status(
+            Some("Idle"),
+            false,
+            Some(stale_obs)
+        ));
+        assert!(resolve_agent_running_status(
+            Some("Idle"),
+            true,
+            Some(stale_obs)
+        ));
+
+        // Live "idle" hook clears running on disk fallback, while daemon "Running" stays true.
+        fs::write(inst_dir.join("status"), "idle").expect("write idle");
+        let idle_obs = read_live_hook_status_in(&hook_base, "sess-hook-1").expect("read idle");
+        assert_eq!(idle_obs.status, LiveHookStatus::Idle);
+        assert!(!resolve_agent_running_status(
+            Some("Idle"),
+            false,
+            Some(idle_obs)
+        ));
+        assert!(!resolve_agent_running_status(
+            Some("Running"),
+            true,
+            Some(idle_obs)
+        ));
+        assert!(resolve_agent_running_status(
+            Some("Running"),
+            false,
+            Some(idle_obs)
+        ));
+
+        // Path traversal IDs are rejected cleanly.
+        assert!(read_live_hook_status_in(&hook_base, "../escape").is_none());
+    }
+
+    #[test]
+    fn jsonl_in_progress_step_sets_agent_running_and_preserves_across_unchanged_polls() {
+        let tmp = tempdir().expect("tempdir");
+        let transcript = tmp.path().join("transcript.jsonl");
+        let disc = DiscoveredTranscript {
+            format: TranscriptFormat::Antigravity,
+            path: transcript.clone(),
+            artifact_dir: None,
+        };
+
+        // 1. Placeholder PLANNER_RESPONSE with status RUNNING (empty content/thinking yet)
+        fs::write(
+            &transcript,
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>Explain this</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"RUNNING\",\"content\":\"\"}\n"
+            ),
+        )
+        .expect("write running jsonl");
+
+        let first = read_discovered_transcript("s-agy", &disc, None, 50, false, "terminal", None)
+            .expect("first read");
+        assert!(!first.unchanged);
+        assert!(first.agent_running);
+        assert_eq!(first.items.len(), 2);
+        assert_eq!(first.items[1].role, "assistant");
+        assert!(first.items[1].streaming);
+
+        // 2. Repeat poll while file is unchanged preserves agent_running: true without re-parsing!
+        let second = read_discovered_transcript(
+            "s-agy",
+            &disc,
+            Some(&first.fingerprint),
+            50,
+            false,
+            "terminal",
+            None,
+        )
+        .expect("second unchanged read");
+        assert!(second.unchanged);
+        assert!(second.items.is_empty());
+        assert!(second.agent_running);
+        assert_eq!(second.fingerprint, first.fingerprint);
+
+        // 3. Once the step finishes (DONE), agent_running flips back to false.
+        fs::write(
+            &transcript,
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>Explain this</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"All done!\"}\n"
+            ),
+        )
+        .expect("write done jsonl");
+
+        let third = read_discovered_transcript(
+            "s-agy",
+            &disc,
+            Some(&second.fingerprint),
+            50,
+            false,
+            "terminal",
+            None,
+        )
+        .expect("third done read");
+        assert!(!third.unchanged);
+        assert!(!third.agent_running);
+        assert_eq!(third.items[1].markdown, "All done!");
+        assert!(!third.items[1].streaming);
+    }
+
+    #[test]
+    fn codex_trailing_in_progress_reasoning_is_emitted_as_streaming_assistant_turn() {
+        let jsonl = r#"
+{"timestamp":"2026-11-29T10:00:01Z","type":"response_item","payload":{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"Audit perf"}]}}
+{"timestamp":"2026-11-29T10:00:03Z","type":"response_item","payload":{"type":"reasoning","id":"r1","status":"in_progress","summary":[{"text":"Inspecting hot poll loops first."}]}}
+"#;
+        let items = parse_codex_jsonl(jsonl, 50);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].role, "assistant");
+        assert_eq!(
+            items[1].thinking.as_deref(),
+            Some("Inspecting hot poll loops first.")
+        );
+        assert!(items[1].streaming);
+        assert!(timeline_has_in_progress_step(&items));
     }
 }

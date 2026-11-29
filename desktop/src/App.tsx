@@ -18,6 +18,8 @@ import {
 import {
   clampSidebarWidth,
   DEFAULT_SIDEBAR_WIDTH,
+  flushWorkspaceState,
+  getGlobalLayoutState,
   getSessionViewState,
   loadWorkspaceState,
   patchGlobalLayout,
@@ -233,6 +235,11 @@ export default function App() {
   const [chatOpen, setChatOpenState] = useState<boolean>(
     () => initialWorkspaceRef.current!.layout.chatDrawerOpen
   );
+  const [chatDrawerWide, setChatDrawerWideState] = useState<boolean>(
+    () => initialWorkspaceRef.current!.layout.chatDrawerWide ?? false
+  );
+  const userEditedLayoutRef = useRef(false);
+  const userEditedStageRef = useRef(false);
   const [askAgentSession, setAskAgentSession] = useState<GatoSession | null>(
     null
   );
@@ -280,6 +287,7 @@ export default function App() {
   const commitSessionView = useCallback(
     (targetSessionId: string | null, patch: SessionViewPatch) => {
       if (!targetSessionId) return;
+      userEditedStageRef.current = true;
       patchSessionViewState(targetSessionId, patch);
     },
     []
@@ -343,6 +351,7 @@ export default function App() {
             ? nextOrUpdater(prev)
             : nextOrUpdater;
         if (next !== prev) {
+          userEditedLayoutRef.current = true;
           patchGlobalLayout({ chatDrawerOpen: next });
         }
         return next;
@@ -351,9 +360,16 @@ export default function App() {
     []
   );
 
+  const setChatDrawerWide = useCallback((next: boolean) => {
+    userEditedLayoutRef.current = true;
+    setChatDrawerWideState(next);
+    patchGlobalLayout({ chatDrawerWide: next });
+  }, []);
+
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
+      userEditedLayoutRef.current = true;
       patchGlobalLayout({ sidebarCollapsed: next });
       return next;
     });
@@ -424,6 +440,7 @@ export default function App() {
       }
       setResizingSidebar(false);
       dragStartRef.current = null;
+      userEditedLayoutRef.current = true;
       patchGlobalLayout({ sidebarWidth: latestSidebarWidthRef.current });
     };
 
@@ -438,6 +455,37 @@ export default function App() {
     };
   }, [resizingSidebar]);
 
+  // Re-sync global layout & active stage view once if cold-boot disk mirror
+  // hydrated fresher state than empty/stale localStorage.
+  const initialResumeStateJson = bootstrapInfo?.initial_resume_state ?? null;
+  useEffect(() => {
+    if (!initialResumeStateJson) return;
+    if (!userEditedLayoutRef.current) {
+      const layout = getGlobalLayoutState();
+      setSidebarWidth(layout.sidebarWidth);
+      setSidebarCollapsed(layout.sidebarCollapsed);
+      setChatOpenState(layout.chatDrawerOpen);
+      setChatDrawerWideState(Boolean(layout.chatDrawerWide));
+    }
+    const activeId = selectedSessionIdRef.current;
+    if (activeId && !userEditedStageRef.current) {
+      const view = getSessionViewState(activeId);
+      setActiveTabState(view.primaryTab);
+      setRightTabState(view.secondaryTab);
+      setSplitOpenState(view.splitOpen);
+      setSplitRatioState(view.splitRatio);
+      setSelectedFilePathState(view.previewFilePath);
+      setLocalhostUrlState(view.localhostUrl);
+    }
+  }, [initialResumeStateJson]);
+
+  // Ensure any debounced pane resume state flushes on App unmount
+  useEffect(() => {
+    return () => {
+      flushWorkspaceState({ includeDisk: true });
+    };
+  }, []);
+
   // Restore exact per-session stage state when switching sessions
   useEffect(() => {
     if (selectedSessionId === lastAppliedSessionIdRef.current) return;
@@ -449,7 +497,7 @@ export default function App() {
       return;
     }
 
-    const view = getSessionViewState(loadWorkspaceState(), selectedSessionId);
+    const view = getSessionViewState(selectedSessionId);
     setActiveTabState(view.primaryTab);
     setRightTabState(view.secondaryTab);
     setSplitOpenState(view.splitOpen);
@@ -559,7 +607,7 @@ export default function App() {
 
   const handleOpenLazygit = useCallback(
     (session: GatoSession) => {
-      const targetView = getSessionViewState(loadWorkspaceState(), session.id);
+      const targetView = getSessionViewState(session.id);
       if (targetView.splitOpen) {
         commitSessionView(session.id, { secondaryTab: "lazygit" });
         if (selectedSessionIdRef.current === session.id) {
@@ -734,6 +782,7 @@ export default function App() {
             splitOpenRef.current
           );
           if (target === "sidebar" && sidebarCollapsedRef.current) {
+            userEditedLayoutRef.current = true;
             setSidebarCollapsed(false);
             patchGlobalLayout({ sidebarCollapsed: false });
             window.requestAnimationFrame(() => {
@@ -957,6 +1006,7 @@ export default function App() {
             aria-label="Resize sidebar"
             onMouseDown={handleResizeStart}
             onDoubleClick={() => {
+              userEditedLayoutRef.current = true;
               setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
               patchGlobalLayout({ sidebarWidth: DEFAULT_SIDEBAR_WIDTH });
             }}
@@ -1138,6 +1188,8 @@ export default function App() {
             sessions={sessions}
             activeSessionId={selectedSessionId}
             chatVersion={chatVersion}
+            wideDrawer={chatDrawerWide}
+            onWideDrawerChange={setChatDrawerWide}
             onClose={() => setChatOpen(false)}
             onSelectSession={handleSelectSession}
             onNotify={notify}

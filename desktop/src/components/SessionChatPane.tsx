@@ -25,6 +25,7 @@ import React, {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
@@ -41,6 +42,8 @@ import {
   FilePen,
   FileText,
   Globe,
+  History,
+  Images,
   Loader2,
   Plus,
   Search,
@@ -59,36 +62,389 @@ import {
   type GatoSession,
   type SessionChatTimeline,
   type ThemePalette,
+  type WorkspaceMediaEntry,
 } from "../lib/ipc";
-import type { LocalMediaInfo } from "../lib/mediaUrl";
+import {
+  buildGatoMediaUrl,
+  detectMediaKind,
+  extractMediaFilename,
+  extractMediaPathsFromText,
+  isRemoteMediaUrl,
+  splitMediaFragment,
+  stripFileScheme,
+  type LocalMediaInfo,
+  type MediaKind,
+} from "../lib/mediaUrl";
+import {
+  applySlashSelection,
+  classifySlashInput,
+  detectSlashQuery,
+  extractTerminalCommandDelta,
+  getFallbackSlashCommands,
+  rankSlashCommands,
+  stepSlashActiveIndex,
+  type AgentSlashCommand,
+  type SlashQueryState,
+} from "../lib/slashCommands";
 import { getToolIconPath, type NotifyFn } from "../lib/uiTypes";
+import {
+  WORKSPACE_STATE_STORAGE_KEY,
+  formatRelativeLeftAge,
+  getSessionBookmarkSnapshot,
+  getSessionViewState,
+  resetWorkspaceStateCacheForTests,
+  subscribeSessionBookmark,
+  updateSessionViewState,
+} from "../lib/workspaceState";
+import {
+  InlineMediaCard,
+  MediaLightboxModal,
+  type MediaGalleryItem,
+} from "./InlineMediaCard";
 import { RichMessageContent } from "./RichMessageContent";
+import { RicoWalkOverlay } from "./RicoWalkOverlay";
+import {
+  SessionMediaDrawer,
+  canonicalizeMediaPath,
+  formatDisplayRelativePath,
+  resolveExternalOpenPath,
+  type ChatMediaEntry,
+} from "./SessionMediaDrawer";
 
-interface ChatScrollMemoryEntry {
+function readPersistedChatScroll(sessionId: string): {
   atBottom: boolean;
   distFromBottom: number;
+} {
+  if (!sessionId) return { atBottom: true, distFromBottom: 0 };
+  const bookmark = getSessionViewState(sessionId).chatScroll;
+  return {
+    atBottom: bookmark.atBottom,
+    distFromBottom: bookmark.atBottom ? 0 : bookmark.offsetFromBottom,
+  };
 }
 
-const MAX_SCROLL_MEMORY_ENTRIES = 64;
-const sessionChatScrollMemory = new Map<string, ChatScrollMemoryEntry>();
-
-function saveSessionChatScrollMemory(sessionId: string, entry: ChatScrollMemoryEntry): void {
+function saveSessionChatScrollMemory(
+  sessionId: string,
+  entry: { atBottom: boolean; distFromBottom: number },
+): void {
   if (!sessionId) return;
-  if (sessionChatScrollMemory.has(sessionId)) {
-    sessionChatScrollMemory.delete(sessionId);
-  }
-  sessionChatScrollMemory.set(sessionId, entry);
-  if (sessionChatScrollMemory.size > MAX_SCROLL_MEMORY_ENTRIES) {
-    const oldestKey = sessionChatScrollMemory.keys().next().value;
-    if (oldestKey !== undefined) {
-      sessionChatScrollMemory.delete(oldestKey);
+  updateSessionViewState(sessionId, {
+    chatScroll: {
+      atBottom: entry.atBottom,
+      offsetFromBottom: entry.atBottom
+        ? 0
+        : Math.max(0, Math.round(entry.distFromBottom)),
+    },
+  });
+}
+
+/** Test helper to clear persisted per-session chat scroll state between Vitest cases. */
+export function resetSessionChatScrollMemoryForTests(): void {
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage?.removeItem(WORKSPACE_STATE_STORAGE_KEY);
+    } catch {
+      // ignore
     }
   }
+  resetWorkspaceStateCacheForTests();
 }
 
-/** Test helper to clear module-level per-session chat scroll memory between Vitest cases. */
-export function resetSessionChatScrollMemoryForTests(): void {
-  sessionChatScrollMemory.clear();
+/** Format a cached history or saved snapshot epoch timestamp into a subtle relative age. */
+export function formatRelativeSavedAge(
+  savedAtMs: number | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (!savedAtMs || !Number.isFinite(savedAtMs) || savedAtMs <= 0) {
+    return "";
+  }
+  const diffSec = Math.max(0, Math.floor((nowMs - savedAtMs) / 1000));
+  if (diffSec < 45) return "just now";
+  if (diffSec < 3600) return `${Math.max(1, Math.round(diffSec / 60))}m ago`;
+  if (diffSec < 86_400) return `${Math.round(diffSec / 3600)}h ago`;
+  if (diffSec < 86_400 * 14) return `${Math.round(diffSec / 86_400)}d ago`;
+  try {
+    return new Date(savedAtMs).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  } catch {
+    return "";
+  }
+}
+
+// ============================================================================
+// Leaf-Isolated 1s Thinking Clock & Per-Session Thinking Start Memory
+// - Ticks ONLY while >= 1 <ThinkingElapsedTimer> is mounted & document visible.
+// - Never triggers re-renders of SessionChatPane or TimelineTurn every second.
+// ============================================================================
+
+const MAX_THINKING_MEMORY_ENTRIES = 64;
+const sessionThinkingStartMemory = new Map<string, number>();
+
+function getOrSetSessionThinkingStart(sessionId: string, candidateMs?: number): number {
+  if (!sessionId) return candidateMs ?? Date.now();
+  const existing = sessionThinkingStartMemory.get(sessionId);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const startMs = candidateMs ?? Date.now();
+  sessionThinkingStartMemory.set(sessionId, startMs);
+  if (sessionThinkingStartMemory.size > MAX_THINKING_MEMORY_ENTRIES) {
+    const oldestKey = sessionThinkingStartMemory.keys().next().value;
+    if (oldestKey !== undefined) {
+      sessionThinkingStartMemory.delete(oldestKey);
+    }
+  }
+  return startMs;
+}
+
+function clearSessionThinkingStart(sessionId: string): void {
+  if (!sessionId) return;
+  sessionThinkingStartMemory.delete(sessionId);
+}
+
+/** Test helper to clear module-level per-session thinking start timestamps. */
+export function resetSessionChatThinkingMemoryForTests(): void {
+  sessionThinkingStartMemory.clear();
+}
+
+let thinkingClockNow = Date.now();
+let thinkingClockTimer: ReturnType<typeof setInterval> | null = null;
+let thinkingClockVisListener: (() => void) | null = null;
+const thinkingClockListeners = new Set<() => void>();
+
+function isDocumentHiddenForClock(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+function notifyThinkingClockListeners(): void {
+  thinkingClockNow = Date.now();
+  for (const cb of thinkingClockListeners) cb();
+}
+
+function subscribeThinkingClock(listener: () => void): () => void {
+  thinkingClockListeners.add(listener);
+  if (thinkingClockListeners.size === 1 && typeof window !== "undefined") {
+    thinkingClockNow = Date.now();
+    thinkingClockTimer = setInterval(() => {
+      if (isDocumentHiddenForClock()) return;
+      notifyThinkingClockListeners();
+    }, 1000);
+    if (typeof document !== "undefined") {
+      thinkingClockVisListener = () => {
+        if (!isDocumentHiddenForClock() && thinkingClockListeners.size > 0) {
+          notifyThinkingClockListeners();
+        }
+      };
+      document.addEventListener("visibilitychange", thinkingClockVisListener);
+    }
+  }
+  return () => {
+    thinkingClockListeners.delete(listener);
+    if (thinkingClockListeners.size === 0) {
+      if (thinkingClockTimer !== null) {
+        clearInterval(thinkingClockTimer);
+        thinkingClockTimer = null;
+      }
+      if (thinkingClockVisListener && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", thinkingClockVisListener);
+        thinkingClockVisListener = null;
+      }
+    }
+  };
+}
+
+function getThinkingClockSnapshot(): number {
+  return thinkingClockNow;
+}
+
+function formatThinkingElapsed(sinceMs: number, nowMs: number): string {
+  const secs = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  if (mins < 60) return `${mins}m${rem.toString().padStart(2, "0")}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h${(mins % 60).toString().padStart(2, "0")}m`;
+}
+
+function extractLatestThinkingExcerpt(
+  text: string | null | undefined,
+  maxChars = 150,
+): { preview: string; hasMore: boolean } | null {
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const paragraphs = trimmed
+    .split(/\n{2,}/)
+    .map((p) => p.replace(/\s+/g, " ").trim())
+    .filter((p) => p.length > 0);
+  const latest = paragraphs[paragraphs.length - 1] ?? trimmed.replace(/\s+/g, " ").trim();
+  if (!latest) return null;
+  const truncated = latest.length > maxChars;
+  const preview = truncated ? `${latest.slice(0, maxChars - 1).trimEnd()}…` : latest;
+  const hasMore = truncated || paragraphs.length > 1 || trimmed.length > latest.length + 4;
+  return { preview, hasMore };
+}
+
+function formatRunningToolAction(call: ChatTimelineToolCall): string {
+  const info = classifyToolCall(call.name);
+  const target = call.filePath
+    ? basenameOfPath(call.filePath)
+    : cleanToolSummaryText(call.inputSummary);
+  return target ? `${info.runningVerb} ${target}` : info.runningVerb;
+}
+
+interface ChatDraftMemoryEntry {
+  text: string;
+  attachedImages: AttachedImage[];
+}
+
+const MAX_DRAFT_MEMORY_ENTRIES = 64;
+const CHAT_DRAFT_STORAGE_KEY = "gato.desktop.chatDrafts.v1";
+const MAX_PERSISTED_DRAFT_CHARS = 32_768;
+const sessionChatDraftMemory = new Map<string, ChatDraftMemoryEntry>();
+
+function readPersistedDraftMap(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage?.getItem(CHAT_DRAFT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.length > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedDraftText(sessionId: string, text: string): void {
+  if (typeof window === "undefined" || !sessionId) return;
+  try {
+    const storage = window.localStorage;
+    if (!storage) return;
+    const map = readPersistedDraftMap();
+    if (text.length === 0) {
+      if (!(sessionId in map)) return;
+      delete map[sessionId];
+    } else {
+      const capped =
+        text.length > MAX_PERSISTED_DRAFT_CHARS
+          ? text.slice(0, MAX_PERSISTED_DRAFT_CHARS)
+          : text;
+      if (map[sessionId] === capped) return;
+      delete map[sessionId];
+      map[sessionId] = capped;
+      const keys = Object.keys(map);
+      while (keys.length > MAX_DRAFT_MEMORY_ENTRIES) {
+        const oldest = keys.shift();
+        if (oldest !== undefined) delete map[oldest];
+      }
+    }
+    if (Object.keys(map).length === 0) {
+      storage.removeItem(CHAT_DRAFT_STORAGE_KEY);
+    } else {
+      storage.setItem(CHAT_DRAFT_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore private-mode / quota errors; in-memory map still preserves the draft.
+  }
+}
+
+function loadSessionChatDraft(sessionId: string): ChatDraftMemoryEntry {
+  if (!sessionId) return { text: "", attachedImages: [] };
+  const inMemory = sessionChatDraftMemory.get(sessionId);
+  if (inMemory) {
+    return {
+      text: inMemory.text,
+      attachedImages: [...inMemory.attachedImages],
+    };
+  }
+  const persistedLegacy = readPersistedDraftMap()[sessionId] ?? "";
+  if (persistedLegacy) {
+    sessionChatDraftMemory.set(sessionId, {
+      text: persistedLegacy,
+      attachedImages: [],
+    });
+    return { text: persistedLegacy, attachedImages: [] };
+  }
+  const viewDraft = getSessionViewState(sessionId).chatDraft;
+  if (viewDraft) {
+    sessionChatDraftMemory.set(sessionId, { text: viewDraft, attachedImages: [] });
+    return { text: viewDraft, attachedImages: [] };
+  }
+  return { text: "", attachedImages: [] };
+}
+
+function saveSessionChatDraft(
+  sessionId: string,
+  text: string,
+  attachedImages: AttachedImage[],
+  opts?: { immediate?: boolean },
+): void {
+  if (!sessionId) return;
+  if (text.length === 0 && attachedImages.length === 0) {
+    sessionChatDraftMemory.delete(sessionId);
+    writePersistedDraftText(sessionId, "");
+    updateSessionViewState(
+      sessionId,
+      { chatDraft: "", hasChatDraft: false },
+      opts,
+    );
+    return;
+  }
+  if (sessionChatDraftMemory.has(sessionId)) {
+    sessionChatDraftMemory.delete(sessionId);
+  }
+  sessionChatDraftMemory.set(sessionId, {
+    text,
+    attachedImages: [...attachedImages],
+  });
+  if (sessionChatDraftMemory.size > MAX_DRAFT_MEMORY_ENTRIES) {
+    const oldestKey = sessionChatDraftMemory.keys().next().value;
+    if (oldestKey !== undefined) {
+      sessionChatDraftMemory.delete(oldestKey);
+    }
+  }
+  writePersistedDraftText(sessionId, text);
+  if (attachedImages.length > 0 && text.trim().length === 0) {
+    updateSessionViewState(
+      sessionId,
+      { chatDraft: text, hasChatDraft: true },
+      opts,
+    );
+  } else {
+    updateSessionViewState(sessionId, { chatDraft: text }, opts);
+  }
+}
+
+/** Test helper to clear per-session composer drafts (in-memory + localStorage). */
+export function resetSessionChatDraftMemoryForTests(opts?: {
+  keepPersisted?: boolean;
+}): void {
+  sessionChatDraftMemory.clear();
+  if (opts?.keepPersisted) {
+    resetWorkspaceStateCacheForTests();
+    return;
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage?.removeItem(CHAT_DRAFT_STORAGE_KEY);
+      window.localStorage?.removeItem(WORKSPACE_STATE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  resetWorkspaceStateCacheForTests();
 }
 
 export interface SessionChatPaneProps {
@@ -100,6 +456,10 @@ export interface SessionChatPaneProps {
   compact?: boolean;
   /** Quick 1-click flip back to raw Agent Terminal view. */
   onSwitchToTerminal?: () => void;
+  /** Reveal Live Terminal (split or full) for interactive slash commands (`/resume`, `/model`). */
+  onOpenTerminalForSlash?: (command: string) => void;
+  /** Trigger native Gato session fork when user runs `/fork`. */
+  onForkSession?: (sourceId: string) => void;
   /** Open a clicked workspace file path in Files tab or external app. */
   onOpenFile?: (path: string) => void;
   /** Notify parent shell when session view mode or state changes. */
@@ -122,6 +482,7 @@ interface TimelineMeta {
   agentRunning: boolean;
   artifactDir: string | null;
   transcriptPath: string | null;
+  savedAtMs: number | null;
 }
 
 interface AttachedImage {
@@ -136,6 +497,14 @@ interface MentionQueryState {
   start: number;
   end: number;
   query: string;
+}
+
+interface SlashTerminalOutputEntry {
+  id: string;
+  command: string;
+  output: string;
+  loading: boolean;
+  timestamp: string;
 }
 
 type ToolCategory =
@@ -159,6 +528,8 @@ const RUNNING_POLL_MS = 1500;
 const IDLE_POLL_MS = 4000;
 const MAX_COMPOSER_HEIGHT_PX = 180;
 const MAX_MENTION_RESULTS = 12;
+const MAX_TURN_TOOL_MEDIA = 6;
+const WORKSPACE_MEDIA_LIMIT = 120;
 
 const QUICK_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
   {
@@ -539,7 +910,8 @@ function timelineMetaEquals(a: TimelineMeta | null, b: TimelineMeta): boolean {
     a.canCancel === b.canCancel &&
     a.agentRunning === b.agentRunning &&
     a.artifactDir === b.artifactDir &&
-    a.transcriptPath === b.transcriptPath
+    a.transcriptPath === b.transcriptPath &&
+    a.savedAtMs === b.savedAtMs
   );
 }
 
@@ -555,6 +927,137 @@ function itemMatchesQuery(item: ChatTimelineItem, lowerQuery: string): boolean {
       return true;
   }
   return false;
+}
+
+interface TurnToolMediaItem {
+  src: string;
+  canonicalKey: string;
+  kind: MediaKind;
+}
+
+/**
+ * Extract deduplicated media paths referenced by a turn's `toolCalls`
+ * (`filePath`, `outputPreview`, `inputSummary`) that are NOT already rendered
+ * in the turn's `markdown` content. Capped at `MAX_TURN_TOOL_MEDIA` per turn.
+ */
+function extractTurnToolMedia(
+  toolCalls: ChatTimelineToolCall[],
+  markdown: string,
+  sessionRoot: string,
+): TurnToolMediaItem[] {
+  if (toolCalls.length === 0) return [];
+
+  const markdownKeys = new Set<string>();
+  if (markdown) {
+    for (const raw of extractMediaPathsFromText(markdown)) {
+      const key = canonicalizeMediaPath(raw, sessionRoot);
+      if (key) markdownKeys.add(key);
+    }
+  }
+
+  const seen = new Set<string>(markdownKeys);
+  const out: TurnToolMediaItem[] = [];
+
+  const record = (raw: string | null | undefined) => {
+    if (!raw || out.length >= MAX_TURN_TOOL_MEDIA) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const kind = detectMediaKind(trimmed);
+    if (!kind) return;
+    const key = canonicalizeMediaPath(trimmed, sessionRoot);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push({ src: trimmed, canonicalKey: key, kind });
+  };
+
+  for (const tc of toolCalls) {
+    if (out.length >= MAX_TURN_TOOL_MEDIA) break;
+    if (tc.filePath) {
+      record(tc.filePath);
+    }
+    if (tc.outputPreview) {
+      for (const candidate of extractMediaPathsFromText(tc.outputPreview)) {
+        record(candidate);
+      }
+    }
+    if (tc.inputSummary) {
+      for (const candidate of extractMediaPathsFromText(tc.inputSummary)) {
+        record(candidate);
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Extract deduplicated media paths mentioned across all chat turns (prose +
+ * tool calls) for `SessionMediaDrawer` ("In Chat") and the shared gallery.
+ */
+function extractSessionChatMedia(
+  items: ChatTimelineItem[],
+  sessionRoot: string,
+  artifactDir?: string,
+): ChatMediaEntry[] {
+  const entries: ChatMediaEntry[] = [];
+  const indexByKey = new Map<string, number>();
+
+  const record = (raw: string | null | undefined, origin: "chat" | "tool") => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const kind = detectMediaKind(trimmed);
+    if (!kind) return;
+    const key = canonicalizeMediaPath(trimmed, sessionRoot);
+    if (!key) return;
+
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      // Preserve a `#page=N` fragment if an earlier mention lacked one
+      const existing = entries[existingIdx];
+      if (
+        existing &&
+        !splitMediaFragment(existing.src).fragment &&
+        splitMediaFragment(trimmed).fragment
+      ) {
+        entries[existingIdx] = { ...existing, src: trimmed };
+      }
+      return;
+    }
+
+    indexByKey.set(key, entries.length);
+    entries.push({
+      src: trimmed,
+      canonicalKey: key,
+      kind,
+      filename: extractMediaFilename(trimmed),
+      relativePath: formatDisplayRelativePath(trimmed, sessionRoot, artifactDir),
+      origin,
+    });
+  };
+
+  for (const item of items) {
+    for (const tc of item.toolCalls) {
+      if (tc.filePath) record(tc.filePath, "tool");
+      if (tc.outputPreview) {
+        for (const p of extractMediaPathsFromText(tc.outputPreview)) {
+          record(p, "tool");
+        }
+      }
+      if (tc.inputSummary) {
+        for (const p of extractMediaPathsFromText(tc.inputSummary)) {
+          record(p, "tool");
+        }
+      }
+    }
+    if (item.markdown) {
+      for (const p of extractMediaPathsFromText(item.markdown)) {
+        record(p, "chat");
+      }
+    }
+  }
+
+  return entries;
 }
 
 function readFileAsDataUrl(
@@ -976,6 +1479,346 @@ const TerminalMirrorCard = memo(function TerminalMirrorCard({
 });
 
 // ============================================================================
+// Subcomponent: Inline Slash Command Terminal Output Card
+// (Surfaces terminal-only output for `/status`, `/cost`, `/context`, `/help`,
+//  `/compact` confirmations right inside Chat so zero info is ever missed)
+// ============================================================================
+
+const SlashTerminalOutputCard = memo(function SlashTerminalOutputCard({
+  entry,
+  onOpenTerminal,
+  onDismiss,
+  onChildNotify,
+}: {
+  entry: SlashTerminalOutputEntry;
+  onOpenTerminal?: () => void;
+  onDismiss: (id: string) => void;
+  onChildNotify: (message: string, tone?: "info" | "success" | "error") => void;
+}) {
+  const [open, setOpen] = useState(true);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const lineCount = useMemo(() => {
+    const trimmed = entry.output.trim();
+    return trimmed ? trimmed.split("\n").length : 0;
+  }, [entry.output]);
+
+  const handleCopy = useCallback(() => {
+    const text = entry.output.trim();
+    if (!text) return;
+    void copyText(text).then((ok) => {
+      if (ok) {
+        setCopied(true);
+        onChildNotify(`Copied ${entry.command} output`, "success");
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+      } else {
+        onChildNotify("Failed to copy terminal output", "error");
+      }
+    });
+  }, [entry.command, entry.output, onChildNotify]);
+
+  return (
+    <div
+      data-testid="slash-terminal-output-card"
+      data-slash-command={entry.command}
+      className="rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.34)] px-3.5 py-2.5 shadow-[0_6px_20px_-12px_rgba(0,0,0,0.38)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="-ml-1 inline-flex min-w-0 items-center gap-1.5 rounded-lg px-1 py-0.5 text-left text-[12px] font-medium text-[var(--gato-text)] transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
+        >
+          <ChevronRight
+            className={`h-3.5 w-3.5 shrink-0 text-[var(--gato-hint)] transition-transform duration-150 ${
+              open ? "rotate-90" : ""
+            }`}
+          />
+          {entry.loading ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--gato-accent)]" />
+          ) : (
+            <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-[var(--gato-accent)]" />
+          )}
+          <span className="text-[var(--gato-dimmed)]">Terminal output</span>
+          <span aria-hidden="true" className="text-[var(--gato-hint)]">
+            ·
+          </span>
+          <span className="truncate font-mono text-[11.5px] text-[var(--gato-text)]">
+            {entry.command}
+          </span>
+          {!entry.loading && lineCount > 0 && (
+            <span className="rounded-full bg-[rgb(var(--gato-bg-rgb)/0.55)] px-1.5 py-0 font-mono text-[10px] text-[var(--gato-hint)]">
+              {lineCount} {lineCount === 1 ? "line" : "lines"}
+            </span>
+          )}
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {!entry.loading && entry.output.trim().length > 0 && (
+            <button
+              type="button"
+              onClick={handleCopy}
+              aria-label={`Copy ${entry.command} output`}
+              className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+            >
+              {copied ? (
+                <Check className="h-3 w-3 text-[var(--gato-running)]" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+              <span>{copied ? "Copied" : "Copy"}</span>
+            </button>
+          )}
+          {onOpenTerminal && (
+            <button
+              type="button"
+              onClick={onOpenTerminal}
+              className="inline-flex h-6 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-2 text-[11px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
+            >
+              <TerminalIcon className="h-3 w-3" />
+              <span>Open Live Terminal</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onDismiss(entry.id)}
+            aria-label={`Dismiss ${entry.command} output`}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--gato-hint)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+
+      {open && (
+        <div className="mt-2">
+          {entry.loading ? (
+            <div className="flex items-center gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-3 py-2 font-mono text-[11.5px] text-[var(--gato-dimmed)]">
+              <Loader2 className="h-3 w-3 animate-spin text-[var(--gato-accent)]" />
+              <span>Capturing terminal output…</span>
+            </div>
+          ) : entry.output.trim().length > 0 ? (
+            <pre
+              data-testid="slash-terminal-output-pre"
+              className="m-0 max-h-[300px] overflow-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-3 py-2.5 font-mono text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words text-[var(--gato-text)]/90"
+            >
+              {entry.output}
+            </pre>
+          ) : (
+            <div className="rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-bg-rgb)/0.48)] px-3 py-2 text-[12px] text-[var(--gato-dimmed)]">
+              Command sent to terminal — open Live Terminal to inspect full output.
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+// ============================================================================
+// Subcomponent: Live Thinking / Working Indicator Row
+// (Leaf-isolated 1s elapsed timer -> zero parent/thread re-renders per second)
+// ============================================================================
+
+const ThinkingElapsedTimer = memo(function ThinkingElapsedTimer({
+  sinceMs,
+}: {
+  sinceMs: number;
+}) {
+  const nowMs = useSyncExternalStore(
+    subscribeThinkingClock,
+    getThinkingClockSnapshot,
+    getThinkingClockSnapshot,
+  );
+  return (
+    <span
+      data-testid="chat-thinking-elapsed"
+      className="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-[var(--gato-hint)]"
+    >
+      {formatThinkingElapsed(sinceMs, nowMs)}
+    </span>
+  );
+});
+
+interface LiveThinkingRowProps {
+  toolName: string;
+  toolIconPath: string | null;
+  sinceMs: number;
+  compact: boolean;
+  primaryLabel: string;
+  activeActionLabel: string | null;
+  liveThinkingText: string | null;
+}
+
+const LiveThinkingRow = memo(function LiveThinkingRow({
+  toolName,
+  toolIconPath,
+  sinceMs,
+  compact,
+  primaryLabel,
+  activeActionLabel,
+  liveThinkingText,
+}: LiveThinkingRowProps) {
+  const [expanded, setExpanded] = useState(false);
+
+  const excerpt = useMemo(
+    () => extractLatestThinkingExcerpt(liveThinkingText),
+    [liveThinkingText],
+  );
+
+  // Reset expansion cleanly when live thinking text clears
+  useEffect(() => {
+    if (!liveThinkingText) {
+      setExpanded(false);
+    }
+  }, [liveThinkingText]);
+
+  const ariaLabel = activeActionLabel
+    ? `${formatToolDisplayName(toolName)} is ${primaryLabel.toLowerCase()}: ${activeActionLabel}`
+    : `${formatToolDisplayName(toolName)} is ${primaryLabel.toLowerCase()}`;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label={ariaLabel}
+      data-testid="chat-thinking-indicator"
+      data-timeline-role="thinking"
+      className={`gato-thinking-row flex items-start ${compact ? "gap-2.5" : "gap-3.5"}`}
+    >
+      {/* Subtle 18x18 agent emblem with calm breathing halo */}
+      <div
+        className="gato-thinking-emblem mt-[7px] flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[5px] select-none"
+        title={formatToolDisplayName(toolName)}
+      >
+        {toolIconPath ? (
+          <img
+            src={toolIconPath}
+            alt={toolName}
+            width={18}
+            height={18}
+            className="h-[18px] w-[18px] rounded-[4px] object-contain"
+            draggable={false}
+          />
+        ) : (
+          <span
+            className="flex h-[18px] w-[18px] items-center justify-center rounded-[5px] bg-[rgb(var(--gato-surface-rgb)/0.75)] font-mono text-[8.5px] font-bold"
+            style={{ color: "var(--gato-running)" }}
+          >
+            {toolInitials(toolName)}
+          </span>
+        )}
+      </div>
+
+      {/* Serene Liquid Glass status card (no backdrop-filter inside scroll viewport) */}
+      <div className="min-w-0 flex-1 max-w-[540px]">
+        <div className="rounded-2xl border border-[rgb(var(--gato-running-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.44)] px-3.5 py-2 shadow-[0_2px_10px_-6px_rgba(0,0,0,0.28)]">
+          <div className="flex min-w-0 items-center gap-2">
+            <Loader2
+              data-testid="chat-thinking-spinner"
+              className="gato-thinking-spinner h-3.5 w-3.5 shrink-0 text-[var(--gato-running)]"
+              aria-hidden="true"
+            />
+
+            <span className="gato-thinking-shimmer shrink-0 text-[13px] font-medium tracking-[-0.005em]">
+              {primaryLabel}…
+            </span>
+
+            {activeActionLabel ? (
+              <>
+                <span aria-hidden="true" className="shrink-0 text-[var(--gato-hint)]">
+                  ·
+                </span>
+                <span
+                  data-testid="chat-thinking-action"
+                  className="min-w-0 truncate text-[12.5px] text-[var(--gato-dimmed)]"
+                  title={activeActionLabel}
+                >
+                  {activeActionLabel}
+                </span>
+              </>
+            ) : (
+              <span
+                className="inline-flex shrink-0 items-center gap-[3px] pl-0.5"
+                aria-hidden="true"
+              >
+                <span
+                  className="gato-thinking-dot h-[3.5px] w-[3.5px] rounded-full bg-[var(--gato-running)]"
+                  style={{ animationDelay: "0ms" }}
+                />
+                <span
+                  className="gato-thinking-dot h-[3.5px] w-[3.5px] rounded-full bg-[var(--gato-running)]"
+                  style={{ animationDelay: "180ms" }}
+                />
+                <span
+                  className="gato-thinking-dot h-[3.5px] w-[3.5px] rounded-full bg-[var(--gato-running)]"
+                  style={{ animationDelay: "360ms" }}
+                />
+              </span>
+            )}
+
+            <ThinkingElapsedTimer sinceMs={sinceMs} />
+          </div>
+
+          {excerpt && (
+            <div className="mt-1.5 border-t border-[rgb(var(--gato-border-rgb)/0.16)] pt-1.5">
+              {excerpt.hasMore ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="chat-thinking-excerpt-toggle"
+                    aria-expanded={expanded}
+                    onClick={() => setExpanded((v) => !v)}
+                    className="-mx-1 flex w-[calc(100%+0.5rem)] items-start gap-1.5 rounded-lg px-1 py-0.5 text-left text-[12px] leading-[1.5] text-[var(--gato-dimmed)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
+                  >
+                    <Brain className="mt-[3px] h-3 w-3 shrink-0 text-[var(--gato-branch)] opacity-85" />
+                    <span
+                      data-testid="chat-thinking-excerpt"
+                      className={`min-w-0 flex-1 ${expanded ? "font-medium text-[var(--gato-text)]/85" : "line-clamp-2"}`}
+                    >
+                      {expanded ? "Live reasoning" : excerpt.preview}
+                    </span>
+                    <ChevronRight
+                      className={`mt-[3px] h-3 w-3 shrink-0 text-[var(--gato-hint)] transition-transform duration-150 ${
+                        expanded ? "rotate-90" : ""
+                      }`}
+                    />
+                  </button>
+                  {expanded && liveThinkingText && (
+                    <div
+                      data-testid="chat-thinking-full"
+                      className="mt-1 max-h-[200px] overflow-y-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-2.5 py-2 text-[12px] leading-[1.6] whitespace-pre-wrap text-[var(--gato-dimmed)]"
+                    >
+                      {liveThinkingText.trim()}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="flex items-start gap-1.5 text-[12px] leading-[1.5] text-[var(--gato-dimmed)]">
+                  <Brain className="mt-[3px] h-3 w-3 shrink-0 text-[var(--gato-branch)] opacity-85" />
+                  <span data-testid="chat-thinking-excerpt" className="min-w-0 flex-1">
+                    {excerpt.preview}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+// ============================================================================
 // Memoized Editorial Timeline Turn Renderer
 // ============================================================================
 
@@ -985,7 +1828,10 @@ interface TimelineTurnProps {
   toolIconPath: string | null;
   sessionRoot: string;
   artifactDir?: string;
+  sshHost?: string;
   compact: boolean;
+  suppressEmptyStreamingPlaceholder?: boolean;
+  onInspectGallery?: (src: string) => void;
   onOpenFile?: (path: string) => void;
   onChildNotify: (message: string, tone?: "info" | "success" | "error") => void;
   resolveMedia?: (
@@ -1001,7 +1847,10 @@ const TimelineTurn = memo(function TimelineTurn({
   toolIconPath,
   sessionRoot,
   artifactDir,
+  sshHost,
   compact,
+  suppressEmptyStreamingPlaceholder = false,
+  onInspectGallery,
   onOpenFile,
   onChildNotify,
   resolveMedia,
@@ -1032,6 +1881,14 @@ const TimelineTurn = memo(function TimelineTurn({
 
   const timeLabel = useMemo(() => formatTurnTime(item.timestamp), [item.timestamp]);
 
+  const toolMediaItems = useMemo(
+    () =>
+      item.role === "assistant"
+        ? extractTurnToolMedia(item.toolCalls, item.markdown, sessionRoot)
+        : [],
+    [item.role, item.toolCalls, item.markdown, sessionRoot],
+  );
+
   // System / status divider (e.g., "Conversation compacted")
   if (item.role === "system" || item.role === "status") {
     return (
@@ -1061,6 +1918,8 @@ const TimelineTurn = memo(function TimelineTurn({
             content={item.markdown}
             sessionRoot={sessionRoot}
             artifactDir={artifactDir}
+            sshHost={sshHost}
+            onInspectGallery={onInspectGallery}
             onOpenFile={onOpenFile}
             onNotify={onChildNotify}
             resolveMedia={resolveMedia}
@@ -1137,13 +1996,45 @@ const TimelineTurn = memo(function TimelineTurn({
           />
         )}
 
-        {/* Live thinking placeholder when streaming before first token/tool */}
-        {item.streaming && !hasActivity && !hasMarkdown && (
-          <div className="inline-flex items-center gap-2 py-1 text-[13px] text-[var(--gato-dimmed)]">
-            <span className="gato-pulse-dot h-2 w-2 rounded-full bg-[var(--gato-running)]" />
-            <span>Thinking…</span>
+        {/* Auto-extracted Turn Media Tray from Tool Calls (visible even when activity rail is collapsed) */}
+        {toolMediaItems.length > 0 && (
+          <div
+            data-testid="turn-tool-media-tray"
+            className={`mb-2.5 grid gap-2.5 empty:hidden ${
+              toolMediaItems.length > 1 &&
+              toolMediaItems.every((m) => m.kind === "image")
+                ? "grid-cols-1 sm:grid-cols-2"
+                : "grid-cols-1"
+            }`}
+          >
+            {toolMediaItems.map((media) => (
+              <InlineMediaCard
+                key={media.canonicalKey}
+                src={media.src}
+                kind={media.kind}
+                sessionRoot={sessionRoot}
+                artifactDir={artifactDir}
+                hideIfMissing={true}
+                sshHost={sshHost}
+                onInspectGallery={onInspectGallery}
+                onOpenFile={onOpenFile}
+                onNotify={onChildNotify}
+                resolveMedia={resolveMedia}
+              />
+            ))}
           </div>
         )}
+
+        {/* Live thinking placeholder when streaming before first token/tool */}
+        {!suppressEmptyStreamingPlaceholder &&
+          item.streaming &&
+          !hasActivity &&
+          !hasMarkdown && (
+            <div className="inline-flex items-center gap-2 py-1 text-[13px] text-[var(--gato-dimmed)]">
+              <Loader2 className="gato-thinking-spinner h-3.5 w-3.5 text-[var(--gato-running)]" />
+              <span>Thinking…</span>
+            </div>
+          )}
 
         {/* Calm Editorial Prose + GFM Tables + Inline Media */}
         {hasMarkdown && (
@@ -1151,6 +2042,8 @@ const TimelineTurn = memo(function TimelineTurn({
             content={item.markdown}
             sessionRoot={sessionRoot}
             artifactDir={artifactDir}
+            sshHost={sshHost}
+            onInspectGallery={onInspectGallery}
             onOpenFile={onOpenFile}
             onNotify={onChildNotify}
             resolveMedia={resolveMedia}
@@ -1200,29 +2093,69 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   isActive = true,
   compact = false,
   onSwitchToTerminal,
+  onOpenTerminalForSlash,
+  onForkSession,
   onOpenFile,
   onRefreshSessions,
   onNotify,
   resolveMedia,
 }) => {
+  const initialViewRef = useRef<ReturnType<typeof getSessionViewState> | null>(null);
+  if (initialViewRef.current === null) {
+    initialViewRef.current = getSessionViewState(session.id);
+  }
+  const initialView = initialViewRef.current;
+
   const [timelineMeta, setTimelineMeta] = useState<TimelineMeta | null>(null);
   const [items, setItems] = useState<ChatTimelineItem[]>([]);
   const [optimisticItems, setOptimisticItems] = useState<ChatTimelineItem[]>([]);
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Quiet floating utility controls
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
+  // Quiet floating utility controls (hydrated per-session from workspaceState)
+  const [searchOpen, setSearchOpen] = useState<boolean>(
+    () => initialView.chatSearchOpen,
+  );
+  const [searchQuery, setSearchQuery] = useState<string>(
+    () => initialView.chatSearchQuery,
+  );
   const [switchingView, setSwitchingView] = useState(false);
+
+  // Session Media Drawer & shared gallery lightbox state
+  const [mediaDrawerOpen, setMediaDrawerOpen] = useState(false);
+  const [workspaceMedia, setWorkspaceMedia] = useState<WorkspaceMediaEntry[]>([]);
+  const [loadingWorkspaceMedia, setLoadingWorkspaceMedia] = useState(false);
+  const [workspaceMediaError, setWorkspaceMediaError] = useState<string | null>(
+    null,
+  );
+  const [lightboxState, setLightboxState] = useState<{
+    initialIndex: number;
+    extraItem?: MediaGalleryItem;
+  } | null>(null);
 
   // Smart scroll
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
 
-  // Composer & approval state
-  const [draft, setDraft] = useState("");
-  const [attachedImages, setAttachedImages] = useState<AttachedImage[]>([]);
+  // Composer & approval state (hydrated per-session once on mount so clicking
+  // file links, switching tabs/sessions, or reopening the app never loses drafts)
+  const initialDraftRef = useRef<ChatDraftMemoryEntry | null>(null);
+  if (initialDraftRef.current === null) {
+    initialDraftRef.current = loadSessionChatDraft(session.id);
+  }
+  const [draft, setDraftState] = useState<string>(
+    () => initialDraftRef.current!.text,
+  );
+  const [attachedImages, setAttachedImagesState] = useState<AttachedImage[]>(
+    () => initialDraftRef.current!.attachedImages,
+  );
+  const draftRef = useRef<string>(draft);
+  draftRef.current = draft;
+  const attachedImagesRef = useRef<AttachedImage[]>(attachedImages);
+  attachedImagesRef.current = attachedImages;
   const [sending, setSending] = useState(false);
+  const [optimisticThinkingSince, setOptimisticThinkingSince] = useState<number | null>(
+    null,
+  );
   const [respondingApproval, setRespondingApproval] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -1233,6 +2166,15 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
 
+  // `/` cross-agent slash command picker, inline terminal output cards & `/gato` Rico cameo
+  const [slashQuery, setSlashQuery] = useState<SlashQueryState | null>(null);
+  const [slashCatalog, setSlashCatalog] = useState<AgentSlashCommand[]>(() =>
+    getFallbackSlashCommands(session.tool),
+  );
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [slashOutputCards, setSlashOutputCards] = useState<SlashTerminalOutputEntry[]>([]);
+  const [ricoTriggerId, setRicoTriggerId] = useState(0);
+
   // Refs for stable polling & bottom-pinning
   const mountedRef = useRef(true);
   const sessionIdRef = useRef(session.id);
@@ -1242,18 +2184,53 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
 
+  const setDraft = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      const resolved =
+        typeof next === "function" ? next(draftRef.current) : next;
+      draftRef.current = resolved;
+      saveSessionChatDraft(
+        sessionIdRef.current,
+        resolved,
+        attachedImagesRef.current,
+      );
+      setDraftState(resolved);
+    },
+    [],
+  );
+
+  const setAttachedImages = useCallback(
+    (next: AttachedImage[] | ((prev: AttachedImage[]) => AttachedImage[])) => {
+      const resolved =
+        typeof next === "function" ? next(attachedImagesRef.current) : next;
+      attachedImagesRef.current = resolved;
+      saveSessionChatDraft(sessionIdRef.current, draftRef.current, resolved);
+      setAttachedImagesState(resolved);
+    },
+    [],
+  );
+
   const lastFingerprintRef = useRef<string | undefined>(undefined);
   const inFlightRef = useRef(false);
   const pendingRefetchRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const followUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const optimisticThinkingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const preSendAssistantSigRef = useRef<string>("");
+  const lastAssistantSigRef = useRef<string>("");
   const fileCacheRef = useRef<Map<string, string[]>>(new Map());
+  const slashCatalogCacheRef = useRef<Map<string, AgentSlashCommand[]>>(new Map());
+  const slashCaptureTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const promptHistoryRef = useRef<Map<string, string[]>>(new Map());
   const historyCursorRef = useRef<number>(-1);
+  const workspaceMediaLoadedSessionRef = useRef<string | null>(null);
+  const workspaceMediaReqSeqRef = useRef(0);
   const dragDepthRef = useRef(0);
-  const initialScrollMemory = sessionChatScrollMemory.get(session.id);
-  const stickToBottomRef = useRef(initialScrollMemory?.atBottom ?? true);
-  const distFromBottomRef = useRef(initialScrollMemory?.distFromBottom ?? 0);
+  const initialScrollMemory = readPersistedChatScroll(session.id);
+  const stickToBottomRef = useRef(initialScrollMemory.atBottom);
+  const distFromBottomRef = useRef(initialScrollMemory.distFromBottom);
   const needsInitialScrollRestoreRef = useRef(true);
   const programmaticScrollRef = useRef(false);
   const programmaticClearRafRef = useRef<number | null>(null);
@@ -1267,16 +2244,34 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const isRunning =
-    session.status === "Running" ||
-    session.status === "Starting" ||
-    session.status === "Creating" ||
-    Boolean(timelineMeta?.agentRunning);
+  const normalizedSessionStatus = session.status.trim().toLowerCase();
+  const sessionIsBlockedOrStopped =
+    normalizedSessionStatus === "waiting" ||
+    normalizedSessionStatus === "stopped" ||
+    normalizedSessionStatus === "error" ||
+    normalizedSessionStatus === "deleting";
+  const sessionIsActiveStatus =
+    normalizedSessionStatus === "running" ||
+    normalizedSessionStatus === "starting" ||
+    normalizedSessionStatus === "creating";
+  const sessionIsStarting =
+    normalizedSessionStatus === "starting" ||
+    normalizedSessionStatus === "creating";
+  const isWaitingForInput = normalizedSessionStatus === "waiting";
 
-  const isWaitingForInput = session.status === "Waiting";
+  const isRunningRef = useRef(sessionIsActiveStatus);
+  const prevStatusStateRef = useRef({
+    id: session.id,
+    status: normalizedSessionStatus,
+  });
 
-  const isRunningRef = useRef(isRunning);
-  isRunningRef.current = isRunning;
+  const clearOptimisticThinking = useCallback(() => {
+    if (optimisticThinkingTimerRef.current) {
+      clearTimeout(optimisticThinkingTimerRef.current);
+      optimisticThinkingTimerRef.current = null;
+    }
+    setOptimisticThinkingSince(null);
+  }, []);
 
   const effectiveArtifactDir =
     timelineMeta?.artifactDir || session.artifact_dir || undefined;
@@ -1288,6 +2283,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     [onNotify],
   );
 
+  const clearSlashCaptureTimers = useCallback(() => {
+    for (const timer of slashCaptureTimersRef.current) {
+      clearTimeout(timer);
+    }
+    slashCaptureTimersRef.current = [];
+  }, []);
+
   // Clean up timers on unmount
   useEffect(() => {
     mountedRef.current = true;
@@ -1295,8 +2297,53 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       mountedRef.current = false;
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
       if (followUpTimerRef.current) clearTimeout(followUpTimerRef.current);
+      if (optimisticThinkingTimerRef.current) {
+        clearTimeout(optimisticThinkingTimerRef.current);
+      }
+      for (const timer of slashCaptureTimersRef.current) {
+        clearTimeout(timer);
+      }
+      slashCaptureTimersRef.current = [];
     };
   }, []);
+
+  // Hydrate cross-agent built-in + user/project custom slash commands & skills
+  useEffect(() => {
+    const cacheKey = `${session.tool}::${session.ssh_host ? "" : session.project_path}`;
+    const cached = slashCatalogCacheRef.current.get(cacheKey);
+    if (cached) {
+      setSlashCatalog(cached);
+      return;
+    }
+    const fallback = getFallbackSlashCommands(session.tool);
+    setSlashCatalog(fallback);
+
+    if (typeof gatoIpc.listAgentSlashCommands !== "function") return;
+    let cancelled = false;
+    try {
+      void Promise.resolve(
+        gatoIpc.listAgentSlashCommands(
+          session.tool,
+          session.ssh_host ? undefined : session.project_path,
+        ),
+      )
+        .then((cmds) => {
+          if (cancelled || !mountedRef.current) return;
+          if (Array.isArray(cmds) && cmds.length > 0) {
+            slashCatalogCacheRef.current.set(cacheKey, cmds);
+            setSlashCatalog(cmds);
+          }
+        })
+        .catch(() => {
+          // Keep instant synchronous fallback catalog silently.
+        });
+    } catch {
+      // Keep instant synchronous fallback catalog silently (e.g. non-Tauri browser/test env).
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [session.tool, session.project_path, session.ssh_host]);
 
   // Core polling fetcher with fingerprint short-circuiting
   const clearPollTimer = useCallback(() => {
@@ -1352,6 +2399,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           agentRunning: res.agentRunning,
           artifactDir: res.artifactDir,
           transcriptPath: res.transcriptPath,
+          savedAtMs: res.savedAtMs ?? null,
         };
         setTimelineMeta((prev) =>
           timelineMetaEquals(prev, nextMeta) ? prev : nextMeta,
@@ -1396,20 +2444,62 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
   fetchTimelineRef.current = fetchTimeline;
 
-  // Reset timeline cleanly & pin to bottom when session changes
+  const subscribeBookmark = useCallback(
+    (listener: () => void) => subscribeSessionBookmark(session.id, listener),
+    [session.id],
+  );
+  const getBookmarkSnap = useCallback(
+    () => getSessionBookmarkSnapshot(session.id),
+    [session.id],
+  );
+  const sessionBookmark = useSyncExternalStore(
+    subscribeBookmark,
+    getBookmarkSnap,
+    getBookmarkSnap,
+  );
+
+  const handleOpenSearch = useCallback(() => {
+    setSearchOpen(true);
+    updateSessionViewState(sessionIdRef.current, { chatSearchOpen: true });
+    window.requestAnimationFrame(() => searchInputRef.current?.focus());
+  }, []);
+
+  const handleSearchQueryChange = useCallback((next: string) => {
+    setSearchQuery(next);
+    updateSessionViewState(sessionIdRef.current, { chatSearchQuery: next });
+  }, []);
+
+  const handleClearSearch = useCallback((close = true) => {
+    setSearchQuery("");
+    if (close) {
+      setSearchOpen(false);
+    }
+    updateSessionViewState(
+      sessionIdRef.current,
+      close ? { chatSearchOpen: false, chatSearchQuery: "" } : { chatSearchQuery: "" },
+    );
+  }, []);
+
+  // Reset timeline cleanly & restore per-session scroll/search/draft when session changes
   useEffect(() => {
     clearPollTimer();
     if (followUpTimerRef.current) {
       clearTimeout(followUpTimerRef.current);
       followUpTimerRef.current = null;
     }
+    clearOptimisticThinking();
+    clearSlashCaptureTimers();
+    preSendAssistantSigRef.current = "";
+    lastAssistantSigRef.current = "";
     lastFingerprintRef.current = undefined;
     pendingRefetchRef.current = false;
     historyCursorRef.current = -1;
     prevTailSigRef.current = "";
-    const savedScroll = sessionChatScrollMemory.get(session.id);
-    stickToBottomRef.current = savedScroll?.atBottom ?? true;
-    distFromBottomRef.current = savedScroll?.distFromBottom ?? 0;
+    const savedView = getSessionViewState(session.id);
+    stickToBottomRef.current = savedView.chatScroll.atBottom;
+    distFromBottomRef.current = savedView.chatScroll.atBottom
+      ? 0
+      : savedView.chatScroll.offsetFromBottom;
     needsInitialScrollRestoreRef.current = true;
     lastViewportDimsRef.current = { clientWidth: 0, clientHeight: 0, scrollHeight: 0 };
 
@@ -1419,15 +2509,42 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     setLoadError(null);
     setLoadingInitial(true);
     setHasUnreadBelow(false);
-    setSearchOpen(false);
-    setSearchQuery("");
+    setSearchOpen(savedView.chatSearchOpen);
+    setSearchQuery(savedView.chatSearchQuery);
     setMentionQuery(null);
-    setAttachedImages([]);
+    setSlashQuery(null);
+    setSlashActiveIdx(0);
+    setSlashOutputCards([]);
+    setRicoTriggerId(0);
+    workspaceMediaLoadedSessionRef.current = null;
+    workspaceMediaReqSeqRef.current += 1;
+    setMediaDrawerOpen(false);
+    setWorkspaceMedia([]);
+    setLoadingWorkspaceMedia(false);
+    setWorkspaceMediaError(null);
+    setLightboxState(null);
+    const savedDraft = loadSessionChatDraft(session.id);
+    draftRef.current = savedDraft.text;
+    attachedImagesRef.current = savedDraft.attachedImages;
+    setDraftState(savedDraft.text);
+    setAttachedImagesState(savedDraft.attachedImages);
+    if (
+      savedDraft.text.trim().length > 0 &&
+      (!savedView.hasChatDraft || savedView.chatDraft !== savedDraft.text)
+    ) {
+      updateSessionViewState(session.id, { chatDraft: savedDraft.text });
+    }
 
     if (isActiveRef.current) {
       void fetchTimeline({ resetFingerprint: true });
     }
-  }, [session.id, clearPollTimer, fetchTimeline]);
+  }, [
+    session.id,
+    clearPollTimer,
+    clearOptimisticThinking,
+    clearSlashCaptureTimers,
+    fetchTimeline,
+  ]);
 
   const prevActiveRef = useRef(isActive);
 
@@ -1461,12 +2578,6 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     };
   }, [isActive, clearPollTimer, fetchTimeline]);
 
-  // Adjust poll cadence cleanly without firing a redundant immediate fetch
-  useEffect(() => {
-    if (!isActive || inFlightRef.current || !pollTimerRef.current) return;
-    scheduleNextPoll();
-  }, [isRunning, isActive, scheduleNextPoll]);
-
   // Press `/` anywhere in pane (outside inputs) to toggle inline search
   useEffect(() => {
     if (!isActive) return;
@@ -1483,12 +2594,78 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         return;
       }
       e.preventDefault();
-      setSearchOpen(true);
-      window.requestAnimationFrame(() => searchInputRef.current?.focus());
+      handleOpenSearch();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isActive, handleOpenSearch]);
+
+  // Press `Cmd/Ctrl+Shift+M` to toggle SessionMediaDrawer (guarded against open modals)
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      const hasMod = e.metaKey !== e.ctrlKey && !e.altKey;
+      if (!hasMod || !e.shiftKey || e.key.toLowerCase() !== "m") return;
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setMediaDrawerOpen((prev) => !prev);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isActive]);
+
+  // Lazy-fetch workspace + artifact media on first drawer open (or manual refresh)
+  const loadWorkspaceMedia = useCallback(async () => {
+    if (session.ssh_host || !session.project_path) return;
+    const targetId = session.id;
+    const reqSeq = ++workspaceMediaReqSeqRef.current;
+    setLoadingWorkspaceMedia(true);
+    setWorkspaceMediaError(null);
+    try {
+      const entries = await gatoIpc.listSessionMedia(
+        session.project_path,
+        effectiveArtifactDir,
+        WORKSPACE_MEDIA_LIMIT,
+      );
+      if (
+        !mountedRef.current ||
+        sessionIdRef.current !== targetId ||
+        reqSeq !== workspaceMediaReqSeqRef.current
+      ) {
+        return;
+      }
+      workspaceMediaLoadedSessionRef.current = targetId;
+      setWorkspaceMedia(Array.isArray(entries) ? entries : []);
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        sessionIdRef.current !== targetId ||
+        reqSeq !== workspaceMediaReqSeqRef.current
+      ) {
+        return;
+      }
+      setWorkspaceMediaError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (
+        mountedRef.current &&
+        sessionIdRef.current === targetId &&
+        reqSeq === workspaceMediaReqSeqRef.current
+      ) {
+        setLoadingWorkspaceMedia(false);
+      }
+    }
+  }, [session.id, session.project_path, session.ssh_host, effectiveArtifactDir]);
+
+  useEffect(() => {
+    if (!mediaDrawerOpen || session.ssh_host) return;
+    if (workspaceMediaLoadedSessionRef.current === session.id) return;
+    void loadWorkspaceMedia();
+  }, [mediaDrawerOpen, session.id, session.ssh_host, loadWorkspaceMedia]);
 
   // Auto-grow composer textarea
   useEffect(() => {
@@ -1509,6 +2686,366 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     () => coalesceTimelineItems(allItems),
     [allItems],
   );
+
+  // Live thinking/working state synthesis across session status, live hooks,
+  // in-progress JSONL/ACP steps, active swarm workers, and immediate post-send state.
+  const trailingAssistant = useMemo(() => {
+    if (coalescedItems.length === 0) return null;
+    const last = coalescedItems[coalescedItems.length - 1]!;
+    return last.role === "assistant" ? last : null;
+  }, [coalescedItems]);
+
+  const activeRunningTool = useMemo(() => {
+    if (!trailingAssistant) return null;
+    for (let i = trailingAssistant.toolCalls.length - 1; i >= 0; i -= 1) {
+      if (trailingAssistant.toolCalls[i]?.status === "running") {
+        return trailingAssistant.toolCalls[i]!;
+      }
+    }
+    return null;
+  }, [trailingAssistant]);
+
+  const lastAssistantSig = useMemo(() => {
+    for (let i = coalescedItems.length - 1; i >= 0; i -= 1) {
+      const it = coalescedItems[i]!;
+      if (it.role === "assistant") {
+        return `${it.id}:${it.markdown.length}:${it.toolCalls.length}:${it.thinking?.length ?? 0}:${it.streaming ? 1 : 0}`;
+      }
+    }
+    return "";
+  }, [coalescedItems]);
+  lastAssistantSigRef.current = lastAssistantSig;
+
+  const hasActiveTimelineStep =
+    !sessionIsBlockedOrStopped &&
+    Boolean(trailingAssistant?.streaming || activeRunningTool);
+
+  const isSwarmWorking =
+    Boolean(session.swarm_active) && !sessionIsBlockedOrStopped;
+
+  const isLiveRunning =
+    sessionIsActiveStatus ||
+    (!sessionIsBlockedOrStopped && Boolean(timelineMeta?.agentRunning)) ||
+    hasActiveTimelineStep ||
+    isSwarmWorking;
+
+  const isThinking =
+    sending ||
+    (!sessionIsBlockedOrStopped && optimisticThinkingSince !== null) ||
+    isLiveRunning;
+
+  // Keep polling at RUNNING_POLL_MS (1.5s) whenever thinking/working is active
+  isRunningRef.current = isThinking;
+
+  const thinkingSinceMs = isThinking
+    ? getOrSetSessionThinkingStart(
+        session.id,
+        optimisticThinkingSince ?? undefined,
+      )
+    : null;
+
+  useEffect(() => {
+    if (!isThinking) {
+      clearSessionThinkingStart(session.id);
+    }
+  }, [isThinking, session.id]);
+
+  // Adjust poll cadence cleanly without firing a redundant immediate fetch
+  useEffect(() => {
+    if (!isActive || inFlightRef.current || !pollTimerRef.current) return;
+    scheduleNextPoll();
+  }, [isThinking, isActive, scheduleNextPoll]);
+
+  // Hand off / clear optimistic post-send thinking once real running state or reply lands
+  useEffect(() => {
+    if (optimisticThinkingSince === null) return;
+    if (isLiveRunning || sessionIsBlockedOrStopped) {
+      clearOptimisticThinking();
+      return;
+    }
+    if (
+      trailingAssistant &&
+      !trailingAssistant.streaming &&
+      !activeRunningTool &&
+      lastAssistantSig !== preSendAssistantSigRef.current
+    ) {
+      clearOptimisticThinking();
+    }
+  }, [
+    optimisticThinkingSince,
+    isLiveRunning,
+    sessionIsBlockedOrStopped,
+    trailingAssistant,
+    activeRunningTool,
+    lastAssistantSig,
+    clearOptimisticThinking,
+  ]);
+
+  // React immediately when session.status flips Running <-> Idle/Waiting/Stopped
+  useEffect(() => {
+    const prev = prevStatusStateRef.current;
+    prevStatusStateRef.current = {
+      id: session.id,
+      status: normalizedSessionStatus,
+    };
+    if (prev.id !== session.id || prev.status === normalizedSessionStatus) {
+      return;
+    }
+    const wasActive =
+      prev.status === "running" ||
+      prev.status === "starting" ||
+      prev.status === "creating";
+    const nowActive =
+      normalizedSessionStatus === "running" ||
+      normalizedSessionStatus === "starting" ||
+      normalizedSessionStatus === "creating";
+
+    if (wasActive && !nowActive) {
+      clearOptimisticThinking();
+      setTimelineMeta((cur) =>
+        cur && cur.agentRunning ? { ...cur, agentRunning: false } : cur,
+      );
+      if (isActiveRef.current) {
+        void fetchTimeline();
+      }
+    } else if (!wasActive && nowActive) {
+      if (isActiveRef.current && !inFlightRef.current) {
+        void fetchTimeline();
+      }
+    }
+  }, [
+    session.id,
+    normalizedSessionStatus,
+    clearOptimisticThinking,
+    fetchTimeline,
+  ]);
+
+  const activeActionLabel = activeRunningTool
+    ? formatRunningToolAction(activeRunningTool)
+    : isSwarmWorking && !sessionIsActiveStatus && !hasActiveTimelineStep
+      ? "Swarm active"
+      : null;
+
+  const liveThinkingText =
+    trailingAssistant &&
+    (trailingAssistant.streaming || activeRunningTool !== null) &&
+    trailingAssistant.thinking &&
+    trailingAssistant.thinking.trim().length > 0
+      ? trailingAssistant.thinking
+      : null;
+
+  const thinkingPrimaryLabel =
+    sessionIsStarting && !activeActionLabel && !liveThinkingText
+      ? "Starting"
+      : "Thinking";
+
+  const sshHost = session.ssh_host ?? undefined;
+
+  // Deduplicated media mentioned in chat messages & tool calls (memoized cleanly
+  // on timeline items so typing in the composer never re-scans turns)
+  const inChatMedia = useMemo(
+    () =>
+      extractSessionChatMedia(
+        coalescedItems,
+        session.project_path,
+        effectiveArtifactDir,
+      ),
+    [coalescedItems, session.project_path, effectiveArtifactDir],
+  );
+
+  // Unified session gallery (`inChatMedia` enriched with workspace cache-bust +
+  // deduplicated `workspaceMedia` once loaded)
+  const galleryItems = useMemo<MediaGalleryItem[]>(() => {
+    const wsByCanonical = new Map<string, WorkspaceMediaEntry>();
+    for (const entry of workspaceMedia) {
+      const key = canonicalizeMediaPath(entry.path, session.project_path);
+      if (key && !wsByCanonical.has(key)) {
+        wsByCanonical.set(key, entry);
+      }
+    }
+
+    const normArtifact = effectiveArtifactDir?.trim().replace(/\/+$/, "") ?? "";
+    const seenKeys = new Set<string>();
+    const out: MediaGalleryItem[] = [];
+
+    for (const item of inChatMedia) {
+      let matched = wsByCanonical.get(item.canonicalKey);
+      if (!matched && normArtifact && !isRemoteMediaUrl(item.src)) {
+        const { path: withoutFrag } = splitMediaFragment(item.src);
+        const clean = stripFileScheme(withoutFrag).trim().replace(/^\.\//, "");
+        if (clean && !clean.startsWith("/") && !clean.startsWith("~/")) {
+          const artKey = canonicalizeMediaPath(
+            `${normArtifact}/${clean}`,
+            session.project_path,
+          );
+          matched = wsByCanonical.get(artKey);
+        }
+      }
+
+      seenKeys.add(item.canonicalKey);
+      if (matched) {
+        seenKeys.add(canonicalizeMediaPath(matched.path, session.project_path));
+      }
+
+      const { fragment } = splitMediaFragment(item.src);
+      out.push({
+        src: matched ? `${matched.path}${fragment}` : item.src,
+        kind: item.kind,
+        title: matched?.filename || item.filename,
+        sessionRoot: session.project_path,
+        artifactDir: effectiveArtifactDir,
+        cacheBust: matched?.modifiedMs,
+      });
+    }
+
+    if (!sshHost) {
+      for (const entry of workspaceMedia) {
+        const canonical = canonicalizeMediaPath(entry.path, session.project_path);
+        if (seenKeys.has(canonical)) continue;
+        seenKeys.add(canonical);
+        const kind: MediaKind =
+          entry.kind === "image" || entry.kind === "pdf" || entry.kind === "video"
+            ? entry.kind
+            : (detectMediaKind(entry.path) ?? "image");
+        out.push({
+          src: entry.path,
+          kind,
+          title: entry.filename || extractMediaFilename(entry.path),
+          sessionRoot: session.project_path,
+          artifactDir: effectiveArtifactDir,
+          cacheBust: entry.modifiedMs,
+        });
+      }
+    }
+
+    return out;
+  }, [
+    inChatMedia,
+    workspaceMedia,
+    session.project_path,
+    effectiveArtifactDir,
+    sshHost,
+  ]);
+
+  const galleryItemsRef = useRef<MediaGalleryItem[]>(galleryItems);
+  galleryItemsRef.current = galleryItems;
+
+  const handleInspectGallery = useCallback(
+    (clickedSrc: string) => {
+      const itemsList = galleryItemsRef.current;
+      const exactIdx = itemsList.findIndex((it) => it.src === clickedSrc);
+      if (exactIdx >= 0) {
+        setLightboxState({ initialIndex: exactIdx });
+        return;
+      }
+      const targetKey = canonicalizeMediaPath(clickedSrc, session.project_path);
+      let artifactKey = "";
+      if (effectiveArtifactDir && !isRemoteMediaUrl(clickedSrc)) {
+        const { path: withoutFrag } = splitMediaFragment(clickedSrc);
+        const clean = stripFileScheme(withoutFrag).trim().replace(/^\.\//, "");
+        if (
+          clean &&
+          !clean.startsWith("/") &&
+          !clean.startsWith("~/") &&
+          !/^[A-Za-z]:[\\/]/.test(clean)
+        ) {
+          artifactKey = canonicalizeMediaPath(
+            `${effectiveArtifactDir.trim().replace(/\/+$/, "")}/${clean}`,
+            session.project_path,
+          );
+        }
+      }
+      const normIdx = itemsList.findIndex((it) => {
+        const itemKey = canonicalizeMediaPath(it.src, session.project_path);
+        return itemKey === targetKey || (artifactKey !== "" && itemKey === artifactKey);
+      });
+      if (normIdx >= 0) {
+        setLightboxState({ initialIndex: normIdx });
+        return;
+      }
+      const adHocItem: MediaGalleryItem = {
+        src: clickedSrc,
+        kind: detectMediaKind(clickedSrc) ?? "image",
+        title: extractMediaFilename(clickedSrc),
+        sessionRoot: session.project_path,
+        artifactDir: effectiveArtifactDir,
+      };
+      setLightboxState({ initialIndex: 0, extraItem: adHocItem });
+    },
+    [session.project_path, effectiveArtifactDir],
+  );
+
+  const lightboxItems = useMemo<MediaGalleryItem[]>(() => {
+    if (!lightboxState) return [];
+    return lightboxState.extraItem
+      ? [lightboxState.extraItem, ...galleryItems]
+      : galleryItems;
+  }, [lightboxState, galleryItems]);
+
+  const lightboxItemsRef = useRef<MediaGalleryItem[]>(lightboxItems);
+  lightboxItemsRef.current = lightboxItems;
+  const lightboxInitialIdxRef = useRef<number>(0);
+  lightboxInitialIdxRef.current = lightboxState?.initialIndex ?? 0;
+
+  const handleLightboxOpenExternal = useCallback(
+    (targetPath?: string) => {
+      const fallback =
+        lightboxItemsRef.current[lightboxInitialIdxRef.current]?.src ?? "";
+      const raw = targetPath ?? fallback;
+      if (!raw) return;
+      if (isRemoteMediaUrl(raw)) {
+        void gatoIpc.openExternal(raw, "browser").catch((err) => {
+          onNotify(
+            `Could not open URL: ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+            sessionToolRef.current,
+          );
+        });
+        return;
+      }
+      const resolved = resolveExternalOpenPath(raw, session.project_path);
+      if (!resolved) return;
+      void gatoIpc.openExternal(resolved, "default").catch((err) => {
+        onNotify(
+          `Could not open media externally: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          sessionToolRef.current,
+        );
+      });
+    },
+    [onNotify, session.project_path],
+  );
+
+  const handleLightboxRevealInFinder = useCallback(
+    (targetPath?: string) => {
+      const fallback =
+        lightboxItemsRef.current[lightboxInitialIdxRef.current]?.src ?? "";
+      const raw = targetPath ?? fallback;
+      if (!raw || isRemoteMediaUrl(raw)) return;
+      const resolved = resolveExternalOpenPath(raw, session.project_path);
+      if (!resolved) return;
+      void gatoIpc.openExternal(resolved, "finder").catch((err) => {
+        onNotify(
+          `Could not reveal file in Finder: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          sessionToolRef.current,
+        );
+      });
+    },
+    [onNotify, session.project_path],
+  );
+
+  const handleCloseMediaDrawer = useCallback(() => {
+    setMediaDrawerOpen(false);
+  }, []);
+
+  const handleRefreshWorkspaceMedia = useCallback(() => {
+    void loadWorkspaceMedia();
+  }, [loadWorkspaceMedia]);
+
+  const handleCloseLightbox = useCallback(() => {
+    setLightboxState(null);
+  }, []);
 
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const visibleItems = useMemo(() => {
@@ -1625,10 +3162,16 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   }, []);
 
   const tailSignature = useMemo(() => {
-    if (coalescedItems.length === 0) return "";
+    const slashSig =
+      slashOutputCards.length > 0
+        ? `:slash:${slashOutputCards.length}:${slashOutputCards[slashOutputCards.length - 1]?.loading ? 1 : 0}:${slashOutputCards[slashOutputCards.length - 1]?.output.length ?? 0}`
+        : "";
+    if (coalescedItems.length === 0) return slashSig;
     const last = coalescedItems[coalescedItems.length - 1];
-    return `${coalescedItems.length}:${last.id}:${last.markdown.length}:${last.toolCalls.length}:${last.thinking?.length ?? 0}:${last.streaming ? 1 : 0}`;
-  }, [coalescedItems]);
+    return `${coalescedItems.length}:${last.id}:${last.markdown.length}:${last.toolCalls.length}:${last.thinking?.length ?? 0}:${last.streaming ? 1 : 0}${slashSig}`;
+  }, [coalescedItems, slashOutputCards]);
+
+  const showLiveThinkingRow = isThinking && !normalizedSearch;
 
   useLayoutEffect(() => {
     if (!tailSignature) return;
@@ -1645,6 +3188,18 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       setHasUnreadBelow(true);
     }
   }, [tailSignature, session.id, pinViewportToBottom, restoreViewportFromMemory]);
+
+  // Keep the live Thinking row smoothly in view whenever pinned to bottom
+  useLayoutEffect(() => {
+    if (showLiveThinkingRow && stickToBottomRef.current) {
+      pinViewportToBottom();
+    }
+  }, [
+    showLiveThinkingRow,
+    activeActionLabel,
+    liveThinkingText?.length,
+    pinViewportToBottom,
+  ]);
 
   // Restore scroll position cleanly whenever a kept-alive chat pane becomes active again
   useEffect(() => {
@@ -1703,6 +3258,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     loadingInitial,
     isTerminalMirror,
     visibleItems.length,
+    showLiveThinkingRow,
     applyProgrammaticScroll,
   ]);
 
@@ -1846,11 +3402,28 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     [draft, mentionQuery],
   );
 
+  const slashMatches = useMemo(() => {
+    if (!slashQuery) return [];
+    return rankSlashCommands(slashCatalog, slashQuery.query);
+  }, [slashQuery, slashCatalog]);
+
+  const handleDismissSlashOutput = useCallback((cardId: string) => {
+    setSlashOutputCards((prev) => prev.filter((c) => c.id !== cardId));
+  }, []);
+
   const handleDraftChange = useCallback(
     (value: string, caretPos?: number) => {
       setDraft(value);
       historyCursorRef.current = -1;
       const caret = caretPos ?? value.length;
+      const detectedSlash = detectSlashQuery(value, caret);
+      if (detectedSlash) {
+        setSlashQuery(detectedSlash);
+        setSlashActiveIdx(0);
+        setMentionQuery(null);
+        return;
+      }
+      setSlashQuery(null);
       const detected = detectMentionQuery(value, caret);
       setMentionQuery(detected);
       setMentionActiveIdx(0);
@@ -1858,7 +3431,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         void ensureWorkspaceFilesLoaded();
       }
     },
-    [ensureWorkspaceFilesLoaded],
+    [ensureWorkspaceFilesLoaded, setDraft],
   );
 
   const handleTriggerMentionButton = useCallback(() => {
@@ -2061,7 +3634,32 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     ],
   );
 
-  // Dual Send Path: ACP Structured (`sendAcpPrompt`) vs PTY (`pasteSessionImage` + `sendSessionInput`)
+  // Helper: safely snapshot ANSI-stripped terminal text for slash output deltas
+  const safeGetSessionOutput = useCallback(async (targetId: string): Promise<string> => {
+    try {
+      if (typeof gatoIpc.getSessionOutput !== "function") return "";
+      const snap = await gatoIpc.getSessionOutput(targetId, 240, "text");
+      return typeof snap?.content === "string" ? snap.content : "";
+    } catch {
+      return "";
+    }
+  }, []);
+
+  // Helper: deliver a slash command cleanly to PTY without bracketed paste mangling
+  const deliverPtySlashCommand = useCallback(
+    async (targetId: string, commandText: string): Promise<void> => {
+      if (typeof gatoIpc.sendSlashCommand === "function") {
+        await gatoIpc.sendSlashCommand(targetId, commandText, true);
+      } else {
+        await gatoIpc.sendSessionInput(targetId, commandText, true);
+      }
+    },
+    [],
+  );
+
+  // Dual Send Path: Local Slash Actions (`/gato`, `/fork`), Interactive TUI Slash
+  // Commands (`/resume`, `/model`), Terminal-Output Slash Commands (`/status`,
+  // `/cost`, `/context`, `/help`), ACP Structured (`sendAcpPrompt`), and PTY
   const handleSend = useCallback(
     async (overridePrompt?: string) => {
       const text = (overridePrompt ?? draft).trim();
@@ -2070,23 +3668,209 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
       const targetId = session.id;
       const useAcp = Boolean(timelineMeta?.canSendAcp);
+      const slash =
+        text && imagesToSend.length === 0
+          ? classifySlashInput(text, slashCatalog)
+          : null;
 
-      setSending(true);
-      if (overridePrompt === undefined) {
-        setDraft("");
-        setAttachedImages([]);
-      }
-      setMentionQuery(null);
-      historyCursorRef.current = -1;
+      const clearComposerNow = () => {
+        if (overridePrompt === undefined) {
+          saveSessionChatDraft(targetId, "", [], { immediate: true });
+          draftRef.current = "";
+          attachedImagesRef.current = [];
+          setDraftState("");
+          setAttachedImagesState([]);
+        }
+        setMentionQuery(null);
+        setSlashQuery(null);
+        setSlashActiveIdx(0);
+        historyCursorRef.current = -1;
+      };
 
-      if (text) {
+      const recordPromptHistory = () => {
+        if (!text) return;
         const hist = promptHistoryRef.current.get(targetId) ?? [];
         if (hist[hist.length - 1] !== text) {
           hist.push(text);
           if (hist.length > 50) hist.shift();
           promptHistoryRef.current.set(targetId, hist);
         }
+      };
+
+      // 1. Built-in local Easter Egg: `/gato` summons Rico locally (NEVER sent to agent!)
+      if (slash?.isSlash && slash.localAction === "gato_rico") {
+        clearComposerNow();
+        recordPromptHistory();
+        setRicoTriggerId((prev) => prev + 1);
+        return;
       }
+
+      // 2. Local native Gato session fork (`/fork [title]`), with PTY fallback
+      if (slash?.isSlash && slash.localAction === "fork_session") {
+        clearComposerNow();
+        recordPromptHistory();
+        if (!slash.args && onForkSession) {
+          onForkSession(targetId);
+          return;
+        }
+        if (typeof gatoIpc.forkSession === "function") {
+          setSending(true);
+          try {
+            const forked = await gatoIpc.forkSession(
+              targetId,
+              slash.args || undefined,
+            );
+            onRefreshSessions?.();
+            onNotify(
+              `Forked session as "${forked.title}"`,
+              "success",
+              session.tool,
+            );
+            return;
+          } catch {
+            // Fall through and forward `/fork` directly to the agent below.
+          } finally {
+            if (mountedRef.current) {
+              setSending(false);
+            }
+          }
+        }
+      }
+
+      // 3. Interactive TUI slash command (`/resume`, `/model`, `/permissions`, `/swarm board`)
+      if (slash?.isSlash && slash.behavior === "interactive" && !useAcp) {
+        setSending(true);
+        clearComposerNow();
+        recordPromptHistory();
+        try {
+          await deliverPtySlashCommand(targetId, text);
+          if (onOpenTerminalForSlash) {
+            onOpenTerminalForSlash(slash.command);
+          } else {
+            onSwitchToTerminal?.();
+            onNotify(
+              `Opened Live Terminal for ${slash.command} — use ↑↓ and Enter, then return to Chat`,
+              "info",
+              session.tool,
+            );
+          }
+          if (followUpTimerRef.current) clearTimeout(followUpTimerRef.current);
+          followUpTimerRef.current = setTimeout(() => {
+            followUpTimerRef.current = null;
+            if (mountedRef.current && sessionIdRef.current === targetId) {
+              void fetchTimeline();
+            }
+          }, 900);
+        } catch (err) {
+          if (overridePrompt === undefined) {
+            saveSessionChatDraft(targetId, text, imagesToSend);
+          }
+          if (mountedRef.current) {
+            if (overridePrompt === undefined && sessionIdRef.current === targetId) {
+              draftRef.current = text;
+              setDraftState(text);
+            }
+            onNotify(
+              `Failed to run ${slash.command}: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+              session.tool,
+            );
+          }
+        } finally {
+          if (mountedRef.current) {
+            setSending(false);
+          }
+        }
+        return;
+      }
+
+      // 4. Terminal-output info command (`/status`, `/cost`, `/context`, `/help`, `/doctor`, `/model <id>`)
+      if (slash?.isSlash && slash.behavior === "terminal_output" && !useAcp) {
+        setSending(true);
+        clearComposerNow();
+        recordPromptHistory();
+        const cardId = `slash-out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        stickToBottomRef.current = true;
+        distFromBottomRef.current = 0;
+        saveSessionChatScrollMemory(sessionIdRef.current, {
+          atBottom: true,
+          distFromBottom: 0,
+        });
+        setSlashOutputCards((prev) => [
+          ...prev.slice(-7),
+          {
+            id: cardId,
+            command: text,
+            output: "",
+            loading: true,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+
+        try {
+          const beforeText = await safeGetSessionOutput(targetId);
+          await deliverPtySlashCommand(targetId, text);
+
+          const capturePass = async (isFinal: boolean) => {
+            if (!mountedRef.current || sessionIdRef.current !== targetId) return;
+            const afterText = await safeGetSessionOutput(targetId);
+            if (!mountedRef.current || sessionIdRef.current !== targetId) return;
+            const delta = extractTerminalCommandDelta(
+              beforeText,
+              afterText,
+              slash.command,
+            );
+            setSlashOutputCards((prev) =>
+              prev.map((card) => {
+                if (card.id !== cardId) return card;
+                if (delta.hasMeaningfulOutput) {
+                  return {
+                    ...card,
+                    output: delta.text,
+                    loading: false,
+                  };
+                }
+                return isFinal ? { ...card, loading: false } : card;
+              }),
+            );
+          };
+
+          const t1 = setTimeout(() => {
+            void capturePass(false);
+          }, 450);
+          const t2 = setTimeout(() => {
+            void capturePass(true);
+            if (mountedRef.current && sessionIdRef.current === targetId) {
+              void fetchTimeline();
+            }
+          }, 1150);
+          slashCaptureTimersRef.current.push(t1, t2);
+        } catch (err) {
+          if (mountedRef.current) {
+            setSlashOutputCards((prev) => prev.filter((c) => c.id !== cardId));
+            if (overridePrompt === undefined && sessionIdRef.current === targetId) {
+              saveSessionChatDraft(targetId, text, imagesToSend);
+              draftRef.current = text;
+              setDraftState(text);
+            }
+            onNotify(
+              `Failed to run ${slash.command}: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+              session.tool,
+            );
+          }
+        } finally {
+          if (mountedRef.current) {
+            setSending(false);
+          }
+        }
+        return;
+      }
+
+      // 5. Standard prompt OR workflow/session slash command (`/swarm <task>`, `/plan`, `/compact`, `/clear`, etc.)
+      setSending(true);
+      clearComposerNow();
+      recordPromptHistory();
 
       // Immediate optimistic user turn
       const optimisticId = `optimistic-${Date.now()}`;
@@ -2111,6 +3895,29 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       });
       setOptimisticItems((prev) => [...prev, optimisticTurn]);
 
+      // Immediately show live Thinking indicator right after sending (bridges
+      // the gap before hooks / daemon status / JSONL flush catches up).
+      const sendStartedAt = Date.now();
+      preSendAssistantSigRef.current = lastAssistantSigRef.current;
+      getOrSetSessionThinkingStart(targetId, sendStartedAt);
+      setOptimisticThinkingSince(sendStartedAt);
+      if (optimisticThinkingTimerRef.current) {
+        clearTimeout(optimisticThinkingTimerRef.current);
+      }
+      optimisticThinkingTimerRef.current = setTimeout(() => {
+        optimisticThinkingTimerRef.current = null;
+        if (mountedRef.current && sessionIdRef.current === targetId) {
+          setOptimisticThinkingSince(null);
+        }
+      }, 12_000);
+
+      const shouldCaptureConfirmation = Boolean(
+        slash?.isSlash && !useAcp && slash.captureTerminalConfirmation,
+      );
+      const beforeConfirmationOutput = shouldCaptureConfirmation
+        ? await safeGetSessionOutput(targetId)
+        : "";
+
       try {
         if (useAcp) {
           const acpImages: AcpPromptImage[] | undefined =
@@ -2122,6 +3929,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                 }))
               : undefined;
           await gatoIpc.sendAcpPrompt(targetId, text, acpImages);
+          if (slash?.isSlash && slash.behavior === "interactive") {
+            onNotify(
+              `Sent ${slash.command} to ACP session — switch to Terminal mode if an interactive menu is needed`,
+              "info",
+              session.tool,
+            );
+          }
         } else {
           for (const img of imagesToSend) {
             await gatoIpc.pasteSessionImage(
@@ -2131,27 +3945,81 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
             );
           }
           if (text) {
-            await gatoIpc.sendSessionInput(targetId, text, true);
+            if (slash?.isSlash) {
+              await deliverPtySlashCommand(targetId, text);
+            } else {
+              await gatoIpc.sendSessionInput(targetId, text, true);
+            }
           }
         }
 
-        // Trigger immediate timeline poll + short follow-up poll for JSONL flush
-        void fetchTimeline();
+        if (slash?.isSlash && slash.clearsConversation) {
+          lastFingerprintRef.current = undefined;
+          setOptimisticItems([]);
+          clearOptimisticThinking();
+          void fetchTimeline({ resetFingerprint: true });
+        } else {
+          void fetchTimeline();
+        }
+
         if (followUpTimerRef.current) clearTimeout(followUpTimerRef.current);
         followUpTimerRef.current = setTimeout(() => {
           followUpTimerRef.current = null;
           if (mountedRef.current && sessionIdRef.current === targetId) {
-            void fetchTimeline();
+            void fetchTimeline(
+              slash?.isSlash && slash.clearsConversation
+                ? { resetFingerprint: true }
+                : undefined,
+            );
           }
         }, 650);
+
+        if (shouldCaptureConfirmation && slash) {
+          const confirmTimer = setTimeout(() => {
+            void (async () => {
+              if (!mountedRef.current || sessionIdRef.current !== targetId) return;
+              // Skip if the agent already emitted a normal assistant response in JSONL.
+              if (lastAssistantSigRef.current !== preSendAssistantSigRef.current) {
+                return;
+              }
+              const afterOutput = await safeGetSessionOutput(targetId);
+              if (!mountedRef.current || sessionIdRef.current !== targetId) return;
+              const delta = extractTerminalCommandDelta(
+                beforeConfirmationOutput,
+                afterOutput,
+                slash.command,
+              );
+              if (delta.hasMeaningfulOutput) {
+                clearOptimisticThinking();
+                setSlashOutputCards((prev) => [
+                  ...prev.slice(-7),
+                  {
+                    id: `slash-confirm-${Date.now()}`,
+                    command: text,
+                    output: delta.text,
+                    loading: false,
+                    timestamp: new Date().toISOString(),
+                  },
+                ]);
+              }
+            })();
+          }, 950);
+          slashCaptureTimersRef.current.push(confirmTimer);
+        }
       } catch (err) {
+        if (overridePrompt === undefined) {
+          saveSessionChatDraft(targetId, text, imagesToSend);
+        }
         if (mountedRef.current) {
+          clearOptimisticThinking();
           setOptimisticItems((prev) =>
             prev.filter((it) => it.id !== optimisticId),
           );
-          if (overridePrompt === undefined) {
-            setDraft(text);
-            setAttachedImages(imagesToSend);
+          if (overridePrompt === undefined && sessionIdRef.current === targetId) {
+            draftRef.current = text;
+            attachedImagesRef.current = imagesToSend;
+            setDraftState(text);
+            setAttachedImagesState(imagesToSend);
           }
           onNotify(
             `Failed to send prompt: ${err instanceof Error ? err.message : String(err)}`,
@@ -2167,20 +4035,56 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     },
     [
       attachedImages,
+      clearOptimisticThinking,
+      deliverPtySlashCommand,
       draft,
       fetchTimeline,
+      onForkSession,
       onNotify,
+      onOpenTerminalForSlash,
+      onRefreshSessions,
+      onSwitchToTerminal,
+      safeGetSessionOutput,
       sending,
       session.id,
       session.tool,
+      slashCatalog,
       timelineMeta?.canSendAcp,
     ],
+  );
+
+  const handleSelectSlashCommand = useCallback(
+    (cmd: AgentSlashCommand, mode: "execute" | "complete" = "execute") => {
+      if (!slashQuery) return;
+      const result = applySlashSelection(draft, slashQuery, cmd, mode);
+      setSlashQuery(null);
+      setSlashActiveIdx(0);
+      if (result.submitImmediately) {
+        saveSessionChatDraft(sessionIdRef.current, "", attachedImagesRef.current, {
+          immediate: true,
+        });
+        draftRef.current = "";
+        setDraftState("");
+        void handleSend(result.text);
+        return;
+      }
+      setDraft(result.text);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(result.caret, result.caret);
+        }
+      });
+    },
+    [draft, handleSend, setDraft, slashQuery],
   );
 
   // Dual Stop / Cancel Path: ACP (`cancelAcpTurn`) vs Terminal (`Ctrl+C`)
   const handleStop = useCallback(async () => {
     if (cancelling) return;
     setCancelling(true);
+    clearOptimisticThinking();
     try {
       if (timelineMeta?.canCancel) {
         await gatoIpc.cancelAcpTurn(session.id);
@@ -2207,6 +4111,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     }
   }, [
     cancelling,
+    clearOptimisticThinking,
     fetchTimeline,
     onNotify,
     session.id,
@@ -2254,10 +4159,46 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     timelineMeta?.viewMode,
   ]);
 
-  // Composer keybindings: Enter sends, Shift+Enter newline, Up recalls prompt, `@` menu nav
+  // Composer keybindings: `/` & `@` menu nav, Enter sends, Shift+Enter newline, Up recalls prompt
   const handleComposerKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.nativeEvent.isComposing) return;
+
+      if (slashQuery && slashMatches.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setSlashActiveIdx((i) =>
+            stepSlashActiveIndex(i, 1, slashMatches.length),
+          );
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setSlashActiveIdx((i) =>
+            stepSlashActiveIndex(i, -1, slashMatches.length),
+          );
+          return;
+        }
+        if (e.key === "Tab") {
+          e.preventDefault();
+          const chosen =
+            slashMatches[Math.min(slashActiveIdx, slashMatches.length - 1)];
+          if (chosen) handleSelectSlashCommand(chosen, "complete");
+          return;
+        }
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          const chosen =
+            slashMatches[Math.min(slashActiveIdx, slashMatches.length - 1)];
+          if (chosen) handleSelectSlashCommand(chosen, "execute");
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setSlashQuery(null);
+          return;
+        }
+      }
 
       if (mentionQuery && mentionMatches.length > 0) {
         if (e.key === "ArrowDown") {
@@ -2322,11 +4263,16 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     [
       draft.length,
       handleSelectMention,
+      handleSelectSlashCommand,
       handleSend,
       mentionActiveIdx,
       mentionMatches,
       mentionQuery,
       session.id,
+      setDraft,
+      slashActiveIdx,
+      slashMatches,
+      slashQuery,
     ],
   );
 
@@ -2335,15 +4281,134 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     session.acp_capable ||
     Boolean(session.acp_session_id) ||
     timelineMeta?.viewMode === "structured";
-  const showStopButton = Boolean(timelineMeta?.canCancel) || isRunning;
+  const showStopButton = Boolean(timelineMeta?.canCancel) || isLiveRunning;
   const canSubmit =
     (draft.trim().length > 0 || attachedImages.length > 0) && !sending;
+
+  const renderedThreadItems = useMemo(() => {
+    if (!showLiveThinkingRow || visibleItems.length === 0) return visibleItems;
+    const last = visibleItems[visibleItems.length - 1]!;
+    const isEmptyStreamingAssistant =
+      last.role === "assistant" &&
+      last.streaming &&
+      last.markdown.trim().length === 0 &&
+      !(last.thinking && last.thinking.trim().length > 0) &&
+      last.toolCalls.length === 0;
+    return isEmptyStreamingAssistant ? visibleItems.slice(0, -1) : visibleItems;
+  }, [showLiveThinkingRow, visibleItems]);
 
   const isRenderingThread =
     !loadingInitial &&
     !isTerminalMirror &&
-    coalescedItems.length > 0 &&
-    visibleItems.length > 0;
+    ((coalescedItems.length > 0 && visibleItems.length > 0) ||
+      slashOutputCards.length > 0);
+
+  const isCachedHistory = timelineMeta?.source === "cached_history";
+  const isSavedSnapshot = timelineMeta?.source === "saved_snapshot";
+  const isRestoredHistory = isCachedHistory || isSavedSnapshot;
+
+  const savedSnapshotText = useMemo(() => {
+    if (!isSavedSnapshot) return "";
+    return visibleItems
+      .filter((it) => it.role !== "user")
+      .map((it) => it.markdown)
+      .filter((md) => md.trim().length > 0)
+      .join("\n\n");
+  }, [isSavedSnapshot, visibleItems]);
+
+  const savedSnapshotUserTurns = useMemo(() => {
+    if (!isSavedSnapshot) return [];
+    return visibleItems.filter((it) => it.role === "user");
+  }, [isSavedSnapshot, visibleItems]);
+
+  const savedAgeLabel = isRestoredHistory
+    ? formatRelativeSavedAge(timelineMeta?.savedAtMs)
+    : "";
+  const lastLeftLabel =
+    isRestoredHistory && sessionBookmark && sessionBookmark.lastLeftAt > 0
+      ? formatRelativeLeftAge(sessionBookmark.lastLeftAt)
+      : "";
+  const sessionStateTag = session.archived_at
+    ? "Archived"
+    : normalizedSessionStatus === "stopped"
+      ? "Stopped"
+      : "";
+
+  const savedHistoryTooltip = useMemo(() => {
+    if (!isRestoredHistory) return "";
+    const parts: string[] = [
+      isSavedSnapshot ? "Saved terminal snapshot" : "Saved chat history",
+    ];
+    if (timelineMeta?.savedAtMs && timelineMeta.savedAtMs > 0) {
+      try {
+        parts.push(`Saved ${OTHER_DAY_FMT.format(new Date(timelineMeta.savedAtMs))}`);
+      } catch {
+        // ignore invalid timestamp
+      }
+    }
+    if (sessionBookmark && sessionBookmark.lastLeftAt > 0) {
+      try {
+        parts.push(
+          `Last left ${OTHER_DAY_FMT.format(new Date(sessionBookmark.lastLeftAt))}`,
+        );
+      } catch {
+        // ignore invalid timestamp
+      }
+    }
+    return parts.join(" · ");
+  }, [isRestoredHistory, isSavedSnapshot, timelineMeta?.savedAtMs, sessionBookmark]);
+
+  const savedHistoryBanner = isRestoredHistory ? (
+    <div
+      data-testid="chat-saved-history-banner"
+      data-history-source={timelineMeta?.source}
+      title={savedHistoryTooltip || undefined}
+      className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-surface-rgb)/0.34)] px-3.5 py-2 text-[11.5px] text-[var(--gato-dimmed)]"
+    >
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <History className="h-3.5 w-3.5 shrink-0 text-[var(--gato-accent)]" />
+        <span className="font-medium text-[var(--gato-text)]/90">
+          {isSavedSnapshot ? "Saved terminal snapshot" : "Saved history"}
+        </span>
+        {savedAgeLabel && (
+          <>
+            <span aria-hidden="true" className="opacity-50">
+              ·
+            </span>
+            <span>{savedAgeLabel}</span>
+          </>
+        )}
+        {lastLeftLabel && (
+          <>
+            <span aria-hidden="true" className="opacity-50">
+              ·
+            </span>
+            <span>{lastLeftLabel}</span>
+          </>
+        )}
+        {sessionStateTag && (
+          <>
+            <span aria-hidden="true" className="opacity-50">
+              ·
+            </span>
+            <span className="rounded-full bg-[rgb(var(--gato-surface-rgb)/0.65)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--gato-hint)]">
+              {sessionStateTag}
+            </span>
+          </>
+        )}
+      </div>
+      {isSavedSnapshot && onSwitchToTerminal && (
+        <button
+          type="button"
+          onClick={onSwitchToTerminal}
+          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--gato-text)]/90 transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
+        >
+          <TerminalIcon className="h-3 w-3 text-[var(--gato-accent)]" />
+          <span>Raw Terminal</span>
+        </button>
+      )}
+    </div>
+  ) : null;
 
   return (
     <div
@@ -2392,12 +4457,11 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                 ref={searchInputRef}
                 type="text"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => handleSearchQueryChange(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Escape") {
                     e.stopPropagation();
-                    setSearchQuery("");
-                    setSearchOpen(false);
+                    handleClearSearch(true);
                   }
                 }}
                 placeholder="Search…"
@@ -2412,10 +4476,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               <button
                 type="button"
                 aria-label="Clear chat search"
-                onClick={() => {
-                  setSearchQuery("");
-                  setSearchOpen(false);
-                }}
+                onClick={() => handleClearSearch(true)}
                 className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[var(--gato-hint)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
               >
                 <X className="h-3 w-3" />
@@ -2424,10 +4485,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           ) : (
             <button
               type="button"
-              onClick={() => {
-                setSearchOpen(true);
-                window.requestAnimationFrame(() => searchInputRef.current?.focus());
-              }}
+              onClick={handleOpenSearch}
               aria-label="Search chat"
               title="Search messages (/)"
               className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
@@ -2456,6 +4514,46 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               </button>
             </>
           )}
+
+          <span
+            aria-hidden="true"
+            className="mx-0.5 h-3.5 w-px bg-[rgb(var(--gato-border-rgb)/0.24)]"
+          />
+          <button
+            type="button"
+            data-testid="chat-media-toggle"
+            onClick={() => setMediaDrawerOpen((v) => !v)}
+            aria-label={
+              galleryItems.length > 0
+                ? `Session media (${galleryItems.length})`
+                : "Session media"
+            }
+            aria-pressed={mediaDrawerOpen}
+            title={
+              typeof navigator !== "undefined" &&
+              /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+                ? "Session media (⌘⇧M)"
+                : "Session media (Ctrl+Shift+M)"
+            }
+            className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+              mediaDrawerOpen
+                ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
+                : "text-[var(--gato-dimmed)] hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)]"
+            }`}
+          >
+            <Images className="h-3.5 w-3.5 shrink-0" />
+            {!searchOpen && (
+              <span className={compact ? "hidden sm:inline" : ""}>Media</span>
+            )}
+            {galleryItems.length > 0 && (
+              <span
+                data-testid="chat-media-count"
+                className="rounded-full bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
+              >
+                {galleryItems.length}
+              </span>
+            )}
+          </button>
         </div>
       </div>
 
@@ -2520,7 +4618,9 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                       toolIconPath={toolIconPath}
                       sessionRoot={session.project_path}
                       artifactDir={effectiveArtifactDir}
+                      sshHost={sshHost}
                       compact={compact}
+                      onInspectGallery={handleInspectGallery}
                       onOpenFile={onOpenFile}
                       onChildNotify={handleChildNotify}
                       resolveMedia={resolveMedia}
@@ -2528,8 +4628,36 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                   ))}
                 </div>
               )}
+              {slashOutputCards.length > 0 && (
+                <div className="space-y-3">
+                  {slashOutputCards.map((entry) => (
+                    <SlashTerminalOutputCard
+                      key={entry.id}
+                      entry={entry}
+                      onOpenTerminal={
+                        onOpenTerminalForSlash
+                          ? () => onOpenTerminalForSlash(entry.command)
+                          : onSwitchToTerminal
+                      }
+                      onDismiss={handleDismissSlashOutput}
+                      onChildNotify={handleChildNotify}
+                    />
+                  ))}
+                </div>
+              )}
+              {showLiveThinkingRow && thinkingSinceMs !== null && (
+                <LiveThinkingRow
+                  toolName={session.tool}
+                  toolIconPath={toolIconPath}
+                  sinceMs={thinkingSinceMs}
+                  compact={compact}
+                  primaryLabel={thinkingPrimaryLabel}
+                  activeActionLabel={activeActionLabel}
+                  liveThinkingText={liveThinkingText}
+                />
+              )}
             </div>
-          ) : coalescedItems.length === 0 ? (
+          ) : coalescedItems.length === 0 && slashOutputCards.length === 0 ? (
             /* Calm Editorial Empty State */
             <div
               data-testid="session-chat-empty"
@@ -2554,23 +4682,37 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                 Ask {formatToolDisplayName(session.tool)} anything about this workspace.
               </p>
 
-              <div className="mt-6 flex max-w-lg flex-wrap items-center justify-center gap-2">
-                {QUICK_PROMPTS.map((chip) => (
-                  <button
-                    key={chip.label}
-                    type="button"
-                    onClick={() => {
-                      setDraft(chip.prompt);
-                      textareaRef.current?.focus();
-                    }}
-                    className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--gato-text)]/90 transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.36)] hover:bg-[rgb(var(--gato-surface-rgb)/0.68)] cursor-pointer"
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
+              {showLiveThinkingRow && thinkingSinceMs !== null ? (
+                <div ref={threadContentRef} className="mt-6 w-full text-left">
+                  <LiveThinkingRow
+                    toolName={session.tool}
+                    toolIconPath={toolIconPath}
+                    sinceMs={thinkingSinceMs}
+                    compact={compact}
+                    primaryLabel={thinkingPrimaryLabel}
+                    activeActionLabel={activeActionLabel}
+                    liveThinkingText={liveThinkingText}
+                  />
+                </div>
+              ) : (
+                <div className="mt-6 flex max-w-lg flex-wrap items-center justify-center gap-2">
+                  {QUICK_PROMPTS.map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => {
+                        setDraft(chip.prompt);
+                        textareaRef.current?.focus();
+                      }}
+                      className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--gato-text)]/90 transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.36)] hover:bg-[rgb(var(--gato-surface-rgb)/0.68)] cursor-pointer"
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-          ) : visibleItems.length === 0 ? (
+          ) : visibleItems.length === 0 && slashOutputCards.length === 0 ? (
             /* Search No Matches */
             <div className="py-16 text-center text-[13px] text-[var(--gato-dimmed)]">
               <p>
@@ -2582,16 +4724,78 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               </p>
               <button
                 type="button"
-                onClick={() => setSearchQuery("")}
+                onClick={() => handleClearSearch(false)}
                 className="mt-2.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] px-3 py-1 text-[11.5px] text-[var(--gato-accent)] transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
               >
                 Clear filter
               </button>
             </div>
+          ) : isSavedSnapshot ? (
+            /* Restored Terminal Snapshot History for Stopped / Archived Sessions */
+            <div ref={threadContentRef} className="space-y-5">
+              {savedHistoryBanner}
+              {savedSnapshotText.trim().length > 0 && (
+                <pre
+                  data-testid="saved-snapshot-transcript"
+                  className="overflow-x-auto rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-surface-rgb)/0.3)] px-4 py-3.5 font-mono text-[12px] leading-[1.6] whitespace-pre-wrap break-words text-[var(--gato-text)]/90"
+                >
+                  {savedSnapshotText.trim()}
+                </pre>
+              )}
+              {savedSnapshotUserTurns.length > 0 && (
+                <div className="space-y-6">
+                  {savedSnapshotUserTurns.map((item) => (
+                    <TimelineTurn
+                      key={item.id}
+                      item={item}
+                      toolName={session.tool}
+                      toolIconPath={toolIconPath}
+                      sessionRoot={session.project_path}
+                      artifactDir={effectiveArtifactDir}
+                      sshHost={sshHost}
+                      compact={compact}
+                      onInspectGallery={handleInspectGallery}
+                      onOpenFile={onOpenFile}
+                      onChildNotify={handleChildNotify}
+                      resolveMedia={resolveMedia}
+                    />
+                  ))}
+                </div>
+              )}
+              {slashOutputCards.length > 0 && (
+                <div className="space-y-3">
+                  {slashOutputCards.map((entry) => (
+                    <SlashTerminalOutputCard
+                      key={entry.id}
+                      entry={entry}
+                      onOpenTerminal={
+                        onOpenTerminalForSlash
+                          ? () => onOpenTerminalForSlash(entry.command)
+                          : onSwitchToTerminal
+                      }
+                      onDismiss={handleDismissSlashOutput}
+                      onChildNotify={handleChildNotify}
+                    />
+                  ))}
+                </div>
+              )}
+              {showLiveThinkingRow && thinkingSinceMs !== null && (
+                <LiveThinkingRow
+                  toolName={session.tool}
+                  toolIconPath={toolIconPath}
+                  sinceMs={thinkingSinceMs}
+                  compact={compact}
+                  primaryLabel={thinkingPrimaryLabel}
+                  activeActionLabel={activeActionLabel}
+                  liveThinkingText={liveThinkingText}
+                />
+              )}
+            </div>
           ) : (
             /* Editorial Conversation Thread */
             <div ref={threadContentRef} className="space-y-7">
-              {visibleItems.map((item) => (
+              {savedHistoryBanner}
+              {renderedThreadItems.map((item) => (
                 <TimelineTurn
                   key={item.id}
                   item={item}
@@ -2599,12 +4803,43 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                   toolIconPath={toolIconPath}
                   sessionRoot={session.project_path}
                   artifactDir={effectiveArtifactDir}
+                  sshHost={sshHost}
                   compact={compact}
+                  suppressEmptyStreamingPlaceholder={showLiveThinkingRow}
+                  onInspectGallery={handleInspectGallery}
                   onOpenFile={onOpenFile}
                   onChildNotify={handleChildNotify}
                   resolveMedia={resolveMedia}
                 />
               ))}
+              {slashOutputCards.length > 0 && (
+                <div className="space-y-3">
+                  {slashOutputCards.map((entry) => (
+                    <SlashTerminalOutputCard
+                      key={entry.id}
+                      entry={entry}
+                      onOpenTerminal={
+                        onOpenTerminalForSlash
+                          ? () => onOpenTerminalForSlash(entry.command)
+                          : onSwitchToTerminal
+                      }
+                      onDismiss={handleDismissSlashOutput}
+                      onChildNotify={handleChildNotify}
+                    />
+                  ))}
+                </div>
+              )}
+              {showLiveThinkingRow && thinkingSinceMs !== null && (
+                <LiveThinkingRow
+                  toolName={session.tool}
+                  toolIconPath={toolIconPath}
+                  sinceMs={thinkingSinceMs}
+                  compact={compact}
+                  primaryLabel={thinkingPrimaryLabel}
+                  activeActionLabel={activeActionLabel}
+                  liveThinkingText={liveThinkingText}
+                />
+              )}
             </div>
           )}
         </div>
@@ -2685,6 +4920,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
           {/* Elevated Floating Liquid Glass Composer (Single backdrop-filter layer) */}
           <div
+            data-thinking={isThinking && !isWaitingForInput ? "true" : undefined}
             onDragEnter={handleComposerDragEnter}
             onDragOver={handleComposerDragOver}
             onDragLeave={handleComposerDragLeave}
@@ -2695,8 +4931,105 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                 : ""
             }`}
           >
+            {/* `/` Cross-Agent Slash Command Popover */}
+            {slashQuery && slashMatches.length > 0 && (
+              <div
+                role="listbox"
+                aria-label="Slash commands"
+                data-testid="slash-command-popover"
+                className="liquid-glass-menu absolute bottom-full left-0 right-0 z-30 mb-2 max-h-64 overflow-y-auto rounded-2xl p-1.5"
+              >
+                <div className="flex items-center justify-between px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider text-[var(--gato-hint)]">
+                  <span>
+                    Slash Commands · {formatToolDisplayName(session.tool)}
+                  </span>
+                  <span>↑↓ · ↵ · Tab · Esc</span>
+                </div>
+                {slashMatches.map((cmd, idx) => {
+                  const active =
+                    idx === Math.min(slashActiveIdx, slashMatches.length - 1);
+                  const isInteractive = cmd.behavior === "interactive";
+                  const isTerminalOutput = cmd.behavior === "terminal_output";
+                  const isRico = cmd.command === "/gato";
+                  const isCustom =
+                    cmd.source === "project" ||
+                    cmd.source === "user" ||
+                    cmd.source === "skill";
+
+                  return (
+                    <button
+                      key={cmd.command}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      data-testid="slash-command-option"
+                      data-slash-command={cmd.command}
+                      onMouseEnter={() => setSlashActiveIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectSlashCommand(cmd, "execute");
+                      }}
+                      className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-text)]"
+                          : "text-[var(--gato-dimmed)] hover:bg-[var(--glass-hover)]"
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-1 items-baseline gap-2">
+                        <span
+                          className={`shrink-0 font-mono text-[12px] font-semibold ${
+                            active
+                              ? "text-[var(--gato-accent)]"
+                              : "text-[var(--gato-text)]"
+                          }`}
+                        >
+                          {cmd.command}
+                        </span>
+                        {cmd.argHint && (
+                          <span className="shrink-0 font-mono text-[10.5px] text-[var(--gato-hint)]">
+                            {cmd.argHint}
+                          </span>
+                        )}
+                        <span className="min-w-0 truncate text-[11.5px] text-[var(--gato-dimmed)]">
+                          {cmd.description}
+                        </span>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {isInteractive && (
+                          <span
+                            data-testid="slash-badge-terminal"
+                            className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-dimmed)]"
+                          >
+                            <TerminalIcon className="h-2.5 w-2.5" />
+                            <span>Terminal</span>
+                          </span>
+                        )}
+                        {isTerminalOutput && (
+                          <span className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-hint)]">
+                            Output
+                          </span>
+                        )}
+                        {isRico && (
+                          <span className="inline-flex items-center gap-0.5 rounded-full border border-[rgb(var(--gato-waiting-rgb)/0.34)] bg-[rgb(var(--gato-waiting-rgb)/0.12)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-waiting)]">
+                            <Sparkles className="h-2.5 w-2.5" />
+                            <span>Rico</span>
+                          </span>
+                        )}
+                        {isCustom && cmd.source && (
+                          <span className="rounded-full bg-[rgb(var(--gato-surface-rgb)/0.6)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-hint)]">
+                            {cmd.source}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {/* `@` Workspace File Mention Popover */}
-            {mentionQuery && (
+            {mentionQuery && !slashQuery && (
               <div
                 role="listbox"
                 aria-label="Workspace file mentions"
@@ -2804,13 +5137,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
             {/* Quiet Bottom Action Row */}
             <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-              <div className="flex items-center gap-1">
+              <div className="flex min-w-0 items-center gap-1">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   aria-label="Attach image or file"
                   title="Attach image, PDF, video, or file"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
@@ -2820,10 +5153,27 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                   onClick={handleTriggerMentionButton}
                   aria-label="Mention workspace file"
                   title="Mention workspace file (@)"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
                 >
                   <AtSign className="h-3.5 w-3.5" />
                 </button>
+
+                {isThinking && !isWaitingForInput && (
+                  <span
+                    data-testid="composer-thinking-hint"
+                    className="ml-1 inline-flex min-w-0 items-center gap-1.5 rounded-full bg-[rgb(var(--gato-running-rgb)/0.1)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--gato-running)] select-none"
+                  >
+                    <Loader2
+                      className="gato-thinking-spinner h-3 w-3 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">
+                      {activeActionLabel
+                        ? activeActionLabel
+                        : `${thinkingPrimaryLabel}…`}
+                    </span>
+                  </span>
+                )}
 
                 <input
                   ref={fileInputRef}
@@ -2882,6 +5232,64 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           </div>
         </div>
       </div>
+
+      {/* `/gato` Golden Shell NY12 Rico Easter Egg Overlay */}
+      <RicoWalkOverlay triggerId={ricoTriggerId} />
+
+      {/* Slide-over Session Media Drawer (Cmd/Ctrl+Shift+M) */}
+      <SessionMediaDrawer
+        open={mediaDrawerOpen}
+        onClose={handleCloseMediaDrawer}
+        sessionRoot={session.project_path}
+        artifactDir={effectiveArtifactDir}
+        sshHost={sshHost}
+        inChatMedia={inChatMedia}
+        workspaceMedia={workspaceMedia}
+        loadingWorkspace={loadingWorkspaceMedia}
+        workspaceError={workspaceMediaError}
+        onRefreshWorkspace={handleRefreshWorkspaceMedia}
+        onInspectGallery={handleInspectGallery}
+        lightboxOpen={lightboxState !== null}
+        onNotify={handleChildNotify}
+        compact={compact}
+      />
+
+      {/* Shared Session-Wide Gallery Lightbox (Images / PDFs / Videos) */}
+      {lightboxState && lightboxItems.length > 0 && (() => {
+        const initialItem =
+          lightboxItems[
+            Math.max(
+              0,
+              Math.min(lightboxState.initialIndex, lightboxItems.length - 1),
+            )
+          ] ?? lightboxItems[0]!;
+        const { path: cleanPath, fragment } = splitMediaFragment(initialItem.src);
+        const fallbackUrl = buildGatoMediaUrl(
+          cleanPath,
+          session.project_path,
+          effectiveArtifactDir,
+          {
+            cacheBust: initialItem.cacheBust,
+            fragment: fragment || undefined,
+          },
+        );
+        return (
+          <MediaLightboxModal
+            open
+            kind={initialItem.kind}
+            mediaUrl={fallbackUrl}
+            filename={
+              initialItem.title || extractMediaFilename(initialItem.src)
+            }
+            displayPath={initialItem.src}
+            items={lightboxItems}
+            initialIndex={lightboxState.initialIndex}
+            onClose={handleCloseLightbox}
+            onOpenExternal={handleLightboxOpenExternal}
+            onRevealInFinder={handleLightboxRevealInFinder}
+          />
+        );
+      })()}
     </div>
   );
 });

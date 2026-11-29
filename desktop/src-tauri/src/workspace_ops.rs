@@ -71,7 +71,22 @@ pub struct ProjectAction {
 // 1. Open External (Finder / Terminal / Editors / Browser)
 // ============================================================================
 
-fn validate_external_arg(raw: &str, is_url: bool) -> Result<String> {
+fn expand_local_path_with_home(trimmed: &str, home: Option<&Path>) -> Result<String> {
+    if trimmed == "~" {
+        let h = home.ok_or_else(|| anyhow::anyhow!("Cannot expand home directory"))?;
+        return Ok(h.to_string_lossy().into_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let h = home.ok_or_else(|| anyhow::anyhow!("Cannot expand home directory"))?;
+        return Ok(h.join(rest).to_string_lossy().into_owned());
+    }
+    if trimmed.starts_with('~') {
+        bail!("Unsupported tilde path syntax: {trimmed}");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_external_arg_with_home(raw: &str, is_url: bool, home: Option<&Path>) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("Target path or URL cannot be empty");
@@ -83,15 +98,25 @@ fn validate_external_arg(raw: &str, is_url: bool) -> Result<String> {
         if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             bail!("Browser target must start with http:// or https://");
         }
+        Ok(trimmed.to_string())
     } else {
         if trimmed.starts_with('-') {
             bail!("Path cannot start with '-'");
         }
-        if !Path::new(trimmed).exists() {
+        let expanded = expand_local_path_with_home(trimmed, home)?;
+        if expanded.starts_with('-') {
+            bail!("Path cannot start with '-'");
+        }
+        if !Path::new(&expanded).exists() {
             bail!("Path does not exist locally: {trimmed}");
         }
+        Ok(expanded)
     }
-    Ok(trimmed.to_string())
+}
+
+fn validate_external_arg(raw: &str, is_url: bool) -> Result<String> {
+    let home = dirs::home_dir();
+    validate_external_arg_with_home(raw, is_url, home.as_deref())
 }
 
 fn spawn_detached(cmd: &mut Command) -> Result<()> {
@@ -139,23 +164,88 @@ fn resolve_git_binary() -> std::path::PathBuf {
         .clone()
 }
 
+fn build_default_or_finder_command_args(
+    arg: &str,
+    normalized: &str,
+    is_file: bool,
+) -> Option<(&'static str, Vec<String>)> {
+    #[cfg(target_os = "macos")]
+    {
+        match normalized {
+            "default" | "browser" => Some(("open", vec!["--".to_string(), arg.to_string()])),
+            "finder" => {
+                if is_file {
+                    Some(("open", vec!["-R".to_string(), arg.to_string()]))
+                } else {
+                    Some(("open", vec!["--".to_string(), arg.to_string()]))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match normalized {
+            "default" | "browser" => Some(("xdg-open", vec![arg.to_string()])),
+            "finder" => {
+                let target_dir = if is_file {
+                    Path::new(arg)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| arg.to_string())
+                } else {
+                    arg.to_string()
+                };
+                Some(("xdg-open", vec![target_dir]))
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = is_file;
+        match normalized {
+            "default" | "browser" => Some((
+                "cmd",
+                vec![
+                    "/C".to_string(),
+                    "start".to_string(),
+                    String::new(),
+                    arg.to_string(),
+                ],
+            )),
+            "finder" => Some(("explorer", vec![arg.to_string()])),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (arg, normalized, is_file);
+        None
+    }
+}
+
 pub fn open_external(path_or_url: &str, target: &str) -> Result<()> {
     let normalized = target.trim().to_ascii_lowercase();
     let is_browser = normalized == "browser";
     let arg = validate_external_arg(path_or_url, is_browser)?;
 
+    if matches!(normalized.as_str(), "default" | "browser" | "finder") {
+        let is_file = !is_browser && Path::new(&arg).is_file();
+        if let Some((program, args)) =
+            build_default_or_finder_command_args(&arg, normalized.as_str(), is_file)
+        {
+            return spawn_detached(Command::new(program).args(args));
+        }
+        bail!("open_external is supported on macOS, Linux, and Windows");
+    }
+
     #[cfg(target_os = "macos")]
     {
         match normalized.as_str() {
-            "browser" => spawn_detached(Command::new("open").args(["--", &arg])),
-            "finder" => {
-                let p = Path::new(&arg);
-                if p.is_file() {
-                    spawn_detached(Command::new("open").args(["-R", &arg]))
-                } else {
-                    spawn_detached(Command::new("open").args(["--", &arg]))
-                }
-            }
             "terminal" => {
                 let dir = if Path::new(&arg).is_file() {
                     Path::new(&arg)
@@ -204,18 +294,6 @@ pub fn open_external(path_or_url: &str, target: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         match normalized.as_str() {
-            "browser" => spawn_detached(Command::new("xdg-open").arg(&arg)),
-            "finder" => {
-                let dir = if Path::new(&arg).is_file() {
-                    Path::new(&arg)
-                        .parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| arg.clone())
-                } else {
-                    arg
-                };
-                spawn_detached(Command::new("xdg-open").arg(&dir))
-            }
             "terminal" => {
                 let dir = if Path::new(&arg).is_file() {
                     Path::new(&arg)
@@ -261,7 +339,7 @@ pub fn open_external(path_or_url: &str, target: &str) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = arg;
-        bail!("open_external is supported on macOS and Linux");
+        bail!("Unsupported external target: '{normalized}'")
     }
 }
 
@@ -1295,6 +1373,76 @@ mod tests {
         assert!(validate_external_arg("https://github.com/org/repo/pull/1", true).is_ok());
         assert!(validate_external_arg("-rf", false).is_err());
         assert!(validate_external_arg("/nonexistent/path/xyz123", false).is_err());
+    }
+
+    #[test]
+    fn expands_tilde_home_paths_for_external_open_and_rejects_invalid_tilde() {
+        let home = TempDir::new().unwrap();
+        let assets = home.path().join("Code/gato/desktop/assets");
+        fs::create_dir_all(&assets).unwrap();
+        let icon = assets.join("rico-icon.png");
+        fs::write(&icon, b"png").unwrap();
+
+        let expanded_file = validate_external_arg_with_home(
+            "~/Code/gato/desktop/assets/rico-icon.png",
+            false,
+            Some(home.path()),
+        )
+        .expect("tilde file should expand and validate");
+        assert_eq!(expanded_file, icon.to_string_lossy());
+
+        let expanded_home =
+            validate_external_arg_with_home("~", false, Some(home.path())).expect("tilde home");
+        assert_eq!(expanded_home, home.path().to_string_lossy());
+
+        assert!(validate_external_arg_with_home(
+            "~/Code/gato/desktop/assets/missing.png",
+            false,
+            Some(home.path()),
+        )
+        .is_err());
+        assert!(validate_external_arg_with_home(
+            "~otheruser/rico-icon.png",
+            false,
+            Some(home.path()),
+        )
+        .is_err());
+        assert!(validate_external_arg_with_home(
+            "~/Code/gato/desktop/assets/rico-icon.png",
+            false,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn builds_default_and_finder_open_commands_distinctly() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                build_default_or_finder_command_args("/tmp/paper.pdf", "default", true),
+                Some(("open", vec!["--".to_string(), "/tmp/paper.pdf".to_string()]))
+            );
+            assert_eq!(
+                build_default_or_finder_command_args("/tmp/paper.pdf", "finder", true),
+                Some(("open", vec!["-R".to_string(), "/tmp/paper.pdf".to_string()]))
+            );
+            assert_eq!(
+                build_default_or_finder_command_args("/tmp/dir", "finder", false),
+                Some(("open", vec!["--".to_string(), "/tmp/dir".to_string()]))
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                build_default_or_finder_command_args("/tmp/paper.pdf", "default", true),
+                Some(("xdg-open", vec!["/tmp/paper.pdf".to_string()]))
+            );
+            assert_eq!(
+                build_default_or_finder_command_args("/tmp/paper.pdf", "finder", true),
+                Some(("xdg-open", vec!["/tmp".to_string()]))
+            );
+        }
     }
 
     #[test]

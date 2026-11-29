@@ -5,7 +5,7 @@
  * Open in System Browser.
  */
 
-import React, { memo, useCallback, useEffect, useState } from "react";
+import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   ExternalLink,
   Globe,
@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { gatoIpc, type GatoSession } from "../lib/ipc";
 import type { NotifyFn } from "../lib/uiTypes";
+import { getSessionViewState, updateSessionViewState } from "../lib/workspaceState";
 
 export interface LocalhostPreviewPaneProps {
   session: GatoSession;
@@ -50,41 +51,60 @@ export const LocalhostPreviewPane: React.FC<LocalhostPreviewPaneProps> = memo(({
   isDraggingSplit = false,
   onNotify,
 }) => {
-  const [activeUrl, setActiveUrl] = useState<string>(() => {
-    if (savedUrl && /^https?:\/\//i.test(savedUrl.trim())) {
-      return savedUrl.trim();
-    }
-    return detectedPorts.length > 0 ? `http://localhost:${detectedPorts[0]}` : "";
-  });
-  const [urlDraft, setUrlDraft] = useState<string>(activeUrl);
+  const resolveInitialState = (sid: string) => {
+    const view = getSessionViewState(sid);
+    const cleanPropUrl =
+      savedUrl && /^https?:\/\//i.test(savedUrl.trim()) ? savedUrl.trim() : "";
+    const cleanStoredUrl =
+      view.localhostUrl && /^https?:\/\//i.test(view.localhostUrl.trim())
+        ? view.localhostUrl.trim()
+        : "";
+    const active =
+      cleanPropUrl ||
+      cleanStoredUrl ||
+      (detectedPorts.length > 0 ? `http://localhost:${detectedPorts[0]}` : "");
+    return {
+      activeUrl: active,
+      urlDraft: view.previewUrlDraft ?? active,
+      viewportMode: view.previewViewportMode,
+    };
+  };
+
+  const initialRef = useRef<ReturnType<typeof resolveInitialState> | null>(null);
+  if (initialRef.current === null) {
+    initialRef.current = resolveInitialState(session.id);
+  }
+
+  const [activeUrl, setActiveUrl] = useState<string>(
+    () => initialRef.current!.activeUrl
+  );
+  const [urlDraft, setUrlDraft] = useState<string>(
+    () => initialRef.current!.urlDraft
+  );
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [viewportMode, setViewportMode] = useState<"desktop" | "mobile">("desktop");
+  const [viewportMode, setViewportMode] = useState<"desktop" | "mobile">(
+    () => initialRef.current!.viewportMode
+  );
+  const prevSessionIdRef = useRef<string>(session.id);
 
   // Auto-select first newly detected port when nothing is loaded yet
   useEffect(() => {
     if (!activeUrl && detectedPorts.length > 0) {
       const next = `http://localhost:${detectedPorts[0]}`;
       setActiveUrl(next);
-      setUrlDraft(next);
+      setUrlDraft((prev) => (prev.trim().length > 0 ? prev : next));
       onUrlChange?.(next);
     }
   }, [activeUrl, detectedPorts, onUrlChange]);
 
-  // Restore saved URL (or fall back to session's detected port) on session switch
+  // Restore saved URL, URL draft, and viewport mode on session switch
   useEffect(() => {
-    const cleanSaved =
-      savedUrl && /^https?:\/\//i.test(savedUrl.trim()) ? savedUrl.trim() : "";
-    if (cleanSaved) {
-      setActiveUrl(cleanSaved);
-      setUrlDraft(cleanSaved);
-    } else if (detectedPorts.length > 0) {
-      const next = `http://localhost:${detectedPorts[0]}`;
-      setActiveUrl(next);
-      setUrlDraft(next);
-    } else {
-      setActiveUrl("");
-      setUrlDraft("");
-    }
+    if (prevSessionIdRef.current === session.id) return;
+    prevSessionIdRef.current = session.id;
+    const restored = resolveInitialState(session.id);
+    setActiveUrl(restored.activeUrl);
+    setUrlDraft(restored.urlDraft);
+    setViewportMode(restored.viewportMode);
     setReloadNonce((n) => n + 1);
   }, [session.id]);
 
@@ -94,10 +114,14 @@ export const LocalhostPreviewPane: React.FC<LocalhostPreviewPaneProps> = memo(({
       if (!normalized) return;
       setActiveUrl(normalized);
       setUrlDraft(normalized);
+      updateSessionViewState(session.id, {
+        localhostUrl: normalized,
+        previewUrlDraft: normalized,
+      });
       onUrlChange?.(normalized);
       setReloadNonce((n) => n + 1);
     },
-    [onUrlChange]
+    [onUrlChange, session.id]
   );
 
   const handleOpenExternal = useCallback(async () => {
@@ -171,7 +195,13 @@ export const LocalhostPreviewPane: React.FC<LocalhostPreviewPaneProps> = memo(({
           <input
             type="text"
             value={urlDraft}
-            onChange={(e) => setUrlDraft(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setUrlDraft(next);
+              updateSessionViewState(session.id, {
+                previewUrlDraft: next.trim().length > 0 ? next : null,
+              });
+            }}
             placeholder="http://localhost:5173 (or type port)"
             className="w-full bg-transparent text-xs font-mono outline-none"
             style={{ color: "var(--gato-text)" }}
@@ -182,9 +212,13 @@ export const LocalhostPreviewPane: React.FC<LocalhostPreviewPaneProps> = memo(({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() =>
-              setViewportMode((m) => (m === "desktop" ? "mobile" : "desktop"))
-            }
+            onClick={() => {
+              const next = viewportMode === "desktop" ? "mobile" : "desktop";
+              setViewportMode(next);
+              updateSessionViewState(session.id, {
+                previewViewportMode: next,
+              });
+            }}
             className="p-1.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
             title={
               viewportMode === "desktop"

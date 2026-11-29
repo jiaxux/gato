@@ -13,6 +13,7 @@ import {
   Copy,
   ExternalLink,
   FileCode2,
+  FolderOpen,
   FolderTree,
   PanelLeftClose,
   PanelLeftOpen,
@@ -27,6 +28,7 @@ import {
 } from "../lib/ipc";
 import { detectMediaKind, type LocalMediaInfo } from "../lib/mediaUrl";
 import type { NotifyFn } from "../lib/uiTypes";
+import { getSessionViewState, updateSessionViewState } from "../lib/workspaceState";
 import { InlineMediaCard } from "./InlineMediaCard";
 
 export interface FilePreviewPaneProps {
@@ -172,7 +174,14 @@ function splitPath(path: string): { name: string; dir: string } {
 
 function joinWorkspacePath(root: string, rel: string): string {
   if (!root) return rel;
-  if (rel.startsWith("/")) return rel;
+  if (
+    rel.startsWith("/") ||
+    rel === "~" ||
+    rel.startsWith("~/") ||
+    /^[A-Za-z]:[\\/]/.test(rel)
+  ) {
+    return rel;
+  }
   return `${root.replace(/\/+$/, "")}/${rel.replace(/^\/+/, "")}`;
 }
 
@@ -302,13 +311,21 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
   onNotify,
   resolveMedia,
 }) => {
+  const initialViewRef = useRef<ReturnType<typeof getSessionViewState> | null>(null);
+  if (initialViewRef.current === null) {
+    initialViewRef.current = getSessionViewState(session.id);
+  }
+  const initialView = initialViewRef.current;
+
   const [files, setFiles] = useState<string[]>([]);
   const [truncatedList, setTruncatedList] = useState(false);
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
-  const [filter, setFilter] = useState("");
-  const [showTree, setShowTree] = useState(!compact || !selectedFilePath);
+  const [filter, setFilter] = useState<string>(() => initialView.fileFilter);
+  const [showTree, setShowTree] = useState<boolean>(
+    () => initialView.fileShowTree ?? (!compact || !selectedFilePath)
+  );
 
   const [fileData, setFileData] = useState<SessionFileContentResponse | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
@@ -317,6 +334,28 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
   const [visibleLineLimit, setVisibleLineLimit] = useState(INITIAL_PREVIEW_LINES);
 
   const mountedRef = useRef(true);
+  const sessionIdRef = useRef(session.id);
+  sessionIdRef.current = session.id;
+  const prevSessionIdRef = useRef(session.id);
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
+  const selectedFilePathRef = useRef<string | null>(selectedFilePath);
+  selectedFilePathRef.current = selectedFilePath;
+  const prevSelectedFileRef = useRef<{ sessionId: string; path: string | null }>({
+    sessionId: session.id,
+    path: selectedFilePath,
+  });
+  const hasExplicitShowTreeRef = useRef<boolean>(initialView.fileShowTree !== null);
+  const fileTreeScrollRef = useRef<HTMLDivElement | null>(null);
+  const fileContentScrollRef = useRef<HTMLDivElement | null>(null);
+  const pendingTreeScrollRestoreRef = useRef<number | null>(
+    initialView.fileTreeScrollTop > 0 ? initialView.fileTreeScrollTop : null
+  );
+  const pendingFileScrollRestoreRef = useRef<number | null>(
+    initialView.fileScrollTop > 0 ? initialView.fileScrollTop : null
+  );
+  const restoringTreeScrollRef = useRef(false);
+  const restoringFileScrollRef = useRef(false);
   const filesReqSeqRef = useRef(0);
   const copiedTimerRef = useRef<number | null>(null);
 
@@ -352,22 +391,53 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     }
   }, [session.id, session.ssh_host]);
 
+  // Hydrate per-session file filter, tree visibility, and scroll bookmarks on session switch
   useEffect(() => {
-    setFilter("");
+    if (prevSessionIdRef.current === session.id) return;
+    prevSessionIdRef.current = session.id;
+    const saved = getSessionViewState(session.id);
+    hasExplicitShowTreeRef.current = saved.fileShowTree !== null;
+    setFilter(saved.fileFilter);
+    setShowTree(
+      saved.fileShowTree ?? (!compactRef.current || !selectedFilePathRef.current)
+    );
+    pendingTreeScrollRestoreRef.current =
+      saved.fileTreeScrollTop > 0 ? saved.fileTreeScrollTop : null;
+    pendingFileScrollRestoreRef.current =
+      saved.fileScrollTop > 0 ? saved.fileScrollTop : null;
+    prevSelectedFileRef.current = {
+      sessionId: session.id,
+      path: selectedFilePathRef.current,
+    };
+    setFiles([]);
     setFileData(null);
     setFileError(null);
     setVisibleLineLimit(INITIAL_PREVIEW_LINES);
+  }, [session.id]);
+
+  useEffect(() => {
     void loadFiles();
   }, [loadFiles]);
 
-  // Reset progressive line window when switching selected file
+  // Reset progressive line window (and saved file scroll offset when picking a new file in the same session)
   useEffect(() => {
+    const prev = prevSelectedFileRef.current;
+    const changedFileInSameSession =
+      prev.sessionId === session.id && prev.path !== selectedFilePath;
+    prevSelectedFileRef.current = {
+      sessionId: session.id,
+      path: selectedFilePath,
+    };
     setVisibleLineLimit(INITIAL_PREVIEW_LINES);
+    if (changedFileInSameSession) {
+      pendingFileScrollRestoreRef.current = 0;
+      updateSessionViewState(session.id, { fileScrollTop: 0 });
+    }
   }, [session.id, selectedFilePath]);
 
-  // If a file is selected via Cmd+P while compact, prioritize showing code
+  // If a file is selected via Cmd+P while compact, prioritize showing code (unless user explicitly persisted tree visibility)
   useEffect(() => {
-    if (compact && selectedFilePath) {
+    if (compact && selectedFilePath && !hasExplicitShowTreeRef.current) {
       setShowTree(false);
     }
   }, [compact, selectedFilePath]);
@@ -376,6 +446,98 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     () => (selectedFilePath ? detectMediaKind(selectedFilePath) : null),
     [selectedFilePath]
   );
+
+  // Restore saved file-tree scroll position after workspace files finish loading
+  useEffect(() => {
+    if (!showTree || loadingList || files.length === 0) return;
+    const targetTop = pendingTreeScrollRestoreRef.current;
+    if (targetTop === null) return;
+    pendingTreeScrollRestoreRef.current = null;
+    restoringTreeScrollRef.current = true;
+    let innerRaf: number | null = null;
+    const outerRaf = window.requestAnimationFrame(() => {
+      const el = fileTreeScrollRef.current;
+      if (el) {
+        el.scrollTop = targetTop;
+      }
+      innerRaf = window.requestAnimationFrame(() => {
+        innerRaf = null;
+        restoringTreeScrollRef.current = false;
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(outerRaf);
+      if (innerRaf !== null) {
+        window.cancelAnimationFrame(innerRaf);
+      }
+      restoringTreeScrollRef.current = false;
+    };
+  }, [showTree, loadingList, files.length, session.id]);
+
+  // Restore saved code/media preview scroll position after selected file renders
+  useEffect(() => {
+    const contentReady =
+      selectedMediaKind !== null || (!loadingFile && fileData !== null);
+    if (!selectedFilePath || !contentReady) return;
+    const targetTop = pendingFileScrollRestoreRef.current;
+    if (targetTop === null) return;
+    pendingFileScrollRestoreRef.current = null;
+    restoringFileScrollRef.current = true;
+    let innerRaf: number | null = null;
+    const outerRaf = window.requestAnimationFrame(() => {
+      const el = fileContentScrollRef.current;
+      if (el) {
+        el.scrollTop = targetTop;
+      }
+      innerRaf = window.requestAnimationFrame(() => {
+        innerRaf = null;
+        restoringFileScrollRef.current = false;
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(outerRaf);
+      if (innerRaf !== null) {
+        window.cancelAnimationFrame(innerRaf);
+      }
+      restoringFileScrollRef.current = false;
+    };
+  }, [session.id, selectedFilePath, selectedMediaKind, loadingFile, fileData]);
+
+  const handleToggleTree = useCallback(() => {
+    const next = !showTree;
+    hasExplicitShowTreeRef.current = true;
+    setShowTree(next);
+    updateSessionViewState(sessionIdRef.current, { fileShowTree: next });
+    if (next) {
+      const savedTreeTop = getSessionViewState(sessionIdRef.current).fileTreeScrollTop;
+      if (savedTreeTop > 0) {
+        pendingTreeScrollRestoreRef.current = savedTreeTop;
+      }
+    }
+  }, [showTree]);
+
+  const handleFilterChange = useCallback((next: string) => {
+    setFilter(next);
+    updateSessionViewState(sessionIdRef.current, { fileFilter: next });
+  }, []);
+
+  const handleTreeScroll = useCallback(() => {
+    if (restoringTreeScrollRef.current) return;
+    const el = fileTreeScrollRef.current;
+    if (!el) return;
+    updateSessionViewState(sessionIdRef.current, {
+      fileTreeScrollTop: Math.max(0, Math.round(el.scrollTop)),
+    });
+  }, []);
+
+  const handleFileContentScroll = useCallback(() => {
+    if (restoringFileScrollRef.current) return;
+    const el = fileContentScrollRef.current;
+    if (!el) return;
+    updateSessionViewState(sessionIdRef.current, {
+      fileScrollTop: Math.max(0, Math.round(el.scrollTop)),
+    });
+  }, []);
 
   useEffect(() => {
     if (!selectedFilePath || session.ssh_host || selectedMediaKind !== null) {
@@ -474,9 +636,9 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
   const handleOpenMediaExternally = useCallback(
     (path: string) => {
       const full = joinWorkspacePath(session.project_path, path);
-      void gatoIpc.openExternal(full, "finder").catch((err) => {
+      void gatoIpc.openExternal(full, "default").catch((err) => {
         onNotify(
-          `Could not open media externally: ${err instanceof Error ? err.message : String(err)}`,
+          `Could not open media in default app: ${err instanceof Error ? err.message : String(err)}`,
           "error",
           session.tool
         );
@@ -484,6 +646,18 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     },
     [session.project_path, session.tool, onNotify]
   );
+
+  const handleRevealSelectedInFinder = useCallback(() => {
+    if (!selectedFilePath) return;
+    const full = joinWorkspacePath(session.project_path, selectedFilePath);
+    void gatoIpc.openExternal(full, "finder").catch((err) => {
+      onNotify(
+        `Could not reveal file in Finder: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+        session.tool
+      );
+    });
+  }, [selectedFilePath, session.project_path, session.tool, onNotify]);
 
   const handleMediaNotify = useCallback(
     (message: string, tone?: "info" | "success" | "error") => {
@@ -526,7 +700,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
-            onClick={() => setShowTree((v) => !v)}
+            onClick={handleToggleTree}
             className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
             title={showTree ? "Hide file list" : "Show file list"}
             style={{ color: "var(--gato-dimmed)" }}
@@ -582,15 +756,41 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={() => void handleOpenInEditor()}
-                className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
-                title="Open file in external editor"
-                style={{ color: "var(--gato-dimmed)" }}
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-              </button>
+              {selectedMediaKind !== null ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenMediaExternally(selectedFilePath)}
+                    className="liquid-glass-pill inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                    title="Open in Preview / Default App"
+                    aria-label="Open in Default App"
+                    style={{ color: "var(--gato-text)" }}
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span className="hidden sm:inline">Open in Default App</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRevealSelectedInFinder}
+                    className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                    title="Reveal in Finder"
+                    aria-label="Reveal in Finder"
+                    style={{ color: "var(--gato-dimmed)" }}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenInEditor()}
+                  className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                  title="Open file in external editor"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              )}
             </>
           )}
 
@@ -631,7 +831,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
                 <input
                   type="text"
                   value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
+                  onChange={(e) => handleFilterChange(e.target.value)}
                   placeholder="Filter files…"
                   className="w-full bg-transparent text-xs outline-none"
                   style={{ color: "var(--gato-text)" }}
@@ -639,7 +839,12 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-1.5 flex flex-col gap-0.5">
+            <div
+              ref={fileTreeScrollRef}
+              onScroll={handleTreeScroll}
+              data-testid="file-preview-tree-scroll"
+              className="flex-1 overflow-y-auto p-1.5 flex flex-col gap-0.5"
+            >
               {listError ? (
                 <div className="p-2 text-xs" style={{ color: "var(--gato-error)" }}>
                   {listError}
@@ -695,7 +900,12 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
         )}
 
         {/* Code / Rich Media Preview Surface */}
-        <div className="flex-1 min-w-0 overflow-auto">
+        <div
+          ref={fileContentScrollRef}
+          onScroll={handleFileContentScroll}
+          data-testid="file-preview-content-scroll"
+          className="flex-1 min-w-0 overflow-auto"
+        >
           {!selectedFilePath ? (
             <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-2">
               <FileCode2 className="w-7 h-7" style={{ color: "var(--gato-dimmed)" }} />

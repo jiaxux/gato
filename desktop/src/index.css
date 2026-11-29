@@ -219,6 +219,14 @@ kbd,
     transition: border-color 160ms ease, box-shadow 160ms ease;
   }
 
+  .liquid-glass-composer[data-thinking="true"] {
+    border-color: rgb(var(--gato-running-rgb) / 0.36);
+    box-shadow:
+      0 20px 48px -18px rgba(0, 0, 0, 0.56),
+      0 0 0 1px rgb(var(--gato-running-rgb) / 0.14),
+      inset 0 1px 0 var(--glass-rim-subtle);
+  }
+
   .liquid-glass-composer:focus-within {
     border-color: rgb(var(--gato-accent-rgb) / 0.48);
     box-shadow:
@@ -273,9 +281,62 @@ kbd,
   font-feature-settings: "tnum" 1;
 }
 
-.gato-chat-prose [data-rich-table="true"][data-table-wide="true"] {
-  margin-left: 50%;
-  transform: translateX(-50%);
+/* Container-safe wide table expansion (no 92vw/translateX sidebar clipping) */
+.gato-table-shell {
+  width: 100%;
+  container-type: inline-size;
+}
+
+.gato-chat-prose [data-rich-table="true"][data-table-wide="true"],
+.gato-table-shell [data-rich-table="true"][data-table-wide="true"] {
+  width: 100%;
+  max-width: 100cqi;
+}
+
+@container (min-width: 680px) {
+  .gato-table-shell [data-rich-table="true"][data-table-wide="true"] td,
+  .gato-table-shell [data-rich-table="true"][data-table-wide="true"] th {
+    padding-left: 1rem;
+    padding-right: 1rem;
+  }
+}
+
+/* Horizontal table scroll edge fade overlays (no backdrop-filter for 60fps scroll) */
+.gato-table-scroll-fade-left {
+  background: linear-gradient(
+    90deg,
+    rgb(var(--gato-bg-rgb) / 0.88) 0%,
+    rgb(var(--gato-bg-rgb) / 0) 100%
+  );
+}
+
+.gato-table-scroll-fade-right {
+  background: linear-gradient(
+    270deg,
+    rgb(var(--gato-bg-rgb) / 0.88) 0%,
+    rgb(var(--gato-bg-rgb) / 0) 100%
+  );
+}
+
+/* Crisp adaptive checkerboard backdrop for transparent PNGs & SVGs */
+.gato-checkerboard-bg {
+  background-color: #1c1d24;
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.085) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255, 255, 255, 0.085) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.085) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.085) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+:root[data-theme-appearance="light"] .gato-checkerboard-bg {
+  background-color: #f1f5f9;
+  background-image:
+    linear-gradient(45deg, rgba(15, 23, 42, 0.085) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(15, 23, 42, 0.085) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(15, 23, 42, 0.085) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(15, 23, 42, 0.085) 75%);
 }
 
 /* ==========================================================================
@@ -426,10 +487,115 @@ kbd,
   pointer-events: none;
 }
 
+@keyframes gato-thinking-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes gato-thinking-shimmer {
+  0% {
+    background-position: 120% 50%;
+  }
+  100% {
+    background-position: -120% 50%;
+  }
+}
+
+@keyframes gato-thinking-halo {
+  0%,
+  100% {
+    opacity: 0.52;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.18;
+    transform: scale(1.22);
+  }
+}
+
+@keyframes gato-thinking-dot-wave {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0) scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-1.5px) scale(1);
+  }
+}
+
+@keyframes gato-thinking-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.gato-thinking-row {
+  animation: gato-thinking-enter 180ms cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+
+.gato-thinking-spinner {
+  animation: gato-thinking-spin 0.95s linear infinite;
+}
+
+.gato-thinking-emblem {
+  position: relative;
+}
+
+.gato-thinking-emblem::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 7px;
+  border: 1.5px solid rgb(var(--gato-running-rgb) / 0.55);
+  animation: gato-thinking-halo 2.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.gato-thinking-shimmer {
+  background-image: linear-gradient(
+    105deg,
+    var(--gato-dimmed) 0%,
+    var(--gato-dimmed) 34%,
+    var(--gato-text) 50%,
+    var(--gato-dimmed) 66%,
+    var(--gato-dimmed) 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  animation: gato-thinking-shimmer 2.1s linear infinite;
+}
+
+.gato-thinking-dot {
+  animation: gato-thinking-dot-wave 1.35s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .liquid-glass-menu,
   .gato-pulse-dot,
-  .gato-pulse-ring::after {
-    animation: none;
+  .gato-pulse-ring::after,
+  .gato-thinking-row,
+  .gato-thinking-emblem::after,
+  .gato-thinking-shimmer,
+  .gato-thinking-dot,
+  .gato-thinking-spinner {
+    animation: none !important;
+  }
+
+  .gato-thinking-shimmer {
+    background-image: none;
+    -webkit-text-fill-color: var(--gato-text);
+    color: var(--gato-text);
   }
 }

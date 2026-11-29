@@ -17,6 +17,7 @@ import {
   detectMediaKind,
   extractMediaFilename,
   isDangerousMediaUrl,
+  stripFileScheme,
   type MediaKind,
 } from "./mediaUrl";
 
@@ -28,6 +29,7 @@ export interface MediaAttachment {
   src: string;
   alt: string;
   kind: MediaKind;
+  inferred?: boolean;
 }
 
 export type InlineNode =
@@ -53,6 +55,7 @@ export interface ListItemNode {
   checked: boolean | null;
   inlines: InlineNode[];
   children: ListNode[];
+  attachments: MediaAttachment[];
 }
 
 export interface ListNode {
@@ -76,6 +79,7 @@ export interface MediaBlockNode {
   src: string;
   alt: string;
   kind: MediaKind;
+  inferred?: boolean;
 }
 
 export interface ParagraphNode {
@@ -388,7 +392,7 @@ function indexMarkdownLinks(
   return links;
 }
 
-/** Extract the URL/path destination from inside `(...)`, stripping optional `"title"` / `'title'`. */
+/** Extract the URL/path destination from inside `(...)`, stripping optional `"title"` / `'title'` in strictly O(N) time. */
 function extractDestinationFromParen(rawInside: string): string | null {
   if (!rawInside) return null;
   if (rawInside.startsWith("<")) {
@@ -396,22 +400,21 @@ function extractDestinationFromParen(rawInside: string): string | null {
     if (endAngle <= 1) return null;
     return rawInside.slice(1, endAngle).trim();
   }
-  // Check for optional quoted title separated by whitespace
-  let splitIdx = -1;
-  for (let i = 0; i < rawInside.length; i += 1) {
-    const ch = rawInside[i];
-    if (ch === " " || ch === "\t") {
-      const rest = rawInside.slice(i).trim();
-      if (
-        (rest.startsWith('"') && rest.endsWith('"')) ||
-        (rest.startsWith("'") && rest.endsWith("'"))
-      ) {
-        splitIdx = i;
+  // Check for optional trailing quoted title separated by whitespace (strictly O(N) backwards scan)
+  const lastCh = rawInside[rawInside.length - 1];
+  if ((lastCh === '"' || lastCh === "'") && rawInside.length >= 3) {
+    for (let i = rawInside.length - 2; i >= 1; i -= 1) {
+      if (rawInside[i] === lastCh && !isPrecededByOddBackslashes(rawInside, i)) {
+        const prev = rawInside[i - 1];
+        if (prev === " " || prev === "\t") {
+          const dest = rawInside.slice(0, i).trim();
+          return dest.length > 0 ? dest : null;
+        }
         break;
       }
     }
   }
-  const dest = (splitIdx >= 0 ? rawInside.slice(0, splitIdx) : rawInside).trim();
+  const dest = rawInside.trim();
   return dest.length > 0 ? dest : null;
 }
 
@@ -675,6 +678,265 @@ interface ScannedFilePath {
   line?: number;
   column?: number;
   mediaKind: MediaKind | null;
+  isBare?: boolean;
+}
+
+const MAX_MEDIA_CANDIDATE_LEN = 512;
+
+const NON_PATH_PREFIX_WORDS = new Set([
+  "open",
+  "see",
+  "check",
+  "view",
+  "show",
+  "run",
+  "read",
+  "write",
+  "save",
+  "saved",
+  "wrote",
+  "created",
+  "generated",
+  "rendered",
+  "exported",
+  "updated",
+  "deleted",
+  "removed",
+  "pass",
+  "use",
+  "using",
+  "load",
+  "import",
+  "from",
+  "with",
+  "into",
+  "cat",
+  "ls",
+  "cp",
+  "mv",
+  "rm",
+  "cd",
+  "echo",
+  "git",
+  "curl",
+  "wget",
+  "python",
+  "python3",
+  "node",
+  "npm",
+  "npx",
+  "cargo",
+  "ffmpeg",
+  "ffprobe",
+  "convert",
+  "magick",
+  "scp",
+  "ssh",
+  "gato",
+  "xdg-open",
+  "the",
+  "this",
+  "that",
+  "here",
+  "please",
+  "try",
+  "also",
+  "and",
+  "or",
+  "for",
+  "in",
+  "on",
+  "at",
+  "to",
+  "of",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "has",
+  "have",
+]);
+
+function isMediaFragmentChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    isAsciiAlnum(code) ||
+    ch === "=" ||
+    ch === "&" ||
+    ch === "-" ||
+    ch === "_" ||
+    ch === "." ||
+    ch === "," ||
+    ch === "/" ||
+    ch === ":"
+  );
+}
+
+function hasExplicitPathPrefix(pathPart: string): boolean {
+  return (
+    /^file:\/\//i.test(pathPart) ||
+    pathPart.startsWith("/") ||
+    pathPart.startsWith("./") ||
+    pathPart.startsWith("../") ||
+    pathPart.startsWith("~/") ||
+    /^[a-zA-Z]:[\\/]/.test(pathPart)
+  );
+}
+
+/**
+ * Strictly O(N) validator for media paths/filenames inside backtick spans and
+ * standalone lines. Supports bare filenames (`paper.pdf#page=4`, `loss.png`),
+ * paths with spaces/parentheses (`/Users/me/Screen Recording 2026.mov`,
+ * `plot (1).png`), and rejects shell commands, flags (`--`), and prose sentences.
+ */
+function extractCleanMediaCandidate(
+  raw: string,
+  opts: {
+    allowBare: boolean;
+    allowSpaces: boolean;
+    strictStandaloneBareSpaces?: boolean;
+  },
+): { src: string; kind: MediaKind; isBare: boolean; hasExplicitPrefix: boolean } | null {
+  const trimmed = raw.trim();
+  const len = trimmed.length;
+  if (len < 5 || len > MAX_MEDIA_CANDIDATE_LEN) return null;
+  if (trimmed[0] === "-") return null;
+
+  const isRemote =
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("https://") ||
+    /^https?:\/\//i.test(trimmed.slice(0, 8));
+
+  let hashIdx = -1;
+  let spaceCount = 0;
+  let hasSlash = false;
+  let hasParens = false;
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = trimmed[i];
+    const code = ch.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f) return null;
+    if (
+      ch === ";" ||
+      ch === "|" ||
+      ch === "&" ||
+      ch === ">" ||
+      ch === "<" ||
+      ch === "`" ||
+      ch === "$" ||
+      ch === '"' ||
+      ch === "'" ||
+      ch === "\t"
+    ) {
+      if (!(isRemote && ch === "&")) return null;
+    }
+    if (ch === "#" && hashIdx === -1) {
+      hashIdx = i;
+      continue;
+    }
+    if (ch === " ") {
+      // Disallow spaces inside `#fragment` (e.g. `foo.png # comment`)
+      if (hashIdx !== -1) return null;
+      spaceCount += 1;
+      // Reject prose punctuation immediately preceding space
+      if (i > 0) {
+        const prev = trimmed[i - 1];
+        if (prev === "," || prev === ":" || prev === "!" || prev === "?") {
+          return null;
+        }
+      }
+      continue;
+    }
+    if (ch === "-" && i > 0 && trimmed[i - 1] === " " && i + 1 < len) {
+      const next = trimmed[i + 1];
+      if (next === "-") return null; // CLI `--flag`
+      if (
+        isAsciiAlpha(next.charCodeAt(0)) &&
+        (i + 2 === len || trimmed[i + 2] === " " || trimmed[i + 2] === "=")
+      ) {
+        return null; // CLI `-f` short flag
+      }
+    }
+    if (!isRemote && hashIdx === -1 && (ch === "?" || ch === "*" || ch === "=")) {
+      return null;
+    }
+    if (hashIdx === -1 && (ch === "/" || ch === "\\")) {
+      hasSlash = true;
+    }
+    if (hashIdx === -1 && (ch === "(" || ch === ")")) {
+      hasParens = true;
+    }
+  }
+
+  if (isRemote) {
+    if (spaceCount > 0) return null;
+    const kind = detectMediaKind(trimmed);
+    if (!kind) return null;
+    const safe = sanitizeMediaSrc(trimmed);
+    if (!safe) return null;
+    return { src: safe, kind, isBare: false, hasExplicitPrefix: true };
+  }
+
+  const pathPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  if (
+    !pathPart ||
+    pathPart.startsWith("//") ||
+    pathPart.endsWith("/") ||
+    pathPart.endsWith("\\") ||
+    pathPart.endsWith(".")
+  ) {
+    return null;
+  }
+
+  const kind = detectMediaKind(trimmed);
+  if (!kind) return null;
+  const safe = sanitizeMediaSrc(trimmed);
+  if (!safe) return null;
+
+  const explicitPrefix = hasExplicitPathPrefix(pathPart);
+  const isFileUri = /^file:\/\//i.test(pathPart);
+  const isBare = !hasSlash && !isFileUri;
+
+  if (isBare && !opts.allowBare) return null;
+
+  if (spaceCount > 0) {
+    if (!opts.allowSpaces || spaceCount > 6) return null;
+    if (!explicitPrefix) {
+      const firstSpace = pathPart.indexOf(" ");
+      const firstWord = (firstSpace >= 0 ? pathPart.slice(0, firstSpace) : pathPart).toLowerCase();
+      if (NON_PATH_PREFIX_WORDS.has(firstWord)) return null;
+
+      if (isBare && opts.strictStandaloneBareSpaces) {
+        if (!hasParens) {
+          if (spaceCount > 3) return null;
+          const words = pathPart.split(" ");
+          for (let w = 0; w < words.length - 1; w += 1) {
+            if (NON_PATH_PREFIX_WORDS.has(words[w].toLowerCase())) {
+              return null;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { src: safe, kind, isBare, hasExplicitPrefix: explicitPrefix };
+}
+
+/**
+ * Validate whether an inline backtick code span represents a clean local/remote
+ * media path or filename (e.g. `` `~/Code/gato/desktop/assets/rico-icon.png` ``,
+ * `` `figures/loss.png` ``, `` `paper.pdf#page=4` ``) while rejecting shell
+ * commands, CLI flags, and prose sentences.
+ */
+export function extractCodeSpanMedia(
+  codeValue: string,
+): { src: string; kind: MediaKind; isBare: boolean; hasExplicitPrefix: boolean } | null {
+  return extractCleanMediaCandidate(codeValue, {
+    allowBare: true,
+    allowSpaces: true,
+  });
 }
 
 function isPathLeftBoundary(text: string, pos: number): boolean {
@@ -684,7 +946,7 @@ function isPathLeftBoundary(text: string, pos: number): boolean {
 
 /**
  * Scan a local/workspace file path at `start` (e.g. `src/foo.rs:42`, `./bar.ts`,
- * `/tmp/demo.mp4`, `~/report.pdf`, `file:///Users/a/chart.png`) in O(len).
+ * `/tmp/demo.mp4`, `~/report.pdf`, `paper.pdf#page=4`, `file:///Users/a/chart.png`) in O(len).
  */
 function scanFilePathToken(text: string, start: number): ScannedFilePath | null {
   if (!isPathLeftBoundary(text, start)) return null;
@@ -718,11 +980,53 @@ function scanFilePathToken(text: string, start: number): ScannedFilePath | null 
 
   let i = start;
   let slashCount = 0;
+  let dotCount = 0;
+  let hasAt = false;
   while (i < text.length && isPathBodyChar(text[i])) {
-    if (text[i] === "/") slashCount += 1;
+    const c = text[i];
+    if (c === "/") slashCount += 1;
+    else if (c === ".") dotCount += 1;
+    else if (c === "@") hasAt = true;
     i += 1;
   }
-  if (slashCount === 0) return null;
+
+  // Bare filename without `/`: only accept if it's a valid media filename (e.g. `paper.pdf`, `loss.png`)
+  if (slashCount === 0) {
+    if (dotCount === 0 || hasAt || !isAlphaStart) return null;
+    const rawBody = trimTrailingPunctuation(text.slice(start, i));
+    if (rawBody.length < 5) return null;
+    const mediaKind = detectMediaKind(rawBody);
+    if (!mediaKind) return null;
+
+    // Optional `#fragment` (e.g. `paper.pdf#page=4`)
+    let endPos = start + rawBody.length;
+    let cleanPath = rawBody;
+    if (
+      rawBody.length === i - start &&
+      i < text.length &&
+      text[i] === "#" &&
+      i + 1 < text.length &&
+      isMediaFragmentChar(text[i + 1])
+    ) {
+      let f = i + 1;
+      while (f < text.length && f - i < 128 && isMediaFragmentChar(text[f])) {
+        f += 1;
+      }
+      const frag = trimTrailingPunctuation(text.slice(i, f));
+      if (frag.length > 1) {
+        cleanPath = rawBody + frag;
+        endPos = i + frag.length;
+      }
+    }
+
+    return {
+      raw: cleanPath,
+      cleanPath,
+      end: endPos,
+      mediaKind,
+      isBare: true,
+    };
+  }
 
   // Optionally consume trailing `:line` or `:line:col` without allowing arbitrary `:` in body
   let line: number | undefined;
@@ -743,8 +1047,8 @@ function scanFilePathToken(text: string, start: number): ScannedFilePath | null 
 
   const rawBody = trimTrailingPunctuation(text.slice(start, i));
   const hasLineSuffix = line !== undefined && rawBody.length === i - start;
-  const cleanPath = rawBody;
-  const raw = hasLineSuffix ? text.slice(start, fullEnd) : rawBody;
+  let cleanPath = rawBody;
+  let raw = hasLineSuffix ? text.slice(start, fullEnd) : rawBody;
   if (!hasLineSuffix) {
     line = undefined;
     column = undefined;
@@ -776,13 +1080,35 @@ function scanFilePathToken(text: string, start: number): ScannedFilePath | null 
     if (!hasValidExt) return null;
   }
 
+  const mediaKind = detectMediaKind(cleanPath);
+  // Optionally consume trailing `#fragment` on media paths (e.g. `./docs/paper.pdf#page=4`)
+  if (
+    mediaKind &&
+    !hasLineSuffix &&
+    rawBody.length === i - start &&
+    i < text.length &&
+    text[i] === "#" &&
+    i + 1 < text.length &&
+    isMediaFragmentChar(text[i + 1])
+  ) {
+    let f = i + 1;
+    while (f < text.length && f - i < 128 && isMediaFragmentChar(text[f])) {
+      f += 1;
+    }
+    const frag = trimTrailingPunctuation(text.slice(i, f));
+    if (frag.length > 1) {
+      cleanPath = rawBody + frag;
+      raw = cleanPath;
+    }
+  }
+
   return {
     raw,
     cleanPath,
     end: start + raw.length,
     line,
     column,
-    mediaKind: detectMediaKind(cleanPath),
+    mediaKind,
   };
 }
 
@@ -963,10 +1289,11 @@ function scanPlainTextTokens(
               scanned.cleanPath,
               extractMediaFilename(scanned.cleanPath),
               scanned.mediaKind,
+              scanned.isBare ? true : undefined,
             );
           }
 
-          if (chatTokens || scanned.mediaKind) {
+          if (!scanned.isBare && (chatTokens || scanned.mediaKind)) {
             flushPlain(i);
             out.push({
               type: "filepath",
@@ -978,7 +1305,7 @@ function scanPlainTextTokens(
             plainStart = i;
             continue;
           }
-          // Skip past non-media path characters quickly when not in chatTokens mode
+          // Skip past scanned characters quickly
           i = scanned.end;
           continue;
         }
@@ -997,11 +1324,28 @@ function recordAttachment(
   src: string,
   alt: string,
   kind: MediaKind,
+  inferred?: boolean,
 ): void {
   const key = src.trim();
-  if (!key || seen.has(key)) return;
-  seen.add(key);
-  attachments.push({ src: key, alt: alt || extractMediaFilename(key), kind });
+  if (!key) return;
+  const dedupKey = stripFileScheme(key);
+  if (seen.has(dedupKey)) {
+    if (!inferred) {
+      const existing = attachments.find((a) => stripFileScheme(a.src) === dedupKey);
+      if (existing && existing.inferred) {
+        existing.inferred = false;
+        if (alt) existing.alt = alt;
+      }
+    }
+    return;
+  }
+  seen.add(dedupKey);
+  attachments.push({
+    src: key,
+    alt: alt || extractMediaFilename(key),
+    kind,
+    ...(inferred ? { inferred: true } : {}),
+  });
 }
 
 // ============================================================================
@@ -1128,6 +1472,22 @@ function parseInlineRange(
     if (codeSpan && codeSpan.end <= end) {
       flushPlainBuf();
       nodes.push({ type: "code", value: codeSpan.content });
+      if (attachments && seenAttachments) {
+        const candidate = extractCleanMediaCandidate(codeSpan.content, {
+          allowBare: true,
+          allowSpaces: true,
+        });
+        if (candidate) {
+          recordAttachment(
+            attachments,
+            seenAttachments,
+            candidate.src,
+            extractMediaFilename(candidate.src),
+            candidate.kind,
+            true,
+          );
+        }
+      }
       i = codeSpan.end;
       continue;
     }
@@ -1809,35 +2169,29 @@ function matchStandaloneMediaLine(line: string): MediaBlockNode | null {
     }
   }
 
-  // 2. Standalone local media path or `file://` URI (optionally wrapped in `<...>`)
+  // 2. Standalone local media path, bare media filename (with optional #page=N),
+  //    space/paren-containing path, or `file://` URI (optionally wrapped in `<...>`)
   let candidate = trimmed;
   if (candidate.startsWith("<") && candidate.endsWith(">") && candidate.length > 2) {
     candidate = candidate.slice(1, -1).trim();
   }
 
-  // Must be a single path token without prose spaces (unless `file://` with encoded spaces)
-  if (/\s/.test(candidate)) return null;
+  const clean = extractCleanMediaCandidate(candidate, {
+    allowBare: true,
+    allowSpaces: true,
+    strictStandaloneBareSpaces: true,
+  });
+  if (!clean) return null;
 
-  const looksLikeLocalOrFile =
-    /^file:\/\//i.test(candidate) ||
-    candidate.startsWith("/") ||
-    candidate.startsWith("./") ||
-    candidate.startsWith("../") ||
-    candidate.startsWith("~/") ||
-    /^[a-zA-Z0-9_.-]+\//.test(candidate);
-
-  if (!looksLikeLocalOrFile) return null;
-
-  const kind = detectMediaKind(candidate);
-  if (!kind) return null;
-  const safe = sanitizeMediaSrc(candidate);
-  if (!safe) return null;
+  const isInferred =
+    clean.isBare || (!clean.hasExplicitPrefix && clean.src.includes(" "));
 
   return {
     type: "media",
-    src: safe,
-    alt: extractMediaFilename(safe),
-    kind,
+    src: clean.src,
+    alt: extractMediaFilename(clean.src),
+    kind: clean.kind,
+    ...(isInferred ? { inferred: true } : {}),
   };
 }
 
@@ -1855,6 +2209,7 @@ function parseListBlock(
 ): { node: ListNode; nextIdx: number } {
   const firstMatch = matchListLine(lines[startIdx])!;
   const items: ListItemNode[] = [];
+  const itemSeenSets: Set<string>[] = [];
   let i = startIdx;
 
   while (i < lines.length) {
@@ -1883,7 +2238,13 @@ function parseListBlock(
       const { indent } = measureIndent(line);
       if (items.length > 0 && indent > baseIndent) {
         const prevItem = items[items.length - 1];
-        const contNodes = parseInlines(line.trim(), options);
+        const prevSeen = itemSeenSets[itemSeenSets.length - 1];
+        const contNodes = parseInlines(
+          line.trim(),
+          options,
+          prevItem.attachments,
+          prevSeen,
+        );
         if (prevItem.inlines.length > 0) {
           prevItem.inlines.push({ type: "break" });
         }
@@ -1901,11 +2262,15 @@ function parseListBlock(
     if (matched.indent > baseIndent) {
       if (items.length === 0 || depth >= MAX_BLOCK_DEPTH) {
         // Fallback: attach as flat item if depth cap hit
+        const attachments: MediaAttachment[] = [];
+        const seen = new Set<string>();
         items.push({
           checked: matched.checked,
-          inlines: parseInlines(matched.content.trim(), options),
+          inlines: parseInlines(matched.content.trim(), options, attachments, seen),
           children: [],
+          attachments,
         });
+        itemSeenSets.push(seen);
         i += 1;
         continue;
       }
@@ -1927,11 +2292,15 @@ function parseListBlock(
       break;
     }
 
+    const attachments: MediaAttachment[] = [];
+    const seen = new Set<string>();
     items.push({
       checked: matched.checked,
-      inlines: parseInlines(matched.content.trim(), options),
+      inlines: parseInlines(matched.content.trim(), options, attachments, seen),
       children: [],
+      attachments,
     });
+    itemSeenSets.push(seen);
     i += 1;
   }
 
@@ -2110,11 +2479,15 @@ function parseBlocks(
           ? parseBlocks(innerLines, options, depth + 1)
           : innerLines
               .filter((l) => l.trim().length > 0)
-              .map<ParagraphNode>((l) => ({
-                type: "paragraph",
-                children: parseInlines(l, options),
-                attachments: [],
-              }));
+              .map<ParagraphNode>((l) => {
+                const attachments: MediaAttachment[] = [];
+                const seen = new Set<string>();
+                return {
+                  type: "paragraph",
+                  children: parseInlines(l, options, attachments, seen),
+                  attachments,
+                };
+              });
 
       blocks.push({
         type: "blockquote",

@@ -51,6 +51,11 @@ import {
   type PtyPaneKind,
 } from "../lib/ipc";
 import {
+  detectMediaKind,
+  splitMediaFragment,
+  stripFileScheme,
+} from "../lib/mediaUrl";
+import {
   canForkSession,
   getSessionTitleColor,
   getToolIconPath,
@@ -591,6 +596,41 @@ export const MainStage: React.FC<MainStageProps> = memo(({
     onChangeTab("agent");
   }, [splitOpen, effectiveRightTab, onToggleSplit, onChangeTab]);
 
+  const handleOpenTerminalForSlash = useCallback(
+    (command: string) => {
+      if (!session) return;
+      const alreadyShowingAgentPty =
+        leftPaneTab === "agent" || (splitOpen && effectiveRightTab === "agent");
+      if (!alreadyShowingAgentPty) {
+        const wideEnoughForSplit =
+          typeof window === "undefined" || window.innerWidth >= 1040;
+        if (splitOpen) {
+          onChangeRightTab("agent");
+        } else if (wideEnoughForSplit) {
+          onToggleSplit();
+          onChangeRightTab("agent");
+        } else {
+          onChangeTab("agent");
+        }
+      }
+      onNotify(
+        `Opened Live Terminal for ${command} — use ↑↓ and Enter, then return to Chat`,
+        "info",
+        session.tool
+      );
+    },
+    [
+      session,
+      leftPaneTab,
+      splitOpen,
+      effectiveRightTab,
+      onChangeRightTab,
+      onToggleSplit,
+      onChangeTab,
+      onNotify,
+    ]
+  );
+
   const handleToggleRawTerminal = useCallback(() => {
     if (splitOpen) {
       if (leftPaneTab === "agent") {
@@ -686,16 +726,38 @@ export const MainStage: React.FC<MainStageProps> = memo(({
         return;
       }
 
-      // Strip optional file:// prefix and trailing :line(:col) suffix
-      let cleaned = trimmed.replace(/^file:\/\/(?:localhost)?/i, "");
-      cleaned = cleaned.replace(/:\d+(?::\d+)?$/, "");
+      // Strip optional file:// prefix (decoding %XX), #fragment (#L10-L20 / #page=4),
+      // and trailing :line(:col) suffix cleanly.
+      const { path: pathWithoutFrag } = splitMediaFragment(trimmed);
+      let cleaned = stripFileScheme(pathWithoutFrag);
+      cleaned = cleaned.replace(/:\d+(?::\d+)?$/, "").trim();
       if (!cleaned) return;
 
       const projectRoot = session.project_path.replace(/\/+$/, "");
+      const isHomeRelative = cleaned === "~" || cleaned.startsWith("~/");
       const isAbsolute = cleaned.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cleaned);
+      const mediaKind = detectMediaKind(cleaned);
 
       if (!session.ssh_host) {
-        if (!isAbsolute) {
+        // Local media files (including ~/... and paths outside project_path)
+        // preview natively via InlineMediaCard in FilePreviewPane without
+        // attempting UTF-8 text reads.
+        if (mediaKind !== null) {
+          const target =
+            projectRoot && cleaned.startsWith(`${projectRoot}/`)
+              ? cleaned.slice(projectRoot.length + 1)
+              : !isAbsolute && !isHomeRelative
+                ? cleaned.replace(/^\.\//, "")
+                : cleaned;
+          onSelectFile(target);
+          if (splitOpen) {
+            onChangeRightTab("files");
+          } else {
+            onChangeTab("files");
+          }
+          return;
+        }
+        if (!isAbsolute && !isHomeRelative) {
           const rel = cleaned.replace(/^\.\//, "");
           onSelectFile(rel);
           if (splitOpen) {
@@ -717,13 +779,15 @@ export const MainStage: React.FC<MainStageProps> = memo(({
         }
       }
 
-      void gatoIpc.openExternal(cleaned, "finder").catch((err) => {
-        onNotify(
-          `Could not open file: ${err instanceof Error ? err.message : String(err)}`,
-          "error",
-          session.tool
-        );
-      });
+      void gatoIpc
+        .openExternal(cleaned, mediaKind !== null ? "default" : "finder")
+        .catch((err) => {
+          onNotify(
+            `Could not open file: ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+            session.tool
+          );
+        });
     },
     [session, splitOpen, onSelectFile, onChangeRightTab, onChangeTab, onNotify]
   );
@@ -1593,6 +1657,10 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                 theme={theme}
                 isActive={true}
                 onSwitchToTerminal={handleSwitchToRawTerminal}
+                onOpenTerminalForSlash={handleOpenTerminalForSlash}
+                onForkSession={
+                  onForkSession && canForkSession(session) ? onForkSession : undefined
+                }
                 onOpenFile={handleOpenFileFromChat}
                 onRefreshSessions={onRefreshSessions}
                 onNotify={onNotify}
@@ -1776,6 +1844,10 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                       isActive={true}
                       compact={true}
                       onSwitchToTerminal={onToggleSplit}
+                      onOpenTerminalForSlash={handleOpenTerminalForSlash}
+                      onForkSession={
+                        onForkSession && canForkSession(session) ? onForkSession : undefined
+                      }
                       onOpenFile={handleOpenFileFromChat}
                       onRefreshSessions={onRefreshSessions}
                       onNotify={onNotify}

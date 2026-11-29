@@ -22,12 +22,18 @@ import {
   type ThemePalette,
   type ThemeSummary,
 } from "../lib/ipc";
+import { configureMediaServer } from "../lib/mediaUrl";
 import { applyThemeToDocument, DEFAULT_THEME } from "../lib/theme";
 import type { NotifyFn, ToastMessage, ToastTone } from "../lib/uiTypes";
 import {
+  flushWorkspaceState,
   loadWorkspaceState,
+  markSessionLeft,
+  markSessionTransition,
   persistSelectedProfile,
-  persistSelectedSessionId,
+  pruneStaleSessionViews,
+  reconcileWorkspaceStateWithDisk,
+  registerWorkspaceDiskSaver,
   removeSessionViewState,
   resolveHydratedSelectedSessionId,
 } from "../lib/workspaceState";
@@ -457,12 +463,17 @@ export function useGatoStore(): GatoStore {
   const [selectedProfile, setSelectedProfileState] = useState<string>(
     () => initialWorkspaceRef.current!.selectedProfile
   );
+  const selectedProfileRef = useRef<string>(selectedProfile);
+  selectedProfileRef.current = selectedProfile;
   const [selectedSessionId, setSelectedSessionIdState] = useState<string | null>(
     () => initialWorkspaceRef.current!.selectedSessionId
   );
+  const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
+  selectedSessionIdRef.current = selectedSessionId;
   const persistedSessionIdRef = useRef<string | null>(
     initialWorkspaceRef.current.selectedSessionId
   );
+  const hasStampedInitialVisitRef = useRef(false);
 
   const [runningSinceById, setRunningSinceById] = useState<
     Record<string, number>
@@ -494,6 +505,42 @@ export function useGatoStore(): GatoStore {
     applyThemeToDocument(theme);
   }, [theme]);
 
+  // Register Tauri disk mirror saver for debounced resume-state persistence
+  useEffect(() => {
+    if (!tauri) return;
+    registerWorkspaceDiskSaver((json) => {
+      try {
+        return Promise.resolve(gatoIpc.saveDesktopResumeState(json)).catch(() => {});
+      } catch {
+        return Promise.resolve();
+      }
+    });
+    return () => {
+      flushWorkspaceState({ includeDisk: true });
+      registerWorkspaceDiskSaver(null);
+    };
+  }, [tauri]);
+
+  // Stamp `lastLeftAt` & flush workspace state when hiding or leaving the window
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        markSessionLeft(selectedSessionIdRef.current);
+      }
+    };
+    const onPageExit = () => {
+      markSessionLeft(selectedSessionIdRef.current);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("beforeunload", onPageExit);
+    window.addEventListener("pagehide", onPageExit);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("beforeunload", onPageExit);
+      window.removeEventListener("pagehide", onPageExit);
+    };
+  }, []);
+
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
@@ -510,15 +557,21 @@ export function useGatoStore(): GatoStore {
   );
 
   const setSelectedProfile = useCallback((profile: string) => {
+    selectedProfileRef.current = profile;
     setSelectedProfileState(profile);
     persistSelectedProfile(profile);
   }, []);
 
   const selectSession = useCallback((id: string | null) => {
+    const prevId = selectedSessionIdRef.current;
+    selectedSessionIdRef.current = id;
     setSelectedSessionIdState(id);
     if (id) {
       persistedSessionIdRef.current = id;
-      persistSelectedSessionId(id);
+      if (prevId !== id || !hasStampedInitialVisitRef.current) {
+        hasStampedInitialVisitRef.current = true;
+        markSessionTransition(prevId, id);
+      }
     }
   }, []);
 
@@ -645,18 +698,27 @@ export function useGatoStore(): GatoStore {
       // Never overwrites a persisted `selectedSessionId` while sessions are empty;
       // restores exact saved session once disk/daemon sessions arrive; only falls
       // back to the first live session when the saved session genuinely vanished.
-      setSelectedSessionIdState((current) => {
-        const { nextId, shouldPersist } = resolveHydratedSelectedSessionId({
-          currentId: current,
-          persistedId: persistedSessionIdRef.current,
-          sessions: reconciled,
-        });
-        if (shouldPersist && nextId) {
-          persistedSessionIdRef.current = nextId;
-          persistSelectedSessionId(nextId);
-        }
-        return nextId;
+      const { nextId, shouldPersist } = resolveHydratedSelectedSessionId({
+        currentId: selectedSessionIdRef.current,
+        persistedId: persistedSessionIdRef.current,
+        sessions: reconciled,
       });
+      if (shouldPersist && nextId) {
+        persistedSessionIdRef.current = nextId;
+        hasStampedInitialVisitRef.current = true;
+        markSessionTransition(null, nextId);
+      } else if (
+        nextId &&
+        reconciled.length > 0 &&
+        !hasStampedInitialVisitRef.current
+      ) {
+        hasStampedInitialVisitRef.current = true;
+        markSessionTransition(null, nextId);
+      }
+      if (nextId !== selectedSessionIdRef.current) {
+        selectedSessionIdRef.current = nextId;
+        setSelectedSessionIdState(nextId);
+      }
     },
     [tauri]
   );
@@ -666,7 +728,14 @@ export function useGatoStore(): GatoStore {
     fetchInFlightRef.current = true;
     try {
       const env = await gatoIpc.listSessions("all");
-      ingestSessions(env.sessions ?? [], env.workspace_ordering ?? []);
+      const liveSessions = env.sessions ?? [];
+      ingestSessions(liveSessions, env.workspace_ordering ?? []);
+      if (liveSessions.length > 0) {
+        pruneStaleSessionViews(
+          new Set(liveSessions.map((s) => s.id)),
+          selectedSessionIdRef.current
+        );
+      }
       setDaemonRunning(true);
       setDaemonError(null);
     } catch (err) {
@@ -729,6 +798,32 @@ export function useGatoStore(): GatoStore {
       try {
         const boot = await gatoIpc.bootstrap();
         if (cancelled) return;
+        // Reconcile persisted disk mirror (`<app_dir>/desktop-state/resume-state.json`)
+        // before publishing bootstrapInfo or ingesting sessions so App & sidebar
+        // immediately observe merged resume state.
+        if (boot.initial_resume_state) {
+          const reconciledWorkspace = reconcileWorkspaceStateWithDisk(
+            boot.initial_resume_state
+          );
+          if (
+            persistedSessionIdRef.current === null &&
+            reconciledWorkspace.selectedSessionId
+          ) {
+            persistedSessionIdRef.current = reconciledWorkspace.selectedSessionId;
+            if (selectedSessionIdRef.current === null) {
+              selectedSessionIdRef.current = reconciledWorkspace.selectedSessionId;
+              setSelectedSessionIdState(reconciledWorkspace.selectedSessionId);
+            }
+          }
+          if (
+            selectedProfileRef.current === "all" &&
+            reconciledWorkspace.selectedProfile !== "all"
+          ) {
+            selectedProfileRef.current = reconciledWorkspace.selectedProfile;
+            setSelectedProfileState(reconciledWorkspace.selectedProfile);
+          }
+        }
+        configureMediaServer(boot.media_server_url, boot.media_server_token);
         setBootstrapInfo(boot);
         setPlatform(boot.platform || "macos");
         setDaemonRunning(boot.daemon_running);
@@ -763,11 +858,18 @@ export function useGatoStore(): GatoStore {
         if (cancelled) return;
 
         if (sessionsRes.status === "fulfilled") {
+          const liveSessions = sessionsRes.value.sessions ?? [];
           ingestSessions(
-            sessionsRes.value.sessions ?? [],
+            liveSessions,
             sessionsRes.value.workspace_ordering ?? [],
             { silent: true }
           );
+          if (liveSessions.length > 0) {
+            pruneStaleSessionViews(
+              new Set(liveSessions.map((s) => s.id)),
+              selectedSessionIdRef.current
+            );
+          }
           setDaemonRunning(true);
           setDaemonError(null);
         } else if (sessionsRes.status === "rejected") {
@@ -867,11 +969,9 @@ export function useGatoStore(): GatoStore {
     [selectedSessionId, sessions]
   );
 
-  // Refs for keeping action callbacks referentially stable
+  // Ref for keeping action callbacks referentially stable
   const selectedSessionRef = useRef<GatoSession | null>(selectedSession);
   selectedSessionRef.current = selectedSession;
-  const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
-  selectedSessionIdRef.current = selectedSessionId;
 
   // Lazy cached Git quick status by scalar params (with shallow equality dedupe)
   const fetchGitStatusByParams = useCallback(
@@ -1334,6 +1434,9 @@ export function useGatoStore(): GatoStore {
         removeSessionViewState(id);
         if (persistedSessionIdRef.current === id) {
           persistedSessionIdRef.current = null;
+        }
+        if (selectedSessionIdRef.current === id) {
+          selectedSessionIdRef.current = null;
         }
         setSelectedSessionIdState((cur) => (cur === id ? null : cur));
         notify("Deleted session", "info", tool);

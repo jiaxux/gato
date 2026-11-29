@@ -288,6 +288,8 @@ export interface AgentChatDrawerProps {
   sessions: GatoSession[];
   activeSessionId: string | null;
   chatVersion: number;
+  wideDrawer?: boolean;
+  onWideDrawerChange?: (wide: boolean) => void;
   onClose: () => void;
   onSelectSession: (id: string) => void;
   onNotify: NotifyFn;

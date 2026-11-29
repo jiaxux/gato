@@ -639,6 +639,16 @@ pub struct AppBootstrapInfo {
     /// Local profile metadata bundled directly in `bootstrap()`.
     #[serde(default)]
     pub initial_profiles: Vec<ProfileInfo>,
+    /// Authenticated loopback HTTP/1.1 Range media server origin (`http://127.0.0.1:<port>`).
+    #[serde(default)]
+    pub media_server_url: Option<String>,
+    /// Per-launch 256-bit random auth token required by the loopback media server.
+    #[serde(default)]
+    pub media_server_token: Option<String>,
+    /// Persisted `<app_dir>/desktop-state/resume-state.json` raw JSON (`<= 1 MiB`),
+    /// bundled directly in `bootstrap()` for cross-restart workspace resume continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_resume_state: Option<String>,
 }
 
 // ============================================================================
@@ -719,6 +729,23 @@ pub struct LocalMediaInfo {
     pub size_bytes: u64,
     pub resolved_path: Option<String>,
     pub filename: String,
+    #[serde(default)]
+    pub modified_ms: Option<u64>,
+}
+
+/// Discovered workspace or artifact media entry returned by `list_session_media`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMediaEntry {
+    pub path: String,
+    pub relative_path: String,
+    pub filename: String,
+    pub kind: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+    /// `"workspace"` | `"artifact"`
+    pub source: String,
 }
 
 /// Normalized tool call card attached to a [`ChatTimelineItem`].
@@ -754,7 +781,7 @@ pub struct ChatTimelineItem {
 #[serde(rename_all = "camelCase")]
 pub struct SessionChatTimeline {
     pub session_id: String,
-    /// `"acp"` | `"jsonl"` | `"terminal_mirror"` | `"empty"`
+    /// `"acp"` | `"jsonl"` | `"terminal_mirror"` | `"cached_history"` | `"saved_snapshot"` | `"empty"`
     pub source: String,
     /// `"structured"` | `"terminal"`
     pub view_mode: String,
@@ -766,6 +793,9 @@ pub struct SessionChatTimeline {
     pub agent_running: bool,
     pub artifact_dir: Option<String>,
     pub transcript_path: Option<String>,
+    /// Unix epoch timestamp (ms) when a `"cached_history"` or `"saved_snapshot"` timeline was persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_at_ms: Option<u64>,
 }
 
 /// Base64 image attachment uploaded via `send_acp_prompt`.
@@ -868,12 +898,31 @@ mod tests {
             size_bytes: 1234,
             resolved_path: Some("/tmp/report.pdf".into()),
             filename: "report.pdf".into(),
+            modified_ms: Some(1_700_000_000_000),
         };
         let v = serde_json::to_value(&info).expect("serialize LocalMediaInfo");
         assert_eq!(v["exists"], true);
         assert_eq!(v["sizeBytes"], 1234);
         assert_eq!(v["resolvedPath"], "/tmp/report.pdf");
+        assert_eq!(v["modifiedMs"], 1_700_000_000_000u64);
         assert!(v.get("size_bytes").is_none());
+        assert!(v.get("modified_ms").is_none());
+
+        let entry = WorkspaceMediaEntry {
+            path: "/repo/figures/loss.png".into(),
+            relative_path: "figures/loss.png".into(),
+            filename: "loss.png".into(),
+            kind: "image".into(),
+            mime: "image/png".into(),
+            size_bytes: 4096,
+            modified_ms: 1_700_000_123_000,
+            source: "workspace".into(),
+        };
+        let ev = serde_json::to_value(&entry).expect("serialize WorkspaceMediaEntry");
+        assert_eq!(ev["relativePath"], "figures/loss.png");
+        assert_eq!(ev["sizeBytes"], 4096);
+        assert_eq!(ev["modifiedMs"], 1_700_000_123_000u64);
+        assert_eq!(ev["source"], "workspace");
 
         let tl = SessionChatTimeline {
             session_id: "s1".into(),
@@ -903,6 +952,7 @@ mod tests {
             agent_running: true,
             artifact_dir: Some("/brain/1".into()),
             transcript_path: Some("/brain/1/transcript.jsonl".into()),
+            saved_at_ms: Some(1_700_000_555_000),
         };
         let tv = serde_json::to_value(&tl).expect("serialize SessionChatTimeline");
         assert_eq!(tv["sessionId"], "s1");
@@ -911,7 +961,15 @@ mod tests {
         assert_eq!(tv["agentRunning"], true);
         assert_eq!(tv["artifactDir"], "/brain/1");
         assert_eq!(tv["transcriptPath"], "/brain/1/transcript.jsonl");
+        assert_eq!(tv["savedAtMs"], 1_700_000_555_000u64);
+        assert!(tv.get("saved_at_ms").is_none());
         assert_eq!(tv["items"][0]["toolCalls"][0]["inputSummary"], "a.rs");
         assert_eq!(tv["items"][0]["toolCalls"][0]["filePath"], "a.rs");
+
+        // `saved_at_ms: None` must be omitted from wire JSON.
+        let mut tl_live = tl;
+        tl_live.saved_at_ms = None;
+        let tv_live = serde_json::to_value(&tl_live).expect("serialize live SessionChatTimeline");
+        assert!(tv_live.get("savedAtMs").is_none());
     }
 }

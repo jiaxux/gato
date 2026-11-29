@@ -1,21 +1,28 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   RichMessageContent,
   MAX_INLINE_MEDIA_CARDS,
   stripLocalFileHref,
 } from "../RichMessageContent";
 import {
+  MediaLightboxModal,
+  type MediaGalleryItem,
+} from "../InlineMediaCard";
+import {
   parseMarkdown,
   tableToCsv,
   tableToMarkdown,
+  type ListNode,
+  type ParagraphNode,
   type TableNode,
 } from "../../lib/markdownParser";
 import {
   buildGatoMediaUrl,
   clearMediaResolveCache,
+  configureMediaServer,
   detectMediaKind,
   formatFileSize,
   resolveLocalMediaSafe,
@@ -100,6 +107,7 @@ describe("RichMessageContent", () => {
   afterEach(() => {
     cleanup();
     clearMediaResolveCache();
+    configureMediaServer(null, null);
     vi.restoreAllMocks();
   });
 
@@ -350,15 +358,15 @@ describe("RichMessageContent", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("media-lightbox")).toBeNull();
 
-    // PDF card renders iframe with height toggle (380px <-> 640px) & fullscreen lightbox
+    // PDF card renders iframe with height toggle (420px <-> 720px) & fullscreen lightbox
     const pdfCard = container.querySelector('[data-media-card="pdf"]')!;
     const iframe = pdfCard.querySelector("iframe") as HTMLIFrameElement;
     expect(iframe).toBeTruthy();
     expect(iframe.getAttribute("src")).toContain("gato-media://localhost/file?path=.%2Freport.pdf");
-    expect(iframe.style.height).toBe("380px");
+    expect(iframe.style.height).toBe("420px");
 
     fireEvent.click(screen.getByRole("button", { name: "Expand PDF height" }));
-    expect(iframe.style.height).toBe("640px");
+    expect(iframe.style.height).toBe("720px");
 
     fireEvent.click(screen.getByRole("button", { name: "Fullscreen PDF" }));
     const pdfLightbox = screen.getByTestId("media-lightbox");
@@ -635,5 +643,508 @@ describe("RichMessageContent", () => {
       expect(blocks.length).toBeGreaterThan(0);
       expect(elapsedMs).toBeLessThan(150);
     }
+  });
+
+  it("extracts backtick media paths as inferred attachments while keeping code literal and hiding missing inferred files", async () => {
+    const resolveMedia = vi.fn(
+      async (path: string): Promise<LocalMediaInfo> => {
+        if (path.includes("hypothetical")) {
+          return {
+            exists: false,
+            kind: "image",
+            mime: null,
+            sizeBytes: 0,
+            resolvedPath: null,
+            filename: "hypothetical.png",
+          };
+        }
+        return {
+          exists: true,
+          kind: detectMediaKind(path),
+          mime: "image/png",
+          sizeBytes: 8192,
+          resolvedPath: path,
+          filename: path.split("/").pop() ?? "file",
+        };
+      },
+    );
+
+    const md = [
+      "Saved plot to `figures/loss.png` (ignoring `hypothetical.png`).",
+      "",
+      "Shell commands stay inert: `figures/cmd.png && echo ok`, `python plot.py --out out.png`, `cat paper.pdf | head`.",
+    ].join("\n");
+
+    const ast = parseMarkdown(md);
+    const para0 = ast[0] as ParagraphNode;
+    expect(para0.attachments).toEqual([
+      { src: "figures/loss.png", alt: "loss.png", kind: "image", inferred: true },
+      { src: "hypothetical.png", alt: "hypothetical.png", kind: "image", inferred: true },
+    ]);
+    const para1 = ast[1] as ParagraphNode;
+    expect(para1.attachments).toHaveLength(0);
+
+    const { container } = render(
+      <RichMessageContent content={md} resolveMedia={resolveMedia} />,
+    );
+
+    // Code spans remain literal <code> nodes
+    const codes = Array.from(container.querySelectorAll('code[data-chat-token="code"]'));
+    expect(codes.map((c) => c.textContent)).toContain("figures/loss.png");
+    expect(codes.map((c) => c.textContent)).toContain("hypothetical.png");
+
+    // Existing backtick media renders card, while missing inferred filename renders ZERO broken pills
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-media-card="image"]')).toHaveLength(1);
+    });
+    expect(container.querySelectorAll('[data-media-downgraded="true"]')).toHaveLength(0);
+  });
+
+  it("extracts and renders media trays in list items, blockquotes/callouts, bare filenames with #page=N, and space/paren paths, upgrading reactively on media server config", async () => {
+    const resolveMedia = vi.fn(
+      async (path: string): Promise<LocalMediaInfo> => ({
+        exists: true,
+        kind: detectMediaKind(path),
+        mime: null,
+        sizeBytes: 12_345,
+        resolvedPath: path,
+        filename: path.split("/").pop() ?? "file",
+        modifiedMs: 1700000000456,
+      }),
+    );
+
+    const md = [
+      "- [Loss](figures/loss.png)",
+      "- `demo.mp4`",
+      "- `plot (1).png`",
+      "",
+      "> [!TIP]",
+      "> Open paper.pdf#page=4 and `/Users/me/Screen Recording 2026.mov`",
+    ].join("\n");
+
+    const ast = parseMarkdown(md);
+    const listNode = ast[0] as ListNode;
+    expect(listNode.type).toBe("list");
+    expect(listNode.items[0].attachments).toHaveLength(1);
+    expect(listNode.items[0].attachments[0].src).toBe("figures/loss.png");
+    expect(listNode.items[1].attachments[0]).toMatchObject({
+      src: "demo.mp4",
+      kind: "video",
+      inferred: true,
+    });
+    expect(listNode.items[2].attachments[0]).toMatchObject({
+      src: "plot (1).png",
+      kind: "image",
+      inferred: true,
+    });
+
+    const { container } = render(
+      <RichMessageContent
+        content={md}
+        sessionRoot="/workspace"
+        resolveMedia={resolveMedia}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-media-card="image"]')).toHaveLength(2);
+      expect(container.querySelectorAll('[data-media-card="video"]')).toHaveLength(2);
+      expect(container.querySelectorAll('[data-media-card="pdf"]')).toHaveLength(1);
+    });
+
+    // PDF preserves #page=4 and cacheBust &v=<modifiedMs>
+    const pdfIframe = container.querySelector('[data-media-card="pdf"] iframe') as HTMLIFrameElement;
+    expect(pdfIframe.getAttribute("src")).toContain("v=1700000000456");
+    expect(pdfIframe.getAttribute("src")).toMatch(/#page=4$/);
+    expect(screen.getByText("p. 4")).toBeTruthy();
+
+    // Space-containing path rendered cleanly inside callout
+    const callout = container.querySelector('[data-callout="tip"]')!;
+    expect(callout.querySelector('[data-media-card="pdf"]')).toBeTruthy();
+    expect(callout.querySelector('[data-media-card="video"]')).toBeTruthy();
+
+    // Reactive upgrade when loopback media server is configured after mount
+    act(() => {
+      configureMediaServer("http://127.0.0.1:45678", "secret-token");
+    });
+    await waitFor(() => {
+      expect(pdfIframe.getAttribute("src")).toBe(
+        "http://127.0.0.1:45678/media?token=secret-token&path=paper.pdf&root=%2Fworkspace&v=1700000000456#page=4",
+      );
+    });
+  });
+
+  it("groups consecutive standalone images into a 2-up gallery grid and renders clickable table cell media chips", async () => {
+    const onInspectGallery = vi.fn();
+    const resolveMedia = vi.fn(
+      async (path: string): Promise<LocalMediaInfo> => ({
+        exists: true,
+        kind: detectMediaKind(path),
+        mime: null,
+        sizeBytes: 1024,
+        resolvedPath: path,
+        filename: path.split("/").pop() ?? "file",
+      }),
+    );
+
+    const md = [
+      "![Left](/tmp/left.png)",
+      "",
+      "![Right](/tmp/right.png)",
+      "",
+      "| Metric | Plot |",
+      "| --- | --- |",
+      "| Loss | [curve.png](figures/curve.png) |",
+    ].join("\n");
+
+    const { container } = render(
+      <RichMessageContent
+        content={md}
+        resolveMedia={resolveMedia}
+        onInspectGallery={onInspectGallery}
+      />,
+    );
+
+    await waitFor(() => {
+      const grid = container.querySelector('[data-media-gallery-grid="true"]');
+      expect(grid).toBeTruthy();
+      expect(grid?.querySelectorAll('[data-media-card="image"]')).toHaveLength(2);
+    });
+
+    const chip = container.querySelector(
+      'button[data-table-media-chip="true"]',
+    ) as HTMLButtonElement;
+    expect(chip).toBeTruthy();
+    expect(chip.getAttribute("data-media-kind")).toBe("image");
+    fireEvent.click(chip);
+    expect(onInspectGallery).toHaveBeenCalledWith("figures/curve.png");
+  });
+
+  it("renders Remote SSH media pill without local probing and copies path and scp command", async () => {
+    const writeText = mockClipboard();
+    const resolveMedia = vi.fn();
+
+    const { container } = render(
+      <RichMessageContent
+        content="![Plot](/home/dev/my plots/loss.png)"
+        sshHost="gpu-box"
+        resolveMedia={resolveMedia}
+      />,
+    );
+
+    const sshPill = container.querySelector('[data-media-ssh="true"]');
+    expect(sshPill).toBeTruthy();
+    expect(sshPill?.textContent).toContain("SSH · gpu-box");
+    expect(sshPill?.textContent).toContain("loss.png");
+    expect(resolveMedia).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy remote path" }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith("/home/dev/my plots/loss.png"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy scp command" }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        "scp gpu-box:'/home/dev/my plots/loss.png' .",
+      ),
+    );
+  });
+
+  it("supports Image background toggle (Dark / Light / Checkerboard), Video speed/loop/metadata controls, and Gallery Lightbox carousel + zoom", async () => {
+    const resolveMedia = vi.fn(
+      async (path: string): Promise<LocalMediaInfo> => ({
+        exists: true,
+        kind: detectMediaKind(path),
+        mime: null,
+        sizeBytes: 10_240,
+        resolvedPath: path,
+        filename: path.split("/").pop() ?? "file",
+      }),
+    );
+
+    const md = "![Plot](/tmp/transparent.png)\n\n/tmp/walkthrough.mp4";
+    const { container } = render(
+      <RichMessageContent content={md} resolveMedia={resolveMedia} />,
+    );
+
+    // 1. Image background toggle: Dark -> Light -> Checkerboard
+    const imageCard = await waitFor(() => {
+      const el = container.querySelector('[data-media-card="image"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    const stage = imageCard.querySelector("[data-image-bg]")!;
+    expect(stage.getAttribute("data-image-bg")).toBe("dark");
+
+    fireEvent.click(screen.getByRole("button", { name: "Light background" }));
+    expect(stage.getAttribute("data-image-bg")).toBe("light");
+
+    fireEvent.click(screen.getByRole("button", { name: "Checkerboard background" }));
+    expect(stage.getAttribute("data-image-bg")).toBe("checkerboard");
+    expect(stage.className).toContain("gato-checkerboard-bg");
+
+    // 2. Video speed cycle, loop toggle, and resolution + duration metadata
+    const videoCard = container.querySelector('[data-media-card="video"]')!;
+    const video = videoCard.querySelector("video") as HTMLVideoElement;
+    expect(video).toBeTruthy();
+
+    Object.defineProperty(video, "videoWidth", { configurable: true, value: 1920 });
+    Object.defineProperty(video, "videoHeight", { configurable: true, value: 1080 });
+    Object.defineProperty(video, "duration", { configurable: true, value: 24 });
+    fireEvent.loadedMetadata(video);
+    expect(videoCard.querySelector('[data-video-meta="true"]')?.textContent).toBe(
+      "1920×1080 · 0:24",
+    );
+
+    const speedBtn = screen.getByRole("button", { name: "Playback speed" });
+    expect(speedBtn.textContent).toBe("1x");
+    fireEvent.click(speedBtn);
+    expect(speedBtn.textContent).toBe("1.25x");
+    expect(video.playbackRate).toBe(1.25);
+
+    const loopBtn = screen.getByRole("button", { name: "Toggle video loop" });
+    expect(loopBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(loopBtn);
+    expect(loopBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(video.loop).toBe(true);
+
+    // 3. Multi-item Gallery Lightbox: ← / → carousel, filmstrip, and zoom controls
+    const galleryItems: MediaGalleryItem[] = [
+      { src: "/tmp/one.png", kind: "image", title: "one.png" },
+      { src: "/tmp/two.pdf#page=2", kind: "pdf", title: "two.pdf" },
+      { src: "/tmp/three.mp4", kind: "video", title: "three.mp4" },
+    ];
+    const onClose = vi.fn();
+    render(
+      <MediaLightboxModal
+        open
+        kind="image"
+        mediaUrl=""
+        filename="one.png"
+        displayPath="/tmp/one.png"
+        items={galleryItems}
+        initialIndex={0}
+        onClose={onClose}
+        onOpenExternal={vi.fn()}
+      />,
+    );
+
+    const lightbox = screen.getByTestId("media-lightbox");
+    expect(lightbox.querySelector('[data-lightbox-counter="true"]')?.textContent).toBe(
+      "1 / 3",
+    );
+    expect(lightbox.querySelectorAll('[data-lightbox-filmstrip="true"] button')).toHaveLength(3);
+
+    // Zoom in / Zoom out / Fit
+    const zoomReadout = () =>
+      lightbox.querySelector("[data-lightbox-zoom]")?.textContent;
+    expect(zoomReadout()).toBe("Fit");
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(zoomReadout()).toBe("125%");
+    fireEvent.click(screen.getByRole("button", { name: "Zoom out" }));
+    expect(zoomReadout()).toBe("100%");
+    fireEvent.click(screen.getByRole("button", { name: "Fit image to view" }));
+    expect(zoomReadout()).toBe("Fit");
+
+    // Keyboard & button carousel navigation
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(lightbox.querySelector('[data-lightbox-counter="true"]')?.textContent).toBe(
+      "2 / 3",
+    );
+    expect(lightbox.querySelector("iframe")?.getAttribute("src")).toMatch(/#page=2$/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Next media" }));
+    expect(lightbox.querySelector('[data-lightbox-counter="true"]')?.textContent).toBe(
+      "3 / 3",
+    );
+    expect(lightbox.querySelector("video")).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    expect(lightbox.querySelector('[data-lightbox-counter="true"]')?.textContent).toBe(
+      "2 / 3",
+    );
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports 3-state smart table sorting (numeric/duration/bytes + string), >8-row quick filter, and Fullscreen Table modal", () => {
+    const md = [
+      "| Model | Latency | Memory | Score |",
+      "| :--- | ---: | ---: | ---: |",
+      "| Zeta | 1.2s | 2 MB | 88.5% |",
+      "| Alpha | 500ms | 512 KB | 95.2% |",
+      "| Beta | 80ms | 1.5 GB | 91.0% |",
+      "| Gamma | 250ms | 4 KB | 76.4% |",
+      "| Delta | 2.1s | 128 MB | 99.1% |",
+      "| Epsilon | 12ms | 64 KB | 84.0% |",
+      "| Eta | 900ms | 8 MB | 70.0% |",
+      "| Theta | 45ms | 32 MB | 92.3% |",
+      "| Iota | 3.4s | 256 KB | 81.2% |",
+    ].join("\n");
+
+    const { container } = render(<RichMessageContent content={md} />);
+    const tableCard = container.querySelector('[data-rich-table="true"]')!;
+    expect(tableCard.innerHTML).not.toContain("backdrop-blur");
+
+    const firstColValues = () =>
+      Array.from(tableCard.querySelectorAll("tbody tr")).map(
+        (tr) => tr.querySelector("td")?.textContent ?? "",
+      );
+
+    // Original order
+    expect(firstColValues().slice(0, 3)).toEqual(["Zeta", "Alpha", "Beta"]);
+
+    // 3-state string sort on "Model"
+    const modelHeader = screen.getByRole("button", { name: "Model" });
+    fireEvent.click(modelHeader); // asc
+    expect(modelHeader.closest("th")?.getAttribute("aria-sort")).toBe("ascending");
+    expect(firstColValues().slice(0, 3)).toEqual(["Alpha", "Beta", "Delta"]);
+
+    fireEvent.click(modelHeader); // desc
+    expect(modelHeader.closest("th")?.getAttribute("aria-sort")).toBe("descending");
+    expect(firstColValues().slice(0, 2)).toEqual(["Zeta", "Theta"]);
+
+    fireEvent.click(modelHeader); // none (original order restored)
+    expect(modelHeader.closest("th")?.getAttribute("aria-sort")).toBe("none");
+    expect(firstColValues().slice(0, 3)).toEqual(["Zeta", "Alpha", "Beta"]);
+
+    // Smart duration sort on "Latency": 12ms < 45ms < 80ms < 250ms < 500ms < 900ms < 1.2s < 2.1s < 3.4s
+    const latencyHeader = screen.getByRole("button", { name: "Latency" });
+    fireEvent.click(latencyHeader); // asc
+    expect(firstColValues().slice(0, 3)).toEqual(["Epsilon", "Theta", "Beta"]);
+    expect(firstColValues().slice(-2)).toEqual(["Delta", "Iota"]);
+
+    // Smart byte-size sort on "Memory": 4 KB < 64 KB < 256 KB < 512 KB < 2 MB < 8 MB < 32 MB < 128 MB < 1.5 GB
+    const memoryHeader = screen.getByRole("button", { name: "Memory" });
+    fireEvent.click(memoryHeader); // asc
+    expect(firstColValues()[0]).toBe("Gamma"); // 4 KB
+    expect(firstColValues()[firstColValues().length - 1]).toBe("Beta"); // 1.5 GB
+
+    // Inline quick filter shown automatically for >8 rows (9 rows here)
+    const filterInput = screen.getByLabelText("Filter table rows") as HTMLInputElement;
+    fireEvent.change(filterInput, { target: { value: "ta" } });
+    // Matches Zeta, Beta, Delta, Eta, Theta, Iota (6 rows)
+    expect(tableCard.querySelectorAll("tbody tr")).toHaveLength(6);
+    expect(screen.getByText("6 / 9 rows × 4 cols")).toBeTruthy();
+
+    // Fullscreen Table modal portals to document.body & closes on Esc
+    fireEvent.click(screen.getByRole("button", { name: "Fullscreen table" }));
+    const modal = screen.getByTestId("table-fullscreen-modal");
+    expect(modal).toBeTruthy();
+    expect(modal.querySelectorAll("tbody tr")).toHaveLength(6);
+    // Inline table card still has zero backdrop-blur
+    expect(tableCard.innerHTML).not.toContain("backdrop-blur");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("table-fullscreen-modal")).toBeNull();
+  });
+
+  it("renders inline image preview and opens lightbox on clicking either the backtick ~/ path chip or image card without duplicating bare/link refs", async () => {
+    const onOpenFile = vi.fn();
+    const resolveMedia = vi.fn(
+      async (path: string): Promise<LocalMediaInfo> => ({
+        exists: true,
+        kind: detectMediaKind(path),
+        mime: "image/png",
+        sizeBytes: 856_530,
+        resolvedPath: path.startsWith("~/")
+          ? `/Users/jixing/${path.slice(2)}`
+          : path,
+        filename: path.split("/").pop() ?? "rico-icon.png",
+        modifiedMs: 1700000123456,
+      }),
+    );
+
+    const md = [
+      "Here's Rico's 2D app icon — try clicking the path below to test the preview:",
+      "",
+      "- `~/Code/gato/desktop/assets/rico-icon.png`",
+    ].join("\n");
+
+    const { container, rerender } = render(
+      <RichMessageContent
+        content={md}
+        sessionRoot="/Users/jixing/Code/other-project"
+        resolveMedia={resolveMedia}
+        onOpenFile={onOpenFile}
+      />,
+    );
+
+    // 1. Inline image card renders immediately from bullet + backtick + ~/ path
+    const img = await waitFor(() => {
+      const el = container.querySelector('[data-media-card="image"] img');
+      expect(el).toBeTruthy();
+      return el as HTMLImageElement;
+    });
+    expect(img.getAttribute("src")).toContain("rico-icon.png");
+
+    // 2. Clicking the backtick inline code path chip opens the in-app lightbox directly
+    const pathChip = container.querySelector(
+      'button[data-media-path-link="true"]',
+    ) as HTMLButtonElement;
+    expect(pathChip).toBeTruthy();
+    expect(pathChip.querySelector('code[data-chat-token="code"]')?.textContent).toBe(
+      "~/Code/gato/desktop/assets/rico-icon.png",
+    );
+
+    fireEvent.click(pathChip);
+    const chipLightbox = screen.getByTestId("media-lightbox");
+    expect(chipLightbox).toBeTruthy();
+    await waitFor(() => {
+      const lbImg = chipLightbox.querySelector("img") as HTMLImageElement | null;
+      expect(lbImg).toBeTruthy();
+      expect(lbImg?.getAttribute("src")).toContain("rico-icon.png");
+    });
+    expect(onOpenFile).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("media-lightbox")).toBeNull();
+
+    // 3. Clicking the inline image preview card also opens the lightbox cleanly
+    fireEvent.click(img);
+    const cardLightbox = screen.getByTestId("media-lightbox");
+    expect(cardLightbox).toBeTruthy();
+    expect(cardLightbox.querySelector("img")?.getAttribute("src")).toContain(
+      "rico-icon.png",
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("media-lightbox")).toBeNull();
+
+    // 4. Bare ~/ path + backtick ~/ path + markdown link deduplicate to 1 card and all open lightbox
+    const combinedMd = [
+      "- `~/Code/gato/desktop/assets/rico-icon.png`",
+      "",
+      "Also see ~/Code/gato/desktop/assets/rico-icon.png and [Rico Icon](~/Code/gato/desktop/assets/rico-icon.png).",
+    ].join("\n");
+
+    rerender(
+      <RichMessageContent
+        content={combinedMd}
+        sessionRoot="/Users/jixing/Code/other-project"
+        resolveMedia={resolveMedia}
+        onOpenFile={onOpenFile}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelectorAll('[data-media-card="image"]')).toHaveLength(1);
+    });
+    const triggers = Array.from(
+      container.querySelectorAll('button[data-media-path-link="true"]'),
+    ) as HTMLButtonElement[];
+    expect(triggers).toHaveLength(3);
+
+    // Click bare path trigger -> opens lightbox (does not call onOpenFile)
+    fireEvent.click(triggers[1]!);
+    expect(screen.getByTestId("media-lightbox")).toBeTruthy();
+    expect(onOpenFile).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Click markdown media link trigger -> opens lightbox
+    fireEvent.click(triggers[2]!);
+    expect(screen.getByTestId("media-lightbox")).toBeTruthy();
+    expect(onOpenFile).not.toHaveBeenCalled();
   });
 });

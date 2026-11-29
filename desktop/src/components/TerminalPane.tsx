@@ -37,6 +37,7 @@ import { classifyVimNavShortcut } from "../lib/vimNavigation";
 import { useFontSettings } from "../hooks/useFontSettings";
 import { themeToXterm } from "../lib/theme";
 import type { NotifyFn } from "../lib/uiTypes";
+import { getSessionViewState, updateSessionViewState } from "../lib/workspaceState";
 
 const MAX_WARM_SLOTS = 8;
 const MAX_DETECTED_PORTS_PER_SLOT = 6;
@@ -128,6 +129,7 @@ interface LiveSlotRuntime {
   postResizePinUntilMs: number;
   scrollAtBottom: boolean;
   scrollLinesFromBottom: number;
+  hasPendingRestoredScroll: boolean;
   isRestoringScroll: boolean;
   needsFitOnShow: boolean;
   scrollSyncRafId: number | null;
@@ -601,6 +603,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   const onNotifyRef = useRef(onNotify);
   const sessionToolRef = useRef(session.tool);
   const sessionStatusRef = useRef(session.status);
+  const sessionArchivedRef = useRef(Boolean(session.archived_at));
   const slotStatusesRef = useRef(slotStatuses);
   const zoomTimerRef = useRef<number | null>(null);
   const dragDepthRef = useRef(0);
@@ -614,6 +617,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   onNotifyRef.current = onNotify;
   sessionToolRef.current = session.tool;
   sessionStatusRef.current = session.status;
+  sessionArchivedRef.current = Boolean(session.archived_at);
   slotStatusesRef.current = slotStatuses;
 
   const setSlotStatus = useCallback((slotKey: string, info: SlotStatusInfo) => {
@@ -876,7 +880,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         rt.resizeBurstScroll?.atBottom === true ||
         Date.now() < rt.postResizePinUntilMs);
 
-    if (shouldPinAfterWrite) {
+    if (rt.hasPendingRestoredScroll && !rt.scrollAtBottom && rt.scrollLinesFromBottom > 0) {
+      const targetLines = rt.scrollLinesFromBottom;
+      rt.isRestoringScroll = true;
+      rt.term.write(merged, () => {
+        if (rt.disposed) return;
+        const baseY = rt.term.buffer?.active?.baseY ?? 0;
+        if (baseY > 0 && !rt.scrollAtBottom) {
+          rt.hasPendingRestoredScroll = false;
+          if (isActiveRef.current && activeSlotKeyRef.current === rt.slotKey) {
+            applyTerminalScrollState(rt.term, rt.container, {
+              atBottom: false,
+              linesFromBottom: targetLines,
+            });
+          }
+        }
+        if (rt.scrollSyncRafId === null && rt.scrollReleaseRafId === null) {
+          rt.isRestoringScroll = false;
+        }
+      });
+    } else if (shouldPinAfterWrite) {
       rt.term.write(merged, () => {
         if (
           rt.disposed ||
@@ -948,6 +971,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
   const disposeSlotRuntime = useCallback((rt: LiveSlotRuntime) => {
     if (rt.disposed) return;
+    if (rt.hasTerminalOutput || !rt.scrollAtBottom) {
+      const saved =
+        getSessionViewState(rt.sessionId).terminalScrollByKind[rt.paneKind];
+      const nextOffset = rt.scrollAtBottom ? 0 : rt.scrollLinesFromBottom;
+      if (
+        !saved ||
+        saved.atBottom !== rt.scrollAtBottom ||
+        saved.offsetFromBottom !== nextOffset
+      ) {
+        updateSessionViewState(rt.sessionId, {
+          terminalScrollByKind: {
+            [rt.paneKind]: {
+              atBottom: rt.scrollAtBottom,
+              offsetFromBottom: nextOffset,
+            },
+          },
+        });
+      }
+    }
     rt.disposed = true;
     clearPendingWrites(rt);
     if (rt.resizeTimer !== null) {
@@ -1011,17 +1053,30 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         if (snap && snap.data) {
           const bytes = decodeBase64ToBytes(snap.data);
           if (bytes.length > 0) {
+            const savedBookmark =
+              getSessionViewState(meta.sessionId).terminalScrollByKind[meta.paneKind];
+            const targetScroll: TerminalScrollSnapshot = savedBookmark
+              ? {
+                  atBottom: savedBookmark.atBottom,
+                  linesFromBottom: savedBookmark.atBottom
+                    ? 0
+                    : savedBookmark.offsetFromBottom,
+                }
+              : { atBottom: true, linesFromBottom: 0 };
+
             clearPendingWrites(rt);
-            rt.scrollAtBottom = true;
-            rt.scrollLinesFromBottom = 0;
+            rt.scrollAtBottom = targetScroll.atBottom;
+            rt.scrollLinesFromBottom = targetScroll.linesFromBottom;
+            rt.hasPendingRestoredScroll = false;
+            rt.isRestoringScroll = true;
             rt.term.reset();
             rt.term.write(bytes, () => {
-              if (rt.disposed || !rt.scrollAtBottom) return;
+              if (rt.disposed) return;
               if (isActiveRef.current && activeSlotKeyRef.current === rt.slotKey) {
-                applyTerminalScrollState(rt.term, rt.container, {
-                  atBottom: true,
-                  linesFromBottom: 0,
-                });
+                applyTerminalScrollState(rt.term, rt.container, targetScroll);
+              }
+              if (rt.scrollSyncRafId === null && rt.scrollReleaseRafId === null) {
+                rt.isRestoringScroll = false;
               }
             });
             rt.hasTerminalOutput = true;
@@ -1037,7 +1092,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
                 return;
               }
               fitAndPreserveScroll(rt, {
-                overrideTarget: { atBottom: true, linesFromBottom: 0 },
+                overrideTarget: targetScroll,
               });
             });
             return true;
@@ -1071,14 +1126,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         return;
       }
 
-      // Stopped agent session: immediately display saved terminal snapshot + calm
-      // "Resume" pill instead of auto-starting or showing an attach error!
-      const isStoppedAgent =
+      // Stopped or archived session: immediately display saved terminal snapshot +
+      // calm "Resume" pill instead of auto-starting or attaching a dead pane!
+      const isStoppedOrArchived =
+        sessionArchivedRef.current ||
+        sessionStatusRef.current.toLowerCase() === "stopped";
+      const preferSnapshotFirst =
         !forceEnsure &&
         !rt.resuming &&
-        meta.paneKind === "agent" &&
-        sessionStatusRef.current === "Stopped";
-      if (isStoppedAgent) {
+        (meta.paneKind === "agent" || meta.paneKind === "terminal") &&
+        isStoppedOrArchived;
+      if (preferSnapshotFirst) {
         rt.attaching = true;
         rt.stale = false;
         try {
@@ -1228,7 +1286,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           const loaded = await loadPausedSnapshot(rt, meta, detail);
           if (loaded || rt.disposed || rt.connected) return;
         }
-        if (meta.paneKind === "agent" && sessionStatusRef.current === "Stopped") {
+        if (
+          (meta.paneKind === "agent" || meta.paneKind === "terminal") &&
+          (sessionArchivedRef.current ||
+            sessionStatusRef.current.toLowerCase() === "stopped")
+        ) {
           setSlotStatus(rt.slotKey, {
             state: "paused",
             detail,
@@ -1376,6 +1438,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
       resizeObserver.observe(container);
 
+      const savedTerminalScroll =
+        getSessionViewState(meta.sessionId).terminalScrollByKind[meta.paneKind];
+      const initialAtBottom = savedTerminalScroll ? savedTerminalScroll.atBottom : true;
+      const initialLinesFromBottom =
+        savedTerminalScroll && !savedTerminalScroll.atBottom
+          ? savedTerminalScroll.offsetFromBottom
+          : 0;
+
       const newRuntime: LiveSlotRuntime = {
         runtimeId: Symbol(activeSlotKey),
         slotKey: activeSlotKey,
@@ -1393,8 +1463,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         resizeBurstScroll: null,
         resizeBurstResetTimer: null,
         postResizePinUntilMs: 0,
-        scrollAtBottom: true,
-        scrollLinesFromBottom: 0,
+        scrollAtBottom: initialAtBottom,
+        scrollLinesFromBottom: initialLinesFromBottom,
+        hasPendingRestoredScroll: !initialAtBottom && initialLinesFromBottom > 0,
         isRestoringScroll: false,
         needsFitOnShow: false,
         scrollSyncRafId: null,
@@ -1422,6 +1493,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         if (newRuntime.disposed) return;
         newRuntime.resizeBurstScroll = null;
         newRuntime.postResizePinUntilMs = 0;
+        newRuntime.hasPendingRestoredScroll = false;
         if (newRuntime.resizeBurstResetTimer !== null) {
           window.clearTimeout(newRuntime.resizeBurstResetTimer);
           newRuntime.resizeBurstResetTimer = null;
@@ -1466,8 +1538,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
                 return;
               }
               const snap = captureTerminalScrollState(newRuntime.term);
+              const changed =
+                snap.atBottom !== newRuntime.scrollAtBottom ||
+                snap.linesFromBottom !== newRuntime.scrollLinesFromBottom;
               newRuntime.scrollAtBottom = snap.atBottom;
               newRuntime.scrollLinesFromBottom = snap.linesFromBottom;
+              newRuntime.hasPendingRestoredScroll = false;
+              if (changed) {
+                updateSessionViewState(newRuntime.sessionId, {
+                  terminalScrollByKind: {
+                    [newRuntime.paneKind]: {
+                      atBottom: snap.atBottom,
+                      offsetFromBottom: snap.atBottom ? 0 : snap.linesFromBottom,
+                    },
+                  },
+                });
+              }
             })
           : null;
 
@@ -1493,8 +1579,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       // Warm 0ms switch! Preserve already-rendered paused snapshot for Stopped
       // sessions; otherwise re-attach if another split pane stole ownership or it exited.
       const isWarmStoppedSnapshot =
-        meta.paneKind === "agent" &&
-        sessionStatusRef.current === "Stopped" &&
+        (meta.paneKind === "agent" || meta.paneKind === "terminal") &&
+        (sessionArchivedRef.current ||
+          sessionStatusRef.current.toLowerCase() === "stopped") &&
         rt.pausedSnapshotLoaded &&
         !rt.connected &&
         !rt.stale;
@@ -1517,8 +1604,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         // Clear pending chunks & reset buffer before warm replay from Rust ring so content never duplicates
         if (lostOwnership) {
           clearPendingWrites(rt);
-          rt.scrollAtBottom = true;
-          rt.scrollLinesFromBottom = 0;
+          rt.hasPendingRestoredScroll =
+            !rt.scrollAtBottom && rt.scrollLinesFromBottom > 0;
           rt.term.reset();
           rt.hasTerminalOutput = false;
           rt.pausedSnapshotLoaded = false;
@@ -1822,6 +1909,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       clearPendingWrites(rt);
       rt.scrollAtBottom = true;
       rt.scrollLinesFromBottom = 0;
+      rt.hasPendingRestoredScroll = false;
+      updateSessionViewState(meta.sessionId, {
+        terminalScrollByKind: {
+          [meta.paneKind]: { atBottom: true, offsetFromBottom: 0 },
+        },
+      });
       rt.term.reset();
       rt.hasTerminalOutput = false;
       rt.pausedSnapshotLoaded = false;

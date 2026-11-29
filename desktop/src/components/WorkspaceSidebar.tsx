@@ -31,10 +31,13 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileCode2,
   FileText,
   FolderOpen,
   GitBranch,
+  GitCompare,
   GitFork,
+  Globe,
   Layers,
   Loader2,
   MessageSquare,
@@ -76,6 +79,13 @@ import {
   isEditableElement,
   stepSessionId,
 } from "../lib/vimNavigation";
+import {
+  formatRelativeLeftAge,
+  formatSessionBookmarkTooltip,
+  getSessionBookmarkSnapshot,
+  subscribeSessionBookmark,
+  type SessionResumeSummaryKind,
+} from "../lib/workspaceState";
 import { isSessionSnoozed } from "../state/useGatoStore";
 
 const GROUP_MODE_STORAGE_KEY = "gato.desktop.sidebarGroupMode";
@@ -339,6 +349,112 @@ const RelativeAgeLabel = memo(function RelativeAgeLabel({
   const text = formatRelativeAge(iso, nowMs);
   if (!text) return null;
   return <span className="text-[var(--gato-hint)]">{text}</span>;
+});
+
+/** Inner leaf: updates "Left 5m" on the 30s coarse clock without re-rendering parent rows. */
+const RelativeLeftBadge = memo(function RelativeLeftBadge({
+  timestampMs,
+}: {
+  timestampMs: number;
+}) {
+  const nowMs = useSyncExternalStore(
+    subscribeCoarseClock,
+    getCoarseClockSnapshot,
+    getCoarseClockSnapshot
+  );
+  const text = formatRelativeLeftAge(timestampMs, nowMs);
+  if (!text) return null;
+  return (
+    <span className="ml-auto shrink-0 font-mono text-[9.5px] tabular-nums opacity-85">
+      {text}
+    </span>
+  );
+});
+
+function ResumeSummaryIcon({ kind }: { kind: SessionResumeSummaryKind }) {
+  const cls = "h-2.5 w-2.5 shrink-0 opacity-65";
+  switch (kind) {
+    case "files":
+      return <FileCode2 className={cls} />;
+    case "diff":
+      return <GitCompare className={cls} />;
+    case "preview":
+      return <Globe className={cls} />;
+    case "lazygit":
+      return <GitBranch className={cls} />;
+    case "terminal":
+    case "agent":
+      return <Terminal className={cls} />;
+    case "chat":
+    default:
+      return <MessageSquare className={cls} />;
+  }
+}
+
+/**
+ * Quiet leaf-isolated "where & when left off" line for unselected sidebar cards.
+ * Subscribes only to this session's bookmark snapshot so noisy scroll updates
+ * never re-render this leaf or any sibling card. Zero `backdrop-filter`.
+ */
+export const SessionResumeLine = memo(function SessionResumeLine({
+  sessionId,
+  selected,
+}: {
+  sessionId: string;
+  selected: boolean;
+}) {
+  const subscribe = useCallback(
+    (cb: () => void) => subscribeSessionBookmark(sessionId, cb),
+    [sessionId]
+  );
+  const getSnapshot = useCallback(
+    () => getSessionBookmarkSnapshot(sessionId),
+    [sessionId]
+  );
+  const bookmark = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  if (selected || !bookmark) return null;
+  const hasMeaningfulCue =
+    bookmark.lastLeftAt > 0 ||
+    bookmark.hasDraft ||
+    bookmark.diffCommentCount > 0 ||
+    bookmark.lastSummary !== "Chat";
+  if (!hasMeaningfulCue) return null;
+
+  const tooltip = formatSessionBookmarkTooltip(bookmark);
+
+  return (
+    <div
+      data-testid={`session-resume-${sessionId}`}
+      title={tooltip}
+      className="flex min-w-0 items-center gap-1.5 text-[10px] leading-tight text-[var(--gato-hint)]"
+    >
+      <span className="flex min-w-0 flex-1 items-center gap-1">
+        <ResumeSummaryIcon kind={bookmark.summaryKind} />
+        <span className="truncate opacity-90">{bookmark.lastSummary}</span>
+        {bookmark.diffCommentCount > 0 && (
+          <span
+            data-testid={`session-resume-notes-${sessionId}`}
+            className="shrink-0 rounded-[4px] border border-[var(--glass-rim-subtle)] px-1 py-[0.5px] font-mono text-[9px] leading-none text-[var(--gato-dimmed)]"
+          >
+            {bookmark.diffCommentCount}{" "}
+            {bookmark.diffCommentCount === 1 ? "note" : "notes"}
+          </span>
+        )}
+        {bookmark.hasDraft && (
+          <span
+            data-testid={`session-resume-draft-${sessionId}`}
+            className="shrink-0 rounded-[4px] border border-[var(--glass-rim-subtle)] px-1 py-[0.5px] font-mono text-[9px] leading-none text-[var(--gato-dimmed)]"
+          >
+            draft
+          </span>
+        )}
+      </span>
+      {bookmark.lastLeftAt > 0 && (
+        <RelativeLeftBadge timestampMs={bookmark.lastLeftAt} />
+      )}
+    </div>
+  );
 });
 
 /** Crisp tool icon with fallback letter badge. */
@@ -746,6 +862,9 @@ const SessionCard = memo(function SessionCard({
             <RelativeAgeLabel iso={activityIso} />
           </span>
         </div>
+
+        {/* Line 3 (leaf-isolated): Quiet last-left-off bookmark for unselected cards */}
+        <SessionResumeLine sessionId={session.id} selected={selected} />
       </div>
     </div>
   );

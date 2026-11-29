@@ -2209,6 +2209,141 @@ impl PtyPool {
             .with_context(|| format!("failed to write to PTY '{key}'"))
     }
 
+    /// Deliver a single-line slash command as raw literal keystrokes (WITHOUT
+    /// DECSET 2004 bracketed paste markers) followed by `enter_delay_ms` and
+    /// `Enter` (`\r`) directly to the live agent PTY across all 3 backends
+    /// (`WarmTransport` -> `gato __muxd` -> `tmux`).
+    ///
+    /// Returns `Ok(true)` when delivered directly, or `Ok(false)` when no local
+    /// live agent pane exists so the caller can revive or fall back to daemon HTTP.
+    pub fn send_literal_slash_command(
+        &self,
+        session_id: &str,
+        payload: &str,
+        enter_delay_ms: u64,
+    ) -> Result<bool> {
+        let key = make_pty_key(session_id, PtyPaneKind::Agent);
+        let warm_transport = {
+            let pool = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            pool.get(&key)
+                .filter(|p| p.alive.load(Ordering::Acquire))
+                .map(|p| Arc::clone(&p.transport))
+        };
+
+        if let Some(transport) = warm_transport {
+            transport
+                .write_bytes(payload.as_bytes())
+                .with_context(|| format!("failed to write slash payload to PTY '{key}'"))?;
+            if enter_delay_ms > 0 {
+                thread::sleep(Duration::from_millis(enter_delay_ms));
+            }
+            transport.write_bytes(b"\r").with_context(|| {
+                format!("failed to write Enter for slash payload to PTY '{key}'")
+            })?;
+            return Ok(true);
+        }
+
+        let cfg = self.load_config_cached();
+        let pref = resolve_mux_preference(&cfg);
+        if pref == MuxPreference::Direct {
+            return Ok(false);
+        }
+
+        // Unattached live `gato __muxd` pane fast path.
+        #[cfg(unix)]
+        if pref != MuxPreference::Tmux {
+            if let Some(panes) = self.list_native_panes_cached(true) {
+                if let Some(pane) = panes.iter().find(|p| {
+                    !p.dead
+                        && match_live_tmux_session(
+                            [p.name.as_str()],
+                            session_id,
+                            PtyPaneKind::Agent,
+                        )
+                        .is_some()
+                }) {
+                    let native_sock = mux_native::resolve_native_mux_socket(&self.app_dir);
+                    mux_native::send_keys_literal(
+                        &native_sock,
+                        &pane.name,
+                        payload,
+                        enter_delay_ms,
+                    )?;
+                    return Ok(true);
+                }
+            }
+        }
+
+        // Unattached live `tmux` pane fallback.
+        if pref != MuxPreference::Native {
+            if let Some(tmux_bin) = resolve_tmux_binary() {
+                let primary = self.resolve_tmux_socket_cached(Some(&cfg));
+                let has_explicit_override = std::env::var(TMUX_SOCKET_ENV)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+                    || cfg.tmux_socket_name.is_some();
+                let mut sockets = vec![primary.clone()];
+                if let Some(alt) = alternate_standard_socket(&primary, has_explicit_override) {
+                    sockets.push(alt);
+                }
+
+                for sock in sockets {
+                    let live = list_live_tmux_sessions_uncached(&sock);
+                    let Some(matched) = match_live_tmux_session(
+                        live.iter().map(String::as_str),
+                        session_id,
+                        PtyPaneKind::Agent,
+                    ) else {
+                        continue;
+                    };
+                    if !tmux_session_has_live_pane(&sock, &matched) {
+                        continue;
+                    }
+                    let target = format!("={matched}:^.0");
+
+                    // Best-effort exit copy-mode before literal keystroke delivery.
+                    let mut cancel = Command::new(&tmux_bin);
+                    sock.apply_to_command(&mut cancel);
+                    let _ = cancel
+                        .env_remove("TMUX")
+                        .args(["send-keys", "-t", &target, "-X", "cancel"])
+                        .output();
+
+                    let mut literal_cmd = Command::new(&tmux_bin);
+                    sock.apply_to_command(&mut literal_cmd);
+                    let lit_out = literal_cmd
+                        .env_remove("TMUX")
+                        .args(["send-keys", "-t", &target, "-l", "--", payload])
+                        .output()
+                        .context("failed to run tmux send-keys -l for slash command")?;
+                    if !lit_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&lit_out.stderr);
+                        bail!("tmux send-keys -l failed: {}", stderr.trim());
+                    }
+
+                    if enter_delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(enter_delay_ms));
+                    }
+
+                    let mut enter_cmd = Command::new(&tmux_bin);
+                    sock.apply_to_command(&mut enter_cmd);
+                    let enter_out = enter_cmd
+                        .env_remove("TMUX")
+                        .args(["send-keys", "-t", &target, "Enter"])
+                        .output()
+                        .context("failed to run tmux send-keys Enter for slash command")?;
+                    if !enter_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&enter_out.stderr);
+                        bail!("tmux send-keys Enter failed: {}", stderr.trim());
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+
+        Ok(false)
+    }
+
     /// Resize an attached PTY without holding the global `PoolState` lock across
     /// blocking I/O.
     pub fn resize(&self, key: &str, cols: u16, rows: u16) -> Result<()> {

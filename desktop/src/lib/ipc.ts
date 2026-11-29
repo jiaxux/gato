@@ -271,6 +271,7 @@ export interface SessionFileContentResponse {
 }
 
 export type ExternalOpenTarget =
+  | "default"
   | "finder"
   | "terminal"
   | "cursor"
@@ -420,6 +421,9 @@ export interface AppBootstrapInfo {
   initial_sessions?: GatoSession[];
   initial_workspace_ordering?: string[];
   initial_profiles?: ProfileInfo[];
+  media_server_url?: string | null;
+  media_server_token?: string | null;
+  initial_resume_state?: string | null;
 }
 
 export type MuxBackendKind = "native" | "tmux" | "direct";
@@ -466,6 +470,18 @@ export interface LocalMediaInfo {
   sizeBytes: number;
   resolvedPath: string | null;
   filename: string;
+  modifiedMs?: number | null;
+}
+
+export interface WorkspaceMediaEntry {
+  path: string;
+  relativePath: string;
+  filename: string;
+  kind: "image" | "pdf" | "video" | string;
+  mime: string;
+  sizeBytes: number;
+  modifiedMs: number;
+  source: "workspace" | "artifact" | string;
 }
 
 export interface ChatTimelineToolCall {
@@ -490,7 +506,14 @@ export interface ChatTimelineItem {
 
 export interface SessionChatTimeline {
   sessionId: string;
-  source: "acp" | "jsonl" | "terminal_mirror" | "empty" | string;
+  source:
+    | "acp"
+    | "jsonl"
+    | "terminal_mirror"
+    | "cached_history"
+    | "saved_snapshot"
+    | "empty"
+    | string;
   viewMode: "structured" | "terminal" | string;
   fingerprint: string;
   unchanged: boolean;
@@ -500,6 +523,7 @@ export interface SessionChatTimeline {
   agentRunning: boolean;
   artifactDir: string | null;
   transcriptPath: string | null;
+  savedAtMs?: number | null;
 }
 
 export interface AcpPromptImage {
@@ -514,6 +538,9 @@ export interface AcpPromptImage {
 
 export const gatoIpc = {
   bootstrap: () => invoke<AppBootstrapInfo>("bootstrap"),
+  loadDesktopResumeState: () => invoke<string | null>("load_desktop_resume_state"),
+  saveDesktopResumeState: (stateJson: string) =>
+    invoke<void>("save_desktop_resume_state", { stateJson }),
   getActiveTheme: () => invoke<ThemePalette>("get_active_theme"),
   listAvailableThemes: () => invoke<ThemeSummary[]>("list_available_themes"),
   setThemePreview: (name: string, persist = false) =>
@@ -602,6 +629,12 @@ export const gatoIpc = {
 
   resolveLocalMedia: (path: string, root?: string, artifactDir?: string) =>
     invoke<LocalMediaInfo>("resolve_local_media", { path, root, artifactDir }),
+  listSessionMedia: (root: string, artifactDir?: string, limit?: number) =>
+    invoke<WorkspaceMediaEntry[]>("list_session_media", {
+      root,
+      artifactDir: artifactDir ?? null,
+      limit: limit ?? null,
+    }),
   getSessionChatTimeline: (
     id: string,
     sinceFingerprint?: string,
@@ -668,6 +701,17 @@ export const gatoIpc = {
     }),
   loadFontFaceBytes: (id: string) =>
     invoke<ArrayBuffer>("load_font_face_bytes", { id }),
+
+  listAgentSlashCommands: (tool: string, projectPath?: string) =>
+    invoke<import("./slashCommands").AgentSlashCommand[]>(
+      "list_agent_slash_commands",
+      {
+        tool,
+        projectPath: projectPath ?? null,
+      },
+    ),
+  sendSlashCommand: (id: string, command: string, revive = true) =>
+    invoke<unknown>("send_slash_command", { id, command, revive }),
 
   onSessionsChanged: (cb: (ev: SessionsChangedEvent) => void): Promise<UnlistenFn> =>
     listen<SessionsChangedEvent>("gato:sessions-changed", (e) => cb(e.payload)),

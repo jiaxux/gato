@@ -33,6 +33,13 @@ import {
 } from "../../lib/ipc";
 import { detectMediaKind, stripFileScheme } from "../../lib/mediaUrl";
 import { getToolIconPath, type AgentChatDrawerProps } from "../../lib/uiTypes";
+import {
+  getGlobalLayoutState,
+  getSessionViewState,
+  patchGlobalLayout,
+  updateSessionViewState,
+  type ScrollBookmark,
+} from "../../lib/workspaceState";
 import { RichMessageContent } from "../RichMessageContent";
 
 export const MAX_RETAINED_MESSAGES = 250;
@@ -570,6 +577,8 @@ export function AgentChatDrawer({
   sessions,
   activeSessionId,
   chatVersion,
+  wideDrawer,
+  onWideDrawerChange,
   onClose,
   onSelectSession,
   onNotify,
@@ -581,6 +590,8 @@ export function AgentChatDrawer({
       sessions={sessions}
       activeSessionId={activeSessionId}
       chatVersion={chatVersion}
+      wideDrawer={wideDrawer}
+      onWideDrawerChange={onWideDrawerChange}
       onClose={onClose}
       onSelectSession={onSelectSession}
       onNotify={onNotify}
@@ -593,10 +604,22 @@ function AgentChatDrawerInner({
   sessions,
   activeSessionId,
   chatVersion,
+  wideDrawer: wideDrawerProp,
+  onWideDrawerChange,
   onClose,
   onSelectSession,
   onNotify,
 }: Omit<AgentChatDrawerProps, "open">) {
+  const initialSessionViewRef = useRef<
+    ReturnType<typeof getSessionViewState> | null | undefined
+  >(undefined);
+  if (initialSessionViewRef.current === undefined) {
+    initialSessionViewRef.current = activeSessionId
+      ? getSessionViewState(activeSessionId)
+      : null;
+  }
+  const initialSessionView = initialSessionViewRef.current;
+
   const [resolvedProfile, setResolvedProfile] = useState<string>(initialProfile);
   const [peers, setPeers] = useState<ChatPeerSummary[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -604,18 +627,34 @@ function AgentChatDrawerInner({
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
+  const [selectedPeerId, setSelectedPeerId] = useState<string | null>(
+    () => initialSessionView?.peerChatSelectedPeerId ?? null,
+  );
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [hoveredThreadSeq, setHoveredThreadSeq] = useState<number | null>(null);
   const [pinnedThreadSeq, setPinnedThreadSeq] = useState<number | null>(null);
-  const [wideDrawer, setWideDrawer] = useState(false);
+  const [uncontrolledWide, setUncontrolledWide] = useState<boolean>(
+    () => wideDrawerProp ?? Boolean(getGlobalLayoutState().chatDrawerWide),
+  );
+  const isWideControlled =
+    wideDrawerProp !== undefined && onWideDrawerChange !== undefined;
+  const wideDrawer = isWideControlled ? wideDrawerProp : uncontrolledWide;
 
   const [composerTarget, setComposerTarget] = useState<string>(
-    activeSessionId ?? BROADCAST_TARGET,
+    () =>
+      initialSessionView?.peerChatTarget ??
+      activeSessionId ??
+      BROADCAST_TARGET,
   );
-  const [composerKind, setComposerKind] = useState<"message" | "ask">("message");
+  const [composerKind, setComposerKind] = useState<"message" | "ask">(
+    () => initialSessionView?.peerChatKind ?? "message",
+  );
   const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState<string>(
+    () => initialSessionView?.peerChatDraft ?? "",
+  );
+  const draftRef = useRef<string>(draft);
+  draftRef.current = draft;
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState<ComposerFeedback | null>(null);
 
@@ -636,8 +675,24 @@ function AgentChatDrawerInner({
   const attachPopoverRef = useRef<HTMLDivElement>(null);
   const filesCacheRef = useRef<Map<string, string[]>>(new Map());
   const latestSeqRef = useRef(0);
-  const stickToBottomRef = useRef(true);
-  const distFromBottomRef = useRef(0);
+  const stickToBottomRef = useRef<boolean>(
+    initialSessionView ? initialSessionView.peerChatScroll.atBottom : true,
+  );
+  const distFromBottomRef = useRef<number>(
+    initialSessionView && !initialSessionView.peerChatScroll.atBottom
+      ? initialSessionView.peerChatScroll.offsetFromBottom
+      : 0,
+  );
+  const pendingRestoreScrollRef = useRef<ScrollBookmark | null>(
+    initialSessionView && !initialSessionView.peerChatScroll.atBottom
+      ? initialSessionView.peerChatScroll
+      : null,
+  );
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const prevActiveSessionIdRef = useRef<string | null>(activeSessionId);
+  const selectedPeerIdRef = useRef<string | null>(selectedPeerId);
+  selectedPeerIdRef.current = selectedPeerId;
   const programmaticScrollRef = useRef(false);
   const programmaticClearRafRef = useRef<number | null>(null);
   const lastUserScrollInputAtRef = useRef(0);
@@ -768,11 +823,18 @@ function AgentChatDrawerInner({
   const handleInsertAttachmentPath = useCallback((rawPath: string) => {
     const clean = rawPath.trim();
     if (!clean) return;
-    setDraft((prev) => {
-      if (!prev) return clean;
-      const needsSep = !/\s$/.test(prev);
-      return needsSep ? `${prev} ${clean}` : `${prev}${clean}`;
-    });
+    const prev = draftRef.current;
+    const next = !prev
+      ? clean
+      : /\s$/.test(prev)
+        ? `${prev}${clean}`
+        : `${prev} ${clean}`;
+    draftRef.current = next;
+    setDraft(next);
+    const sid = activeSessionIdRef.current;
+    if (sid) {
+      updateSessionViewState(sid, { peerChatDraft: next });
+    }
     setAttachOpen(false);
     setAttachQuery("");
     setManualPath("");
@@ -835,6 +897,77 @@ function AgentChatDrawerInner({
       }
     });
   }, [applyProgrammaticFeedScroll]);
+
+  const scheduleRestoreOrScrollToBottom = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      const el = feedRef.current;
+      if (!el) return;
+      const pending = pendingRestoreScrollRef.current;
+      if (pending && !pending.atBottom) {
+        pendingRestoreScrollRef.current = null;
+        stickToBottomRef.current = false;
+        distFromBottomRef.current = pending.offsetFromBottom;
+        const targetTop = Math.max(
+          0,
+          el.scrollHeight - el.clientHeight - pending.offsetFromBottom,
+        );
+        applyProgrammaticFeedScroll(el, targetTop);
+        return;
+      }
+      if (stickToBottomRef.current) {
+        applyProgrammaticFeedScroll(el, el.scrollHeight);
+      }
+    });
+  }, [applyProgrammaticFeedScroll]);
+
+  const handleToggleWide = useCallback(() => {
+    const next = !wideDrawer;
+    if (onWideDrawerChange) {
+      onWideDrawerChange(next);
+    }
+    if (!isWideControlled) {
+      setUncontrolledWide(next);
+      if (!onWideDrawerChange) {
+        patchGlobalLayout({ chatDrawerWide: next });
+      }
+    }
+  }, [isWideControlled, onWideDrawerChange, wideDrawer]);
+
+  // Hydrate per-session peer chat state whenever `activeSessionId` changes while open
+  useEffect(() => {
+    if (prevActiveSessionIdRef.current === activeSessionId) return;
+    prevActiveSessionIdRef.current = activeSessionId;
+
+    const saved = activeSessionId ? getSessionViewState(activeSessionId) : null;
+    const nextPeerId = saved ? saved.peerChatSelectedPeerId : null;
+    const nextTarget =
+      saved?.peerChatTarget ?? activeSessionId ?? BROADCAST_TARGET;
+    const nextKind = saved ? saved.peerChatKind : "message";
+    const nextDraft = saved ? saved.peerChatDraft : "";
+    const nextScroll = saved
+      ? saved.peerChatScroll
+      : { atBottom: true, offsetFromBottom: 0 };
+
+    const peerFilterChanged = nextPeerId !== selectedPeerIdRef.current;
+    setSelectedPeerId(nextPeerId);
+    setComposerTarget(nextTarget);
+    setComposerKind(nextKind);
+    setDraft(nextDraft);
+    setReplyContext(null);
+    pinnedThreadSeqRef.current = null;
+    setPinnedThreadSeq(null);
+    setHoveredThreadSeq(null);
+    setFeedback(null);
+    stickToBottomRef.current = nextScroll.atBottom;
+    distFromBottomRef.current = nextScroll.atBottom
+      ? 0
+      : nextScroll.offsetFromBottom;
+    pendingRestoreScrollRef.current = nextScroll.atBottom ? null : nextScroll;
+
+    if (!peerFilterChanged) {
+      scheduleRestoreOrScrollToBottom();
+    }
+  }, [activeSessionId, scheduleRestoreOrScrollToBottom]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -972,7 +1105,7 @@ function AgentChatDrawerInner({
         );
         latestSeqRef.current = msgsRes.latest_seq;
         setLoadError(null);
-        scheduleScrollToBottom();
+        scheduleRestoreOrScrollToBottom();
       } catch (err) {
         if (cancelled || epoch !== filterEpochRef.current) return;
         setLoadError(
@@ -1063,7 +1196,7 @@ function AgentChatDrawerInner({
     initialProfile,
     refreshNonce,
     applyPeers,
-    scheduleScrollToBottom,
+    scheduleRestoreOrScrollToBottom,
     runIncrementalRefresh,
   ]);
 
@@ -1199,6 +1332,18 @@ function AgentChatDrawerInner({
     const distFromBottom = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
     distFromBottomRef.current = distFromBottom;
     stickToBottomRef.current = distFromBottom < 80;
+    pendingRestoreScrollRef.current = null;
+    const sid = activeSessionIdRef.current;
+    if (sid) {
+      updateSessionViewState(sid, {
+        peerChatScroll: {
+          atBottom: stickToBottomRef.current,
+          offsetFromBottom: stickToBottomRef.current
+            ? 0
+            : Math.round(distFromBottom),
+        },
+      });
+    }
   };
 
   const handleRefresh = () => {
@@ -1216,8 +1361,19 @@ function AgentChatDrawerInner({
     setLoading(true);
     setLoadError(null);
     stickToBottomRef.current = true;
-    if (!replyContext) {
-      setComposerTarget(peerId ?? BROADCAST_TARGET);
+    distFromBottomRef.current = 0;
+    pendingRestoreScrollRef.current = null;
+    const nextTarget = !replyContext ? (peerId ?? BROADCAST_TARGET) : undefined;
+    if (nextTarget !== undefined) {
+      setComposerTarget(nextTarget);
+    }
+    const sid = activeSessionIdRef.current;
+    if (sid) {
+      updateSessionViewState(sid, {
+        peerChatSelectedPeerId: peerId,
+        peerChatScroll: { atBottom: true, offsetFromBottom: 0 },
+        ...(nextTarget !== undefined ? { peerChatTarget: nextTarget } : {}),
+      });
     }
   };
 
@@ -1250,6 +1406,18 @@ function AgentChatDrawerInner({
       setReplyContext(null);
     }
     setFeedback(null);
+    const sid = activeSessionIdRef.current;
+    if (sid) {
+      updateSessionViewState(sid, { peerChatTarget: nextTarget });
+    }
+  };
+
+  const handleComposerKindChange = (nextKind: "message" | "ask") => {
+    setComposerKind(nextKind);
+    const sid = activeSessionIdRef.current;
+    if (sid) {
+      updateSessionViewState(sid, { peerChatKind: nextKind });
+    }
   };
 
   const handleSelectSession = useCallback(
@@ -1295,6 +1463,19 @@ function AgentChatDrawerInner({
       setDraft("");
       setReplyContext(null);
       stickToBottomRef.current = true;
+      distFromBottomRef.current = 0;
+      pendingRestoreScrollRef.current = null;
+      const sid = activeSessionIdRef.current;
+      if (sid) {
+        updateSessionViewState(
+          sid,
+          {
+            peerChatDraft: "",
+            peerChatScroll: { atBottom: true, offsetFromBottom: 0 },
+          },
+          { immediate: true },
+        );
+      }
 
       if (result.message) {
         const created = result.message;
@@ -1455,7 +1636,7 @@ function AgentChatDrawerInner({
           </div>
           <button
             type="button"
-            onClick={() => setWideDrawer((w) => !w)}
+            onClick={handleToggleWide}
             aria-pressed={wideDrawer}
             aria-label={wideDrawer ? "Compact drawer width" : "Expand drawer width"}
             title={wideDrawer ? "Compact width (660px)" : "Expand wide (980px)"}
@@ -1754,7 +1935,7 @@ function AgentChatDrawerInner({
                 >
                   <button
                     type="button"
-                    onClick={() => setComposerKind("message")}
+                    onClick={() => handleComposerKindChange("message")}
                     aria-pressed={composerKind === "message"}
                     className={`rounded-lg px-2 py-0.5 transition-colors cursor-pointer ${
                       composerKind === "message"
@@ -1766,7 +1947,7 @@ function AgentChatDrawerInner({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setComposerKind("ask")}
+                    onClick={() => handleComposerKindChange("ask")}
                     aria-pressed={composerKind === "ask"}
                     className={`rounded-lg px-2 py-0.5 transition-colors cursor-pointer ${
                       composerKind === "ask"
@@ -1924,7 +2105,13 @@ function AgentChatDrawerInner({
                 ref={textareaRef}
                 value={draft}
                 onChange={(event) => {
-                  setDraft(event.target.value);
+                  const next = event.target.value;
+                  draftRef.current = next;
+                  setDraft(next);
+                  const sid = activeSessionIdRef.current;
+                  if (sid) {
+                    updateSessionViewState(sid, { peerChatDraft: next });
+                  }
                   if (feedback?.tone === "error") setFeedback(null);
                 }}
                 onKeyDown={onTextareaKeyDown}

@@ -15,7 +15,9 @@ pub mod models;
 pub mod mux_native;
 pub mod notif_icons;
 pub mod pty_pool;
+pub mod resume_state;
 pub mod session_snapshots;
+pub mod slash_commands;
 pub mod transcript_reader;
 pub mod watcher;
 pub mod workspace_ops;
@@ -32,7 +34,7 @@ use crate::models::{
     InstructChatPayload, InstructChatResponse, LocalMediaInfo, ProfileInfo, PtyAttachResult,
     PtyEvent, PtyPaneKind, SendChatPayload, SendChatResponse, SessionChatTimeline,
     SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse, SessionsEnvelope,
-    SshHostEntry, ThemePalette, ThemeSummary,
+    SshHostEntry, ThemePalette, ThemeSummary, WorkspaceMediaEntry,
 };
 use crate::pty_pool::{AttachMode, AttachRequest, PtyPool, SharedPtyPool};
 use crate::workspace_ops::{GitQuickStatus, ProjectAction};
@@ -40,6 +42,7 @@ use crate::workspace_ops::{GitQuickStatus, ProjectAction};
 pub struct DesktopState {
     pub bridge: SharedBridge,
     pub pty_pool: SharedPtyPool,
+    pub media_server: Option<media_protocol::MediaServerInfo>,
     _watcher: std::sync::Mutex<Option<watcher::WatcherGuard>>,
 }
 
@@ -56,33 +59,42 @@ async fn bootstrap(state: State<'_, DesktopState>) -> Result<AppBootstrapInfo, S
     // Tokio worker thread in ONE single pass (< 3 ms total!) — NEVER blocking first
     // frame on `gato serve` HTTP discovery or daemon spawning!
     let local_dir = app_dir.clone();
-    let (cfg, active_theme, available_themes, gato_binary, mux_status, disk_env, initial_profiles) =
-        tokio::task::spawn_blocking(move || {
-            let cfg = config_reader::load_config_snapshot(&local_dir);
-            let active_theme = config_reader::load_active_theme_from_snapshot(&local_dir, &cfg);
-            let available_themes = config_reader::list_available_themes(&local_dir);
-            let gato_binary =
-                GatoBridge::find_gato_binary().map(|p| p.to_string_lossy().into_owned());
-            // Single-round-trip `Metadata(all)` (~0.14 ms) simultaneously primes PtyPool's
-            // 500ms attach cache, determines muxd liveness, and overlays live status on disk sessions.
-            let mux_panes = pool.list_native_panes_cached(true);
-            let mux_status =
-                pool.mux_status_snapshot_with_known_running(&cfg, Some(mux_panes.is_some()));
-            let disk_env =
-                bridge::read_sessions_from_disk_with_live_overlay(&local_dir, mux_panes.as_deref());
-            let initial_profiles = bridge::read_local_profiles(&local_dir, &cfg);
-            (
-                cfg,
-                active_theme,
-                available_themes,
-                gato_binary,
-                mux_status,
-                disk_env,
-                initial_profiles,
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+    let (
+        cfg,
+        active_theme,
+        available_themes,
+        gato_binary,
+        mux_status,
+        disk_env,
+        initial_profiles,
+        initial_resume_state,
+    ) = tokio::task::spawn_blocking(move || {
+        let cfg = config_reader::load_config_snapshot(&local_dir);
+        let active_theme = config_reader::load_active_theme_from_snapshot(&local_dir, &cfg);
+        let available_themes = config_reader::list_available_themes(&local_dir);
+        let gato_binary = GatoBridge::find_gato_binary().map(|p| p.to_string_lossy().into_owned());
+        // Single-round-trip `Metadata(all)` (~0.14 ms) simultaneously primes PtyPool's
+        // 500ms attach cache, determines muxd liveness, and overlays live status on disk sessions.
+        let mux_panes = pool.list_native_panes_cached(true);
+        let mux_status =
+            pool.mux_status_snapshot_with_known_running(&cfg, Some(mux_panes.is_some()));
+        let disk_env =
+            bridge::read_sessions_from_disk_with_live_overlay(&local_dir, mux_panes.as_deref());
+        let initial_profiles = bridge::read_local_profiles(&local_dir, &cfg);
+        let initial_resume_state = resume_state::load_resume_state(&local_dir);
+        (
+            cfg,
+            active_theme,
+            available_themes,
+            gato_binary,
+            mux_status,
+            disk_env,
+            initial_profiles,
+            initial_resume_state,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     // Check whether background daemon pre-warming already connected (0 ms read).
     // If not yet ready, trigger background `ensure_daemon()` without blocking bootstrap!
@@ -119,7 +131,31 @@ async fn bootstrap(state: State<'_, DesktopState>) -> Result<AppBootstrapInfo, S
         initial_sessions: disk_env.sessions,
         initial_workspace_ordering: disk_env.workspace_ordering,
         initial_profiles,
+        media_server_url: state.media_server.as_ref().map(|m| m.base_url.clone()),
+        media_server_token: state.media_server.as_ref().map(|m| m.token.clone()),
+        initial_resume_state,
     })
+}
+
+#[tauri::command]
+async fn load_desktop_resume_state(
+    state: State<'_, DesktopState>,
+) -> Result<Option<String>, String> {
+    let app_dir = state.bridge.app_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || resume_state::load_resume_state(&app_dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_desktop_resume_state(
+    state: State<'_, DesktopState>,
+    state_json: String,
+) -> Result<(), String> {
+    let app_dir = state.bridge.app_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || resume_state::save_resume_state(&app_dir, &state_json))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -218,12 +254,14 @@ async fn start_session(state: State<'_, DesktopState>, id: String) -> Result<Gat
 
 #[tauri::command]
 async fn stop_session(state: State<'_, DesktopState>, id: String) -> Result<GatoSession, String> {
-    // Capture the live terminal screen/scrollback BEFORE stopping so clicking the
-    // stopped session immediately recalls where the dialogue left off.
+    // Capture the live terminal screen/scrollback for BOTH agent and auxiliary
+    // terminal panes BEFORE stopping so clicking the stopped session immediately
+    // recalls where the dialogue and shell left off.
     let pool_for_snap = Arc::clone(&state.pty_pool);
     let sid_for_snap = id.clone();
     let _ = tokio::task::spawn_blocking(move || {
         pool_for_snap.capture_and_save_live_snapshot(&sid_for_snap, PtyPaneKind::Agent);
+        pool_for_snap.capture_and_save_live_snapshot(&sid_for_snap, PtyPaneKind::Terminal);
     })
     .await;
 
@@ -280,6 +318,12 @@ async fn delete_session(
                 PtyPaneKind::Lazygit,
             ],
         );
+    let app_dir = state.bridge.app_dir().to_path_buf();
+    let sid_for_cleanup = id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        resume_state::delete_cached_chat_history(&app_dir, &sid_for_cleanup);
+    })
+    .await;
     state
         .bridge
         .delete_session(&id, &options.unwrap_or_default())
@@ -343,6 +387,16 @@ async fn archive_session(
 ) -> Result<GatoSession, String> {
     let kill = kill_pane.unwrap_or(true);
     if archived {
+        // Capture live snapshots for BOTH agent and auxiliary terminal panes
+        // BEFORE archiving/killing so viewing the archived session preserves history.
+        let pool_for_snap = Arc::clone(&state.pty_pool);
+        let sid_for_snap = id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            pool_for_snap.capture_and_save_live_snapshot(&sid_for_snap, PtyPaneKind::Agent);
+            pool_for_snap.capture_and_save_live_snapshot(&sid_for_snap, PtyPaneKind::Terminal);
+        })
+        .await;
+
         if kill {
             state
                 .pty_pool
@@ -619,6 +673,45 @@ async fn get_diff_file(
         .map_err(|e| e.to_string())
 }
 
+fn build_snapshot_session_output(
+    app_dir: &std::path::Path,
+    session_id: &str,
+    lines: Option<usize>,
+    format: Option<&str>,
+) -> Option<SessionOutputResponse> {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+
+    let snap = session_snapshots::load_snapshot(app_dir, session_id, PtyPaneKind::Agent.as_str())?;
+    let raw_bytes = BASE64.decode(&snap.data).ok()?;
+    let raw_text = String::from_utf8_lossy(&raw_bytes);
+
+    let want_ansi = format.is_some_and(|f| f.eq_ignore_ascii_case("ansi"));
+    let full_content = if want_ansi {
+        raw_text.into_owned()
+    } else {
+        transcript_reader::strip_ansi_for_transcript(&raw_text)
+    };
+    if full_content.trim().is_empty() {
+        return None;
+    }
+
+    let max_lines = lines.unwrap_or(200).clamp(1, 5000);
+    let all_lines: Vec<&str> = full_content.lines().collect();
+    let start = all_lines.len().saturating_sub(max_lines);
+    let sliced = &all_lines[start..];
+
+    Some(SessionOutputResponse {
+        lines: sliced.len(),
+        format: if want_ansi {
+            "ansi".to_string()
+        } else {
+            "text".to_string()
+        },
+        content: sliced.join("\n"),
+    })
+}
+
 #[tauri::command]
 async fn get_session_output(
     state: State<'_, DesktopState>,
@@ -626,11 +719,29 @@ async fn get_session_output(
     lines: Option<usize>,
     format: Option<String>,
 ) -> Result<SessionOutputResponse, String> {
-    state
+    match state
         .bridge
         .get_session_output(&id, lines, format.as_deref())
         .await
-        .map_err(|e| e.to_string())
+    {
+        Ok(resp) => Ok(resp),
+        Err(daemon_err) => {
+            let app_dir = state.bridge.app_dir().to_path_buf();
+            let sid = id.clone();
+            let fmt_owned = format.clone();
+            let fallback = tokio::task::spawn_blocking(move || {
+                build_snapshot_session_output(&app_dir, &sid, lines, fmt_owned.as_deref())
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(resp) = fallback {
+                Ok(resp)
+            } else {
+                Err(daemon_err.to_string())
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -733,6 +844,19 @@ async fn resolve_local_media(
 ) -> Result<LocalMediaInfo, String> {
     tokio::task::spawn_blocking(move || {
         media_protocol::resolve_local_media(&path, root.as_deref(), artifact_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_session_media(
+    root: String,
+    artifact_dir: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<WorkspaceMediaEntry>, String> {
+    tokio::task::spawn_blocking(move || {
+        media_protocol::list_session_media(&root, artifact_dir.as_deref(), limit)
     })
     .await
     .map_err(|e| e.to_string())
@@ -1051,6 +1175,78 @@ async fn load_font_face_bytes(id: String) -> Result<tauri::ipc::Response, String
 }
 
 // ============================================================================
+// Cross-Agent Slash Command Discovery & Clean PTY Delivery
+// ============================================================================
+
+#[tauri::command]
+async fn list_agent_slash_commands(
+    tool: String,
+    project_path: Option<String>,
+) -> Result<Vec<slash_commands::AgentSlashCommand>, String> {
+    tokio::task::spawn_blocking(move || {
+        slash_commands::list_agent_slash_commands(&tool, project_path.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_slash_command(
+    state: State<'_, DesktopState>,
+    id: String,
+    command: String,
+    revive: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let should_revive = revive.unwrap_or(true);
+    match slash_commands::prepare_pty_slash_payload(&command) {
+        slash_commands::SlashDeliveryPlan::LiteralKeys {
+            payload,
+            enter_delay_ms,
+        } => {
+            let pool = Arc::clone(&state.pty_pool);
+            let sid = id.clone();
+            let pay = payload.clone();
+            let first = tokio::task::spawn_blocking(move || {
+                pool.send_literal_slash_command(&sid, &pay, enter_delay_ms)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+            if matches!(first, Ok(true)) {
+                return Ok(serde_json::json!({ "sent": true, "mode": "literal" }));
+            }
+
+            if should_revive {
+                let _ = state.bridge.ensure_session(&id).await;
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                let pool_retry = Arc::clone(&state.pty_pool);
+                let sid_retry = id.clone();
+                let pay_retry = payload;
+                let second = tokio::task::spawn_blocking(move || {
+                    pool_retry.send_literal_slash_command(&sid_retry, &pay_retry, enter_delay_ms)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                if matches!(second, Ok(true)) {
+                    return Ok(serde_json::json!({ "sent": true, "mode": "literal" }));
+                }
+            }
+
+            state
+                .bridge
+                .send_session_input(&id, &command, should_revive)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        slash_commands::SlashDeliveryPlan::DaemonSend { message } => state
+            .bridge
+            .send_session_input(&id, &message, should_revive)
+            .await
+            .map_err(|e| e.to_string()),
+    }
+}
+
+// ============================================================================
 // Window Chrome & App Entrypoint
 // ============================================================================
 
@@ -1105,9 +1301,24 @@ pub fn run() {
     let pty_pool_for_watcher = Arc::clone(&pty_pool);
     let pty_pool_for_exit = Arc::clone(&pty_pool);
 
+    // Bind the authenticated loopback HTTP/1.1 Range media server synchronously
+    // BEFORE `setup()` so `bootstrap()` always returns url+token with zero race.
+    let prepared_media_server = match media_protocol::prepare_media_server() {
+        Ok(srv) => Some(srv),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Could not bind loopback media server; falling back to gato-media:// scheme"
+            );
+            None
+        }
+    };
+    let media_server_info = prepared_media_server.as_ref().map(|s| s.info.clone());
+
     let state = DesktopState {
         bridge,
         pty_pool,
+        media_server: media_server_info,
         _watcher: std::sync::Mutex::new(None),
     };
 
@@ -1117,6 +1328,9 @@ pub fn run() {
         .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 apply_platform_window_effects(&window);
+            }
+            if let Some(media_srv) = prepared_media_server {
+                media_srv.spawn();
             }
             // Pre-warm `gato serve` discovery/adoption in parallel while WKWebView is
             // still loading HTML/JS so the daemon is already warm by first live sync!
@@ -1132,6 +1346,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            load_desktop_resume_state,
+            save_desktop_resume_state,
             get_active_theme,
             list_available_themes,
             set_theme_preview,
@@ -1174,6 +1390,7 @@ pub fn run() {
             send_chat_message,
             instruct_chat_agent,
             resolve_local_media,
+            list_session_media,
             get_session_chat_timeline,
             send_acp_prompt,
             cancel_acp_turn,
@@ -1186,6 +1403,8 @@ pub fn run() {
             list_installed_fonts,
             load_font_family_faces,
             load_font_face_bytes,
+            list_agent_slash_commands,
+            send_slash_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Gato Desktop");
@@ -1194,12 +1413,48 @@ pub fn run() {
         RunEvent::ExitRequested { .. } => {
             tracing::debug!("Flushing terminal snapshots before exit request");
             pty_pool_for_exit.flush_all_snapshots_on_exit();
+            let _ = resume_state::flush_pending_chat_history_saves(
+                std::time::Duration::from_millis(200),
+            );
         }
         RunEvent::Exit => {
             tracing::info!("Flushing snapshots and detaching all warm PTY clients before exit");
             pty_pool_for_exit.flush_all_snapshots_on_exit();
+            let _ = resume_state::flush_pending_chat_history_saves(
+                std::time::Duration::from_millis(200),
+            );
             pty_pool_for_exit.detach_all();
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn snapshot_session_output_fallback_strips_ansi_and_respects_lines_and_format() {
+        let tmp = TempDir::new().expect("tempdir");
+        assert!(build_snapshot_session_output(tmp.path(), "missing", None, Some("text")).is_none());
+
+        let vt = b"\x1b[32mline 1\x1b[0m\r\n\x1b[33mline 2\x1b[0m\r\n\x1b[34mline 3\x1b[0m\r\n";
+        session_snapshots::save_snapshot_sync(tmp.path(), "stopped-1", "agent", vt).unwrap();
+
+        let text_out =
+            build_snapshot_session_output(tmp.path(), "stopped-1", Some(2), Some("text"))
+                .expect("text fallback");
+        assert_eq!(text_out.format, "text");
+        assert_eq!(text_out.lines, 2);
+        assert_eq!(text_out.content, "line 2\nline 3");
+        assert!(!text_out.content.contains('\x1b'));
+
+        let ansi_out =
+            build_snapshot_session_output(tmp.path(), "stopped-1", Some(10), Some("ansi"))
+                .expect("ansi fallback");
+        assert_eq!(ansi_out.format, "ansi");
+        assert_eq!(ansi_out.lines, 3);
+        assert!(ansi_out.content.contains("\x1b[32m"));
+    }
 }

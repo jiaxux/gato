@@ -126,6 +126,12 @@ pub enum ClientReq {
         format: CaptureFormat,
         include_scrollback: bool,
     },
+    SendKeys {
+        name: String,
+        tokens: Vec<String>,
+        literal: bool,
+        enter_delay_ms: Option<u64>,
+    },
     Resize {
         name: String,
         cols: u16,
@@ -738,6 +744,43 @@ pub fn capture_vt_snapshot(sock: &Path, name: &str) -> Result<AttachSnapshot> {
 
 #[cfg(not(unix))]
 pub fn capture_vt_snapshot(_sock: &Path, _name: &str) -> Result<AttachSnapshot> {
+    bail!("native mux daemon is only supported on Unix")
+}
+
+/// Deliver literal UTF-8 keystrokes (WITHOUT DECSET 2004 bracketed paste) to a
+/// live `gato __muxd` pane followed by `enter_delay_ms` and Enter (`\r`).
+#[cfg(unix)]
+pub fn send_keys_literal(sock: &Path, name: &str, text: &str, enter_delay_ms: u64) -> Result<()> {
+    let mut stream = std::os::unix::net::UnixStream::connect(sock)
+        .with_context(|| format!("connect mux socket {}", sock.display()))?;
+    let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+    write_control_sync(
+        &mut stream,
+        &ClientReq::SendKeys {
+            name: name.to_string(),
+            tokens: vec![text.to_string()],
+            literal: true,
+            enter_delay_ms: Some(enter_delay_ms),
+        },
+    )
+    .with_context(|| format!("send SendKeys(literal) for mux session '{name}'"))?;
+    match read_daemon_resp_sync(&mut stream)
+        .with_context(|| format!("read SendKeys response for mux session '{name}'"))?
+    {
+        DaemonResp::Ok => Ok(()),
+        DaemonResp::Err { message } => bail!("mux send_keys '{name}' failed: {message}"),
+        other => bail!("unexpected response to mux SendKeys for '{name}': {other:?}"),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn send_keys_literal(
+    _sock: &Path,
+    _name: &str,
+    _text: &str,
+    _enter_delay_ms: u64,
+) -> Result<()> {
     bail!("native mux daemon is only supported on Unix")
 }
 

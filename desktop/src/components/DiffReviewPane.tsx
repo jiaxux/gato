@@ -29,6 +29,11 @@ import {
   type ThemePalette,
 } from "../lib/ipc";
 import type { NotifyFn } from "../lib/uiTypes";
+import {
+  getSessionViewState,
+  updateSessionViewState,
+  type PersistedDiffComment,
+} from "../lib/workspaceState";
 
 export interface DiffReviewPaneProps {
   session: GatoSession;
@@ -49,14 +54,7 @@ interface ParsedDiffLine {
   anchorLine: number | null;
 }
 
-interface DiffReviewComment {
-  id: string;
-  filePath: string;
-  line: number;
-  side: "new" | "old";
-  codeSnippet: string;
-  body: string;
-}
+type DiffReviewComment = PersistedDiffComment;
 
 interface BranchEntry {
   name: string;
@@ -220,15 +218,19 @@ function splitPathParts(path: string): { fileName: string; dir: string } {
 const DiffCommentComposer = memo(function DiffCommentComposer({
   filePath,
   line,
+  initialText = "",
+  onDraftChange,
   onSave,
   onCancel,
 }: {
   filePath: string;
   line: number;
+  initialText?: string;
+  onDraftChange?: (text: string) => void;
   onSave: (body: string) => void;
   onCancel: () => void;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() => initialText);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
@@ -269,7 +271,11 @@ const DiffCommentComposer = memo(function DiffCommentComposer({
         ref={inputRef}
         rows={2}
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => {
+          const next = e.target.value;
+          setText(next);
+          onDraftChange?.(next);
+        }}
         onKeyDown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
             e.preventDefault();
@@ -318,6 +324,8 @@ interface DiffLineRowProps {
   filePath: string;
   anchoredComments: DiffReviewComment[] | undefined;
   isComposerOpen: boolean;
+  composerInitialText?: string;
+  onComposerDraftChange: (text: string) => void;
   onOpenComposer: (line: ParsedDiffLine, side: "new" | "old") => void;
   onDeleteComment: (id: string) => void;
   onSaveComment: (body: string) => void;
@@ -329,6 +337,8 @@ const DiffLineRow = memo(function DiffLineRow({
   filePath,
   anchoredComments,
   isComposerOpen,
+  composerInitialText,
+  onComposerDraftChange,
   onOpenComposer,
   onDeleteComment,
   onSaveComment,
@@ -467,8 +477,11 @@ const DiffLineRow = memo(function DiffLineRow({
       {/* Active inline Liquid Glass comment composer */}
       {isComposerOpen && line.anchorLine !== null && (
         <DiffCommentComposer
+          key={`${filePath}:${line.key}`}
           filePath={filePath}
           line={line.anchorLine}
+          initialText={composerInitialText}
+          onDraftChange={onComposerDraftChange}
           onSave={onSaveComment}
           onCancel={onCancelComposer}
         />
@@ -483,6 +496,12 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
   onNotify,
   onSentToAgent,
 }) => {
+  const initialViewRef = useRef<ReturnType<typeof getSessionViewState> | null>(null);
+  if (initialViewRef.current === null) {
+    initialViewRef.current = getSessionViewState(session.id);
+  }
+  const initialView = initialViewRef.current;
+
   const [diffResp, setDiffResp] = useState<DiffFilesResponse | null>(null);
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
@@ -492,31 +511,65 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
 
-  const [showFileList, setShowFileList] = useState(!compact);
+  const [showFileList, setShowFileList] = useState<boolean>(
+    () => initialView.diffShowFileList ?? !compact
+  );
   const [branches, setBranches] = useState<BranchEntry[]>([]);
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
   const [changingBase, setChangingBase] = useState(false);
 
-  // Orca click-to-comment review queue (persisted per session during pane lifetime)
-  const [comments, setComments] = useState<DiffReviewComment[]>([]);
+  // Orca click-to-comment review queue (persisted per session in workspaceState)
+  const [comments, setComments] = useState<DiffReviewComment[]>(
+    () => initialView.diffComments
+  );
   const [activeComposer, setActiveComposer] = useState<{
     lineKey: string;
     filePath: string;
     line: number;
     side: "new" | "old";
     codeSnippet: string;
-  } | null>(null);
+    initialText: string;
+  } | null>(() =>
+    initialView.diffComposerDraft
+      ? {
+          lineKey: initialView.diffComposerDraft.lineKey,
+          filePath: initialView.diffComposerDraft.filePath,
+          line: initialView.diffComposerDraft.line,
+          side: initialView.diffComposerDraft.side,
+          codeSnippet: initialView.diffComposerDraft.codeSnippet,
+          initialText: initialView.diffComposerDraft.text,
+        }
+      : null
+  );
   const [visibleLineLimit, setVisibleLineLimit] = useState(INITIAL_DIFF_LINES);
   const [sendingReview, setSendingReview] = useState(false);
 
   const branchMenuRef = useRef<HTMLDivElement | null>(null);
+  const diffStreamRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
+  const sessionIdRef = useRef(session.id);
+  sessionIdRef.current = session.id;
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
+  const prevSessionIdRef = useRef(session.id);
   const diffListReqSeqRef = useRef(0);
   const branchesReqSeqRef = useRef(0);
   const selectedFileRef = useRef<DiffFileSummary | null>(selectedFile);
   selectedFileRef.current = selectedFile;
+  const commentsRef = useRef<DiffReviewComment[]>(comments);
+  commentsRef.current = comments;
+  const showFileListRef = useRef<boolean>(showFileList);
+  showFileListRef.current = showFileList;
   const activeComposerRef = useRef(activeComposer);
   activeComposerRef.current = activeComposer;
+  const preferredFileRef = useRef<{ path: string | null; repoName: string | null }>({
+    path: initialView.diffFilePath,
+    repoName: initialView.diffRepoName,
+  });
+  const pendingScrollRestoreRef = useRef<number | null>(
+    initialView.diffScrollTop > 0 ? initialView.diffScrollTop : null
+  );
+  const restoringScrollRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -527,12 +580,34 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
     };
   }, []);
 
-  // Reset per-session diff state on session change (including stale branches)
+  // Hydrate per-session diff state on session change (never wiping saved comments/drafts)
   useEffect(() => {
+    if (prevSessionIdRef.current === session.id) return;
+    prevSessionIdRef.current = session.id;
     diffListReqSeqRef.current += 1;
     branchesReqSeqRef.current += 1;
-    setComments([]);
-    setActiveComposer(null);
+    const saved = getSessionViewState(session.id);
+    preferredFileRef.current = {
+      path: saved.diffFilePath,
+      repoName: saved.diffRepoName,
+    };
+    pendingScrollRestoreRef.current =
+      saved.diffScrollTop > 0 ? saved.diffScrollTop : null;
+    selectedFileRef.current = null;
+    setShowFileList(saved.diffShowFileList ?? !compactRef.current);
+    setComments(saved.diffComments);
+    setActiveComposer(
+      saved.diffComposerDraft
+        ? {
+            lineKey: saved.diffComposerDraft.lineKey,
+            filePath: saved.diffComposerDraft.filePath,
+            line: saved.diffComposerDraft.line,
+            side: saved.diffComposerDraft.side,
+            codeSnippet: saved.diffComposerDraft.codeSnippet,
+            initialText: saved.diffComposerDraft.text,
+          }
+        : null
+    );
     setSelectedFile(null);
     setFileContent(null);
     setBranches([]);
@@ -544,6 +619,59 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
   useEffect(() => {
     setVisibleLineLimit(INITIAL_DIFF_LINES);
   }, [selectedFile?.path, selectedFile?.repo_name]);
+
+  // Restore saved diff scroll position once selected file content renders
+  useEffect(() => {
+    if (loadingFile || !fileContent || !selectedFile) return;
+    const targetTop = pendingScrollRestoreRef.current;
+    if (targetTop === null) return;
+    pendingScrollRestoreRef.current = null;
+    restoringScrollRef.current = true;
+    let innerRaf: number | null = null;
+    const outerRaf = window.requestAnimationFrame(() => {
+      const el = diffStreamRef.current;
+      if (el) {
+        el.scrollTop = targetTop;
+      }
+      innerRaf = window.requestAnimationFrame(() => {
+        innerRaf = null;
+        restoringScrollRef.current = false;
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(outerRaf);
+      if (innerRaf !== null) {
+        window.cancelAnimationFrame(innerRaf);
+      }
+      restoringScrollRef.current = false;
+    };
+  }, [selectedFile?.path, selectedFile?.repo_name, loadingFile, fileContent]);
+
+  const handleDiffStreamScroll = useCallback(() => {
+    if (restoringScrollRef.current) return;
+    const el = diffStreamRef.current;
+    if (!el) return;
+    updateSessionViewState(sessionIdRef.current, {
+      diffScrollTop: Math.max(0, Math.round(el.scrollTop)),
+    });
+  }, []);
+
+  const handleSelectDiffFile = useCallback((file: DiffFileSummary) => {
+    selectedFileRef.current = file;
+    preferredFileRef.current = {
+      path: file.path,
+      repoName: file.repo_name ?? null,
+    };
+    pendingScrollRestoreRef.current = 0;
+    setSelectedFile(file);
+    setActiveComposer(null);
+    updateSessionViewState(sessionIdRef.current, {
+      diffFilePath: file.path,
+      diffRepoName: file.repo_name ?? null,
+      diffScrollTop: 0,
+      diffComposerDraft: null,
+    });
+  }, []);
 
   // Close branch menu on outside click
   useEffect(() => {
@@ -566,15 +694,47 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
       const resp = await gatoIpc.listDiffFiles(session.id);
       if (!mountedRef.current || reqSeq !== diffListReqSeqRef.current) return;
       setDiffResp(resp);
-      setSelectedFile((prev) => {
-        if (prev) {
-          const match = resp.files.find(
+      const prev = selectedFileRef.current;
+      const pref = preferredFileRef.current;
+      let nextSelected: DiffFileSummary | null = null;
+      if (prev) {
+        nextSelected =
+          resp.files.find(
             (f) => f.path === prev.path && f.repo_name === prev.repo_name
-          );
-          if (match) return match;
-        }
-        return resp.files[0] ?? null;
-      });
+          ) ?? null;
+      }
+      if (!nextSelected && pref.path) {
+        nextSelected =
+          resp.files.find(
+            (f) =>
+              f.path === pref.path &&
+              (pref.repoName === null || (f.repo_name ?? null) === pref.repoName)
+          ) ??
+          resp.files.find((f) => f.path === pref.path) ??
+          null;
+      }
+      if (!nextSelected) {
+        nextSelected = resp.files[0] ?? null;
+      }
+      selectedFileRef.current = nextSelected;
+      setSelectedFile(nextSelected);
+
+      const nextPath = nextSelected?.path ?? null;
+      const nextRepo = nextSelected?.repo_name ?? null;
+      if (pref.path && nextPath !== pref.path) {
+        pendingScrollRestoreRef.current = null;
+      }
+      const stored = getSessionViewState(session.id);
+      if (
+        nextPath !== null &&
+        (stored.diffFilePath !== nextPath || stored.diffRepoName !== nextRepo)
+      ) {
+        preferredFileRef.current = { path: nextPath, repoName: nextRepo };
+        updateSessionViewState(session.id, {
+          diffFilePath: nextPath,
+          diffRepoName: nextRepo,
+        });
+      }
     } catch (err) {
       if (!mountedRef.current || reqSeq !== diffListReqSeqRef.current) return;
       setListError(err instanceof Error ? err.message : String(err));
@@ -727,19 +887,48 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
     (line: ParsedDiffLine, side: "new" | "old") => {
       const file = selectedFileRef.current;
       if (!file || line.anchorLine === null) return;
+      const existing = activeComposerRef.current;
+      if (
+        existing &&
+        existing.filePath === file.path &&
+        existing.lineKey === line.key
+      ) {
+        return;
+      }
       setActiveComposer({
         lineKey: line.key,
         filePath: file.path,
         line: line.anchorLine,
         side,
         codeSnippet: line.text,
+        initialText: "",
       });
+      updateSessionViewState(sessionIdRef.current, { diffComposerDraft: null });
     },
     []
   );
 
+  const handleComposerDraftChange = useCallback((text: string) => {
+    const composer = activeComposerRef.current;
+    if (!composer) return;
+    updateSessionViewState(sessionIdRef.current, {
+      diffComposerDraft:
+        text.length > 0
+          ? {
+              lineKey: composer.lineKey,
+              filePath: composer.filePath,
+              line: composer.line,
+              side: composer.side,
+              codeSnippet: composer.codeSnippet,
+              text,
+            }
+          : null,
+    });
+  }, []);
+
   const handleCancelComposer = useCallback(() => {
     setActiveComposer(null);
+    updateSessionViewState(sessionIdRef.current, { diffComposerDraft: null });
   }, []);
 
   const handleSaveComment = useCallback((rawBody: string) => {
@@ -755,12 +944,36 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
       codeSnippet: composer.codeSnippet.trim().slice(0, 120),
       body,
     };
-    setComments((prev) => [...prev, nextComment]);
+    const next = [...commentsRef.current, nextComment];
+    commentsRef.current = next;
+    setComments(next);
     setActiveComposer(null);
+    updateSessionViewState(
+      sessionIdRef.current,
+      { diffComments: next, diffComposerDraft: null },
+      { immediate: true }
+    );
   }, []);
 
   const handleDeleteComment = useCallback((id: string) => {
-    setComments((prev) => prev.filter((c) => c.id !== id));
+    const next = commentsRef.current.filter((c) => c.id !== id);
+    commentsRef.current = next;
+    setComments(next);
+    updateSessionViewState(
+      sessionIdRef.current,
+      { diffComments: next },
+      { immediate: true }
+    );
+  }, []);
+
+  const handleClearComments = useCallback(() => {
+    commentsRef.current = [];
+    setComments([]);
+    updateSessionViewState(
+      sessionIdRef.current,
+      { diffComments: [] },
+      { immediate: true }
+    );
   }, []);
 
   const handleSendAllComments = useCallback(async () => {
@@ -780,8 +993,16 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
     try {
       await gatoIpc.sendSessionInput(session.id, payload, true);
       const count = comments.length;
-      setComments([]);
-      setActiveComposer(null);
+      updateSessionViewState(
+        session.id,
+        { diffComments: [], diffComposerDraft: null },
+        { immediate: true }
+      );
+      if (mountedRef.current && sessionIdRef.current === session.id) {
+        commentsRef.current = [];
+        setComments([]);
+        setActiveComposer(null);
+      }
       onNotify(
         `Sent ${count} review ${count === 1 ? "comment" : "comments"} to ${session.title}`,
         "success",
@@ -795,7 +1016,9 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
         session.tool
       );
     } finally {
-      setSendingReview(false);
+      if (mountedRef.current) {
+        setSendingReview(false);
+      }
     }
   }, [comments, sendingReview, session.id, session.title, session.tool, onNotify, onSentToAgent]);
 
@@ -835,7 +1058,14 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
-            onClick={() => setShowFileList((v) => !v)}
+            onClick={() => {
+              const next = !showFileListRef.current;
+              showFileListRef.current = next;
+              setShowFileList(next);
+              updateSessionViewState(sessionIdRef.current, {
+                diffShowFileList: next,
+              });
+            }}
             className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
             title={showFileList ? "Hide changed files" : "Show changed files"}
             style={{ color: "var(--gato-dimmed)" }}
@@ -975,10 +1205,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
                   <button
                     key={`${f.repo_name ?? ""}:${f.path}`}
                     type="button"
-                    onClick={() => {
-                      setSelectedFile(f);
-                      setActiveComposer(null);
-                    }}
+                    onClick={() => handleSelectDiffFile(f)}
                     className="w-full text-left px-2 py-1.5 rounded-lg flex items-start gap-2 cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
                     style={{
                       backgroundColor: isSelected
@@ -1037,7 +1264,12 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
         )}
 
         {/* Diff Stream */}
-        <div className="flex-1 min-w-0 overflow-auto pb-20">
+        <div
+          ref={diffStreamRef}
+          onScroll={handleDiffStreamScroll}
+          data-testid="diff-review-stream"
+          className="flex-1 min-w-0 overflow-auto pb-20"
+        >
           {!selectedFile ? (
             <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-2">
               <FileCode2 className="w-7 h-7" style={{ color: "var(--gato-dimmed)" }} />
@@ -1080,8 +1312,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
                         onClick={() => {
                           const list = diffResp?.files ?? [];
                           if (selectedFileIdx > 0) {
-                            setSelectedFile(list[selectedFileIdx - 1]);
-                            setActiveComposer(null);
+                            handleSelectDiffFile(list[selectedFileIdx - 1]!);
                           }
                         }}
                         disabled={selectedFileIdx <= 0}
@@ -1096,8 +1327,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
                         onClick={() => {
                           const list = diffResp?.files ?? [];
                           if (selectedFileIdx >= 0 && selectedFileIdx < list.length - 1) {
-                            setSelectedFile(list[selectedFileIdx + 1]);
-                            setActiveComposer(null);
+                            handleSelectDiffFile(list[selectedFileIdx + 1]!);
                           }
                         }}
                         disabled={
@@ -1146,13 +1376,23 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
                   const anchoredComments = lineAnchorKey
                     ? commentsForSelectedFile.get(lineAnchorKey)
                     : undefined;
+                  const isComposerOpen = Boolean(
+                    activeComposer &&
+                      activeComposer.filePath === selectedFile.path &&
+                      (activeComposer.lineKey === line.key ||
+                        (line.anchorLine !== null &&
+                          activeComposer.line === line.anchorLine &&
+                          activeComposer.side === side))
+                  );
                   return (
                     <DiffLineRow
                       key={line.key}
                       line={line}
                       filePath={selectedFile.path}
                       anchoredComments={anchoredComments}
-                      isComposerOpen={activeComposer?.lineKey === line.key}
+                      isComposerOpen={isComposerOpen}
+                      composerInitialText={isComposerOpen ? activeComposer?.initialText : undefined}
+                      onComposerDraftChange={handleComposerDraftChange}
                       onOpenComposer={handleOpenComposer}
                       onDeleteComment={handleDeleteComment}
                       onSaveComment={handleSaveComment}
@@ -1210,7 +1450,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = memo(({
             </span>
             <button
               type="button"
-              onClick={() => setComments([])}
+              onClick={handleClearComments}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] cursor-pointer hover:bg-[var(--glass-hover)]"
               style={{ color: "var(--gato-dimmed)" }}
             >

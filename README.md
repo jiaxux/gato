@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="#1-command-a-fleet-of-agents">
-  <img src="assets/logo.png" alt="Gato — Good Agents Orchestrator (Wizard Rico)" width="172">
+  <img src="assets/logo.png" alt="Gato — Good Agents Orchestrator (Rico)" width="172">
 </a>
 
 <h1>Gato</h1>
