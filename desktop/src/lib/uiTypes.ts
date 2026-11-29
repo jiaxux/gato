@@ -38,7 +38,7 @@ export type SplitRightTab =
 
 export type SidebarGroupMode = "project" | "manual" | "org";
 
-export type SidebarSortMode = "attention" | "newest" | "alphabetical";
+export type SidebarSortMode = "manual" | "attention" | "newest" | "alphabetical";
 
 export type ToastTone = "info" | "success" | "error";
 

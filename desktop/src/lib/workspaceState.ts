@@ -231,6 +231,15 @@ export interface GlobalLayoutState {
   sidebarCollapsed: boolean;
   chatDrawerOpen: boolean;
   chatDrawerWide?: boolean;
+  /** User-defined drag order of session IDs in the left sidebar (never auto-reordered). */
+  sidebarSessionOrder?: string[];
+  /** User-defined drag order of workspace group headers keyed by SidebarGroupMode. */
+  sidebarGroupOrder?: Record<string, string[]>;
+}
+
+export interface SidebarOrderSnapshot {
+  sessionOrder: string[];
+  groupOrder: Record<string, string[]>;
 }
 
 export interface WorkspaceState {
@@ -857,6 +866,38 @@ export function pruneSessionViews(
   return kept;
 }
 
+const MAX_SIDEBAR_SESSION_ORDER = 500;
+const MAX_SIDEBAR_GROUP_ORDER_PER_MODE = 200;
+const ALLOWED_GROUP_ORDER_MODES = new Set(["project", "manual", "org"]);
+
+function sanitizeOrderList(raw: unknown, maxLen: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 256 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxLen) break;
+  }
+  return out;
+}
+
+function sanitizeSidebarGroupOrderMap(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [mode, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!ALLOWED_GROUP_ORDER_MODES.has(mode)) continue;
+    const clean = sanitizeOrderList(list, MAX_SIDEBAR_GROUP_ORDER_PER_MODE);
+    if (clean.length > 0) {
+      out[mode] = clean;
+    }
+  }
+  return out;
+}
+
 export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
   if (!raw || typeof raw !== "object") {
     return createDefaultWorkspaceState();
@@ -874,6 +915,12 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
   const defaultSplitRatio = clampSplitRatio(obj.defaultSplitRatio);
   const needsChatDefaultMigration = obj.chatDefaultMigrated !== true;
 
+  const cleanSessionOrder = sanitizeOrderList(
+    rawLayout.sidebarSessionOrder,
+    MAX_SIDEBAR_SESSION_ORDER
+  );
+  const cleanGroupOrder = sanitizeSidebarGroupOrderMap(rawLayout.sidebarGroupOrder);
+
   const layout: GlobalLayoutState = {
     sidebarWidth: clampSidebarWidth(rawLayout.sidebarWidth),
     sidebarCollapsed:
@@ -884,6 +931,10 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
       typeof rawLayout.chatDrawerOpen === "boolean" ? rawLayout.chatDrawerOpen : false,
     chatDrawerWide:
       typeof rawLayout.chatDrawerWide === "boolean" ? rawLayout.chatDrawerWide : false,
+    ...(cleanSessionOrder.length > 0 ? { sidebarSessionOrder: cleanSessionOrder } : {}),
+    ...(Object.keys(cleanGroupOrder).length > 0
+      ? { sidebarGroupOrder: cleanGroupOrder }
+      : {}),
   };
 
   const sessions: Record<string, SessionViewState> = {};
@@ -952,6 +1003,58 @@ let lastMirroredDiskJson: string | null = null;
 
 const bookmarkSnapshotCache = new Map<string, SessionBookmarkSnapshot>();
 const bookmarkListeners = new Map<string, Set<() => void>>();
+
+const EMPTY_SIDEBAR_ORDER: SidebarOrderSnapshot = {
+  sessionOrder: [],
+  groupOrder: {},
+};
+let sidebarOrderSnapshotCache: SidebarOrderSnapshot = EMPTY_SIDEBAR_ORDER;
+const sidebarOrderListeners = new Set<() => void>();
+
+function sidebarOrderSnapshotsEqual(
+  a: SidebarOrderSnapshot,
+  b: SidebarOrderSnapshot
+): boolean {
+  if (a.sessionOrder.length !== b.sessionOrder.length) return false;
+  for (let i = 0; i < a.sessionOrder.length; i += 1) {
+    if (a.sessionOrder[i] !== b.sessionOrder[i]) return false;
+  }
+  const aKeys = Object.keys(a.groupOrder);
+  const bKeys = Object.keys(b.groupOrder);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    const la = a.groupOrder[k];
+    const lb = b.groupOrder[k];
+    if (!lb || !la || la.length !== lb.length) return false;
+    for (let i = 0; i < la.length; i += 1) {
+      if (la[i] !== lb[i]) return false;
+    }
+  }
+  return true;
+}
+
+function syncSidebarOrderCache(state: WorkspaceState): void {
+  const next: SidebarOrderSnapshot = {
+    sessionOrder: state.layout.sidebarSessionOrder ?? [],
+    groupOrder: state.layout.sidebarGroupOrder ?? {},
+  };
+  if (sidebarOrderSnapshotsEqual(sidebarOrderSnapshotCache, next)) {
+    return;
+  }
+  sidebarOrderSnapshotCache = {
+    sessionOrder: [...next.sessionOrder],
+    groupOrder: Object.fromEntries(
+      Object.entries(next.groupOrder).map(([k, v]) => [k, [...v]])
+    ),
+  };
+  for (const cb of sidebarOrderListeners) {
+    try {
+      cb();
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
 
 function buildBookmarkSnapshot(
   sessionId: string,
@@ -1043,6 +1146,7 @@ function syncAllBookmarkCaches(state: WorkspaceState): void {
       notifySessionBookmarkListeners(id);
     }
   }
+  syncSidebarOrderCache(state);
 }
 
 function resetCacheIfStorageSwapped(store: Storage | null): void {
@@ -1063,6 +1167,7 @@ function resetCacheIfStorageSwapped(store: Storage | null): void {
     diskDirty = false;
     lastMirroredDiskJson = null;
     bookmarkSnapshotCache.clear();
+    sidebarOrderSnapshotCache = EMPTY_SIDEBAR_ORDER;
   }
 }
 
@@ -1090,6 +1195,8 @@ export function resetWorkspaceStateCacheForTests(): void {
   lastMirroredDiskJson = null;
   bookmarkSnapshotCache.clear();
   bookmarkListeners.clear();
+  sidebarOrderSnapshotCache = EMPTY_SIDEBAR_ORDER;
+  sidebarOrderListeners.clear();
 }
 
 function serializeCappedForDisk(state: WorkspaceState): string {
@@ -1928,11 +2035,21 @@ export function reconcileWorkspaceStateWithDisk(
     localIsFreshEmpty || (local.selectedProfile === "all" && Object.keys(local.sessions).length === 0)
       ? disk.selectedProfile
       : local.selectedProfile;
+  const mergedGroupOrder: Record<string, string[]> = {
+    ...(disk.layout.sidebarGroupOrder ?? {}),
+    ...(local.layout.sidebarGroupOrder ?? {}),
+  };
+  const mergedSessionOrder =
+    (local.layout.sidebarSessionOrder?.length ?? 0) > 0
+      ? local.layout.sidebarSessionOrder
+      : (disk.layout.sidebarSessionOrder ?? []);
   const layout: GlobalLayoutState = localIsFreshEmpty
     ? { ...disk.layout }
     : {
         ...local.layout,
         chatDrawerWide: local.layout.chatDrawerWide ?? disk.layout.chatDrawerWide ?? false,
+        sidebarSessionOrder: mergedSessionOrder,
+        sidebarGroupOrder: mergedGroupOrder,
       };
 
   const merged = normalizeWorkspaceState({
@@ -2008,12 +2125,24 @@ export function pruneStaleSessionViews(
     }
   }
 
-  if (!removedAny) {
+  const prevOrder = current.layout.sidebarSessionOrder ?? [];
+  const nextOrder = prevOrder.filter(
+    (id) =>
+      liveSessionIds.has(id) ||
+      id === protectedActive ||
+      id === current.selectedSessionId
+  );
+  const prunedOrder = nextOrder.length !== prevOrder.length;
+
+  if (!removedAny && !prunedOrder) {
     return current;
   }
 
   const next: WorkspaceState = {
     ...current,
+    layout: prunedOrder
+      ? { ...current.layout, sidebarSessionOrder: nextOrder }
+      : current.layout,
     sessions: nextSessions,
   };
 
@@ -2085,6 +2214,103 @@ export function subscribeSessionBookmark(
   };
 }
 
+/** Read current custom sidebar drag order (sessions + groups) for `useSyncExternalStore`. */
+export function getSidebarOrderSnapshot(): SidebarOrderSnapshot {
+  ensureCachedState();
+  return sidebarOrderSnapshotCache;
+}
+
+/** Subscribe to sidebar custom drag order changes (fires only when order actually changes). */
+export function subscribeSidebarOrder(listener: () => void): () => void {
+  sidebarOrderListeners.add(listener);
+  return () => {
+    sidebarOrderListeners.delete(listener);
+  };
+}
+
+/**
+ * Pure helper: reorder `draggedId` relative to `targetId` (`"before"` / `"after"`)
+ * inside `visibleIds`, while preserving relative positions of any off-screen /
+ * other-group / other-profile IDs already stored in `existingOrder`.
+ */
+export function reorderStringList(
+  visibleIds: readonly string[],
+  draggedId: string,
+  targetId: string,
+  position: "before" | "after",
+  existingOrder: readonly string[] = []
+): string[] {
+  if (!draggedId || !targetId || draggedId === targetId) {
+    return existingOrder.length > 0 ? [...existingOrder] : [...visibleIds];
+  }
+  const visible = visibleIds.filter((id, idx) => Boolean(id) && visibleIds.indexOf(id) === idx);
+  if (!visible.includes(draggedId) || !visible.includes(targetId)) {
+    return existingOrder.length > 0 ? [...existingOrder] : visible;
+  }
+
+  const withoutDragged = visible.filter((id) => id !== draggedId);
+  const targetIdx = withoutDragged.indexOf(targetId);
+  const insertAt = position === "before" ? targetIdx : targetIdx + 1;
+  const nextVisible = [
+    ...withoutDragged.slice(0, insertAt),
+    draggedId,
+    ...withoutDragged.slice(insertAt),
+  ];
+
+  const visibleSet = new Set(nextVisible);
+  const merged: string[] = [];
+  let visibleCursor = 0;
+  for (const id of existingOrder) {
+    if (visibleSet.has(id)) {
+      if (visibleCursor < nextVisible.length) {
+        merged.push(nextVisible[visibleCursor]!);
+        visibleCursor += 1;
+      }
+    } else if (!merged.includes(id)) {
+      merged.push(id);
+    }
+  }
+  while (visibleCursor < nextVisible.length) {
+    const id = nextVisible[visibleCursor]!;
+    if (!merged.includes(id)) {
+      merged.push(id);
+    }
+    visibleCursor += 1;
+  }
+  return merged;
+}
+
+/** Persist custom sidebar session drag order immediately (localStorage + Rust disk mirror). */
+export function setSidebarSessionOrder(
+  order: readonly string[],
+  storage?: Storage | null
+): WorkspaceState {
+  const clean = sanitizeOrderList(order, MAX_SIDEBAR_SESSION_ORDER);
+  return patchGlobalLayout({ sidebarSessionOrder: clean }, storage);
+}
+
+/** Persist custom sidebar group drag order for one group mode immediately. */
+export function setSidebarGroupOrder(
+  groupMode: string,
+  order: readonly string[],
+  storage?: Storage | null
+): WorkspaceState {
+  if (!ALLOWED_GROUP_ORDER_MODES.has(groupMode)) {
+    return ensureCachedState();
+  }
+  const current = ensureCachedState();
+  const clean = sanitizeOrderList(order, MAX_SIDEBAR_GROUP_ORDER_PER_MODE);
+  return patchGlobalLayout(
+    {
+      sidebarGroupOrder: {
+        ...(current.layout.sidebarGroupOrder ?? {}),
+        [groupMode]: clean,
+      },
+    },
+    storage
+  );
+}
+
 // ============================================================================
 // Global Layout & Selection Persistence
 // ============================================================================
@@ -2094,11 +2320,20 @@ export function getGlobalLayoutState(): GlobalLayoutState {
   return ensureCachedState().layout;
 }
 
-/** Immutably patch global layout fields (`sidebarWidth`, `sidebarCollapsed`, `chatDrawerOpen`, `chatDrawerWide`). */
+/** Immutably patch global layout fields (`sidebarWidth`, `sidebarCollapsed`, `chatDrawerOpen`, `chatDrawerWide`, sidebar orders). */
 export function updateGlobalLayout(
   state: WorkspaceState,
   patch: GlobalLayoutPatch
 ): WorkspaceState {
+  const nextSessionOrder =
+    patch.sidebarSessionOrder !== undefined
+      ? sanitizeOrderList(patch.sidebarSessionOrder, MAX_SIDEBAR_SESSION_ORDER)
+      : (state.layout.sidebarSessionOrder ?? []);
+  const nextGroupOrder =
+    patch.sidebarGroupOrder !== undefined
+      ? sanitizeSidebarGroupOrderMap(patch.sidebarGroupOrder)
+      : (state.layout.sidebarGroupOrder ?? {});
+
   return {
     ...state,
     layout: {
@@ -2118,6 +2353,10 @@ export function updateGlobalLayout(
         patch.chatDrawerWide !== undefined
           ? Boolean(patch.chatDrawerWide)
           : Boolean(state.layout.chatDrawerWide),
+      ...(nextSessionOrder.length > 0 ? { sidebarSessionOrder: nextSessionOrder } : {}),
+      ...(Object.keys(nextGroupOrder).length > 0
+        ? { sidebarGroupOrder: nextGroupOrder }
+        : {}),
     },
   };
 }
@@ -2203,7 +2442,9 @@ export function removeSessionViewState(
 
   const hadEntry = id in current.sessions;
   const wasSelected = current.selectedSessionId === id;
-  if (!hadEntry && !wasSelected) {
+  const prevOrder = current.layout.sidebarSessionOrder ?? [];
+  const inOrder = prevOrder.includes(id);
+  if (!hadEntry && !wasSelected && !inOrder) {
     return current;
   }
 
@@ -2214,6 +2455,12 @@ export function removeSessionViewState(
     {
       ...current,
       selectedSessionId: wasSelected ? null : current.selectedSessionId,
+      layout: inOrder
+        ? {
+            ...current.layout,
+            sidebarSessionOrder: prevOrder.filter((sid) => sid !== id),
+          }
+        : current.layout,
       sessions: nextSessions,
     },
     storage

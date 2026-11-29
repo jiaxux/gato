@@ -38,6 +38,7 @@ import {
   GitCompare,
   GitFork,
   Globe,
+  GripVertical,
   Layers,
   Loader2,
   MessageSquare,
@@ -83,13 +84,18 @@ import {
   formatRelativeLeftAge,
   formatSessionBookmarkTooltip,
   getSessionBookmarkSnapshot,
+  getSidebarOrderSnapshot,
+  reorderStringList,
+  setSidebarGroupOrder,
+  setSidebarSessionOrder,
   subscribeSessionBookmark,
+  subscribeSidebarOrder,
   type SessionResumeSummaryKind,
 } from "../lib/workspaceState";
 import { isSessionSnoozed } from "../state/useGatoStore";
 
 const GROUP_MODE_STORAGE_KEY = "gato.desktop.sidebarGroupMode";
-const SORT_MODE_STORAGE_KEY = "gato.desktop.sidebarSortMode";
+const SORT_MODE_STORAGE_KEY = "gato.desktop.sidebarSortMode.v2";
 
 // ============================================================================
 // Leaf-Isolated Shared Clocks (useSyncExternalStore)
@@ -297,6 +303,13 @@ function activityTimestamp(s: GatoSession): number {
     if (Number.isFinite(t) && t > best) best = t;
   }
   return best;
+}
+
+/** Immutable creation timestamp for stable tie-breaking (never shifts on status or clicks). */
+function createdTimestamp(s: GatoSession): number {
+  if (!s.created_at) return 0;
+  const t = Date.parse(s.created_at);
+  return Number.isFinite(t) ? t : 0;
 }
 
 function statusAttentionPriority(s: GatoSession): number {
@@ -582,6 +595,14 @@ interface SessionCardProps {
   gitStatus: GitQuickStatus | undefined;
   snoozed: boolean;
   shelfVariant?: ShelfVariant;
+  dragGroupKey?: string;
+  isDragging?: boolean;
+  dropIndicator?: "before" | "after" | null;
+  onDragPointerDown?: (
+    e: React.PointerEvent<HTMLDivElement>,
+    sessionId: string,
+    groupKey: string
+  ) => void;
   onSelect: (id: string) => void;
   onActivate?: (id: string) => void;
   onContextMenu: (e: React.MouseEvent, session: GatoSession) => void;
@@ -600,6 +621,10 @@ const SessionCard = memo(function SessionCard({
   gitStatus,
   snoozed,
   shelfVariant,
+  dragGroupKey,
+  isDragging = false,
+  dropIndicator = null,
+  onDragPointerDown,
   onSelect,
   onActivate,
   onContextMenu,
@@ -631,6 +656,12 @@ const SessionCard = memo(function SessionCard({
       role="button"
       tabIndex={0}
       data-session-id={session.id}
+      data-drag-group={dragGroupKey}
+      onPointerDown={
+        dragGroupKey && onDragPointerDown
+          ? (e) => onDragPointerDown(e, session.id, dragGroupKey)
+          : undefined
+      }
       onClick={() => onSelect(session.id)}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
@@ -646,9 +677,11 @@ const SessionCard = memo(function SessionCard({
         }
       }}
       onContextMenu={(e) => onContextMenu(e, session)}
-      className={`group relative mx-1.5 my-[2px] flex cursor-pointer items-center gap-2.5 rounded-[11px] px-2.5 py-[7px] text-left outline-none transition-colors duration-100 focus:ring-1 focus:ring-inset focus:ring-[rgb(var(--gato-accent-rgb)/0.65)] ${
+      className={`group relative mx-1.5 my-[2px] flex cursor-pointer items-center gap-2.5 rounded-[11px] px-2.5 py-[7px] text-left outline-none transition-[background-color,opacity,transform] duration-100 focus:ring-1 focus:ring-inset focus:ring-[rgb(var(--gato-accent-rgb)/0.65)] ${
         selected ? "" : "hover:bg-[var(--glass-hover)]"
-      } ${shelfVariant ? "opacity-75 hover:opacity-100" : ""}`}
+      } ${shelfVariant ? "opacity-75 hover:opacity-100" : ""} ${
+        isDragging ? "opacity-45 scale-[0.985]" : ""
+      }`}
       style={
         selected
           ? {
@@ -660,6 +693,26 @@ const SessionCard = memo(function SessionCard({
           : undefined
       }
     >
+      {/* Crisp drag-and-drop insertion indicator (zero backdrop-filter) */}
+      {dropIndicator && (
+        <span
+          aria-hidden
+          data-testid="sidebar-drop-indicator"
+          data-drop-position={dropIndicator}
+          className={`pointer-events-none absolute right-2 left-2 z-20 h-[2px] rounded-full ${
+            dropIndicator === "before" ? "-top-[2px]" : "-bottom-[2px]"
+          }`}
+          style={{
+            backgroundColor: "var(--gato-accent)",
+            boxShadow: "0 0 8px rgb(var(--gato-accent-rgb) / 0.7)",
+          }}
+        >
+          <span
+            className="absolute -top-[2px] -left-[1px] h-[6px] w-[6px] rounded-full"
+            style={{ backgroundColor: "var(--gato-accent)" }}
+          />
+        </span>
+      )}
       {/* Inset luminous left selection bar */}
       {selected && (
         <span
@@ -933,6 +986,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     try {
       const saved = localStorage.getItem(SORT_MODE_STORAGE_KEY);
       if (
+        saved === "manual" ||
         saved === "attention" ||
         saved === "newest" ||
         saved === "alphabetical"
@@ -942,8 +996,36 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     } catch {
       // ignore
     }
-    return "attention";
+    return "manual";
   });
+
+  const sidebarOrder = useSyncExternalStore(
+    subscribeSidebarOrder,
+    getSidebarOrderSnapshot,
+    getSidebarOrderSnapshot
+  );
+
+  // Pointer-event drag-and-drop state (macOS WKWebView safe, 5px drag threshold)
+  const [activeDrag, setActiveDrag] = useState<{
+    kind: "session" | "group";
+    id: string;
+    groupKey: string;
+  } | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    kind: "session" | "group";
+    id: string;
+    groupKey: string;
+    position: "before" | "after";
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const [collapsedGroups, setCollapsedGroups] = useState<
     Record<string, boolean>
@@ -1053,11 +1135,39 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       }
     }
 
+    const savedSessionIndex = new Map<string, number>();
+    sidebarOrder.sessionOrder.forEach((id, idx) => savedSessionIndex.set(id, idx));
+
     const orderIndex = new Map<string, number>();
     workspaceOrdering.forEach((key, idx) => orderIndex.set(key, idx));
 
     const sortSessions = (arr: GatoSession[]) => {
       arr.sort((a, b) => {
+        if (sortMode === "manual") {
+          // Strict user-controlled order: NEVER reorders on status changes, clicks, or activity.
+          const sa = savedSessionIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+          const sb = savedSessionIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+          if (sa !== sb) return sa - sb;
+
+          if (orderIndex.size > 0) {
+            const oa =
+              orderIndex.get(a.id) ??
+              orderIndex.get(a.project_path) ??
+              Number.MAX_SAFE_INTEGER;
+            const ob =
+              orderIndex.get(b.id) ??
+              orderIndex.get(b.project_path) ??
+              Number.MAX_SAFE_INTEGER;
+            if (oa !== ob) return oa - ob;
+          }
+
+          // Immutable creation order ascending so brand-new chats append at the bottom.
+          const ca = createdTimestamp(a);
+          const cb = createdTimestamp(b);
+          if (ca !== cb) return ca - cb;
+          return a.id.localeCompare(b.id);
+        }
+
         if (Boolean(a.pinned_at) !== Boolean(b.pinned_at)) {
           return a.pinned_at ? -1 : 1;
         }
@@ -1099,7 +1209,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       archivedList: archived,
       trashList: trash,
     };
-  }, [filteredSessions, groupMode, sortMode, workspaceOrdering]);
+  }, [
+    filteredSessions,
+    groupMode,
+    sidebarOrder.sessionOrder,
+    sortMode,
+    workspaceOrdering,
+  ]);
 
   // Group active sessions according to `groupMode`
   const activeGroups = useMemo(() => {
@@ -1129,14 +1245,29 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       else map.set(key, [s]);
     }
 
+    const savedGroupOrder = sidebarOrder.groupOrder[groupMode] ?? [];
+    const savedGroupIndex = new Map<string, number>();
+    savedGroupOrder.forEach((name, idx) => savedGroupIndex.set(name, idx));
+
     const entries = Array.from(map.entries()).map(([name, items]) => ({
       name,
       items,
       topPriority: Math.min(...items.map(statusAttentionPriority)),
       latestTs: Math.max(...items.map(activityTimestamp)),
+      earliestCreatedTs: Math.min(...items.map(createdTimestamp)),
     }));
 
     entries.sort((a, b) => {
+      if (sortMode === "manual") {
+        // Strict user-controlled group order: NEVER shifts on status or activity changes.
+        const ga = savedGroupIndex.get(a.name) ?? Number.MAX_SAFE_INTEGER;
+        const gb = savedGroupIndex.get(b.name) ?? Number.MAX_SAFE_INTEGER;
+        if (ga !== gb) return ga - gb;
+        if (a.earliestCreatedTs !== b.earliestCreatedTs) {
+          return a.earliestCreatedTs - b.earliestCreatedTs;
+        }
+        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      }
       if (sortMode === "attention") {
         if (a.topPriority !== b.topPriority) {
           return a.topPriority - b.topPriority;
@@ -1150,7 +1281,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     });
 
     return entries;
-  }, [activeList, groupMode, sortMode]);
+  }, [activeList, groupMode, sidebarOrder.groupOrder, sortMode]);
 
   // Stable shelf quick action handler so memo(SessionCard) never invalidates
   const handleShelfQuickAction = useCallback(
@@ -1220,13 +1351,280 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const closeMenu = useCallback(() => setCtxMenu(null), []);
 
   const toggleGroup = useCallback((name: string) => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
     setCollapsedGroups((prev) => ({ ...prev, [name]: !prev[name] }));
   }, []);
+
+  const handleSelectSessionCard = useCallback(
+    (id: string) => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+      onSelectSession(id);
+    },
+    [onSelectSession]
+  );
+
+  // Keep latest rendered lists in a ref so pointer drag listeners never attach stale closures
+  const dragContextRef = useRef({
+    activeGroups,
+    inactiveList,
+    groupMode,
+    sortMode,
+    sidebarOrder,
+    handleSortModeChange,
+  });
+  dragContextRef.current = {
+    activeGroups,
+    inactiveList,
+    groupMode,
+    sortMode,
+    sidebarOrder,
+    handleSortModeChange,
+  };
+
+  const beginSidebarDrag = useCallback(
+    (
+      e: React.PointerEvent<HTMLElement>,
+      kind: "session" | "group",
+      id: string,
+      groupKey: string
+    ) => {
+      // Only primary mouse/touch button; ignore clicks on nested action buttons
+      if (e.button !== 0) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (kind === "session" && targetEl?.closest("button")) return;
+
+      const ctx = dragContextRef.current;
+      // If dragging a lone session inside a 1-item active group (with >=2 groups),
+      // seamlessly reorder its workspace group so single-session projects drag naturally too!
+      let effectiveKind = kind;
+      let effectiveId = id;
+      let effectiveGroupKey = groupKey;
+      if (kind === "session" && groupKey !== "__inactive__") {
+        const grp = ctx.activeGroups.find((g) => g.name === groupKey);
+        if (!grp) return;
+        if (grp.items.length < 2) {
+          if (ctx.activeGroups.length < 2) return;
+          effectiveKind = "group";
+          effectiveId = grp.name;
+          effectiveGroupKey = "__groups__";
+        }
+      } else if (kind === "session" && groupKey === "__inactive__") {
+        if (ctx.inactiveList.length < 2) return;
+      } else if (kind === "group") {
+        if (ctx.activeGroups.length < 2) return;
+      }
+
+      dragCleanupRef.current?.();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let dragging = false;
+      let currentTarget: {
+        kind: "session" | "group";
+        id: string;
+        groupKey: string;
+        position: "before" | "after";
+      } | null = null;
+      const prevCursor = document.body.style.cursor;
+
+      const computeTarget = (clientY: number) => {
+        const root = sidebarRef.current;
+        if (!root) return null;
+        const nodes =
+          effectiveKind === "group"
+            ? Array.from(root.querySelectorAll<HTMLElement>("[data-sidebar-group]"))
+            : Array.from(
+                root.querySelectorAll<HTMLElement>("[data-session-id][data-drag-group]")
+              ).filter(
+                (el) => el.getAttribute("data-drag-group") === effectiveGroupKey
+              );
+
+        const candidates: Array<{ id: string; top: number; bottom: number; mid: number }> = [];
+        for (const el of nodes) {
+          const itemId =
+            effectiveKind === "group"
+              ? el.getAttribute("data-sidebar-group")
+              : el.getAttribute("data-session-id");
+          if (!itemId || itemId === effectiveId) continue;
+          const rect = el.getBoundingClientRect();
+          candidates.push({
+            id: itemId,
+            top: rect.top,
+            bottom: rect.bottom,
+            mid: rect.top + rect.height / 2,
+          });
+        }
+        if (candidates.length === 0) return null;
+
+        // First check direct hit or nearest vertical sibling
+        let chosen = candidates[0]!;
+        let bestDist = Infinity;
+        for (const c of candidates) {
+          const dist =
+            clientY < c.top
+              ? c.top - clientY
+              : clientY > c.bottom
+                ? clientY - c.bottom
+                : 0;
+          if (dist < bestDist) {
+            bestDist = dist;
+            chosen = c;
+          }
+        }
+        const position: "before" | "after" = clientY < chosen.mid ? "before" : "after";
+        return {
+          kind: effectiveKind,
+          id: chosen.id,
+          groupKey: effectiveGroupKey,
+          position,
+        };
+      };
+
+      const finish = (commit: boolean) => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerUp);
+        window.removeEventListener("pointercancel", onPointerCancel);
+        window.removeEventListener("keydown", onKeyDown);
+        dragCleanupRef.current = null;
+        document.body.style.cursor = prevCursor;
+
+        if (dragging) {
+          suppressNextClickRef.current = true;
+          window.setTimeout(() => {
+            suppressNextClickRef.current = false;
+          }, 0);
+
+          if (commit && currentTarget) {
+            const latest = dragContextRef.current;
+            if (effectiveKind === "group") {
+              const visibleGroups = latest.activeGroups.map((g) => g.name);
+              const nextGroupOrder = reorderStringList(
+                visibleGroups,
+                effectiveId,
+                currentTarget.id,
+                currentTarget.position,
+                latest.sidebarOrder.groupOrder[latest.groupMode] ?? []
+              );
+              setSidebarGroupOrder(latest.groupMode, nextGroupOrder);
+              if (latest.sortMode !== "manual") {
+                const allVisibleSessions = [
+                  ...latest.activeGroups.flatMap((g) => g.items.map((s) => s.id)),
+                  ...latest.inactiveList.map((s) => s.id),
+                ];
+                if (latest.sidebarOrder.sessionOrder.length === 0 && allVisibleSessions.length > 0) {
+                  setSidebarSessionOrder(allVisibleSessions);
+                }
+                latest.handleSortModeChange("manual");
+              }
+            } else {
+              const visibleSessionIds =
+                effectiveGroupKey === "__inactive__"
+                  ? latest.inactiveList.map((s) => s.id)
+                  : (latest.activeGroups.find((g) => g.name === effectiveGroupKey)?.items.map(
+                      (s) => s.id
+                    ) ?? []);
+              if (visibleSessionIds.length >= 2) {
+                const baseOrder =
+                  latest.sidebarOrder.sessionOrder.length > 0
+                    ? latest.sidebarOrder.sessionOrder
+                    : [
+                        ...latest.activeGroups.flatMap((g) => g.items.map((s) => s.id)),
+                        ...latest.inactiveList.map((s) => s.id),
+                      ];
+                const nextSessionOrder = reorderStringList(
+                  visibleSessionIds,
+                  effectiveId,
+                  currentTarget.id,
+                  currentTarget.position,
+                  baseOrder
+                );
+                setSidebarSessionOrder(nextSessionOrder);
+                if (latest.sortMode !== "manual") {
+                  const visibleGroups = latest.activeGroups.map((g) => g.name);
+                  if (
+                    (latest.sidebarOrder.groupOrder[latest.groupMode]?.length ?? 0) === 0 &&
+                    visibleGroups.length > 0
+                  ) {
+                    setSidebarGroupOrder(latest.groupMode, visibleGroups);
+                  }
+                  latest.handleSortModeChange("manual");
+                }
+              }
+            }
+          }
+        }
+
+        setActiveDrag(null);
+        setDropTarget(null);
+      };
+
+      const onPointerMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!dragging) {
+          if (Math.hypot(dx, dy) < 5) return;
+          dragging = true;
+          document.body.style.cursor = "grabbing";
+          setActiveDrag({
+            kind: effectiveKind,
+            id: effectiveId,
+            groupKey: effectiveGroupKey,
+          });
+        }
+        ev.preventDefault();
+        const nextTarget = computeTarget(ev.clientY);
+        if (
+          nextTarget?.id !== currentTarget?.id ||
+          nextTarget?.position !== currentTarget?.position ||
+          nextTarget?.kind !== currentTarget?.kind
+        ) {
+          currentTarget = nextTarget;
+          setDropTarget(nextTarget);
+        }
+      };
+
+      const onPointerUp = () => finish(true);
+      const onPointerCancel = () => finish(false);
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          finish(false);
+        }
+      };
+
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointercancel", onPointerCancel);
+      window.addEventListener("keydown", onKeyDown);
+      dragCleanupRef.current = () => finish(false);
+    },
+    []
+  );
+
+  const handleSessionPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, sessionId: string, groupKey: string) => {
+      beginSidebarDrag(e, "session", sessionId, groupKey);
+    },
+    [beginSidebarDrag]
+  );
+
+  const handleGroupPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>, groupName: string) => {
+      beginSidebarDrag(e, "group", groupName, "__groups__");
+    },
+    [beginSidebarDrag]
+  );
 
   const hasMultipleProfiles = profiles.length > 1;
   const hasCustomView =
     groupMode !== "project" ||
-    sortMode !== "attention" ||
+    sortMode !== "manual" ||
     (hasMultipleProfiles && selectedProfile !== "all");
 
   const handleActivateSession = useCallback(
@@ -1320,10 +1718,24 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     ]
   );
 
-  const renderCard = (s: GatoSession, shelfVariant?: ShelfVariant) => {
+  const renderCard = (
+    s: GatoSession,
+    shelfVariant?: ShelfVariant,
+    dragGroupKey?: string
+  ) => {
     const runningSince =
       s.status === "Running" ? runningSinceById[s.id] : undefined;
     const snoozed = isSessionSnoozed(s);
+    const effectiveDragGroup =
+      dragGroupKey ?? (shelfVariant === "inactive" ? "__inactive__" : undefined);
+    const isDragging =
+      activeDrag?.kind === "session" && activeDrag.id === s.id;
+    const dropIndicator =
+      dropTarget?.kind === "session" &&
+      dropTarget.id === s.id &&
+      dropTarget.groupKey === effectiveDragGroup
+        ? dropTarget.position
+        : null;
 
     return (
       <SessionCard
@@ -1334,7 +1746,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         gitStatus={gitStatusBySessionId[s.id]}
         snoozed={snoozed}
         shelfVariant={shelfVariant}
-        onSelect={onSelectSession}
+        dragGroupKey={effectiveDragGroup}
+        isDragging={isDragging}
+        dropIndicator={dropIndicator}
+        onDragPointerDown={effectiveDragGroup ? handleSessionPointerDown : undefined}
+        onSelect={handleSelectSessionCard}
         onActivate={handleActivateSession}
         onContextMenu={openContextMenu}
         onOpenChat={onOpenChatDrawer}
@@ -1513,12 +1929,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     Sort by
                   </div>
                   <div
-                    className="grid grid-cols-3 gap-0.5 rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5"
+                    className="grid grid-cols-4 gap-0.5 rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5"
                     role="group"
                     aria-label="Sort sessions by"
                   >
                     {(
                       [
+                        ["manual", "Custom"],
                         ["attention", "Attn"],
                         ["newest", "New"],
                         ["alphabetical", "A–Z"],
@@ -1528,7 +1945,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         key={mode}
                         type="button"
                         onClick={() => handleSortModeChange(mode)}
-                        className={`rounded-lg py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                        className={`rounded-lg py-1 text-[10.5px] font-medium transition-colors cursor-pointer ${
                           sortMode === mode
                             ? "bg-[rgb(var(--gato-accent-rgb)/0.22)] text-[var(--gato-text)] ring-1 ring-inset ring-[rgb(var(--gato-accent-rgb)/0.38)]"
                             : "text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
@@ -1537,6 +1954,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         {label}
                       </button>
                     ))}
+                  </div>
+                  <div className="mt-1 px-0.5 text-[10px] text-[var(--gato-hint)]">
+                    Drag chats or groups to reorder
                   </div>
                 </div>
 
@@ -1614,12 +2034,49 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         ) : (
           activeGroups.map((group) => {
             const isCollapsed = Boolean(collapsedGroups[group.name]);
+            const isDraggingGroup =
+              activeDrag?.kind === "group" && activeDrag.id === group.name;
+            const groupDropIndicator =
+              dropTarget?.kind === "group" && dropTarget.id === group.name
+                ? dropTarget.position
+                : null;
             return (
-              <div key={group.name} className="mt-2 first:mt-0.5">
+              <div
+                key={group.name}
+                data-sidebar-group={group.name}
+                className={`relative mt-2 first:mt-0.5 transition-opacity duration-100 ${
+                  isDraggingGroup ? "opacity-45" : ""
+                }`}
+              >
+                {groupDropIndicator && (
+                  <span
+                    aria-hidden
+                    data-testid="sidebar-drop-indicator"
+                    data-drop-position={groupDropIndicator}
+                    className={`pointer-events-none absolute right-2 left-2 z-20 h-[2px] rounded-full ${
+                      groupDropIndicator === "before" ? "-top-[2px]" : "-bottom-[2px]"
+                    }`}
+                    style={{
+                      backgroundColor: "var(--gato-accent)",
+                      boxShadow: "0 0 8px rgb(var(--gato-accent-rgb) / 0.7)",
+                    }}
+                  >
+                    <span
+                      className="absolute -top-[2px] -left-[1px] h-[6px] w-[6px] rounded-full"
+                      style={{ backgroundColor: "var(--gato-accent)" }}
+                    />
+                  </span>
+                )}
                 <button
                   type="button"
+                  onPointerDown={(e) => handleGroupPointerDown(e, group.name)}
                   onClick={() => toggleGroup(group.name)}
-                  className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[10.5px] font-medium tracking-[0.04em] uppercase text-[var(--gato-dimmed)]/85 transition-colors hover:text-[var(--gato-text)] cursor-pointer"
+                  className="group/hdr flex w-full items-center gap-1.5 px-3 py-1 text-left text-[10.5px] font-medium tracking-[0.04em] uppercase text-[var(--gato-dimmed)]/85 transition-colors hover:text-[var(--gato-text)] cursor-pointer"
+                  title={
+                    activeGroups.length >= 2
+                      ? `${group.name} — drag to reorder`
+                      : group.name
+                  }
                 >
                   {isCollapsed ? (
                     <ChevronRight className="h-3 w-3 shrink-0 opacity-65" />
@@ -1627,12 +2084,17 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
                   )}
                   <span className="truncate">{group.name}</span>
+                  {activeGroups.length >= 2 && (
+                    <GripVertical className="h-2.5 w-2.5 shrink-0 opacity-0 transition-opacity group-hover/hdr:opacity-45" />
+                  )}
                   <span className="ml-auto font-mono text-[10px] font-normal text-[var(--gato-hint)]">
                     {group.items.length}
                   </span>
                 </button>
                 {!isCollapsed && (
-                  <div>{group.items.map((s) => renderCard(s))}</div>
+                  <div>
+                    {group.items.map((s) => renderCard(s, undefined, group.name))}
+                  </div>
                 )}
               </div>
             );
