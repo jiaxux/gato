@@ -8068,7 +8068,7 @@ mod tests {
         // Navigating one item above `start` scrolls up minimally by 1 item.
         let (up_start, up_end, _, _) = compute_card_scroll(&items, start - 1, start, 9);
         assert_eq!(up_start, start - 1);
-        assert!(up_start <= start - 1 && start - 1 < up_end);
+        assert!(up_start < start && start - 1 < up_end);
         // Navigating one item past `end` scrolls down minimally to bring it in.
         let (down_start, down_end, _, _) = compute_card_scroll(&items, end, start, 9);
         assert!(down_start > start);

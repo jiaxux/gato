@@ -2126,6 +2126,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/sw.js", get(serve_public_file))
         .route("/icon-192.png", get(serve_public_file))
         .route("/icon-512.png", get(serve_public_file))
+        .route("/agent-icons/{file}", get(serve_agent_icon))
         // SPA fallback: all other GET routes serve index.html
         .fallback(get(serve_index))
         .layer(axum::middleware::from_fn_with_state(
@@ -2847,6 +2848,64 @@ async fn serve_public_file(
     // Strip leading slash to match rust-embed paths
     let path = uri.path().trim_start_matches('/');
     serve_embedded_file(path, &headers)
+}
+
+/// Validate a single-segment `<name>.png` filename for `/agent-icons/{file}`
+/// and resolve it to a canonical bundled agent icon stem. Rejects path
+/// separators, `..`, non-PNG extensions, control characters, or unknown tools.
+fn validate_agent_icon_filename(file: &str) -> Option<&'static str> {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains("..")
+        || !file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    let stem = file.strip_suffix(".png")?;
+    if stem.is_empty() || stem.contains('.') {
+        return None;
+    }
+    crate::tui::agent_icons::canonical_tool_icon_name(stem)
+}
+
+/// Serve a bundled AI brand PNG icon at `/agent-icons/{file}`.
+/// Checks `StaticAssets` (`web/dist/agent-icons/<canonical>.png`) first and
+/// falls back to the embedded PNG bytes in `crate::tui::agent_icons` so the
+/// route works even if `web/dist/` was built before the static assets existed.
+async fn serve_agent_icon(
+    axum::extract::Path(file): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+
+    let Some(canonical) = validate_agent_icon_filename(&file) else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+
+    let asset_path = format!("agent-icons/{canonical}.png");
+    let bytes: axum::body::Bytes = if let Some(embedded) = StaticAssets::get(&asset_path) {
+        match embedded.data {
+            std::borrow::Cow::Borrowed(slice) => axum::body::Bytes::from_static(slice),
+            std::borrow::Cow::Owned(vec) => axum::body::Bytes::from(vec),
+        }
+    } else if let Some(png) = crate::tui::agent_icons::png_bytes_for_tool(canonical) {
+        axum::body::Bytes::from(png)
+    } else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 /// Best-effort launch of `url` in the user's default browser. Suppressed
@@ -5759,14 +5818,14 @@ async fn acp_event_listener(state: Arc<AppState>) {
             {
                 Some((at, reason)) => {
                     let session_id = frame.session_id.clone();
-                    let session_title = state
+                    let (session_title, session_tool) = state
                         .instances
                         .read()
                         .await
                         .iter()
                         .find(|i| i.id == session_id)
-                        .map(|i| i.title.clone())
-                        .unwrap_or_default();
+                        .map(|i| (i.title.clone(), Some(i.tool.clone())))
+                        .unwrap_or_else(|| (String::new(), None));
                     tracing::info!(
                         target: "acp.wakeup",
                         session = %session_id,
@@ -5781,6 +5840,7 @@ async fn acp_event_listener(state: Arc<AppState>) {
                             state_for_push,
                             &session_id,
                             &session_title,
+                            session_tool.as_deref(),
                             reason.as_deref(),
                         )
                         .await;
@@ -10324,5 +10384,107 @@ mod tests {
             gap >= Duration::from_millis(80),
             "second post-stall tick must wait ~period (Delay), got {gap:?}"
         );
+    }
+
+    #[test]
+    fn validate_agent_icon_filename_allows_canonical_and_aliases_and_rejects_traversal() {
+        assert_eq!(validate_agent_icon_filename("claude.png"), Some("claude"));
+        assert_eq!(validate_agent_icon_filename("agy.png"), Some("antigravity"));
+        assert_eq!(
+            validate_agent_icon_filename("antigravity.png"),
+            Some("antigravity")
+        );
+        assert_eq!(
+            validate_agent_icon_filename("github-copilot.png"),
+            Some("copilot")
+        );
+        assert_eq!(validate_agent_icon_filename("../claude.png"), None);
+        assert_eq!(validate_agent_icon_filename("sub/claude.png"), None);
+        assert_eq!(validate_agent_icon_filename("sub\\claude.png"), None);
+        assert_eq!(validate_agent_icon_filename("claude.svg"), None);
+        assert_eq!(validate_agent_icon_filename("claude.png.bak"), None);
+        assert_eq!(validate_agent_icon_filename(".png"), None);
+        assert_eq!(validate_agent_icon_filename("unknown.png"), None);
+    }
+
+    #[tokio::test]
+    async fn serve_agent_icon_serves_png_and_rejects_invalid_paths() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let state = test_support::build_test_app_state_with_policy(
+            Vec::new(),
+            vec!["localhost".to_string()],
+            vec!["http://localhost:8080".to_string()],
+            Some("secret-token".to_string()),
+        );
+        let app = test_support::build_router_for_test(state);
+        let remote: std::net::SocketAddr = "127.0.0.1:4444".parse().unwrap();
+
+        // Valid icon (unauthenticated, matching browser/SW fetch behavior).
+        let mut req = axum::http::Request::builder()
+            .uri("/agent-icons/claude.png")
+            .header("host", "localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(remote));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400")
+        );
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Alias resolves identically to canonical icon.
+        let mut alias_req = axum::http::Request::builder()
+            .uri("/agent-icons/agy.png")
+            .header("host", "localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        alias_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(remote));
+        let alias_resp = app.clone().oneshot(alias_req).await.unwrap();
+        assert_eq!(alias_resp.status(), axum::http::StatusCode::OK);
+        let alias_body = to_bytes(alias_resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(
+            alias_body.as_ref(),
+            crate::tui::agent_icons::png_bytes_for_tool("antigravity")
+                .unwrap()
+                .as_slice()
+        );
+
+        // Unknown / non-PNG / encoded path traversal -> 404.
+        for bad in [
+            "/agent-icons/unknown.png",
+            "/agent-icons/claude.svg",
+            "/agent-icons/..%2Ficon-192.png",
+        ] {
+            let mut bad_req = axum::http::Request::builder()
+                .uri(bad)
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            bad_req
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote));
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(
+                bad_resp.status(),
+                axum::http::StatusCode::NOT_FOUND,
+                "{bad} must return 404"
+            );
+        }
     }
 }

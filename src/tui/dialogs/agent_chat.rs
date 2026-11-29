@@ -1944,6 +1944,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn msg(
         seq: u64,
         from_id: &str,

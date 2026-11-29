@@ -17,6 +17,7 @@ const PROBE = "mmmmmmmmmmlliWQ0Ogq{}[]#@";
 // Common developer + Nerd Font families. Nerd Font variants are listed under
 // the names their installers register (e.g. "MesloLGS NF").
 export const MONOSPACE_FONT_CANDIDATES = [
+  "Geist Mono",
   "JetBrains Mono",
   "JetBrainsMono Nerd Font",
   "Fira Code",
@@ -27,6 +28,9 @@ export const MONOSPACE_FONT_CANDIDATES = [
   "Hack Nerd Font",
   "Cascadia Code",
   "CaskaydiaCove Nerd Font",
+  "Maple Mono",
+  "Iosevka",
+  "Iosevka Nerd Font",
   "Source Code Pro",
   "SauceCodePro Nerd Font",
   "IBM Plex Mono",
@@ -42,6 +46,22 @@ export const MONOSPACE_FONT_CANDIDATES = [
   "Inconsolata",
   "Anonymous Pro",
   "Victor Mono",
+];
+
+// Common proportional UI font families for the UI typography picker.
+export const UI_FONT_CANDIDATES = [
+  "Geist Sans",
+  "Inter",
+  "SF Pro Text",
+  "SF Pro Display",
+  "IBM Plex Sans",
+  "Plus Jakarta Sans",
+  "DM Sans",
+  "Segoe UI",
+  "Roboto",
+  "Helvetica Neue",
+  "Cantarell",
+  "Ubuntu",
 ];
 
 export function detectInstalledFonts(candidates: string[] = MONOSPACE_FONT_CANDIDATES): string[] {

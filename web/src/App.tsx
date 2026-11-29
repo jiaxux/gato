@@ -37,13 +37,14 @@ import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import { useWebSettings } from "./hooks/useWebSettings";
+import { applyWebFontsToDocument } from "./lib/fontConfig";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { clearStoredComments, sweepOrphanComments } from "./components/diff/comments/storage";
 import { SendCommentsDialog } from "./components/diff/comments/SendCommentsDialog";
 import { useCommandActions, buildConversationActions, type SessionStateAction } from "./hooks/useCommandActions";
 import { usePluginCommands } from "./hooks/usePluginCommands";
-import { useSettingsCommands } from "./hooks/useSettingsCommands";
+import { buildClientFontSettingsCommands, useSettingsCommands } from "./hooks/useSettingsCommands";
 import { useEdgeSwipe } from "./hooks/useEdgeSwipe";
 import { useIsCoarsePointer } from "./hooks/useIsCoarsePointer";
 import { useMobileViewportLock } from "./hooks/useMobileViewportLock";
@@ -346,6 +347,13 @@ function AppContent({
   const [searchParams, setSearchParams] = useSearchParams();
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const { settings: webSettings } = useWebSettings();
+  const { uiFontFamily, terminalFontFamily } = webSettings;
+
+  // Propagate user-configured UI & monospace font stacks live to `:root` CSS
+  // custom properties whenever settings change (zero page reload).
+  useEffect(() => {
+    applyWebFontsToDocument({ uiFontFamily, terminalFontFamily });
+  }, [uiFontFamily, terminalFontFamily]);
   const sessionMatch = useMatch("/session/:sessionId");
   const settingsRootMatch = useMatch("/settings");
   const settingsTabMatch = useMatch("/settings/:tab");
@@ -1251,6 +1259,7 @@ function AppContent({
   const handleConfirmStop = useCallback(async () => {
     if (!stoppingSession) return;
     const sessionId = stoppingSession.id;
+    const tool = stoppingSession.tool;
 
     // Close the dialog and show "Stopped" immediately; the 2s status poller
     // reconciles the true state and corrects this if the request fails.
@@ -1260,10 +1269,10 @@ function AppContent({
     const result = await stopSession(sessionId);
     if (!result) {
       setSessionStatus(sessionId, "Error");
-      toastBus.handler?.error("Failed to stop session");
+      toastBus.handler?.error("Failed to stop session", { tool });
       return;
     }
-    toastBus.handler?.info("Session stopped");
+    toastBus.handler?.info("Session stopped", { tool });
   }, [stoppingSession, setSessionStatus]);
 
   const switchViewSession = switchViewTarget
@@ -1277,32 +1286,34 @@ function AppContent({
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
     const { sessionId, toStructured } = switchViewTarget;
+    const tool = switchViewSession?.tool;
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
     const result = toStructured ? await acpEnable(sessionId) : await acpDisable(sessionId);
     setSwitchViewTarget(null);
     if (!result) {
-      toastBus.handler?.error(`Failed to switch to ${toStructured ? "structured view" : "terminal"}`);
+      toastBus.handler?.error(`Failed to switch to ${toStructured ? "structured view" : "terminal"}`, { tool });
       return;
     }
-    toastBus.handler?.info(`Switched to ${toStructured ? "structured view" : "terminal"}`);
-  }, [switchViewTarget]);
+    toastBus.handler?.info(`Switched to ${toStructured ? "structured view" : "terminal"}`, { tool });
+  }, [switchViewTarget, switchViewSession]);
 
   const handleStartSession = useCallback(
     async (workspaceId: string) => {
       const ws = workspaces.find((w) => w.id === workspaceId);
       const session = ws?.sessions[0];
       if (!session) return;
+      const tool = session.tool;
 
       // Optimistic Starting; the status poller reconciles to the real state.
       setSessionStatus(session.id, "Starting");
       const result = await startSession(session.id);
       if (!result) {
         setSessionStatus(session.id, "Error");
-        toastBus.handler?.error("Failed to start session");
+        toastBus.handler?.error("Failed to start session", { tool });
         return;
       }
-      toastBus.handler?.info("Session started");
+      toastBus.handler?.info("Session started", { tool });
     },
     [workspaces, setSessionStatus],
   );
@@ -1740,9 +1751,12 @@ function AppContent({
       };
       const result = await run[action]();
       if (result) applySession(result);
-      else reportError(`Failed to ${action} session`);
+      else {
+        const target = sessions.find((s) => s.id === id);
+        reportError(`Failed to ${action} session`, target ? { tool: target.tool } : undefined);
+      }
     },
-    [applySession],
+    [applySession, sessions],
   );
 
   const handleOpenAgentChat = useMemo(
@@ -1815,9 +1829,16 @@ function AppContent({
     setWizardPrefill(undefined);
     setShowSessionWizard(true);
   }, []);
+  const clientFontSettingsCommands = useMemo(() => buildClientFontSettingsCommands(openSettingsTab), [openSettingsTab]);
   const paletteActions = useMemo(
-    () => [...commandActions, ...conversationActions, ...settingsCommands, ...pluginCommandActions],
-    [commandActions, conversationActions, settingsCommands, pluginCommandActions],
+    () => [
+      ...commandActions,
+      ...conversationActions,
+      ...settingsCommands,
+      ...clientFontSettingsCommands,
+      ...pluginCommandActions,
+    ],
+    [commandActions, conversationActions, settingsCommands, clientFontSettingsCommands, pluginCommandActions],
   );
 
   const renderContent = () => {
@@ -2081,7 +2102,10 @@ function AppContent({
               // see the agent's response. They can re-open any file
               // from the right-panel list afterwards.
               setSelectedFile(null);
-              toastBus.handler?.info("Comments sent to agent");
+              toastBus.handler?.info(
+                "Comments sent to agent",
+                activeSession ? { tool: activeSession.tool } : undefined,
+              );
             }}
           />
         )}
@@ -2538,7 +2562,10 @@ function AppContent({
               setSnoozeTargetId(null);
               void setSessionSnooze(id, minutes).then((result) => {
                 if (result) applySession(result);
-                else reportError("Failed to snooze session");
+                else {
+                  const target = sessions.find((s) => s.id === id);
+                  reportError("Failed to snooze session", target ? { tool: target.tool } : undefined);
+                }
               });
             }}
           />

@@ -21874,7 +21874,7 @@ mod cards_and_animation_tests {
             .list_row_to_item
             .iter()
             .filter_map(|v| *v)
-            .last()
+            .next_back()
             .expect("visible item");
         let revealed_row = inner.y
             + env

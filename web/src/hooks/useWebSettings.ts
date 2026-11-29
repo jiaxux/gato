@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 
 import { DEFAULT_CONVERSATION_FONT_SIZE, normalizeConversationFontSize } from "../lib/conversationFontSize";
+import { DEFAULT_TERMINAL_LINE_HEIGHT, normalizeTerminalLineHeight } from "../lib/fontConfig";
 import { DEFAULT_PERSISTENT_TERMINALS, normalizePersistentTerminalLimit } from "../lib/persistentTerminals";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 
@@ -16,6 +17,10 @@ export interface WebSettings {
    *  desktop. Independent of `desktopFontSize`. */
   structuredDesktopFontSize: number;
   terminalFontFamily: string;
+  /** Line-height ratio for the web terminal grid (`1.0`–`1.8`, default `1.2`). */
+  terminalLineHeight: number;
+  /** Proportional UI font family for dashboard chrome & prose (`""` = bundled Geist Sans). */
+  uiFontFamily: string;
   autoOpenKeyboard: boolean;
   persistentTerminals: boolean;
   maxPersistentTerminals: number;
@@ -53,6 +58,8 @@ function getDefaults(): WebSettings {
     structuredMobileFontSize: DEFAULT_CONVERSATION_FONT_SIZE,
     structuredDesktopFontSize: DEFAULT_CONVERSATION_FONT_SIZE,
     terminalFontFamily: "",
+    terminalLineHeight: DEFAULT_TERMINAL_LINE_HEIGHT,
+    uiFontFamily: "",
     autoOpenKeyboard: true,
     persistentTerminals: false,
     maxPersistentTerminals: DEFAULT_PERSISTENT_TERMINALS,
@@ -72,10 +79,17 @@ function normalizeBool(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
 
+function normalizeFontString(value: unknown): string {
+  return typeof value === "string" ? value.slice(0, 120) : "";
+}
+
 function normalizeSnapshot(settings: WebSettings): WebSettings {
   const defaults = getDefaults();
   return {
     ...settings,
+    terminalFontFamily: normalizeFontString(settings.terminalFontFamily),
+    terminalLineHeight: normalizeTerminalLineHeight(settings.terminalLineHeight),
+    uiFontFamily: normalizeFontString(settings.uiFontFamily),
     persistentTerminals:
       typeof settings.persistentTerminals === "boolean" ? settings.persistentTerminals : defaults.persistentTerminals,
     maxPersistentTerminals: normalizePersistentTerminalLimit(settings.maxPersistentTerminals),
@@ -129,6 +143,13 @@ function subscribe(listener: () => void) {
 
 function emitChange() {
   for (const l of listeners) l();
+}
+
+/** Invalidate the snapshot cache and notify subscribers after an out-of-band
+ *  localStorage update (e.g. `hydrateWebUiStateFromServer()`). */
+export function notifyWebSettingsExternalChange(): void {
+  cachedRaw = null;
+  emitChange();
 }
 
 // Cache snapshot to return stable reference when nothing changed

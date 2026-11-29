@@ -29,6 +29,7 @@ import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { PluginSettingsSections } from "./settings/PluginSettingsSections";
 import { SettingsHeader } from "./settings/SettingsHeader";
 import { StructuredViewDisplaySettings } from "./settings/StructuredViewDisplaySettings";
+import { TypographySettings } from "./settings/TypographySettings";
 import { ProfilesSection } from "./profiles/ProfilesSection";
 import { SECTION_TO_TAB, type SettingsSearchHit } from "./settings/settingsSearchIndex";
 
@@ -704,14 +705,17 @@ export function SettingsView({
 
       case "theme":
         return (
-          <SchemaSection
-            section="theme"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={(settings?.theme ?? {}) as Record<string, unknown>}
-            onSaveField={saveThemeField}
-            hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
-          />
+          <div className="space-y-8">
+            <SchemaSection
+              section="theme"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={(settings?.theme ?? {}) as Record<string, unknown>}
+              onSaveField={saveThemeField}
+              hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
+            />
+            <TypographySettings onOpenTerminalSettings={cityhall ? undefined : () => onSelectTab("terminal")} />
+          </div>
         );
       case "diff":
         return <DiffSettings />;

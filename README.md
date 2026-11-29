@@ -93,7 +93,8 @@ Power tools shouldn't feel stressful. Gato keeps your workspace calm, isolated, 
 
 - **Inactive buffer (`b`)**: done with a chat for now, not forever? Press `b` to park it neatly into `Inactive` without killing tmux or cluttering active work; resume it anytime (`Enter`) and it glides right back to active view (`B` opens *New Session from Project*).
 - **Native rename bijection**: rename or `/fork` a session in Gato and native chat titles stay in sync across Antigravity, Claude, and Codex.
-- **Bulletproof kill & crash isolation**: dedicated tmux socket, exact-match targets, and parent-verified PID-tree teardown mean killing or crashing one runaway agent never touches its siblings.
+- **Bulletproof kill & crash isolation**: dedicated socket, exact-match targets, and parent-verified PID-tree teardown mean killing or crashing one runaway agent never touches its siblings.
+- **Persistent native mux (`gato __muxd`) or `tmux`**: sessions stay alive in the background even when you quit Gato, with zero `tmux` dependency by default — or opt into `tmux` (`GATO_MUX=tmux`) if you want `tmux`'s upgrade longevity, copy-mode/splits, or remote ecosystem ([Native Mux vs. `tmux`](docs/guides/native-mux.md)).
 - **Git worktrees & inline diff view**: spin up parallel feature branches in isolated worktrees so agents never step on each other's files.
 - **Built-in `yazi` over SSH (`Alt+f`)**: when `yazi` is installed, `./install.sh` auto-wires `[tools.yazi]` with tmux Kitty Graphics passthrough enabled.
 - **Optional Web Dashboard (`gato serve`)**: check in on your fleet from a browser or phone with live terminal streaming.

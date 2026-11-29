@@ -547,6 +547,86 @@ fn notification_matches_live_instance(
     )
 }
 
+/// Fast read-only check for whether at least one entry in `dwell` has passed
+/// its cooldown and dwell window at `now`. Lets idle 500ms ticks return
+/// without locking `AppState.instances` or probing disk.
+fn has_due_dwell(dwell: &HashMap<String, DwellState>, now: std::time::Instant) -> bool {
+    for state in dwell.values() {
+        if let Some(last) = state.last_notified {
+            if now.duration_since(last).as_millis() < COOLDOWN_MS as u128 {
+                continue;
+            }
+        }
+        let checks = [
+            (NotificationEvent::Waiting, state.waiting_since),
+            (NotificationEvent::Error, state.error_since),
+            (NotificationEvent::Idle, state.idle_since),
+        ];
+        for (event, since_opt) in checks {
+            if let Some(since) = since_opt {
+                if now.duration_since(since).as_millis() >= event.dwell_ms() as u128 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collect due notifications from `dwell` at `now`.
+///
+/// For `Idle` events where `is_idle_swarm_suppressed(id)` is `true` (an
+/// Antigravity session whose `/swarm` is still active on disk), the dwell
+/// timer is refreshed (`state.idle_since = Some(now)`) WITHOUT stamping
+/// `state.last_notified` and without firing. Once the swarm finishes, the held
+/// timer elapses after `DWELL_TERMINAL_MS` and delivers the real completion
+/// notification without poisoning the 60s cooldown. `Waiting` and `Error`
+/// events remain unblocked.
+fn collect_due_events(
+    dwell: &mut HashMap<String, DwellState>,
+    now: std::time::Instant,
+    mut is_idle_swarm_suppressed: impl FnMut(&str) -> bool,
+) -> Vec<(String, String, NotificationEvent)> {
+    let mut to_fire: Vec<(String, String, NotificationEvent)> = Vec::new();
+
+    for (id, state) in dwell.iter_mut() {
+        // Cooldown gates ALL event types for this session. Rapid
+        // oscillation Error → Running → Error shouldn't double-buzz.
+        if let Some(last) = state.last_notified {
+            if now.duration_since(last).as_millis() < COOLDOWN_MS as u128 {
+                continue;
+            }
+        }
+
+        // Evaluate each event in priority order. At most one *_since is
+        // set at any time (handle_status_change maintains this), so this
+        // loop terminates early with a single fire or zero fires.
+        let checks = [
+            (NotificationEvent::Waiting, state.waiting_since),
+            (NotificationEvent::Error, state.error_since),
+            (NotificationEvent::Idle, state.idle_since),
+        ];
+        for (event, since_opt) in checks {
+            let Some(since) = since_opt else { continue };
+            if now.duration_since(since).as_millis() < event.dwell_ms() as u128 {
+                continue;
+            }
+            if event == NotificationEvent::Idle && is_idle_swarm_suppressed(id) {
+                state.idle_since = Some(now);
+                break;
+            }
+            state.last_notified = Some(now);
+            state.waiting_since = None;
+            state.idle_since = None;
+            state.error_since = None;
+            to_fire.push((id.clone(), state.title.clone(), event));
+            break;
+        }
+    }
+
+    to_fire
+}
+
 async fn fire_due_pushes(
     app_state: std::sync::Arc<super::AppState>,
     client: &reqwest::Client,
@@ -594,49 +674,72 @@ async fn fire_due_pushes(
     }
 
     let now = std::time::Instant::now();
-    // Collect (instance_id, title, event) tuples to fire. Firing mutates
-    // the dwell map (clear `*_since`, set `last_notified`) so we collect
-    // before sending to avoid holding a borrow across the await boundary.
-    let mut to_fire: Vec<(String, String, NotificationEvent)> = Vec::new();
-
-    for (id, state) in dwell.iter_mut() {
-        // Cooldown gates ALL event types for this session. Rapid
-        // oscillation Error → Running → Error shouldn't double-buzz.
-        if let Some(last) = state.last_notified {
-            if now.duration_since(last).as_millis() < COOLDOWN_MS as u128 {
-                continue;
-            }
-        }
-
-        // Evaluate each event in priority order. At most one *_since is
-        // set at any time (handle_status_change maintains this), so this
-        // loop terminates early with a single fire or zero fires.
-        let checks = [
-            (NotificationEvent::Waiting, state.waiting_since),
-            (NotificationEvent::Error, state.error_since),
-            (NotificationEvent::Idle, state.idle_since),
-        ];
-        for (event, since_opt) in checks {
-            let Some(since) = since_opt else { continue };
-            if now.duration_since(since).as_millis() < event.dwell_ms() as u128 {
-                continue;
-            }
-            state.last_notified = Some(now);
-            state.waiting_since = None;
-            state.idle_since = None;
-            state.error_since = None;
-            to_fire.push((id.clone(), state.title.clone(), event));
-            break;
-        }
-    }
-
-    if to_fire.is_empty() {
+    if !has_due_dwell(dwell, now) {
         return;
     }
 
     // Snapshot instances once; fire_due_pushes holds no locks across
-    // the tokio::spawn boundary below.
+    // the spawn_blocking / tokio::spawn boundaries below.
     let instances = app_state.instances.read().await.clone();
+
+    // Check Antigravity on-disk swarm state off the Tokio async worker thread,
+    // strictly for local Antigravity sessions with a currently-due Idle timer.
+    let agy_idle_candidates: Vec<crate::session::Instance> = dwell
+        .iter()
+        .filter_map(|(id, state)| {
+            if let Some(last) = state.last_notified {
+                if now.duration_since(last).as_millis() < COOLDOWN_MS as u128 {
+                    return None;
+                }
+            }
+            let since = state.idle_since?;
+            if now.duration_since(since).as_millis() < NotificationEvent::Idle.dwell_ms() as u128 {
+                return None;
+            }
+            let inst = instances.iter().find(|i| i.id == *id)?;
+            if crate::session::antigravity_swarm::is_antigravity_tool(&inst.tool) && !inst.is_ssh()
+            {
+                Some(inst.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let swarm_active_ids: std::collections::HashSet<String> = if agy_idle_candidates.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            agy_idle_candidates
+                .into_iter()
+                .filter(|inst| {
+                    crate::session::antigravity_swarm::is_antigravity_swarm_active_for_instance(
+                        inst,
+                    )
+                })
+                .map(|inst| inst.id)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    if !swarm_active_ids.is_empty() {
+        tracing::debug!(
+            target: "http.middleware",
+            count = swarm_active_ids.len(),
+            "push: holding Idle notification while Antigravity swarm is active"
+        );
+    }
+
+    // Collect (instance_id, title, event) tuples to fire. Firing mutates
+    // the dwell map (clear `*_since`, set `last_notified`) so we collect
+    // before sending to avoid holding a borrow across the await boundary.
+    let to_fire = collect_due_events(dwell, now, |id| swarm_active_ids.contains(id));
+    if to_fire.is_empty() {
+        return;
+    }
+
     let web_config = app_state.web_config.clone();
 
     for (instance_id, instance_title, event) in to_fire {
@@ -681,8 +784,9 @@ async fn fire_due_pushes(
             continue;
         }
 
+        let waiting_title = waiting_notification_title(&instance.tool);
         let (title, body_prefix) = match event {
-            NotificationEvent::Waiting => ("Claude is waiting", "Waiting for input"),
+            NotificationEvent::Waiting => (waiting_title.as_str(), "Waiting for input"),
             NotificationEvent::Idle => ("Session finished", "Agent is idle"),
             NotificationEvent::Error => ("Session error", "Agent errored"),
         };
@@ -693,6 +797,7 @@ async fn fire_due_pushes(
         };
         let path = format!("/session/{}", instance_id);
         let tag = format!("session-{}", instance_id);
+        let (tool, icon) = notification_tool_and_icon(&instance.tool);
 
         for sub in subs {
             let Some(url) = build_push_url(&sub, &path) else {
@@ -707,6 +812,8 @@ async fn fire_due_pushes(
                 url,
                 tag: tag.clone(),
                 session_id: instance_id.clone(),
+                tool: tool.clone(),
+                icon: icon.clone(),
             };
             tokio::spawn(async move {
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
@@ -738,6 +845,7 @@ pub async fn fire_wake_fired_push(
     state: std::sync::Arc<super::AppState>,
     session_id: &str,
     session_title: &str,
+    session_tool: Option<&str>,
     reason: Option<&str>,
 ) {
     let Some(push) = state.push.as_ref().cloned() else {
@@ -790,6 +898,9 @@ pub async fn fire_wake_fired_push(
     };
     let path = format!("/session/{}", session_id);
     let tag = format!("session-{}", session_id);
+    let (tool, icon) = session_tool
+        .map(notification_tool_and_icon)
+        .unwrap_or((None, None));
 
     for sub in subs {
         let Some(url) = build_push_url(&sub, &path) else {
@@ -804,6 +915,8 @@ pub async fn fire_wake_fired_push(
             url,
             tag: tag.clone(),
             session_id: session_id.to_string(),
+            tool: tool.clone(),
+            icon: icon.clone(),
         };
         tokio::spawn(async move {
             // Acquire from the same SEND_CONCURRENCY budget that
@@ -822,6 +935,32 @@ pub async fn fire_wake_fired_push(
             }
         });
     }
+}
+
+/// Build the waiting notification title for a session's agent tool
+/// (e.g. `"Antigravity is waiting"`, `"Claude is waiting"`).
+fn waiting_notification_title(tool: &str) -> String {
+    format!(
+        "{} is waiting",
+        crate::tui::agent_icons::tool_display_name(tool)
+    )
+}
+
+/// Normalize a session's `tool` into the push payload's `(tool, icon)` pair.
+/// Known branded agents resolve to their canonical name and `/agent-icons/<name>.png`;
+/// unbranded agents keep their trimmed tool name with `icon: None` so the service
+/// worker falls back to the Gato app icon while toasts still know the tool name.
+pub(crate) fn notification_tool_and_icon(tool: &str) -> (Option<String>, Option<String>) {
+    let trimmed = tool.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let canonical = crate::tui::agent_icons::canonical_tool_icon_name(trimmed);
+    let icon = canonical.map(|name| format!("/agent-icons/{name}.png"));
+    let normalized_tool = canonical
+        .map(str::to_string)
+        .unwrap_or_else(|| trimmed.to_string());
+    (Some(normalized_tool), icon)
 }
 
 /// Build an absolute URL for a push payload by joining the
@@ -1092,6 +1231,8 @@ pub async fn test(
         url,
         tag: "aoe-test".to_string(),
         session_id: String::new(),
+        tool: None,
+        icon: None,
     };
 
     tokio::time::sleep(std::time::Duration::from_millis(TEST_DELAY_MS)).await;
@@ -1563,5 +1704,145 @@ mod tests {
         let c = sha256_token("token-2");
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn waiting_notification_title_uses_agent_brand_name() {
+        assert_eq!(waiting_notification_title("claude"), "Claude is waiting");
+        assert_eq!(waiting_notification_title("agy"), "Antigravity is waiting");
+        assert_eq!(
+            waiting_notification_title("antigravity"),
+            "Antigravity is waiting"
+        );
+        assert_eq!(waiting_notification_title("codex"), "Codex is waiting");
+        assert_eq!(
+            waiting_notification_title("open-code"),
+            "OpenCode is waiting"
+        );
+        assert_eq!(waiting_notification_title(""), "Agent is waiting");
+    }
+
+    #[test]
+    fn notification_tool_and_icon_maps_aliases_and_fallbacks() {
+        assert_eq!(
+            notification_tool_and_icon("agy"),
+            (
+                Some("antigravity".to_string()),
+                Some("/agent-icons/antigravity.png".to_string())
+            )
+        );
+        assert_eq!(
+            notification_tool_and_icon("claude-code"),
+            (
+                Some("claude".to_string()),
+                Some("/agent-icons/claude.png".to_string())
+            )
+        );
+        assert_eq!(
+            notification_tool_and_icon("github-copilot"),
+            (
+                Some("copilot".to_string()),
+                Some("/agent-icons/copilot.png".to_string())
+            )
+        );
+        assert_eq!(
+            notification_tool_and_icon("vibe"),
+            (Some("vibe".to_string()), None)
+        );
+        assert_eq!(notification_tool_and_icon("  "), (None, None));
+    }
+
+    #[test]
+    fn collect_due_events_holds_idle_while_swarm_active_and_fires_once_finished() {
+        let mut dwell: HashMap<String, DwellState> = HashMap::new();
+        let id = "agy-swarm-sess".to_string();
+        let t0 = std::time::Instant::now();
+        dwell.insert(
+            id.clone(),
+            DwellState {
+                waiting_since: None,
+                idle_since: Some(t0),
+                error_since: None,
+                last_notified: None,
+                title: "aoe-test".to_string(),
+            },
+        );
+
+        // After DWELL_TERMINAL_MS while swarm is still active: must NOT fire,
+        // must NOT stamp last_notified (no 60s cooldown poison), and must hold
+        // & refresh idle_since.
+        let t1 = t0 + std::time::Duration::from_millis(DWELL_TERMINAL_MS + 500);
+        let due_during_swarm = collect_due_events(&mut dwell, t1, |s| s == id);
+        assert!(due_during_swarm.is_empty());
+        let state = dwell.get(&id).unwrap();
+        assert_eq!(state.idle_since, Some(t1));
+        assert!(
+            state.last_notified.is_none(),
+            "suppressing during active swarm must not poison cooldown"
+        );
+
+        // Immediately after swarm finishes (before fresh dwell completes): still waits 2s.
+        let t2 = t1 + std::time::Duration::from_millis(DWELL_TERMINAL_MS - 100);
+        assert!(collect_due_events(&mut dwell, t2, |_| false).is_empty());
+
+        // Once DWELL_TERMINAL_MS elapses after swarm finishes: fires Idle cleanly!
+        let t3 = t1 + std::time::Duration::from_millis(DWELL_TERMINAL_MS + 50);
+        let fired = collect_due_events(&mut dwell, t3, |_| false);
+        assert_eq!(
+            fired,
+            vec![(id.clone(), "aoe-test".to_string(), NotificationEvent::Idle)]
+        );
+        let state = dwell.get(&id).unwrap();
+        assert!(state.idle_since.is_none());
+        assert_eq!(state.last_notified, Some(t3));
+    }
+
+    #[test]
+    fn collect_due_events_keeps_waiting_and_error_unblocked_during_swarm() {
+        let t0 = std::time::Instant::now();
+
+        let mut waiting_dwell: HashMap<String, DwellState> = HashMap::new();
+        waiting_dwell.insert(
+            "agy-wait".to_string(),
+            DwellState {
+                waiting_since: Some(t0),
+                idle_since: None,
+                error_since: None,
+                last_notified: None,
+                title: "aoe-wait".to_string(),
+            },
+        );
+        let t_wait = t0 + std::time::Duration::from_millis(DWELL_WAITING_MS + 100);
+        let fired_wait = collect_due_events(&mut waiting_dwell, t_wait, |_| true);
+        assert_eq!(
+            fired_wait,
+            vec![(
+                "agy-wait".to_string(),
+                "aoe-wait".to_string(),
+                NotificationEvent::Waiting
+            )]
+        );
+
+        let mut error_dwell: HashMap<String, DwellState> = HashMap::new();
+        error_dwell.insert(
+            "agy-err".to_string(),
+            DwellState {
+                waiting_since: None,
+                idle_since: None,
+                error_since: Some(t0),
+                last_notified: None,
+                title: "aoe-err".to_string(),
+            },
+        );
+        let t_err = t0 + std::time::Duration::from_millis(DWELL_TERMINAL_MS + 100);
+        let fired_err = collect_due_events(&mut error_dwell, t_err, |_| true);
+        assert_eq!(
+            fired_err,
+            vec![(
+                "agy-err".to_string(),
+                "aoe-err".to_string(),
+                NotificationEvent::Error
+            )]
+        );
     }
 }

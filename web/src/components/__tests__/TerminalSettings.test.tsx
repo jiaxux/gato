@@ -205,4 +205,28 @@ describe("TerminalSettings localStorage contract", () => {
 
     expect(persistentLimit.value).toBe("50");
   });
+
+  it("lets users pick a curated font preset chip, updates live preview, and resets to default", () => {
+    const { getByTestId } = render(<TerminalSettings />);
+    fireEvent.click(getByTestId("terminal-font-preset-jetbrains-mono"));
+
+    expect(readStored().terminalFontFamily).toBe("JetBrains Mono");
+    expect((getByTestId("terminal-font-preview") as HTMLElement).style.fontFamily).toContain("JetBrains Mono");
+
+    fireEvent.click(getByTestId("terminal-font-reset"));
+    expect(readStored().terminalFontFamily).toBe("");
+  });
+
+  it("persists terminalLineHeight via slider and resets back to 1.20", () => {
+    const { getByTestId } = render(<TerminalSettings />);
+    const slider = getByTestId("terminal-line-height-slider") as HTMLInputElement;
+    expect(getByTestId("terminal-line-height-value").textContent).toBe("1.20");
+
+    fireEvent.change(slider, { target: { value: "1.45" } });
+    expect(readStored().terminalLineHeight).toBe(1.45);
+    expect(getByTestId("terminal-line-height-value").textContent).toBe("1.45");
+
+    fireEvent.click(getByTestId("terminal-line-height-reset"));
+    expect(readStored().terminalLineHeight).toBe(1.2);
+  });
 });

@@ -146,4 +146,55 @@ describe("service worker push handler (#2491)", () => {
     expect(getNotifications).not.toHaveBeenCalled();
     expect(showNotification).not.toHaveBeenCalled();
   });
+
+  it("uses a validated same-origin agent icon from payload.icon or payload.tool while preserving Gato badge", async () => {
+    const { handlers, showNotification } = loadSw();
+
+    await dispatchPush(handlers, {
+      kind: "notify",
+      title: "Claude is waiting",
+      body: "Ready for input",
+      icon: "/agent-icons/claude.png",
+      tool: "claude",
+      tag: "t1",
+      seq: 1,
+    });
+    expect(showNotification.mock.calls[0][1].icon).toBe("/agent-icons/claude.png");
+    expect(showNotification.mock.calls[0][1].badge).toBe("/icon-192.png");
+
+    await dispatchPush(handlers, {
+      kind: "notify",
+      title: "Antigravity finished",
+      body: "Done",
+      tool: "agy",
+      tag: "t2",
+      seq: 2,
+    });
+    expect(showNotification.mock.calls[1][1].icon).toBe("/agent-icons/antigravity.png");
+    expect(showNotification.mock.calls[1][1].badge).toBe("/icon-192.png");
+  });
+
+  it("rejects untrusted payload.icon values and falls back safely to tool or default icon", async () => {
+    const { handlers, showNotification } = loadSw();
+
+    await dispatchPush(handlers, {
+      kind: "notify",
+      title: "Copilot",
+      icon: "https://evil.example/phish.png",
+      tool: "github-copilot",
+      tag: "t3",
+      seq: 1,
+    });
+    expect(showNotification.mock.calls[0][1].icon).toBe("/agent-icons/copilot.png");
+
+    await dispatchPush(handlers, {
+      kind: "notify",
+      title: "Traversal",
+      icon: "/agent-icons/../secret.png",
+      tag: "t4",
+      seq: 1,
+    });
+    expect(showNotification.mock.calls[1][1].icon).toBe("/icon-192.png");
+    expect(showNotification.mock.calls[1][1].badge).toBe("/icon-192.png");
+  });
 });

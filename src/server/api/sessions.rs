@@ -325,6 +325,10 @@ pub struct SessionResponse {
     /// omitted on the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_active: bool,
+    /// True when an Antigravity (`agy`) session currently has an unfinished
+    /// `/swarm` active on disk. Omitted on the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub swarm_active: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -564,6 +568,8 @@ impl SessionResponse {
             // Overlaid per-profile in `list_sessions`; single-session responses stay 0/false.
             chat_unread: 0,
             chat_active: false,
+            swarm_active:
+                crate::session::antigravity_swarm::is_antigravity_swarm_active_for_instance(inst),
         }
     }
 }
@@ -12260,6 +12266,7 @@ mod workspace_ordering_tests {
             monitor_description: None,
             chat_unread: 0,
             chat_active: false,
+            swarm_active: false,
             favorited: false,
             color: None,
             urgent: false,
@@ -12685,6 +12692,23 @@ mod chat_badge_session_response_tests {
         let active_only_json = serde_json::to_value(&resp).unwrap();
         assert!(active_only_json.get("chat_unread").is_none());
         assert_eq!(active_only_json["chat_active"], true);
+    }
+
+    #[test]
+    fn swarm_active_omits_when_false_and_serializes_when_true() {
+        let inst = Instance::new("agy-peer", "/tmp/project");
+        let mut resp = SessionResponse::from_instance(&inst, false);
+        assert!(!resp.swarm_active);
+
+        let inactive_json = serde_json::to_value(&resp).unwrap();
+        assert!(
+            inactive_json.get("swarm_active").is_none(),
+            "swarm_active=false should be omitted: {inactive_json}"
+        );
+
+        resp.swarm_active = true;
+        let active_json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(active_json["swarm_active"], true);
     }
 
     #[test]

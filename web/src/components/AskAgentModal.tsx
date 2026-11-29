@@ -216,7 +216,7 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
     }
 
     const seqSuffix = result.message?.seq ? ` (#${result.message.seq})` : "";
-    reportInfo(`Told ${source.title} to ask ${target.title}${seqSuffix}`);
+    reportInfo(`Told ${source.title} to ask ${target.title}${seqSuffix}`, { tool: source.tool });
     onClose();
   };
 

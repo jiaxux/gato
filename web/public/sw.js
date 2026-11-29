@@ -45,6 +45,49 @@ self.addEventListener("activate", (e) => {
 // ponytail: in-memory only, lost if the browser terminates the worker between
 // pushes; reordering only matters when pushes are near-simultaneous (the worker
 // stays warm), so IndexedDB persistence would buy a moot window.
+// Same-origin bundled agent brand icons under `/agent-icons/<canonical>.png`.
+const DEFAULT_PUSH_ICON = "/icon-192.png";
+const BUNDLED_AGENT_ICONS = new Set([
+  "antigravity",
+  "claude",
+  "codex",
+  "copilot",
+  "cursor",
+  "gemini",
+  "kimi",
+  "opencode",
+  "qwen",
+]);
+const SAFE_AGENT_ICON_RE = /^\/agent-icons\/([a-z0-9-]+)\.png$/;
+
+function canonicalToolIconName(tool) {
+  if (typeof tool !== "string") return null;
+  const normalized = tool.trim().toLowerCase();
+  if (!normalized) return null;
+  if (BUNDLED_AGENT_ICONS.has(normalized)) return normalized;
+  if (normalized === "agy" || normalized.startsWith("antigravity")) return "antigravity";
+  if (normalized === "claude-code" || normalized.startsWith("claude")) return "claude";
+  if (normalized.startsWith("codex")) return "codex";
+  if (normalized === "github-copilot" || normalized.startsWith("copilot")) return "copilot";
+  if (normalized === "agent" || normalized === "cursor-agent" || normalized.startsWith("cursor")) return "cursor";
+  if (normalized.startsWith("gemini")) return "gemini";
+  if (normalized === "kimi-code" || normalized.startsWith("kimi")) return "kimi";
+  if (normalized === "open-code" || normalized.startsWith("opencode")) return "opencode";
+  if (normalized.startsWith("qwen")) return "qwen";
+  return null;
+}
+
+function resolvePushIcon(payload) {
+  if (payload && typeof payload.icon === "string") {
+    const match = SAFE_AGENT_ICON_RE.exec(payload.icon.trim());
+    if (match && BUNDLED_AGENT_ICONS.has(match[1])) {
+      return `/agent-icons/${match[1]}.png`;
+    }
+  }
+  const canonical = canonicalToolIconName(payload && payload.tool);
+  return canonical ? `/agent-icons/${canonical}.png` : DEFAULT_PUSH_ICON;
+}
+
 const seqHighWater = new Map();
 function isStaleSeq(tag, seq) {
   if (seq == null || !tag) return false;
@@ -110,8 +153,8 @@ self.addEventListener("push", (event) => {
     // Store tag + seq so a later "clear" push can match this notification
     // and the seq guard can avoid closing it if a newer one supersedes it.
     data: { url: payload.url || "/", tag: payload.tag, seq: payload.seq },
-    icon: "/icon-192.png",
-    badge: "/icon-192.png",
+    icon: resolvePushIcon(payload),
+    badge: DEFAULT_PUSH_ICON,
   };
 
   event.waitUntil(

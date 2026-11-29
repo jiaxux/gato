@@ -28,7 +28,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::time::Duration;
 
@@ -66,13 +66,17 @@ struct VapidClaims {
 }
 
 /// The body shape the service worker expects from `event.data.json()`.
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushPayload {
     pub title: String,
     pub body: String,
     pub url: String,
     pub tag: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 /// Build a pre-configured reqwest client for push delivery:
@@ -340,5 +344,38 @@ mod tests {
         // Layout: salt(16) + record_size(4) + idlen(1) + keyid(65) + ciphertext(>=5+1+16)
         assert!(body.len() >= 16 + 4 + 1 + 65 + 5 + 1 + 16);
         assert_eq!(body[20], 65, "idlen byte must be 65 for uncompressed P-256");
+    }
+
+    #[test]
+    fn push_payload_serializes_optional_tool_and_icon_cleanly() {
+        let branded = PushPayload {
+            title: "Antigravity is waiting".to_string(),
+            body: "Waiting for input: demo".to_string(),
+            url: "https://aoe.example/session/s1".to_string(),
+            tag: "session-s1".to_string(),
+            session_id: "s1".to_string(),
+            tool: Some("antigravity".to_string()),
+            icon: Some("/agent-icons/antigravity.png".to_string()),
+        };
+        let json = serde_json::to_value(&branded).unwrap();
+        assert_eq!(json["tool"], "antigravity");
+        assert_eq!(json["icon"], "/agent-icons/antigravity.png");
+        let decoded: PushPayload = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, branded);
+
+        let system = PushPayload {
+            title: "Agent of Empires".to_string(),
+            body: "Test".to_string(),
+            url: "https://aoe.example/".to_string(),
+            tag: "aoe-test".to_string(),
+            session_id: String::new(),
+            tool: None,
+            icon: None,
+        };
+        let sys_json = serde_json::to_value(&system).unwrap();
+        assert!(sys_json.get("tool").is_none());
+        assert!(sys_json.get("icon").is_none());
+        let decoded_sys: PushPayload = serde_json::from_value(sys_json).unwrap();
+        assert_eq!(decoded_sys, system);
     }
 }

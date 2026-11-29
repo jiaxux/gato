@@ -807,7 +807,7 @@ pub async fn trigger_approval_push(
         approval_title.to_string()
     };
     let tag = approval_tag(session_id);
-    send_acp_push(state, session_id, |url| AcpNotifyPayload {
+    send_acp_push(state, session_id, |url, tool, icon| AcpNotifyPayload {
         kind: "notify",
         title: title.clone(),
         body: body.clone(),
@@ -815,6 +815,8 @@ pub async fn trigger_approval_push(
         tag: tag.clone(),
         session_id: session_id.to_string(),
         seq,
+        tool,
+        icon,
     })
     .await;
 }
@@ -824,7 +826,7 @@ pub async fn trigger_approval_push(
 /// service worker can match and close the live notification. See #2491.
 pub async fn trigger_approval_clear_push(state: &AppState, session_id: &str, seq: u64) {
     let tag = approval_tag(session_id);
-    send_acp_push(state, session_id, |url| AcpClearPayload {
+    send_acp_push(state, session_id, |url, _tool, _icon| AcpClearPayload {
         kind: "clear",
         title: "Resolved",
         body: "Handled on another device",
@@ -857,7 +859,7 @@ pub async fn trigger_question_push(state: &AppState, session_id: &str, question:
     let title = format!("{} has a question", session_id);
     let body = push_body_snippet(question);
     let tag = question_tag(session_id);
-    send_acp_push(state, session_id, |url| AcpNotifyPayload {
+    send_acp_push(state, session_id, |url, tool, icon| AcpNotifyPayload {
         kind: "notify",
         title: title.clone(),
         body: body.clone(),
@@ -865,6 +867,8 @@ pub async fn trigger_question_push(state: &AppState, session_id: &str, question:
         tag: tag.clone(),
         session_id: session_id.to_string(),
         seq,
+        tool,
+        icon,
     })
     .await;
 }
@@ -873,7 +877,7 @@ pub async fn trigger_question_push(state: &AppState, session_id: &str, question:
 /// answered. Mirrors `trigger_question_push`'s tag. See #2491.
 pub async fn trigger_question_clear_push(state: &AppState, session_id: &str, seq: u64) {
     let tag = question_tag(session_id);
-    send_acp_push(state, session_id, |url| AcpClearPayload {
+    send_acp_push(state, session_id, |url, _tool, _icon| AcpClearPayload {
         kind: "clear",
         title: "Resolved",
         body: "Handled on another device",
@@ -899,6 +903,10 @@ struct AcpNotifyPayload {
     tag: String,
     session_id: String,
     seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
 }
 
 /// Payload telling the service worker to retract a shown ACP attention
@@ -940,7 +948,7 @@ fn push_body_snippet(s: &str) -> String {
 async fn send_acp_push<T, F>(state: &AppState, session_id: &str, make_payload: F)
 where
     T: Serialize,
-    F: Fn(String) -> T,
+    F: Fn(String, Option<String>, Option<String>) -> T,
 {
     let Some(push) = state.push.as_ref() else {
         return;
@@ -953,6 +961,14 @@ where
     if subs.is_empty() {
         return;
     }
+    let (tool, icon) = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|i| i.id == session_id)
+        .map(|i| super::push::notification_tool_and_icon(&i.tool))
+        .unwrap_or((None, None));
     let client = match super::push_send::build_client() {
         Ok(c) => c,
         Err(e) => {
@@ -964,7 +980,7 @@ where
         let Some(url) = super::push::build_push_url(&sub, &path) else {
             continue;
         };
-        let payload = make_payload(url);
+        let payload = make_payload(url, tool.clone(), icon.clone());
         let body_bytes = match serde_json::to_vec(&payload) {
             Ok(b) => b,
             Err(e) => {
@@ -1357,10 +1373,32 @@ mod tests {
             tag: question_tag("s1"),
             session_id: "s1".into(),
             seq: 3,
+            tool: None,
+            icon: None,
         })
         .unwrap();
         assert_eq!(json["kind"], "notify");
         assert_eq!(json["seq"], 3);
+        assert!(json.get("tool").is_none());
+        assert!(json.get("icon").is_none());
+    }
+
+    #[test]
+    fn notify_payload_serializes_brand_tool_and_icon() {
+        let json = serde_json::to_value(AcpNotifyPayload {
+            kind: "notify",
+            title: "s1 needs approval".into(),
+            body: "Bash".into(),
+            url: "/sessions/s1/acp".into(),
+            tag: approval_tag("s1"),
+            session_id: "s1".into(),
+            seq: 9,
+            tool: Some("antigravity".into()),
+            icon: Some("/agent-icons/antigravity.png".into()),
+        })
+        .unwrap();
+        assert_eq!(json["tool"], "antigravity");
+        assert_eq!(json["icon"], "/agent-icons/antigravity.png");
     }
 
     #[tokio::test]

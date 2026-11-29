@@ -912,9 +912,96 @@ pub(crate) fn icon_id_for_brand_hero() -> u32 {
     ICON_GATO_HERO_ID
 }
 
+/// Canonicalize a tool name (including common aliases and versioned prefixes)
+/// to the bundled icon stem if we ship an embedded PNG logo for it.
+pub(crate) fn canonical_tool_icon_name(tool: &str) -> Option<&'static str> {
+    let trimmed = tool.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    match normalized.as_str() {
+        "antigravity" | "agy" => Some("antigravity"),
+        "claude" | "claude-code" => Some("claude"),
+        "codex" => Some("codex"),
+        "gemini" => Some("gemini"),
+        "opencode" | "open-code" => Some("opencode"),
+        "copilot" | "github-copilot" => Some("copilot"),
+        "cursor" | "cursor-agent" | "agent" => Some("cursor"),
+        "kimi" | "kimi-code" => Some("kimi"),
+        "qwen" => Some("qwen"),
+        _ if normalized.starts_with("antigravity-") => Some("antigravity"),
+        _ if normalized.starts_with("claude-") => Some("claude"),
+        _ if normalized.starts_with("codex-") => Some("codex"),
+        _ if normalized.starts_with("gemini-") => Some("gemini"),
+        _ if normalized.starts_with("opencode-") => Some("opencode"),
+        _ if normalized.starts_with("copilot-") => Some("copilot"),
+        _ if normalized.starts_with("cursor-") => Some("cursor"),
+        _ if normalized.starts_with("kimi-") => Some("kimi"),
+        _ if normalized.starts_with("qwen-") => Some("qwen"),
+        _ => None,
+    }
+}
+
+/// Human-friendly brand display name for an agent tool, used in notification
+/// titles/subtitles (e.g. `"Antigravity is waiting"`, `"Claude is waiting"`).
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
+pub(crate) fn tool_display_name(tool: &str) -> String {
+    let trimmed = tool.trim();
+    if trimmed.is_empty() {
+        return "Agent".to_string();
+    }
+    if let Some(canonical) = canonical_tool_icon_name(trimmed) {
+        return match canonical {
+            "antigravity" => "Antigravity",
+            "claude" => "Claude",
+            "codex" => "Codex",
+            "gemini" => "Gemini",
+            "opencode" => "OpenCode",
+            "copilot" => "Copilot",
+            "cursor" => "Cursor",
+            "kimi" => "Kimi",
+            "qwen" => "Qwen",
+            _ => "Agent",
+        }
+        .to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "vibe" | "mistral-vibe" => "Vibe".to_string(),
+        "pi" => "Pi".to_string(),
+        "droid" | "factory-droid" => "Droid".to_string(),
+        "settl" | "settlers" | "catan" => "Settl".to_string(),
+        "hermes" => "Hermes".to_string(),
+        "kiro" | "kiro-cli" => "Kiro".to_string(),
+        "omp" => "OMP".to_string(),
+        "shell" => "Shell".to_string(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = String::with_capacity(trimmed.len());
+                    out.extend(first.to_uppercase());
+                    out.push_str(chars.as_str());
+                    out
+                }
+                None => "Agent".to_string(),
+            }
+        }
+    }
+}
+
+/// Decode and return the raw embedded PNG bytes for a supported tool logo.
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
+pub(crate) fn png_bytes_for_tool(tool: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let id = icon_id_for_tool(tool)?;
+    let b64 = png_b64_for_id(id)?;
+    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+}
+
 /// Return the Kitty image ID for a tool if we ship an embedded PNG logo for it.
 pub(crate) fn icon_id_for_tool(tool: &str) -> Option<u32> {
-    match tool.trim() {
+    match canonical_tool_icon_name(tool)? {
         "antigravity" => Some(ICON_ANTIGRAVITY_ID),
         "claude" => Some(ICON_CLAUDE_ID),
         "codex" => Some(ICON_CODEX_ID),
@@ -1789,7 +1876,7 @@ mod tests {
             let id = icon_id_for_section_path(path).expect("section path should have icon id");
             assert_eq!(id, expected_id);
             assert!(
-                id >= ICON_ID_BASE && id < ICON_ID_BASE + ICON_COUNT,
+                (ICON_ID_BASE..ICON_ID_BASE + ICON_COUNT).contains(&id),
                 "section icon id must fall within cleanup_on_exit ICON_COUNT range"
             );
             let b64 = png_b64_for_id(id).expect("section icon id should have PNG data");
@@ -2216,5 +2303,107 @@ mod tests {
             parse_tmux_kitty_probe_output("T:\t\nW:\nG:\n"),
             (false, false)
         );
+    }
+
+    #[test]
+    fn canonical_tool_icon_name_normalizes_all_supported_tools_and_aliases() {
+        for (input, expected) in [
+            ("antigravity", Some("antigravity")),
+            ("agy", Some("antigravity")),
+            (" AGY ", Some("antigravity")),
+            ("antigravity-pro", Some("antigravity")),
+            ("claude", Some("claude")),
+            ("claude-code", Some("claude")),
+            ("Claude-Sonnet", Some("claude")),
+            ("codex", Some("codex")),
+            ("codex-cli", Some("codex")),
+            ("copilot", Some("copilot")),
+            ("github-copilot", Some("copilot")),
+            ("cursor", Some("cursor")),
+            ("cursor-agent", Some("cursor")),
+            ("agent", Some("cursor")),
+            ("gemini", Some("gemini")),
+            ("gemini-cli", Some("gemini")),
+            ("kimi", Some("kimi")),
+            ("kimi-code", Some("kimi")),
+            ("opencode", Some("opencode")),
+            ("open-code", Some("opencode")),
+            ("qwen", Some("qwen")),
+            ("qwen-coder", Some("qwen")),
+            ("vibe", None),
+            ("unknown-custom", None),
+            ("", None),
+            ("../claude", None),
+        ] {
+            assert_eq!(
+                canonical_tool_icon_name(input),
+                expected,
+                "canonical_tool_icon_name({input:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_display_name_formats_brands_and_fallbacks() {
+        assert_eq!(tool_display_name("antigravity"), "Antigravity");
+        assert_eq!(tool_display_name("agy"), "Antigravity");
+        assert_eq!(tool_display_name("claude"), "Claude");
+        assert_eq!(tool_display_name("claude-code"), "Claude");
+        assert_eq!(tool_display_name("codex"), "Codex");
+        assert_eq!(tool_display_name("copilot"), "Copilot");
+        assert_eq!(tool_display_name("github-copilot"), "Copilot");
+        assert_eq!(tool_display_name("cursor"), "Cursor");
+        assert_eq!(tool_display_name("cursor-agent"), "Cursor");
+        assert_eq!(tool_display_name("gemini"), "Gemini");
+        assert_eq!(tool_display_name("kimi"), "Kimi");
+        assert_eq!(tool_display_name("kimi-code"), "Kimi");
+        assert_eq!(tool_display_name("opencode"), "OpenCode");
+        assert_eq!(tool_display_name("open-code"), "OpenCode");
+        assert_eq!(tool_display_name("qwen"), "Qwen");
+        assert_eq!(tool_display_name("vibe"), "Vibe");
+        assert_eq!(tool_display_name("hermes"), "Hermes");
+        assert_eq!(tool_display_name("omp"), "OMP");
+        assert_eq!(tool_display_name("custom-bot"), "Custom-bot");
+        assert_eq!(tool_display_name("  "), "Agent");
+    }
+
+    #[test]
+    fn png_bytes_for_tool_decodes_valid_png_for_tools_and_aliases() {
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        for tool in [
+            "antigravity",
+            "agy",
+            "claude",
+            "claude-code",
+            "codex",
+            "copilot",
+            "github-copilot",
+            "cursor",
+            "cursor-agent",
+            "agent",
+            "gemini",
+            "kimi",
+            "kimi-code",
+            "opencode",
+            "open-code",
+            "qwen",
+        ] {
+            let bytes = png_bytes_for_tool(tool).expect("tool should decode PNG bytes");
+            assert!(
+                bytes.starts_with(PNG_MAGIC),
+                "{tool} decoded bytes must start with PNG magic"
+            );
+            assert_eq!(
+                crate::tui::media_preview::parse_png_dimensions(&bytes),
+                Some((48, 48)),
+                "{tool} logo must be 48x48"
+            );
+        }
+        assert_eq!(
+            png_bytes_for_tool("agy"),
+            png_bytes_for_tool("antigravity"),
+            "alias must return identical PNG bytes"
+        );
+        assert_eq!(png_bytes_for_tool("unknown-custom"), None);
     }
 }

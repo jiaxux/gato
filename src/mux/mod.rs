@@ -230,7 +230,7 @@ pub fn socket_path() -> PathBuf {
 
     #[cfg(test)]
     {
-        return PathBuf::from(format!("/tmp/gato-test-mux-{}.sock", std::process::id()));
+        PathBuf::from(format!("/tmp/gato-test-mux-{}.sock", std::process::id()))
     }
 
     #[cfg(not(test))]

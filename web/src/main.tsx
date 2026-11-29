@@ -12,7 +12,13 @@ import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ToastBusBridge, ToastProvider } from "./components/Toasts";
 import { installFetchErrorToasts } from "./lib/fetchInterceptor";
+import { applyWebFontsToDocument } from "./lib/fontConfig";
+import { getWebSettingsSnapshot } from "./hooks/useWebSettings";
 import "./index.css";
+
+// Hydrate user-configured UI and monospace font CSS custom properties before
+// first paint so cold loads never flash the fallback font.
+applyWebFontsToDocument(getWebSettingsSnapshot());
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js");

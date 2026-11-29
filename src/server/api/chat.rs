@@ -96,6 +96,7 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
         .into_response()
 }
 
+#[allow(clippy::result_large_err)]
 fn resolve_target_profile(state: &AppState, requested: Option<&str>) -> Result<String, Response> {
     match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some(profile) => {

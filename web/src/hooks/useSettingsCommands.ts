@@ -116,3 +116,48 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
     return actions;
   }, [schema, values, defaultProfile, readOnly, onOpenSettingsTab]);
 }
+
+/** Client-side typography & terminal font command-palette entries that jump
+ *  directly to their settings tabs without waiting on the Rust settings schema. */
+export function buildClientFontSettingsCommands(onOpenSettingsTab: (tab: string) => void): CommandAction[] {
+  return [
+    {
+      id: "setting:client.ui_font_family",
+      title: "UI font family",
+      subtitle: "Opens settings · Theme · Typography",
+      group: "Settings",
+      keywords: ["font", "typography", "typeface", "ui", "sans", "inter", "geist", "sf pro", "theme", "setting"],
+      perform: () => onOpenSettingsTab("theme"),
+    },
+    {
+      id: "setting:client.terminal_font_family",
+      title: "Terminal font family",
+      subtitle: "Opens settings · Terminal · Fonts",
+      group: "Settings",
+      keywords: [
+        "font",
+        "typography",
+        "terminal",
+        "monospace",
+        "nerd",
+        "jetbrains",
+        "fira",
+        "sf mono",
+        "menlo",
+        "cascadia",
+        "hack",
+        "maple",
+        "setting",
+      ],
+      perform: () => onOpenSettingsTab("terminal"),
+    },
+    {
+      id: "setting:client.terminal_font_size",
+      title: "Terminal font size & line height",
+      subtitle: "Opens settings · Terminal · Fonts",
+      group: "Settings",
+      keywords: ["font", "size", "line height", "spacing", "zoom", "terminal", "typography", "setting"],
+      perform: () => onOpenSettingsTab("terminal"),
+    },
+  ];
+}

@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { toastBus, type ToastApi, type ToastKind } from "../lib/toastBus";
+import { toastBus, type ToastApi, type ToastKind, type ToastOptions } from "../lib/toastBus";
 import { requestOpenSession } from "../lib/sessionRoute";
 import { isExternalHttpUrl, openExternal } from "../lib/pluginCommands";
+import { getAgentDisplayName, resolveSafeAgentIconUrl } from "../lib/agentIcons";
 
 interface Toast {
   id: number;
@@ -9,6 +10,8 @@ interface Toast {
   message: string;
   sessionId?: string;
   href?: string;
+  tool?: string | null;
+  icon?: string | null;
 }
 
 const ToastContext = createContext<ToastApi | null>(null);
@@ -24,9 +27,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const push = useCallback(
-    (message: string, kind: ToastKind = "info") => {
+    (message: string, kind: ToastKind = "info", options?: ToastOptions) => {
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind, message }]);
+      setToasts((t) => [...t, { id, kind, message, tool: options?.tool, icon: options?.icon }]);
       setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
     },
     [dismiss],
@@ -36,9 +39,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // that session. Kept internal to this module since only the SW push
   // handler uses it.
   const pushWithSession = useCallback(
-    (message: string, sessionId: string) => {
+    (message: string, sessionId: string, options?: ToastOptions) => {
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind: "info", message, sessionId }]);
+      setToasts((t) => [...t, { id, kind: "info", message, sessionId, tool: options?.tool, icon: options?.icon }]);
       setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
     },
     [dismiss],
@@ -47,9 +50,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // A click-to-open toast (worker `ui.open_url`): a browser blocks `window.open`
   // from an async push, so opening waits for the tap.
   const pushWithHref = useCallback(
-    (message: string, href: string) => {
+    (message: string, href: string, options?: ToastOptions) => {
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind: "info", message, href }]);
+      setToasts((t) => [...t, { id, kind: "info", message, href, tool: options?.tool, icon: options?.icon }]);
       setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
     },
     [dismiss],
@@ -58,8 +61,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const api = useMemo<ToastApi>(
     () => ({
       push,
-      error: (m: string) => push(m, "error"),
-      info: (m: string) => push(m, "info"),
+      error: (m: string, options?: ToastOptions) => push(m, "error", options),
+      info: (m: string, options?: ToastOptions) => push(m, "info", options),
       openLink: pushWithHref,
     }),
     [push, pushWithHref],
@@ -78,6 +81,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           title?: string;
           body?: string;
           session_id?: string;
+          tool?: string;
+          icon?: string;
         };
       } | null;
       if (!data || data.type !== "aoe-push" || !data.payload) return;
@@ -85,10 +90,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const body = data.payload.body ?? "";
       const message = body ? `${title}: ${body}` : title;
       const sessionId = data.payload.session_id;
+      const options: ToastOptions = {
+        tool: data.payload.tool,
+        icon: data.payload.icon,
+      };
       if (sessionId) {
-        pushWithSession(message, sessionId);
+        pushWithSession(message, sessionId, options);
       } else {
-        push(message, "info");
+        push(message, "info", options);
       }
     };
     navigator.serviceWorker.addEventListener("message", handler);
@@ -103,6 +112,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       <div className="fixed bottom-4 right-4 z-[80] flex flex-col gap-2 max-w-[92vw] sm:max-w-sm">
         {toasts.map((t) => {
           const clickable = !!t.sessionId || !!t.href;
+          const brandIconUrl = resolveSafeAgentIconUrl(t.icon, t.tool);
+          const brandLabel = getAgentDisplayName(t.tool) ?? "";
           const onToastClick = () => {
             if (t.href) {
               // Defensive re-check: the server already rejects non-http(s)
@@ -127,6 +138,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                   : "bg-surface-800 border-surface-700 text-text-primary"
               } ${clickable ? "cursor-pointer hover:bg-surface-700 transition-colors" : ""}`}
             >
+              {brandIconUrl && (
+                <img
+                  src={brandIconUrl}
+                  alt={brandLabel}
+                  width={18}
+                  height={18}
+                  data-testid="toast-brand-icon"
+                  className="w-[18px] h-[18px] rounded-[4px] object-contain shrink-0 mt-0.5"
+                />
+              )}
               <span className="flex-1 break-words">{t.message}</span>
               <button
                 onClick={(e) => {

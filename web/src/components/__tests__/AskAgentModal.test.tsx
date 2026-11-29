@@ -157,7 +157,7 @@ describe("AskAgentModal", () => {
       goal: "ask this chat to learn how routing works",
       revive: true,
     });
-    expect(toastInfo).toHaveBeenCalledWith("Told frontend to ask docs (#12)");
+    expect(toastInfo).toHaveBeenCalledWith("Told frontend to ask docs (#12)", { tool: "codex" });
   });
 
   it("flips direction with the 1-click Flip button and swaps from/to in POST /api/chat/instruct", async () => {
@@ -216,7 +216,7 @@ describe("AskAgentModal", () => {
       goal: "learn the API schema",
       revive: true,
     });
-    expect(toastInfo).toHaveBeenCalledWith("Told backend to ask frontend (#15)");
+    expect(toastInfo).toHaveBeenCalledWith("Told backend to ask frontend (#15)", { tool: "claude" });
   });
 
   it("keeps draft open and shows an inline error when instructAgentChat fails", async () => {

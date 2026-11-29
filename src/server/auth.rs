@@ -220,6 +220,7 @@ fn is_login_session_exempt(path: &str) -> bool {
         || path == "/manifest.json"
         || path == "/sw.js"
         || path.starts_with("/icon-")
+        || path.starts_with("/agent-icons/")
         || path.starts_with("/fonts/")
 }
 
@@ -1459,6 +1460,7 @@ mod tests {
         assert!(!should_refresh_session_cookie("/assets/index.js"));
         assert!(!should_refresh_session_cookie("/manifest.json"));
         assert!(!should_refresh_session_cookie("/sw.js"));
+        assert!(!should_refresh_session_cookie("/agent-icons/claude.png"));
 
         // Non-exempt: must refresh (sliding window).
         assert!(should_refresh_session_cookie("/api/sessions"));
@@ -1489,6 +1491,8 @@ mod tests {
         assert!(is_login_session_exempt("/manifest.json"));
         assert!(is_login_session_exempt("/sw.js"));
         assert!(is_login_session_exempt("/icon-192.png"));
+        assert!(is_login_session_exempt("/agent-icons/claude.png"));
+        assert!(is_login_session_exempt("/agent-icons/antigravity.png"));
         assert!(is_login_session_exempt("/fonts/inter.woff2"));
 
         // Everything else stays gated, including real data/API and

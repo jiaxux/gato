@@ -11,7 +11,9 @@
 // per-session drafts, caches, the cold-load theme cache) stay purely local.
 
 import { getWebUiState, patchWebUiState } from "./api";
+import { applyWebFontsToDocument } from "./fontConfig";
 import { configureStorageSync } from "./safeStorage";
+import { getWebSettingsSnapshot, notifyWebSettingsExternalChange } from "../hooks/useWebSettings";
 
 // Exact localStorage keys that sync to the server.
 const EXACT_KEYS = new Set<string>([
@@ -115,7 +117,13 @@ export async function hydrateWebUiStateFromServer(): Promise<void> {
   }
 
   // Server is the source of truth: apply its values locally.
+  let webSettingsHydrated = false;
   for (const [key, value] of Object.entries(server)) {
     rawSet(key, value);
+    if (key === "aoe-web-settings") webSettingsHydrated = true;
+  }
+  if (webSettingsHydrated) {
+    notifyWebSettingsExternalChange();
+    applyWebFontsToDocument(getWebSettingsSnapshot());
   }
 }

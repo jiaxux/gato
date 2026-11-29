@@ -188,8 +188,8 @@ fn run_ls(args: MuxJsonArgs) -> Result<()> {
     }
 
     println!(
-        "{:<28} {:<10} {:<14} {:<8} {:<9} {:<4} {}",
-        "NAME", "STATE", "COMMAND", "PID", "SIZE", "ATT", "TITLE"
+        "{:<28} {:<10} {:<14} {:<8} {:<9} {:<4} TITLE",
+        "NAME", "STATE", "COMMAND", "PID", "SIZE", "ATT"
     );
     for pane in panes {
         let state = if pane.dead {

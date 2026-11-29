@@ -1094,3 +1094,43 @@ describe("SessionRow live chat activity badge", () => {
     expect(screen.getByTestId("sidebar-session-chat-badge").textContent).toBe("✦ 2");
   });
 });
+
+describe("SessionRow status-colored titles", () => {
+  it("colors session titles to match Running, Waiting, Error, and keeps Idle/Archived neutral", () => {
+    const cases: Array<{
+      id: string;
+      status: SessionResponse["status"];
+      archived?: boolean;
+      expectedClass: string;
+    }> = [
+      { id: "run", status: "Running", expectedClass: "text-status-running" },
+      { id: "wait", status: "Waiting", expectedClass: "text-status-waiting" },
+      { id: "err", status: "Error", expectedClass: "text-status-error" },
+      { id: "idle", status: "Idle", expectedClass: "text-text-secondary" },
+      { id: "arch", status: "Error", archived: true, expectedClass: "text-text-secondary" },
+    ];
+
+    for (const c of cases) {
+      const ws = workspace(c.id, [
+        session({
+          id: `s-${c.id}`,
+          title: `title-${c.id}`,
+          status: c.status,
+          archived_at: c.archived ? "2025-01-02T00:00:00Z" : null,
+        }),
+      ]);
+      const { unmount } = render(
+        <Wrap>
+          <Row ws={ws} />
+        </Wrap>,
+      );
+      const titleWrapper = screen.getByText(`title-${c.id}`).parentElement as HTMLElement;
+      expect(titleWrapper.className, c.id).toContain(c.expectedClass);
+      if (c.archived) {
+        expect(titleWrapper.className).toContain("italic");
+        expect(titleWrapper.className).not.toContain("text-status-error");
+      }
+      unmount();
+    }
+  });
+});

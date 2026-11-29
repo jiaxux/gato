@@ -201,7 +201,10 @@ describe("sidebar Edit workdir name", () => {
     });
 
     await vi.waitFor(() =>
-      expect(reportInfo).toHaveBeenCalledWith("Session was saved, but its live tmux session could not be rekeyed"),
+      expect(reportInfo).toHaveBeenCalledWith(
+        "Session was saved, but its live tmux session could not be rekeyed",
+        { tool: "claude" },
+      ),
     );
     // Non-fatal: the rename itself succeeded, so it must not surface as an error.
     expect(reportError).not.toHaveBeenCalled();
@@ -227,7 +230,11 @@ describe("sidebar Edit workdir name", () => {
       key: "Enter",
     });
 
-    await vi.waitFor(() => expect(reportError).toHaveBeenCalledWith("Stop the session before renaming it."));
+    await vi.waitFor(() =>
+      expect(reportError).toHaveBeenCalledWith("Stop the session before renaming it.", {
+        tool: "claude",
+      }),
+    );
   });
 
   it("surfaces a fallback when inline rename has no server message", async () => {
@@ -242,7 +249,10 @@ describe("sidebar Edit workdir name", () => {
     });
 
     await vi.waitFor(() =>
-      expect(reportError).toHaveBeenCalledWith("Could not rename this session. Please try again."),
+      expect(reportError).toHaveBeenCalledWith(
+        "Could not rename this session. Please try again.",
+        { tool: "claude" },
+      ),
     );
   });
 

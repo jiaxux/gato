@@ -343,12 +343,10 @@ pub(crate) async fn spawn_structured_session(
             // whether this agent can actually run in structured view; a custom
             // agent without an `agent_acp_cmd` (or any non-ACP tool)
             // falls back to tmux here rather than erroring at spawn time.
-            if instance.is_structured() {
-                if instance.is_ssh() {
-                    instance.view = crate::session::View::Terminal;
-                    instance.fork_pending = None;
-                    instance.import_pending = None;
-                }
+            if instance.is_structured() && instance.is_ssh() {
+                instance.view = crate::session::View::Terminal;
+                instance.fork_pending = None;
+                instance.import_pending = None;
             }
             if instance.is_structured() {
                 let resolved = instance

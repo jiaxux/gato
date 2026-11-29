@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Command } from "cmdk";
 import type { SettingsFieldDescriptor } from "../../lib/types";
-import { buildSettingsSearchIndex, type SettingsSearchHit } from "./settingsSearchIndex";
+import { CLIENT_SETTINGS_SEARCH_HITS, buildSettingsSearchIndex, type SettingsSearchHit } from "./settingsSearchIndex";
 
 interface Props {
   schema: SettingsFieldDescriptor[];
@@ -16,7 +16,7 @@ interface Props {
 // is built once from the cached schema.
 export function SettingsSearch({ schema, loading, onJump }: Props) {
   const [query, setQuery] = useState("");
-  const index = useMemo(() => buildSettingsSearchIndex(schema), [schema]);
+  const index = useMemo(() => [...buildSettingsSearchIndex(schema), ...CLIENT_SETTINGS_SEARCH_HITS], [schema]);
   const open = query.trim().length > 0;
 
   const jump = (hit: SettingsSearchHit) => {

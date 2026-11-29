@@ -1,6 +1,7 @@
 //! Session management module
 
 pub(crate) mod agent_title;
+pub mod antigravity_swarm;
 pub(crate) mod approval_autopilot;
 pub mod artifacts;
 pub mod attach_project;

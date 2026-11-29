@@ -1625,8 +1625,8 @@ mod tests {
         dst.process(&snapshot);
 
         assert_eq!(dst.cursor(), src.cursor());
-        assert_eq!(dst.modes().bracketed_paste, true);
-        assert_eq!(dst.modes().application_cursor, true);
+        assert!(dst.modes().bracketed_paste);
+        assert!(dst.modes().application_cursor);
         assert_eq!(dst.title(), "build-pane");
         assert!(dst.render_plain(None).contains("STATUS: OK"));
         assert!(dst.render_plain(None).contains("Row 2"));

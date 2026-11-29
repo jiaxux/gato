@@ -1423,6 +1423,8 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             url,
             tag: "aoe-new-login".to_string(),
             session_id: String::new(),
+            tool: None,
+            icon: None,
         };
         let body_bytes = match serde_json::to_vec(&payload) {
             Ok(b) => b,

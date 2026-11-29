@@ -12,6 +12,7 @@ import {
 import { wheelNotches } from "../lib/liveMouse";
 import { registerMobileKeyboardProxyReceiver, type MobileKeyboardProxyInput } from "../lib/mobileKeyboardProxy";
 import { writeClipboard } from "../lib/clipboard";
+import { normalizeTerminalLineHeight } from "../lib/fontConfig";
 import type { LiveFrame } from "../hooks/useLiveTerminal";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
@@ -581,7 +582,8 @@ export function MobileLiveTerminal({
     };
   }, []);
 
-  const lineH = fontSize * LINE_RATIO;
+  const lineRatio = normalizeTerminalLineHeight(settings.terminalLineHeight ?? LINE_RATIO);
+  const lineH = fontSize * lineRatio;
   // Real rendered glyph advance, measured off a hidden span INSIDE the
   // scroller so it reflects whatever font is actually in effect right
   // now. A canvas measurement at mount ran before the webfont loaded on

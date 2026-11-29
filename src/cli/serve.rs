@@ -1966,7 +1966,8 @@ mod tests {
         assert_eq!(picked.url, lan.url);
 
         // Loopback fallback when only localhost exists
-        let picked = select_best_phone_url(&[localhost.clone()], Some("local")).unwrap();
+        let picked =
+            select_best_phone_url(std::slice::from_ref(&localhost), Some("local")).unwrap();
         assert_eq!(picked.kind, PhoneUrlKind::Loopback);
         assert_eq!(picked.url, localhost.url);
 

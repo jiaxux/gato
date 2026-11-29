@@ -1583,7 +1583,7 @@ mod tests {
         let mut scrolling = AskAgentDialog::new("main".into(), anchor, many_peers);
         let buf_top = render_at(&mut scrolling, 120, 30);
         let visible = scrolling.visible_peer_rows;
-        assert!(visible < 20 && visible >= 4, "visible={visible}");
+        assert!((4..20).contains(&visible), "visible={visible}");
         assert_eq!(scrolling.peer_row_hits.len(), visible);
         let top_text: String = (scrolling.dialog_area.y..scrolling.dialog_area.bottom())
             .map(|y| {

@@ -149,9 +149,39 @@ describe("service-worker push toasts", () => {
   it("uses the default title and a plain info toast when payload omits title and session", () => {
     renderProvider();
     dispatchPush({ type: "aoe-push", payload: { body: "just a body" } });
-    const toast = screen.getByText("Agent of Empires: just a body").closest("div");
+    const toast = screen.getByText("Gato: just a body").closest("div");
     expect(toast?.getAttribute("role")).toBe("status");
     expect(toast?.className).not.toContain("cursor-pointer");
+    expect(screen.queryByTestId("toast-brand-icon")).toBeNull();
+  });
+
+  it("renders a crisp 18x18 AI brand icon for aoe-push payloads with tool or safe icon", () => {
+    renderProvider();
+    dispatchPush({
+      type: "aoe-push",
+      payload: {
+        title: "Claude is waiting",
+        body: "Review plan",
+        session_id: "sess-claude",
+        tool: "claude",
+        icon: "/agent-icons/claude.png",
+      },
+    });
+    const img = screen.getByTestId("toast-brand-icon") as HTMLImageElement;
+    expect(img.getAttribute("src")).toBe("/agent-icons/claude.png");
+    expect(img.getAttribute("width")).toBe("18");
+    expect(img.getAttribute("height")).toBe("18");
+  });
+
+  it("renders AI brand icons for session-scoped toastBus calls and rejects unsafe icon URLs", () => {
+    renderProvider();
+    act(() => toastBus.handler?.info("Started", { tool: "agy" }));
+    const img = screen.getByTestId("toast-brand-icon") as HTMLImageElement;
+    expect(img.getAttribute("src")).toBe("/agent-icons/antigravity.png");
+
+    act(() => toastBus.handler?.error("System issue", { icon: "https://evil.example/x.png" }));
+    // Only the first toast renders a brand icon; unsafe external icon is ignored.
+    expect(screen.getAllByTestId("toast-brand-icon")).toHaveLength(1);
   });
 
   it("ignores messages that are not aoe-push", () => {

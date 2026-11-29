@@ -1229,7 +1229,10 @@ export const SessionRow = memo(function SessionRow({
     if (!sessionId || color === sessionColor) return;
     const result = await setSessionColor(sessionId, color);
     if (!result) {
-      reportError(color ? "Failed to set session color" : "Failed to clear session color");
+      reportError(
+        color ? "Failed to set session color" : "Failed to clear session color",
+        firstSession ? { tool: firstSession.tool } : undefined,
+      );
     }
   };
 
@@ -1323,7 +1326,7 @@ export const SessionRow = memo(function SessionRow({
     if (result.ok && result.session) {
       requestOpenSession(result.session.id);
     } else {
-      reportError(result.error ?? "Could not fork this session. Please try again.");
+      reportError(result.error ?? "Could not fork this session. Please try again.", { tool: acpSession.tool });
     }
   };
 
@@ -1337,7 +1340,7 @@ export const SessionRow = memo(function SessionRow({
     if (!acpSession) return;
     const result = await smartRenameSession(acpSession.id);
     if (!result.ok) {
-      reportError(result.message ?? "Could not start auto-name. Please try again.");
+      reportError(result.message ?? "Could not start auto-name. Please try again.", { tool: acpSession.tool });
     }
   };
 
@@ -1351,9 +1354,9 @@ export const SessionRow = memo(function SessionRow({
     if (!acpSession) return;
     const result = await summarizeSession(acpSession.id);
     if (result.ok) {
-      reportInfo("Summarizing the conversation so far…");
+      reportInfo("Summarizing the conversation so far…", { tool: acpSession.tool });
     } else {
-      reportError(result.message ?? "Could not start the summary. Please try again.");
+      reportError(result.message ?? "Could not start the summary. Please try again.", { tool: acpSession.tool });
     }
   };
 
@@ -1482,9 +1485,14 @@ export const SessionRow = memo(function SessionRow({
       // Non-fatal: the title persisted, but the live tmux session could not be
       // rekeyed. Route to the info channel, not reportError, so it reads as a
       // heads-up rather than a failed rename (the rename itself succeeded).
-      result.warnings?.forEach((warning) => reportInfo(warning));
+      result.warnings?.forEach((warning) =>
+        reportInfo(warning, firstSession ? { tool: firstSession.tool } : undefined),
+      );
     } else {
-      reportError(result.message ?? "Could not rename this session. Please try again.");
+      reportError(
+        result.message ?? "Could not rename this session. Please try again.",
+        firstSession ? { tool: firstSession.tool } : undefined,
+      );
     }
   };
 
@@ -1664,7 +1672,20 @@ export const SessionRow = memo(function SessionRow({
           </span>
           <div className="min-w-0 flex-1">
             <span
-              className={`flex items-center gap-1.5 text-[13px] md:text-[14px] ${showUnreadGlyph ? "text-status-unread font-semibold" : isSessionActive({ status: sessionStatus, idle_entered_at: idleEnteredAt }, idleDecayWindowMs) ? textClass : isActive ? "text-text-primary" : "text-text-secondary"} ${isFavorited || effectivePinned ? "font-semibold" : ""} ${effectiveArchived || effectiveSnoozed ? "italic opacity-70" : ""}`}
+              className={`flex items-center gap-1.5 text-[13px] md:text-[14px] ${
+                showUnreadGlyph
+                  ? "text-status-unread font-semibold"
+                  : !effectiveArchived &&
+                      !effectiveSnoozed &&
+                      (isSessionActive({ status: sessionStatus, idle_entered_at: idleEnteredAt }, idleDecayWindowMs) ||
+                        sessionStatus === "Error" ||
+                        sessionStatus === "Deleting" ||
+                        sessionStatus === "Creating")
+                    ? textClass
+                    : isActive
+                      ? "text-text-primary"
+                      : "text-text-secondary"
+              } ${isFavorited || effectivePinned ? "font-semibold" : ""} ${effectiveArchived || effectiveSnoozed ? "italic opacity-70" : ""}`}
             >
               {sessionColorsEnabled && sessionColorDot && (
                 <span

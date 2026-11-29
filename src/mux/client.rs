@@ -115,6 +115,7 @@ impl StartLockGuard {
         let lock_path = start_lock_path(sock);
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)

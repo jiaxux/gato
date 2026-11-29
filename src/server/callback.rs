@@ -318,10 +318,20 @@ fn handle_status_change(
             return;
         }
 
-        let (callback_url, current_status) = {
+        let (callback_url, current_status, swarm_check_inst) = {
             let instances = state.instances.read().await;
             match instances.iter().find(|i| i.id == session_id) {
-                Some(inst) => (inst.callback_url.clone(), inst.status),
+                Some(inst) => {
+                    let check_inst = if inst.status == Status::Idle
+                        && crate::session::antigravity_swarm::is_antigravity_tool(&inst.tool)
+                        && !inst.is_ssh()
+                    {
+                        Some(inst.clone())
+                    } else {
+                        None
+                    };
+                    (inst.callback_url.clone(), inst.status, check_inst)
+                }
                 None => return,
             }
         };
@@ -333,6 +343,25 @@ fn handle_status_change(
         // whatever fire-worthy status the session is actually in right now.
         if !is_fire_worthy(current_status) {
             return;
+        }
+        // Suppress premature `Idle` webhooks while an Antigravity `/swarm` is
+        // still running in the background.
+        if let Some(inst_for_check) = swarm_check_inst {
+            let swarm_active = tokio::task::spawn_blocking(move || {
+                crate::session::antigravity_swarm::is_antigravity_swarm_active_for_instance(
+                    &inst_for_check,
+                )
+            })
+            .await
+            .unwrap_or(false);
+            if swarm_active {
+                tracing::debug!(
+                    target: "http.middleware",
+                    session_id = %session_id,
+                    "callback: suppressed Idle webhook while Antigravity swarm is active"
+                );
+                return;
+            }
         }
 
         let Ok(url) = reqwest::Url::parse(&callback_url) else {

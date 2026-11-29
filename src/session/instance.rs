@@ -12432,7 +12432,7 @@ mod tests {
         assert_eq!(inst.agent_session_id, None);
         assert!(inst
             .retroactive_capture_excludes
-            .contains(&"parent-uuid-1234".to_string()));
+            .contains("parent-uuid-1234"));
     }
 
     #[test]
