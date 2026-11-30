@@ -23,7 +23,12 @@ import {
   type ThemeSummary,
 } from "../lib/ipc";
 import { configureMediaServer } from "../lib/mediaUrl";
-import { applyThemeToDocument, DEFAULT_THEME } from "../lib/theme";
+import {
+  applyPlatformToDocument,
+  applyThemeToDocument,
+  DEFAULT_THEME,
+  detectInitialPlatform,
+} from "../lib/theme";
 import type { NotifyFn, ToastMessage, ToastTone } from "../lib/uiTypes";
 import {
   flushWorkspaceState,
@@ -430,12 +435,7 @@ export function useGatoStore(): GatoStore {
   const [bootstrapInfo, setBootstrapInfo] = useState<AppBootstrapInfo | null>(
     null
   );
-  const [platform, setPlatform] = useState<string>(() => {
-    if (typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)) {
-      return "macos";
-    }
-    return "linux";
-  });
+  const [platform, setPlatform] = useState<string>(() => detectInitialPlatform());
   const [daemonRunning, setDaemonRunning] = useState(false);
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [forkingSessionId, setForkingSessionId] = useState<string | null>(null);
@@ -500,7 +500,11 @@ export function useGatoStore(): GatoStore {
   const creationMetadataLoadedRef = useRef(false);
   const creationMetadataInFlightRef = useRef<Promise<void> | null>(null);
 
-  // Apply theme to document whenever it changes
+  // Apply platform & theme to document whenever they change
+  useEffect(() => {
+    applyPlatformToDocument(platform);
+  }, [platform]);
+
   useEffect(() => {
     applyThemeToDocument(theme);
   }, [theme]);

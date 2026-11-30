@@ -114,21 +114,47 @@ function rgbString(hex: string, fallback: string): string {
 }
 
 /**
- * Derive a refined elevated surface & subtle hover tint from the theme's background
- * while respecting dark vs light appearance.
+ * Detect initial OS platform synchronously before Tauri `bootstrap()` resolves
+ * so platform-specific glass opacity tokens apply on first paint with zero FOUC.
+ */
+export function detectInitialPlatform(): string {
+  if (typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)) {
+    return "macos";
+  }
+  return "linux";
+}
+
+/**
+ * Sync the active OS platform (`macos`, `linux`, `windows`, etc.) onto `:root`
+ * so CSS can pair macOS's native `NSVisualEffectMaterial::Sidebar` vibrancy
+ * with thin tints while giving Linux/Windows matched frosted-opacity surfaces.
+ */
+export function applyPlatformToDocument(platform: string): void {
+  if (typeof document === "undefined") return;
+  const normalized = platform.trim().toLowerCase() || "linux";
+  document.documentElement.setAttribute("data-platform", normalized);
+}
+
+/**
+ * Derive a refined elevated surface, sidebar fill & subtle hover tint from the
+ * theme's background while respecting dark vs light appearance.
  */
 function deriveSurfaces(theme: ThemePalette): {
   surface: string;
+  sidebar: string;
   hover: string;
 } {
   const isLight = theme.appearance === "light";
   const surface = isLight
     ? mixHex(theme.background, "#ffffff", 0.42)
     : mixHex(theme.background, "#ffffff", 0.055);
+  const sidebar = isLight
+    ? mixHex(theme.background, "#000000", 0.035)
+    : mixHex(theme.background, "#ffffff", 0.03);
   const hover = isLight
     ? mixHex(theme.background, "#000000", 0.055)
     : mixHex(theme.background, "#ffffff", 0.085);
-  return { surface, hover };
+  return { surface, sidebar, hover };
 }
 
 /**
@@ -140,7 +166,7 @@ export function applyThemeToDocument(theme: ThemePalette): void {
   const root = document.documentElement;
   const appearance: "dark" | "light" =
     theme.appearance === "light" ? "light" : "dark";
-  const { surface, hover } = deriveSurfaces(theme);
+  const { surface, sidebar, hover } = deriveSurfaces(theme);
 
   root.setAttribute("data-theme-appearance", appearance);
   root.setAttribute("data-theme-name", theme.name);
@@ -151,6 +177,7 @@ export function applyThemeToDocument(theme: ThemePalette): void {
   const vars: Record<string, string> = {
     "--gato-bg": theme.background,
     "--gato-surface": surface,
+    "--gato-sidebar": sidebar,
     "--gato-text": theme.text,
     "--gato-dimmed": theme.dimmed,
     "--gato-hint": theme.hint,
@@ -181,6 +208,7 @@ export function applyThemeToDocument(theme: ThemePalette): void {
     // Space-separated RGB channels for translucent Liquid Glass compositing
     "--gato-bg-rgb": rgbString(theme.background, "31 31 40"),
     "--gato-surface-rgb": rgbString(surface, "42 42 54"),
+    "--gato-sidebar-rgb": rgbString(sidebar, "38 38 47"),
     "--gato-text-rgb": rgbString(theme.text, "220 215 186"),
     "--gato-accent-rgb": rgbString(theme.accent, "126 156 216"),
     "--gato-border-rgb": rgbString(theme.border, "84 84 109"),

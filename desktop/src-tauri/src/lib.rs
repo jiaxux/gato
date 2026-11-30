@@ -1271,8 +1271,9 @@ fn apply_platform_window_effects(window: &tauri::WebviewWindow) {
 
 #[cfg(not(target_os = "macos"))]
 fn apply_platform_window_effects(_window: &tauri::WebviewWindow) {
-    // On Linux (Wayland/X11), `transparent: true` in `tauri.conf.json` lets the
-    // compositor blend our translucent Kanagawa Liquid Glass surfaces cleanly.
+    // Linux (Wayland/X11) and Windows lack macOS's native NSVisualEffectMaterial::Sidebar
+    // backdrop blur behind transparent WebViews; the frontend applies matched high-opacity
+    // sidebar/stage glass tokens via `:root:not([data-platform="macos"])`.
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
