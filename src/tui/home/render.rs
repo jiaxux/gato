@@ -1610,6 +1610,48 @@ fn slot_intersects_context_menu(
     false
 }
 
+/// Private-use glyph stamped over Kitty icon cells while dialogs render. Never
+/// reaches the terminal: `retain_unoccluded_icon_slots` always restores it.
+const ICON_OCCLUSION_MARK: &str = "\u{10FFFD}";
+
+/// Stamp every cell under `slots` with [`ICON_OCCLUSION_MARK`] and return the
+/// original cells. Dialogs `Clear` the area they cover, so a mark that survives
+/// their render proves the cell is still visible, whatever the dialog's shape
+/// and however many nested pickers it draws.
+fn mark_icon_slot_cells(
+    buf: &mut Buffer,
+    slots: &[crate::tui::agent_icons::AgentIconSlot],
+) -> Vec<(Position, ratatui::buffer::Cell)> {
+    let mut originals = Vec::new();
+    for slot in slots {
+        for pos in slot_rect(slot).intersection(buf.area).positions() {
+            originals.push((pos, buf[pos].clone()));
+            buf[pos].set_symbol(ICON_OCCLUSION_MARK);
+        }
+    }
+    originals
+}
+
+/// Drop every slot with a cell that was drawn over since
+/// `mark_icon_slot_cells`, then restore the symbols of cells still marked.
+fn retain_unoccluded_icon_slots(
+    buf: &mut Buffer,
+    slots: &mut Vec<crate::tui::agent_icons::AgentIconSlot>,
+    originals: Vec<(Position, ratatui::buffer::Cell)>,
+) {
+    slots.retain(|slot| {
+        slot_rect(slot)
+            .intersection(buf.area)
+            .positions()
+            .all(|pos| buf[pos].symbol() == ICON_OCCLUSION_MARK)
+    });
+    for (pos, original) in originals {
+        if buf[pos].symbol() == ICON_OCCLUSION_MARK {
+            buf[pos].set_symbol(original.symbol());
+        }
+    }
+}
+
 fn selected_row_style(style: Style, theme: &Theme) -> Style {
     let Some(fg) = style.fg else {
         return style.fg(theme.text).bold();
@@ -1929,6 +1971,13 @@ impl HomeView {
             self.render_transient_toast_overlay(frame, area, theme, status);
         }
 
+        // Kitty images draw above text, so an icon under a dialog would bleed
+        // through it. Mark the icon cells before any dialog renders, then keep
+        // only the icons whose marks survive (see below).
+        let marked_icon_cells = (!self.agent_icon_slots.is_empty()
+            && self.has_non_live_send_overlay_ignoring_search())
+        .then(|| mark_icon_slot_cells(frame.buffer_mut(), &self.agent_icon_slots));
+
         // Render dialogs on top
         if self.show_help {
             let live_on_enter = self.help_live_on_enter_cached.unwrap_or(matches!(
@@ -2017,32 +2066,37 @@ impl HomeView {
             modal_open = true;
             dialog.render(frame, area, theme);
         }
+        match marked_icon_cells {
+            Some(originals) => retain_unoccluded_icon_slots(
+                frame.buffer_mut(),
+                &mut self.agent_icon_slots,
+                originals,
+            ),
+            // A dialog missing from the overlay predicate was never marked
+            // for: hide every icon rather than let one bleed through it.
+            None if modal_open => self.agent_icon_slots.clear(),
+            None => {}
+        }
         // context_menu renders last so its small popup sits on top of any
         // underlying dialog (e.g. an info dialog opened by a gated
-        // rename/delete attempt), without setting `modal_open = true` so
-        // non-occluded Kitty sidebar icons stay visible while the menu is open.
+        // rename/delete attempt). Icons it covers are stripped below.
         if let Some(menu) = &mut self.context_menu {
             menu.render(frame, area, theme);
         }
-        // lazygit_popup floats centered over the viewport without setting
-        // `modal_open = true`, so non-occluded sidebar Kitty icons (sitting to
-        // the left of `popup.outer_area()`) remain visible while occluded ones
-        // are stripped cleanly.
+        // lazygit_popup floats centered over the viewport; sidebar Kitty icons
+        // to the left of `popup.outer_area()` remain visible while occluded
+        // ones are stripped cleanly.
         if let Some(popup) = &mut self.lazygit_popup {
             popup.render(frame, area, theme);
         }
-        if modal_open {
-            self.agent_icon_slots.clear();
-        } else {
-            if let Some(menu) = &self.context_menu {
-                self.agent_icon_slots
-                    .retain(|slot| !slot_intersects_context_menu(slot, menu));
-            }
-            if let Some(popup) = &self.lazygit_popup {
-                let popup_rect = popup.outer_area();
-                self.agent_icon_slots
-                    .retain(|slot| !slot_intersects_rect(slot, popup_rect));
-            }
+        if let Some(menu) = &self.context_menu {
+            self.agent_icon_slots
+                .retain(|slot| !slot_intersects_context_menu(slot, menu));
+        }
+        if let Some(popup) = &self.lazygit_popup {
+            let popup_rect = popup.outer_area();
+            self.agent_icon_slots
+                .retain(|slot| !slot_intersects_rect(slot, popup_rect));
         }
     }
 
@@ -7196,6 +7250,37 @@ mod tests {
             }
         }
         assert_eq!(fancy_unread_indicator(&now, &theme).0, ICON_UNREAD);
+    }
+
+    #[test]
+    fn icon_marks_drop_covered_slots_and_restore_uncovered_cells() {
+        use crate::tui::agent_icons::{AgentIconSlot, ICON_GATO_ID};
+
+        let slot = |x, y| AgentIconSlot {
+            x,
+            y,
+            icon_id: ICON_GATO_ID,
+            highlight: 0,
+        };
+        let popup = Rect::new(6, 2, 20, 6);
+        let mut buf = Buffer::filled(Rect::new(0, 0, 40, 12), {
+            let mut cell = ratatui::buffer::Cell::default();
+            cell.set_symbol("x");
+            cell
+        });
+        // Clear of the popup, straddling its left border, inside it, and
+        // hanging off the right edge of the buffer.
+        let mut slots = vec![slot(1, 3), slot(5, 4), slot(10, 5), slot(39, 9)];
+
+        let originals = mark_icon_slot_cells(&mut buf, &slots);
+        Clear.render(popup, &mut buf);
+        retain_unoccluded_icon_slots(&mut buf, &mut slots, originals);
+
+        assert_eq!(slots, vec![slot(1, 3), slot(39, 9)]);
+        for pos in buf.area.positions() {
+            let expected = if popup.contains(pos) { " " } else { "x" };
+            assert_eq!(buf[pos].symbol(), expected, "wrong cell at {pos:?}");
+        }
     }
 
     #[test]

@@ -21521,14 +21521,62 @@ mod cards_and_animation_tests {
             );
         }
 
-        // 3) Full modal dialogs still clear all Kitty icon slots.
+        // 3) A dialog covering the whole screen still hides every icon.
         env.view.context_menu = None;
         env.view.show_help = true;
-        let _ = render_buf(&mut env.view, 120, 40);
+        let _ = render_buf(&mut env.view, 30, 40);
         assert!(
             env.view.agent_icon_slots().is_empty(),
-            "full modal dialogs must still clear all Kitty icon slots"
+            "a dialog covering the sidebar must hide the icons beneath it"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn new_session_dialog_hides_only_the_kitty_icons_it_covers() {
+        let mut env = create_test_env_with_sessions(10);
+        env.view.set_kitty_icons_enabled(true);
+
+        for width in [80u16, 120, 160, 200] {
+            env.view.new_dialog = None;
+            let without_dialog = render_buf(&mut env.view, width, 40);
+            let baseline = env.view.agent_icon_slots().to_vec();
+            assert!(!baseline.is_empty(), "no icons at width {width}");
+
+            env.view.new_dialog = Some(NewSessionDialog::new(
+                AvailableTools::with_tools(&["claude"]),
+                Vec::new(),
+                "default",
+                vec!["default".to_string()],
+            ));
+            let with_dialog = render_buf(&mut env.view, width, 40);
+            let retained = env.view.agent_icon_slots().to_vec();
+
+            assert!(
+                retained.iter().all(|slot| baseline.contains(slot)),
+                "opening the dialog must not move icons at width {width}"
+            );
+            for slot in &retained {
+                assert_eq!(
+                    with_dialog[(slot.x, slot.y)].symbol(),
+                    without_dialog[(slot.x, slot.y)].symbol(),
+                    "icon cell must be restored at width {width}"
+                );
+            }
+            assert!(
+                with_dialog
+                    .content()
+                    .iter()
+                    .all(|cell| cell.symbol() != "\u{10FFFD}"),
+                "occlusion marks must never reach the terminal at width {width}"
+            );
+            if width >= 160 {
+                assert_eq!(
+                    retained, baseline,
+                    "a centered dialog clear of the sidebar must keep every icon at width {width}"
+                );
+            }
+        }
     }
 
     #[test]
