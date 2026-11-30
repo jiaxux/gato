@@ -83,7 +83,7 @@ export default defineConfig(({ mode, command }) => {
               },
               {
                 name: "vendor-ui",
-                test: /node_modules[\\/](@dnd-kit|cmdk|react-joyride|clsx)[\\/]/,
+                test: /node_modules[\\/](@dnd-kit|cmdk|react-joyride)[\\/]/,
                 priority: 30,
               },
               {

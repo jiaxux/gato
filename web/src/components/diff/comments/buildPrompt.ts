@@ -85,17 +85,6 @@ export function parseDiffCommentsSentinel(text: string): DiffCommentsCardPayload
   }
 }
 
-/** Strip the sentinel prefix from a prompt body, returning the visible
- *  markdown the agent reads. Used by the structured view renderer so the
- *  structured card doesn't show the raw HTML comment line. */
-export function stripDiffCommentsSentinel(text: string): string {
-  if (!text.startsWith(SENTINEL_PREFIX)) return text;
-  const end = text.indexOf(SENTINEL_SUFFIX, SENTINEL_PREFIX.length);
-  if (end < 0) return text;
-  const rest = text.slice(end + SENTINEL_SUFFIX.length);
-  return rest.replace(/^\n+/, "");
-}
-
 /** Pure assembly of the comments section. Stable sort, single-line
  *  vs range wording, multi-repo prefix, and a dynamically-sized code
  *  fence per snippet. */
@@ -150,7 +139,7 @@ function renderComment(c: DiffComment, isMultiRepo: boolean): string {
   return `${heading}\n\n${codeBlock}\n\n${body}`;
 }
 
-function compareComments(a: DiffComment, b: DiffComment): number {
+export function compareComments(a: DiffComment, b: DiffComment): number {
   const ra = a.repoName ?? "";
   const rb = b.repoName ?? "";
   if (ra !== rb) return ra.localeCompare(rb);

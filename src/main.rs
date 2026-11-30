@@ -8,6 +8,67 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser};
 use clap_complete::generate;
 
+/// Hidden pre-clap internal subcommands handled before clap parsing so they
+/// never appear on the CLI/docs surface and can avoid booting a Tokio runtime
+/// when synchronous (`__vt-pipe`).
+#[derive(Debug, PartialEq, Eq)]
+enum PreClapCommand {
+    Muxd {
+        socket_override: Option<std::path::PathBuf>,
+    },
+    VtPipe {
+        sock: String,
+    },
+    SmartRename {
+        force: bool,
+        profile: String,
+        session_id: String,
+    },
+}
+
+/// Single-pass parse of argv for pre-clap internal commands.
+fn parse_pre_clap_args<I, S>(args: I) -> Option<PreClapCommand>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    let _argv0 = iter.next();
+    match iter.next().as_deref() {
+        Some("__muxd") => {
+            let mut socket_override = None;
+            while let Some(arg) = iter.next() {
+                if arg == "--socket" {
+                    if let Some(val) = iter.next() {
+                        socket_override = Some(std::path::PathBuf::from(val));
+                    }
+                } else if let Some(val) = arg.strip_prefix("--socket=") {
+                    socket_override = Some(std::path::PathBuf::from(val));
+                }
+            }
+            Some(PreClapCommand::Muxd { socket_override })
+        }
+        Some("__vt-pipe") => Some(PreClapCommand::VtPipe {
+            sock: iter.next().unwrap_or_default(),
+        }),
+        Some("__smart-rename") => {
+            let mut next = iter.next();
+            let force = next.as_deref() == Some("--force");
+            if force {
+                next = iter.next();
+            }
+            let profile = next.unwrap_or_default();
+            let session_id = iter.next().unwrap_or_default();
+            Some(PreClapCommand::SmartRename {
+                force,
+                profile,
+                session_id,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Did the user invoke `aoe serve`? Feature-gated because `Commands::Serve`
 /// only exists when the `serve` feature is on; in TUI-only builds we
 /// always return false so the tracing-init branch below compiles.
@@ -21,24 +82,22 @@ fn is_serve_command(_cli: &Cli) -> bool {
     false
 }
 
-/// Bridge the serve `--cityhall` flag into the `AOE_CITYHALL_MODE` env var at
-/// the early, single-threaded point in `main` (before the tokio worker pool),
-/// so downstream readers stay env-driven without an in-runtime `set_var`. #7.
-#[cfg(feature = "serve")]
-fn seed_cityhall_env(cli: &Cli) {
+/// Collect the process environment variables that top-level CLI flags bridge
+/// into the env-driven layers (`AOE_DAEMON_URL`, `AOE_CITYHALL_MODE`). Applied
+/// while `main` is strictly single-threaded (before any Tokio runtime exists).
+fn env_vars_to_seed(cli: &Cli) -> Vec<(&'static str, String)> {
+    let mut vars = Vec::new();
+    if let Some(url) = &cli.daemon_url {
+        vars.push(("AOE_DAEMON_URL", url.clone()));
+    }
+    #[cfg(feature = "serve")]
     if let Some(Commands::Serve(args)) = &cli.command {
         if args.cityhall {
-            // SAFETY: single-threaded here, same invariant as the
-            // AOE_DAEMON_URL seed above (no worker threads spawned yet).
-            unsafe {
-                std::env::set_var("AOE_CITYHALL_MODE", "1");
-            }
+            vars.push(("AOE_CITYHALL_MODE", "1".to_string()));
         }
     }
+    vars
 }
-
-#[cfg(not(feature = "serve"))]
-fn seed_cityhall_env(_cli: &Cli) {}
 
 /// Did the parent `aoe serve --daemon` spawn this process as the detached
 /// child? Set by `start_daemon()` via the hidden `--daemon-child` flag.
@@ -57,21 +116,60 @@ fn is_serve_daemon_child(_cli: &Cli) -> bool {
     false
 }
 
+/// Only `--help` and unknown subcommands need plugin grafting (which loads the
+/// plugin registry and hashes plugin trees). `--version` and argument/flag
+/// errors on core subcommands should exit immediately without loading plugins.
+fn should_try_plugin_graft(err: &clap::Error) -> bool {
+    matches!(
+        err.kind(),
+        clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::InvalidSubcommand
+    )
+}
+
 /// When the `aoe.web` plugin is disabled, a fresh `aoe serve` start behaves as
 /// an unrecognized subcommand rather than starting the dashboard (the dashboard
 /// surface is a plugin, so a disabled plugin means the command is not available).
 /// The daemon lifecycle verbs (`--stop` / `--status` / `--restart`) stay usable
-/// so a running daemon can always be inspected and brought down. Returns the
-/// clap error to raise, or `None` when the invocation is allowed. Only the
-/// caller calls `.exit()`, so the decision stays unit-testable.
+/// so a running daemon can always be inspected and brought down.
+///
+/// Short-circuits non-serve commands and lifecycle verbs BEFORE calling
+/// `is_web_disabled`, so normal CLI invocations never touch `plugin::registry()`
+/// or materialize `<app_dir>` before `debug_namespace_drift()`.
 #[cfg(feature = "serve")]
-fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
-    cli::graft::serve_start_blocked(cli, cli::graft::web_disabled()).then(|| {
+fn serve_unavailable_error_with(
+    cli: &Cli,
+    is_web_disabled: impl FnOnce() -> bool,
+) -> Option<clap::Error> {
+    if !cli::graft::serve_start_blocked(cli, true) {
+        return None;
+    }
+    is_web_disabled().then(|| {
         Cli::command().error(
             clap::error::ErrorKind::InvalidSubcommand,
             "unrecognized subcommand 'serve'",
         )
     })
+}
+
+#[cfg(feature = "serve")]
+fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
+    serve_unavailable_error_with(cli, cli::graft::web_disabled)
+}
+
+/// Resolve the active profile name and whether a profile was explicitly
+/// selected (via `-p`/`--profile`, `AGENT_OF_EMPIRES_PROFILE`, or
+/// `AOE_PROFILE`). Both env vars trim and ignore empty/whitespace values
+/// uniformly so `AGENT_OF_EMPIRES_PROFILE=""` and `AOE_PROFILE=work` behave
+/// consistently across `ps`, `project`, `mcp`, and all other commands.
+fn resolve_profile(cli_profile: Option<&str>, aoe_profile_env: Option<&str>) -> (String, bool) {
+    let explicit = cli_profile
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| aoe_profile_env.map(str::trim).filter(|v| !v.is_empty()));
+    match explicit {
+        Some(p) => (p.to_string(), true),
+        None => (String::new(), false),
+    }
 }
 
 /// Apply persisted `[mux]` settings (`backend`, `vt_engine`, `detach_key`) to
@@ -92,97 +190,105 @@ fn apply_mux_config_from_disk() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Hidden internal daemon entrypoint for the built-in tmux-free Ghostty/PTY
-    // multiplexer: `gato __muxd [--socket <path>]`. Handled before clap so it
-    // never appears on the CLI/docs surface.
-    {
-        let mut a = std::env::args();
-        let _ = a.next();
-        if a.next().as_deref() == Some("__muxd") {
-            let mut socket_override: Option<std::path::PathBuf> = None;
-            while let Some(arg) = a.next() {
-                if arg == "--socket" {
-                    if let Some(val) = a.next() {
-                        socket_override = Some(std::path::PathBuf::from(val));
-                    }
-                } else if let Some(val) = arg.strip_prefix("--socket=") {
-                    socket_override = Some(std::path::PathBuf::from(val));
-                }
-            }
-
-            // Initialize compact stderr logging so `<app_dir>/muxd.log` captures
-            // daemon diagnostics when spawned detached by `ensure_daemon_running`.
-            let default_filter = std::env::var("AOE_LOG_LEVEL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|lvl| format!("mux={lvl},agent_of_empires::mux={lvl}"))
-                .unwrap_or_else(|| "mux=info,agent_of_empires::mux=info".to_string());
-            let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(env_filter)
-                .with_writer(std::io::stderr)
-                .with_ansi(false)
-                .try_init();
-
-            apply_mux_config_from_disk();
-            return agent_of_empires::mux::daemon::run_daemon_async(socket_override).await;
-        }
+/// Whether dispatching `command` requires a Tokio async runtime.
+fn command_needs_async(command: &Option<Commands>) -> bool {
+    match command {
+        None => true, // TUI
+        Some(Commands::List(_))
+        | Some(Commands::Status(_))
+        | Some(Commands::Send(_))
+        | Some(Commands::Chat { .. })
+        | Some(Commands::Killall(_))
+        | Some(Commands::Plugin { .. })
+        | Some(Commands::Sounds { .. })
+        | Some(Commands::Update(_)) => true,
+        Some(Commands::Session { command }) => cli::session::command_needs_async(command),
+        #[cfg(feature = "serve")]
+        Some(Commands::LogLevel(_))
+        | Some(Commands::Serve(_))
+        | Some(Commands::Acp { .. })
+        | Some(Commands::AcpRunner(_)) => true,
+        _ => false,
     }
+}
 
-    // Hidden internal helper for the VT live-preview path (`[tmux] vt_live`,
-    // default on): `aoe __vt-pipe <socket>` forwards a tmux pipe-pane stream to
-    // a unix socket. Handled before clap so it never appears on the CLI/docs
-    // surface.
-    {
-        let mut a = std::env::args();
-        let _ = a.next();
-        if a.next().as_deref() == Some("__vt-pipe") {
-            let sock = a.next().unwrap_or_default();
-            return agent_of_empires::tui::run_vt_pipe(&sock).map_err(Into::into);
-        }
+fn build_multi_thread_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(Into::into)
+}
+
+fn track_cli_command_sync_if_opted_in(name: &str) {
+    if !agent_of_empires::session::app_dir_exists() || !agent_of_empires::telemetry::is_opted_in() {
+        return;
     }
-
-    // Hidden internal helper for on-demand smart rename:
-    // `aoe __smart-rename [--force] <profile> <session-id>` runs the one-shot
-    // title generator for a session and writes the title back to storage.
-    // Spawned detached by the status pollers on a session's first
-    // `Running -> Idle` edge (no `--force`), and by the TUI "Auto-name now"
-    // action (`--force`, to bypass the disabled setting per #3039). Handled
-    // before clap so it never appears on the CLI/docs surface. Best-effort: any
-    // failure just leaves the auto-generated name in place.
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
     {
-        let mut a = std::env::args();
-        let _ = a.next();
-        if a.next().as_deref() == Some("__smart-rename") {
-            let mut next = a.next();
-            let force = next.as_deref() == Some("--force");
-            if force {
-                next = a.next();
+        rt.block_on(agent_of_empires::telemetry::track_cli_command(name));
+    }
+}
+
+fn main() -> Result<()> {
+    // Hidden internal helpers handled in a single argv scan before clap so
+    // they never appear on the CLI/docs surface, and `__vt-pipe` never boots
+    // a Tokio runtime.
+    if let Some(pre_clap) = parse_pre_clap_args(std::env::args()) {
+        match pre_clap {
+            PreClapCommand::Muxd { socket_override } => {
+                // Initialize compact stderr logging so `<app_dir>/muxd.log` captures
+                // daemon diagnostics when spawned detached by `ensure_daemon_running`.
+                let default_filter = std::env::var("AOE_LOG_LEVEL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|lvl| format!("mux={lvl},agent_of_empires::mux={lvl}"))
+                    .unwrap_or_else(|| "mux=info,agent_of_empires::mux=info".to_string());
+                let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(env_filter)
+                    .with_writer(std::io::stderr)
+                    .with_ansi(false)
+                    .try_init();
+
+                apply_mux_config_from_disk();
+                return build_multi_thread_runtime()?.block_on(
+                    agent_of_empires::mux::daemon::run_daemon_async(socket_override),
+                );
             }
-            let profile = next.unwrap_or_default();
-            let session_id = a.next().unwrap_or_default();
-            let _ = agent_of_empires::session::smart_rename::run_smart_rename_now(
-                &profile,
-                &session_id,
+            PreClapCommand::VtPipe { sock } => {
+                return agent_of_empires::tui::run_vt_pipe(&sock).map_err(Into::into);
+            }
+            PreClapCommand::SmartRename {
                 force,
-            )
-            .await;
-            return Ok(());
+                profile,
+                session_id,
+            } => {
+                let _ = build_multi_thread_runtime()?.block_on(
+                    agent_of_empires::session::smart_rename::run_smart_rename_now(
+                        &profile,
+                        &session_id,
+                        force,
+                    ),
+                );
+                return Ok(());
+            }
         }
     }
 
     // Parse the core clap tree first. On success (every valid core command,
     // including the app-data-free ones like completion/init/agents) this never
-    // touches the plugin registry. Only an error, --help/--version, or an
-    // unknown subcommand falls through to the augmented tree, which grafts
-    // active plugins' commands (loading the registry); there a grafted plugin
-    // command is dispatched to the plugin handler, and core wins name conflicts.
+    // touches the plugin registry. `--version` and flag errors exit immediately;
+    // only `--help` or an unknown subcommand falls through to the augmented
+    // tree, which grafts active plugins' commands (loading the registry).
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(_) => {
+        Err(e) => {
+            if !should_try_plugin_graft(&e) {
+                e.exit();
+            }
             let matches = cli::graft::augmented_command().get_matches();
             match Cli::from_arg_matches(&matches) {
                 Ok(cli) => cli,
@@ -199,27 +305,16 @@ async fn main() -> Result<()> {
         err.exit();
     }
 
-    // If the user passed --daemon-url, mirror the value into the env
-    // var so the acp::client::discovery layer (used by both the
-    // remote TUI home and the `aoe acp *` verbs) picks it up
-    // through the same code path the env-only path uses. This avoids a
-    // second "is the flag set?" check in every callsite.
-    if let Some(url) = &cli.daemon_url {
-        // SAFETY: single-threaded at this point — we haven't entered
-        // the tokio runtime's worker pool yet (the runtime is owned by
-        // the `#[tokio::main]` wrapper that called us, and clap's
-        // parsing was synchronous).
+    // Mirror `--daemon-url` and `serve --cityhall` into process env vars here
+    // while the process is strictly single-threaded (no Tokio runtime or worker
+    // threads exist yet), avoiding POSIX `environ` data races.
+    for (key, val) in env_vars_to_seed(&cli) {
+        // SAFETY: `main` is synchronous and no background threads have been
+        // spawned yet.
         unsafe {
-            std::env::set_var("AOE_DAEMON_URL", url);
+            std::env::set_var(key, val);
         }
     }
-
-    // Seed CityHall mode from the serve `--cityhall` flag here, at the same
-    // early single-threaded point, so `AOE_CITYHALL_MODE` is set before the
-    // tokio worker pool and every later reader (AppState, profile_config, the
-    // serve banner) sees it without an in-runtime `set_var`. The flag and the
-    // env var are equivalent; this bridges the flag into the env var path. #7.
-    seed_cityhall_env(&cli);
 
     // Detect drift between release-build state and dev-build state BEFORE
     // anything below calls `get_app_dir()` (which would auto-create the dev
@@ -228,11 +323,6 @@ async fn main() -> Result<()> {
     let debug_namespace_drift = agent_of_empires::session::debug_namespace_drift();
 
     let mut debug_log_warning: Option<String> = None;
-    // Subscriber installation. One resolver picks the sink based on
-    // `ProcessContext` + `[logging]` config (see `logging::resolve_sink`).
-    // Filter precedence: env (AOE_LOG_LEVEL / AGENT_OF_EMPIRES_DEBUG /
-    // overlay vars) > `[logging]` config > info baseline. See
-    // `docs/development/logging.md` for the sink and filter matrix.
     let env_cfg = LogConfig::from_env();
     let env_filter = env_cfg.filter_string();
     let is_serve = is_serve_command(&cli);
@@ -256,6 +346,7 @@ async fn main() -> Result<()> {
         ProcessContext::Tui | ProcessContext::ServeForeground | ProcessContext::ServeDaemonChild
     ) || env_filter.is_some();
 
+    let mut mux_config_applied = false;
     let (init, log_path_for_msg) = if should_init {
         let filter = env_filter
             .clone()
@@ -264,12 +355,11 @@ async fn main() -> Result<()> {
 
         match agent_of_empires::session::get_app_dir() {
             Ok(app_dir) => {
-                // Loaded only for the `[logging]` section; commands that
-                // don't reach this block (`aoe completion`, `aoe init`,
-                // `aoe agents`, …) never call `get_app_dir()` as a side
-                // effect.
                 let loaded_config = match agent_of_empires::session::load_config() {
-                    Ok(opt) => opt,
+                    Ok(opt) => {
+                        mux_config_applied = true;
+                        opt
+                    }
                     Err(e) => {
                         eprintln!("warning: could not load config, using built-in defaults: {e}");
                         None
@@ -287,10 +377,6 @@ async fn main() -> Result<()> {
                     SubscriberTarget::File(p, _) => Some(p.clone()),
                     SubscriberTarget::Stdout => None,
                 };
-                // Only the serve daemon multiplexes many sessions, so it is
-                // the one process that tees session-scoped tracing into each
-                // session's acp-workers/<id>.log (#1864). The acp module is
-                // serve-gated, so the tee only exists in serve builds.
                 #[cfg(feature = "serve")]
                 let session_tee = if matches!(
                     ctx,
@@ -309,7 +395,6 @@ async fn main() -> Result<()> {
                     session_tee,
                 );
                 if let Some(w) = resolution.warning {
-                    // Emit through the subscriber that just came up.
                     tracing::warn!(target: "log.runtime", "{}", w);
                 }
                 (res, path_for_msg)
@@ -353,31 +438,26 @@ async fn main() -> Result<()> {
         tracing::info!(target: "log.runtime", "Debug logging at {} to {}", lvl.as_str(), path.display());
     }
 
-    // Route a fatal from the dispatch through the tracing sink `aoe logs`
-    // reads, so a failure after logging init lands in `[logging].file_path`
-    // instead of only the process's raw stderr (issue #2896). Both surfaces
-    // use `{e:#}` (anyhow's inline cause chain): it joins the causes with `: `
-    // and omits the backtrace, so the formatter adds no newlines of its own,
-    // unlike `{e:?}` whose multi-line `Caused by:` block and `RUST_BACKTRACE`
-    // dump would fragment a record across the line-oriented sink. The
-    // `eprintln!` is the interactive fallback: a one-shot CLI runs without a
-    // subscriber, so the tracing line is dropped and stderr is all the user
-    // sees. It is skipped for the detached `--daemon-child`, whose stderr is
-    // already redirected into the same log file by `cli::serve`, so printing
-    // would duplicate the tracing line. Errors before logging init bypass the
-    // sink: clap parse and the serve-availability check exit through clap,
-    // while the pre-clap `__vt-pipe` / `__smart-rename` helpers and the
-    // plugin-command dispatch return before it. That pre-init window is a
-    // known limitation.
-    if let Err(e) = run(
-        cli,
-        is_daemon_child,
-        should_init,
-        debug_namespace_drift,
-        debug_log_warning,
-    )
-    .await
-    {
+    let result = if command_needs_async(&cli.command) {
+        build_multi_thread_runtime()?.block_on(run_async(
+            cli,
+            is_daemon_child,
+            should_init,
+            mux_config_applied,
+            debug_namespace_drift,
+            debug_log_warning,
+        ))
+    } else {
+        run_sync(
+            cli,
+            is_daemon_child,
+            should_init,
+            mux_config_applied,
+            debug_namespace_drift,
+        )
+    };
+
+    if let Err(e) = result {
         tracing::error!(target: "log.runtime", "fatal: {e:#}");
         if !is_daemon_child {
             eprintln!("Error: {e:#}");
@@ -388,56 +468,86 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Dispatch every command that runs after logging init. Split out of `main`
-/// so one wrapper can route any returned `Err` through the tracing sink before
-/// the process exits. This covers both the app-data-free early-return arms and
-/// the final `match`, so no startup bail can bypass the sink.
-async fn run(
-    cli: Cli,
-    is_daemon_child: bool,
+/// Shared post-init setup for commands that access persisted app data
+/// (migrations, `[mux]` config, and startup config diagnostics).
+fn prepare_app_data_command(
+    cli: &Cli,
+    profile: &str,
     should_init: bool,
-    debug_namespace_drift: Option<(std::path::PathBuf, std::path::PathBuf)>,
-    debug_log_warning: Option<String>,
+    mux_config_applied: bool,
 ) -> Result<()> {
-    // CLI invocations get the dev-namespace drift warning on stderr right
-    // away. TUI mode handles it via the existing startup-warning popup
-    // pipeline below; we don't print here for TUI because ratatui's
-    // alt-screen would clobber the message.
+    // TUI mode handles migrations with a spinner; CLI runs them silently
     if cli.command.is_some() {
-        if let Some((release, dev)) = debug_namespace_drift.as_ref() {
+        migrations::run_migrations()?;
+    }
+
+    // Ensure one-shot CLI commands (which skip logging init and therefore did
+    // not load `config.toml` above) still apply `[mux]` settings before hitting
+    // `crate::mux::*` or `crate::tmux::*`. `Config::load()` caches the parsed
+    // global config in-process, so the startup warning probe below reuses it.
+    if !mux_config_applied {
+        apply_mux_config_from_disk();
+    }
+
+    if cli.command.as_ref().and_then(cli::command_name).is_some() {
+        let warning = if should_init {
+            agent_of_empires::session::collect_startup_ignored_key_warnings(profile)
+        } else {
+            agent_of_empires::session::collect_startup_config_warnings(profile)
+        };
+        if let Some(w) = warning {
+            eprintln!("{w}");
+        }
+    }
+    Ok(())
+}
+
+fn emit_cli_drift_warning(
+    cli: &Cli,
+    debug_namespace_drift: Option<&(std::path::PathBuf, std::path::PathBuf)>,
+) {
+    if cli.command.is_some() {
+        if let Some((release, dev)) = debug_namespace_drift {
             eprintln!(
                 "\n{}\n",
                 agent_of_empires::session::format_debug_namespace_warning(release, dev),
             );
         }
     }
+}
 
-    // Record which CLI subcommand ran for opt-in telemetry, before dispatch so
-    // early-returning commands (e.g. `aoe update`, `aoe telemetry`) are counted
-    // too. A true no-op unless the install is opted in: `track_cli_command`
-    // gates on a non-creating app-dir check first, so app-data-free commands
-    // (`aoe completion`, `aoe init`, ...) never materialize the app dir and keep
-    // working in read-only / sandboxed (Nix) environments. Skipped for the
-    // detached `--daemon-child` re-exec so `aoe serve --daemon` counts the
-    // user's invocation once, not the machinery fork. The once-per-day flush is
-    // bounded so a dead endpoint can never hang the command.
+/// Dispatch all synchronous CLI commands without booting a Tokio runtime.
+fn run_sync(
+    cli: Cli,
+    is_daemon_child: bool,
+    should_init: bool,
+    mux_config_applied: bool,
+    debug_namespace_drift: Option<(std::path::PathBuf, std::path::PathBuf)>,
+) -> Result<()> {
+    emit_cli_drift_warning(&cli, debug_namespace_drift.as_ref());
+
     if !is_daemon_child {
         if let Some(name) = cli.command.as_ref().and_then(cli::command_name) {
-            agent_of_empires::telemetry::track_cli_command(name).await;
+            track_cli_command_sync_if_opted_in(name);
         }
     }
 
+    let aoe_profile_env = std::env::var("AOE_PROFILE").ok();
+    let (profile, profile_explicit) =
+        resolve_profile(cli.profile.as_deref(), aoe_profile_env.as_deref());
+
     // Handle commands that don't need app data or migrations.
-    // These work in read-only/sandboxed environments (e.g. Nix builds).
     match cli.command {
         Some(Commands::Completion { shell }) => {
             generate(shell, &mut Cli::command(), "gato", &mut std::io::stdout());
             return Ok(());
         }
-        Some(Commands::Init(args)) => return cli::init::run(args).await,
-        Some(Commands::ExtractSessionId(args)) => return cli::extract_session_id::run(args).await,
+        Some(Commands::Init(args)) => return cli::init::run(args),
+        Some(Commands::ExtractSessionId(args)) => return cli::extract_session_id::run(args),
         Some(Commands::Mux { command }) => {
-            apply_mux_config_from_disk();
+            if !mux_config_applied {
+                apply_mux_config_from_disk();
+            }
             return cli::mux::run(command);
         }
         Some(Commands::Tmux { command }) => {
@@ -447,10 +557,7 @@ async fn run(
             };
         }
         Some(Commands::Agents) => return cli::agents::run(),
-        Some(Commands::Logs(args)) => return cli::logs::run(args).await,
-        #[cfg(feature = "serve")]
-        Some(Commands::LogLevel(args)) => return cli::log_level::run(args).await,
-        Some(Commands::Sounds { command }) => return cli::sounds::run(command).await,
+        Some(Commands::Logs(args)) => return cli::logs::run(args),
         Some(Commands::Theme { command }) => {
             use cli::theme::ThemeCommands;
             return match command {
@@ -466,105 +573,84 @@ async fn run(
         }
         Some(Commands::Settings { command }) => return cli::settings::run(command),
         Some(Commands::Telemetry { command }) => return cli::telemetry::run(command),
-        Some(Commands::Mcp { command }) => {
-            let profile = cli.profile.clone().unwrap_or_default();
-            return cli::mcp::run(&profile, command).await;
-        }
+        Some(Commands::Mcp { command }) => return cli::mcp::run(&profile, command),
         Some(Commands::Skill { command }) => return cli::skill::run(command),
-        Some(Commands::Uninstall(args)) => return cli::uninstall::run(args).await,
-        Some(Commands::Update(args)) => return cli::update::run(args).await,
-        // Pure redirect; needs no app data, so it must short-circuit before
-        // config/migration prework that can fail in constrained environments.
+        Some(Commands::Uninstall(args)) => return cli::uninstall::run(args),
         Some(Commands::Stop { .. }) => return cli::killall::stop_trap(),
         _ => {}
     }
 
-    let profile_explicit = cli.profile.is_some();
-    let profile = cli
-        .profile
-        .or_else(|| {
-            std::env::var("AOE_PROFILE")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        })
-        .unwrap_or_default();
+    prepare_app_data_command(&cli, &profile, should_init, mux_config_applied)?;
 
-    // TUI mode handles migrations with a spinner; CLI runs them silently
-    if cli.command.is_some() {
-        migrations::run_migrations()?;
+    match cli.command {
+        Some(Commands::Add(args)) => cli::add::run(&profile, *args),
+        Some(Commands::Ps(args)) => cli::ps::run(&profile, profile_explicit, args),
+        Some(Commands::Remove(args)) => cli::remove::run(&profile, args),
+        Some(Commands::Fleet(args)) => cli::fleet::run(&profile, args),
+        Some(Commands::Session { command }) => cli::session::run_sync(&profile, command),
+        Some(Commands::Group { command }) => cli::group::run(&profile, command),
+        Some(Commands::Profile { command }) => cli::profile::run(&profile, command),
+        Some(Commands::Project { command }) => {
+            cli::project::run(&profile, profile_explicit, command)
+        }
+        Some(Commands::Worktree { command }) => cli::worktree::run(&profile, command),
+        Some(Commands::Cityhall { command }) => cli::cityhall::run(command),
+        #[cfg(feature = "serve")]
+        Some(Commands::Url(args)) => cli::url::run(args),
+        _ => unreachable!("async command routed to run_sync"),
     }
+}
 
-    // Ensure one-shot CLI commands (which skip logging init and therefore did
-    // not load `config.toml` above) still apply `[mux]` settings before hitting
-    // `crate::mux::*` or `crate::tmux::*`.
-    if !should_init {
-        apply_mux_config_from_disk();
-    }
+/// Dispatch async CLI commands and the TUI inside the Tokio runtime.
+async fn run_async(
+    cli: Cli,
+    is_daemon_child: bool,
+    should_init: bool,
+    mux_config_applied: bool,
+    debug_namespace_drift: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    debug_log_warning: Option<String>,
+) -> Result<()> {
+    emit_cli_drift_warning(&cli, debug_namespace_drift.as_ref());
 
-    // Surface config diagnostics on stderr for user-visible CLI commands
-    // (`add`/`list`/`ps`/`status`/`session`/`remove`/`send`/`killall`/`group`/
-    // `serve` foreground). Two classes with different subscriber overlap:
-    //
-    // - Unrecognized keys: collected only by `serde_ignored` inside the
-    //   startup probe; no other surface reports them. Always emit when a user
-    //   is watching, even when a tracing subscriber is running (`should_init`
-    //   true), because the `_or_warn` helpers cover only parse failures.
-    // - Parse failures: reported by `Config::load_or_warn`'s `tracing::warn!`
-    //   when a subscriber is up. Emit here only when it isn't, so a foreground
-    //   run doesn't duplicate the tracing line.
-    //
-    // Gated on `cli::command_name` so hidden machine-spawned subcommands
-    // (`__acp-runner` etc.) never eprintln into a detached worker's redirected
-    // stderr. The TUI path skips this: `collect_startup_config_warnings`
-    // already runs there and is rendered by `App::show_startup_warning` (#3228).
-    if cli.command.as_ref().and_then(cli::command_name).is_some() {
-        let warning = if should_init {
-            agent_of_empires::session::collect_startup_ignored_key_warnings(&profile)
-        } else {
-            agent_of_empires::session::collect_startup_config_warnings(&profile)
-        };
-        if let Some(w) = warning {
-            eprintln!("{w}");
+    if !is_daemon_child {
+        if let Some(name) = cli.command.as_ref().and_then(cli::command_name) {
+            agent_of_empires::telemetry::track_cli_command(name).await;
         }
     }
 
-    let result = match cli.command {
-        Some(Commands::Add(args)) => cli::add::run(&profile, *args).await,
+    let aoe_profile_env = std::env::var("AOE_PROFILE").ok();
+    let (profile, _profile_explicit) =
+        resolve_profile(cli.profile.as_deref(), aoe_profile_env.as_deref());
+
+    // Early app-data-free async commands
+    match cli.command {
+        #[cfg(feature = "serve")]
+        Some(Commands::LogLevel(args)) => return cli::log_level::run(args).await,
+        Some(Commands::Sounds { command }) => return cli::sounds::run(command).await,
+        Some(Commands::Update(args)) => return cli::update::run(args).await,
+        _ => {}
+    }
+
+    prepare_app_data_command(&cli, &profile, should_init, mux_config_applied)?;
+
+    match cli.command {
         Some(Commands::List(args)) => cli::list::run(&profile, args).await,
-        Some(Commands::Ps(args)) => cli::ps::run(&profile, profile_explicit, args).await,
-        Some(Commands::Remove(args)) => cli::remove::run(&profile, args).await,
         Some(Commands::Send(args)) => cli::send::run(&profile, args).await,
         Some(Commands::Chat { command }) => {
             let explicit = (!profile.is_empty()).then_some(profile.as_str());
             cli::chat::run(explicit, command).await
         }
         Some(Commands::Status(args)) => cli::status::run(&profile, args).await,
-        Some(Commands::Fleet(args)) => cli::fleet::run(&profile, args),
         Some(Commands::Killall(args)) => cli::killall::run(args).await,
         Some(Commands::Session { command }) => cli::session::run(&profile, command).await,
-        Some(Commands::Group { command }) => cli::group::run(&profile, command).await,
         Some(Commands::Plugin { command }) => cli::plugin::run(command).await,
-        Some(Commands::Profile { command }) => cli::profile::run(&profile, command).await,
-        Some(Commands::Project { command }) => {
-            cli::project::run(&profile, profile_explicit, command).await
-        }
-        Some(Commands::Worktree { command }) => cli::worktree::run(&profile, command).await,
-        // `apply` merges settings and writes the project registry, so it has to
-        // run after migrations have brought that data to the current shape.
-        Some(Commands::Cityhall { command }) => cli::cityhall::run(command),
         #[cfg(feature = "serve")]
         Some(Commands::Serve(args)) => cli::serve::run(&profile, args).await,
-        #[cfg(feature = "serve")]
-        Some(Commands::Url(args)) => cli::url::run(args),
         #[cfg(feature = "serve")]
         Some(Commands::Acp { command }) => cli::acp::run(command).await,
         #[cfg(feature = "serve")]
         Some(Commands::AcpRunner(args)) => agent_of_empires::process::runner::run(*args).await,
         None => {
-            // Fold the drift notice into the existing startup-warning channel
-            // so the TUI surfaces both (debug-log + drift, if both fire) in a
-            // single modal instead of stacking two dialogs.
             let drift_msg = debug_namespace_drift.as_ref().map(|(release, dev)| {
                 agent_of_empires::session::format_debug_namespace_warning(release, dev)
             });
@@ -576,8 +662,192 @@ async fn run(
             };
             tui::run(&profile, combined).await
         }
-        _ => unreachable!(),
-    };
+        _ => unreachable!("sync command routed to run_async"),
+    }
+}
 
-    result
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pre_clap_args_handles_internal_and_normal_commands() {
+        assert_eq!(
+            parse_pre_clap_args(["gato", "__muxd"]),
+            Some(PreClapCommand::Muxd {
+                socket_override: None,
+            })
+        );
+        assert_eq!(
+            parse_pre_clap_args(["gato", "__muxd", "--socket", "/tmp/m.sock"]),
+            Some(PreClapCommand::Muxd {
+                socket_override: Some(std::path::PathBuf::from("/tmp/m.sock")),
+            })
+        );
+        assert_eq!(
+            parse_pre_clap_args(["gato", "__muxd", "--socket=/tmp/eq.sock"]),
+            Some(PreClapCommand::Muxd {
+                socket_override: Some(std::path::PathBuf::from("/tmp/eq.sock")),
+            })
+        );
+        assert_eq!(
+            parse_pre_clap_args(["gato", "__vt-pipe", "/tmp/vt.sock"]),
+            Some(PreClapCommand::VtPipe {
+                sock: "/tmp/vt.sock".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_pre_clap_args(["gato", "__smart-rename", "work", "sess-1"]),
+            Some(PreClapCommand::SmartRename {
+                force: false,
+                profile: "work".to_string(),
+                session_id: "sess-1".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_pre_clap_args(["gato", "__smart-rename", "--force", "work", "sess-2"]),
+            Some(PreClapCommand::SmartRename {
+                force: true,
+                profile: "work".to_string(),
+                session_id: "sess-2".to_string(),
+            })
+        );
+        assert_eq!(parse_pre_clap_args(["gato", "list"]), None);
+        assert_eq!(parse_pre_clap_args(["gato"]), None);
+    }
+
+    #[test]
+    fn resolve_profile_handles_flags_both_envs_and_empty_strings() {
+        // Explicit -p / AGENT_OF_EMPIRES_PROFILE wins over AOE_PROFILE
+        assert_eq!(
+            resolve_profile(Some("work"), Some("fallback")),
+            ("work".to_string(), true)
+        );
+        // Trimmed non-empty CLI / AGENT_OF_EMPIRES_PROFILE
+        assert_eq!(
+            resolve_profile(Some("  work  "), None),
+            ("work".to_string(), true)
+        );
+        // Empty/whitespace AGENT_OF_EMPIRES_PROFILE falls back to AOE_PROFILE
+        assert_eq!(
+            resolve_profile(Some("   "), Some("from-aoe")),
+            ("from-aoe".to_string(), true)
+        );
+        // AOE_PROFILE alone marks profile_explicit = true (parity with AGENT_OF_EMPIRES_PROFILE)
+        assert_eq!(
+            resolve_profile(None, Some("dev")),
+            ("dev".to_string(), true)
+        );
+        // Both empty/unset -> default profile with profile_explicit = false
+        assert_eq!(
+            resolve_profile(Some(""), Some("  ")),
+            (String::new(), false)
+        );
+        assert_eq!(resolve_profile(None, None), (String::new(), false));
+    }
+
+    #[test]
+    fn should_try_plugin_graft_skips_version_and_flag_errors() {
+        let ver_err = Cli::try_parse_from(["gato", "--version"]).err().unwrap();
+        assert!(!should_try_plugin_graft(&ver_err));
+
+        let short_ver_err = Cli::try_parse_from(["gato", "-V"]).err().unwrap();
+        assert!(!should_try_plugin_graft(&short_ver_err));
+
+        let bad_flag_err = Cli::try_parse_from(["gato", "add", "--nonexistent-flag"])
+            .err()
+            .unwrap();
+        assert!(!should_try_plugin_graft(&bad_flag_err));
+
+        let help_err = Cli::try_parse_from(["gato", "--help"]).err().unwrap();
+        assert!(should_try_plugin_graft(&help_err));
+
+        let plugin_cmd_err = Cli::try_parse_from(["gato", "my-plugin-cmd"])
+            .err()
+            .unwrap();
+        assert!(should_try_plugin_graft(&plugin_cmd_err));
+    }
+
+    #[test]
+    fn env_vars_to_seed_extracts_daemon_url_and_cityhall() {
+        let cli = Cli::try_parse_from(["gato", "--daemon-url", "http://127.0.0.1:8080", "agents"])
+            .unwrap();
+        assert_eq!(
+            env_vars_to_seed(&cli),
+            vec![("AOE_DAEMON_URL", "http://127.0.0.1:8080".to_string())]
+        );
+
+        #[cfg(feature = "serve")]
+        {
+            let cli = Cli::try_parse_from(["gato", "serve", "--cityhall"]).unwrap();
+            assert_eq!(
+                env_vars_to_seed(&cli),
+                vec![("AOE_CITYHALL_MODE", "1".to_string())]
+            );
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn serve_unavailable_error_short_circuits_non_serve_and_lifecycle_verbs() {
+        // Non-serve commands and serve lifecycle verbs must NEVER invoke the
+        // `web_disabled` probe (which loads `plugin::registry()` and creates
+        // `<app_dir>`).
+        for argv in [
+            &["gato", "agents"][..],
+            &["gato", "tmux", "status"][..],
+            &["gato", "stop"][..],
+            &["gato", "serve", "--stop"][..],
+            &["gato", "serve", "--status"][..],
+            &["gato", "serve", "--restart"][..],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let err = serve_unavailable_error_with(&cli, || {
+                panic!("web_disabled() must not be called for {argv:?}")
+            });
+            assert!(err.is_none(), "expected None for {argv:?}");
+        }
+
+        // Fresh `gato serve` DOES consult `web_disabled` and rejects when disabled.
+        let fresh_serve = Cli::try_parse_from(["gato", "serve"]).unwrap();
+        assert!(serve_unavailable_error_with(&fresh_serve, || false).is_none());
+        let err = serve_unavailable_error_with(&fresh_serve, || true)
+            .expect("fresh serve must error when web plugin is disabled");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn command_needs_async_distinguishes_sync_and_async_commands() {
+        for sync_argv in [
+            &["gato", "agents"][..],
+            &["gato", "tmux", "status"][..],
+            &["gato", "mux", "status"][..],
+            &["gato", "completion", "bash"][..],
+            &["gato", "ps"][..],
+            &["gato", "group", "ls"][..],
+            &["gato", "session", "show", "abc"][..],
+            &["gato", "session", "stop", "abc"][..],
+            &["gato", "stop"][..],
+        ] {
+            let cli = Cli::try_parse_from(sync_argv).unwrap();
+            assert!(
+                !command_needs_async(&cli.command),
+                "{sync_argv:?} should run synchronously without Tokio"
+            );
+        }
+
+        for async_argv in [
+            &["gato"][..],
+            &["gato", "list"][..],
+            &["gato", "status"][..],
+            &["gato", "session", "restart", "--all"][..],
+            &["gato", "killall"][..],
+        ] {
+            let cli = Cli::try_parse_from(async_argv).unwrap();
+            assert!(
+                command_needs_async(&cli.command),
+                "{async_argv:?} should run on async path"
+            );
+        }
+    }
 }

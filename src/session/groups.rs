@@ -65,17 +65,25 @@ fn is_scratch_group_path(path: &str) -> bool {
     path == SCRATCH_GROUP_PATH
 }
 
+#[inline]
+fn is_same_or_nested(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// True for the Inactive buffer section sentinel or anything nested under it.
 #[inline]
 pub fn is_within_inactive_section(path: &str) -> bool {
-    path == INACTIVE_SECTION_PATH || path.starts_with(&format!("{}/", INACTIVE_SECTION_PATH))
+    is_same_or_nested(path, INACTIVE_SECTION_PATH)
 }
 
 /// True for the Trash section sentinel or anything nested under it. Mirrors
 /// [`is_within_archived_section`] for the trash shelf.
 #[inline]
 pub fn is_within_trash_section(path: &str) -> bool {
-    path == TRASH_SECTION_PATH || path.starts_with(&format!("{}/", TRASH_SECTION_PATH))
+    is_same_or_nested(path, TRASH_SECTION_PATH)
 }
 
 /// True for both the top-level Archived section sentinel and any synthetic
@@ -86,7 +94,7 @@ pub fn is_within_trash_section(path: &str) -> bool {
 /// (collapse-toggle routing, count assertions in tests).
 #[inline]
 pub fn is_within_archived_section(path: &str) -> bool {
-    path == ARCHIVED_SECTION_PATH || path.starts_with(&format!("{}/", ARCHIVED_SECTION_PATH))
+    is_same_or_nested(path, ARCHIVED_SECTION_PATH)
 }
 
 /// Build the synthetic sub-path for a per-project header rendered inside
@@ -166,11 +174,23 @@ impl GroupTree {
             insertion_order: Vec::new(),
         };
 
-        // Add existing groups in the order they appear on disk (preserves prior save order)
+        // Add existing groups in the order they appear on disk (preserves prior
+        // save order). Materialize missing ancestor groups so nested entries
+        // like "a/b" are never orphaned when "a" is absent, and deduplicate
+        // `insertion_order` when `existing_groups` repeats a path.
         for group in existing_groups {
+            if group.path.is_empty() {
+                continue;
+            }
+            if let Some((parent, _)) = group.path.rsplit_once('/') {
+                tree.ensure_group_exists(parent);
+            }
+            let is_new = !tree.groups_by_path.contains_key(&group.path);
             tree.groups_by_path
                 .insert(group.path.clone(), group.clone());
-            tree.insertion_order.push(group.path.clone());
+            if is_new {
+                tree.insertion_order.push(group.path.clone());
+            }
         }
 
         // Ensure all instance groups exist
@@ -212,51 +232,40 @@ impl GroupTree {
     fn rebuild_tree(&mut self) {
         self.roots.clear();
 
-        // Build root groups in insertion order (no '/' in path); flatten_tree applies sort order.
-        let root_paths: Vec<String> = self
-            .insertion_order
-            .iter()
-            .filter(|p| self.groups_by_path.contains_key(*p) && !p.contains('/'))
-            .cloned()
-            .collect();
-
-        let mut root_groups: Vec<Group> = root_paths
-            .iter()
-            .filter_map(|p| self.groups_by_path.get(p).cloned())
-            .collect();
-
-        for root in &mut root_groups {
-            self.build_children(root);
+        // Group direct children by parent path in a single O(G) pass while
+        // preserving `insertion_order`.
+        let mut children_by_parent: HashMap<&str, Vec<&str>> =
+            HashMap::with_capacity(self.groups_by_path.len());
+        for path in &self.insertion_order {
+            if !self.groups_by_path.contains_key(path) {
+                continue;
+            }
+            let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            children_by_parent
+                .entry(parent)
+                .or_default()
+                .push(path.as_str());
         }
 
-        self.roots = root_groups;
-    }
-
-    fn build_children(&self, parent: &mut Group) {
-        let prefix = format!("{}/", parent.path);
-
-        // Build children in insertion order
-        let child_paths: Vec<String> = self
-            .insertion_order
-            .iter()
-            .filter(|p| {
-                self.groups_by_path.contains_key(*p)
-                    && p.starts_with(&prefix)
-                    && !p[prefix.len()..].contains('/')
-            })
-            .cloned()
-            .collect();
-
-        let mut children: Vec<Group> = child_paths
-            .iter()
-            .filter_map(|p| self.groups_by_path.get(p).cloned())
-            .collect();
-
-        for child in &mut children {
-            self.build_children(child);
+        fn assemble(
+            parent_key: &str,
+            groups_by_path: &HashMap<String, Group>,
+            children_by_parent: &HashMap<&str, Vec<&str>>,
+        ) -> Vec<Group> {
+            let Some(paths) = children_by_parent.get(parent_key) else {
+                return Vec::new();
+            };
+            paths
+                .iter()
+                .filter_map(|p| {
+                    let mut g = groups_by_path.get(*p)?.clone();
+                    g.children = assemble(p, groups_by_path, children_by_parent);
+                    Some(g)
+                })
+                .collect()
         }
 
-        parent.children = children;
+        self.roots = assemble("", &self.groups_by_path, &children_by_parent);
     }
 
     pub fn create_group(&mut self, path: &str) {
@@ -373,6 +382,15 @@ impl GroupTree {
             .cloned()
             .collect();
 
+        if paths_to_rename.is_empty() {
+            return;
+        }
+
+        // Ensure all parent groups of new_path exist before moving entries in.
+        if let Some((parent, _)) = new_path.rsplit_once('/') {
+            self.ensure_group_exists(parent);
+        }
+
         for old in &paths_to_rename {
             let new = if *old == old_path {
                 new_path.to_string()
@@ -402,9 +420,6 @@ impl GroupTree {
                 }
             }
         }
-
-        // Ensure all parent groups of new_path exist
-        self.ensure_group_exists(new_path);
 
         self.rebuild_tree();
     }
@@ -454,6 +469,7 @@ where
 
 /// Sort a slice of session references by `sort_order`, reading the
 /// favorites-first preference from config.
+#[cfg(test)]
 fn sort_sessions(sessions: &mut [&Instance], sort_order: SortOrder) {
     sort_sessions_inner(sessions, sort_order, crate::session::favorites_first());
 }
@@ -474,7 +490,9 @@ fn sort_sessions_inner(sessions: &mut [&Instance], sort_order: SortOrder, favori
         SortOrder::Newest => sessions.sort_by_key(|i| Reverse(i.created_at)),
         SortOrder::LastActivity => sessions.sort_by_key(|i| last_activity_session_key(i)),
         SortOrder::Attention => {
-            sessions.sort_by_key(|i| attention_session_key(i));
+            // Cache keys so `is_urgent()` (which reads the hook status file)
+            // runs once per session rather than O(N log N) times.
+            sessions.sort_by_cached_key(|i| attention_session_key(i));
             return;
         }
         SortOrder::AZ | SortOrder::ZA => sort_by_name(sessions, sort_order, |i| &i.title),
@@ -484,35 +502,239 @@ fn sort_sessions_inner(sessions: &mut [&Instance], sort_order: SortOrder, favori
     }
 }
 
-/// Sort a slice of group references by `sort_order`, using `instances` for
-/// timestamp-based orderings. The `archived` closure returns the group's
-/// own `archived_at` (only consulted by the Attention sort for empty
-/// archived groups).
-fn sort_groups<T, N, P, A>(
+#[derive(Clone, Copy)]
+struct GroupMetrics {
+    active_count: usize,
+    has_any_member: bool,
+    min_created_at: Option<DateTime<Utc>>,
+    max_created_at: Option<DateTime<Utc>>,
+    max_last_accessed_active: Option<DateTime<Utc>>,
+    has_live_favorite: bool,
+    min_tier: u8,
+    urgent_bias: bool,
+    has_unread_non_sunk: bool,
+    max_last_accessed_non_sunk: Option<DateTime<Utc>>,
+    max_archived_at: Option<DateTime<Utc>>,
+}
+
+impl Default for GroupMetrics {
+    fn default() -> Self {
+        Self {
+            active_count: 0,
+            has_any_member: false,
+            min_created_at: None,
+            max_created_at: None,
+            max_last_accessed_active: None,
+            has_live_favorite: false,
+            min_tier: u8::MAX,
+            urgent_bias: false,
+            has_unread_non_sunk: false,
+            max_last_accessed_non_sunk: None,
+            max_archived_at: None,
+        }
+    }
+}
+
+impl GroupMetrics {
+    fn observe(&mut self, inst: &Instance, tier: u8, is_urgent: bool) {
+        self.has_any_member = true;
+        if tier < self.min_tier {
+            self.min_tier = tier;
+        }
+        if let Some(arch) = inst.archived_at {
+            self.max_archived_at = Some(self.max_archived_at.map_or(arch, |cur| cur.max(arch)));
+        }
+
+        let is_active_member = !inst.is_archived() && !inst.is_trashed() && !inst.is_buffered();
+        if is_active_member {
+            self.active_count += 1;
+            self.min_created_at = Some(
+                self.min_created_at
+                    .map_or(inst.created_at, |cur| cur.min(inst.created_at)),
+            );
+            self.max_created_at = Some(
+                self.max_created_at
+                    .map_or(inst.created_at, |cur| cur.max(inst.created_at)),
+            );
+            if let Some(ts) = inst.last_accessed_at {
+                self.max_last_accessed_active =
+                    Some(self.max_last_accessed_active.map_or(ts, |cur| cur.max(ts)));
+            }
+            if is_live_favorite(inst) {
+                self.has_live_favorite = true;
+            }
+        }
+
+        if tier != 99 {
+            if is_urgent {
+                self.urgent_bias = true;
+            }
+            if inst.is_unread() {
+                self.has_unread_non_sunk = true;
+            }
+            if let Some(ts) = inst.last_accessed_at {
+                self.max_last_accessed_non_sunk = Some(
+                    self.max_last_accessed_non_sunk
+                        .map_or(ts, |cur| cur.max(ts)),
+                );
+            }
+        }
+    }
+
+    fn min_created_at_key(&self) -> DateTime<Utc> {
+        self.min_created_at.unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
+
+    fn max_created_at_key(&self) -> DateTime<Utc> {
+        self.max_created_at.unwrap_or(DateTime::<Utc>::MIN_UTC)
+    }
+
+    fn last_activity_key(&self) -> (bool, Reverse<Option<DateTime<Utc>>>) {
+        (
+            self.max_last_accessed_active.is_none(),
+            Reverse(self.max_last_accessed_active),
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn attention_key(
+        &self,
+        group_archived_at: Option<DateTime<Utc>>,
+        unread_enabled: bool,
+    ) -> (
+        bool,
+        u8,
+        bool,
+        bool,
+        Reverse<Option<DateTime<Utc>>>,
+        Option<DateTime<Utc>>,
+    ) {
+        if !self.has_any_member {
+            if let Some(ts) = group_archived_at {
+                return (true, 99, true, false, Reverse(Some(ts)), None);
+            }
+            return (true, u8::MAX, true, true, Reverse(None), None);
+        }
+
+        if self.min_tier == 99 {
+            let ts = self.max_archived_at.or(group_archived_at);
+            return (true, 99, true, ts.is_none(), Reverse(ts), None);
+        }
+
+        let rank = attention_rank(self.min_tier, self.has_unread_non_sunk, unread_enabled);
+        (
+            !self.urgent_bias,
+            rank,
+            !self.has_live_favorite,
+            self.max_last_accessed_non_sunk.is_none(),
+            Reverse(None),
+            self.max_last_accessed_non_sunk,
+        )
+    }
+}
+
+/// Pre-bucketed, single-pass index of instances by group path and ancestor
+/// group metrics. Built once per tree flatten so sorting and counting groups
+/// runs in O(G + N) with zero `Instance` cloning and at most one `is_urgent()`
+/// check per active non-sunk instance.
+struct GroupIndex<'a> {
+    direct_active: HashMap<&'a str, Vec<&'a Instance>>,
+    metrics: HashMap<&'a str, GroupMetrics>,
+}
+
+impl<'a> GroupIndex<'a> {
+    fn from_refs(instances: &[&'a Instance], compute_urgent: bool) -> Self {
+        let mut direct_active: HashMap<&'a str, Vec<&'a Instance>> = HashMap::new();
+        let mut metrics: HashMap<&'a str, GroupMetrics> = HashMap::new();
+
+        for &inst in instances {
+            if inst.group_path.is_empty() {
+                continue;
+            }
+            let tier = attention_tier(inst);
+            let is_urgent = compute_urgent && tier != 99 && inst.is_urgent();
+
+            if !inst.is_archived() && !inst.is_trashed() && !inst.is_buffered() {
+                direct_active
+                    .entry(inst.group_path.as_str())
+                    .or_default()
+                    .push(inst);
+            }
+
+            // Propagate metrics to the exact path and every ancestor prefix
+            // without allocating any temporary strings.
+            let full = inst.group_path.as_str();
+            metrics
+                .entry(full)
+                .or_default()
+                .observe(inst, tier, is_urgent);
+            for (slash_idx, _) in full.match_indices('/') {
+                let ancestor = &full[..slash_idx];
+                metrics
+                    .entry(ancestor)
+                    .or_default()
+                    .observe(inst, tier, is_urgent);
+            }
+        }
+
+        Self {
+            direct_active,
+            metrics,
+        }
+    }
+
+    fn from_slice(instances: &'a [Instance], compute_urgent: bool) -> Self {
+        let refs: Vec<&'a Instance> = instances.iter().collect();
+        Self::from_refs(&refs, compute_urgent)
+    }
+
+    fn metrics_for(&self, path: &str) -> GroupMetrics {
+        self.metrics.get(path).copied().unwrap_or_default()
+    }
+}
+
+fn sort_groups_with_index<T, N, P, A>(
     items: &mut [T],
     sort_order: SortOrder,
-    instances: &[Instance],
+    index: &GroupIndex<'_>,
     name: N,
     path: P,
     archived: A,
+    favorites_first: bool,
+    unread_enabled: bool,
 ) where
     N: Fn(&T) -> &str,
     P: Fn(&T) -> &str,
     A: Fn(&T) -> Option<DateTime<Utc>>,
 {
-    sort_groups_inner(
-        items,
-        sort_order,
-        instances,
-        name,
-        path,
-        archived,
-        crate::session::favorites_first(),
-    );
+    match sort_order {
+        SortOrder::Oldest => {
+            items.sort_by_key(|g| index.metrics_for(path(g)).min_created_at_key());
+        }
+        SortOrder::Newest => {
+            items.sort_by_key(|g| Reverse(index.metrics_for(path(g)).max_created_at_key()));
+        }
+        SortOrder::LastActivity => {
+            items.sort_by_key(|g| index.metrics_for(path(g)).last_activity_key());
+        }
+        SortOrder::Attention => {
+            items.sort_by_key(|g| {
+                index
+                    .metrics_for(path(g))
+                    .attention_key(archived(g), unread_enabled)
+            });
+            return;
+        }
+        SortOrder::AZ | SortOrder::ZA => sort_by_name(items, sort_order, name),
+    }
+    if favorites_first {
+        items.sort_by_key(|g| !index.metrics_for(path(g)).has_live_favorite);
+    }
 }
 
 /// Pure core of [`sort_groups`]. See [`sort_sessions_inner`] for why the
 /// favorites bias is a second stable pass and why the flag is a parameter.
+#[cfg_attr(not(test), allow(dead_code))]
 fn sort_groups_inner<T, N, P, A>(
     items: &mut [T],
     sort_order: SortOrder,
@@ -526,36 +748,28 @@ fn sort_groups_inner<T, N, P, A>(
     P: Fn(&T) -> &str,
     A: Fn(&T) -> Option<DateTime<Utc>>,
 {
-    match sort_order {
-        SortOrder::Oldest => {
-            items.sort_by_key(|g| min_created_at_in_group(path(g), instances));
-        }
-        SortOrder::Newest => {
-            items.sort_by_key(|g| Reverse(max_created_at_in_group(path(g), instances)));
-        }
-        SortOrder::LastActivity => {
-            items.sort_by_key(|g| last_activity_group_key(path(g), instances));
-        }
-        SortOrder::Attention => {
-            items.sort_by_key(|g| attention_group_key(path(g), archived(g), instances));
-            return;
-        }
-        SortOrder::AZ | SortOrder::ZA => sort_by_name(items, sort_order, name),
-    }
-    if favorites_first {
-        items.sort_by_key(|g| !has_live_favorite(path(g), instances));
-    }
+    let index = GroupIndex::from_slice(instances, sort_order == SortOrder::Attention);
+    sort_groups_with_index(
+        items,
+        sort_order,
+        &index,
+        name,
+        path,
+        archived,
+        favorites_first,
+        crate::session::unread_enabled(),
+    );
 }
 
 /// Sessions (direct and nested) that belong to `path` and are active in the
 /// main list (not archived, trashed, or buffered in Inactive).
+#[cfg(test)]
 fn group_members<'a>(
     path: &'a str,
     instances: &'a [Instance],
 ) -> impl Iterator<Item = &'a Instance> + 'a {
-    let prefix = format!("{}/", path);
     instances.iter().filter(move |i| {
-        (i.group_path == path || i.group_path.starts_with(&prefix))
+        is_same_or_nested(&i.group_path, path)
             && !i.is_archived()
             && !i.is_trashed()
             && !i.is_buffered()
@@ -585,35 +799,9 @@ pub(crate) fn is_live_favorite(inst: &Instance) -> bool {
 /// one live favorited member. `group_members` already filters archived and
 /// trashed rows; [`is_live_favorite`] re-checks them so it is also sound for
 /// its direct callers.
+#[cfg(test)]
 fn has_live_favorite(path: &str, instances: &[Instance]) -> bool {
     group_members(path, instances).any(is_live_favorite)
-}
-
-/// Get the most recent created_at among all sessions (direct and nested) in a group.
-/// Returns DateTime::MIN_UTC if the group has no sessions.
-fn max_created_at_in_group(path: &str, instances: &[Instance]) -> DateTime<Utc> {
-    group_members(path, instances)
-        .map(|i| i.created_at)
-        .max()
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
-}
-
-/// Get the oldest created_at among all sessions (direct and nested) in a group.
-/// Returns DateTime::MAX_UTC if the group has no sessions (so empty groups sink to the bottom).
-fn min_created_at_in_group(path: &str, instances: &[Instance]) -> DateTime<Utc> {
-    group_members(path, instances)
-        .map(|i| i.created_at)
-        .min()
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
-}
-
-/// Get the most recent last_accessed_at among all sessions (direct and nested) in a group.
-/// Groups with no sessions (or whose sessions have never reported activity) sort to the bottom
-/// for descending order.
-fn max_last_accessed_in_group(path: &str, instances: &[Instance]) -> Option<DateTime<Utc>> {
-    group_members(path, instances)
-        .filter_map(|i| i.last_accessed_at)
-        .max()
 }
 
 /// Key used to sort sessions by LastActivity in descending order, pushing
@@ -629,29 +817,24 @@ fn last_activity_session_key(inst: &Instance) -> (bool, Reverse<Option<DateTime<
     )
 }
 
-/// Key used to sort groups by LastActivity in descending order. Groups with no
-/// activity sort to the bottom.
-fn last_activity_group_key(
-    path: &str,
-    instances: &[Instance],
-) -> (bool, Reverse<Option<DateTime<Utc>>>) {
-    let ts = max_last_accessed_in_group(path, instances);
-    (ts.is_none(), Reverse(ts))
-}
-
 /// Priority tier for the Attention sort. Lower = higher priority = closer to
 /// the top of the list. See `docs/plans/2026-04-21-aoe-attention-sort.md` for
 /// the full rationale on tier choices.
 ///
-/// Archived sessions short-circuit to tier 99 so they always sink to the
-/// bottom regardless of their current status. They remain visible (rendered
-/// in italic+dim by the row formatter); only the sort order is suppressed.
+/// Archived, snoozed, trashed, buffered, and pane-dead sessions short-circuit
+/// to tier 99 so they always sink to the bottom regardless of their current
+/// status.
 fn attention_tier(inst: &Instance) -> u8 {
     use crate::session::Status::*;
-    if inst.is_archived() || inst.is_snoozed() || inst.is_trashed() || inst.pane_dead_observed {
-        // Tier 99 sinks: archived and snoozed (snoozed = temporary archive,
-        // wakes automatically when timer expires). Both read as "do not
-        // bother me with this row" so they share the bottom tier.
+    if inst.is_archived()
+        || inst.is_snoozed()
+        || inst.is_trashed()
+        || inst.is_buffered()
+        || inst.pane_dead_observed
+    {
+        // Tier 99 sinks: archived, snoozed, trashed, buffered, and pane-dead
+        // rows all read as "do not bother me with this row" so they share the
+        // bottom tier.
         return 99;
     }
     match inst.status {
@@ -783,6 +966,7 @@ fn attention_session_key(
 /// is the fallback for empty groups). The archived block stays a recency
 /// view via `Reverse(ts)`; intentional asymmetry with the non-archived
 /// aging rule, same as the session-level key.
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 fn attention_group_key(
     path: &str,
@@ -796,81 +980,15 @@ fn attention_group_key(
     Reverse<Option<DateTime<Utc>>>,
     Option<DateTime<Utc>>,
 ) {
-    let prefix = format!("{}/", path);
-    let members: Vec<&Instance> = instances
-        .iter()
-        .filter(|i| i.group_path == path || i.group_path.starts_with(&prefix))
-        .collect();
-
-    if members.is_empty() {
-        // Empty group: if marked archived, sink to tier 99 with the group's
-        // own archived_at; otherwise leave at u8::MAX (existing behavior).
-        if let Some(ts) = group_archived_at {
-            return (true, 99, true, false, Reverse(Some(ts)), None);
+    let mut metrics = GroupMetrics::default();
+    for inst in instances {
+        if is_same_or_nested(&inst.group_path, path) {
+            let tier = attention_tier(inst);
+            let is_urgent = tier != 99 && inst.is_urgent();
+            metrics.observe(inst, tier, is_urgent);
         }
-        return (true, u8::MAX, true, true, Reverse(None), None);
     }
-
-    let min_tier = members
-        .iter()
-        .map(|i| attention_tier(i))
-        .min()
-        .unwrap_or(u8::MAX);
-
-    // Group-level urgent bias: any non-sunk member with the urgent flag
-    // promotes the entire group above non-urgent peers across all tiers.
-    // Mirrors the session-level cross-tier behavior so a buried group
-    // containing a live device-code prompt floats up.
-    let urgent_bias = min_tier != 99 && members.iter().any(|i| i.is_urgent());
-
-    // Group-level favorite bias: within its min_tier bucket, a group with
-    // any live favorited member pins above peers. Mirrors the session key's
-    // tier-primary shape so favorite never promotes a group across tiers.
-    let favorite_bias = min_tier != 99 && has_live_favorite(path, instances);
-
-    if min_tier == 99 {
-        // All members archived: sort archived block by latest archived_at.
-        // Falls back to the group's own archived_at if no member has one
-        // (shouldn't happen given is_archived, but defensive).
-        let max_arch = members.iter().filter_map(|i| i.archived_at).max();
-        let ts = max_arch.or(group_archived_at);
-        return (
-            !urgent_bias,
-            99,
-            !favorite_bias,
-            ts.is_none(),
-            Reverse(ts),
-            None,
-        );
-    }
-
-    // Non-archived: "longest aging" = oldest max(last_accessed_at) first.
-    // The `Reverse` slot is forced to `Reverse(None)` so it doesn't
-    // contribute; the real tiebreak is the trailing ASC field. Shape
-    // mirrors `attention_session_key` so the intent is uniform.
-    let max_last = members.iter().filter_map(|i| i.last_accessed_at).max();
-    // Fold the unread promoter in at the group level too, so a project
-    // containing an unread session floats up just like the flat Attention
-    // view does (a group with an unread Idle outranks a group whose best
-    // member is a read Error). Mirrors `attention_session_key`'s rank.
-    //
-    // Only non-sunk members count: archive/snooze don't clear `unread`, so an
-    // archived or snoozed (tier-99) member must not promote the group, or a
-    // dismissed session would drag its group back to the top. This matches the
-    // session key, which short-circuits tier-99 rows before the unread rank.
-    let unread = members
-        .iter()
-        .filter(|i| attention_tier(i) != 99)
-        .any(|i| i.is_unread());
-    let rank = attention_rank(min_tier, unread, crate::session::unread_enabled());
-    (
-        !urgent_bias,
-        rank,
-        !favorite_bias,
-        max_last.is_none(),
-        Reverse(None),
-        max_last,
-    )
+    metrics.attention_key(group_archived_at, crate::session::unread_enabled())
 }
 
 /// Flatten instances from multiple profiles into a single flat list.
@@ -882,10 +1000,11 @@ pub fn flatten_tree_all_profiles(
     sort_order: SortOrder,
 ) -> Vec<Item> {
     let mut items = Vec::new();
+    let favorites_first = crate::session::favorites_first();
+    let unread_enabled = crate::session::unread_enabled();
 
-    // Archived sessions are excluded from the natural flow. The caller
-    // appends them under the synthetic "Archived" section via
-    // `append_archived_section`.
+    // Archived/trashed/buffered sessions are excluded from the natural flow.
+    // The caller appends them under their synthetic shelves.
     let mut ungrouped: Vec<&Instance> = instances
         .iter()
         .filter(|i| {
@@ -893,7 +1012,7 @@ pub fn flatten_tree_all_profiles(
         })
         .collect();
 
-    sort_sessions(&mut ungrouped, sort_order);
+    sort_sessions_inner(&mut ungrouped, sort_order, favorites_first);
 
     for inst in ungrouped {
         items.push(Item::Session {
@@ -902,57 +1021,91 @@ pub fn flatten_tree_all_profiles(
         });
     }
 
-    // Collect and flatten groups from all profiles at depth 0
-    let mut all_roots: Vec<(&str, &Group, Vec<Instance>)> = Vec::new();
+    // Bucket borrowed `&Instance` refs by profile once (zero `Instance` clones)
+    // and build a single O(N) `GroupIndex` per profile.
+    let mut by_profile: HashMap<&str, Vec<&Instance>> = HashMap::with_capacity(group_trees.len());
+    for inst in instances {
+        by_profile
+            .entry(inst.source_profile.as_str())
+            .or_default()
+            .push(inst);
+    }
+
+    let compute_urgent = sort_order == SortOrder::Attention;
+    let profile_indexes: HashMap<&str, GroupIndex<'_>> = group_trees
+        .keys()
+        .map(|profile_name| {
+            let refs = by_profile
+                .get(profile_name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            (
+                profile_name.as_str(),
+                GroupIndex::from_refs(refs, compute_urgent),
+            )
+        })
+        .collect();
+
+    // Collect roots from all profiles as cheap pointer pairs.
+    let mut all_roots: Vec<(&str, &Group)> = Vec::new();
     for (profile_name, tree) in group_trees {
-        let profile_instances: Vec<Instance> = instances
-            .iter()
-            .filter(|i| i.source_profile == *profile_name)
-            .cloned()
-            .collect();
         for root in tree.get_roots() {
-            all_roots.push((profile_name, root, profile_instances.clone()));
+            all_roots.push((profile_name.as_str(), root));
         }
     }
 
-    // Sort using the per-profile instances stored in each tuple (element 2),
-    // not the global instances slice, so groups from different profiles with
-    // the same name get sort keys scoped to their own profile's sessions.
+    // Sort using each root's own per-profile pre-computed metrics so groups
+    // from different profiles with the same name stay isolated.
     match sort_order {
         SortOrder::Oldest => {
-            all_roots.sort_by_key(|(_, g, insts)| min_created_at_in_group(&g.path, insts));
+            all_roots.sort_by_key(|(prof, g)| {
+                profile_indexes[prof]
+                    .metrics_for(&g.path)
+                    .min_created_at_key()
+            });
         }
         SortOrder::Newest => {
-            all_roots.sort_by_key(|(_, g, insts)| Reverse(max_created_at_in_group(&g.path, insts)));
+            all_roots.sort_by_key(|(prof, g)| {
+                Reverse(
+                    profile_indexes[prof]
+                        .metrics_for(&g.path)
+                        .max_created_at_key(),
+                )
+            });
         }
         SortOrder::LastActivity => {
-            all_roots.sort_by_key(|(_, g, insts)| last_activity_group_key(&g.path, insts));
+            all_roots.sort_by_key(|(prof, g)| {
+                profile_indexes[prof]
+                    .metrics_for(&g.path)
+                    .last_activity_key()
+            });
         }
         SortOrder::Attention => {
-            all_roots
-                .sort_by_key(|(_, g, insts)| attention_group_key(&g.path, g.archived_at, insts));
+            all_roots.sort_by_key(|(prof, g)| {
+                profile_indexes[prof]
+                    .metrics_for(&g.path)
+                    .attention_key(g.archived_at, unread_enabled)
+            });
         }
         SortOrder::AZ | SortOrder::ZA => {
-            sort_by_name(&mut all_roots, sort_order, |(_, g, _)| &*g.name)
+            sort_by_name(&mut all_roots, sort_order, |(_, g)| &*g.name)
         }
     }
-    // Favorites-first second pass, matching `sort_groups_inner`. This path
-    // cannot call that helper because each root carries its own per-profile
-    // instances rather than sharing one slice. Attention is excluded there and
-    // here alike: `attention_group_key` already folds the favorite bias in at
-    // its tier-local position.
-    if sort_order != SortOrder::Attention && crate::session::favorites_first() {
-        all_roots.sort_by_key(|(_, g, insts)| !has_live_favorite(&g.path, insts));
+    if sort_order != SortOrder::Attention && favorites_first {
+        all_roots
+            .sort_by_key(|(prof, g)| !profile_indexes[prof].metrics_for(&g.path).has_live_favorite);
     }
 
-    for (profile_name, root, profile_instances) in &all_roots {
-        flatten_group(
+    for (profile_name, root) in all_roots {
+        flatten_group_indexed(
             root,
-            profile_instances,
+            &profile_indexes[profile_name],
             &mut items,
             0,
             sort_order,
             Some(profile_name),
+            favorites_first,
+            unread_enabled,
         );
     }
 
@@ -975,7 +1128,7 @@ pub fn flatten_sessions_by_attention(instances: &[Instance]) -> Vec<Item> {
         .iter()
         .filter(|i| !i.is_archived() && !i.is_trashed() && !i.is_buffered())
         .collect();
-    refs.sort_by_key(|i| attention_session_key(i));
+    refs.sort_by_cached_key(|i| attention_session_key(i));
     refs.into_iter()
         .map(|inst| Item::Session {
             id: inst.id.clone(),
@@ -990,6 +1143,8 @@ pub fn flatten_tree(
     sort_order: SortOrder,
 ) -> Vec<Item> {
     let mut items = Vec::new();
+    let favorites_first = crate::session::favorites_first();
+    let unread_enabled = crate::session::unread_enabled();
 
     // Archived sessions are excluded from the natural flow. The caller
     // appends them under the synthetic "Archived" section via
@@ -1001,7 +1156,7 @@ pub fn flatten_tree(
         })
         .collect();
 
-    sort_sessions(&mut ungrouped, sort_order);
+    sort_sessions_inner(&mut ungrouped, sort_order, favorites_first);
 
     for inst in ungrouped {
         items.push(Item::Session {
@@ -1010,34 +1165,50 @@ pub fn flatten_tree(
         });
     }
 
+    let index = GroupIndex::from_slice(instances, sort_order == SortOrder::Attention);
+
     // Add groups and their sessions
     let roots = group_tree.get_roots();
     let mut roots_to_iterate: Vec<&Group> = roots.iter().collect();
-    sort_groups(
+    sort_groups_with_index(
         &mut roots_to_iterate,
         sort_order,
-        instances,
+        &index,
         |g| &g.name,
         |g| &g.path,
         |g| g.archived_at,
+        favorites_first,
+        unread_enabled,
     );
 
     for root in roots_to_iterate {
-        flatten_group(root, instances, &mut items, 0, sort_order, None);
+        flatten_group_indexed(
+            root,
+            &index,
+            &mut items,
+            0,
+            sort_order,
+            None,
+            favorites_first,
+            unread_enabled,
+        );
     }
 
     items
 }
 
-fn flatten_group(
+#[allow(clippy::too_many_arguments)]
+fn flatten_group_indexed(
     group: &Group,
-    instances: &[Instance],
+    index: &GroupIndex<'_>,
     items: &mut Vec<Item>,
     depth: usize,
     sort_order: SortOrder,
     profile: Option<&str>,
+    favorites_first: bool,
+    unread_enabled: bool,
 ) {
-    let session_count = count_sessions_in_group(&group.path, instances);
+    let session_count = index.metrics_for(&group.path).active_count;
 
     items.push(Item::Group {
         path: group.path.clone(),
@@ -1053,46 +1224,42 @@ fn flatten_group(
         return;
     }
 
-    // Archived sessions are pulled out of the natural flow regardless of
-    // their group_path. They reappear under the synthetic "Archived"
-    // section appended by the caller.
-    let mut group_sessions: Vec<&Instance> = instances
-        .iter()
-        .filter(|i| {
-            i.group_path == group.path && !i.is_archived() && !i.is_trashed() && !i.is_buffered()
-        })
-        .collect();
-
-    sort_sessions(&mut group_sessions, sort_order);
-
-    for inst in group_sessions {
-        items.push(Item::Session {
-            id: inst.id.clone(),
-            depth: depth + 1,
-        });
+    if let Some(direct) = index.direct_active.get(group.path.as_str()) {
+        let mut group_sessions = direct.clone();
+        sort_sessions_inner(&mut group_sessions, sort_order, favorites_first);
+        for inst in group_sessions {
+            items.push(Item::Session {
+                id: inst.id.clone(),
+                depth: depth + 1,
+            });
+        }
     }
 
     // Recursively add child groups (sort them if needed)
     let mut children_to_iterate: Vec<&Group> = group.children.iter().collect();
-    sort_groups(
+    sort_groups_with_index(
         &mut children_to_iterate,
         sort_order,
-        instances,
+        index,
         |g| &g.name,
         |g| &g.path,
         |g| g.archived_at,
+        favorites_first,
+        unread_enabled,
     );
 
     for child in children_to_iterate {
-        flatten_group(child, instances, items, depth + 1, sort_order, profile);
+        flatten_group_indexed(
+            child,
+            index,
+            items,
+            depth + 1,
+            sort_order,
+            profile,
+            favorites_first,
+            unread_enabled,
+        );
     }
-}
-
-/// Count of the sessions that render under a group header. Delegates to
-/// `group_members` so the header badge and the visible rows share one
-/// predicate (excluding archived and trashed sessions).
-fn count_sessions_in_group(path: &str, instances: &[Instance]) -> usize {
-    group_members(path, instances).count()
 }
 
 /// Append the synthetic "Inactive" buffer folder to `items`, right below
@@ -3014,5 +3181,88 @@ mod tests {
                 .collect();
             assert_eq!(labels, expected, "{order:?}");
         }
+    }
+
+    #[test]
+    fn test_attention_group_key_excludes_buffered_archived_and_trashed_members() {
+        let now = Utc::now();
+        let old_ts = now - chrono::Duration::hours(48);
+
+        // Group with only a buffered Waiting session must sink to tier 99 (not tier 0).
+        let mut buffered_waiting = Instance::new("bw", "/tmp/bw");
+        buffered_waiting.group_path = "buf-only".to_string();
+        buffered_waiting.status = crate::session::Status::Waiting;
+        buffered_waiting.buffered_at = Some(now);
+        assert_eq!(attention_tier(&buffered_waiting), 99);
+        let buf_key =
+            attention_group_key("buf-only", None, std::slice::from_ref(&buffered_waiting));
+        assert_eq!(
+            buf_key.1, 99,
+            "buffered-only group must sink to tier 99 instead of floating to top"
+        );
+
+        // Group with an aging active Waiting session + a freshly trashed/archived
+        // session must keep `max_last` from the active member (old_ts), not `now`.
+        let mut active_waiting = Instance::new("aw", "/tmp/aw");
+        active_waiting.group_path = "aging".to_string();
+        active_waiting.status = crate::session::Status::Waiting;
+        active_waiting.last_accessed_at = Some(old_ts);
+
+        let mut trashed_recent = Instance::new("tr", "/tmp/tr");
+        trashed_recent.group_path = "aging".to_string();
+        trashed_recent.status = crate::session::Status::Waiting;
+        trashed_recent.last_accessed_at = Some(now);
+        trashed_recent.trashed_at = Some(now);
+
+        let mut archived_recent = Instance::new("ar", "/tmp/ar");
+        archived_recent.group_path = "aging".to_string();
+        archived_recent.status = crate::session::Status::Waiting;
+        archived_recent.last_accessed_at = Some(now);
+        archived_recent.archive();
+
+        let mixed = vec![active_waiting, trashed_recent, archived_recent];
+        let key = attention_group_key("aging", None, &mixed);
+        assert_eq!(key.1, 0);
+        assert_eq!(
+            key.5,
+            Some(old_ts),
+            "trashed/archived/buffered last_accessed_at must not overwrite active group max_last"
+        );
+    }
+
+    #[test]
+    fn test_new_with_groups_dedupes_paths_and_materializes_missing_parents() {
+        let dup_a = Group::new("a", "a");
+        let mut dup_a_collapsed = Group::new("a", "a");
+        dup_a_collapsed.collapsed = true;
+        let orphan_child = Group::new("sub", "missing-parent/sub");
+
+        let tree = GroupTree::new_with_groups(&[], &[dup_a, dup_a_collapsed, orphan_child]);
+        let all = tree.get_all_groups();
+        let a_count = all.iter().filter(|g| g.path == "a").count();
+        assert_eq!(a_count, 1, "duplicate group paths must be deduplicated");
+        assert!(all.iter().find(|g| g.path == "a").unwrap().collapsed);
+        assert!(
+            tree.group_exists("missing-parent"),
+            "missing parent group must be materialized"
+        );
+        assert!(tree.group_exists("missing-parent/sub"));
+
+        let parent_root = tree
+            .get_roots()
+            .iter()
+            .find(|g| g.path == "missing-parent")
+            .expect("materialized parent must be in roots");
+        assert_eq!(parent_root.children.len(), 1);
+        assert_eq!(parent_root.children[0].path, "missing-parent/sub");
+    }
+
+    #[test]
+    fn test_rename_group_missing_old_path_is_noop() {
+        let mut tree = GroupTree::new_with_groups(&[], &[Group::new("work", "work")]);
+        tree.rename_group("does-not-exist", "phantom");
+        assert!(!tree.group_exists("phantom"));
+        assert_eq!(tree.get_all_groups().len(), 1);
+        assert!(tree.group_exists("work"));
     }
 }

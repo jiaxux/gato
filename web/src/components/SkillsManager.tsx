@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { TextMessagePartProvider } from "@assistant-ui/react";
 import {
@@ -130,6 +130,9 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   const [data, setData] = useState<SkillsResponse | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [detail, setDetail] = useState<SkillDetail | null>(null);
+  // Tracks which skill `detail`/`draft` belong to so switching skills never
+  // displays or saves skill A's SKILL.md under skill B while fetchSkill(B) is pending.
+  const [detailKey, setDetailKey] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [search, setSearch] = useState("");
   const [hideManagedExternal, setHideManagedExternal] = useState(true);
@@ -143,9 +146,21 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   const [managedCollapsed, setManagedCollapsed] = useState(false);
   const [adoptCollapsed, setAdoptCollapsed] = useState(false);
   const [viewMode, setViewMode] = useState<"raw" | "preview">("raw");
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const load = useCallback(async (preferredKey?: string) => {
+    const seq = ++loadSeqRef.current;
     const next = await fetchSkills();
+    if (!mountedRef.current || seq !== loadSeqRef.current) return;
     if (!next) {
       setLoadError(true);
       return;
@@ -154,6 +169,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     setData(next);
     if (next.skills.length === 0) {
       setDetail(null);
+      setDetailKey(null);
       setDraft("");
     }
     setSelectedKey((current) => {
@@ -171,7 +187,8 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   }, [load]);
 
   const selected = data?.skills.find((skill) => skillKey(skill) === selectedKey) ?? null;
-  const dirty = detail !== null && draft !== detail.content;
+  const detailReady = detail !== null && detailKey === selectedKey;
+  const dirty = detailReady && draft !== detail.content;
 
   // Keyed on the selection's primitives, NOT the `selected` object: that object
   // is a fresh `.find()` result on every render, so depending on it re-ran this
@@ -182,14 +199,16 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   const selectedDirectory = selected?.directory ?? null;
 
   useEffect(() => {
-    if (!selectedSource || !selectedDirectory) {
+    if (!selectedSource || !selectedDirectory || !selectedKey) {
       return;
     }
+    const fetchKey = selectedKey;
     let cancelled = false;
     const read = async () => {
       const next = await fetchSkill(selectedSource, selectedDirectory);
-      if (!cancelled) {
+      if (!cancelled && mountedRef.current) {
         setDetail(next);
+        setDetailKey(next ? fetchKey : null);
         setDraft(next?.content ?? "");
         if (!next) setNotice("Could not read the selected skill.");
       }
@@ -198,7 +217,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     return () => {
       cancelled = true;
     };
-  }, [selectedSource, selectedDirectory]);
+  }, [selectedSource, selectedDirectory, selectedKey]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -212,9 +231,14 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   const confirmDiscard = () => !dirty || window.confirm("Discard unsaved changes to this skill?");
 
   const select = (skill: SkillSummary) => {
+    const nextKey = skillKey(skill);
+    if (nextKey === selectedKey) return;
     if (!confirmDiscard()) return;
     setNotice(null);
-    setSelectedKey(skillKey(skill));
+    setDetail(null);
+    setDetailKey(null);
+    setDraft("");
+    setSelectedKey(nextKey);
   };
 
   const create = async () => {
@@ -223,6 +247,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     if (!confirmDiscard()) return;
     setBusy(true);
     const result = await createSkill(newDirectory, newDescription || undefined);
+    if (!mountedRef.current) return;
     setBusy(false);
     if (!result.ok) {
       setNotice(result.error ?? "Could not create skill.");
@@ -232,6 +257,9 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     setNewDirectory("");
     setNewDescription("");
     setShowCreateForm(false);
+    setDetail(null);
+    setDetailKey(null);
+    setDraft("");
     setNotice("Managed skill created.");
     await load(key);
   };
@@ -239,6 +267,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   const sync = async () => {
     setBusy(true);
     const result = await syncSkills();
+    if (!mountedRef.current) return;
     setBusy(false);
     if (!result.ok) {
       setSyncOutcomes(null);
@@ -257,6 +286,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   const replaceConflict = async (outcome: SkillSyncOutcome) => {
     setBusy(true);
     const result = await syncSkills({ roots: [outcome.root], replace: [outcome.directory] });
+    if (!mountedRef.current) return;
     setBusy(false);
     if (!result.ok) {
       setNotice(result.error ?? "Could not replace skill.");
@@ -275,6 +305,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     if (!selected) return;
     setBusy(true);
     const result = await syncSkills({ directories: [selected.directory] });
+    if (!mountedRef.current) return;
     setBusy(false);
     if (!result.ok) {
       setSyncOutcomes(null);
@@ -292,19 +323,24 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     if (!confirmDiscard()) return;
     setBusy(true);
     const result = await adoptSkill(selected.provenance.root, selected.directory);
+    if (!mountedRef.current) return;
     setBusy(false);
     if (!result.ok) {
       setNotice(result.error ?? "Could not adopt skill.");
       return;
     }
+    setDetail(null);
+    setDetailKey(null);
+    setDraft("");
     setNotice("Skill adopted into AoE's managed store.");
     await load(`aoe-managed:${result.directory ?? selected.directory}`);
   };
 
   const save = async () => {
-    if (!selected?.writable) return;
+    if (!selected?.writable || !detailReady) return;
     setBusy(true);
     const result = await updateSkill(selected.directory, draft);
+    if (!mountedRef.current) return;
     setBusy(false);
     if (!result.ok) {
       setNotice(result.error ?? "Could not save skill.");
@@ -316,41 +352,49 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   };
 
   const discard = () => {
-    if (detail) setDraft(detail.content);
+    if (detailReady) setDraft(detail.content);
   };
 
   const remove = async () => {
     if (!selected?.writable || !window.confirm(`Delete managed skill "${selected.directory}"?`)) return;
     setBusy(true);
     const result = await deleteSkill(selected.directory);
+    if (!mountedRef.current) return;
     setBusy(false);
     if (!result.ok) {
       setNotice(result.error ?? "Could not delete skill.");
       return;
     }
     setDetail(null);
+    setDetailKey(null);
+    setDraft("");
     setNotice("Managed skill deleted.");
     await load();
   };
 
-  const normalized = search.trim().toLowerCase();
-  const matchesSearch = (skill: SkillSummary) =>
-    !normalized ||
-    skill.directory.toLowerCase().includes(normalized) ||
-    skill.name.toLowerCase().includes(normalized) ||
-    skill.description.toLowerCase().includes(normalized);
-  const managedDirectories = new Set(
-    data?.skills.filter((skill) => skill.provenance.kind === "aoe-managed").map((skill) => skill.directory) ?? [],
-  );
-  const managedSkills =
-    data?.skills.filter((skill) => skill.provenance.kind === "aoe-managed" && matchesSearch(skill)) ?? [];
-  const adoptableSkills =
-    data?.skills.filter(
-      (skill) =>
-        skill.provenance.kind === "external" &&
-        matchesSearch(skill) &&
-        (!hideManagedExternal || !managedDirectories.has(skill.directory)),
-    ) ?? [];
+  const { managedSkills, adoptableSkills } = useMemo(() => {
+    const normalized = search.trim().toLowerCase();
+    const matchesSearch = (skill: SkillSummary) =>
+      !normalized ||
+      skill.directory.toLowerCase().includes(normalized) ||
+      skill.name.toLowerCase().includes(normalized) ||
+      skill.description.toLowerCase().includes(normalized);
+    const skills = data?.skills ?? [];
+    const managedDirectories = new Set(
+      skills.filter((skill) => skill.provenance.kind === "aoe-managed").map((skill) => skill.directory),
+    );
+    return {
+      managedSkills: skills.filter((skill) => skill.provenance.kind === "aoe-managed" && matchesSearch(skill)),
+      adoptableSkills: skills.filter(
+        (skill) =>
+          skill.provenance.kind === "external" &&
+          matchesSearch(skill) &&
+          (!hideManagedExternal || !managedDirectories.has(skill.directory)),
+      ),
+    };
+  }, [data, search, hideManagedExternal]);
+
+  const previewBody = useMemo(() => (viewMode === "preview" ? skillBody(draft) : ""), [viewMode, draft]);
 
   if (loadError) {
     return (
@@ -583,7 +627,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                   grows to the bottom of the pane instead of sitting at a fixed
                   height with dead space above the footer. */}
               <div className="flex min-h-0 flex-1 flex-col p-4">
-                {detail ? (
+                {detailReady ? (
                   viewMode === "raw" ? (
                     <textarea
                       aria-label="SKILL.md content"
@@ -595,8 +639,8 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                     />
                   ) : (
                     <div className="min-h-[16rem] flex-1 overflow-y-auto rounded-md border border-surface-700 bg-surface-950 p-4">
-                      <TextMessagePartProvider text={skillBody(draft)}>
-                        <Markdown text={skillBody(draft)} />
+                      <TextMessagePartProvider text={previewBody}>
+                        <Markdown text={previewBody} />
                       </TextMessagePartProvider>
                     </div>
                   )

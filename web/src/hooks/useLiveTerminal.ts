@@ -146,7 +146,9 @@ export function useLiveTerminal(
   }
   const setState = useCallback((fn: (prev: LiveTerminalState) => LiveTerminalState) => {
     const store = storeRef.current!;
-    store.snapshot = fn(store.snapshot);
+    const next = fn(store.snapshot);
+    if (next === store.snapshot) return;
+    store.snapshot = next;
     store.listeners.forEach((l) => l());
   }, []);
   const subscribe = useCallback((listener: () => void) => {
@@ -170,19 +172,20 @@ export function useLiveTerminal(
   };
 
   useEffect(() => {
-    if (!sessionId) {
-      pendingInputRef.current = [];
-      ownerKnownRef.current = false;
-      return;
-    }
-
     wsRef.current?.close();
+    wsRef.current = null;
     pendingInputRef.current = [];
     ownerKnownRef.current = false;
+    readingRef.current = false;
+    desiredRef.current.window = null;
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     if (countdownRef.current) clearInterval(countdownRef.current);
     retryCountRef.current = 0;
     setState(() => INITIAL_STATE);
+
+    if (!sessionId) {
+      return;
+    }
 
     let disposed = false;
     // Coalesce bursty WebSocket frames to at most one React reconciliation per
@@ -335,7 +338,11 @@ export function useLiveTerminal(
           setState((prev) =>
             prev.isOwner === owner && prev.ownerKnown ? prev : { ...prev, isOwner: owner, ownerKnown: true },
           );
-          if (owner) flushPendingInput();
+          if (owner) {
+            flushPendingInput();
+          } else {
+            pendingInputRef.current = [];
+          }
           return;
         }
         if (msg.type === "clipboard") {

@@ -33,10 +33,6 @@ function scoreValue(value: string, search: string): number {
   return score >= MIN_SCORE ? score : 0;
 }
 
-function matches(a: CommandAction, search: string): boolean {
-  return scoreValue(actionValue(a), search) > 0;
-}
-
 interface Props {
   open: boolean;
   onClose: () => void;
@@ -108,19 +104,26 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   // (e.g. the user typing again while an effect is still on screen).
   const clearCheat = useCallback(() => setCheat(null), []);
 
-  // Group only the rows that survive cmdk's search filter, so tab visibility
-  // and the footer count reflect what actually renders for the current query
-  // (not the raw group sizes). Mirrors the same value string and force-keep
-  // rule the <Command> filter uses below.
-  const grouped = useMemo(() => {
+  // Group only the rows that survive cmdk's search filter, and memoize their
+  // scores once so `<Command filter>` doesn't re-run `defaultFilter` on every
+  // row a second time. Skip all work while closed.
+  const { grouped, scoreMap } = useMemo(() => {
     const map = new Map<CommandActionGroup, CommandAction[]>();
+    const scores = new Map<string, number>();
     for (const g of GROUP_ORDER) map.set(g, []);
+    if (!open) return { grouped: map, scoreMap: scores };
     for (const a of actions) {
       const arr = map.get(a.group);
-      if (arr && matches(a, search)) arr.push(a);
+      if (!arr) continue;
+      const val = actionValue(a);
+      const score = scoreValue(val, search);
+      if (score > 0) {
+        arr.push(a);
+        scores.set(val, score);
+      }
     }
-    return map;
-  }, [actions, search]);
+    return { grouped: map, scoreMap: scores };
+  }, [open, actions, search]);
 
   // Tabs to render: "All" always, plus any group that has rows for the current
   // query. The Conversations tab also shows while a content search is in
@@ -175,7 +178,11 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
       <Command
         label="Command palette"
         loop
-        filter={(value, searchText) => scoreValue(value, searchText)}
+        filter={(value, searchText) => {
+          const cached = scoreMap.get(value);
+          if (cached !== undefined) return cached;
+          return scoreValue(value, searchText);
+        }}
         className="w-full max-w-[600px] bg-surface-800 border border-surface-700/50 rounded-lg shadow-2xl overflow-hidden animate-slide-up"
         onClick={(e) => e.stopPropagation()}
       >

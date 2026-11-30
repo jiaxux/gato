@@ -24,7 +24,9 @@ use ratatui::style::Color;
 use serde::Serialize;
 use tracing::debug;
 
-use super::{contrast::contrast_ratio as wcag_contrast_ratio, load_theme, Theme, ThemeAppearance};
+use super::{
+    contrast::contrast_ratio as wcag_contrast_ratio, LoadedThemeSource, Theme, ThemeAppearance,
+};
 
 /// Source classification for a resolved theme. Frontends use this to
 /// label the picker entry (e.g. "(custom)" vs the builtin name) and to
@@ -96,11 +98,18 @@ pub fn resolve_theme_with_overrides(
     overrides: &BTreeMap<String, String>,
 ) -> ResolvedTheme {
     debug!("resolve_theme enter name={}", name);
-    let mut theme = load_theme(name);
+    // One lookup decides both the theme and its source, so a corrupt custom
+    // TOML that fell back to zinc reports `Fallback` (not `Custom`) and the
+    // themes dir is only scanned once.
+    let (mut theme, loaded_from) = super::load_theme_with_source(name);
     theme.apply_color_overrides(overrides);
-    debug!("resolve_theme: load_theme returned");
-    let source = classify_source(name);
-    debug!("resolve_theme: classify_source -> {:?}", source);
+    let source = match loaded_from {
+        LoadedThemeSource::Builtin => ResolvedThemeSource::Builtin,
+        LoadedThemeSource::Custom => ResolvedThemeSource::Custom,
+        LoadedThemeSource::Plugin => ResolvedThemeSource::Plugin,
+        LoadedThemeSource::Fallback => ResolvedThemeSource::Fallback,
+    };
+    debug!("resolve_theme: loaded theme source -> {:?}", source);
     let resolved_name = if matches!(source, ResolvedThemeSource::Fallback) {
         "zinc".to_string()
     } else {
@@ -131,25 +140,6 @@ pub fn resolve_theme_with_overrides(
         terminal,
         syntax,
     }
-}
-
-fn classify_source(name: &str) -> ResolvedThemeSource {
-    if super::is_builtin_theme(name) {
-        return ResolvedThemeSource::Builtin;
-    }
-    if super::discover_custom_themes()
-        .iter()
-        .any(|(n, _)| n == name)
-    {
-        return ResolvedThemeSource::Custom;
-    }
-    if super::discover_plugin_themes()
-        .iter()
-        .any(|(n, _)| n == name)
-    {
-        return ResolvedThemeSource::Plugin;
-    }
-    ResolvedThemeSource::Fallback
 }
 
 fn resolved_appearance(theme: &Theme) -> ThemeAppearance {

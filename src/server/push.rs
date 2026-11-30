@@ -71,9 +71,11 @@ pub struct VapidKeypairFile {
 }
 
 pub struct VapidKeypair {
-    pub signing_key: p256::ecdsa::SigningKey,
     pub public_b64url: String,
     pub private_pem: String,
+    /// Pre-parsed ES256 JWT signing key derived once from `private_pem` so
+    /// every push send signs directly without re-parsing PEM.
+    pub(crate) encoding_key: jsonwebtoken::EncodingKey,
 }
 
 impl VapidKeypair {
@@ -136,11 +138,13 @@ impl VapidKeypair {
         // is the shape browsers expect for applicationServerKey.
         let public_bytes = verifying_key.to_encoded_point(false);
         let public_b64url = base64_url_encode(public_bytes.as_bytes());
+        let encoding_key = jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes())
+            .map_err(|e| anyhow::anyhow!("parse generated VAPID PEM: {e}"))?;
 
         Ok(Self {
-            signing_key,
             public_b64url,
             private_pem,
+            encoding_key,
         })
     }
 
@@ -150,11 +154,13 @@ impl VapidKeypair {
 
         let raw = std::fs::read_to_string(path)?;
         let file: VapidKeypairFile = serde_json::from_str(&raw)?;
-        let signing_key = SigningKey::from_pkcs8_pem(&file.private_pem)?;
+        let _signing_key = SigningKey::from_pkcs8_pem(&file.private_pem)?;
+        let encoding_key = jsonwebtoken::EncodingKey::from_ec_pem(file.private_pem.as_bytes())
+            .map_err(|e| anyhow::anyhow!("parse loaded VAPID PEM: {e}"))?;
         Ok(Self {
-            signing_key,
             public_b64url: file.public_b64url,
             private_pem: file.private_pem,
+            encoding_key,
         })
     }
 
@@ -212,6 +218,10 @@ pub struct Subscription {
 pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
+    /// Serializes snapshot + atomic write/rename so concurrent 410 `gc_stale`,
+    /// `upsert`, and `retain_owners` calls never collide on a temp file or
+    /// land out-of-order snapshots on disk.
+    persist_lock: tokio::sync::Mutex<()>,
 }
 
 impl SubscriptionStore {
@@ -225,6 +235,7 @@ impl SubscriptionStore {
         Self {
             path,
             subs: RwLock::new(subs),
+            persist_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -308,17 +319,36 @@ impl SubscriptionStore {
     }
 
     async fn persist(&self) -> anyhow::Result<()> {
+        let _persist_guard = self.persist_lock.lock().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
-        let tmp = self.path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &body).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
+        let parent = self
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("push.subscriptions.json");
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let write_res: anyhow::Result<()> = async {
+            tokio::fs::write(&tmp, &body).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
+            }
+            tokio::fs::rename(&tmp, &self.path).await?;
+            Ok(())
         }
-        tokio::fs::rename(&tmp, &self.path).await?;
-        Ok(())
+        .await;
+        if write_res.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        write_res
     }
 }
 
@@ -430,10 +460,10 @@ pub fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
     }
 
     tokio::spawn(async move {
-        let client = match super::push_send::build_client() {
+        let client = match super::push_send::shared_client() {
             Ok(c) => c,
             Err(e) => {
-                tracing::error!(target: "http.middleware", error = %e, "push: consumer failed to build reqwest client");
+                tracing::error!(target: "http.middleware", error = %e, "push: consumer failed to get shared reqwest client");
                 return;
             }
         };
@@ -645,7 +675,12 @@ async fn fire_due_pushes(
     // the dwell collection loop so that dwell timers are preserved:
     // when the user stops using aoe, any session that has been waiting
     // past the dwell threshold fires on the next tick.
-    let suppress_reason = if crate::session::is_tui_active(std::time::Duration::from_secs(30)) {
+    let tui_active = tokio::task::spawn_blocking(|| {
+        crate::session::is_tui_active(std::time::Duration::from_secs(30))
+    })
+    .await
+    .unwrap_or(false);
+    let suppress_reason = if tui_active {
         Some("TUI is active")
     } else if app_state.web_active_within(std::time::Duration::from_secs(30)) {
         Some("web dashboard is active")
@@ -766,17 +801,18 @@ async fn fire_due_pushes(
         // already been notified through that channel; a second
         // status-change push five seconds later for the same underlying
         // event would just be noise. See #1038, #2146.
-        if event == NotificationEvent::Waiting
-            && (!app_state
-                .acp_event_store
-                .unresolved_approval_nonces(&instance_id)
-                .is_empty()
-                || !app_state
-                    .acp_event_store
-                    .unresolved_elicitation_nonces(&instance_id)
-                    .is_empty())
-        {
-            continue;
+        if event == NotificationEvent::Waiting {
+            let store = std::sync::Arc::clone(&app_state.acp_event_store);
+            let sid = instance_id.clone();
+            let has_unresolved = tokio::task::spawn_blocking(move || {
+                !store.unresolved_approval_nonces(&sid).is_empty()
+                    || !store.unresolved_elicitation_nonces(&sid).is_empty()
+            })
+            .await
+            .unwrap_or(false);
+            if has_unresolved {
+                continue;
+            }
         }
 
         let subs = push.store.snapshot().await;
@@ -855,7 +891,12 @@ pub async fn fire_wake_fired_push(
     if !web_config.notifications_enabled || !web_config.notify_on_wake_fire {
         return;
     }
-    if crate::session::is_tui_active(std::time::Duration::from_secs(30)) {
+    let tui_active = tokio::task::spawn_blocking(|| {
+        crate::session::is_tui_active(std::time::Duration::from_secs(30))
+    })
+    .await
+    .unwrap_or(false);
+    if tui_active {
         tracing::debug!(
             target: "push.wake_fired",
             session = %session_id,
@@ -876,12 +917,12 @@ pub async fn fire_wake_fired_push(
     if subs.is_empty() {
         return;
     }
-    let client = match super::push_send::build_client() {
+    let client = match super::push_send::shared_client() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
                 target: "push.wake_fired",
-                "failed to build reqwest client: {e}"
+                "failed to get shared reqwest client: {e}"
             );
             return;
         }
@@ -1206,10 +1247,10 @@ pub async fn test(
         return Err(StatusCode::FORBIDDEN.into_response());
     };
 
-    let client = match super::push_send::build_client() {
+    let client = match super::push_send::shared_client() {
         Ok(c) => c,
         Err(e) => {
-            tracing::error!(target: "http.middleware", error = %e, "push: failed to build reqwest client");
+            tracing::error!(target: "http.middleware", error = %e, "push: failed to get shared reqwest client");
             return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
     };
@@ -1844,5 +1885,65 @@ mod tests {
                 NotificationEvent::Error
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn subscription_store_concurrent_upsert_and_gc_stale_do_not_collide_or_lose_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("push.subscriptions.json");
+        let store = std::sync::Arc::new(SubscriptionStore::load_or_empty(path.clone()));
+
+        let make_sub = |i: usize| Subscription {
+            endpoint: format!("https://push.example/sub/{i}"),
+            p256dh: "p256dh".to_string(),
+            auth: "auth".to_string(),
+            owner_token_hash: [i as u8; 32],
+            user_agent: "test".to_string(),
+            created_at: Utc::now(),
+            generation: 0,
+            origin: "https://aoe.example".to_string(),
+        };
+
+        // Pre-seed 12 entries to be GC'd concurrently while 12 new entries are upserted.
+        for i in 0..12 {
+            store.upsert(make_sub(i)).await.unwrap();
+        }
+
+        let mut handles = Vec::new();
+        for i in 0..12 {
+            let s = store.clone();
+            handles.push(tokio::spawn(async move {
+                s.gc_stale(&format!("https://push.example/sub/{i}"), 0)
+                    .await
+                    .expect("concurrent gc_stale must never hit ENOENT/rename race");
+            }));
+        }
+        for i in 12..24 {
+            let s = store.clone();
+            let sub = make_sub(i);
+            handles.push(tokio::spawn(async move {
+                s.upsert(sub)
+                    .await
+                    .expect("concurrent upsert must never hit ENOENT/rename race");
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        // Reload from disk and verify exact state: 0..12 gone, 12..24 present.
+        let reloaded = SubscriptionStore::load_or_empty(path);
+        let mut endpoints: Vec<String> = reloaded
+            .snapshot()
+            .await
+            .into_iter()
+            .map(|s| s.endpoint)
+            .collect();
+        endpoints.sort();
+        let mut expected: Vec<String> = (12..24)
+            .map(|i| format!("https://push.example/sub/{i}"))
+            .collect();
+        expected.sort();
+        assert_eq!(endpoints, expected);
     }
 }

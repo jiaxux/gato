@@ -10,6 +10,7 @@
 //! take no I/O-resolution path of their own (and so a test can hand them a
 //! tempdir directly).
 
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -31,11 +32,13 @@ struct SyncRequest {
 /// The floating popup owning the keyboard; at most one at a time.
 enum Popup {
     /// Read-only view of a skill's `SKILL.md` (Enter on a row).
-    View { content: String, scroll: u16 },
-    /// Editing a managed skill's `SKILL.md`.
+    View { content: String, scroll: Cell<u16> },
+    /// Editing a managed skill's `SKILL.md`. `RefCell` lets `render(&self)`
+    /// apply theme styles and render `&*text_area` directly without cloning
+    /// the whole buffer every frame.
     Edit {
         directory: String,
-        text_area: Box<TextArea<'static>>,
+        text_area: Box<RefCell<TextArea<'static>>>,
     },
     /// Creating a new managed skill: the directory name being typed.
     Create { name: String },
@@ -56,6 +59,10 @@ pub struct SkillsManagerDialog {
     /// frames and reads keys without freezing both.
     sync_worker: Option<Worker<SyncRequest, Vec<SyncOutcome>>>,
     syncing: bool,
+    /// Width/height of the `Popup::View` body at the last render, so the
+    /// scroll bound counts wrapped (visual) rows for the real view size.
+    /// `(0, 0)` until the view has rendered once.
+    view_size: Cell<(u16, u16)>,
 }
 
 impl Default for SkillsManagerDialog {
@@ -111,6 +118,75 @@ fn summarize_sync(outcomes: &[SyncOutcome]) -> String {
     }
 }
 
+/// Rows one `SKILL.md` line occupies in the view popup, rendered with
+/// `Wrap { trim: false }` into `width` columns: greedy word wrap that keeps
+/// whitespace runs (indented code, tables) at their real width, drops the
+/// separator at a break, and hard-splits a word wider than the row. An
+/// estimate of ratatui's wrapper (its exact count is behind an unstable
+/// feature); the scroll bound adds a slack row for any drift.
+fn view_wrapped_rows(line: &str, width: u16) -> u16 {
+    use unicode_width::UnicodeWidthStr;
+    if width == 0 {
+        return 1;
+    }
+    let max = width as usize;
+    let mut rest = line.trim_end();
+    let mut rows: u16 = 1;
+    let mut used = 0usize;
+    while !rest.is_empty() {
+        let word_start = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        let ws = rest[..word_start].width();
+        let after = &rest[word_start..];
+        let word_end = after.find(char::is_whitespace).unwrap_or(after.len());
+        let word_width = after[..word_end].width();
+        rest = &after[word_end..];
+        if used + ws + word_width <= max {
+            used += ws + word_width;
+            continue;
+        }
+        // Only the first token sees `used == 0`; it keeps its indentation.
+        let need = if used > 0 {
+            rows = rows.saturating_add(1);
+            word_width
+        } else {
+            ws + word_width
+        };
+        if need <= max {
+            used = need;
+        } else {
+            let full = need.div_ceil(max);
+            rows = rows.saturating_add((full - 1).min(u16::MAX as usize) as u16);
+            used = need - (full - 1) * max;
+        }
+    }
+    rows
+}
+
+/// Highest scroll offset for the view popup: the wrapped row count for the
+/// body's real `width`/`height`, so the last row is reachable however much
+/// the content wraps, plus one slack row against estimate drift. Before the
+/// first render (`width == 0`) it falls back to the logical line count.
+fn view_max_scroll(content: &str, width: u16, height: u16) -> u16 {
+    if width == 0 {
+        return content
+            .lines()
+            .count()
+            .saturating_sub(1)
+            .min(u16::MAX as usize) as u16;
+    }
+    let rows = content
+        .lines()
+        .map(|line| view_wrapped_rows(line, width))
+        .fold(0u16, u16::saturating_add);
+    if rows > height {
+        (rows - height).saturating_add(1)
+    } else {
+        0
+    }
+}
+
 impl SkillsManagerDialog {
     pub fn new() -> Self {
         let home = dirs::home_dir().unwrap_or_default();
@@ -124,6 +200,7 @@ impl SkillsManagerDialog {
             app_dir,
             sync_worker: None,
             syncing: false,
+            view_size: Cell::new((0, 0)),
         };
         dialog.reload();
         dialog
@@ -214,7 +291,7 @@ impl SkillsManagerDialog {
     pub fn handle_paste(&mut self, text: &str) {
         match &mut self.popup {
             Some(Popup::Edit { text_area, .. }) => {
-                text_area.insert_str(text);
+                text_area.borrow_mut().insert_str(text);
             }
             Some(Popup::Create { name }) => {
                 // A directory name is one line, so a multi-line paste takes its
@@ -240,21 +317,23 @@ impl SkillsManagerDialog {
         }
     }
 
-    fn handle_view_key(&mut self, key: KeyEvent, content: String, scroll: u16) -> DialogResult<()> {
+    fn handle_view_key(
+        &mut self,
+        key: KeyEvent,
+        content: String,
+        scroll: Cell<u16>,
+    ) -> DialogResult<()> {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Down | KeyCode::Char('j') => {
-                let max = content.lines().count().saturating_sub(1) as u16;
-                self.popup = Some(Popup::View {
-                    scroll: scroll.saturating_add(1).min(max),
-                    content,
-                });
+                let (width, height) = self.view_size.get();
+                let max = view_max_scroll(&content, width, height);
+                scroll.set(scroll.get().saturating_add(1).min(max));
+                self.popup = Some(Popup::View { content, scroll });
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.popup = Some(Popup::View {
-                    scroll: scroll.saturating_sub(1),
-                    content,
-                });
+                scroll.set(scroll.get().saturating_sub(1));
+                self.popup = Some(Popup::View { content, scroll });
             }
             _ => {
                 self.popup = Some(Popup::View { content, scroll });
@@ -267,12 +346,12 @@ impl SkillsManagerDialog {
         &mut self,
         key: KeyEvent,
         directory: String,
-        mut text_area: Box<TextArea<'static>>,
+        text_area: Box<RefCell<TextArea<'static>>>,
     ) -> DialogResult<()> {
         match key.code {
             KeyCode::Esc => {}
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let content = text_area.lines().join("\n");
+                let content = text_area.borrow().lines().join("\n");
                 match skills_model::edit_skill(&self.home, &self.app_dir, &directory, &content) {
                     Ok(()) => self.reload_after(format!("Saved {directory}.")),
                     Err(e) => {
@@ -285,7 +364,7 @@ impl SkillsManagerDialog {
                 }
             }
             _ => {
-                text_area.input(key);
+                text_area.borrow_mut().input(key);
                 self.popup = Some(Popup::Edit {
                     directory,
                     text_area,
@@ -361,7 +440,7 @@ impl SkillsManagerDialog {
             Ok(skill) => {
                 self.popup = Some(Popup::View {
                     content: skill.content,
-                    scroll: 0,
+                    scroll: Cell::new(0),
                 });
             }
             Err(e) => self.info = Some(describe_skill_error(e)),
@@ -391,11 +470,11 @@ impl SkillsManagerDialog {
                 } else {
                     skill.content.lines().map(str::to_string).collect()
                 };
-                let mut text_area = Box::new(TextArea::new(lines));
+                let mut text_area = TextArea::new(lines);
                 text_area.set_cursor_line_style(Style::default());
                 self.popup = Some(Popup::Edit {
                     directory,
-                    text_area,
+                    text_area: Box::new(RefCell::new(text_area)),
                 });
             }
             Err(e) => self.info = Some(describe_skill_error(e)),
@@ -478,15 +557,16 @@ impl SkillsManagerDialog {
         self.render_list(f, inner, theme);
         match &self.popup {
             Some(Popup::View { content, scroll }) => {
-                self.render_view(f, rect, theme, content, *scroll)
+                self.view_size
+                    .set(Self::render_view(f, rect, theme, content, scroll));
             }
             Some(Popup::Edit {
                 directory,
                 text_area,
-            }) => self.render_edit(f, rect, theme, directory, text_area),
-            Some(Popup::Create { name }) => self.render_create(f, rect, theme, name),
+            }) => Self::render_edit(f, rect, theme, directory, text_area),
+            Some(Popup::Create { name }) => Self::render_create(f, rect, theme, name),
             Some(Popup::ConfirmDelete { directory }) => {
-                self.render_confirm_delete(f, rect, theme, directory)
+                Self::render_confirm_delete(f, rect, theme, directory)
             }
             None => {}
         }
@@ -568,7 +648,16 @@ impl SkillsManagerDialog {
         f.render_widget(footer, area);
     }
 
-    fn render_view(&self, f: &mut Frame, area: Rect, theme: &Theme, content: &str, scroll: u16) {
+    /// Draw the read-only view, clamping `scroll` to the wrapped bound for
+    /// this body size (a taller/wider view may have less to scroll), and
+    /// return the body's `(width, height)` for the key handler's bound.
+    fn render_view(
+        f: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        content: &str,
+        scroll: &Cell<u16>,
+    ) -> (u16, u16) {
         f.render_widget(Clear, area);
         let block = Block::default()
             .title(" SKILL.md ")
@@ -582,23 +671,27 @@ impl SkillsManagerDialog {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(inner);
-        let body = Paragraph::new(content.to_string())
+        let (width, height) = (chunks[0].width, chunks[0].height);
+        if width > 0 {
+            scroll.set(scroll.get().min(view_max_scroll(content, width, height)));
+        }
+        let body = Paragraph::new(content)
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0));
+            .scroll((scroll.get(), 0));
         f.render_widget(body, chunks[0]);
         f.render_widget(
             Paragraph::new("j/k scroll · esc close").style(Style::default().fg(theme.dimmed)),
             chunks[1],
         );
+        (width, height)
     }
 
     fn render_edit(
-        &self,
         f: &mut Frame,
         area: Rect,
         theme: &Theme,
         directory: &str,
-        text_area: &TextArea<'static>,
+        text_area: &RefCell<TextArea<'static>>,
     ) {
         f.render_widget(Clear, area);
         let block = Block::default()
@@ -613,12 +706,15 @@ impl SkillsManagerDialog {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(inner);
-        let mut clone = text_area.clone();
-        clone.set_style(Style::default().fg(theme.text));
-        clone.set_cursor_style(Style::default().fg(theme.background).bg(theme.accent));
-        f.render_widget(&clone, chunks[0]);
         if chunks[0].width > 0 && chunks[0].height > 0 {
-            let cursor = clone.screen_cursor();
+            // Theme styles are cheap setters on the live editor; rendering it by
+            // reference (no per-frame clone of the whole buffer) also keeps its
+            // viewport, so scrolling is stable across frames.
+            let mut text_area = text_area.borrow_mut();
+            text_area.set_style(Style::default().fg(theme.text));
+            text_area.set_cursor_style(Style::default().fg(theme.background).bg(theme.accent));
+            f.render_widget(&*text_area, chunks[0]);
+            let cursor = text_area.screen_cursor();
             let max_x = chunks[0]
                 .x
                 .saturating_add(chunks[0].width.saturating_sub(1));
@@ -635,7 +731,7 @@ impl SkillsManagerDialog {
         );
     }
 
-    fn render_create(&self, f: &mut Frame, area: Rect, theme: &Theme, name: &str) {
+    fn render_create(f: &mut Frame, area: Rect, theme: &Theme, name: &str) {
         let lines = vec![
             Line::from(Span::styled(
                 "New skill directory name:",
@@ -646,7 +742,7 @@ impl SkillsManagerDialog {
                 Style::default().fg(theme.accent),
             )),
         ];
-        self.draw_notice(
+        Self::draw_notice(
             f,
             area,
             theme,
@@ -656,7 +752,7 @@ impl SkillsManagerDialog {
         );
     }
 
-    fn render_confirm_delete(&self, f: &mut Frame, area: Rect, theme: &Theme, directory: &str) {
+    fn render_confirm_delete(f: &mut Frame, area: Rect, theme: &Theme, directory: &str) {
         let lines = vec![
             Line::from(Span::styled(
                 format!("Delete {directory}?"),
@@ -667,7 +763,7 @@ impl SkillsManagerDialog {
                 Style::default().fg(theme.dimmed),
             )),
         ];
-        self.draw_notice(
+        Self::draw_notice(
             f,
             area,
             theme,
@@ -681,7 +777,6 @@ impl SkillsManagerDialog {
     /// pinned decision-key footer line, for the two popups short enough to
     /// never need scrolling.
     fn draw_notice(
-        &self,
         f: &mut Frame,
         area: Rect,
         theme: &Theme,
@@ -752,6 +847,7 @@ mod tests {
             app_dir,
             sync_worker: None,
             syncing: false,
+            view_size: Cell::new((0, 0)),
         };
         dialog.reload();
         dialog.selected = dialog
@@ -785,6 +881,7 @@ mod tests {
             app_dir,
             sync_worker: None,
             syncing: false,
+            view_size: Cell::new((0, 0)),
         };
         dialog.reload();
 
@@ -804,12 +901,16 @@ mod tests {
 
         dialog.popup = Some(Popup::Edit {
             directory: "managed1".to_string(),
-            text_area: Box::new(TextArea::default()),
+            text_area: Box::new(RefCell::new(TextArea::default())),
         });
         dialog.handle_paste("pasted body");
         match &dialog.popup {
             Some(Popup::Edit { text_area, .. }) => {
-                assert!(text_area.lines().join("\n").contains("pasted body"));
+                assert!(text_area
+                    .borrow()
+                    .lines()
+                    .join("\n")
+                    .contains("pasted body"));
             }
             _ => panic!("expected the edit popup to still be open"),
         }
@@ -840,6 +941,226 @@ mod tests {
                     "key {key_char:?} on {directory:?}: info {info:?} does not contain {expected:?}"
                 );
             }
+        }
+    }
+
+    fn test_dialog(home: PathBuf, app_dir: PathBuf) -> SkillsManagerDialog {
+        let mut dialog = SkillsManagerDialog {
+            rows: Vec::new(),
+            selected: 0,
+            info: None,
+            popup: None,
+            home,
+            app_dir,
+            sync_worker: None,
+            syncing: false,
+            view_size: Cell::new((0, 0)),
+        };
+        dialog.reload();
+        dialog
+    }
+
+    fn render_dialog(dialog: &SkillsManagerDialog, w: u16, h: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        terminal
+            .draw(|f| dialog.render(f, f.area(), &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn view_scroll_cap_follows_wrapped_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dialog = test_dialog(tmp.path().join("home"), tmp.path().join("app"));
+        // One logical line that wraps into ~18 visual rows inside a 36-col body.
+        let mut content = "word ".repeat(110);
+        content.push_str("TAIL_MARKER");
+        assert_eq!(content.lines().count(), 1);
+
+        dialog.popup = Some(Popup::View {
+            content,
+            scroll: Cell::new(0),
+        });
+        // Width 40 -> inner body 36x9; TAIL_MARKER is well below the initial viewport.
+        let first = render_dialog(&dialog, 40, 12);
+        assert!(!first.contains("TAIL_MARKER"));
+        let (view_w, view_h) = dialog.view_size.get();
+        assert_eq!((view_w, view_h), (36, 9));
+
+        // Scrolling down must exceed the logical line count (1) and reach the tail.
+        for _ in 0..40 {
+            dialog.handle_key(key(KeyCode::Char('j')));
+        }
+        let scrolled = match &dialog.popup {
+            Some(Popup::View { scroll, content }) => {
+                let cap = view_max_scroll(content, view_w, view_h);
+                assert!(cap > 5, "wrapped single line should allow scrolling: {cap}");
+                assert_eq!(scroll.get(), cap);
+                scroll.get()
+            }
+            _ => panic!("expected view popup"),
+        };
+        let tail_screen = render_dialog(&dialog, 40, 12);
+        assert!(
+            tail_screen.contains("TAIL_MARKER"),
+            "wrapped tail must be reachable by scrolling"
+        );
+
+        // Scrolling up moves back by one row.
+        dialog.handle_key(key(KeyCode::Char('k')));
+        match &dialog.popup {
+            Some(Popup::View { scroll, .. }) => assert_eq!(scroll.get(), scrolled - 1),
+            _ => panic!("expected view popup"),
+        }
+
+        // Rendering in a much larger terminal re-clamps scroll to the smaller bound.
+        render_dialog(&dialog, 100, 28);
+        match &dialog.popup {
+            Some(Popup::View { scroll, content }) => {
+                let (w2, h2) = dialog.view_size.get();
+                assert!(scroll.get() <= view_max_scroll(content, w2, h2));
+            }
+            _ => panic!("expected view popup"),
+        }
+    }
+
+    #[test]
+    fn browse_create_edit_and_delete_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app_dir = tmp.path().join("app");
+        skills_model::create_skill(&app_dir, "alpha", Some("first")).unwrap();
+        skills_model::create_skill(&app_dir, "beta", Some("second")).unwrap();
+        let mut dialog = test_dialog(home.clone(), app_dir.clone());
+        assert_eq!(dialog.rows.len(), 2);
+
+        // Navigation clamps cleanly at list ends.
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Char('k'))),
+            DialogResult::Continue
+        ));
+        assert_eq!(dialog.selected, 0);
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(dialog.selected, 1);
+        dialog.handle_key(key(KeyCode::Down));
+        assert_eq!(dialog.selected, 1);
+        dialog.handle_key(key(KeyCode::Up));
+        assert_eq!(dialog.selected, 0);
+
+        // Refresh sets info.
+        dialog.handle_key(key(KeyCode::Char('r')));
+        assert_eq!(dialog.info.as_deref(), Some("Refreshed."));
+
+        // Enter opens View, Esc closes it.
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(dialog.popup, Some(Popup::View { .. })));
+        dialog.handle_key(key(KeyCode::Esc));
+        assert!(dialog.popup.is_none());
+
+        // `n` opens Create; Ctrl/Alt chords are ignored while plain chars type.
+        dialog.handle_key(key(KeyCode::Char('n')));
+        assert!(matches!(dialog.popup, Some(Popup::Create { .. })));
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        for ch in ['g', 'a', 'm', 'm', 'a', 'z'] {
+            dialog.handle_key(key(KeyCode::Char(ch)));
+        }
+        dialog.handle_key(key(KeyCode::Backspace));
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.popup.is_none());
+        assert!(dialog.rows.iter().any(|r| r.directory == "gamma"));
+
+        // Edit opens TextArea, renders by ref across frames, and Ctrl+S saves.
+        dialog.selected = dialog
+            .rows
+            .iter()
+            .position(|r| r.directory == "gamma")
+            .unwrap();
+        dialog.handle_key(key(KeyCode::Char('e')));
+        assert!(matches!(dialog.popup, Some(Popup::Edit { .. })));
+        let edit_screen = render_dialog(&dialog, 80, 24);
+        assert!(edit_screen.contains("Edit gamma"));
+        render_dialog(&dialog, 80, 24);
+        // Move to the end of SKILL.md so the YAML frontmatter stays valid on save.
+        if let Some(Popup::Edit { text_area, .. }) = &dialog.popup {
+            text_area
+                .borrow_mut()
+                .move_cursor(ratatui_textarea::CursorMove::Bottom);
+            text_area
+                .borrow_mut()
+                .move_cursor(ratatui_textarea::CursorMove::End);
+        }
+        dialog.handle_paste("\nedited-marker\n");
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(dialog.popup.is_none());
+        assert_eq!(dialog.info.as_deref(), Some("Saved gamma."));
+        let saved = std::fs::read_to_string(app_dir.join("skills/gamma/SKILL.md")).unwrap();
+        assert!(saved.contains("edited-marker"));
+
+        // ConfirmDelete: `n` keeps it, `y` removes it.
+        dialog.handle_key(key(KeyCode::Char('x')));
+        assert!(matches!(dialog.popup, Some(Popup::ConfirmDelete { .. })));
+        dialog.handle_key(key(KeyCode::Char('n')));
+        assert!(dialog.popup.is_none());
+        assert!(dialog.rows.iter().any(|r| r.directory == "gamma"));
+
+        dialog.handle_key(key(KeyCode::Char('x')));
+        dialog.handle_key(key(KeyCode::Char('y')));
+        assert!(dialog.popup.is_none());
+        assert!(!dialog.rows.iter().any(|r| r.directory == "gamma"));
+
+        // Esc and q close the dialog.
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancel
+        ));
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Char('q'))),
+            DialogResult::Cancel
+        ));
+    }
+
+    #[test]
+    fn renders_at_tiny_sizes_without_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app_dir = tmp.path().join("app");
+        skills_model::create_skill(&app_dir, "managed1", Some("d")).unwrap();
+        let mut dialog = test_dialog(home, app_dir);
+
+        for (w, h) in [(0, 0), (1, 1), (10, 5), (40, 12)] {
+            dialog.popup = None;
+            render_dialog(&dialog, w, h);
+
+            dialog.popup = Some(Popup::View {
+                content: "long line ".repeat(20),
+                scroll: Cell::new(3),
+            });
+            render_dialog(&dialog, w, h);
+
+            dialog.popup = Some(Popup::Edit {
+                directory: "managed1".into(),
+                text_area: Box::new(RefCell::new(TextArea::new(vec!["hello".into()]))),
+            });
+            render_dialog(&dialog, w, h);
+
+            dialog.popup = Some(Popup::Create {
+                name: "draft".into(),
+            });
+            render_dialog(&dialog, w, h);
+
+            dialog.popup = Some(Popup::ConfirmDelete {
+                directory: "managed1".into(),
+            });
+            render_dialog(&dialog, w, h);
         }
     }
 }

@@ -75,6 +75,43 @@ export function globalEntries(entries: PluginUiEntry[], slot: PluginUiSlot): Plu
   return entries.filter((e) => e.slot === slot && e.session_id == null);
 }
 
+const EMPTY_ENTRIES: PluginUiEntry[] = [];
+
+interface EntryIndex {
+  bySlotSession: Map<string, Map<string, PluginUiEntry[]>>;
+  rowColumnByKey: Map<string, PluginUiEntry>;
+}
+
+const entryIndexCache = new WeakMap<PluginUiEntry[], EntryIndex>();
+
+function getEntryIndex(entries: PluginUiEntry[]): EntryIndex {
+  let idx = entryIndexCache.get(entries);
+  if (idx) return idx;
+  const bySlotSession = new Map<string, Map<string, PluginUiEntry[]>>();
+  const rowColumnByKey = new Map<string, PluginUiEntry>();
+  for (const e of entries) {
+    if (e.session_id == null) continue;
+    let bySession = bySlotSession.get(e.slot);
+    if (!bySession) {
+      bySession = new Map();
+      bySlotSession.set(e.slot, bySession);
+    }
+    let list = bySession.get(e.session_id);
+    if (!list) {
+      list = [];
+      bySession.set(e.session_id, list);
+    }
+    list.push(e);
+    if (e.slot === "row-column") {
+      const k = `${e.session_id}\0${e.plugin_id}\0${e.id}`;
+      if (!rowColumnByKey.has(k)) rowColumnByKey.set(k, e);
+    }
+  }
+  idx = { bySlotSession, rowColumnByKey };
+  entryIndexCache.set(entries, idx);
+  return idx;
+}
+
 /** Per-session entries for a slot scoped to one session. A null/absent
  *  `sessionId` yields nothing; this is also the tearing guard, since callers
  *  pass a live session id and entries for vanished sessions never match. */
@@ -83,8 +120,8 @@ export function sessionEntries(
   slot: PluginUiSlot,
   sessionId: string | undefined,
 ): PluginUiEntry[] {
-  if (!sessionId) return [];
-  return entries.filter((e) => e.slot === slot && e.session_id === sessionId);
+  if (!sessionId || entries.length === 0) return EMPTY_ENTRIES;
+  return getEntryIndex(entries).bySlotSession.get(slot)?.get(sessionId) ?? EMPTY_ENTRIES;
 }
 
 /** A string field of an entry's payload, or "" when absent/non-string. */
@@ -296,10 +333,10 @@ export interface ActiveFacet {
  *  with the facet's selected set. AND across facets, OR within one facet. A
  *  session with no matching row-column for an active facet fails that facet. */
 export function sessionMatchesFacets(entries: PluginUiEntry[], sessionId: string, active: ActiveFacet[]): boolean {
+  if (active.length === 0) return true;
+  const { rowColumnByKey } = getEntryIndex(entries);
   return active.every((f) => {
-    const rc = entries.find(
-      (e) => e.slot === "row-column" && e.plugin_id === f.pluginId && e.id === f.column && e.session_id === sessionId,
-    );
+    const rc = rowColumnByKey.get(`${sessionId}\0${f.pluginId}\0${f.column}`);
     if (!rc) return false;
     return entryFilterValues(rc).some((v) => f.values.has(v));
   });

@@ -433,20 +433,30 @@ fn is_refusal(lc: &str) -> bool {
     PREFIXES.iter().any(|p| lc.starts_with(p)) || lc.contains("cannot determine")
 }
 
-/// Remove ANSI/CSI escape sequences (color codes etc.) that CLI agents emit.
+/// Remove ANSI/CSI/OSC/nF/2-byte escape sequences that CLI agents emit.
 pub(crate) fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let stripped = crate::tmux::utils::strip_ansi_cow(s);
+    if !stripped.contains('\x1b') {
+        return stripped.into_owned();
+    }
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-            }
-            // Consume until the final byte (a letter) of the escape sequence.
-            for n in chars.by_ref() {
-                if n.is_ascii_alphabetic() {
-                    break;
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // nF sequences (e.g. charset selection `\x1b(B`): intermediate bytes 0x20..=0x2F followed by final byte 0x30..=0x7E.
+                Some(ch) if matches!(ch, ' '..='/') => {
+                    while let Some(ch) = chars.next() {
+                        if matches!(ch, '0'..='~') {
+                            break;
+                        }
+                    }
                 }
+                // 2-byte ESC sequence.
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
             }
         } else {
             out.push(c);
@@ -765,7 +775,32 @@ fn try_lock(path: &Path) -> Option<std::fs::File> {
 /// Non-blocking per-session lock: prevents the TUI and daemon (and repeated
 /// poll ticks) from running concurrent one-shots for one session.
 fn try_session_lock(id: &str) -> Option<std::fs::File> {
+    if crate::session::validate_instance_id(id).is_err() {
+        return None;
+    }
     try_lock(&lock_dir()?.join(format!("{id}.lock")))
+}
+
+/// Best-effort cleanup of `<app_dir>/smart-rename/<id>.lock` on session purge.
+pub(crate) fn delete_session_lock(id: &str) {
+    if crate::session::validate_instance_id(id).is_err() {
+        return;
+    }
+    let Ok(app_dir) = crate::session::get_app_dir() else {
+        return;
+    };
+    let path = app_dir.join("smart-rename").join(format!("{id}.lock"));
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::debug!(
+                target: "session.delete",
+                session_id = %id,
+                path = %path.display(),
+                error = %e,
+                "failed to remove smart-rename session lock"
+            );
+        }
+    }
 }
 
 /// Non-blocking global slot lock preserving `MAX_CONCURRENT` across processes,
@@ -1185,6 +1220,9 @@ pub async fn run_terminal_rename(
 pub use serve::{should_trigger_smart_rename, try_smart_rename};
 
 #[cfg(feature = "serve")]
+pub(crate) use serve::InflightGuard;
+
+#[cfg(feature = "serve")]
 mod serve {
     use super::*;
     use crate::server::AppState;
@@ -1222,17 +1260,17 @@ mod serve {
             .contains(session_id)
     }
 
-    /// Marks a session as having an in-flight one-shot rename so a burst of
-    /// rapid first prompts cannot spawn concurrent title generators. Removed on
-    /// drop, so every exit path (including early returns) releases it.
-    struct InflightGuard<'a> {
+    /// Marks a session as having an in-flight one-shot task (smart-rename or
+    /// conversation summary) so concurrent bursts cannot spawn duplicate runs.
+    /// Removed on drop, so every exit path (including early returns) releases it.
+    pub(crate) struct InflightGuard<'a> {
         set: &'a Mutex<HashSet<String>>,
         id: String,
     }
 
     impl<'a> InflightGuard<'a> {
-        fn acquire(set: &'a Mutex<HashSet<String>>, id: &str) -> Option<Self> {
-            let mut guard = set.lock().expect("smart_rename_inflight poisoned");
+        pub(crate) fn acquire(set: &'a Mutex<HashSet<String>>, id: &str) -> Option<Self> {
+            let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
             let id = id.to_string();
             if !guard.insert(id.clone()) {
                 return None;
@@ -1243,9 +1281,8 @@ mod serve {
 
     impl Drop for InflightGuard<'_> {
         fn drop(&mut self) {
-            if let Ok(mut guard) = self.set.lock() {
-                guard.remove(&self.id);
-            }
+            let mut guard = self.set.lock().unwrap_or_else(|p| p.into_inner());
+            guard.remove(&self.id);
         }
     }
 
@@ -1314,10 +1351,18 @@ mod serve {
             return;
         }
 
-        let resolved = crate::session::repo_config::resolve_config_with_repo_or_warn(
-            &profile,
-            Path::new(&project_path),
-        );
+        let profile_for_cfg = profile.clone();
+        let project_for_cfg = project_path.clone();
+        let Ok(resolved) = tokio::task::spawn_blocking(move || {
+            crate::session::repo_config::resolve_config_with_repo_or_warn(
+                &profile_for_cfg,
+                Path::new(&project_for_cfg),
+            )
+        })
+        .await
+        else {
+            return;
+        };
         let cfg = resolve_smart_rename_config(&resolved.session);
         let agent = match check_eligible_resolved(
             structured,
@@ -1423,21 +1468,15 @@ mod serve {
         let lock = state.instance_lock(id).await;
         let _serialized = lock.lock().await;
 
-        let storage = match crate::session::storage::Storage::new(profile, state.file_watch.clone())
-        {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(target: "smart_rename", session = %id, "storage open failed: {e}");
-                return;
-            }
-        };
-        // Own copies for the closure below: `storage.update` runs inside
-        // `spawn_blocking`, whose body must be `'static + Send`, so the borrowed
-        // `id`/`new_title` cannot cross the thread boundary. The in-memory
-        // mirror after the join reuses the borrowed `new_title` directly.
+        // Own copies for the closure below: `Storage::new` + `storage.update`
+        // run inside `spawn_blocking` so sync filesystem/flock I/O stays off
+        // Tokio worker threads.
+        let profile_owned = profile.to_string();
+        let file_watch = state.file_watch.clone();
         let id_owned = id.to_string();
         let title_owned = new_title.to_string();
         let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let storage = crate::session::storage::Storage::new(&profile_owned, file_watch)?;
             let identity_lock = crate::session::acquire_session_identity_lock()?;
             let session_title_lock =
                 crate::session::storage::acquire_session_title_lock(&id_owned)?;
@@ -2978,5 +3017,24 @@ claude = "repo-wrapper"
             "the committed title must determine the tmux destination"
         );
         drop((old_guard, new_guard));
+    }
+
+    #[test]
+    fn strip_ansi_strips_osc_and_two_byte_sequences_cleanly() {
+        let raw = "\x1b]0;Window Title\x07\x1b(B\x1b[32mFix auth bug\x1b[0m";
+        assert_eq!(strip_ansi(raw), "Fix auth bug");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn try_session_lock_rejects_traversal_session_ids() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        assert!(try_session_lock("../escape").is_none());
+        assert!(try_session_lock("foo/bar").is_none());
+        assert!(try_session_lock("").is_none());
+        let lock = try_session_lock("valid_session-123");
+        assert!(lock.is_some());
+        drop(lock);
+        delete_session_lock("valid_session-123");
     }
 }

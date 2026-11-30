@@ -8,7 +8,7 @@
 import { createContext, useContext } from "react";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
 
-export interface AcpFileRefContextValue {
+interface AcpFileRefContextValue {
   /** Open a local file reference cited in the transcript. Absent when
    *  the structured view is rendered without a file-open target, in which case
    *  the anchor override leaves links as normal (new-tab) anchors. */

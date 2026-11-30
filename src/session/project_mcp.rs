@@ -30,14 +30,16 @@ pub const PROJECT_MCP_FILE: &str = ".mcp.json";
 #[serde(rename_all = "camelCase")]
 struct ProjectMcpFile {
     #[serde(default)]
-    mcp_servers: BTreeMap<String, RawServer>,
+    mcp_servers: BTreeMap<String, StandardRawServer>,
 }
 
-/// A single raw server entry. Absent `type` (or `type: "stdio"`) selects the
-/// stdio transport; `type: "http"` / `type: "sse"` select the remote transports.
+/// A single raw standard-shape server entry (`mcpServers.<name>`). Shared by
+/// project-local `.mcp.json`, global/profile `mcp.json`, and Claude's native
+/// `~/.claude.json`. Absent `type` (or `type: "stdio"`) selects stdio;
+/// `type: "http"` / `type: "sse"` select the remote transports.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawServer {
+pub(crate) struct StandardRawServer {
     #[serde(default, rename = "type")]
     transport: Option<String>,
     command: Option<String>,
@@ -167,11 +169,14 @@ pub fn parse_standard_mcp_servers(text: &str) -> Result<Vec<ProjectMcpServer>> {
     parsed
         .mcp_servers
         .into_iter()
-        .map(|(name, raw)| resolve_server(name, raw))
+        .map(|(name, raw)| resolve_standard_server(name, raw))
         .collect()
 }
 
-fn resolve_server(name: String, raw: RawServer) -> Result<ProjectMcpServer> {
+pub(crate) fn resolve_standard_server(
+    name: String,
+    raw: StandardRawServer,
+) -> Result<ProjectMcpServer> {
     let transport = match raw.transport.as_deref() {
         None | Some("stdio") => {
             let command = raw

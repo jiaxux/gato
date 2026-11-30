@@ -130,10 +130,14 @@ pub fn compute_changed_files(repo_path: &Path, base_branch: &str) -> Result<Vec<
     let mut files = Vec::new();
     let mut stats_map: HashMap<PathBuf, (usize, usize)> = HashMap::new();
 
-    // First pass: collect stats
+    // First pass: collect stats (avoid per-diff-line PathBuf allocation).
     diff.print(git2::DiffFormat::Patch, |delta, _hunk, line| {
         if let Some(path) = delta.new_file().path().or(delta.old_file().path()) {
-            let entry = stats_map.entry(path.to_path_buf()).or_insert((0, 0));
+            let entry = if let Some(existing) = stats_map.get_mut(path) {
+                existing
+            } else {
+                stats_map.entry(path.to_path_buf()).or_insert((0, 0))
+            };
             match line.origin() {
                 '+' => entry.0 += 1,
                 '-' => entry.1 += 1,
@@ -514,6 +518,50 @@ struct FileState {
     status: FileStatus,
 }
 
+/// Defense-in-depth containment check ensuring `file_path` stays inside
+/// `workdir` (rejects absolute paths, `..` traversal, and symlinks escaping
+/// `workdir`).
+fn resolve_contained_workdir_path(workdir: &Path, file_path: &Path) -> Result<PathBuf> {
+    if file_path.is_absolute()
+        || file_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(GitError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path escapes repository workdir: {}", file_path.display()),
+        )));
+    }
+    let canonical_workdir = workdir.canonicalize().map_err(GitError::IoError)?;
+    let full_path = workdir.join(file_path);
+
+    // Check symlink containment against the deepest existing ancestor (or the
+    // file itself if present).
+    let mut probe = full_path.as_path();
+    while !probe.exists() && probe.symlink_metadata().is_err() {
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => break,
+        }
+    }
+    let resolved = probe.canonicalize().map_err(GitError::IoError)?;
+    if !resolved.starts_with(&canonical_workdir) {
+        return Err(GitError::IoError(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "resolved path escapes repository workdir: {}",
+                file_path.display()
+            ),
+        )));
+    }
+    Ok(full_path)
+}
+
 /// Read a file's base-tree and working-dir contents, detect binary, and
 /// classify its status (added/deleted/modified/conflicted).
 fn read_file_state(
@@ -526,18 +574,20 @@ fn read_file_state(
 
     // Get old content from base tree (as bytes first to check for binary)
     let old_bytes = get_blob_bytes(repo, &base_tree, file_path);
+    let old_exists = old_bytes.is_some();
     let old_is_binary = old_bytes
         .as_ref()
         .map(|b| is_binary_bytes(b))
         .unwrap_or(false);
 
     // Get new content from working directory (as bytes first to check for binary)
-    let full_path = workdir.join(file_path);
+    let full_path = resolve_contained_workdir_path(workdir, file_path)?;
     let new_bytes = if full_path.exists() {
         std::fs::read(&full_path).ok()
     } else {
         None
     };
+    let new_exists = new_bytes.is_some();
     let new_is_binary = new_bytes
         .as_ref()
         .map(|b| is_binary_bytes(b))
@@ -545,13 +595,22 @@ fn read_file_state(
 
     let is_binary = old_is_binary || new_is_binary;
 
-    // Convert to strings (safe now that we've checked for binary)
-    let old_content = old_bytes
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default();
-    let new_content = new_bytes
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default();
+    // Convert non-binary content with lossy UTF-8 so non-UTF8 text files (e.g.
+    // Latin-1) remain visible instead of turning blank.
+    let old_content = if is_binary {
+        String::new()
+    } else {
+        old_bytes
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    let new_content = if is_binary {
+        String::new()
+    } else {
+        new_bytes
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
 
     // Determine file status
     let index = repo.index()?;
@@ -569,9 +628,9 @@ fn read_file_state(
 
     let status = if is_conflicted {
         FileStatus::Conflicted
-    } else if old_content.is_empty() && !new_content.is_empty() {
+    } else if !old_exists && new_exists {
         FileStatus::Added
-    } else if !old_content.is_empty() && new_content.is_empty() && !full_path.exists() {
+    } else if old_exists && !new_exists {
         FileStatus::Deleted
     } else {
         FileStatus::Modified
@@ -657,7 +716,7 @@ pub fn compute_unchanged_file_contents(
 pub fn get_working_file_content(repo_path: &Path, file_path: &Path) -> Result<String> {
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?;
-    let full_path = workdir.join(file_path);
+    let full_path = resolve_contained_workdir_path(workdir, file_path)?;
 
     std::fs::read_to_string(&full_path).map_err(GitError::IoError)
 }
@@ -666,7 +725,7 @@ pub fn get_working_file_content(repo_path: &Path, file_path: &Path) -> Result<St
 pub fn save_working_file_content(repo_path: &Path, file_path: &Path, content: &str) -> Result<()> {
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?;
-    let full_path = workdir.join(file_path);
+    let full_path = resolve_contained_workdir_path(workdir, file_path)?;
 
     // Create parent directories if needed
     if let Some(parent) = full_path.parent() {
@@ -721,17 +780,18 @@ pub struct BranchEntry {
 /// can pick a teammate's branch they haven't fetched locally. See #948.
 pub fn list_branches_with_remotes(repo_path: &Path) -> Result<Vec<BranchEntry>> {
     let repo = super::open_repo_at(repo_path)?;
-    let mut locals: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut entries: Vec<BranchEntry> = Vec::new();
 
     for branch in repo.branches(Some(git2::BranchType::Local))? {
         let (branch, _) = branch?;
         if let Some(name) = branch.name()? {
-            locals.insert(name.to_string());
-            entries.push(BranchEntry {
-                name: name.to_string(),
-                remote_only: false,
-            });
+            if seen.insert(name.to_string()) {
+                entries.push(BranchEntry {
+                    name: name.to_string(),
+                    remote_only: false,
+                });
+            }
         }
     }
 
@@ -745,7 +805,7 @@ pub fn list_branches_with_remotes(repo_path: &Path) -> Result<Vec<BranchEntry>> 
             if short == "HEAD" || short.is_empty() {
                 continue;
             }
-            if locals.contains(short) {
+            if !seen.insert(short.to_string()) {
                 continue;
             }
             entries.push(BranchEntry {
@@ -1595,6 +1655,81 @@ mod tests {
             !paths.contains(&Path::new("local_main.txt")),
             "local_main.txt should NOT appear (diverged local must not switch to origin), got: {:?}",
             paths
+        );
+    }
+
+    #[test]
+    fn read_file_state_handles_non_utf8_empty_binary_and_traversal() {
+        let (dir, repo) = setup_test_repo();
+        let base_branch = get_default_branch(dir.path()).unwrap();
+
+        // Commit an empty file and a binary file on base.
+        commit_file(&repo, "empty.txt", "", "Add empty file");
+        std::fs::write(dir.path().join("bin_del.dat"), [0u8, 1, 2, 3]).unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new("bin_del.dat")).unwrap();
+        idx.write().unwrap();
+        let tree_id = idx.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Add binary", &tree, &[&parent])
+            .unwrap();
+
+        // 1. Editing an existing empty file must classify as Modified, not Added.
+        std::fs::write(dir.path().join("empty.txt"), "now non-empty\n").unwrap();
+        let edited_empty =
+            read_file_state(&repo, dir.path(), Path::new("empty.txt"), &base_branch).unwrap();
+        assert_eq!(edited_empty.status, FileStatus::Modified);
+
+        // 2. Adding a new empty file must classify as Added, not Modified.
+        std::fs::write(dir.path().join("new_empty.txt"), "").unwrap();
+        let added_empty =
+            read_file_state(&repo, dir.path(), Path::new("new_empty.txt"), &base_branch).unwrap();
+        assert_eq!(added_empty.status, FileStatus::Added);
+
+        // 3. Adding a new binary file must classify as Added, not Modified.
+        std::fs::write(dir.path().join("bin_new.dat"), [0u8, 42, 99]).unwrap();
+        let added_bin =
+            read_file_state(&repo, dir.path(), Path::new("bin_new.dat"), &base_branch).unwrap();
+        assert!(added_bin.is_binary);
+        assert_eq!(added_bin.status, FileStatus::Added);
+
+        // 4. Deleting a binary file must classify as Deleted, not Modified.
+        std::fs::remove_file(dir.path().join("bin_del.dat")).unwrap();
+        let del_bin =
+            read_file_state(&repo, dir.path(), Path::new("bin_del.dat"), &base_branch).unwrap();
+        assert!(del_bin.is_binary);
+        assert_eq!(del_bin.status, FileStatus::Deleted);
+
+        // 5. Latin-1 non-UTF8 text preserves content lossily instead of blanking.
+        std::fs::write(dir.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
+        let latin1 =
+            read_file_state(&repo, dir.path(), Path::new("latin1.txt"), &base_branch).unwrap();
+        assert!(!latin1.is_binary);
+        assert!(latin1.new_content.contains("caf"));
+        assert!(!latin1.new_content.is_empty());
+
+        // 6. Traversal outside workdir is rejected.
+        assert!(read_file_state(&repo, dir.path(), Path::new("../escape"), &base_branch).is_err());
+        assert!(get_working_file_content(dir.path(), Path::new("../escape")).is_err());
+        assert!(save_working_file_content(dir.path(), Path::new("../escape"), "x").is_err());
+    }
+
+    #[test]
+    fn list_branches_with_remotes_deduplicates_multi_remote_branches() {
+        let (dir, repo) = setup_test_repo();
+        let tip = repo.head().unwrap().peel_to_commit().unwrap().id();
+        repo.reference("refs/remotes/origin/shared-feat", tip, true, "origin")
+            .unwrap();
+        repo.reference("refs/remotes/upstream/shared-feat", tip, true, "upstream")
+            .unwrap();
+
+        let entries = list_branches_with_remotes(dir.path()).unwrap();
+        let count = entries.iter().filter(|e| e.name == "shared-feat").count();
+        assert_eq!(
+            count, 1,
+            "multi-remote branch 'shared-feat' must appear only once"
         );
     }
 }

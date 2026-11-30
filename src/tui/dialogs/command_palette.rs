@@ -158,6 +158,9 @@ pub struct CommandPaletteDialog {
     /// distinguish "inside dialog but missed a row" (no-op) from
     /// "outside dialog" (cancel).
     dialog_area: Rect,
+    /// Fuzzy matcher reused across keystrokes. `Matcher::new` allocates its
+    /// scoring matrices, so building one per keypress was wasted work.
+    matcher: nucleo_matcher::Matcher,
 }
 
 impl CommandPaletteDialog {
@@ -169,6 +172,7 @@ impl CommandPaletteDialog {
             selected: 0,
             visible_item_rows: Vec::new(),
             dialog_area: Rect::default(),
+            matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
         };
         dialog.recompute_matches();
         dialog
@@ -200,6 +204,15 @@ impl CommandPaletteDialog {
 
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
         if col == 0 && row == 0 {
+            return false;
+        }
+        // Rows are matched by screen row only, so without this a pointer
+        // beside the palette (same row, outside its columns) would steal the
+        // selection.
+        if !self
+            .dialog_area
+            .contains(ratatui::layout::Position::from((col, row)))
+        {
             return false;
         }
         let Some(display_idx) = self
@@ -264,7 +277,7 @@ impl CommandPaletteDialog {
 
     fn recompute_matches(&mut self) {
         use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
-        use nucleo_matcher::{Config, Matcher, Utf32Str};
+        use nucleo_matcher::Utf32Str;
 
         let query = self.input.value().trim();
         if query.is_empty() {
@@ -274,7 +287,7 @@ impl CommandPaletteDialog {
             return;
         }
 
-        let mut matcher = Matcher::new(Config::DEFAULT);
+        let matcher = &mut self.matcher;
         let atom = Atom::new(
             query,
             CaseMatching::Ignore,
@@ -285,14 +298,16 @@ impl CommandPaletteDialog {
 
         let mut scored: Vec<(usize, u16)> = Vec::new();
         let mut buf = Vec::new();
+        let mut haystack = String::new();
         for (idx, cmd) in self.entries.iter().enumerate() {
-            let mut haystack = cmd.title.clone();
+            haystack.clear();
+            haystack.push_str(&cmd.title);
             for kw in &cmd.keywords {
                 haystack.push(' ');
                 haystack.push_str(kw);
             }
             let h = Utf32Str::new(&haystack, &mut buf);
-            if let Some(score) = atom.score(h, &mut matcher) {
+            if let Some(score) = atom.score(h, matcher) {
                 scored.push((idx, score));
             }
         }
@@ -435,7 +450,10 @@ impl CommandPaletteDialog {
                 self.visible_item_rows.push((list_area.y + i as u16, idx));
             }
         }
-        frame.render_widget(Paragraph::new(lines[start..end].to_vec()), list_area);
+        // Keep only the visible window, moving lines out rather than cloning.
+        lines.truncate(end);
+        lines.drain(..start.min(lines.len()));
+        frame.render_widget(Paragraph::new(lines), list_area);
 
         // Hint footer
         let footer_left = Line::from(vec![
@@ -850,6 +868,83 @@ mod tests {
         // visible cells). Previously this returned the full string and
         // overflowed the row.
         assert_eq!(truncate_with_ellipsis("anything", 0), "");
+    }
+
+    fn render_at(dialog: &mut CommandPaletteDialog, width: u16, height: u16) {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let theme = load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| dialog.render(f, f.area(), &theme))
+            .unwrap();
+    }
+
+    #[test]
+    fn hover_outside_dialog_area_does_not_change_selection() {
+        let mut dialog = make_dialog();
+        render_at(&mut dialog, 120, 40);
+        let area = dialog.dialog_area;
+        // Pick a visible item row that isn't the current selection.
+        let &(row, idx) = dialog
+            .visible_item_rows
+            .iter()
+            .find(|(_, idx)| *idx != dialog.selected)
+            .expect("palette renders more than one item row");
+        let before = dialog.selected;
+        // Same row, but left and right of the palette frame.
+        assert!(area.x > 0, "dialog is centered with room on the left");
+        assert!(!dialog.handle_hover(area.x - 1, row));
+        assert!(!dialog.handle_hover(area.x + area.width, row));
+        assert_eq!(dialog.selected, before);
+        // Inside the frame the same row still selects.
+        assert!(dialog.handle_hover(area.x + 2, row));
+        assert_eq!(dialog.selected, idx);
+    }
+
+    #[test]
+    fn matcher_is_reused_and_results_stay_stable_across_queries() {
+        let mut dialog = make_dialog();
+        for c in "ren".chars() {
+            dialog.handle_key(ke(KeyCode::Char(c)));
+        }
+        let first = dialog.matches.clone();
+        for _ in 0..3 {
+            dialog.handle_key(ke(KeyCode::Backspace));
+        }
+        for c in "ren".chars() {
+            dialog.handle_key(ke(KeyCode::Char(c)));
+        }
+        assert_eq!(dialog.matches, first);
+    }
+
+    #[test]
+    fn render_tiny_areas_does_not_panic() {
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut dialog = make_dialog();
+            render_at(&mut dialog, w, h);
+            // Selection near the end still renders a valid window.
+            for _ in 0..dialog.matches.len() {
+                dialog.handle_key(ke(KeyCode::Down));
+            }
+            render_at(&mut dialog, w, h);
+        }
+    }
+
+    #[test]
+    fn render_window_follows_selection() {
+        let mut dialog = make_dialog();
+        let last = dialog.matches.len() - 1;
+        for _ in 0..last {
+            dialog.handle_key(ke(KeyCode::Down));
+        }
+        render_at(&mut dialog, 120, 40);
+        assert!(
+            dialog.visible_item_rows.iter().any(|(_, idx)| *idx == last),
+            "selected last item must be in the visible window"
+        );
     }
 
     #[test]

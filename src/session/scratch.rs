@@ -57,16 +57,17 @@ pub fn provision_scratch_dir(instance_id: &str) -> Result<PathBuf> {
 /// caller that needs a yes here is the deletion path, which is removing
 /// a directory it just looked up from session state.
 pub fn is_scratch_path(path: &Path) -> bool {
-    let Ok(root) = scratch_root() else {
+    let Ok(app_dir) = super::get_app_dir() else {
         return false;
     };
+    let root = app_dir.join(SCRATCH_SUBDIR);
     let Ok(root) = root.canonicalize() else {
         return false;
     };
     let Ok(path) = path.canonicalize() else {
         return false;
     };
-    path.starts_with(&root)
+    path != root && path.starts_with(&root)
 }
 
 #[cfg(test)]
@@ -155,5 +156,29 @@ mod tests {
         assert!(provision_scratch_dir("../etc").is_err());
         assert!(provision_scratch_dir("foo bar").is_err());
         assert!(provision_scratch_dir("").is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn is_scratch_path_rejects_scratch_root_itself() {
+        let _tmp = isolate_app_dir();
+        let root = scratch_root().unwrap();
+        assert!(
+            !is_scratch_path(&root),
+            "scratch root itself must never be accepted as a deletable session scratch path"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn is_scratch_path_does_not_create_missing_scratch_root() {
+        let _tmp = isolate_app_dir();
+        let root = crate::session::get_app_dir().unwrap().join(SCRATCH_SUBDIR);
+        assert!(!root.exists());
+        assert!(!is_scratch_path(Path::new("/tmp")));
+        assert!(
+            !root.exists(),
+            "read-only is_scratch_path must not lazily create the scratch root directory"
+        );
     }
 }

@@ -119,7 +119,7 @@ export interface TerminalLinkPart {
 }
 
 const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|tiff?|pdf|mp4|mov|mkv|webm|avi|m4v)(?:[#?]\S*)?$/i;
-const LEADING_WRAP_RE = /^["'`(\[{<,;:!?*（【《「]+/;
+const LEADING_WRAP_RE = /^["'`([{<,;:!?*（【《「]+/;
 const TRAILING_WRAP_RE = /["'`)\]}>,;:!?*.，。；：、）】》」]+$/;
 
 function extractMediaPathFromToken(raw: string): { leading: string; core: string; trailing: string; path: string } | null {

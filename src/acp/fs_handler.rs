@@ -52,6 +52,28 @@ pub struct SandboxPathMap {
     pub mounts: Vec<(PathBuf, PathBuf)>,
 }
 
+/// Lexically normalize `.` and `..` path segments without touching disk.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
 impl SandboxPathMap {
     pub fn new(mounts: Vec<(PathBuf, PathBuf)>) -> Self {
         Self { mounts }
@@ -61,21 +83,28 @@ impl SandboxPathMap {
     /// rewrite it to the matching host-side prefix. Otherwise return
     /// `path` unchanged. Longest container prefix wins so a nested
     /// mount doesn't get masked by a shallower one.
+    ///
+    /// Both `path` and the mount prefixes are lexically normalized before
+    /// prefix matching so `..` segments (e.g. `/workspace/sub/../other`)
+    /// cannot match a nested mount they escape out of.
     pub fn translate_to_host(&self, path: &Path) -> PathBuf {
-        let mut best: Option<(&Path, &Path)> = None;
+        let normalized = normalize_lexical(path);
+        let mut best: Option<(PathBuf, &Path)> = None;
         for (container, host) in &self.mounts {
-            if path.starts_with(container)
+            let norm_container = normalize_lexical(container);
+            if normalized.starts_with(&norm_container)
                 && best
-                    .map(|(c, _)| container.as_os_str().len() > c.as_os_str().len())
+                    .as_ref()
+                    .map(|(c, _)| norm_container.as_os_str().len() > c.as_os_str().len())
                     .unwrap_or(true)
             {
-                best = Some((container, host));
+                best = Some((norm_container, host));
             }
         }
         match best {
             Some((container, host)) => {
-                let rel = path
-                    .strip_prefix(container)
+                let rel = normalized
+                    .strip_prefix(&container)
                     .unwrap_or_else(|_| Path::new(""));
                 if rel.as_os_str().is_empty() {
                     host.to_path_buf()
@@ -83,7 +112,7 @@ impl SandboxPathMap {
                     host.join(rel)
                 }
             }
-            None => path.to_path_buf(),
+            None => normalized,
         }
     }
 }
@@ -147,14 +176,69 @@ impl FsPolicy {
         };
         let canonical = if path.exists() {
             path.canonicalize()?
-        } else if let Some(parent) = path.parent() {
-            let parent_canonical = parent.canonicalize()?;
-            match path.file_name() {
-                Some(name) => parent_canonical.join(name),
-                None => parent_canonical,
-            }
         } else {
-            path.to_path_buf()
+            // Walk component by component so writes into nested non-existent
+            // subdirectories succeed (up to the nearest existing ancestor)
+            // while still resolving every existing symlink component and
+            // rejecting dangling symlinks and `..` escapes out of allowed roots.
+            use std::path::Component;
+            let mut cur = PathBuf::new();
+            let mut diverged_depth = 0usize;
+            for comp in path.components() {
+                match comp {
+                    Component::Prefix(p) => cur.push(p.as_os_str()),
+                    Component::RootDir => cur.push(comp.as_os_str()),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if diverged_depth > 0 {
+                            cur.pop();
+                            diverged_depth -= 1;
+                        } else {
+                            if !cur.as_os_str().is_empty() {
+                                cur = cur.canonicalize()?;
+                            }
+                            if matches!(cur.components().next_back(), Some(Component::Normal(_))) {
+                                cur.pop();
+                            }
+                        }
+                    }
+                    Component::Normal(seg) => {
+                        if diverged_depth > 0 {
+                            cur.push(seg);
+                            diverged_depth += 1;
+                        } else {
+                            let next = cur.join(seg);
+                            match std::fs::symlink_metadata(&next) {
+                                Ok(meta) => {
+                                    if meta.file_type().is_symlink() {
+                                        match next.canonicalize() {
+                                            Ok(target) => cur = target,
+                                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                                return Err(FsError::SymlinkInPath(next));
+                                            }
+                                            Err(e) => return Err(FsError::Io(e)),
+                                        }
+                                    } else {
+                                        cur = next;
+                                    }
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                    if !cur.as_os_str().is_empty() {
+                                        cur = cur.canonicalize()?;
+                                    }
+                                    cur.push(seg);
+                                    diverged_depth = 1;
+                                }
+                                Err(e) => return Err(FsError::Io(e)),
+                            }
+                        }
+                    }
+                }
+            }
+            if diverged_depth == 0 && !cur.as_os_str().is_empty() {
+                cur = cur.canonicalize()?;
+            }
+            cur
         };
 
         // If the leaf exists as a symlink (even when the symlink target
@@ -396,6 +480,70 @@ mod tests {
         assert!(
             read_no_follow(&link).is_err(),
             "O_NOFOLLOW must refuse a symlinked leaf"
+        );
+    }
+
+    #[test]
+    fn handle_write_creates_non_existent_nested_subdirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy = FsPolicy::new(vec![temp.path().to_path_buf()]);
+        let nested = temp.path().join("new_dir").join("deep").join("file.txt");
+        handle_write(&policy, "s-1", &nested, "nested content").unwrap();
+        assert_eq!(
+            handle_read(&policy, "s-1", &nested).unwrap(),
+            "nested content"
+        );
+    }
+
+    #[test]
+    fn resolve_inside_rejects_parent_escape_from_non_existent_subdir() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy = FsPolicy::new(vec![temp.path().to_path_buf()]);
+        let escape = temp
+            .path()
+            .join("nonexistent_dir")
+            .join("..")
+            .join("..")
+            .join("outside.txt");
+        assert!(matches!(
+            policy.resolve_inside(&escape),
+            Err(FsError::OutsideRoots(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_inside_rejects_nested_write_through_outside_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let policy = FsPolicy::new(vec![temp.path().to_path_buf()]);
+        let link = temp.path().join("escape_dir");
+        std::os::unix::fs::symlink(outside_dir.path(), &link).unwrap();
+
+        let target = link.join("new_sub").join("pwn.txt");
+        assert!(matches!(
+            handle_write(&policy, "s-1", &target, "nope"),
+            Err(FsError::OutsideRoots(_))
+        ));
+        assert!(!outside_dir.path().join("new_sub").exists());
+    }
+
+    #[test]
+    fn sandbox_path_map_normalizes_dotdot_across_nested_mounts() {
+        let map = SandboxPathMap::new(vec![
+            (PathBuf::from("/workspace"), PathBuf::from("/host/ws")),
+            (PathBuf::from("/workspace/sub"), PathBuf::from("/host/sub")),
+        ]);
+        // `/workspace/sub/../other` escapes `/workspace/sub` into `/workspace/other`,
+        // so it must resolve under `/host/ws/other`, not `/host/sub/../other`.
+        assert_eq!(
+            map.translate_to_host(Path::new("/workspace/sub/../other")),
+            PathBuf::from("/host/ws/other")
+        );
+        // Escaping all mounts must not rewrite under any host prefix.
+        assert_eq!(
+            map.translate_to_host(Path::new("/workspace/sub/../../etc/passwd")),
+            PathBuf::from("/etc/passwd")
         );
     }
 }

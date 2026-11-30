@@ -125,3 +125,124 @@ pub fn checkbox_line(
     }
     Line::from(spans)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::styles::load_theme;
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::Paragraph;
+    use ratatui::Terminal;
+
+    fn text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn glyph_reflects_checked_state() {
+        let theme = load_theme("empire");
+        let style = CheckboxStyle::confirm(&theme);
+        let on = checkbox_line(&theme, "Keep", None, 0, true, false, style);
+        let off = checkbox_line(&theme, "Keep", None, 0, false, false, style);
+        assert_eq!(text(&on), "[x] Keep");
+        assert_eq!(text(&off), "[ ] Keep");
+    }
+
+    #[test]
+    fn indent_and_detail_layout() {
+        let theme = load_theme("empire");
+        let style = CheckboxStyle::delete_session(&theme);
+        let line = checkbox_line(&theme, "Worktree", Some("/tmp/wt"), 4, false, false, style);
+        assert_eq!(text(&line), "    [ ] Worktree (/tmp/wt)");
+        assert_eq!(line.spans.len(), 6);
+        assert_eq!(line.spans[5].style.fg, Some(theme.dimmed));
+        // No indent span when indent is zero.
+        let line = checkbox_line(&theme, "A", None, 0, false, false, style);
+        assert_eq!(line.spans.len(), 3);
+        assert_eq!(line.spans[0].content, "[ ]");
+    }
+
+    #[test]
+    fn unfocused_colors() {
+        let theme = load_theme("empire");
+        let style = CheckboxStyle::delete_session(&theme);
+        let checked = checkbox_line(&theme, "A", None, 0, true, false, style);
+        assert_eq!(checked.spans[0].style.fg, Some(theme.error));
+        assert_eq!(checked.spans[2].style.fg, Some(theme.error));
+        let unchecked = checkbox_line(&theme, "A", None, 0, false, false, style);
+        assert_eq!(unchecked.spans[0].style.fg, Some(theme.dimmed));
+        assert_eq!(unchecked.spans[2].style.fg, Some(theme.text));
+        assert!(!unchecked.spans[2]
+            .style
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn focused_delete_session_bolds_box_and_underlines_label() {
+        let theme = load_theme("empire");
+        let style = CheckboxStyle::delete_session(&theme);
+        let line = checkbox_line(&theme, "A", None, 0, true, true, style);
+        let glyph = line.spans[0].style;
+        let label = line.spans[2].style;
+        assert_eq!(glyph.fg, Some(theme.accent));
+        assert!(glyph.add_modifier.contains(Modifier::BOLD));
+        assert!(!glyph.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(label.fg, Some(theme.accent));
+        assert!(label.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn focused_delete_group_underlines_whole_row() {
+        let theme = load_theme("empire");
+        let style = CheckboxStyle::delete_group(&theme);
+        let line = checkbox_line(&theme, "A", None, 0, false, true, style);
+        let glyph = line.spans[0].style;
+        assert_eq!(glyph.fg, Some(theme.error));
+        assert!(!glyph.add_modifier.contains(Modifier::BOLD));
+        assert!(glyph.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(line.spans[2]
+            .style
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn focused_confirm_has_no_underline() {
+        let theme = load_theme("empire");
+        let style = CheckboxStyle::confirm(&theme);
+        let line = checkbox_line(&theme, "A", None, 0, true, true, style);
+        for span in &line.spans {
+            assert!(!span.style.add_modifier.contains(Modifier::UNDERLINED));
+        }
+        assert_eq!(line.spans[0].style.fg, Some(theme.accent));
+    }
+
+    #[test]
+    fn renders_into_buffer() {
+        let theme = load_theme("empire");
+        let line = checkbox_line(
+            &theme,
+            "Branch",
+            Some("main"),
+            2,
+            true,
+            true,
+            CheckboxStyle::delete_session(&theme),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(24, 1)).unwrap();
+        terminal
+            .draw(|f| f.render_widget(Paragraph::new(line.clone()), f.area()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..24).map(|x| buf[(x, 0)].symbol().to_string()).collect();
+        assert_eq!(row, "  [x] Branch (main)     ");
+        assert_eq!(buf[(2, 0)].fg, theme.accent);
+        // Tiny areas clip without panicking.
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| f.render_widget(Paragraph::new(line.clone()), f.area()))
+                .unwrap();
+        }
+    }
+}

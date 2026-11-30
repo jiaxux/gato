@@ -180,7 +180,7 @@ impl AutomationPolicy {
             let mut reservations = self
                 .reservations
                 .lock()
-                .expect("reservations mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let outstanding = reservations.get(plugin_id).copied().unwrap_or(0);
             if active_sessions + outstanding >= MAX_ACTIVE_PLUGIN_SESSIONS {
                 return Err(DispatchError::with_kind(
@@ -218,7 +218,10 @@ impl AutomationPolicy {
     ) -> Result<(), DispatchError> {
         let topic = format!("{operation}/{plugin_id}");
         let now = chrono::Utc::now().timestamp_millis();
-        let ledger = self.ledger.lock().expect("ledger mutex poisoned");
+        let ledger = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let used = events::count_since(
             &ledger.conn,
             &ledger.schema,
@@ -256,7 +259,10 @@ impl AutomationPolicy {
     pub(crate) fn audit(&self, plugin_id: &str, record: serde_json::Value) {
         let topic = format!("decision/{plugin_id}");
         let now = chrono::Utc::now().timestamp_millis();
-        let ledger = self.ledger.lock().expect("ledger mutex poisoned");
+        let ledger = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let seq = events::highest_seq(&ledger.conn, &ledger.schema, &topic) + 1;
         if let Err(e) = events::insert_event(
             &ledger.conn,
@@ -282,10 +288,13 @@ impl AutomationPolicy {
     }
 
     fn release_reservation(&self, plugin_id: &str) {
+        // Called from `CreateReservation::drop`, which can run during a panic
+        // unwind: a poisoned lock must not panic again (double panic aborts the
+        // daemon). The map is a plain counter, safe to recover.
         let mut reservations = self
             .reservations
             .lock()
-            .expect("reservations mutex poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(count) = reservations.get_mut(plugin_id) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -448,5 +457,32 @@ mod tests {
         );
         let denied = reopened.admit_turn("cron").expect_err("window persisted");
         assert_eq!(denied.data.as_ref().unwrap()["kind"], "rate_limited");
+    }
+
+    #[test]
+    fn reservation_drop_survives_poisoned_mutex() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = std::sync::Arc::new(
+            AutomationPolicy::open(&dir.path().join("plugin_events.db")).expect("open"),
+        );
+        let reservation = policy.admit_create("cron", 0).expect("admit");
+        // Poison the reservations mutex from a panicking thread.
+        let poisoner = std::sync::Arc::clone(&policy);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.reservations.lock().unwrap();
+            panic!("poison the reservations mutex");
+        })
+        .join();
+        assert!(policy.reservations.is_poisoned());
+        // Dropping the reservation must not panic (a panic here during unwind
+        // would abort the daemon).
+        drop(reservation);
+        let count = policy
+            .reservations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get("cron")
+            .copied();
+        assert_eq!(count, None, "slot released despite poisoning");
     }
 }

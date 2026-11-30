@@ -2198,3 +2198,372 @@ fn ssh_remote_dialog_renders_mode_host_remote_path_and_hides_local_fields() {
     assert!(!screen.contains("Worktree:"), "screen: {screen}");
     assert!(!screen.contains("Sandbox:"), "screen: {screen}");
 }
+
+// --- Wave 2 regression tests ---
+
+#[test]
+fn empty_available_profiles_does_not_panic() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut dialog = single_tool_dialog();
+    dialog.available_profiles.clear();
+    dialog.profile_descriptions.clear();
+    dialog.profile_index = 0;
+
+    assert_eq!(dialog.selected_profile(), "default");
+    assert_eq!(dialog.selected_profile_description(), None);
+    assert!(!dialog.has_profile_selection());
+
+    // Cycling / clicking / rendering / submitting with empty profiles must not panic.
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).expect("terminal");
+    let theme = crate::tui::styles::Theme::default();
+    terminal
+        .draw(|frame| dialog.render(frame, frame.area(), &theme))
+        .expect("render");
+
+    let submit = dialog.build_submit_result();
+    match submit {
+        DialogResult::Submit(data) => assert_eq!(data.profile, "default"),
+        DialogResult::Continue => panic!("expected Submit, got Continue"),
+        DialogResult::Cancel => panic!("expected Submit, got Cancel"),
+    }
+}
+
+#[test]
+fn worktree_extra_repos_ctrl_p_routes_keys_to_dir_picker() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sub = tmp.path().join("child-repo");
+    fs::create_dir(&sub).expect("mkdir child-repo");
+
+    let mut dialog = worktree_config_dialog(tmp.path().to_string_lossy().to_string());
+    // Focus Extra Repos (field 3), expand it, and start editing an entry seeded with tmp.
+    dialog.worktree_config_focused_field = 3;
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(dialog.workspace_repos_expanded);
+    dialog.workspace_repo_editing_input =
+        Some(Input::new(tmp.path().to_string_lossy().to_string()));
+    dialog.workspace_repo_adding_new = true;
+
+    // Ctrl+P opens dir_picker while worktree_config_mode stays active.
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert!(dialog.worktree_config_mode);
+    assert!(dialog.dir_picker.is_active());
+    assert!(dialog.workspace_repo_dir_picker_active);
+
+    // Typing a character must go to dir_picker (filter), NOT leak into the edit input behind it.
+    let before = dialog
+        .workspace_repo_editing_input
+        .as_ref()
+        .unwrap()
+        .value()
+        .to_string();
+    dialog.handle_key(key(KeyCode::Char('z')));
+    assert_eq!(
+        dialog
+            .workspace_repo_editing_input
+            .as_ref()
+            .unwrap()
+            .value(),
+        before,
+        "typing while dir_picker is open must not mutate workspace_repo_editing_input"
+    );
+
+    // Esc cancels only the dir_picker, leaving worktree_config_mode and the edit input intact.
+    dialog.handle_key(key(KeyCode::Esc));
+    assert!(!dialog.dir_picker.is_active());
+    assert!(!dialog.workspace_repo_dir_picker_active);
+    assert!(dialog.worktree_config_mode);
+    assert!(dialog.workspace_repo_editing_input.is_some());
+
+    // Re-open dir_picker and press Enter on the default `./` entry to select tmp.path().
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert!(dialog.dir_picker.is_active());
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(!dialog.dir_picker.is_active());
+    assert!(!dialog.workspace_repo_dir_picker_active);
+    assert!(dialog.worktree_config_mode);
+    let selected = dialog
+        .workspace_repo_editing_input
+        .as_ref()
+        .expect("input should stay open with selected dir")
+        .value()
+        .to_string();
+    assert_eq!(
+        fs::canonicalize(&selected).expect("canon selected"),
+        fs::canonicalize(tmp.path()).expect("canon tmp")
+    );
+}
+
+#[test]
+fn handle_click_swallows_clicks_under_blocking_overlays() {
+    let rect = ratatui::layout::Rect::new(0, 5, 30, 1);
+
+    // 1. show_help blocks clicks to main-form focusable_rects.
+    let mut dialog = single_tool_dialog();
+    let yolo = dialog.form_fields().yolo;
+    stage_focusable(&mut dialog, yolo, rect);
+    let yolo_before = dialog.yolo_mode;
+    dialog.show_help = true;
+    assert!(matches!(
+        dialog.handle_click(10, 5),
+        Some(DialogResult::Continue)
+    ));
+    assert_eq!(dialog.yolo_mode, yolo_before);
+
+    // 2. confirm_create_dir blocks clicks to main-form focusable_rects.
+    dialog.show_help = false;
+    dialog.confirm_create_dir = Some(false);
+    assert!(matches!(
+        dialog.handle_click(10, 5),
+        Some(DialogResult::Continue)
+    ));
+    assert_eq!(dialog.yolo_mode, yolo_before);
+
+    // 3. loading blocks clicks to main-form focusable_rects.
+    dialog.confirm_create_dir = None;
+    dialog.loading = true;
+    assert!(matches!(
+        dialog.handle_click(10, 5),
+        Some(DialogResult::Continue)
+    ));
+    assert_eq!(dialog.yolo_mode, yolo_before);
+
+    // 4. dir_picker blocks clicks to both main form and worktree_config_rects.
+    dialog.loading = false;
+    dialog.worktree_config_mode = true;
+    dialog.worktree_config_rects.push((1, rect));
+    let new_branch_before = dialog.create_new_branch;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    dialog.dir_picker.activate(&tmp.path().to_string_lossy());
+    assert!(dialog.dir_picker.is_active());
+    assert!(matches!(
+        dialog.handle_click(10, 5),
+        Some(DialogResult::Continue)
+    ));
+    assert_eq!(
+        dialog.create_new_branch, new_branch_before,
+        "click while dir_picker is open must not toggle worktree checkbox behind it"
+    );
+    assert!(
+        !dialog.handle_hover(10, 5),
+        "hover while dir_picker is open must return false"
+    );
+}
+
+#[test]
+fn projects_picker_click_select_matches_apply_picked_project() {
+    use crate::session::projects::{Project, ProjectScope};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    dialog.worktree_config_focused_field = 3;
+    let proj = Project::new("extra-one", "/tmp/extra-one", ProjectScope::Global);
+    let label = project_picker_label(&proj);
+    dialog.available_projects = vec![proj];
+    dialog.projects_picker.activate(vec![label.clone()]);
+    assert!(!dialog.workspace_repos_expanded);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).expect("terminal");
+    let theme = crate::tui::styles::Theme::default();
+    terminal
+        .draw(|frame| dialog.render(frame, frame.area(), &theme))
+        .expect("render");
+
+    let buffer = terminal.backend().buffer().clone();
+    let (col, row) = (0..buffer.area.height)
+        .find_map(|r| {
+            let line: String = (0..buffer.area.width)
+                .map(|c| buffer[(c, r)].symbol())
+                .collect();
+            line.find("extra-one").map(|idx| (idx as u16, r))
+        })
+        .expect("project row should be rendered");
+
+    dialog.handle_click(col, row);
+
+    assert_eq!(dialog.workspace_repos, vec!["/tmp/extra-one".to_string()]);
+    assert!(
+        dialog.workspace_repos_expanded,
+        "clicking a project should expand workspace_repos just like Enter does"
+    );
+    assert_eq!(dialog.workspace_repo_selected_index, 0);
+}
+
+#[test]
+fn handle_paste_overlay_isolation_and_routing() {
+    // Blocking overlays swallow paste without modifying any field.
+    let mut dialog = single_tool_dialog();
+    dialog.focused_field = dialog.form_fields().title;
+
+    dialog.loading = true;
+    dialog.handle_paste("loading-leak");
+    assert_eq!(dialog.title.value(), "");
+    dialog.loading = false;
+
+    dialog.show_help = true;
+    dialog.handle_paste("help-leak");
+    assert_eq!(dialog.title.value(), "");
+    dialog.show_help = false;
+
+    dialog.confirm_create_dir = Some(false);
+    dialog.handle_paste("confirm-leak");
+    assert_eq!(dialog.title.value(), "");
+    dialog.confirm_create_dir = None;
+
+    dialog.group_picker.activate(vec!["work".into()]);
+    dialog.handle_paste("picker-leak");
+    assert_eq!(dialog.title.value(), "");
+    dialog.handle_key(key(KeyCode::Esc));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    dialog.dir_picker.activate(&tmp.path().to_string_lossy());
+    dialog.handle_paste("dir-picker-leak");
+    assert_eq!(dialog.title.value(), "");
+    dialog.handle_key(key(KeyCode::Esc));
+
+    // Non-text main-form fields (e.g. yolo, worktree, tool) must NOT fall through to title.
+    dialog.focused_field = dialog.form_fields().yolo;
+    dialog.handle_paste("yolo-leak");
+    assert_eq!(dialog.title.value(), "");
+
+    dialog.focused_field = dialog.form_fields().worktree;
+    dialog.handle_paste("wt-leak");
+    assert_eq!(dialog.title.value(), "");
+
+    // Sandbox config: non-text env field (not editing) must not fall through to title/image.
+    let initial_image = dialog.sandbox_image.value().to_string();
+    dialog.sandbox_config_mode = true;
+    dialog.sandbox_focused_field = 1;
+    dialog.handle_paste("sandbox-leak");
+    assert_eq!(dialog.title.value(), "");
+    assert_eq!(dialog.sandbox_image.value(), initial_image);
+    dialog.sandbox_config_mode = false;
+
+    // Worktree config: field 2 (base_branch) receives paste; field 1 (checkbox) does not fall through.
+    dialog.worktree_config_mode = true;
+    dialog.worktree_config_focused_field = WT_BASE_BRANCH_FIELD;
+    dialog.handle_paste("origin/main");
+    assert_eq!(dialog.base_branch.value(), "origin/main");
+    assert_eq!(dialog.title.value(), "");
+    assert_eq!(dialog.worktree_branch.value(), "");
+
+    dialog.worktree_config_focused_field = 1; // New Branch checkbox
+    dialog.handle_paste("checkbox-leak");
+    assert_eq!(dialog.title.value(), "");
+    assert_eq!(dialog.worktree_branch.value(), "");
+    assert_eq!(dialog.base_branch.value(), "origin/main");
+
+    // Pickers open over worktree config swallow paste.
+    dialog.worktree_config_focused_field = 0;
+    dialog.branch_picker.activate(vec!["main".into()]);
+    dialog.handle_paste("branch-picker-leak");
+    assert_eq!(dialog.worktree_branch.value(), "");
+    dialog.handle_key(key(KeyCode::Esc));
+
+    // Pasting into workspace_repo_editing_input recomputes workspace_repo_ghost.
+    fs::create_dir(tmp.path().join("workspace-alpha")).expect("mkdir workspace-alpha");
+    dialog.worktree_config_focused_field = 3;
+    dialog.workspace_repos_expanded = true;
+    dialog.workspace_repo_editing_input = Some(Input::default());
+    dialog.workspace_repo_adding_new = true;
+    dialog.handle_paste(&format!("{}/work", tmp.path().display()));
+    assert_eq!(
+        dialog
+            .workspace_repo_ghost
+            .as_ref()
+            .map(|g| g.ghost_text.as_str()),
+        Some("space-alpha/"),
+        "pasting a repo path prefix should refresh workspace_repo_ghost"
+    );
+}
+
+#[test]
+fn workspace_repos_dedup_expands_tilde_before_comparing() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let expanded = home
+        .join("gato-dedup-test-repo")
+        .to_string_lossy()
+        .to_string();
+
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    dialog.worktree_config_focused_field = 3;
+    dialog.workspace_repos = vec![expanded.clone()];
+    dialog.workspace_repos_expanded = true;
+    dialog.workspace_repo_editing_input = Some(Input::new("~/gato-dedup-test-repo".into()));
+    dialog.workspace_repo_adding_new = true;
+
+    dialog.handle_key(key(KeyCode::Enter));
+
+    assert_eq!(
+        dialog.workspace_repos,
+        vec![expanded],
+        "`~/...` must deduplicate against the already-expanded path"
+    );
+}
+
+#[test]
+fn env_and_extra_repos_lists_scroll_viewport_to_keep_selection_and_new_input_visible() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let theme = crate::tui::styles::Theme::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).expect("terminal");
+
+    // 1. Environment list with 12 entries (> max expanded height of 8).
+    let mut dialog = single_tool_dialog();
+    dialog.sandbox_config_mode = true;
+    dialog.sandbox_focused_field = 1;
+    dialog.env_list_expanded = true;
+    dialog.extra_env = (0..12).map(|i| format!("ENV_KEY_{i:02}=val")).collect();
+    dialog.env_selected_index = 11;
+
+    terminal
+        .draw(|frame| dialog.render(frame, frame.area(), &theme))
+        .expect("render env list");
+    let screen = screen_text(terminal.backend().buffer());
+    assert!(
+        screen.contains("> ENV_KEY_11=val"),
+        "selected env item past viewport cap must scroll into view:\n{screen}"
+    );
+
+    // Adding a new env item while 12 exist must keep the `+ input` row visible.
+    dialog.env_adding_new = true;
+    dialog.env_editing_input = Some(Input::new("NEW_ITEM_99".into()));
+    terminal
+        .draw(|frame| dialog.render(frame, frame.area(), &theme))
+        .expect("render env add");
+    let screen = screen_text(terminal.backend().buffer());
+    assert!(
+        screen.contains("+ NEW_ITEM_99"),
+        "new env input row must scroll into view:\n{screen}"
+    );
+
+    // 2. Extra Repos list with 12 entries (> max expanded height of 8).
+    let mut wt = worktree_config_dialog(TEST_PATH.to_string());
+    wt.worktree_config_focused_field = 3;
+    wt.workspace_repos_expanded = true;
+    wt.workspace_repos = (0..12).map(|i| format!("/tmp/extra-repo-{i:02}")).collect();
+    wt.workspace_repo_selected_index = 11;
+
+    terminal
+        .draw(|frame| wt.render(frame, frame.area(), &theme))
+        .expect("render extra repos list");
+    let screen = screen_text(terminal.backend().buffer());
+    assert!(
+        screen.contains("> /tmp/extra-repo-11"),
+        "selected extra repo past viewport cap must scroll into view:\n{screen}"
+    );
+
+    // Adding a new repo while 12 exist must keep the `+ input` row visible.
+    wt.workspace_repo_adding_new = true;
+    wt.workspace_repo_editing_input = Some(Input::new("/tmp/brand-new-repo".into()));
+    terminal
+        .draw(|frame| wt.render(frame, frame.area(), &theme))
+        .expect("render extra repos add");
+    let screen = screen_text(terminal.backend().buffer());
+    assert!(
+        screen.contains("+ /tmp/brand-new-repo"),
+        "new extra repo input row must scroll into view:\n{screen}"
+    );
+}

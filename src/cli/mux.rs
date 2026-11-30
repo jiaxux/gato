@@ -46,8 +46,6 @@ fn run_status(args: MuxJsonArgs) -> Result<()> {
     let backend_env_override = std::env::var(crate::mux::GATO_MUX_ENV).ok();
     let sock = crate::mux::socket_path();
     let configured_vt = crate::mux::active_vt_engine();
-    let local_vt_engine = active_vt_backend_name(configured_vt);
-    let local_ghostty_lib = probe_ghostty_vt_library();
     let detach_key = crate::mux::detach_key_display();
 
     let probe = probe_daemon(&sock).ok();
@@ -57,11 +55,11 @@ fn run_status(args: MuxJsonArgs) -> Result<()> {
     let effective_vt = probe
         .as_ref()
         .map(|p| p.vt_backend.clone())
-        .unwrap_or_else(|| local_vt_engine.to_string());
+        .unwrap_or_else(|| active_vt_backend_name(configured_vt).to_string());
     let effective_ghostty_lib = probe
         .as_ref()
         .and_then(|p| p.ghostty_lib.clone())
-        .or(local_ghostty_lib);
+        .or_else(probe_ghostty_vt_library);
 
     if args.json {
         let payload = serde_json::json!({
@@ -77,7 +75,7 @@ fn run_status(args: MuxJsonArgs) -> Result<()> {
             "ghostty_vt_library": effective_ghostty_lib,
             "detach_key": detach_key,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        super::output::print_json(&payload)?;
         return Ok(());
     }
 
@@ -113,9 +111,13 @@ fn run_status(args: MuxJsonArgs) -> Result<()> {
 
 fn run_start(args: MuxJsonArgs) -> Result<()> {
     let sock = crate::mux::socket_path();
-    let already_running = probe_daemon(&sock).is_ok();
-    ensure_daemon_running(&sock)?;
-    let info = probe_daemon(&sock)?;
+    let (already_running, info) = match probe_daemon(&sock) {
+        Ok(info) => (true, info),
+        Err(_) => {
+            ensure_daemon_running(&sock)?;
+            (false, probe_daemon(&sock)?)
+        }
+    };
 
     if args.json {
         let payload = serde_json::json!({
@@ -127,7 +129,7 @@ fn run_start(args: MuxJsonArgs) -> Result<()> {
             "ghostty_vt_library": info.ghostty_lib,
             "pane_count": info.pane_count,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        super::output::print_json(&payload)?;
     } else if already_running {
         println!(
             "Mux daemon already running (pid {}, vt: {}, socket: {})",
@@ -161,7 +163,7 @@ fn run_stop(args: MuxJsonArgs) -> Result<()> {
             "stopped": stopped,
             "socket": sock.to_string_lossy(),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        super::output::print_json(&payload)?;
     } else if stopped {
         println!("Stopped mux daemon ({})", sock.display());
     } else {
@@ -178,7 +180,7 @@ fn run_ls(args: MuxJsonArgs) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&panes)?);
+        super::output::print_json(&panes)?;
         return Ok(());
     }
 

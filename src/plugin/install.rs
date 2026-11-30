@@ -59,6 +59,16 @@ impl OperationLog {
         }
     }
 
+    /// Clone the log handle for moving into a `spawn_blocking` build task.
+    fn try_clone(&self) -> Result<Self> {
+        match self {
+            OperationLog::Inherit => Ok(OperationLog::Inherit),
+            OperationLog::File(file) => Ok(OperationLog::File(
+                file.try_clone().context("cloning plugin job log handle")?,
+            )),
+        }
+    }
+
     /// stdout and stderr for a child build step: inherited for the CLI, or two
     /// clones of the job log handle so the child's output lands in the tail.
     fn child_stdio(&self) -> Result<(Stdio, Stdio)> {
@@ -457,7 +467,9 @@ pub async fn install(input: &str, assume_yes: bool) -> Result<InstallReport> {
     if !granted {
         bail!("install cancelled; no capabilities were granted");
     }
-    apply_prepared_install(&prepared, &OperationLog::Inherit)
+    tokio::task::spawn_blocking(move || apply_prepared_install(&prepared, &OperationLog::Inherit))
+        .await
+        .context("plugin install task panicked")?
 }
 
 /// Classify an install candidate for an in-app approval without installing it:
@@ -514,7 +526,10 @@ pub async fn apply_install(
             "the plugin at {input} changed since it was shown; review it again before installing"
         );
     }
-    apply_prepared_install(&prepared, log)
+    let log = log.try_clone()?;
+    tokio::task::spawn_blocking(move || apply_prepared_install(&prepared, &log))
+        .await
+        .context("plugin install task panicked")?
 }
 
 /// Re-fetch an installed external plugin from its recorded source, prompting on
@@ -765,23 +780,24 @@ fn apply_prepared(
         "updating {id} to {}",
         prepared.fetched.manifest.version
     ));
-    replace_and_build(id, &prepared.fetched, &final_dir, log)?;
+    let mut backup = replace_and_build(id, &prepared.fetched, &final_dir, log)?;
 
     let granted = grant.is_some();
-    persist_update(id, &prepared.source_str, grant)?;
-    write_lock(
-        id,
-        &prepared.fetched,
-        &prepared.manifest_hash,
-        prepared.featured_verified,
-    )?;
-    super::reload_registry();
-
-    if prepared.caps_changed && !granted {
-        eprintln!(
-            "{id} updated but its capability set changed; it stays inactive until you re-approve with `aoe plugin update {id}`."
-        );
+    let persisted = (|| -> Result<()> {
+        persist_update(id, &prepared.source_str, grant)?;
+        write_lock(
+            id,
+            &prepared.fetched,
+            &prepared.manifest_hash,
+            prepared.featured_verified,
+        )
+    })();
+    if let Err(e) = persisted {
+        backup.rollback();
+        return Err(e);
     }
+    backup.commit();
+    super::reload_registry();
 
     Ok(InstallReport {
         id: id.to_string(),
@@ -842,11 +858,12 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
         })
     };
 
-    Ok(UpdateOutcome::Applied(apply_prepared(
-        &prepared,
-        grant,
-        &OperationLog::Inherit,
-    )?))
+    let report = tokio::task::spawn_blocking(move || {
+        apply_prepared(&prepared, grant, &OperationLog::Inherit)
+    })
+    .await
+    .context("plugin update task panicked")??;
+    Ok(UpdateOutcome::Applied(report))
 }
 
 /// Build the structured consent disclosure from a prepared update. The
@@ -961,7 +978,10 @@ pub async fn apply_update(
         capabilities: prepared.capabilities.clone(),
         granted_at: chrono::Utc::now(),
     });
-    apply_prepared(&prepared, grant, log)
+    let log = log.try_clone()?;
+    tokio::task::spawn_blocking(move || apply_prepared(&prepared, grant, &log))
+        .await
+        .context("plugin update task panicked")?
 }
 
 /// The disclosure for re-approving an installed plugin whose grant no longer
@@ -1521,6 +1541,9 @@ fn build_in_place(
     Ok(())
 }
 
+/// Maximum wall-clock time allowed for a single plugin build step.
+const BUILD_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Execute build steps sequentially in `dir`. Each step's argv is resolved with
 /// the same policy as the launch command, immediately before it runs, so a step
 /// like `.venv/bin/pip` resolves once the prior step created it. Build stdin is
@@ -1543,15 +1566,25 @@ fn run_build(plugin_id: &str, dir: &Path, steps: &[BuildStep], log: &OperationLo
         .with_context(|| format!("resolving build step {} ({pretty})", i + 1))?;
         log.line(&format!("  building {plugin_id}: {pretty}"));
         let (stdout, stderr) = log.child_stdio()?;
-        let status = std::process::Command::new(&program)
-            .args(&args)
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args)
             .current_dir(dir)
             .env("AOE_PLUGIN_ID", plugin_id)
             .stdin(Stdio::null())
             .stdout(stdout)
-            .stderr(stderr)
-            .status()
+            .stderr(stderr);
+        let mut child = cmd
+            .spawn()
             .with_context(|| format!("spawning build step {} ({pretty})", i + 1))?;
+        let Some(status) = crate::process::wait_with_timeout(&mut child, BUILD_STEP_TIMEOUT)
+            .with_context(|| format!("waiting for build step {} ({pretty})", i + 1))?
+        else {
+            bail!(
+                "build step {} ({pretty}) timed out after {}s",
+                i + 1,
+                BUILD_STEP_TIMEOUT.as_secs()
+            );
+        };
         if !status.success() {
             bail!("build step {} ({pretty}) failed with {status}", i + 1);
         }
@@ -1559,39 +1592,82 @@ fn run_build(plugin_id: &str, dir: &Path, steps: &[BuildStep], log: &OperationLo
     Ok(())
 }
 
+/// Holds the backup directory of a prior plugin install until `persist_update`
+/// and `write_lock` succeed, so a config/lockfile write failure restores the
+/// previous working tree rather than leaving a desynced install.
+struct UpdateBackup {
+    final_dir: std::path::PathBuf,
+    backup_dir: std::path::PathBuf,
+    had_prior: bool,
+    settled: bool,
+}
+
+impl UpdateBackup {
+    fn commit(mut self) {
+        self.settled = true;
+        if self.had_prior {
+            let _ = std::fs::remove_dir_all(&self.backup_dir);
+        }
+    }
+
+    fn rollback(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let _ = std::fs::remove_dir_all(&self.final_dir);
+        if self.had_prior {
+            let _ = std::fs::rename(&self.backup_dir, &self.final_dir);
+        }
+    }
+}
+
+impl Drop for UpdateBackup {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.rollback();
+        }
+    }
+}
+
 /// Replace an installed plugin's directory with a freshly fetched tree and run
-/// its build, keeping the prior version intact if the build fails.
+/// its build, keeping the prior version in a hidden `.{plugin_id}.bak` backup
+/// until the caller commits after persisting config and lockfile.
 ///
-/// A leftover `<id>.bak` means a previous update was interrupted between
-/// exposing the new tree and finishing the build, leaving a possibly half-built
-/// `<id>`; the backup is the last known-good version, so recover it first.
-/// Then move the current install aside, place the new tree, and build: on
-/// success drop the backup, on failure restore it so the user is never left
-/// worse off than before the update.
+/// Using a leading dot keeps `registry::load_external` (which skips dot-prefixed
+/// entries) from ever scanning an interrupted backup as a live colliding plugin.
 fn replace_and_build(
     plugin_id: &str,
     fetched: &FetchedPlugin,
     final_dir: &Path,
     log: &OperationLog,
-) -> Result<()> {
-    // `with_file_name`, not `with_extension`: a plugin id like `acme.worker`
-    // has a dot, and `with_extension("bak")` would replace `.worker`, yielding
-    // `acme.bak` and colliding with every other `acme.*` plugin's backup.
-    let backup_dir = final_dir.with_file_name(format!("{plugin_id}.bak"));
+) -> Result<UpdateBackup> {
+    let backup_dir = final_dir.with_file_name(format!(".{plugin_id}.bak"));
+    let legacy_backup_dir = final_dir.with_file_name(format!("{plugin_id}.bak"));
 
-    if backup_dir.exists() {
-        if final_dir.exists() {
-            let _ = std::fs::remove_dir_all(final_dir);
+    for stale_backup in [&backup_dir, &legacy_backup_dir] {
+        if stale_backup.exists() {
+            if final_dir.exists() {
+                let _ = std::fs::remove_dir_all(final_dir);
+            }
+            std::fs::rename(stale_backup, final_dir)
+                .with_context(|| format!("recovering interrupted update backup for {plugin_id}"))?;
         }
-        std::fs::rename(&backup_dir, final_dir)
-            .with_context(|| format!("recovering interrupted update backup for {plugin_id}"))?;
     }
 
     let had_prior = final_dir.exists();
     if had_prior {
+        migrate_legacy_runtime_files(plugin_id, final_dir, &fetched.tree);
         std::fs::rename(final_dir, &backup_dir)
             .with_context(|| format!("backing up current {plugin_id} before update"))?;
     }
+
+    let mut backup = UpdateBackup {
+        final_dir: final_dir.to_path_buf(),
+        backup_dir,
+        had_prior,
+        settled: false,
+    };
 
     let place_and_build = (|| -> Result<()> {
         std::fs::rename(&fetched.tree, final_dir).with_context(|| {
@@ -1604,32 +1680,64 @@ fn replace_and_build(
     })();
 
     match place_and_build {
-        Ok(()) => {
-            if had_prior {
-                let _ = std::fs::remove_dir_all(&backup_dir);
-            }
-            Ok(())
-        }
+        Ok(()) => Ok(backup),
         Err(e) => {
-            let _ = std::fs::remove_dir_all(final_dir);
-            if had_prior {
-                let _ = std::fs::rename(&backup_dir, final_dir);
-            }
+            backup.rollback();
             Err(e)
         }
     }
 }
 
+/// Before an update replaces the install dir, move runtime files an older aoe
+/// wrote into `<id>/files` out to `<app_dir>/plugin-data/<id>/files`, so the
+/// tree swap does not destroy them. Only done when the incoming source tree has
+/// no `files/` of its own (otherwise that directory is plugin source, not
+/// runtime data) and the new location is still empty. Best-effort.
+fn migrate_legacy_runtime_files(plugin_id: &str, final_dir: &Path, new_tree: &Path) {
+    let legacy = final_dir.join("files");
+    let is_real_dir = std::fs::symlink_metadata(&legacy)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    if !is_real_dir || new_tree.join("files").exists() {
+        return;
+    }
+    let Some(plugins_root) = final_dir.parent() else {
+        return;
+    };
+    let Some(app_dir) = plugins_root.parent() else {
+        return;
+    };
+    let target = super::plugin_files_dir(app_dir, plugin_id);
+    if target.exists() {
+        return;
+    }
+    if let Some(parent) = target.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if let Err(e) = std::fs::rename(&legacy, &target) {
+        tracing::warn!(
+            target: "plugin.install",
+            plugin = %plugin_id,
+            error = %e,
+            "could not migrate legacy plugin runtime files out of the install dir"
+        );
+    }
+}
+
 /// The source string to persist for a later `update`. A GitHub source keeps the
-/// original `gh:owner/repo[@ref]` so the ref survives; a local source is
-/// canonicalized to an absolute path so `update` does not resolve relative to
-/// whatever directory happened to be current at install time.
+/// trimmed `gh:owner/repo[@ref]` so the ref survives without leading whitespace
+/// misclassifying it as `Local`; a local source is canonicalized to an absolute
+/// path so `update` does not resolve relative to whatever directory happened to
+/// be current at install time.
 fn persisted_source(source: &PluginSource, input: &str) -> String {
+    let trimmed = input.trim();
     match source {
-        PluginSource::Github { .. } => input.to_string(),
+        PluginSource::Github { .. } => trimmed.to_string(),
         PluginSource::Local(path) => std::fs::canonicalize(path)
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| input.to_string()),
+            .unwrap_or_else(|_| trimmed.to_string()),
     }
 }
 
@@ -1899,6 +2007,42 @@ mod tests {
         assert!(
             entry.dismissed_update.is_none(),
             "an entry with no source is not installed, so dismissal must not be recorded"
+        );
+    }
+
+    #[test]
+    fn persisted_source_trims_leading_and_trailing_whitespace() {
+        let src = PluginSource::parse("  gh:acme/widget@v1  ").unwrap();
+        let persisted = persisted_source(&src, "  gh:acme/widget@v1  ");
+        assert_eq!(persisted, "gh:acme/widget@v1");
+        assert_eq!(
+            install_validation(false, &persisted),
+            ValidationState::Community
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn interrupted_dot_bak_dir_is_ignored_by_registry_load() {
+        let (_tmp, _home, _xdg) = isolated_app_env();
+        let plugins_dir = super::super::plugins_dir().unwrap();
+        let bak_dir = plugins_dir.join(".acme.widget.bak");
+        std::fs::create_dir_all(&bak_dir).unwrap();
+        std::fs::write(
+            bak_dir.join("aoe-plugin.toml"),
+            "api_version = 1\nid = \"acme.widget\"\nname = \"Widget\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+
+        let registry = super::super::registry::PluginRegistry::load(&Config::default());
+        assert!(
+            registry.get("acme.widget").is_none(),
+            "dot-prefixed .bak backup dir must be ignored by registry::load_external"
+        );
+        assert!(
+            registry.load_errors().is_empty(),
+            "dot-prefixed .bak dir must not emit load errors: {:?}",
+            registry.load_errors()
         );
     }
 }

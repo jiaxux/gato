@@ -66,8 +66,10 @@ pub fn play_for_transition(old: Status, new: Status, config: &SoundConfig) {
         Status::Creating => return,
     };
 
-    if let Some(name) = resolve_sound_name(override_name) {
-        play_sound(&name, config.volume);
+    if let Some(name) = override_name.filter(|n| !n.is_empty()) {
+        play_sound(name, config.volume);
+    } else {
+        playback::play_random_sound(config.volume);
     }
 }
 

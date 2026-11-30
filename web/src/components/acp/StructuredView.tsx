@@ -36,10 +36,20 @@ import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { anchorIsStale, autoLoadDecision, isPinnedToBottom, scrollRestoreDelta } from "../../lib/historyScroll";
 import { loadScrollState, saveScrollState } from "../../lib/acpScrollState";
 import { findLastClearedIndex } from "../../lib/acpHistoryWindow";
-import { registerAcpCacheCleanup } from "../../hooks/useAcpSession";
+import { clearParseCache, parseJsonObjectCached } from "../../lib/acpArgs";
+import { registerAcpCacheCleanup } from "../../lib/acpStateCache";
 import { repinOnResize } from "../../lib/repinOnResize";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
-import { AcpRuntime, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME, type AcpContext } from "./AcpRuntime";
+import {
+  AcpRuntime,
+  SUBAGENT_TASK_NAME,
+  TODO_GROUP_NAME,
+  TOOL_GROUP_NAME,
+  type AcpContext,
+  type ToolPartArtifact,
+  type ToolPartExtras,
+} from "./AcpRuntime";
+import { formatElapsedSeconds } from "./formatDuration";
 import { Composer } from "./Composer";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { CompactionReminderBanner } from "./CompactionReminderBanner";
@@ -49,7 +59,7 @@ import { Markdown } from "./Markdown";
 import { isQueuedPromptLong, queuedStripLayout } from "./queuedPromptsLayout";
 import { StartupErrorScreen } from "./StartupErrorScreen";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
-import { BackgroundAgentsContext } from "./backgroundAgentsContext";
+import { BackgroundAgentsContext, BackgroundAgentsStore } from "./backgroundAgentsContext";
 import { AsyncSubagentCard, SubagentCard, ToolCard, ToolGroupCard, TodoGroupCard } from "./ToolCards";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
@@ -83,10 +93,13 @@ import type {
   ActivityRow,
   ApprovalDecision,
   AcpState,
+  Elicitation,
+  ElicitationResolution,
   Plan,
   QueuedPrompt,
   RejectedPrompt,
   ToolCall,
+  ToolOutputBlock,
 } from "../../lib/acpTypes";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
 
@@ -161,6 +174,9 @@ const STARTER_PROMPTS = [
 ];
 
 const MemoCompactionReminderBanner = memo(CompactionReminderBanner);
+const MemoContextPrimerBanner = memo(ContextPrimerBanner);
+const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_BACKGROUND_AGENTS: AcpState["backgroundAgents"] = [];
 
 const MESSAGE_CONTENT_VISIBILITY_STYLE: React.CSSProperties = {
   contentVisibility: "auto",
@@ -193,12 +209,49 @@ export function StructuredView(props: Props) {
   // Tool-card density is a client-side view preference (localStorage),
   // not reducer state and not a daemon config field. See #1767.
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
-  const fileRefContextValue = useMemo(() => ({ onOpenFileRef, fileRefSession }), [onOpenFileRef, fileRefSession]);
+  // Narrow + value-memoize `fileRefSession` and `clearAliases`: App.tsx passes
+  // the latest `/api/sessions` poll object (~every 3s), which allocates a new
+  // reference every tick even when none of the 5 file-ref fields or aliases
+  // changed. Stabilizing by value stops those polls from cascading a full
+  // transcript + Composer re-render.
+  const frPresent = fileRefSession != null;
+  const frIsNull = fileRefSession === null;
+  const frId = fileRefSession?.id ?? "";
+  const frProjectPath = fileRefSession?.project_path ?? "";
+  const frMainRepoPath = fileRefSession?.main_repo_path ?? null;
+  const frArtifactDir = fileRefSession?.artifact_dir;
+  const frReposKey =
+    fileRefSession && fileRefSession.workspace_repos.length > 0
+      ? JSON.stringify(fileRefSession.workspace_repos.map((r) => [r.name, r.source_path]))
+      : "";
+  const stableFileRefSession = useMemo<FileRefSession | null | undefined>(() => {
+    if (!frPresent) return frIsNull ? null : undefined;
+    const workspace_repos: FileRefSession["workspace_repos"] = frReposKey
+      ? (JSON.parse(frReposKey) as [string, string][]).map(([name, source_path]) => ({ name, source_path }))
+      : [];
+    return {
+      id: frId,
+      project_path: frProjectPath,
+      main_repo_path: frMainRepoPath,
+      workspace_repos,
+      artifact_dir: frArtifactDir,
+    };
+  }, [frPresent, frIsNull, frId, frProjectPath, frMainRepoPath, frArtifactDir, frReposKey]);
+  const fileRefContextValue = useMemo(
+    () => ({ onOpenFileRef, fileRefSession: stableFileRefSession }),
+    [onOpenFileRef, stableFileRefSession],
+  );
+  const clearAliasesKey = clearAliases && clearAliases.length > 0 ? clearAliases.join("\0") : clearAliases ? "" : null;
+  const stableClearAliases = useMemo<string[] | undefined>(() => {
+    if (clearAliasesKey === null) return undefined;
+    if (clearAliasesKey === "") return EMPTY_STRING_ARRAY;
+    return clearAliasesKey.split("\0");
+  }, [clearAliasesKey]);
   const handleToggleClearedTurns = useCallback(() => setShowClearedTurns((v) => !v), []);
   return (
     <AcpFileRefContext.Provider value={fileRefContextValue}>
       <AcpSessionContext.Provider value={sessionId}>
-        <AgentProfileProvider toolKey={tool} clearAliases={clearAliases}>
+        <AgentProfileProvider toolKey={tool} clearAliases={stableClearAliases}>
           <ToolDisplayModeProvider density={toolDensity}>
             <AcpRuntime
               sessionId={sessionId}
@@ -243,7 +296,11 @@ function BackgroundAgentsBridge({
   openPane?: () => void;
   children: React.ReactNode;
 }) {
-  const value = useMemo(() => ({ agents, openPane }), [agents, openPane]);
+  const [store] = useState(() => new BackgroundAgentsStore(agents));
+  useLayoutEffect(() => {
+    store.update(agents);
+  }, [store, agents]);
+  const value = useMemo(() => ({ agents: EMPTY_BACKGROUND_AGENTS, store, openPane }), [store, openPane]);
   return <BackgroundAgentsContext.Provider value={value}>{children}</BackgroundAgentsContext.Provider>;
 }
 
@@ -402,11 +459,14 @@ function AcpChrome({
   // component so the wiring (banner trigger -> modal open -> prefill
   // dispatch) is testable in isolation without mounting the full
   // StructuredView (which depends on many hooks). See #1282.
-  const recoveryHandoffPrefill = (text: string) =>
-    setPrimerPrefill({
-      id: `rate-limit-recovery-${Date.now()}`,
-      text,
-    });
+  const recoveryHandoffPrefill = useCallback(
+    (text: string) =>
+      setPrimerPrefill({
+        id: `rate-limit-recovery-${Date.now()}`,
+        text,
+      }),
+    [],
+  );
   // A rate-limited session with no reported reset has no timestamp to scope
   // resume status by, so it keys on a literal; the hook clears its snapshot
   // when the key goes back to null between incidents (#3152).
@@ -415,6 +475,18 @@ function AcpChrome({
     error: rateLimitResumeError,
     respawn: resumeRateLimitedSession,
   } = useRespawnSession(sessionId, state.rateLimit ? (state.rateLimit.resets_at ?? "unknown") : null);
+  const handleResumeRateLimit = useCallback(() => {
+    void resumeRateLimitedSession();
+  }, [resumeRateLimitedSession]);
+  const primerResetSeq = state.contextPrimerAvailable?.resetSeq ?? 0;
+  const handleInsertPrimer = useCallback(
+    (text: string) =>
+      setPrimerPrefill({
+        id: `primer-${primerResetSeq}-${Date.now()}`,
+        text,
+      }),
+    [primerResetSeq],
+  );
 
   // Re-pin the chat viewport to the bottom when the composer (or any
   // sibling below it: queued strip, primer banner) grows. assistant-ui's
@@ -518,6 +590,7 @@ function AcpChrome({
   const isWideViewport = useIsWideViewport();
   const composerCollapsible = !isWideViewport;
   const [composerCollapsed, setComposerCollapsed] = useState(false);
+  const handleToggleComposerCollapsed = useCallback(() => setComposerCollapsed((v) => !v), []);
   // No tap-to-focus on the transcript: on touch it popped the soft keyboard
   // whenever you tapped anywhere in the output (including a multi-choice
   // option's text). The keyboard should only open when you tap the composer
@@ -639,6 +712,9 @@ function AcpChrome({
     // with the intent the reader had when the app was last hidden. Default (no
     // record, or they were at the bottom) pins to the bottom; a scrolled-up
     // reader gets their approximate position back. Runs once per mount.
+    let mountRaf1 = 0;
+    let mountRaf2 = 0;
+    let mountTimer = 0;
     if (!didRestoreScrollRef.current) {
       didRestoreScrollRef.current = true;
       const saved = loadScrollState(sessionId);
@@ -648,15 +724,30 @@ function AcpChrome({
       setAtBottom(stick);
       const applyStart = () => {
         if (stick) {
-          vp.scrollTop = vp.scrollHeight;
+          if (wasAtBottomRef.current && !userTouchingRef.current) {
+            vp.scrollTop = vp.scrollHeight;
+          }
         } else if (saved) {
-          vp.scrollTop = Math.max(0, Math.min(saved.top, vp.scrollHeight - vp.clientHeight));
+          if (!userTouchingRef.current && !gestureActive) {
+            vp.scrollTop = Math.max(0, Math.min(saved.top, vp.scrollHeight - vp.clientHeight));
+          }
         }
       };
       // After the cached transcript lays out; a second pass for the stick case
       // catches content (markdown, tool cards, images) that renders a beat later.
-      requestAnimationFrame(() => requestAnimationFrame(applyStart));
-      if (stick) window.setTimeout(applyStart, 150);
+      mountRaf1 = requestAnimationFrame(() => {
+        mountRaf1 = 0;
+        mountRaf2 = requestAnimationFrame(() => {
+          mountRaf2 = 0;
+          applyStart();
+        });
+      });
+      if (stick) {
+        mountTimer = window.setTimeout(() => {
+          mountTimer = 0;
+          applyStart();
+        }, 150);
+      }
     }
 
     // Persist the scroll intent when the app is hidden or torn down, so the next
@@ -712,6 +803,9 @@ function AcpChrome({
     });
     if (content) contentRo.observe(content);
     return () => {
+      if (mountRaf1) cancelAnimationFrame(mountRaf1);
+      if (mountRaf2) cancelAnimationFrame(mountRaf2);
+      if (mountTimer) window.clearTimeout(mountTimer);
       if (repinRaf) cancelAnimationFrame(repinRaf);
       ro.disconnect();
       vpRo.disconnect();
@@ -760,7 +854,13 @@ function AcpChrome({
     // what fixed the intermittent "sometimes snaps, sometimes doesn't": the old
     // timestamp-only guard missed the sit-idle-then-toggle case entirely.
     const recentlyAtBottom = performance.now() - lastAtBottomAtRef.current < 1200;
-    if (!wasAtBottomRef.current && !recentlyAtBottom) return;
+    if (!wasAtBottomRef.current) {
+      if (!recentlyAtBottom || userTouchingRef.current) return;
+      // Restore pinned intent after an interim resize-scroll briefly flipped it
+      // false just before this transition effect ran, so `pin()` below doesn't
+      // abort on frame 1.
+      wasAtBottomRef.current = true;
+    }
     let raf = 0;
     const start = performance.now();
     const pin = () => {
@@ -807,7 +907,7 @@ function AcpChrome({
               maxRetries={maxRetries}
               manualReconnect={manualReconnect}
               onSwitchAgent={onSwitchAgent}
-              onResumeRateLimit={() => void resumeRateLimitedSession()}
+              onResumeRateLimit={handleResumeRateLimit}
               rateLimitResumeState={rateLimitResumeState}
               rateLimitResumeError={rateLimitResumeError}
             />
@@ -936,11 +1036,7 @@ function AcpChrome({
               ))}
 
               {state.pendingElicitations.map((elicitation) => (
-                <AskUserQuestionCard
-                  key={elicitation.nonce}
-                  elicitation={elicitation}
-                  onResolve={(resolution) => resolveElicitation(elicitation.nonce, resolution)}
-                />
+                <PendingElicitation key={elicitation.nonce} elicitation={elicitation} onResolve={resolveElicitation} />
               ))}
             </div>
           </ThreadPrimitive.Viewport>
@@ -1008,15 +1104,10 @@ function AcpChrome({
                 onDismiss={dismissConfigOptionSwitchFailed}
               />
 
-              <ContextPrimerBanner
+              <MemoContextPrimerBanner
                 sessionId={sessionId}
                 available={state.contextPrimerAvailable}
-                onInsertPrimer={(text) =>
-                  setPrimerPrefill({
-                    id: `primer-${state.contextPrimerAvailable?.resetSeq ?? 0}-${Date.now()}`,
-                    text,
-                  })
-                }
+                onInsertPrimer={handleInsertPrimer}
                 onDismiss={dismissPrimer}
               />
 
@@ -1030,7 +1121,7 @@ function AcpChrome({
                 <ChromeCollapseHandle
                   edge="bottom"
                   collapsed={composerCollapsed}
-                  onToggle={() => setComposerCollapsed((v) => !v)}
+                  onToggle={handleToggleComposerCollapsed}
                   collapseLabel="Collapse message composer"
                   expandLabel="Expand message composer"
                   controlsId="conversation-composer"
@@ -1149,6 +1240,12 @@ interface ToolCallProps {
   argsText?: string;
   result?: unknown;
   isError?: boolean;
+  artifact?: unknown;
+}
+
+function asToolPartArtifact(value: unknown): ToolPartArtifact | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as ToolPartArtifact;
 }
 
 // Stable per-tool-call timestamp, LRU-capped and cleared alongside the ACP
@@ -1161,6 +1258,7 @@ const TOOL_CALL_TIMES_MAX = 500;
 const TOOL_CALL_TIMES = new Map<string, string>();
 registerAcpCacheCleanup(() => {
   TOOL_CALL_TIMES.clear();
+  clearParseCache();
 });
 
 function toolCallTimestamp(id: string): string {
@@ -1185,6 +1283,7 @@ const AssistantToolCall = memo(function AssistantToolCall(props: ToolCallProps) 
   // into one collapsible block (#1057). The children payload carries
   // the original per-tool parts verbatim so the group card can render
   // each one with its normal per-kind card on expand.
+  const artifact = asToolPartArtifact(props.artifact);
   const { tool, result } = useMemo(() => {
     if (
       props.toolName === TOOL_GROUP_NAME ||
@@ -1193,22 +1292,27 @@ const AssistantToolCall = memo(function AssistantToolCall(props: ToolCallProps) 
     ) {
       return { tool: null, result: undefined };
     }
-    const fallbackAt = toolCallTimestamp(props.toolCallId);
-    const startedAt = pickStartedAt(props.args, props.argsText) ?? fallbackAt;
-    const endedAt = pickEndedAt(props.result) ?? fallbackAt;
+    const parsedArgs = props.args ?? (props.argsText ? (parseJsonObjectCached(props.argsText) ?? undefined) : undefined);
+    const rawStartedAt = pickStartedAt(parsedArgs, props.argsText);
+    const rawEndedAt = pickEndedAt(props.result);
+    const startedAt = rawStartedAt ?? toolCallTimestamp(props.toolCallId);
+    const endedAt = rawEndedAt ?? (rawStartedAt ? toolCallTimestamp(props.toolCallId) : startedAt);
+    const diffs = artifact?.diffs;
     const builtTool: ToolCall = {
       id: props.toolCallId,
-      name: prettifyToolName(props.toolName, props.args),
+      name: prettifyToolName(props.toolName, parsedArgs),
       kind: props.toolName,
       args_preview: props.argsText ?? safeStringify(props.args ?? null),
       started_at: startedAt,
-      memory_recall: pickMemoryRecall(props.args, props.argsText),
+      memory_recall: pickMemoryRecall(parsedArgs, undefined),
+      ...(diffs && diffs.length > 0 ? { diffs } : {}),
     };
     const resultContent =
       props.result && typeof props.result === "object" && "content" in (props.result as Record<string, unknown>)
         ? String((props.result as { content?: unknown }).content ?? "")
         : "";
-    const builtResult =
+    const output = pickOutput(props.result);
+    const builtResult: ActivityRow | undefined =
       props.result !== undefined
         ? {
             id: `done-${props.toolCallId}`,
@@ -1216,22 +1320,23 @@ const AssistantToolCall = memo(function AssistantToolCall(props: ToolCallProps) 
             text: resultContent,
             toolCallId: props.toolCallId,
             at: endedAt,
+            ...(output ? { output } : {}),
           }
         : undefined;
     return { tool: builtTool, result: builtResult };
-  }, [props.toolCallId, props.toolName, props.args, props.argsText, props.result, props.isError]);
+  }, [props.toolCallId, props.toolName, props.args, props.argsText, props.result, props.isError, artifact]);
 
   if (props.toolName === TOOL_GROUP_NAME) {
-    return <AssistantToolGroup argsText={props.argsText} />;
+    return <AssistantToolGroup argsText={props.argsText} artifact={artifact} />;
   }
 
   // Run of consecutive TodoWrite snapshots folded into one card (#1468).
   if (props.toolName === TODO_GROUP_NAME) {
-    return <AssistantTodoGroup argsText={props.argsText} />;
+    return <AssistantTodoGroup argsText={props.argsText} artifact={artifact} />;
   }
 
   if (props.toolName === SUBAGENT_TASK_NAME) {
-    return <AssistantSubagentTask argsText={props.argsText} />;
+    return <AssistantSubagentTask argsText={props.argsText} artifact={artifact} />;
   }
 
   if (!tool) return null;
@@ -1271,19 +1376,10 @@ function pickStartedAt(args: Record<string, unknown> | undefined, argsText: stri
   if (args && typeof args._aoe_started_at === "string") {
     return args._aoe_started_at;
   }
-  if (argsText) {
-    try {
-      const parsed = JSON.parse(argsText);
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        !Array.isArray(parsed) &&
-        typeof (parsed as Record<string, unknown>)._aoe_started_at === "string"
-      ) {
-        return (parsed as Record<string, string>)._aoe_started_at ?? null;
-      }
-    } catch {
-      // ignore
+  if (!args && argsText) {
+    const parsed = parseJsonObjectCached(argsText);
+    if (parsed && typeof parsed._aoe_started_at === "string") {
+      return parsed._aoe_started_at;
     }
   }
   return null;
@@ -1296,6 +1392,15 @@ function pickEndedAt(result: unknown): string | null {
     if (typeof v === "string") return v;
   }
   return null;
+}
+
+/** Read the structured #1818 completion media/resource output array off `result`. */
+function pickOutput(result: unknown): ToolOutputBlock[] | undefined {
+  if (result && typeof result === "object" && "output" in (result as Record<string, unknown>)) {
+    const v = (result as { output?: unknown }).output;
+    if (Array.isArray(v) && v.length > 0) return v as ToolOutputBlock[];
+  }
+  return undefined;
 }
 
 /** Read the smuggled `stopped` flag set by AssistantBuilder.completeToolCall
@@ -1321,7 +1426,7 @@ interface GroupChild {
   toolCallId: string;
   toolName: string;
   argsText: string;
-  result?: { content: string; endedAt?: string; stopped?: boolean };
+  result?: { content: string; endedAt?: string; stopped?: boolean; output?: ToolOutputBlock[] };
   isError?: boolean;
 }
 
@@ -1342,34 +1447,34 @@ function parseGroupChildren(argsText?: string): GroupChild[] {
 }
 
 /** Reconstruct the ToolCall + completion-row pair a group child stands
- *  for, mirroring the top-level AssistantToolCall path so durations and
- *  per-kind dispatch behave identically inside a group. */
-function groupChildToItem(c: GroupChild): {
+ *  for, mirroring the top-level AssistantToolCall path so durations,
+ *  structured diffs (#1721), media output (#1818), and per-kind dispatch
+ *  behave identically inside a group or subagent card. */
+function groupChildToItem(
+  c: GroupChild,
+  extras?: ToolPartExtras,
+): {
   tool: ToolCall;
   result?: ActivityRow;
   kind: string;
 } {
-  const fallbackAt = toolCallTimestamp(c.toolCallId);
-  let parsedArgs: Record<string, unknown> = {};
-  try {
-    const p = JSON.parse(c.argsText);
-    if (p && typeof p === "object" && !Array.isArray(p)) {
-      parsedArgs = p as Record<string, unknown>;
-    }
-  } catch {
-    // ignore
-  }
-  const startedAt = pickStartedAt(parsedArgs, c.argsText) ?? fallbackAt;
-  const endedAt = pickEndedAt(c.result) ?? fallbackAt;
+  const parsedArgs = parseJsonObjectCached(c.argsText) ?? undefined;
+  const rawStartedAt = pickStartedAt(parsedArgs, undefined);
+  const rawEndedAt = pickEndedAt(c.result);
+  const startedAt = rawStartedAt ?? toolCallTimestamp(c.toolCallId);
+  const endedAt = rawEndedAt ?? (rawStartedAt ? toolCallTimestamp(c.toolCallId) : startedAt);
+  const diffs = extras?.diffs;
   const tool: ToolCall = {
     id: c.toolCallId,
     name: prettifyToolName(c.toolName, parsedArgs),
     kind: c.toolName,
     args_preview: c.argsText,
     started_at: startedAt,
-    memory_recall: pickMemoryRecall(parsedArgs, c.argsText),
+    memory_recall: pickMemoryRecall(parsedArgs, undefined),
+    ...(diffs && diffs.length > 0 ? { diffs } : {}),
   };
-  const result =
+  const output = extras?.output && extras.output.length > 0 ? extras.output : pickOutput(c.result);
+  const result: ActivityRow | undefined =
     c.result !== undefined
       ? {
           id: `done-${c.toolCallId}`,
@@ -1377,18 +1482,37 @@ function groupChildToItem(c: GroupChild): {
           text: c.result.content,
           toolCallId: c.toolCallId,
           at: endedAt,
+          ...(output ? { output } : {}),
         }
       : undefined;
   return { tool, result, kind: c.toolName };
 }
 
-const AssistantToolGroup = memo(function AssistantToolGroup({ argsText }: { argsText?: string }) {
-  const items = useMemo(() => parseGroupChildren(argsText).map(groupChildToItem), [argsText]);
+const AssistantToolGroup = memo(function AssistantToolGroup({
+  argsText,
+  artifact,
+}: {
+  argsText?: string;
+  artifact?: ToolPartArtifact;
+}) {
+  const items = useMemo(
+    () => parseGroupChildren(argsText).map((c) => groupChildToItem(c, artifact?.children?.[c.toolCallId])),
+    [argsText, artifact],
+  );
   return <ToolGroupCard items={items} />;
 });
 
-const AssistantTodoGroup = memo(function AssistantTodoGroup({ argsText }: { argsText?: string }) {
-  const items = useMemo(() => parseGroupChildren(argsText).map(groupChildToItem), [argsText]);
+const AssistantTodoGroup = memo(function AssistantTodoGroup({
+  argsText,
+  artifact,
+}: {
+  argsText?: string;
+  artifact?: ToolPartArtifact;
+}) {
+  const items = useMemo(
+    () => parseGroupChildren(argsText).map((c) => groupChildToItem(c, artifact?.children?.[c.toolCallId])),
+    [argsText, artifact],
+  );
   return <TodoGroupCard items={items} />;
 });
 
@@ -1404,7 +1528,13 @@ interface SubagentPayload {
 /** Reconstructs the parent Task tool plus its sub-agent children from
  *  the synthetic `_aoe_subagent_task` part AcpRuntime emits, then
  *  hands them to SubagentCard. See #1041 layer B. */
-const AssistantSubagentTask = memo(function AssistantSubagentTask({ argsText }: { argsText?: string }) {
+const AssistantSubagentTask = memo(function AssistantSubagentTask({
+  argsText,
+  artifact,
+}: {
+  argsText?: string;
+  artifact?: ToolPartArtifact;
+}) {
   const parsed = useMemo(() => {
     let payload: SubagentPayload | null = null;
     if (argsText) {
@@ -1420,7 +1550,7 @@ const AssistantSubagentTask = memo(function AssistantSubagentTask({ argsText }: 
     if (!payload) return null;
 
     const reconstruct = (c: GroupChild) => {
-      const { tool, result } = groupChildToItem(c);
+      const { tool, result } = groupChildToItem(c, artifact?.children?.[c.toolCallId]);
       return { tool, result };
     };
 
@@ -1429,7 +1559,7 @@ const AssistantSubagentTask = memo(function AssistantSubagentTask({ argsText }: 
       return { async: true as const, parent };
     }
     return { async: false as const, parent, children: payload.children.map(reconstruct) };
-  }, [argsText]);
+  }, [argsText, artifact]);
 
   if (!parsed) return null;
   if (parsed.async) {
@@ -1515,21 +1645,9 @@ const ClearedTurnsBanner = memo(function ClearedTurnsBanner({
   );
 });
 
-/** Render a "Xm Ys" / "Ys" elapsed-time string for the
- *  WorkingSpinner's "waiting on model" badge. Seconds-only under one
- *  minute, minutes + seconds otherwise. Single-digit seconds zero-pad
- *  in the minute case so "1m 09s" doesn't visually jump to "1m 10s"
- *  width-wise during the live tick. */
-function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rem = seconds % 60;
-  return `${minutes}m ${rem.toString().padStart(2, "0")}s`;
-}
-
 /* ── Working spinner (rattle) ────────────────────────────────────── */
 
-export function WorkingSpinner({
+export const WorkingSpinner = memo(function WorkingSpinner({
   thinking,
   tool,
   cancelling,
@@ -1556,10 +1674,31 @@ export function WorkingSpinner({
   const [stalledSecs, setStalledSecs] = useState(0);
 
   useEffect(() => {
-    const t = window.setInterval(() => {
-      setFrame((f) => (f + 1) % SPINNER_FRAMES.length);
-    }, SPINNER_INTERVAL_MS);
-    return () => window.clearInterval(t);
+    // Pause the 80ms frame animation while the tab is hidden so background
+    // sessions do not churn 12.5 React renders/sec off-screen.
+    let t: number | null = null;
+    const start = () => {
+      if (t !== null) return;
+      t = window.setInterval(() => {
+        setFrame((f) => (f + 1) % SPINNER_FRAMES.length);
+      }, SPINNER_INTERVAL_MS);
+    };
+    const stop = () => {
+      if (t !== null) {
+        window.clearInterval(t);
+        t = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") stop();
+      else start();
+    };
+    if (document.visibilityState !== "hidden") start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, []);
 
   useEffect(() => {
@@ -1631,11 +1770,11 @@ export function WorkingSpinner({
       ? `Stopping… (force in ${escalatesInSecs}s)`
       : "Stopping…"
     : compacting
-      ? `Compaction in progress… ${formatElapsed(stalledSecs)}`
+      ? `Compaction in progress… ${formatElapsedSeconds(stalledSecs)}`
       : showStalled
         ? toolInFlight
-          ? `Waiting on tool… ${formatElapsed(stalledSecs)}`
-          : `Waiting on model… ${formatElapsed(stalledSecs)}`
+          ? `Waiting on tool… ${formatElapsedSeconds(stalledSecs)}`
+          : `Waiting on model… ${formatElapsedSeconds(stalledSecs)}`
         : chooseVerb(state, seed, tool);
   // A cancel is in flight: show the escape hatch even with a tool in
   // flight (the runaway loop IS a tool in flight). The legacy
@@ -1680,7 +1819,7 @@ export function WorkingSpinner({
       ) : null}
     </div>
   );
-}
+});
 
 /* ── Plan strip ──────────────────────────────────────────────────── */
 
@@ -1789,13 +1928,27 @@ const PendingApproval = memo(function PendingApproval({
   return <ApprovalCard approval={approval} onResolve={handleResolve} />;
 });
 
+const PendingElicitation = memo(function PendingElicitation({
+  elicitation,
+  onResolve,
+}: {
+  elicitation: Elicitation;
+  onResolve: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
+}) {
+  const handleResolve = useCallback(
+    (resolution: ElicitationResolution) => onResolve(elicitation.nonce, resolution),
+    [onResolve, elicitation.nonce],
+  );
+  return <AskUserQuestionCard elicitation={elicitation} onResolve={handleResolve} />;
+});
+
 /* ── System notices ──────────────────────────────────────────────── */
 
 /** Wires the rate-limit handoff banner to the recovery modal. Owns the
  *  open/close toggle so StructuredView (which is wide and pulls in many
  *  hooks) does not have to. Exported so the wiring can be unit-tested
  *  without mounting all of StructuredView. See #1282. */
-export function RateLimitRecoverySection({
+export const RateLimitRecoverySection = memo(function RateLimitRecoverySection({
   sessionId,
   currentAgent,
   onPrefill,
@@ -1807,20 +1960,22 @@ export function RateLimitRecoverySection({
   children: (renderProps: { onSwitchAgent: () => void }) => React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const handleOpen = useCallback(() => setOpen(true), []);
+  const handleClose = useCallback(() => setOpen(false), []);
   return (
     <>
-      {children({ onSwitchAgent: () => setOpen(true) })}
+      {children({ onSwitchAgent: handleOpen })}
       <SwitchAgentModal
         open={open}
         sessionId={sessionId}
         currentAgent={currentAgent}
-        onClose={() => setOpen(false)}
+        onClose={handleClose}
         onPrefill={onPrefill}
         trigger="rate_limit"
       />
     </>
   );
-}
+});
 
 /** The agent's own wording for a rate limit, fit for a banner. On the prompt
  *  path `status` is already a sentence, but the defensive connection-end path
@@ -1836,7 +1991,7 @@ function rateLimitWording(status: string): string {
   return text || "the agent did not report a reset time.";
 }
 
-export function SystemNotices({
+export const SystemNotices = memo(function SystemNotices({
   status,
   lagged,
   rateLimit,
@@ -1975,7 +2130,7 @@ export function SystemNotices({
       )}
     </div>
   );
-}
+});
 
 function InteractionErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }) {
   return (
@@ -2077,17 +2232,17 @@ const WAKING_GRACE_MS = 10_000;
  *  "Waking…" stuck indefinitely. Self-dismiss `WAKING_GRACE_MS` after
  *  firing so the stale banner clears on its own. */
 export function ScheduledWakeupBanner({ wakeAt, reason }: { wakeAt: string; reason: string | null }) {
+  // Key on `wakeAt` so a fresh wake arriving after an earlier elapsed wake
+  // resets `now` and `dismissed` cleanly on mount without keeping a stale
+  // `now` from the stopped countdown.
+  return <ScheduledWakeupBannerInner key={wakeAt} wakeAt={wakeAt} reason={reason} />;
+}
+
+function ScheduledWakeupBannerInner({ wakeAt, reason }: { wakeAt: string; reason: string | null }) {
   const targetMs = Date.parse(wakeAt);
   const [now, setNow] = useState(() => Date.now());
   const [dismissed, setDismissed] = useState(false);
   const elapsed = !Number.isFinite(targetMs) || targetMs <= now;
-  // A fresh wake reuses this instance (same render slot); un-dismiss
-  // during render so the new countdown shows.
-  const [prevWakeAt, setPrevWakeAt] = useState(wakeAt);
-  if (wakeAt !== prevWakeAt) {
-    setPrevWakeAt(wakeAt);
-    setDismissed(false);
-  }
   useEffect(() => {
     if (elapsed) return;
     const id = setInterval(() => setNow(Date.now()), 1000);

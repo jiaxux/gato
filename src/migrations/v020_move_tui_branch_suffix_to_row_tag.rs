@@ -17,19 +17,7 @@ pub fn run() -> Result<()> {
 }
 
 pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
-    migrate_config_file(&app_dir.join("config.toml"))?;
-
-    let profiles_dir = app_dir.join("profiles");
-    if profiles_dir.exists() {
-        for entry in fs::read_dir(&profiles_dir)? {
-            let entry = entry?;
-            if entry.path().is_dir() {
-                migrate_config_file(&entry.path().join("config.toml"))?;
-            }
-        }
-    }
-
-    Ok(())
+    super::helpers::for_each_config_path(app_dir, migrate_config_file)
 }
 
 fn migrate_config_file(path: &Path) -> Result<()> {

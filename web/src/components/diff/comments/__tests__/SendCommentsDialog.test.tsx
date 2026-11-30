@@ -86,6 +86,7 @@ afterEach(() => {
 describe("SendCommentsDialog", () => {
   it("renders the comment count and a preview of the assembled markdown", () => {
     const { container } = setup({ comments: [comment({ body: "Rename this" })] });
+    expect(container.firstElementChild?.hasAttribute("data-local-keyboard-scope")).toBe(true);
     expect(container.textContent).toContain("Send diff comments");
     expect(container.textContent).toContain("1 comment");
     expect(container.textContent).toContain("Rename this");

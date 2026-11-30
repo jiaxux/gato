@@ -218,6 +218,7 @@ pub(super) fn chord_list_matches(chords: &[(KeyCode, KeyModifiers)], event: KeyE
 /// Render the configured chord list as a banner-friendly string,
 /// e.g. `"Ctrl+Q"` or `"Ctrl+Q / F12"`. Used for the status-bar live
 /// banner so the user sees every chord they can press to exit.
+#[cfg(test)]
 pub(super) fn display_chord_list(chords: &[(KeyCode, KeyModifiers)]) -> String {
     chords
         .iter()
@@ -230,6 +231,7 @@ pub(super) fn display_chord_list(chords: &[(KeyCode, KeyModifiers)]) -> String {
 /// banner: e.g. `(KeyCode::Char('q'), CONTROL)` → "Ctrl+Q". Uses
 /// uppercase for letters so the banner reads like the rest of the
 /// chord hints in the TUI (Ctrl+T, Ctrl+K, etc.).
+#[cfg(test)]
 pub(super) fn display_chord(spec: (KeyCode, KeyModifiers)) -> String {
     let (code, mods) = spec;
     let mut out = String::new();
@@ -280,6 +282,7 @@ pub(super) fn display_chord(spec: (KeyCode, KeyModifiers)) -> String {
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct LiveSendState {
     pub session_id: String,
+    #[allow(dead_code)]
     pub title: String,
     pub tmux_name: String,
     /// Which paired pane the live-send is targeting. Captured at entry
@@ -2137,8 +2140,23 @@ fn encode_named_key(name: &str, app_cursor: bool) -> Vec<u8> {
             let b = base.as_bytes();
             if b.len() == 1 {
                 let c = b[0];
-                if ctrl && c.is_ascii_alphabetic() {
-                    return meta(vec![c.to_ascii_lowercase() & 0x1f]);
+                if ctrl {
+                    if c.is_ascii_alphabetic() {
+                        return meta(vec![c.to_ascii_lowercase() & 0x1f]);
+                    }
+                    let c0 = match c {
+                        b'@' => Some(0x00),
+                        b'[' => Some(0x1b),
+                        b'\\' => Some(0x1c),
+                        b']' => Some(0x1d),
+                        b'^' => Some(0x1e),
+                        b'_' | b'/' => Some(0x1f),
+                        b'?' => Some(0x7f),
+                        _ => None,
+                    };
+                    if let Some(byte) = c0 {
+                        return meta(vec![byte]);
+                    }
                 }
                 if c.is_ascii_graphic() {
                     return meta(vec![c]);
@@ -2177,6 +2195,20 @@ mod vt_input_encode_tests {
         assert_eq!(enc("C-Up", false), b"\x1b[1;5A");
         assert_eq!(enc("M-Up", false), b"\x1b[1;3A");
         assert_eq!(enc("C-S-Left", false), b"\x1b[1;6D");
+    }
+
+    #[test]
+    fn ctrl_punctuation_maps_to_c0_and_del_bytes() {
+        assert_eq!(enc("C-@", false), vec![0x00]);
+        assert_eq!(enc("C-[", false), vec![0x1b]);
+        assert_eq!(enc("C-\\", false), vec![0x1c]);
+        assert_eq!(enc("C-]", false), vec![0x1d]);
+        assert_eq!(enc("C-^", false), vec![0x1e]);
+        assert_eq!(enc("C-_", false), vec![0x1f]);
+        assert_eq!(enc("C-/", false), vec![0x1f]);
+        assert_eq!(enc("C-?", false), vec![0x7f]);
+        // Meta + Ctrl-punct prefixes ESC.
+        assert_eq!(enc("M-C-]", false), vec![0x1b, 0x1d]);
     }
 
     #[test]

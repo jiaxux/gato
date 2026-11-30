@@ -39,19 +39,31 @@ pub struct AgentPolicy {
 }
 
 impl AgentPolicy {
-    /// Read the policy from the global config. A missing or unreadable config
-    /// yields the unrestricted default, matching every other consumer of
-    /// [`crate::session::config::load_config`]: a fresh install has no config
-    /// file at all, so treating that as "deny everything" would brick it.
+    /// Read the policy from the global config.
+    ///
+    /// - `Ok(None)`: fresh install with no config file at all -> unrestricted
+    ///   default, so a fresh install is not bricked.
+    /// - `Ok(Some(c))`: apply `c.acp.restrict_agents` and `c.acp.allowed_agents`.
+    /// - `Err(e)`: a config file exists but failed to read or parse -> fail
+    ///   closed with [`Self::deny_all`] so a corrupt config never weakens an
+    ///   operator's restriction.
     pub fn load() -> Self {
-        let acp = crate::session::config::load_config()
-            .ok()
-            .flatten()
-            .map(|c| c.acp)
-            .unwrap_or_default();
-        Self {
-            restrict: acp.restrict_agents,
-            allowed: acp.allowed_agents,
+        match crate::session::config::load_config() {
+            Ok(Some(c)) => Self {
+                restrict: c.acp.restrict_agents,
+                allowed: c.acp.allowed_agents,
+            },
+            Ok(None) => Self {
+                restrict: false,
+                allowed: Vec::new(),
+            },
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "failed to load global config for ACP agent policy; failing closed"
+                );
+                Self::deny_all()
+            }
         }
     }
 
@@ -131,5 +143,49 @@ mod tests {
                 "restrict={restrict} allowed={allowed:?} key={key:?}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_allows_missing_config_and_fails_closed_on_corrupt_toml() {
+        struct EnvGuard {
+            home: Option<std::ffi::OsString>,
+            xdg: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.home.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+                match self.xdg.take() {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let xdg = tmp.path().join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let _guard = EnvGuard {
+            home: std::env::var_os("HOME"),
+            xdg: std::env::var_os("XDG_CONFIG_HOME"),
+        };
+        std::env::set_var("HOME", tmp.path());
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+
+        // Fresh install (no config file): unrestricted.
+        let policy = AgentPolicy::load();
+        assert!(policy.allows("claude"));
+        assert!(policy.allows("opencode"));
+
+        // Corrupt config.toml on disk: must fail closed (deny_all).
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(app_dir.join("config.toml"), "[[[invalid toml").unwrap();
+        let policy = AgentPolicy::load();
+        assert!(!policy.allows("claude"));
+        assert!(!policy.allows("codex"));
+        assert!(!policy.allows("opencode"));
     }
 }

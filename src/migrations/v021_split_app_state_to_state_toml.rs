@@ -41,10 +41,18 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
         }
     };
 
-    let Some(app_state) = doc.remove("app_state") else {
+    let Some(app_state_ref) = doc.get("app_state") else {
         // Already migrated, or never had one.
         return Ok(());
     };
+    if !app_state_ref.is_table() {
+        warn!(
+            "v021: app_state in {} is not a TOML table, skipping",
+            config_path.display()
+        );
+        return Ok(());
+    }
+    let app_state = doc.remove("app_state").expect("checked present above");
 
     let state_path = app_dir.join("state.toml");
     let moved = if state_path.exists() {
@@ -202,5 +210,21 @@ mod tests {
         run_in(dir.path()).unwrap();
 
         assert!(!dir.path().join("state.toml").exists());
+    }
+
+    #[test]
+    fn soft_fails_on_non_table_app_state() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            "default_profile = \"work\"\napp_state = \"corrupted\"\n",
+        )
+        .unwrap();
+
+        run_in(dir.path()).unwrap();
+
+        assert!(!dir.path().join("state.toml").exists());
+        let content = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(content.contains("default_profile = \"work\""));
     }
 }

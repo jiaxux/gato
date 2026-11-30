@@ -53,6 +53,21 @@ pub fn plugins_dir() -> anyhow::Result<PathBuf> {
     Ok(crate::session::get_app_dir()?.join("plugins"))
 }
 
+/// A plugin's runtime-writable storage (`fs.* { root: "plugin" }`):
+/// `<app_dir>/plugin-data/<id>/files`. Deliberately outside the hashed install
+/// dir (`<app_dir>/plugins/<id>`), so plugin writes never change `tree_hash`
+/// (which would downgrade a Featured plugin and block a reserved-namespace
+/// reload) and an update's tree replacement never wipes them.
+pub(crate) fn plugin_files_dir(app_dir: &std::path::Path, plugin_id: &str) -> PathBuf {
+    app_dir.join("plugin-data").join(plugin_id).join("files")
+}
+
+/// Where older aoe versions stored plugin runtime files: inside the install
+/// dir. Read as a fallback and migrated out on the plugin's next update.
+pub(crate) fn legacy_plugin_files_dir(app_dir: &std::path::Path, plugin_id: &str) -> PathBuf {
+    app_dir.join("plugins").join(plugin_id).join("files")
+}
+
 pub use registry::{LoadedPlugin, PluginRegistry};
 pub use view::PluginView;
 

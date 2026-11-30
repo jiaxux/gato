@@ -248,9 +248,9 @@ export function reducer(state: WizardState, action: Action): WizardState {
           ...state.data,
           yoloMode: action.yoloMode,
           sandboxEnabled: action.sandboxEnabled,
-          // Scratch sessions never use a worktree; don't let the seeded
-          // default flip it back on. Mirrors the SET_FIELD scratch arm.
-          useWorktree: state.data.scratch ? false : action.worktreeEnabled,
+          // Scratch sessions and non-git directories never use a worktree; don't
+          // let the seeded default flip it back on. Mirrors the SET_FIELD arms.
+          useWorktree: state.data.scratch || !state.data.pathIsGitRepo ? false : action.worktreeEnabled,
           tool: action.tool || state.data.tool,
           extraEnv: action.extraEnv,
           agentModel: action.agentModel ?? "",

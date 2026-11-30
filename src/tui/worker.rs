@@ -98,6 +98,25 @@ impl<Req: Send + 'static, Res: Send + 'static> Worker<Req, Res> {
         self.result_rx.try_recv()
     }
 
+    /// Test-only worker whose result sender is immediately dropped so
+    /// `try_recv()` returns `Err(TryRecvError::Disconnected)`.
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test(thread_name: &str) -> Self {
+        let (request_tx, _request_rx) = mpsc::channel::<Req>();
+        let (result_tx, result_rx) = mpsc::channel::<Res>();
+        drop(result_tx);
+        let handle = thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(|| {})
+            .expect("failed to spawn disconnected test worker thread");
+        Self {
+            name: thread_name.to_string(),
+            request_tx,
+            result_rx,
+            _handle: handle,
+        }
+    }
+
     /// Test-only worker with one pre-seeded result and no handler; requests
     /// are drained and ignored. Lets consumer tests exercise the
     /// result-application path without running real side effects.

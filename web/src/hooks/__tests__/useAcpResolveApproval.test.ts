@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #1821: an approval card must clear when the resolve POST succeeds (204)
 // or the daemon reports the nonce already gone (404), without waiting on
 // the ApprovalResolved broadcast (which the seq dedupe can swallow). A
@@ -5,12 +6,15 @@
 // the resolveApproval flow is built from: the response classifier and the
 // reducer action that drops the card.
 
-import { describe, expect, it } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   classifyApprovalResolveResponse,
   classifyElicitationResolveResponse,
+  clearAcpCache,
   reducer,
+  useAcpSession,
   type Action,
 } from "../useAcpSession";
 import { emptyAcpState, type Approval, type Elicitation } from "../../lib/acpTypes";
@@ -193,5 +197,85 @@ describe("reducer approval_resolved_locally", () => {
     });
     expect(next.pendingApprovals.map((a) => a.nonce)).toEqual(["n-1"]);
     expect(next.lastError).toBe("unrelated error");
+  });
+});
+
+describe("useAcpSession resolveApproval error propagation (#97 P0 #2)", () => {
+  let originalWebSocket: typeof WebSocket;
+
+  class StubWebSocket {
+    readyState = 1;
+    onopen: ((ev: Event) => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    close(): void {
+      this.readyState = 3;
+    }
+    send(): void {}
+  }
+
+  beforeEach(() => {
+    clearAcpCache();
+    originalWebSocket = global.WebSocket;
+    global.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+  });
+
+  afterEach(() => {
+    global.WebSocket = originalWebSocket;
+    vi.restoreAllMocks();
+    clearAcpCache();
+  });
+
+  it("rejects on HTTP 500 and surfaces the error banner so ApprovalCard can roll back and retry", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/acp/approvals/")) {
+        return new Response("upstream failure", { status: 500 });
+      }
+      return new Response(JSON.stringify({ frames: [], lost: false, highest_seq: 0 }), { status: 200 });
+    }) as typeof fetch);
+
+    const { result } = renderHook(() => useAcpSession("sess-approve-500"));
+    await act(async () => {
+      await expect(result.current.resolveApproval("n-500", "allow_once")).rejects.toThrow(/500/);
+    });
+    expect(result.current.state.lastError).toContain("500");
+  });
+
+  it("rejects on network error and surfaces the error banner", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/acp/approvals/")) {
+        throw new TypeError("Failed to fetch");
+      }
+      return new Response(JSON.stringify({ frames: [], lost: false, highest_seq: 0 }), { status: 200 });
+    }) as typeof fetch);
+
+    const { result } = renderHook(() => useAcpSession("sess-approve-net"));
+    await act(async () => {
+      await expect(result.current.resolveApproval("n-net", "allow_once")).rejects.toThrow("Failed to fetch");
+    });
+    expect(result.current.state.lastError).toContain("Network error resolving approval");
+  });
+
+  it("resolves cleanly on 204 and clears the error banner", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/acp/approvals/")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ frames: [], lost: false, highest_seq: 0 }), { status: 200 });
+    }) as typeof fetch);
+
+    const { result } = renderHook(() => useAcpSession("sess-approve-ok"));
+    await act(async () => {
+      await expect(result.current.resolveApproval("n-ok", "allow_once")).resolves.toBeUndefined();
+    });
+    expect(result.current.state.locallyResolved).toContain("n-ok");
   });
 });

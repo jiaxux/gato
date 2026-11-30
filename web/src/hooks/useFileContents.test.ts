@@ -197,4 +197,50 @@ describe("useFileContents", () => {
     });
     expect(result.current.contents?.new_content).toBe("beta");
   });
+
+  it("drops a slow uncached File A response after switching to cached File B or null", async () => {
+    let resolveA: (v: RichFileContentsResponse | null) => void = () => {};
+    const spy = vi.spyOn(api, "getSessionFileContents");
+
+    // Populate the cache with b.ts first.
+    spy.mockResolvedValueOnce(makeContents("b.ts", "beta-cached"));
+    const { result, rerender } = renderHook(
+      ({ path }: { path: string | null }) => useFileContents("s1", path, undefined),
+      { initialProps: { path: "b.ts" as string | null } },
+    );
+    await waitFor(() => expect(result.current.contents?.new_content).toBe("beta-cached"));
+
+    // Switch to uncached a.ts whose fetch stays in flight.
+    spy.mockImplementationOnce(() => new Promise((r) => (resolveA = r)));
+    rerender({ path: "a.ts" });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+
+    // Switch back to cached b.ts before a.ts resolves.
+    rerender({ path: "b.ts" });
+    expect(result.current.contents?.new_content).toBe("beta-cached");
+    expect(result.current.loading).toBe(false);
+
+    // Late resolution of a.ts must NOT overwrite cached b.ts.
+    await act(async () => {
+      resolveA(makeContents("a.ts", "alpha-stale"));
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    expect(result.current.contents?.new_content).toBe("beta-cached");
+
+    // Same race when switching to filePath=null while an uncached fetch is in flight.
+    let resolveC: (v: RichFileContentsResponse | null) => void = () => {};
+    spy.mockImplementationOnce(() => new Promise((r) => (resolveC = r)));
+    rerender({ path: "c.ts" });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(3));
+
+    rerender({ path: null });
+    expect(result.current.contents).toBeNull();
+    expect(result.current.loading).toBe(false);
+
+    await act(async () => {
+      resolveC(makeContents("c.ts", "charlie-stale"));
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    expect(result.current.contents).toBeNull();
+  });
 });

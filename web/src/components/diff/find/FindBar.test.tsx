@@ -2,6 +2,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FindBar } from "./FindBar";
+import * as findMatchesModule from "./findMatches";
 import type { FindMatch, SearchableLine } from "./findMatches";
 
 const LINES: SearchableLine[] = [
@@ -65,5 +66,15 @@ describe("FindBar", () => {
     const { onClose, input } = setup();
     fireEvent.keyDown(input, { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("runs findMatches only once per keystroke", () => {
+    const spy = vi.spyOn(findMatchesModule, "findMatches");
+    const { input } = setup();
+    spy.mockClear();
+
+    fireEvent.change(input, { target: { value: "beta" } });
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
   });
 });

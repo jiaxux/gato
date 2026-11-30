@@ -29,14 +29,21 @@ export function useSessions() {
   const requestIdRef = useRef<number>(0);
   const pollInFlightRef = useRef<boolean>(false);
 
-  const invalidateSessionCache = useCallback(() => {
-    sessionCacheRef.current.clear();
+  // Evict only the mutated session's structural-sharing entry (or all when
+  // omitted) so the N-1 unchanged sessions keep their object identities across
+  // the next poll instead of re-rendering every memoized sidebar row.
+  const invalidateSessionCache = useCallback((id?: string) => {
+    if (id === undefined) {
+      sessionCacheRef.current.clear();
+    } else {
+      sessionCacheRef.current.delete(id);
+    }
     prevSessionsRef.current = [];
   }, []);
 
   const injectSession = useCallback(
     (session: SessionResponse) => {
-      invalidateSessionCache();
+      invalidateSessionCache(session.id);
       setSessions((prev) => {
         if (prev.some((s) => s.id === session.id)) return prev;
         return [session, ...prev];
@@ -188,7 +195,7 @@ export function useSessions() {
 
   const setSessionStatus = useCallback(
     (id: string, status: SessionResponse["status"]) => {
-      invalidateSessionCache();
+      invalidateSessionCache(id);
       setSessions((prev) => {
         const idx = prev.findIndex((s) => s.id === id);
         if (idx === -1 || prev[idx]!.status === status) return prev;
@@ -206,7 +213,7 @@ export function useSessions() {
   // See #2489.
   const applySession = useCallback(
     (session: SessionResponse) => {
-      invalidateSessionCache();
+      invalidateSessionCache(session.id);
       setSessions((prev) => {
         const idx = prev.findIndex((s) => s.id === session.id);
         if (idx === -1) return prev;

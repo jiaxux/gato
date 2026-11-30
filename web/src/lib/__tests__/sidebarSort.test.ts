@@ -861,3 +861,10 @@ describe("nextAttentionSessionId", () => {
     expect(nextAttentionSessionId(order, new Set(["b"]), "b")).toBe("b");
   });
 });
+
+describe("sessionAttentionRank trashed exclusion", () => {
+  it("sinks trashed Waiting/Error sessions to tier 99 so they cannot lift their repo group", () => {
+    expect(sessionAttentionRank(session({ status: "Waiting", trashed_at: "2025-01-02T00:00:00Z" }))).toBe(99);
+    expect(sessionAttentionRank(session({ status: "Error", trashed_at: "2025-01-02T00:00:00Z" }))).toBe(99);
+  });
+});

@@ -1,28 +1,12 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { RefObject } from "react";
 import { useLongPressDrag, type DragAxis } from "../hooks/useLongPressDrag";
 import { useWebSettings } from "../hooks/useWebSettings";
+import { resolveEffectiveMobileFontSize } from "../lib/mobileFontSize";
 import { toastBus } from "../lib/toastBus";
 
 const MIN_TOOLBAR_FONT_SIZE = 8;
 const MAX_TOOLBAR_FONT_SIZE = 28;
-const DEFAULT_MOBILE_FONT_SIZE = 13;
-const LEGACY_MOBILE_FONT_SIZE = 8;
-const WEB_SETTINGS_STORAGE_KEY = "aoe-web-settings";
-
-function resolveEffectiveMobileFontSize(configured: number): number {
-  if (configured !== LEGACY_MOBILE_FONT_SIZE) return configured;
-  try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(WEB_SETTINGS_STORAGE_KEY) : null;
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (typeof parsed.mobileFontSize === "number") return configured;
-    }
-  } catch {
-    // Storage unavailable or malformed: fall back to the mobile default.
-  }
-  return DEFAULT_MOBILE_FONT_SIZE;
-}
 
 const CLIPBOARD_TEXT_TYPES = ["text/plain", "text/uri-list", "text/html"] as const;
 
@@ -79,7 +63,7 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
   const { settings, update } = useWebSettings();
   const [upAxis, setUpAxis] = useState<DragAxis>("vertical");
   const [downAxis, setDownAxis] = useState<DragAxis>("vertical");
-  const currentFontSize = resolveEffectiveMobileFontSize(settings.mobileFontSize);
+  const currentFontSize = useMemo(() => resolveEffectiveMobileFontSize(settings.mobileFontSize), [settings]);
 
   const haptic = useCallback(() => {
     navigator.vibrate?.(10);

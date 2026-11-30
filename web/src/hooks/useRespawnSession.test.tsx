@@ -145,4 +145,41 @@ describe("useRespawnSession resetKey", () => {
     expect(result.current.state).toBe("idle");
     expect(result.current.error).toBeNull();
   });
+
+  it("resets state and ignores stale in-flight spawn when switching sessionId with unchanged resetKey", async () => {
+    let release: (() => void) | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve({ ok: false, status: 500, text: () => Promise.resolve("session-1 error") });
+          }),
+      ),
+    );
+    const { result, rerender } = renderHook(
+      ({ sessionId, resetKey }: { sessionId: string; resetKey: string | null }) =>
+        useRespawnSession(sessionId, resetKey),
+      { initialProps: { sessionId: "s1", resetKey: null as string | null } },
+    );
+
+    let pending: Promise<boolean> | undefined;
+    await act(async () => {
+      pending = result.current.respawn();
+    });
+    expect(result.current.state).toBe("retrying");
+
+    // Switch to another session while resetKey stays null.
+    rerender({ sessionId: "s2", resetKey: null });
+    expect(result.current.state).toBe("idle");
+    expect(result.current.error).toBeNull();
+
+    // Late resolution from s1 must not bleed into s2.
+    await act(async () => {
+      release?.();
+      await pending;
+    });
+    expect(result.current.state).toBe("idle");
+    expect(result.current.error).toBeNull();
+  });
 });

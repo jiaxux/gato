@@ -242,3 +242,92 @@ describe("SwitchAgentModal (manual)", () => {
     await findByText(/Switch to opencode/);
   });
 });
+
+describe("SwitchAgentModal lifecycle & abort guards (P1 #13)", () => {
+  it("starts in the loading state when mounted with open={true} (no empty/error flash)", () => {
+    mockFetchAgents.mockImplementation(() => new Promise(() => {}));
+    const { getByText, queryByText } = mount({ open: true });
+    expect(getByText("Loading agents...")).toBeTruthy();
+    expect(queryByText(/No structured view agents are registered/i)).toBeNull();
+  });
+
+  it("aborts an in-flight primer fetch on unmount and skips onPrefill/onClose", async () => {
+    let primerSignal: AbortSignal | undefined;
+    mockPrimer.mockImplementation((_sid, _beforeSeq, signal) => {
+      primerSignal = signal;
+      return new Promise(() => {});
+    });
+    const { findByText, unmount, onPrefill, onClose } = mount();
+    fireEvent.click(await findByText(/Continue in codex/));
+    await waitFor(() => expect(mockPrimer).toHaveBeenCalledTimes(1));
+    expect(primerSignal?.aborted).toBe(false);
+
+    unmount();
+    expect(primerSignal?.aborted).toBe(true);
+    expect(onPrefill).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("guards against stale switchAcpAgent resolution after unmount", async () => {
+    let resolveSwitch: (v: Awaited<ReturnType<typeof switchAcpAgent>>) => void = () => {};
+    mockSwitch.mockImplementation(
+      () =>
+        new Promise((r) => {
+          resolveSwitch = r;
+        }),
+    );
+    const { findByText, unmount, onPrefill, onClose } = mount();
+    fireEvent.click(await findByText(/Continue in codex/));
+    await waitFor(() => expect(mockSwitch).toHaveBeenCalledTimes(1));
+
+    unmount();
+    resolveSwitch({
+      session_id: "s-1",
+      agent: "codex",
+      before_seq: 41,
+      switch_seq: 42,
+      status: "switched",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockPrimer).not.toHaveBeenCalled();
+    expect(onPrefill).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("aborts an in-flight handoff when sessionId changes", async () => {
+    let primerSignal: AbortSignal | undefined;
+    mockPrimer.mockImplementation((_sid, _beforeSeq, signal) => {
+      primerSignal = signal;
+      return new Promise(() => {});
+    });
+    const onClose = vi.fn();
+    const onPrefill = vi.fn();
+    const { findByText, rerender } = render(
+      <SwitchAgentModal
+        open={true}
+        sessionId="s-1"
+        currentAgent="claude"
+        onClose={onClose}
+        onPrefill={onPrefill}
+        trigger="rate_limit"
+      />,
+    );
+    fireEvent.click(await findByText(/Continue in codex/));
+    await waitFor(() => expect(mockPrimer).toHaveBeenCalledTimes(1));
+    expect(primerSignal?.aborted).toBe(false);
+
+    rerender(
+      <SwitchAgentModal
+        open={true}
+        sessionId="s-2"
+        currentAgent="claude"
+        onClose={onClose}
+        onPrefill={onPrefill}
+        trigger="rate_limit"
+      />,
+    );
+    expect(primerSignal?.aborted).toBe(true);
+    expect(onPrefill).not.toHaveBeenCalled();
+  });
+});

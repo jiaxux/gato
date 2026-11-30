@@ -173,11 +173,13 @@ pub fn confine_path(
     }
 
     // Outside every project root, so fall back to provenance: only now is it
-    // worth replaying the event log. Compare canonical forms so a
-    // symlinked-but-touched path still matches; open it beneath its own parent.
+    // worth replaying the event log. Only absolute provenance entries are
+    // eligible (a relative agent-emitted path must never resolve against the
+    // daemon's CWD). Compare canonical forms so a symlinked-but-touched path
+    // still matches; open it beneath its own parent.
     let touched_hit = touched()
         .iter()
-        .any(|t| t.canonicalize().map(|ct| ct == canonical).unwrap_or(false));
+        .any(|t| t.is_absolute() && t.canonicalize().map(|ct| ct == canonical).unwrap_or(false));
     if touched_hit {
         let root = canonical
             .parent()
@@ -527,5 +529,32 @@ mod tests {
 
         assert_eq!(confined.root, root);
         assert!(!called, "event log replayed for an in-project file");
+    }
+
+    #[test]
+    fn relative_provenance_entry_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // Pick an existing file relative to the current working directory
+        // (Cargo.toml in the repo or any real file under cwd).
+        let cwd = std::env::current_dir().unwrap();
+        let target_dir = tempfile::tempdir_in(&cwd).unwrap();
+        let file_name = target_dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let outside_file = target_dir.path().join("note.md");
+        fs::write(&outside_file, "secret").unwrap();
+
+        let mut touched = HashSet::new();
+        // Relative provenance path that would match `outside_file` if resolved against CWD.
+        touched.insert(PathBuf::from(format!("{file_name}/note.md")));
+
+        let err = confine_path(&[root], || touched.clone(), &outside_file)
+            .err()
+            .expect("relative provenance path must not authorize reads");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 }

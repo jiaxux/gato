@@ -303,18 +303,54 @@ describe("useDiffFiles polling", () => {
 });
 
 describe("useDiffFiles session change", () => {
-  it("clears state when the session goes back to null", async () => {
-    mockGetFiles.mockResolvedValue(resp({ files: [file({ path: "keep.ts" })] }));
+  it("clears files, perRepoBases, and warning when the session goes back to null", async () => {
+    mockGetFiles.mockResolvedValue(
+      resp({
+        files: [file({ path: "keep.ts" })],
+        per_repo_bases: [{ repo_name: "repo-a", base_branch: "dev", repo_path: "/ws/a" }],
+        warning: "stale warning",
+      }),
+    );
     const { result, rerender } = renderHook(({ id }: { id: string | null }) => useDiffFiles(id, true), {
       initialProps: { id: "s1" as string | null },
     });
 
     await waitFor(() => expect(result.current.files.length).toBe(1));
+    expect(result.current.warning).toBe("stale warning");
 
     rerender({ id: null });
     expect(result.current.files).toEqual([]);
+    expect(result.current.perRepoBases).toEqual([{ base_branch: "main", repo_path: "" }]);
+    expect(result.current.warning).toBeNull();
     expect(result.current.revision).toBe(0);
     expect(result.current.loading).toBe(false);
+  });
+
+  it("clears previous session files, bases, and warning immediately on s1 -> s2 switch", async () => {
+    mockGetFiles.mockResolvedValueOnce(
+      resp({
+        files: [file({ path: "a.ts" })],
+        per_repo_bases: [{ repo_name: "repo-a", base_branch: "dev", repo_path: "/ws/a" }],
+        warning: "s1 warning",
+      }),
+    );
+    const { result, rerender } = renderHook(({ id }: { id: string | null }) => useDiffFiles(id, true), {
+      initialProps: { id: "s1" as string | null },
+    });
+    await waitFor(() => expect(result.current.files[0]?.path).toBe("a.ts"));
+    expect(result.current.warning).toBe("s1 warning");
+
+    // s2 returns null: s1's files/bases/warning must NOT leak into s2.
+    mockGetFiles.mockResolvedValueOnce(null);
+    rerender({ id: "s2" });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.files).toEqual([]);
+    expect(result.current.perRepoBases).toEqual([{ base_branch: "main", repo_path: "" }]);
+    expect(result.current.warning).toBeNull();
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.files).toEqual([]);
+    expect(result.current.warning).toBeNull();
   });
 
   it("refetches and sets loading when switching to a new session", async () => {
@@ -322,14 +358,15 @@ describe("useDiffFiles session change", () => {
     const { result, rerender } = renderHook(({ id }: { id: string | null }) => useDiffFiles(id, true), {
       initialProps: { id: "s1" as string | null },
     });
-    await waitFor(() => expect(result.current.files[0].path).toBe("a.ts"));
+    await waitFor(() => expect(result.current.files[0]?.path).toBe("a.ts"));
 
     mockGetFiles.mockResolvedValue(resp({ files: [file({ path: "b.ts" })] }));
     rerender({ id: "s2" });
-    // Switching sessions flips loading on at render time.
+    // Switching sessions flips loading on and clears old files at render time.
     expect(result.current.loading).toBe(true);
+    expect(result.current.files).toEqual([]);
 
-    await waitFor(() => expect(result.current.files[0].path).toBe("b.ts"));
+    await waitFor(() => expect(result.current.files[0]?.path).toBe("b.ts"));
     expect(result.current.loading).toBe(false);
   });
 });

@@ -85,8 +85,7 @@ pub use groups::{
 };
 pub(crate) use instance::ResumeAttemptPolicy;
 pub(crate) use instance::{
-    duplicate_session_error, find_duplicate_session, is_duplicate_session,
-    persist_omp_session_to_storage, persist_session_to_storage, IdleHookReconciliation,
+    duplicate_session_error, find_duplicate_session, is_duplicate_session, IdleHookReconciliation,
     PassiveStatusPatch, ResumeIntent, SidWrite, NEWER_GENERATION_BUSY_REASON,
 };
 pub use instance::{
@@ -679,7 +678,7 @@ pub(crate) fn validate_instance_id(id: &str) -> Result<()> {
 /// exactly one path component, and that component must be `Normal`. Also
 /// rejects empty strings and the reserved `all` (which the TUI uses as a
 /// sentinel for "all-profiles" mode in profile pickers).
-fn validate_profile_name(name: &str) -> Result<()> {
+pub fn validate_profile_name(name: &str) -> Result<()> {
     if name.is_empty() {
         anyhow::bail!("Profile name cannot be empty");
     }
@@ -739,12 +738,8 @@ pub fn delete_profile(name: &str) -> Result<()> {
 }
 
 pub fn rename_profile(old_name: &str, new_name: &str) -> Result<()> {
-    if new_name.is_empty() {
-        anyhow::bail!("New profile name cannot be empty");
-    }
-    if new_name.contains('/') || new_name.contains('\\') {
-        anyhow::bail!("Profile name cannot contain path separators");
-    }
+    validate_profile_name(old_name)?;
+    validate_profile_name(new_name)?;
 
     let base = get_app_dir()?;
     let old_dir = base.join("profiles").join(old_name);
@@ -770,6 +765,7 @@ pub fn rename_profile(old_name: &str, new_name: &str) -> Result<()> {
 }
 
 pub fn set_default_profile(name: &str) -> Result<()> {
+    validate_profile_name(name)?;
     update_config(|config| {
         config.default_profile = name.to_string();
     })?;
@@ -1008,7 +1004,7 @@ fn count_fresh_tui_files(dir_name: &str, threshold: Duration) -> usize {
         let fresh = entry
             .metadata()
             .and_then(|m| m.modified())
-            .map(|t| t.elapsed().unwrap_or(Duration::MAX) < threshold)
+            .map(|t| t.elapsed().unwrap_or(Duration::ZERO) < threshold)
             .unwrap_or(false);
         if fresh {
             live += 1;
@@ -1779,6 +1775,56 @@ mod tests {
         assert!(
             !e.contains(SENTINEL),
             "must not echo input bytes from oversize branch"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rename_and_set_default_profile_reject_traversal_and_reserved() {
+        let _tmp = isolate_app_dir();
+        create_profile("valid").unwrap();
+
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "all", "ALL"] {
+            assert!(
+                rename_profile("valid", bad).is_err(),
+                "rename_profile must reject new_name={bad:?}"
+            );
+            assert!(
+                rename_profile(bad, "renamed").is_err(),
+                "rename_profile must reject old_name={bad:?}"
+            );
+            assert!(
+                set_default_profile(bad).is_err(),
+                "set_default_profile must reject name={bad:?}"
+            );
+        }
+
+        // Valid rename and set_default_profile still succeed.
+        rename_profile("valid", "renamed").unwrap();
+        set_default_profile("renamed").unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn count_fresh_tui_files_tolerates_backward_clock_skew() {
+        let _tmp = isolate_app_dir();
+        let dir = tui_dir(TUI_PRESENCE_DIR).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("future-pid");
+        fs::write(&file, b"").unwrap();
+        let future = std::time::SystemTime::now() + Duration::from_secs(300);
+        let times = fs::FileTimes::new().set_modified(future);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+
+        assert_eq!(count_active_tuis(Duration::from_secs(60)), 1);
+        assert!(
+            file.exists(),
+            "future-mtime presence file must not be deleted under backward clock skew"
         );
     }
 }

@@ -6,6 +6,8 @@ import type { AgentInfo, ClaudeSessionSummary, ProjectInfo, SessionResponse } fr
 import { DirectoryBrowser } from "../../DirectoryBrowser";
 import { ExtraReposPicker } from "./ExtraReposPicker";
 import { ClaudeSessionPicker } from "./ClaudeSessionPicker";
+import { Toggle } from "./Toggle";
+import { formatRelativeTime } from "../../../lib/relativeTime";
 
 interface WizardData {
   path: string;
@@ -17,39 +19,6 @@ interface WizardData {
   scratch: boolean;
   importAcpSessionId?: string;
   [key: string]: unknown;
-}
-
-/** Toggle switch matching the one used in `SessionStep.tsx`. Local copy
- *  rather than a shared import because exporting from `SessionStep`
- *  would force a circular component reference; the visual contract is
- *  the part that matters and is short. */
-function Toggle({
-  checked,
-  onChange,
-  ariaLabel,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  ariaLabel: string;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={ariaLabel}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600 cursor-pointer ${
-        checked ? "bg-brand-600" : "bg-surface-700"
-      }`}
-    >
-      <span
-        className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
-          checked ? "translate-x-6" : "translate-x-1"
-        }`}
-      />
-    </button>
-  );
 }
 
 type Tab = "recent" | "browse" | "clone" | "import";
@@ -152,18 +121,6 @@ export function splitSavedAndRecent(
   return { saved, recent: recent.filter((r) => !savedPaths.has(norm(r.path))) };
 }
 
-function timeAgo(ts: string | null): string {
-  if (!ts) return "";
-  const diff = Date.now() - new Date(ts).getTime();
-  const mins = Math.floor(diff / 60000);
-  if (mins < 1) return "just now";
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
-}
-
 export function ProjectStep({ data, onChange, initialTab, agents = [] }: Props) {
   const [recent, setRecent] = useState<RecentProject[]>([]);
   const [saved, setSaved] = useState<ProjectInfo[]>([]);
@@ -180,8 +137,10 @@ export function ProjectStep({ data, onChange, initialTab, agents = [] }: Props) 
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     Promise.all([fetchSessions(), fetchRecentProjects(), fetchProjects()]).then(
       ([envelope, recentEnvelope, savedProjects]) => {
+        if (cancelled) return;
         const sessionDerived = envelope ? collectRecentProjects(envelope.sessions) : [];
         const merged = mergeRecentProjects(sessionDerived, recentEnvelope?.projects ?? []).slice(0, 6);
         const split = splitSavedAndRecent(savedProjects, merged);
@@ -196,6 +155,9 @@ export function ProjectStep({ data, onChange, initialTab, agents = [] }: Props) 
         setLoading(false);
       },
     );
+    return () => {
+      cancelled = true;
+    };
   }, [initialTab]);
 
   const filteredRecent = useMemo(() => {
@@ -292,15 +254,7 @@ export function ProjectStep({ data, onChange, initialTab, agents = [] }: Props) 
           than another path source. The reducer enforces mutual
           exclusion with path/extraRepoPaths/useWorktree; see
           `wizardReducer.ts`. */}
-      <label
-        className="flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer mb-4"
-        onClick={(e) => {
-          // Avoid double-toggle when the user clicks the switch itself:
-          // both the label and the inner button fire onChange otherwise.
-          if ((e.target as HTMLElement).closest('button[role="switch"]')) return;
-          onChange("scratch", !data.scratch);
-        }}
-      >
+      <label className="flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer mb-4">
         <div className="flex-1">
           <div className="text-sm font-medium text-text-primary">Skip project folder</div>
           <div className="text-xs text-text-dim mt-0.5 leading-snug">
@@ -308,7 +262,7 @@ export function ProjectStep({ data, onChange, initialTab, agents = [] }: Props) 
             delete the session.
           </div>
         </div>
-        <Toggle checked={data.scratch} onChange={(v) => onChange("scratch", v)} ariaLabel="Skip project folder" />
+        <Toggle checked={data.scratch} onChange={(v) => onChange("scratch", v)} label="Skip project folder" />
       </label>
 
       {data.scratch && (
@@ -409,7 +363,7 @@ export function ProjectStep({ data, onChange, initialTab, agents = [] }: Props) 
                         </div>
                       </div>
                       <div className="flex flex-col items-end shrink-0 gap-0.5">
-                        <span className="text-[10px] text-text-dim">{timeAgo(r.lastAccessedAt)}</span>
+                        <span className="text-[10px] text-text-dim">{formatRelativeTime(r.lastAccessedAt)}</span>
                         <span className="text-[10px] text-text-dim">
                           {r.sessionCount} session{r.sessionCount !== 1 ? "s" : ""}
                         </span>
@@ -602,6 +556,8 @@ export function ProjectStep({ data, onChange, initialTab, agents = [] }: Props) 
                 // A base only applies to a branch aoe creates, the same gate
                 // the session-wide base branch field uses. See #3329.
                 basesEnabled={data.useWorktree && !data.attachExisting}
+                projects={saved}
+                projectsLoading={loading}
               />
             </div>
           )}

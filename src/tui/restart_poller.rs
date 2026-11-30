@@ -50,6 +50,13 @@ impl RestartPoller {
             worker: Worker::inert_for_test("aoe-restart-poller-inert-test"),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test() -> Self {
+        Self {
+            worker: Worker::disconnected_for_test("aoe-restart-poller-disconnected"),
+        }
+    }
 }
 
 impl Default for RestartPoller {

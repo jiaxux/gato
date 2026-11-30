@@ -41,6 +41,13 @@ impl AttachProjectPoller {
             worker: Worker::seeded_for_test("aoe-attach-project-poller-test", result),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test() -> Self {
+        Self {
+            worker: Worker::disconnected_for_test("aoe-attach-project-poller-disconnected"),
+        }
+    }
 }
 
 impl Default for AttachProjectPoller {

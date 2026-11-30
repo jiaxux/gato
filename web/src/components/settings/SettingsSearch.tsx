@@ -7,6 +7,8 @@ interface Props {
   schema: SettingsFieldDescriptor[];
   loading: boolean;
   onJump: (hit: SettingsSearchHit) => void;
+  /** CityHall client mode hides the Terminal tab, so exclude terminal hits. */
+  cityhall?: boolean;
 }
 
 // Full-text settings search. Sits in the settings header and filters the
@@ -14,9 +16,14 @@ interface Props {
 // a hit jumps to that field's tab (SettingsView scrolls it into view). cmdk
 // provides the fuzzy filtering and arrow/Enter keyboard navigation; the index
 // is built once from the cached schema.
-export function SettingsSearch({ schema, loading, onJump }: Props) {
+export function SettingsSearch({ schema, loading, onJump, cityhall = false }: Props) {
   const [query, setQuery] = useState("");
-  const index = useMemo(() => [...buildSettingsSearchIndex(schema), ...CLIENT_SETTINGS_SEARCH_HITS], [schema]);
+  const index = useMemo(() => {
+    const clientHits = cityhall
+      ? CLIENT_SETTINGS_SEARCH_HITS.filter((hit) => hit.tab !== "terminal")
+      : CLIENT_SETTINGS_SEARCH_HITS;
+    return [...buildSettingsSearchIndex(schema), ...clientHits];
+  }, [schema, cityhall]);
   const open = query.trim().length > 0;
 
   const jump = (hit: SettingsSearchHit) => {

@@ -32,6 +32,16 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
   const loadSeq = useRef(0);
   const loadedFilter = useRef("");
   const filterDebounceHandle = useRef<number | null>(null);
+  const homePathRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeq.current += 1;
+    };
+  }, []);
 
   const clearFilterDebounce = useCallback(() => {
     if (filterDebounceHandle.current == null) return;
@@ -56,7 +66,7 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
       }
       try {
         const resp = await browseFilesystem(path, limit, options.filter, options.showHidden ?? showHidden);
-        if (seq !== loadSeq.current) return false;
+        if (!mountedRef.current || seq !== loadSeq.current) return false;
         if (!resp.ok) {
           setError("Can't access this folder. It may not exist or is outside the home directory.");
           return false;
@@ -69,12 +79,12 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
         loadedFilter.current = options.filter ?? "";
         return true;
       } catch {
-        if (seq === loadSeq.current) {
+        if (mountedRef.current && seq === loadSeq.current) {
           setError("Can't access this folder. It may not exist or is outside the home directory.");
         }
         return false;
       } finally {
-        if (seq === loadSeq.current) setLoading(false);
+        if (mountedRef.current && seq === loadSeq.current) setLoading(false);
       }
     },
     [clearFilterDebounce, showHidden],
@@ -116,6 +126,16 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
     return clearFilterDebounce;
   }, [clearFilterDebounce, currentPath, filter, loadPath]);
 
+  const goHome = useCallback(async () => {
+    let home = homePathRef.current;
+    if (!home) {
+      home = await getHomePath();
+      if (home) homePathRef.current = home;
+    }
+    if (!mountedRef.current) return;
+    await navigate(home || "/");
+  }, [navigate]);
+
   // Discover and navigate to a starting dir on mount.
   // Priority: explicit initialPath -> last-used dir from localStorage -> home -> "/".
   useEffect(() => {
@@ -123,10 +143,13 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
     initialized.current = true;
 
     queueMicrotask(async () => {
+      if (!mountedRef.current) return;
       if (initialPath && (await navigate(initialPath))) return;
       const lastDir = loadLastDir();
       if (lastDir && (await navigate(lastDir))) return;
       const home = await getHomePath();
+      if (!mountedRef.current) return;
+      if (home) homePathRef.current = home;
       await navigate(home || "/");
     });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -202,7 +225,7 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
       {/* Breadcrumbs */}
       <nav aria-label="Directory path" className="flex items-center flex-wrap gap-0.5 mb-3 min-h-[28px]">
         <button
-          onClick={() => navigate(currentPath.split("/").slice(0, 2).join("/") || "/")}
+          onClick={() => void goHome()}
           className="text-text-dim hover:text-text-secondary cursor-pointer text-sm"
           title="Go to home"
         >

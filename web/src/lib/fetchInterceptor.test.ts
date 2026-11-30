@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { classifyAuthError, isLoginAttemptPath } from "./fetchInterceptor";
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { classifyAuthError, installFetchErrorToasts, isLoginAttemptPath, isSameOrigin, toPath } from "./fetchInterceptor";
+import { clearToken, saveToken } from "./token";
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -76,5 +78,66 @@ describe("isLoginAttemptPath", () => {
     expect(isLoginAttemptPath("/api/logout")).toBe(false);
     expect(isLoginAttemptPath("/api/sessions")).toBe(false);
     expect(isLoginAttemptPath("/api/login/something-else")).toBe(false);
+  });
+});
+
+describe("isSameOrigin & toPath security hardening", () => {
+  it("rejects protocol-relative URLs (//evil.example) as cross-origin", () => {
+    expect(isSameOrigin("//evil.example/api/sessions")).toBe(false);
+    expect(isSameOrigin("https://evil.example/api/sessions")).toBe(false);
+    expect(isSameOrigin("/api/sessions")).toBe(true);
+    expect(isSameOrigin(`${window.location.origin}/api/sessions`)).toBe(true);
+  });
+
+  it("strips query strings and hashes in toPath", () => {
+    expect(toPath("/api/login?foo=1&token=secret#frag")).toBe("/api/login");
+    expect(isLoginAttemptPath(toPath("/api/login?foo=1"))).toBe(true);
+    expect(toPath(`${window.location.origin}/api/sessions/abc/acp/prompt?x=1`)).toBe("/api/sessions/abc/acp/prompt");
+  });
+});
+
+describe("installFetchErrorToasts auth & Request header handling", () => {
+  const originalFetch = window.fetch;
+
+  afterEach(() => {
+    clearToken();
+    window.fetch = originalFetch;
+    delete (window as unknown as { __aoeFetchPatched?: boolean }).__aoeFetchPatched;
+    vi.restoreAllMocks();
+  });
+
+  it("does NOT attach Authorization or X-Aoe-Device-Binding to //evil.example requests", async () => {
+    saveToken("super-secret-token");
+    const spy = vi.fn().mockResolvedValue(new Response("ok", { status: 200 }));
+    window.fetch = spy;
+    installFetchErrorToasts();
+
+    await window.fetch("//evil.example/api/steal");
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    const [, init] = spy.mock.calls[0]!;
+    const headers = new Headers(init?.headers);
+    expect(headers.get("Authorization")).toBeNull();
+    expect(headers.get("X-Aoe-Device-Binding")).toBeNull();
+    expect(headers.get("X-Request-Id")).toBeNull();
+  });
+
+  it("preserves caller headers on Request inputs when init is omitted", async () => {
+    saveToken("tok-123");
+    const spy = vi.fn().mockResolvedValue(new Response("ok", { status: 200 }));
+    window.fetch = spy;
+    installFetchErrorToasts();
+
+    const req = new Request(`${window.location.origin}/api/sessions`, {
+      headers: { "X-Custom-Header": "keep-me" },
+    });
+    await window.fetch(req);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    const [, init] = spy.mock.calls[0]!;
+    const headers = new Headers(init?.headers);
+    expect(headers.get("X-Custom-Header")).toBe("keep-me");
+    expect(headers.get("Authorization")).toBe("Bearer tok-123");
+    expect(headers.get("X-Request-Id")).toBeTruthy();
   });
 });

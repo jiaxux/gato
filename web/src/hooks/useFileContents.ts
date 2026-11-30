@@ -99,7 +99,7 @@ export function useFileContents(
   const key = sessionId && filePath ? cacheKeyFor(sessionId, filePath, repoName, externalRevision) : null;
 
   const [contents, setContents] = useState<RichFileContentsResponse | null>(() => (key ? cacheGet(key) : null));
-  const [loading, setLoading] = useState(key != null && cacheGet(key) == null);
+  const [loading, setLoading] = useState(() => key != null && !contentsCache.has(key));
   const [error, setError] = useState<string | null>(null);
   const [handledKey, setHandledKey] = useState(key);
   const requestIdRef = useRef(0);
@@ -132,6 +132,7 @@ export function useFileContents(
   const fetchContents = useCallback(
     async (force = false) => {
       if (!sessionId || !filePath) {
+        requestIdRef.current += 1;
         setContents(null);
         setLoading(false);
         return;
@@ -140,6 +141,7 @@ export function useFileContents(
       if (!force) {
         const hit = cacheGet(k);
         if (hit) {
+          requestIdRef.current += 1;
           setContents(hit);
           setLoading(false);
           setError(null);
@@ -165,12 +167,17 @@ export function useFileContents(
 
   // Defer the fetch a tick so a same-tick switch (A -> B -> C) cancels the
   // superseded fetches via cleanup instead of firing them; this also keeps the
-  // synchronous `setLoading` out of the effect body.
+  // synchronous `setLoading` out of the effect body. Bumping `requestIdRef` in
+  // cleanup ensures any in-flight request for the previous file/session is
+  // ignored even when the next target hits cache or becomes null.
   useEffect(() => {
     const timer = setTimeout(() => {
       void fetchContents();
     }, 0);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      requestIdRef.current += 1;
+    };
   }, [fetchContents]);
 
   const refresh = useCallback(() => fetchContents(true), [fetchContents]);

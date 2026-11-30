@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  META_STORAGE_KEY,
   STORAGE_KEY_PREFIX,
   STATE_TTL_MS,
   clearQueueCount,
@@ -212,5 +213,42 @@ describe("subscribeAcpState storage events", () => {
       }),
     );
     expect(cb).not.toHaveBeenCalled();
+  });
+});
+
+describe("clearQueueCount(sid) on a cold page (#97 P1 #12)", () => {
+  it("prunes the session from the persisted meta index before any badge read", () => {
+    // A previous page load wrote both sessions' badge metadata; this page has
+    // not read any badge yet, so the in-memory meta mirror is still cold.
+    const now = Date.now();
+    localStorage.setItem(
+      META_STORAGE_KEY,
+      JSON.stringify({
+        a: { savedAt: now, queuedCount: 3, rateLimit: null },
+        b: { savedAt: now, queuedCount: 1, rateLimit: null },
+      }),
+    );
+    clearQueueCount("a");
+    const meta = JSON.parse(localStorage.getItem(META_STORAGE_KEY) ?? "{}") as Record<string, unknown>;
+    expect(Object.keys(meta)).toEqual(["b"]);
+    // The deleted session's badge does not resurrect from storage.
+    expect(getQueuedCount("a")).toBe(0);
+    expect(getQueuedCount("b")).toBe(1);
+  });
+
+  it("removes the meta key entirely when the deleted session was the only entry", () => {
+    localStorage.setItem(
+      META_STORAGE_KEY,
+      JSON.stringify({ a: { savedAt: Date.now(), queuedCount: 2, rateLimit: null } }),
+    );
+    clearQueueCount("a");
+    expect(localStorage.getItem(META_STORAGE_KEY)).toBeNull();
+  });
+
+  it("tolerates a throwing localStorage", () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    expect(() => clearQueueCount("a")).not.toThrow();
   });
 });

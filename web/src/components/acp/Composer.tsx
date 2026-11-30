@@ -56,27 +56,27 @@ export {
   DICTATION_BURST_TIMEOUT_MS,
   decideDictationAction,
   type DictationBurstState,
-  type DictationDecision,
-  type DictationEvent,
 } from "./useDictationBurstGuard";
 
 /** Live handle onto the composer scope: the slice of `aui.composer` this file
  *  drives. Replaces the `useComposerRuntime()` hook dropped in
  *  @assistant-ui/react 0.15. */
-export type ComposerClient = Pick<ReturnType<typeof useAui>["composer"], "getState" | "setText">;
+type ComposerClient = Pick<ReturnType<typeof useAui>["composer"], "getState" | "setText">;
 
 /** Decision returned by {@link decideEnterAction} for an Enter
  *  keystroke on the structured view composer textarea.
  *  - `send`: dispatch via our custom send path; covers the
  *    mid-turn queue branch (#1031) where ComposerPrimitive.Input
- *    hard-blocks Enter on its own.
+ *    hard-blocks Enter on its own, and queue-recall browsing, where
+ *    Enter must edit the recalled entry in place instead of letting
+ *    the primitive's idle Enter-to-send post a duplicate via onNew.
  *  - `default`: let the primitive run its built-in keymap. On
  *    desktop that is Enter-to-send / Shift+Enter for newline. On
  *    touch-primary devices the `unstable_insertNewlineOnTouchEnter`
  *    prop on ComposerPrimitive.Input downgrades plain Enter to a
  *    native newline, so the on-screen Return key never dispatches
  *    (#1129); we no longer intercept it here. */
-export type EnterAction = "send" | "default";
+type EnterAction = "send" | "default";
 
 /** Pure decision helper for the composer's Enter keystroke. Extracted
  *  so the decision matrix can be unit-tested without mounting the
@@ -90,7 +90,7 @@ export function decideEnterAction(
     metaKey: boolean;
     isComposing: boolean;
   },
-  ctx: { isMobile: boolean; turnActive: boolean },
+  ctx: { isMobile: boolean; turnActive: boolean; browsing?: boolean },
 ): EnterAction {
   if (event.key !== "Enter") return "default";
   if (event.isComposing) return "default";
@@ -102,7 +102,7 @@ export function decideEnterAction(
   // crucially this also keeps mobile mid-turn Enter from hitting the
   // "send" queue path below.
   if (ctx.isMobile) return "default";
-  if (ctx.turnActive) return "send";
+  if (ctx.turnActive || ctx.browsing) return "send";
   return "default";
 }
 
@@ -112,7 +112,7 @@ export function decideEnterAction(
  *  - `newer`: browse toward newer queued prompts, or the stashed draft
  *    past the newest (ArrowDown).
  *  - `default`: let the textarea move the caret as usual. */
-export type ArrowRecallAction = "older" | "newer" | "default";
+type ArrowRecallAction = "older" | "newer" | "default";
 
 /** Pure decision helper for shell-history-style queue recall. ArrowUp
  *  enters recall only when the caret is at the very start and the queue
@@ -152,7 +152,7 @@ export function decideArrowRecall(
  *    of a `keydown` (Android Chrome's GBoard / Samsung Keyboard / many
  *    others). Without this, assistant-ui's bubble-phase Send wins.
  *  - `default`: do nothing, let the primitive run. */
-export type BeforeInputAction = "newline" | "default";
+type BeforeInputAction = "newline" | "default";
 
 /** Pure decision helper for the composer's `beforeinput` event.
  *  Extracted so the matrix is unit-testable without mounting the
@@ -369,9 +369,19 @@ const ComposerDraftSync = memo(function ComposerDraftSync({
   const aui = useAui();
   const composerText = useAuiState((s) => s.composer.text);
 
+  // Mirror the text only when the text itself changes. `aui` changes identity
+  // on unrelated store updates (messages / isRunning right after a send); if
+  // that churn re-ran this sync before `composer.text` committed "", it would
+  // stamp the pre-send text back into draftTextRef and the debounced / unmount
+  // persist would resurrect the just-sent draft. Composer keeps its own
+  // `composerRef` current on `[aui]`.
+  const auiRef = useRef(aui);
   useEffect(() => {
-    onSyncComposer(aui.composer, composerText);
-  }, [aui, composerText, onSyncComposer]);
+    auiRef.current = aui;
+  }, [aui]);
+  useEffect(() => {
+    onSyncComposer(auiRef.current.composer, composerText);
+  }, [composerText, onSyncComposer]);
 
   // Debounced mirror of the live composer text. Re-running on each edit is
   // the debounce: the cleanup cancels the pending write before the next one
@@ -422,15 +432,25 @@ export const Composer = memo(function Composer({
   const addFiles = useCallback(
     async (files: FileList | File[]) => {
       // Only encode up to the remaining slots: base64 work on files the
-      // cap would discard anyway stalls the composer on large drops.
+      // cap would discard anyway stalls the composer on large drops. Filter
+      // to supported kinds BEFORE slicing so unsupported files early in the
+      // drop do not crowd out valid ones after them.
       const remaining = Math.max(0, MAX_ATTACHMENTS - pendingAttachments.length);
       if (remaining === 0) return;
-      const list = Array.from(files).slice(0, remaining);
+      const list = Array.from(files)
+        .map((file) => ({ file, kind: mimeToKind(file.type || "application/octet-stream") }))
+        .filter(({ kind }) => kindSupported(kind, promptCapabilities))
+        .slice(0, remaining);
       const accepted: PromptAttachmentInput[] = [];
-      for (const file of list) {
-        const kind = mimeToKind(file.type || "application/octet-stream");
-        if (!kindSupported(kind, promptCapabilities)) continue;
-        const dataB64 = await fileToBase64(file);
+      for (const { file, kind } of list) {
+        let dataB64: string;
+        try {
+          dataB64 = await fileToBase64(file);
+        } catch {
+          // One unreadable file (permissions, vanished from disk) must not
+          // abort the rest of the batch or surface an unhandled rejection.
+          continue;
+        }
         if (!dataB64) continue;
         accepted.push({
           kind,
@@ -636,18 +656,18 @@ export const Composer = memo(function Composer({
   // reads the live value with no stale closure. Anchored on the stable
   // queued-prompt id so a background drain never targets the wrong row.
   const recallRef = useRef<RecallCursor | null>(null);
-  // Render-visible mirror of the browse: drives the "Editing queued
-  // message N of M" banner. recallRef stays the synchronous source of
-  // truth for the keydown handler; applyRecall keeps the two in step.
-  const [recallInfo, setRecallInfo] = useState<{ pos: number; total: number } | null>(null);
+  // Render-visible mirror of the cursor. recallRef stays the synchronous
+  // source of truth for the keydown handler; applyRecall keeps the two in
+  // step. The "Editing queued message N of M" banner is derived from the
+  // cursor AND the live queue, so a background drain/reorder updates (or
+  // clears) it without waiting for the next keystroke.
+  const [recallCursor, setRecallCursor] = useState<RecallCursor | null>(null);
+  const recallInfo = useMemo(() => recallBannerInfo(queuedPrompts, recallCursor), [queuedPrompts, recallCursor]);
 
-  const applyRecall = useCallback(
-    (next: RecallCursor | null) => {
-      recallRef.current = next;
-      setRecallInfo(recallBannerInfo(queuedPrompts, next));
-    },
-    [queuedPrompts],
-  );
+  const applyRecall = useCallback((next: RecallCursor | null) => {
+    recallRef.current = next;
+    setRecallCursor(next);
+  }, []);
 
   // Load `text` into the composer with the caret at the end, mirroring
   // the primer-prefill effect's focus + resize dance (setText alone does
@@ -1158,6 +1178,10 @@ export const Composer = memo(function Composer({
                 //     ComposerPrimitive.Input hard-blocks Enter while
                 //     thread.isRunning && !queue (#1031), so we
                 //     intercept and route through our queue path.
+                //     Also desktop plain Enter while browsing the
+                //     queue (idle or not), so submitComposer edits the
+                //     recalled entry in place instead of the primitive
+                //     posting a duplicate through onNew.
                 //   - "default": modifier keys, IME compose, non-Enter
                 //     keys, desktop idle Enter, or any touch-primary
                 //     Enter; let the primitive's built-in keymap run.
@@ -1172,7 +1196,7 @@ export const Composer = memo(function Composer({
                     metaKey: e.metaKey,
                     isComposing: e.nativeEvent.isComposing,
                   },
-                  { isMobile, turnActive },
+                  { isMobile, turnActive, browsing: recallRef.current != null },
                 );
                 if (action === "default") return;
                 // action === "send"

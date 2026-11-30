@@ -101,9 +101,13 @@ pub async fn patch_log_level(
                     source = "rest",
                     "filter swapped"
                 );
-                if let Ok(app_dir) = crate::session::get_app_dir() {
-                    logging::persist_runtime_filter(&swap.current, &app_dir);
-                }
+                let current = swap.current.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(app_dir) = crate::session::get_app_dir() {
+                        logging::persist_runtime_filter(&current, &app_dir);
+                    }
+                })
+                .await;
             }
             Ok(Json(LogLevelResponse {
                 previous: swap.previous,

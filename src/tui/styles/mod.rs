@@ -115,14 +115,14 @@ pub fn discover_custom_themes() -> Vec<(String, PathBuf)> {
     themes
 }
 
-/// Themes contributed by active plugins, as (name, path) pairs. Layered below
-/// builtins and user custom themes: a plugin cannot shadow a builtin or a theme
-/// the user dropped in their own themes dir. Names already claimed by a builtin
-/// or a user theme are filtered out.
-pub fn discover_plugin_themes() -> Vec<(String, PathBuf)> {
+/// Themes contributed by active plugins, as `(name, path)` pairs, filtered
+/// against an already-scanned `custom` theme list so callers that need both
+/// lists only walk the custom themes dir once. Layered below builtins and user
+/// custom themes: a plugin cannot shadow a builtin or a user custom theme.
+fn discover_plugin_themes_excluding(custom: &[(String, PathBuf)]) -> Vec<(String, PathBuf)> {
     let mut claimed: std::collections::HashSet<String> = builtin_theme_names()
         .map(|s| s.to_string())
-        .chain(discover_custom_themes().into_iter().map(|(n, _)| n))
+        .chain(custom.iter().map(|(n, _)| n.clone()))
         .collect();
     // De-dup across plugins too: two plugins contributing the same name would
     // otherwise show as indistinguishable picker entries, and load_theme can
@@ -140,12 +140,10 @@ pub fn discover_plugin_themes() -> Vec<(String, PathBuf)> {
 /// user custom themes, then active-plugin themes.
 pub fn available_themes() -> Vec<String> {
     let mut names: Vec<String> = builtin_theme_names().map(|s| s.to_string()).collect();
-    for (name, _) in discover_custom_themes() {
-        names.push(name);
-    }
-    for (name, _) in discover_plugin_themes() {
-        names.push(name);
-    }
+    let custom = discover_custom_themes();
+    let plugin = discover_plugin_themes_excluding(&custom);
+    names.extend(custom.into_iter().map(|(name, _)| name));
+    names.extend(plugin.into_iter().map(|(name, _)| name));
     names
 }
 
@@ -159,8 +157,8 @@ fn load_custom_theme(path: &std::path::Path) -> Option<Theme> {
         }
     };
 
-    match toml::from_str::<Theme>(&content) {
-        Ok(theme) => Some(fill_unread_from_accent(&content, theme)),
+    match parse_theme_toml(&content) {
+        Ok(theme) => Some(theme),
         Err(e) => {
             warn!("Failed to parse theme file {}: {}", path.display(), e);
             None
@@ -173,15 +171,17 @@ fn load_custom_theme(path: &std::path::Path) -> Option<Theme> {
 /// omitted field from `Theme::default()` (= Empire), and serde can't tell an
 /// omitted key from one explicitly set to Empire's value, so we detect the
 /// omission from the raw table and fall back to the parsed theme's accent.
-fn fill_unread_from_accent(content: &str, mut theme: Theme) -> Theme {
-    let omitted = content
-        .parse::<toml::Table>()
-        .map(|t| !t.contains_key("unread"))
-        .unwrap_or(false);
+///
+/// The TOML text is parsed exactly once into a table: the omission check and
+/// the typed `Theme` deserialization both run off that in-memory value.
+fn parse_theme_toml(content: &str) -> Result<Theme, toml::de::Error> {
+    let table: toml::Table = content.parse()?;
+    let omitted = !table.contains_key("unread");
+    let mut theme: Theme = toml::Value::Table(table).try_into()?;
     if omitted {
         theme.unread = theme.accent;
     }
-    theme
+    Ok(theme)
 }
 
 /// Parse a builtin's embedded TOML. Builtin TOMLs are committed to the repo
@@ -189,33 +189,52 @@ fn fill_unread_from_accent(content: &str, mut theme: Theme) -> Theme {
 /// user input. The `all_builtins_parse_with_expected_anchors` test guards
 /// against that landing in main.
 fn parse_builtin(builtin: &BuiltinTheme) -> Theme {
-    let theme = toml::from_str(builtin.source)
-        .unwrap_or_else(|e| panic!("builtin theme '{}' failed to parse: {}", builtin.name, e));
-    // All builtins define `unread`, so this is a no-op for them today, but
-    // keep the same fallback as custom themes so a future builtin that omits
-    // it inherits its own accent rather than Empire's.
-    fill_unread_from_accent(builtin.source, theme)
+    // All builtins define `unread`, so the accent fallback is a no-op for
+    // them today, but keep the same parse path as custom themes so a future
+    // builtin that omits it inherits its own accent rather than Empire's.
+    parse_theme_toml(builtin.source)
+        .unwrap_or_else(|e| panic!("builtin theme '{}' failed to parse: {}", builtin.name, e))
 }
 
 pub fn load_theme(name: &str) -> Theme {
+    load_theme_with_source(name).0
+}
+
+/// Where [`load_theme_with_source`] actually got its theme from.
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadedThemeSource {
+    Builtin,
+    Custom,
+    Plugin,
+    /// No builtin/custom/plugin theme by that name loaded successfully
+    /// (unknown name, or an unreadable / corrupt TOML); `zinc` was returned.
+    Fallback,
+}
+
+/// Load `name` and report which layer served it. Walks the custom themes
+/// dir at most once, and a custom/plugin file that fails to load reports
+/// `Fallback` (what the user actually sees) rather than `Custom`/`Plugin`.
+pub(crate) fn load_theme_with_source(name: &str) -> (Theme, LoadedThemeSource) {
     if let Some(builtin) = BUILTIN_THEMES.iter().find(|b| b.name == name) {
         debug!(theme = name, source = "builtin", "loaded theme");
-        return parse_builtin(builtin);
+        return (parse_builtin(builtin), LoadedThemeSource::Builtin);
     }
-    for (theme_name, path) in discover_custom_themes() {
+    let custom = discover_custom_themes();
+    for (theme_name, path) in &custom {
         if theme_name == name {
-            if let Some(theme) = load_custom_theme(&path) {
+            if let Some(theme) = load_custom_theme(path) {
                 debug!(
                     theme = name,
                     source = "custom",
                     path = %path.display(),
                     "loaded theme"
                 );
-                return theme;
+                return (theme, LoadedThemeSource::Custom);
             }
         }
     }
-    for (theme_name, path) in discover_plugin_themes() {
+    for (theme_name, path) in discover_plugin_themes_excluding(&custom) {
         if theme_name == name {
             if let Some(theme) = load_custom_theme(&path) {
                 debug!(
@@ -224,7 +243,7 @@ pub fn load_theme(name: &str) -> Theme {
                     path = %path.display(),
                     "loaded theme"
                 );
-                return theme;
+                return (theme, LoadedThemeSource::Plugin);
             }
         }
     }
@@ -236,7 +255,7 @@ pub fn load_theme(name: &str) -> Theme {
         .iter()
         .find(|b| b.name == "zinc")
         .expect("'zinc' builtin missing from BUILTIN_THEMES");
-    parse_builtin(default)
+    (parse_builtin(default), LoadedThemeSource::Fallback)
 }
 
 /// Load a theme and apply optional per-token hex color overrides (from
@@ -297,8 +316,7 @@ mod tests {
         // A theme TOML that omits `unread` should fall back to that theme's
         // own accent, not Empire's default blue.
         let toml_str = "background = \"#1a1b26\"\naccent = \"#7aa2f7\"\n";
-        let theme: Theme = toml::from_str(toml_str).unwrap();
-        let theme = fill_unread_from_accent(toml_str, theme);
+        let theme = parse_theme_toml(toml_str).unwrap();
         assert_eq!(theme.accent, Color::Rgb(0x7a, 0xa2, 0xf7));
         assert_eq!(
             theme.unread, theme.accent,
@@ -310,8 +328,7 @@ mod tests {
     fn custom_theme_with_explicit_unread_preserves_it() {
         // An explicit `unread` must win over the accent fallback.
         let toml_str = "background = \"#1a1b26\"\naccent = \"#7aa2f7\"\nunread = \"#ff0000\"\n";
-        let theme: Theme = toml::from_str(toml_str).unwrap();
-        let theme = fill_unread_from_accent(toml_str, theme);
+        let theme = parse_theme_toml(toml_str).unwrap();
         assert_eq!(theme.unread, Color::Rgb(0xff, 0x00, 0x00));
         assert_ne!(theme.unread, theme.accent);
     }
@@ -320,6 +337,50 @@ mod tests {
     fn load_theme_with_mode_truecolor_yields_rgb() {
         let theme = load_theme_with_mode("empire", false);
         assert!(matches!(theme.title, Color::Rgb(_, _, _)));
+    }
+
+    #[test]
+    fn load_theme_with_source_reports_builtin_and_fallback() {
+        let (theme, src) = load_theme_with_source("empire");
+        assert_eq!(src, LoadedThemeSource::Builtin);
+        assert_eq!(theme.title, load_theme("empire").title);
+
+        let (theme, src) = load_theme_with_source("definitely-not-a-theme-xyz");
+        assert_eq!(src, LoadedThemeSource::Fallback);
+        assert_eq!(theme.background, load_theme("zinc").background);
+    }
+
+    #[test]
+    fn parse_theme_toml_rejects_invalid_and_matches_from_str() {
+        assert!(parse_theme_toml("background = ").is_err());
+        assert!(parse_theme_toml("background = \"not-a-color\"").is_err());
+        // With explicit `unread` the single-parse path must match serde's
+        // direct `from_str` exactly.
+        for b in BUILTIN_THEMES {
+            let direct: Theme = toml::from_str(b.source).unwrap();
+            let single = parse_theme_toml(b.source).unwrap();
+            assert_eq!(direct.background, single.background, "{}", b.name);
+            assert_eq!(direct.unread, single.unread, "{}", b.name);
+            assert_eq!(direct.accent, single.accent, "{}", b.name);
+        }
+    }
+
+    #[test]
+    fn theme_default_is_cached_and_stable() {
+        let a = Theme::default();
+        let b = Theme::default();
+        assert_eq!(a.background, b.background);
+        assert_eq!(a.accent, b.accent);
+        assert_eq!(a.unread, b.unread);
+    }
+
+    #[test]
+    fn available_themes_lists_builtins_first_without_duplicates() {
+        let names = available_themes();
+        let builtins: Vec<&str> = builtin_theme_names().collect();
+        assert_eq!(&names[..builtins.len()], builtins.as_slice());
+        let unique: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
     }
 
     /// Anchor colors for the builtin themes. Each row is

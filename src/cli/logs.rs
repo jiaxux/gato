@@ -36,7 +36,7 @@ pub enum Viewer {
     PlainStdout,
 }
 
-fn resolved_log_path() -> Result<PathBuf> {
+pub(crate) fn resolved_log_path() -> Result<PathBuf> {
     let dir = crate::session::get_app_dir()?;
     let cfg = crate::session::load_config()
         .ok()
@@ -72,7 +72,7 @@ fn viewer_name(v: Viewer) -> &'static str {
 }
 
 #[tracing::instrument(target = "cli.logs", skip_all)]
-pub async fn run(args: LogsArgs) -> Result<()> {
+pub fn run(args: LogsArgs) -> Result<()> {
     let target_path = resolved_log_path()?;
 
     if args.path {
@@ -115,11 +115,18 @@ fn run_viewer(viewer: Viewer, path: &Path, args: &LogsArgs) -> Result<()> {
                 };
                 return run_viewer(fallback, path, args);
             }
-            let content = read_content(path, args.lines)?;
-            pipe_through(
-                Command::new("bat").args(["--paging=always", "-l", "log"]),
-                &content,
-            )
+            if let Some(n) = args.lines {
+                let content = read_last_n_lines(path, n)?;
+                return pipe_through(
+                    Command::new("bat").args(["--paging=always", "-l", "log"]),
+                    &content,
+                );
+            }
+            Command::new("bat")
+                .args(["--paging=always", "-l", "log"])
+                .arg(path)
+                .status()?;
+            Ok(())
         }
         Viewer::Less => {
             if args.follow {
@@ -136,8 +143,12 @@ fn run_viewer(viewer: Viewer, path: &Path, args: &LogsArgs) -> Result<()> {
                     .status()?;
                 return Ok(());
             }
-            let content = read_content(path, args.lines)?;
-            pipe_through(Command::new("less").arg("-R"), &content)
+            if let Some(n) = args.lines {
+                let content = read_last_n_lines(path, n)?;
+                return pipe_through(Command::new("less").arg("-R"), &content);
+            }
+            Command::new("less").arg("-R").arg(path).status()?;
+            Ok(())
         }
         Viewer::PlainStdout => {
             if args.follow {
@@ -148,32 +159,86 @@ fn run_viewer(viewer: Viewer, path: &Path, args: &LogsArgs) -> Result<()> {
                 cmd.arg("-F").arg(path).status()?;
                 return Ok(());
             }
-            let content = read_content(path, args.lines)?;
-            print!("{}", content);
+            if let Some(n) = args.lines {
+                let content = read_last_n_lines(path, n)?;
+                print!("{}", content);
+                return Ok(());
+            }
+            let mut file = std::fs::File::open(path)?;
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            std::io::copy(&mut file, &mut out)?;
             Ok(())
         }
     }
 }
 
-fn read_content(path: &Path, lines: Option<usize>) -> Result<String> {
-    let raw = std::fs::read_to_string(path)?;
-    Ok(match lines {
-        Some(n) => last_n_lines(&raw, n),
-        None => raw,
-    })
+/// Read only the last `n` lines of `path` by scanning backwards in fixed-size
+/// chunks from EOF, avoiding loading multi-megabyte logs into memory.
+fn read_last_n_lines(path: &Path, n: usize) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if n == 0 {
+        return Ok(String::new());
+    }
+
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(String::new());
+    }
+
+    const CHUNK_SIZE: usize = 8192;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    // Ignore a single final '\n' when counting line separators so a file ending
+    // in '\n' counts N complete lines rather than N-1 plus a trailing empty.
+    let mut scan_end = file_len;
+    file.seek(SeekFrom::Start(file_len - 1))?;
+    let mut last_byte = [0u8; 1];
+    file.read_exact(&mut last_byte)?;
+    if last_byte[0] == b'\n' {
+        scan_end -= 1;
+    }
+
+    let mut remaining = scan_end;
+    let mut newlines_found = 0usize;
+    let mut start_offset = 0u64;
+
+    'outer: while remaining > 0 {
+        let to_read = (remaining as usize).min(CHUNK_SIZE);
+        remaining -= to_read as u64;
+        file.seek(SeekFrom::Start(remaining))?;
+        file.read_exact(&mut buf[..to_read])?;
+
+        for i in (0..to_read).rev() {
+            if buf[i] == b'\n' {
+                newlines_found += 1;
+                if newlines_found == n {
+                    start_offset = remaining + i as u64 + 1;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut tail = Vec::with_capacity((file_len - start_offset) as usize);
+    file.read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
 pub fn last_n_lines(text: &str, n: usize) -> String {
-    if n == 0 {
+    if n == 0 || text.is_empty() {
         return String::new();
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    let mut out = lines[start..].join("\n");
-    if text.ends_with('\n') && !out.is_empty() {
-        out.push('\n');
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    if body.is_empty() {
+        return String::new();
     }
-    out
+    match body.rmatch_indices('\n').nth(n - 1) {
+        Some((idx, _)) => text[idx + 1..].to_string(),
+        None => text.to_string(),
+    }
 }
 
 fn pipe_through(cmd: &mut Command, content: &str) -> Result<()> {
@@ -240,5 +305,39 @@ mod tests {
     #[test]
     fn last_n_lines_empty_input() {
         assert_eq!(last_n_lines("", 5), "");
+    }
+
+    #[test]
+    fn read_last_n_lines_streams_tail_across_chunk_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        // Write > 20 KiB so the 8 KiB backward scanner spans multiple chunks.
+        let mut content = String::new();
+        for i in 0..500 {
+            content.push_str(&format!("line-{i:04}: {}\n", "x".repeat(40)));
+        }
+        std::fs::write(&path, &content).unwrap();
+
+        let tail = read_last_n_lines(&path, 3).unwrap();
+        assert_eq!(tail, last_n_lines(&content, 3));
+        assert_eq!(tail.lines().count(), 3);
+        assert!(tail.contains("line-0499:"));
+        assert!(tail.contains("line-0497:"));
+        assert!(!tail.contains("line-0496:"));
+
+        assert_eq!(read_last_n_lines(&path, 0).unwrap(), "");
+    }
+
+    #[test]
+    fn read_last_n_lines_handles_empty_and_no_trailing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.log");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(read_last_n_lines(&empty, 5).unwrap(), "");
+
+        let no_nl = dir.path().join("no_nl.log");
+        std::fs::write(&no_nl, "a\nb\nc").unwrap();
+        assert_eq!(read_last_n_lines(&no_nl, 2).unwrap(), "b\nc");
+        assert_eq!(read_last_n_lines(&no_nl, 10).unwrap(), "a\nb\nc");
     }
 }

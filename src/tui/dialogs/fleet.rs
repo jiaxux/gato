@@ -183,7 +183,6 @@ struct CampaignDependencyEditor {
 /// can jump without the renderer re-deriving ownership.
 struct Row {
     line: String,
-    accent: Option<Color>,
     attention_id: Option<String>,
     session_id: Option<String>,
     checkpoint_id: Option<String>,
@@ -561,6 +560,7 @@ impl FleetDialog {
             }
         }
         let row_count = self.rows(snapshot).len();
+        self.selected = self.selected.min(row_count.saturating_sub(1));
         if self.filtering {
             match key.code {
                 KeyCode::Esc => {
@@ -587,8 +587,18 @@ impl FleetDialog {
                     self.scroll = 0;
                     return FleetDialogResult::Continue;
                 }
+                // A Ctrl chord is never text, and must not fall through to the
+                // single-letter row actions below (Ctrl+d deleting a
+                // checkpoint, Ctrl+x cancelling a trial, Ctrl+a acknowledging).
+                KeyCode::Char(_) => return FleetDialogResult::Continue,
                 _ => {}
             }
+        }
+
+        // Every single-letter binding below is a bare key; a Ctrl chord
+        // reaching here (e.g. Ctrl+d) must not trigger the matching action.
+        if matches!(key.code, KeyCode::Char(_)) && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return FleetDialogResult::Continue;
         }
 
         match key.code {
@@ -902,19 +912,34 @@ impl FleetDialog {
     }
 
     pub(crate) fn scroll_wheel(&mut self, down: bool) {
-        if let Some(editor) = &mut self.trial_contenders {
-            if down {
-                editor.cursor = (editor.cursor + 3).min(editor.choices.len().saturating_sub(1));
-            } else {
-                editor.cursor = editor.cursor.saturating_sub(3);
-            }
+        if let Some(editor) = &mut self.campaign_dependencies {
+            editor.cursor = wheel_step(editor.cursor, down, editor.choices.len());
             return;
         }
-        if down {
-            self.selected = self.selected.saturating_add(3);
-        } else {
-            self.selected = self.selected.saturating_sub(3);
+        if let Some(editor) = &mut self.trial_contenders {
+            editor.cursor = wheel_step(editor.cursor, down, editor.choices.len());
+            return;
         }
+        // Text editors own input; the list behind them must not move on wheel.
+        if self.campaign_task.is_some()
+            || self.trial_prompt.is_some()
+            || self.trial_verification.is_some()
+            || self.checkpoint_label.is_some()
+        {
+            return;
+        }
+        // `cached` holds the rows of the last render/key for the active tab
+        // and filter; guard against stale entries right after a tab/filter switch.
+        let cached_len = if self
+            .cache_key
+            .as_ref()
+            .is_some_and(|(_, tab, filter)| *tab == self.tab && *filter == self.filter)
+        {
+            self.cached.len()
+        } else {
+            0
+        };
+        self.selected = wheel_step(self.selected, down, cached_len);
     }
 
     pub(crate) fn handle_paste(&mut self, text: &str) {
@@ -960,8 +985,13 @@ impl FleetDialog {
     }
 
     fn rows(&mut self, snapshot: &FleetSnapshot) -> &[Row] {
-        let key = (snapshot.version, self.tab, self.filter.clone());
-        if self.cache_key.as_ref() == Some(&key) {
+        let hit = self
+            .cache_key
+            .as_ref()
+            .is_some_and(|(version, tab, filter)| {
+                *version == snapshot.version && *tab == self.tab && *filter == self.filter
+            });
+        if hit {
             return &self.cached;
         }
         let rows = match self.tab {
@@ -981,7 +1011,7 @@ impl FleetDialog {
                 .filter(|row| row.line.to_lowercase().contains(&needle))
                 .collect()
         };
-        self.cache_key = Some(key);
+        self.cache_key = Some((snapshot.version, self.tab, self.filter.clone()));
         &self.cached
     }
 
@@ -992,13 +1022,11 @@ impl FleetDialog {
         theme: &Theme,
         snapshot: &FleetSnapshot,
     ) {
-        let row_count = if let Some(editor) = &self.campaign_dependencies {
-            editor.choices.len()
-        } else if let Some(editor) = &self.trial_contenders {
-            editor.choices.len()
-        } else {
-            self.rows(snapshot).len()
-        };
+        // The main list's length, independent of any open sub-editor: the
+        // pickers keep their own cursor, so their choice count must never be
+        // used to clamp the main `selected` (that would silently move the row
+        // the user returns to after Esc).
+        let row_count = self.rows(snapshot).len();
         let width = area.width.saturating_sub(4).clamp(28, 110);
         let height = area.height.saturating_sub(2).clamp(10, 34);
         let dialog_area = super::centered_rect(area, width, height);
@@ -1029,17 +1057,25 @@ impl FleetDialog {
         );
 
         self.visible_rows = chunks[2].height.max(1) as usize;
-        if row_count == 0 {
-            self.selected = 0;
-        } else {
-            self.selected = self.selected.min(row_count - 1);
-        }
-        let navigation_index = self
+        let sub_editor_cursor = self
             .campaign_dependencies
             .as_ref()
-            .map(|editor| editor.cursor)
-            .or_else(|| self.trial_contenders.as_ref().map(|editor| editor.cursor))
-            .unwrap_or(self.selected);
+            .map(|editor| editor.cursor.min(editor.choices.len().saturating_sub(1)))
+            .or_else(|| {
+                self.trial_contenders
+                    .as_ref()
+                    .map(|editor| editor.cursor.min(editor.choices.len().saturating_sub(1)))
+            });
+        let navigation_index = if let Some(cursor) = sub_editor_cursor {
+            cursor
+        } else {
+            if row_count == 0 {
+                self.selected = 0;
+            } else {
+                self.selected = self.selected.min(row_count - 1);
+            }
+            self.selected
+        };
         self.scroll = self
             .scroll
             .min(navigation_index)
@@ -1155,7 +1191,7 @@ impl FleetDialog {
             .skip(self.scroll)
             .take(self.visible_rows)
             .map(|(index, row)| {
-                let mut style = Style::default().fg(row.accent.unwrap_or(theme.text));
+                let mut style = Style::default().fg(theme.text);
                 if index == selected {
                     style = style.bg(theme.selection).bold();
                 }
@@ -1510,7 +1546,6 @@ fn attention_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
                 truncate(&item.title, 28),
                 item.summary
             ),
-            accent: None,
             attention_id: Some(item.item_id.clone()),
             session_id: Some(item.session_id.clone()),
             checkpoint_id: None,
@@ -1545,7 +1580,6 @@ fn conflict_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
                 conflict.path,
                 conflict.sessions.join(", ")
             ),
-            accent: None,
             attention_id: None,
             session_id: conflict.session_ids.first().cloned(),
             checkpoint_id: None,
@@ -1559,7 +1593,6 @@ fn conflict_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
     // letting it read as a clean worktree.
     rows.extend(snapshot.scan_errors.iter().map(|error| Row {
         line: format!("unscanned  {error}"),
-        accent: None,
         attention_id: None,
         session_id: None,
         checkpoint_id: None,
@@ -1594,7 +1627,6 @@ fn readiness_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
                     verdict_label(row.verdict),
                     truncate(&row.title, 24)
                 ),
-                accent: None,
                 attention_id: None,
                 session_id: Some(row.session_id.clone()),
                 checkpoint_id: None,
@@ -1652,7 +1684,6 @@ fn campaign_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
             summary.failed,
             summary.blocked
         ),
-        accent: None,
         attention_id: None,
         session_id: None,
         checkpoint_id: None,
@@ -1673,7 +1704,6 @@ fn campaign_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
                 ""
             }
         ),
-        accent: None,
         attention_id: None,
         session_id: task.links.session_id.clone(),
         checkpoint_id: None,
@@ -1705,7 +1735,6 @@ fn budget_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
     match snapshot.limits {
         Some(limits) => rows.push(Row {
             line: format!("workers   {} of {} in use", usage.active, limits.max_active),
-            accent: None,
             attention_id: None,
             session_id: None,
             checkpoint_id: None,
@@ -1716,7 +1745,6 @@ fn budget_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
         }),
         None => rows.push(Row {
             line: "workers   no cap configured".to_string(),
-            accent: None,
             attention_id: None,
             session_id: None,
             checkpoint_id: None,
@@ -1729,7 +1757,6 @@ fn budget_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
     // Reservations stay unknown until a usage adapter reports real numbers.
     rows.push(Row {
         line: "tokens    unknown (no usage adapter connected)".to_string(),
-        accent: None,
         attention_id: None,
         session_id: None,
         checkpoint_id: None,
@@ -1740,7 +1767,6 @@ fn budget_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
     });
     rows.extend(snapshot.rejected.iter().map(|title| Row {
         line: format!("over cap  {title}"),
-        accent: None,
         attention_id: None,
         session_id: None,
         checkpoint_id: None,
@@ -1769,7 +1795,6 @@ fn trial_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
                     .map(|recipe| format!(" · verify {}", truncate(&recipe.command, 24)))
                     .unwrap_or_default(),
             ),
-            accent: None,
             attention_id: None,
             session_id: trial.session_ids.first().cloned(),
             checkpoint_id: None,
@@ -1825,7 +1850,6 @@ fn trial_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
                     contender_state_label(contender.state),
                     truncate(&contender.tool, 16),
                 ),
-                accent: None,
                 attention_id: None,
                 session_id: contender.session_id.clone(),
                 checkpoint_id: None,
@@ -1893,7 +1917,6 @@ fn checkpoint_rows(snapshot: &FleetSnapshot) -> Vec<Row> {
                     truncate(&checkpoint.label, 14),
                     tail
                 ),
-                accent: None,
                 attention_id: None,
                 session_id: checkpoint
                     .session_available
@@ -1914,6 +1937,15 @@ fn checkpoint_state_label(state: CheckpointState) -> &'static str {
         CheckpointState::Materializing => "capturing",
         CheckpointState::Complete => "complete",
         CheckpointState::Incomplete => "incomplete",
+    }
+}
+
+/// One mouse-wheel notch moves three rows, clamped to `[0, len)`.
+fn wheel_step(current: usize, down: bool, len: usize) -> usize {
+    if down {
+        current.saturating_add(3).min(len.saturating_sub(1))
+    } else {
+        current.saturating_sub(3)
     }
 }
 
@@ -2424,6 +2456,247 @@ mod tests {
             press(&mut dialog, KeyCode::Char('f'), &snapshot),
             FleetDialogResult::Continue
         ));
+    }
+
+    fn ctrl(dialog: &mut FleetDialog, c: char, snapshot: &FleetSnapshot) -> FleetDialogResult {
+        dialog.handle_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            snapshot,
+        )
+    }
+
+    fn checkpoint_row(id: &str) -> CheckpointRow {
+        CheckpointRow {
+            checkpoint_id: id.into(),
+            session_id: "one".into(),
+            session_available: true,
+            title: "carthage".into(),
+            label: "baseline".into(),
+            snapshot_ref: "123456789abc".into(),
+            created_at_ms: 10,
+            state: CheckpointState::Complete,
+            detail: None,
+        }
+    }
+
+    fn running_trial_snapshot() -> FleetSnapshot {
+        let mut request = crate::trials::TrialCreateRequest::new(
+            uuid::Uuid::new_v4().to_string(),
+            "compare implementations",
+            ["claude".to_string(), "codex".to_string()],
+            "default",
+        )
+        .unwrap();
+        request.manifest.state = TrialState::Running;
+        let mut snapshot = snapshot();
+        snapshot.trials = vec![request.manifest.summary()];
+        snapshot
+    }
+
+    fn render_dialog(dialog: &mut FleetDialog, snapshot: &FleetSnapshot, w: u16, h: u16) {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let theme = load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| dialog.render(f, f.area(), &theme, snapshot))
+            .unwrap();
+    }
+
+    #[test]
+    fn ctrl_chords_in_filter_mode_do_not_trigger_row_actions() {
+        // Attention: Ctrl+a must not acknowledge.
+        let snapshot = snapshot();
+        let mut dialog = FleetDialog::new();
+        press(&mut dialog, KeyCode::Char('/'), &snapshot);
+        assert!(matches!(
+            ctrl(&mut dialog, 'a', &snapshot),
+            FleetDialogResult::Continue
+        ));
+        assert!(dialog.filtering && dialog.filter.is_empty());
+
+        // Checkpoints: Ctrl+d must not delete.
+        let mut snapshot = self::snapshot();
+        snapshot.checkpoints.push(checkpoint_row("checkpoint-1"));
+        let mut dialog = FleetDialog::new();
+        press(&mut dialog, KeyCode::Left, &snapshot);
+        press(&mut dialog, KeyCode::Char('/'), &snapshot);
+        assert!(matches!(
+            ctrl(&mut dialog, 'd', &snapshot),
+            FleetDialogResult::Continue
+        ));
+        assert!(dialog.filter.is_empty(), "a Ctrl chord is not filter text");
+
+        // Trials: Ctrl+x must not cancel a running trial.
+        let snapshot = running_trial_snapshot();
+        let mut dialog = FleetDialog::new();
+        for _ in 0..5 {
+            press(&mut dialog, KeyCode::Tab, &snapshot);
+        }
+        press(&mut dialog, KeyCode::Char('/'), &snapshot);
+        assert!(matches!(
+            ctrl(&mut dialog, 'x', &snapshot),
+            FleetDialogResult::Continue
+        ));
+        // The bare key outside the filter still cancels (binding preserved).
+        press(&mut dialog, KeyCode::Enter, &snapshot);
+        assert!(matches!(
+            press(&mut dialog, KeyCode::Char('x'), &snapshot),
+            FleetDialogResult::CancelTrial { .. }
+        ));
+    }
+
+    #[test]
+    fn ctrl_chords_outside_filter_mode_do_not_trigger_row_actions() {
+        let mut snapshot = snapshot();
+        snapshot.checkpoints.push(checkpoint_row("checkpoint-1"));
+        let mut dialog = FleetDialog::new();
+        assert!(matches!(
+            ctrl(&mut dialog, 'a', &snapshot),
+            FleetDialogResult::Continue
+        ));
+        press(&mut dialog, KeyCode::Left, &snapshot);
+        for c in ['d', 'r', 'f', 'i', 'e', 't', 'c', 'j', 'G'] {
+            assert!(
+                matches!(ctrl(&mut dialog, c, &snapshot), FleetDialogResult::Continue),
+                "Ctrl+{c} must be inert"
+            );
+        }
+        assert!(dialog.checkpoint_label.is_none() && dialog.trial_prompt.is_none());
+        assert_eq!(dialog.tab, FleetTab::Checkpoints);
+        assert!(matches!(
+            press(&mut dialog, KeyCode::Char('d'), &snapshot),
+            FleetDialogResult::DeleteCheckpoint { .. }
+        ));
+    }
+
+    #[test]
+    fn scroll_wheel_clamps_selection_to_the_list() {
+        let snapshot = snapshot();
+        let mut dialog = FleetDialog::new();
+        render_dialog(&mut dialog, &snapshot, 120, 40);
+        for _ in 0..10 {
+            dialog.scroll_wheel(true);
+        }
+        assert_eq!(dialog.selected, 1, "two attention rows");
+        dialog.scroll_wheel(false);
+        assert_eq!(dialog.selected, 0);
+
+        // An empty list pins the selection at zero.
+        let empty = FleetSnapshot::default();
+        let mut dialog = FleetDialog::new();
+        render_dialog(&mut dialog, &empty, 120, 40);
+        dialog.scroll_wheel(true);
+        assert_eq!(dialog.selected, 0);
+    }
+
+    #[test]
+    fn scroll_wheel_routes_to_sub_editors() {
+        let snapshot = snapshot();
+        let mut dialog = FleetDialog::new();
+        render_dialog(&mut dialog, &snapshot, 120, 40);
+        dialog.campaign_dependencies = Some(CampaignDependencyEditor {
+            campaign_id: "campaign-1".into(),
+            title: "Ship".into(),
+            session_id: None,
+            choices: (0..5)
+                .map(|i| CampaignDependencyChoice {
+                    task_id: format!("task-{i}"),
+                    title: format!("Task {i}"),
+                    selected: false,
+                })
+                .collect(),
+            cursor: 0,
+        });
+        dialog.scroll_wheel(true);
+        dialog.scroll_wheel(true);
+        assert_eq!(dialog.campaign_dependencies.as_ref().unwrap().cursor, 4);
+        assert_eq!(dialog.selected, 0, "main list untouched");
+
+        // Text editors swallow the wheel without moving the main list.
+        dialog.campaign_dependencies = None;
+        dialog.trial_prompt = Some(TrialPromptEditor {
+            checkpoint_id: "c".into(),
+            session_id: "one".into(),
+            prompt: String::new(),
+        });
+        dialog.scroll_wheel(true);
+        assert_eq!(dialog.selected, 0);
+
+        dialog.trial_prompt = None;
+        dialog.checkpoint_label = Some(String::new());
+        dialog.scroll_wheel(true);
+        assert_eq!(dialog.selected, 0);
+    }
+
+    #[test]
+    fn sub_editor_render_does_not_clobber_main_selection() {
+        let snapshot = snapshot();
+        let mut dialog = FleetDialog::new();
+        press(&mut dialog, KeyCode::Down, &snapshot);
+        assert_eq!(dialog.selected, 1);
+        // One choice: clamping the main selection to the picker would reset it.
+        dialog.campaign_dependencies = Some(CampaignDependencyEditor {
+            campaign_id: "campaign-1".into(),
+            title: "Ship".into(),
+            session_id: None,
+            choices: vec![CampaignDependencyChoice {
+                task_id: "task-1".into(),
+                title: "Foundation".into(),
+                selected: false,
+            }],
+            cursor: 0,
+        });
+        render_dialog(&mut dialog, &snapshot, 120, 40);
+        assert_eq!(dialog.selected, 1);
+
+        dialog.campaign_dependencies = None;
+        dialog.trial_contenders = Some(TrialContenderEditor {
+            checkpoint_id: "c".into(),
+            session_id: "one".into(),
+            prompt: "p".into(),
+            verification_command: "true".into(),
+            choices: vec![TrialToolChoice {
+                label: "codex".into(),
+                tool: "codex".into(),
+                selected: true,
+            }],
+            cursor: 0,
+        });
+        render_dialog(&mut dialog, &snapshot, 120, 40);
+        assert_eq!(dialog.selected, 1);
+    }
+
+    #[test]
+    fn render_tiny_areas_does_not_panic() {
+        let snapshot = snapshot();
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut dialog = FleetDialog::new();
+            render_dialog(&mut dialog, &snapshot, w, h);
+            press(&mut dialog, KeyCode::Down, &snapshot);
+            render_dialog(&mut dialog, &snapshot, w, h);
+            dialog.campaign_dependencies = Some(CampaignDependencyEditor {
+                campaign_id: "campaign-1".into(),
+                title: "Ship".into(),
+                session_id: None,
+                choices: Vec::new(),
+                cursor: 0,
+            });
+            render_dialog(&mut dialog, &snapshot, w, h);
+        }
+    }
+
+    #[test]
+    fn row_cache_rebuilds_on_filter_change_only() {
+        let snapshot = snapshot();
+        let mut dialog = FleetDialog::new();
+        assert_eq!(dialog.rows(&snapshot).len(), 2);
+        dialog.filter = "rome".into();
+        assert_eq!(dialog.rows(&snapshot).len(), 1);
+        dialog.filter.clear();
+        assert_eq!(dialog.rows(&snapshot).len(), 2);
     }
 
     #[test]

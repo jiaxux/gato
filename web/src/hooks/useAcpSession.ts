@@ -7,11 +7,12 @@
 // cancelPrompt are surfaced via state.lastError so the user gets a
 // dismissible banner instead of a silently-lost action.
 
-import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import {
   appendElicitationAnswerRow,
   applyEvent,
   applyReducedState,
+  dropFailedOptimisticRows,
   emptyAcpState,
   deriveTurnActive,
   mergePrependedActivity,
@@ -27,7 +28,6 @@ import {
   type AcpAttachment,
   type AcpFrame,
   type AcpState,
-  type BackgroundAgent,
   type ElicitationResolution,
   type PromptAttachmentInput,
   type QueuedPrompt,
@@ -38,14 +38,26 @@ import {
 import { getOrCreateDeviceBindingSecret } from "../lib/deviceBinding";
 import { safeSetItem } from "../lib/safeStorage";
 import {
+  STATE_CACHE_CAP,
+  notifyAcpStateListeners,
+  registerAcpPersistCanceler,
+  stateCache,
+} from "../lib/acpStateCache";
+import {
   STORAGE_KEY_PREFIX,
   STATE_TTL_MS,
-  clearQueueCount,
   persistAcpMeta,
   setQueueCount,
   setRateLimit,
   type PersistedEntry,
 } from "../lib/acpStateStorage";
+
+export {
+  clearAcpCache,
+  registerAcpCacheCleanup,
+  subscribeAcpState,
+  useBackgroundAgents,
+} from "../lib/acpStateCache";
 import { getToken } from "../lib/token";
 import {
   clearServerQueue,
@@ -70,6 +82,11 @@ type PromptSendResult =
    *  optimistic transcript row becomes a queue row. See Tier 3 in
    *  `docs/development/server-owned-prompt-dispatch.md`. */
   | { kind: "queued"; queuedId: string }
+  /** Transient 503 worker_not_ready while a dormant/starting worker comes
+   *  online: the optimistic row was rolled back and the error banner
+   *  suppressed, so the caller must enqueue the prompt regardless of
+   *  `state.workerIdleStopped`. */
+  | { kind: "worker_not_ready" }
   | { kind: "retryable_failure" }
   | { kind: "non_retryable_failure" };
 
@@ -164,20 +181,6 @@ export type Action =
 // LRU position). `clearAcpCache(id?)` is exported so the
 // session-delete handler and logout flow can drop stale entries
 // instead of waiting for them to age out.
-const STATE_CACHE_CAP = 12;
-const stateCache = new Map<string, AcpState>();
-
-// Auxiliary module-level caches (e.g. StructuredView's TOOL_CALL_TIMES) that
-// register for full-clear cleanup without creating circular imports.
-const cacheCleanupCallbacks = new Set<() => void>();
-
-export function registerAcpCacheCleanup(cb: () => void): () => void {
-  cacheCleanupCallbacks.add(cb);
-  return () => {
-    cacheCleanupCallbacks.delete(cb);
-  };
-}
-
 function storageKey(sessionId: string): string {
   return STORAGE_KEY_PREFIX + sessionId;
 }
@@ -351,29 +354,6 @@ function loadPersistedState(sessionId: string): AcpState | undefined {
   }
 }
 
-function dropPersistedState(sessionId: string): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.removeItem(storageKey(sessionId));
-  } catch {
-    // ignore
-  }
-}
-
-function dropAllPersistedState(): void {
-  if (typeof window === "undefined") return;
-  try {
-    const toRemove: string[] = [];
-    for (let i = 0; i < window.localStorage.length; i++) {
-      const k = window.localStorage.key(i);
-      if (k && k.startsWith(STORAGE_KEY_PREFIX)) toRemove.push(k);
-    }
-    for (const k of toRemove) window.localStorage.removeItem(k);
-  } catch {
-    // ignore
-  }
-}
-
 let sweptStorage = false;
 let sweepScheduled = false;
 function sweepExpiredStorage(): void {
@@ -445,7 +425,7 @@ function cacheGet(sessionId: string): AcpState | undefined {
     // persisted agents until something else calls `cacheSet`. Wake it.
     // Deferred so the notify never fires during a render that called
     // `cacheGet` (e.g. the reducer initializer).
-    queueMicrotask(() => notifyStateListeners(sessionId));
+    queueMicrotask(() => notifyAcpStateListeners(sessionId));
     return persisted;
   }
   return undefined;
@@ -472,6 +452,8 @@ function cancelPendingPersist(sessionId?: string): void {
     pendingPersists.delete(sessionId);
   }
 }
+
+registerAcpPersistCanceler(cancelPendingPersist);
 
 function flushPendingPersist(sessionId?: string): void {
   if (sessionId === undefined) {
@@ -518,65 +500,8 @@ function cacheSet(sessionId: string, value: AcpState): void {
   setQueueCount(sessionId, value.queuedPrompts.length);
   setRateLimit(sessionId, value.rateLimit);
   schedulePersistState(sessionId, value);
-  notifyStateListeners(sessionId);
+  notifyAcpStateListeners(sessionId);
 }
-
-// Lightweight per-session subscription over `stateCache` so a component
-// that is NOT a child of <StructuredView> (the Background agents panel
-// lives in a sibling Dock) can read derived ACP state without opening a
-// second WebSocket. Notified on every `cacheSet`; consumers diff by
-// reference in their `getSnapshot`, so a no-op change costs nothing.
-const stateListeners = new Map<string, Set<() => void>>();
-
-function notifyStateListeners(sessionId: string): void {
-  const set = stateListeners.get(sessionId);
-  if (!set) return;
-  for (const cb of set) cb();
-}
-
-/** Subscribe to ACP-state changes for `sessionId`. Returns an unsubscribe. */
-function subscribeAcpState(sessionId: string, cb: () => void): () => void {
-  let set = stateListeners.get(sessionId);
-  if (!set) {
-    set = new Set();
-    stateListeners.set(sessionId, set);
-  }
-  set.add(cb);
-  return () => {
-    const s = stateListeners.get(sessionId);
-    if (!s) return;
-    s.delete(cb);
-    if (s.size === 0) stateListeners.delete(sessionId);
-  };
-}
-
-/** Non-mutating peek at cached state (no LRU touch; safe in getSnapshot). */
-function peekAcpState(sessionId: string): AcpState | undefined {
-  return stateCache.get(sessionId);
-}
-
-const EMPTY_BACKGROUND_AGENTS: BackgroundAgent[] = [];
-
-/** Read the live background-agents list for a session. Sibling-safe (no
- *  extra WebSocket); reuses the single subscription <StructuredView>
- *  already holds. Re-renders only when the list reference changes. */
-export function useBackgroundAgents(sessionId: string | null): BackgroundAgent[] {
-  const subscribe = useCallback(
-    (cb: () => void) => (sessionId ? subscribeAcpState(sessionId, cb) : () => {}),
-    [sessionId],
-  );
-  const getSnapshot = useCallback(
-    () =>
-      sessionId ? (peekAcpState(sessionId)?.backgroundAgents ?? EMPTY_BACKGROUND_AGENTS) : EMPTY_BACKGROUND_AGENTS,
-    [sessionId],
-  );
-  return useSyncExternalStore(subscribe, getSnapshot);
-}
-
-/** Drop a session's cached state (or the entire cache when called
- *  with no argument). Call from the session-delete handler so the
- *  next session created with the same id doesn't briefly show the
- *  prior transcript on remount. */
 /** How far back of a seq overlap `fetchReplay` requests on every call.
  *  Catches events that landed in the broadcast tail without being
  *  applied by the reducer (e.g. WS connect drain races against the
@@ -614,23 +539,32 @@ type ReplayPageResponse = {
   has_more?: boolean;
 };
 
-export function clearAcpCache(sessionId?: string): void {
-  cancelPendingPersist(sessionId);
-  if (sessionId === undefined) {
-    stateCache.clear();
-    dropAllPersistedState();
-    clearQueueCount();
-    for (const cb of cacheCleanupCallbacks) cb();
-  } else {
-    stateCache.delete(sessionId);
-    dropPersistedState(sessionId);
-    clearQueueCount(sessionId);
-  }
-}
-
 function initialState(sessionId: string | null): AcpState {
   if (!sessionId) return emptyAcpState();
   return cacheGet(sessionId) ?? emptyAcpState();
+}
+
+/** Pairs reducer state with the session id that owns it so a state update
+ *  coinciding with a `sessionId` prop swap always persists under its true
+ *  owner and can never overwrite the newly-selected session's cache entry. */
+interface OwnedAcpState {
+  ownerSessionId: string | null;
+  state: AcpState;
+}
+
+type OwnedAction = Action | { kind: "__hydrate_session"; sessionId: string | null; state: AcpState };
+
+function ownedInitialState(sessionId: string | null): OwnedAcpState {
+  return { ownerSessionId: sessionId, state: initialState(sessionId) };
+}
+
+function ownedReducer(prev: OwnedAcpState, action: OwnedAction): OwnedAcpState {
+  if (action.kind === "__hydrate_session") {
+    if (prev.ownerSessionId === action.sessionId && prev.state === action.state) return prev;
+    return { ownerSessionId: action.sessionId, state: action.state };
+  }
+  const nextState = reducer(prev.state, action);
+  return nextState === prev.state ? prev : { ownerSessionId: prev.ownerSessionId, state: nextState };
 }
 
 export function acpHookReducer(state: AcpState, action: Action): AcpState {
@@ -640,7 +574,7 @@ export function acpHookReducer(state: AcpState, action: Action): AcpState {
 /** Outcome of an approval-resolve POST: the card should clear, or an
  *  error banner should show. Pure so it can be unit-tested without the
  *  full hook. See #1821. */
-export type ApprovalResolveOutcome = { kind: "resolved" } | { kind: "error"; message: string };
+type ApprovalResolveOutcome = { kind: "resolved" } | { kind: "error"; message: string };
 
 /** Classify an approval-resolve response. A 204 (ok) or a 404 whose body
  *  names *this* nonce both mean "this card is done" and clear it; any other
@@ -699,11 +633,29 @@ function settleInflightPrompt(state: AcpState, id: string): AcpState {
   };
 }
 
-function pruneOptimisticRows(state: AcpState): AcpState {
+function markOptimisticRowFailed(rows: ActivityRow[], id: string): ActivityRow[] {
+  const idx = rows.findIndex((r) => r.id === id);
+  if (idx === -1 || rows[idx]!.sendFailed) return rows;
+  const next = rows.slice();
+  next[idx] = { ...rows[idx]!, sendFailed: true };
+  return next;
+}
+
+function pruneOptimisticRows(state: AcpState, appendedRows?: readonly ActivityRow[]): AcpState {
   if (state.optimisticRows.length === 0) return state;
+  let optimistic = state.optimisticRows;
+  if (appendedRows) {
+    for (const row of appendedRows) {
+      if (row.kind === "session_cleared") {
+        optimistic = dropFailedOptimisticRows(optimistic);
+      } else if (row.kind === "user_prompt") {
+        optimistic = dropFailedOptimisticRows(optimistic, row.id);
+      }
+    }
+  }
   const serverIds = new Set(state.activity.map((r) => r.id));
-  const kept = state.optimisticRows.filter((o) => !serverIds.has(o.id));
-  if (kept.length === state.optimisticRows.length) return state;
+  const kept = optimistic.filter((o) => !serverIds.has(o.id));
+  if (kept.length === state.optimisticRows.length && optimistic === state.optimisticRows) return state;
   return { ...state, optimisticRows: kept };
 }
 
@@ -726,7 +678,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
             rows.push((actions[k] as { kind: "transcript_append"; row: ActivityRow }).row);
           }
           const merged = mergeServerRows(next.activity, rows);
-          next = merged === next.activity ? next : pruneOptimisticRows({ ...next, activity: merged });
+          next = merged === next.activity ? next : pruneOptimisticRows({ ...next, activity: merged }, rows);
           i = j - 1;
         }
       } else {
@@ -784,7 +736,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
   }
   if (action.kind === "transcript_append") {
     const merged = mergeServerRows(state.activity, [action.row]);
-    return merged === state.activity ? state : pruneOptimisticRows({ ...state, activity: merged });
+    return merged === state.activity ? state : pruneOptimisticRows({ ...state, activity: merged }, [action.row]);
   }
   if (action.kind === "transcript_patch") {
     return pruneOptimisticRows({ ...state, activity: patchServerRow(state.activity, action.row) });
@@ -885,9 +837,12 @@ export function reducer(state: AcpState, action: Action): AcpState {
       attachments: action.attachments && action.attachments.length > 0 ? action.attachments : undefined,
       at: new Date().toISOString(),
     };
+    // Drop any settled failed optimistic rows from earlier turns so they
+    // never float below this new prompt (#97 P0 #4).
+    const baseOptimistic = dropFailedOptimisticRows(state.optimisticRows);
     return {
       ...state,
-      optimisticRows: state.optimisticRows.concat(row),
+      optimisticRows: baseOptimistic.concat(row),
       // A fresh prompt clears stale errors: the user has indicated they're
       // trying again, so don't keep nagging them.
       startupError: null,
@@ -902,16 +857,24 @@ export function reducer(state: AcpState, action: Action): AcpState {
   if (action.kind === "prompt_send_rejected") {
     // The prompt POST was rejected with a 4xx (for example unsupported
     // attachments), so no `UserPromptSent` will ever acknowledge this id.
-    // Settle it so Stop unlocks. The overlay row deliberately stays so the
-    // user still sees what they tried to send.
-    return settleInflightPrompt({ ...state, inFlightTool: null }, action.id);
+    // Settle it so Stop unlocks. The overlay row stays visible until the next
+    // prompt or `/clear`, then drops so it never floats below later turns.
+    const optimisticRows = markOptimisticRowFailed(state.optimisticRows, action.id);
+    return settleInflightPrompt({ ...state, inFlightTool: null, optimisticRows }, action.id);
   }
   if (action.kind === "settle_inflight_prompt") {
     // Every other POST outcome that no `UserPromptSent` will follow: a 5xx,
     // a network exception, a daemon `queued` disposition. Without this the
     // optimistic id latches the spinner forever, which is the same defect
-    // class as #3417 arriving by a different route.
-    return settleInflightPrompt(state, action.id);
+    // class as #3417 arriving by a different route. Mark the row as failed
+    // only while it was still in flight (not already acknowledged by a
+    // `UserPromptSent` echo) so it retires on the next prompt or `/clear`.
+    if (!state.inflightPromptIds.includes(action.id)) return state;
+    const optimisticRows = markOptimisticRowFailed(state.optimisticRows, action.id);
+    return settleInflightPrompt(
+      optimisticRows === state.optimisticRows ? state : { ...state, optimisticRows },
+      action.id,
+    );
   }
   if (action.kind === "rollback_optimistic_prompt") {
     // A transient send failure (worker_not_ready 503 while resuming) re-queues
@@ -1061,7 +1024,7 @@ export function transcriptDeltaAction(delta: TranscriptDelta, sessionId: string)
   return null;
 }
 
-export type ConnectionStatus = "connecting" | "open" | "closed" | "error";
+type ConnectionStatus = "connecting" | "open" | "closed" | "error";
 
 /** Reconnect backoff: 1s, 2s, 4s, 8s, 16s, 30s, 30s (cap). Seven
  *  attempts cover the common mobile-background / Cloudflare-idle /
@@ -1161,7 +1124,8 @@ export function useAcpSession(
   useEffect(() => {
     scheduleSweepExpiredStorage();
   }, []);
-  const [state, dispatch] = useReducer(reducer, sessionId, initialState);
+  const [ownedState, dispatch] = useReducer(ownedReducer, sessionId, ownedInitialState);
+  const state = ownedState.state;
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   // Mirror the triage timestamps onto refs so `sendPrompt`'s wake
   // step always sees the freshest value without forcing a re-create
@@ -1197,10 +1161,12 @@ export function useAcpSession(
   // Use a ref so the effect doesn't depend on sessionId directly,
   // satisfying react-you-might-not-need-an-effect/no-event-handler.
   const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
+  useLayoutEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
   useEffect(() => {
-    if (sessionIdRef.current) cacheSet(sessionIdRef.current, state);
-  }, [state]);
+    if (ownedState.ownerSessionId) cacheSet(ownedState.ownerSessionId, ownedState.state);
+  }, [ownedState]);
   const wsRef = useRef<WebSocket | null>(null);
   // Auto-reconnect machinery (#1130). retryCountRef is the persistent
   // attempt counter across `onclose` -> scheduled `connect()` cycles;
@@ -1231,10 +1197,12 @@ export function useAcpSession(
   // The ref is updated inside an effect (not during render) to keep
   // the react-hooks linter happy; fetchReplay only ever runs from
   // an event handler or another effect, so the one-tick lag is fine.
-  const lastSeqRef = useRef(0);
+  const lastSeqRef = useRef(state.lastSeq);
   useEffect(() => {
-    lastSeqRef.current = state.lastSeq;
-  }, [state.lastSeq]);
+    if (ownedState.ownerSessionId === sessionIdRef.current) {
+      lastSeqRef.current = ownedState.state.lastSeq;
+    }
+  }, [ownedState.ownerSessionId, ownedState.state.lastSeq]);
   // Mirror the queue so the one-time server-migration read (below) sees the
   // current rows without a stale closure or a queue-sized dep array.
   const queuedPromptsRef = useRef(state.queuedPrompts);
@@ -1245,10 +1213,12 @@ export function useAcpSession(
   // load watermark so `loadOlder` (a stable callback) reads it without
   // re-creating. `hasMoreOlder` / `loadingOlder` drive the scroll-up
   // affordance and guard against concurrent fetches.
-  const oldestSeqRef = useRef(0);
+  const oldestSeqRef = useRef(state.oldestSeq);
   useEffect(() => {
-    oldestSeqRef.current = state.oldestSeq;
-  }, [state.oldestSeq]);
+    if (ownedState.ownerSessionId === sessionIdRef.current) {
+      oldestSeqRef.current = ownedState.state.oldestSeq;
+    }
+  }, [ownedState.ownerSessionId, ownedState.state.oldestSeq]);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
   const hasMoreOlderRef = useRef(false);
   useEffect(() => {
@@ -1256,6 +1226,17 @@ export function useAcpSession(
   }, [hasMoreOlder]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const loadingOlderRef = useRef(false);
+  // Reset older-paging refs synchronously on sessionId commit (before effects)
+  // so a session switch never reads the previous session's flags.
+  useLayoutEffect(() => {
+    hasMoreOlderRef.current = false;
+    loadingOlderRef.current = false;
+  }, [sessionId]);
+  // Handle installed by the active session effect so visibilitychange->hidden
+  // / pagehide can flush any rAF-buffered WS actions before persisting.
+  const flushWsQueueRef = useRef<(() => void) | null>(null);
+  // Deduplicates overlapping `lagged` recovery replays within a single dial.
+  const laggedReplayRef = useRef<{ sid: string; gen: number; rerun: boolean } | null>(null);
   // Flips true the first time the WS opens for this session and
   // resets on session change. Lets the SystemNotices banner copy
   // distinguish "first connect, worker still spawning" from
@@ -1373,9 +1354,11 @@ export function useAcpSession(
       const onVisChange = () => {
         if (document.visibilityState === "hidden") {
           wasHiddenRef.current = true;
-          // Flush any debounced localStorage snapshot before iOS suspends
-          // or evicts the PWA, and pause retry/countdown timers so the
-          // backgrounded app does not wake the CPU or exhaust retries.
+          // Flush any rAF-buffered WS frames before the browser pauses rAF
+          // in background, then flush any debounced localStorage snapshot
+          // before iOS suspends or evicts the PWA, and pause retry/countdown
+          // timers so the backgrounded app does not wake the CPU.
+          flushWsQueueRef.current?.();
           flushPendingPersist();
           clearRetryTimers();
           return;
@@ -1393,6 +1376,7 @@ export function useAcpSession(
       };
       const onPageHide = () => {
         wasHiddenRef.current = true;
+        flushWsQueueRef.current?.();
         flushPendingPersist();
         clearRetryTimers();
       };
@@ -1449,7 +1433,9 @@ export function useAcpSession(
   // it while `turnActive` is true (false on a freshly-mounted hook).
   const lastActivityRef = useRef<number>(0);
 
-  const fetchReplay = useCallback(async (sid: string) => {
+  const fetchReplay = useCallback(async (sid: string, expectedGen: number) => {
+    const isCurrent = () => sessionIdRef.current === sid && dialGenRef.current === expectedGen;
+    if (!isCurrent()) return;
     try {
       // Cold open (cache miss, nothing loaded): recent-first. Render the
       // most recent page immediately and page older history lazily on
@@ -1473,8 +1459,10 @@ export function useAcpSession(
             credentials: "same-origin",
           }),
         ]);
+        if (!isCurrent()) return;
         if (!tailRes.ok) return;
         const tail = (await tailRes.json()) as ReplayPageResponse;
+        if (!isCurrent()) return;
         if (tail.lost) {
           dispatch({ kind: "lagged", skipped: tail.highest_seq });
           return;
@@ -1485,13 +1473,20 @@ export function useAcpSession(
         // cursors untouched so the next hydrate retries the same page.
         if (!tailRowsRes.ok) return;
         const tailRows = ((await tailRowsRes.json()) as ReplayPageResponse).rows ?? [];
+        if (!isCurrent()) return;
+        const nextOldest = tail.next_cursor ?? 0;
         dispatch({
           kind: "frames",
           frames: tail.frames ?? [],
           rows: tailRows.filter(webRendersServerRow).map((r) => transcriptRowToActivity(r, sid)),
-          oldestSeq: tail.next_cursor ?? 0,
+          oldestSeq: nextOldest,
         });
-        setHasMoreOlder(tail.has_more ?? false);
+        if (oldestSeqRef.current === 0 && nextOldest > 0) {
+          oldestSeqRef.current = nextOldest;
+        }
+        const more = tail.has_more ?? false;
+        hasMoreOlderRef.current = more;
+        setHasMoreOlder(more);
         // Advance the seq ref synchronously (the [state.lastSeq] effect
         // mirror lags a render tick) so the WS dial that follows this
         // awaited call subscribes with `since = highest_seq` and the
@@ -1509,8 +1504,10 @@ export function useAcpSession(
             `/api/sessions/${encodeURIComponent(sid)}/acp/replay?since=0&limit=${HANDSHAKE_PREFIX_SIZE}`,
             { credentials: "same-origin" },
           );
+          if (!isCurrent()) return;
           if (hsRes.ok) {
             const hs = (await hsRes.json()) as ReplayPageResponse;
+            if (!isCurrent()) return;
             if ((hs.frames ?? []).length > 0) dispatch({ kind: "handshake", frames: hs.frames });
           }
         }
@@ -1523,13 +1520,14 @@ export function useAcpSession(
       // window, etc.) get a second chance. The reducer's
       // `frame.seq <= state.lastSeq` dedupe drops the overlap, so
       // this is idempotent. See #1100.
-      const firstSince = Math.max(0, lastSeqRef.current - REPLAY_OVERLAP);
+      let firstSince = Math.max(0, lastSeqRef.current - REPLAY_OVERLAP);
       let cursor = firstSince;
       // Snapshot the highest seq seen on the first page and stop there:
       // events appended after replay began arrive over the live WS and
       // are deduped, so chasing them here would never converge on a
       // busy session. Captured from page one's `highest_seq`.
       let target: number | null = null;
+      let didSeqReset = false;
       for (;;) {
         // Same two-projection fetch as the cold tail: default frames for the
         // control reducer, `view=rows` for the server-owned transcript.
@@ -1540,24 +1538,35 @@ export function useAcpSession(
             credentials: "same-origin",
           }),
         ]);
+        if (!isCurrent()) return;
         // Both legs page the same window, so a failure on either one has to
         // stop the loop: advancing the cursor past a page whose rows never
         // arrived leaves a hole nothing refetches.
         if (!res.ok || !rowsRes.ok) return;
         const data = (await res.json()) as ReplayPageResponse;
         const pageRows = ((await rowsRes.json()) as ReplayPageResponse).rows ?? [];
+        if (!isCurrent()) return;
         if (target === null) {
-          target = data.highest_seq;
           // Detect a server-side seq reset: the supervisor's per-session
           // counter has been forgotten (acp_disable → acp_enable,
           // or session delete+recreate with the same id), so the new
-          // conversation is starting fresh from seq=1. Without this reset
-          // the client-side dedupe would drop the new events because
-          // `frame.seq <= state.lastSeq` is true. Only meaningful on the
-          // first page, where `cursor` is the client's resume point.
-          if (data.highest_seq < firstSince) {
+          // conversation is starting fresh from seq=1. Because we queried
+          // `since = firstSince > highest_seq`, this page returned empty
+          // frames; reset client state and re-fetch from seq=0 so we recover
+          // 1..highest_seq and don't dial WS with the stale high cursor.
+          if (!didSeqReset && data.highest_seq < firstSince) {
+            didSeqReset = true;
             dispatch({ kind: "reset" });
+            lastSeqRef.current = 0;
+            oldestSeqRef.current = 0;
+            hasMoreOlderRef.current = false;
+            setHasMoreOlder(false);
+            firstSince = 0;
+            cursor = 0;
+            target = null;
+            continue;
           }
+          target = data.highest_seq;
         }
         // Honor `lost` on every page: a retention prune between pages
         // can open a real gap after page one, so surface it via the
@@ -1580,6 +1589,13 @@ export function useAcpSession(
           continue;
         }
         break;
+      }
+      if (!isCurrent()) return;
+      // Synchronously advance `lastSeqRef` before `connect()` dials the WS:
+      // the `[state.lastSeq]` effect lags a render tick, so without this the
+      // WS would subscribe with the pre-replay cursor and re-download the delta.
+      if (target !== null && target > lastSeqRef.current) {
+        lastSeqRef.current = target;
       }
       dispatch({ kind: "lagged_resolved" });
     } catch {
@@ -1607,19 +1623,32 @@ export function useAcpSession(
         `/api/sessions/${encodeURIComponent(sid)}/acp/replay?before=${before}&limit=${REPLAY_PAGE_SIZE}&view=rows`,
         { credentials: "same-origin" },
       );
+      if (sessionIdRef.current !== sid) return;
       if (!res.ok) return;
       const data = (await res.json()) as ReplayPageResponse;
+      if (sessionIdRef.current !== sid) return;
       const rows = (data.rows ?? []).filter(webRendersServerRow).map((r) => transcriptRowToActivity(r, sid));
-      if (rows.length > 0) {
-        dispatch({ kind: "prepend", rows, oldestSeq: data.next_cursor ?? before });
+      const nextCursor = data.next_cursor;
+      // Dispatch `prepend` even on a 0-row page (e.g. a page containing only
+      // control / filtered `notice` frames) whenever `next_cursor` advances
+      // downward, so `oldestSeq` lowers and the next scroll-up doesn't loop on
+      // the same `before` cursor forever.
+      if (rows.length > 0 || (nextCursor != null && nextCursor < before)) {
+        const nextOldest = nextCursor ?? before;
+        oldestSeqRef.current = nextOldest;
+        dispatch({ kind: "prepend", rows, oldestSeq: nextOldest });
       }
-      setHasMoreOlder(data.has_more ?? false);
+      const more = data.has_more ?? false;
+      hasMoreOlderRef.current = more;
+      setHasMoreOlder(more);
     } catch {
       // Leave hasMoreOlder as-is; a transient failure shouldn't
       // permanently hide the affordance. The next scroll-up retries.
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
+      if (sessionIdRef.current === sid) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
     }
   }, []);
 
@@ -1643,30 +1672,28 @@ export function useAcpSession(
     // carry across the switch. See #2236.
     setHasMoreOlder(false);
     setLoadingOlder(false);
-    loadingOlderRef.current = false;
-    // Sync the seq refs to the switched-in session synchronously: the
-    // [state.lastSeq] / [state.oldestSeq] effect mirrors lag a render
-    // tick, so without this `fetchReplay` would read the PREVIOUS
-    // session's seq and take the warm forward path instead of a
-    // recent-first cold open (or fetch from the wrong cursor). Match what
-    // the effect's `hydrate` restores: the cache, else 0. See #2236.
-    const switched = sessionId ? cacheGet(sessionId) : undefined;
-    lastSeqRef.current = switched?.lastSeq ?? 0;
-    oldestSeqRef.current = switched?.oldestSeq ?? 0;
   }
 
   useEffect(() => {
     if (!sessionId) {
       statusRef.current = "closed";
+      lastSeqRef.current = 0;
+      oldestSeqRef.current = 0;
+      dispatch({ kind: "__hydrate_session", sessionId: null, state: emptyAcpState() });
       return;
     }
     // Hydrate the reducer from the per-session cache rather than
-    // resetting to empty. fetchReplay will then top up anything that
-    // happened on the server while this component was unmounted using
-    // the cached lastSeq as the `since` cursor.
+    // resetting to empty, and sync the seq refs from that same hydrated
+    // snapshot before `connect()` calls `fetchReplay`. Pairing the state with
+    // `sessionId` inside the reducer ensures any in-flight state update from
+    // the prior session never persists under this session's key.
+    const hydrated = cacheGet(sessionId) ?? emptyAcpState();
+    lastSeqRef.current = hydrated.lastSeq;
+    oldestSeqRef.current = hydrated.oldestSeq;
     dispatch({
-      kind: "hydrate",
-      state: cacheGet(sessionId) ?? emptyAcpState(),
+      kind: "__hydrate_session",
+      sessionId,
+      state: hydrated,
     });
     statusRef.current = "connecting";
     retryCountRef.current = 0;
@@ -1714,6 +1741,7 @@ export function useAcpSession(
         dispatch({ kind: "ws_batch", actions: batch });
       }
     };
+    flushWsQueueRef.current = () => flushWsQueue(wsQueueGen);
     const enqueueWsAction = (action: Action, gen: number) => {
       if (wsQueueGen !== gen) {
         cancelWsFlush();
@@ -1790,6 +1818,7 @@ export function useAcpSession(
       // because every other caller reached connect() with an
       // already-closed or null socket.
       dialGenRef.current += 1;
+      laggedReplayRef.current = null;
       cancelWsFlush();
       if (wsRef.current) {
         try {
@@ -1812,7 +1841,7 @@ export function useAcpSession(
         // delivered by both paths in different orders, and the dedupe
         // would drop later applies, which is exactly the "Stopped never
         // reaches the reducer" failure mode in #1100.
-        await fetchReplay(sessionId);
+        await fetchReplay(sessionId, myGen);
         if (!isCurrentDial()) return;
 
         const token = getToken();
@@ -1918,8 +1947,31 @@ export function useAcpSession(
               flushWsQueue(myGen);
               const skipped = (data as { skipped?: number }).skipped ?? 0;
               dispatch({ kind: "lagged", skipped });
-              // Try to recover via the snapshot endpoint.
-              fetchReplay(sessionId);
+              // Dedupe concurrent lagged replays on the same dial: if one is
+              // already in flight, mark it to run one coalesced follow-up pass
+              // once it finishes instead of racing overlapping fetches.
+              const active = laggedReplayRef.current;
+              if (active && active.sid === sessionId && active.gen === myGen) {
+                active.rerun = true;
+                return;
+              }
+              const tracker = { sid: sessionId, gen: myGen, rerun: false };
+              laggedReplayRef.current = tracker;
+              void (async () => {
+                try {
+                  for (;;) {
+                    await fetchReplay(sessionId, myGen);
+                    if (!isCurrentDial() || laggedReplayRef.current !== tracker || !tracker.rerun) {
+                      break;
+                    }
+                    tracker.rerun = false;
+                  }
+                } finally {
+                  if (laggedReplayRef.current === tracker) {
+                    laggedReplayRef.current = null;
+                  }
+                }
+              })();
               return;
             }
             if (kind === "reduced_state") {
@@ -1974,6 +2026,8 @@ export function useAcpSession(
 
     return () => {
       cancelled = true;
+      flushWsQueueRef.current = null;
+      laggedReplayRef.current = null;
       cancelWsFlush();
       // Flush any pending debounced snapshot for this session before tearing
       // down so switching tabs or unmounting never drops recent state.
@@ -1998,8 +2052,9 @@ export function useAcpSession(
   const resolveApproval = useCallback(
     async (nonce: string, decision: ApprovalDecision) => {
       if (!sessionId) return;
+      let res: Response;
       try {
-        const res = await fetch(
+        res = await fetch(
           `/api/sessions/${encodeURIComponent(sessionId)}/acp/approvals/${encodeURIComponent(nonce)}`,
           {
             method: "POST",
@@ -2007,26 +2062,30 @@ export function useAcpSession(
             body: JSON.stringify({ decision }),
           },
         );
-        const detail = res.ok ? "" : await safeText(res);
-        const outcome = classifyApprovalResolveResponse(res.ok, res.status, detail, nonce);
-        if (outcome.kind === "resolved") {
-          // 204, or a 404 that names the missing nonce: the decision was
-          // accepted or already resolved server-side (a concurrent
-          // decision, a watchdog cancel, or the agent picking no matching
-          // option). Clear the card now rather than waiting on the
-          // ApprovalResolved broadcast, which the seq dedupe can drop and
-          // strand the card. A session-gone 404 (different body) is a real
-          // failure and surfaces an error. See #1821.
-          dispatch({ kind: "approval_resolved_locally", nonce });
-        } else {
-          dispatch({ kind: "error", message: outcome.message });
-        }
       } catch (e) {
         dispatch({
           kind: "error",
           message: `Network error resolving approval: ${describeError(e)}`,
         });
+        // Rethrow so ApprovalCard rolls back out of `"submitting"` and lets
+        // the user retry, matching `resolveElicitation`.
+        throw e;
       }
+      const detail = res.ok ? "" : await safeText(res);
+      const outcome = classifyApprovalResolveResponse(res.ok, res.status, detail, nonce);
+      if (outcome.kind === "resolved") {
+        // 204, or a 404 that names the missing nonce: the decision was
+        // accepted or already resolved server-side (a concurrent
+        // decision, a watchdog cancel, or the agent picking no matching
+        // option). Clear the card now rather than waiting on the
+        // ApprovalResolved broadcast, which the seq dedupe can drop and
+        // strand the card. A session-gone 404 (different body) is a real
+        // failure and surfaces an error. See #1821.
+        dispatch({ kind: "approval_resolved_locally", nonce });
+        return;
+      }
+      dispatch({ kind: "error", message: outcome.message });
+      throw new Error(outcome.message);
     },
     [sessionId],
   );
@@ -2168,6 +2227,7 @@ export function useAcpSession(
               message: `Could not send prompt (${res.status}). ${detail}`.trim(),
             });
           }
+          if (workerNotReady) return { kind: "worker_not_ready" };
           return { kind: rejected ? "non_retryable_failure" : "retryable_failure" };
         }
         // The daemon reports what it did (Tier 3). A `queued` disposition means
@@ -2274,15 +2334,16 @@ export function useAcpSession(
         reportAcpInteraction("prompt_queued");
         return;
       }
-      // A transient 503 means the daemon accepted the request but its worker
-      // did not come online within `send_prompt`'s wait window (#1748 / #1833).
-      // The prompt is not on the queue (the daemon decided to send it), so
-      // enqueue it here or it is lost.
-      if (result.kind === "retryable_failure" && state.workerIdleStopped) {
+      // A transient `503 worker_not_ready` rolled back the optimistic row and
+      // suppressed the error banner because the worker is still coming online
+      // (#1748 / #1833). Enqueue regardless of `state.workerIdleStopped` so
+      // the prompt is never lost, and never enqueue on 500 / capacity / network
+      // errors (those keep the failed optimistic row and show an error banner).
+      if (result.kind === "worker_not_ready") {
         enqueueServer(text, attachments);
       }
     },
-    [sessionId, state.workerIdleStopped, dispatchPromptNow, enqueueServer],
+    [sessionId, dispatchPromptNow, enqueueServer],
   );
 
   // Server-queue hydration. The daemon owns the queue and drains it (even
@@ -2310,8 +2371,8 @@ export function useAcpSession(
     let cancelled = false;
     void (async () => {
       if (!queueMigratedRef.current.has(sessionId)) {
-        queueMigratedRef.current.add(sessionId);
-        for (const q of queuedPromptsRef.current) {
+        const toMigrate = queuedPromptsRef.current;
+        for (const q of toMigrate) {
           if (cancelled) return;
           await enqueueServerPrompt(sessionId, {
             id: q.id,
@@ -2320,6 +2381,11 @@ export function useAcpSession(
             attachments: q.attachments,
           });
         }
+        if (cancelled) return;
+        // Mark migrated only once the full loop finishes un-cancelled; POST is
+        // idempotent by `q.id`, so a StrictMode or `turnActive`-flip retry
+        // safely finishes any remaining localStorage rows.
+        queueMigratedRef.current.add(sessionId);
       }
       const rows = await listServerQueue(sessionId);
       if (cancelled) return;
@@ -2415,9 +2481,9 @@ export function useAcpSession(
         // running). Put the row back so the strip keeps showing it.
         dispatch({ kind: "enqueue_prompt", id: result.queuedId, text: prompt.text, attachments: prompt.attachments });
         dispatch({ kind: "confirm_queued_prompt", id: result.queuedId });
-      } else if (result.kind === "retryable_failure") {
-        // The immediate send bounced (worker still resuming); re-queue it
-        // server-side so the drain re-fires it, and restore the optimistic row.
+      } else if (result.kind === "worker_not_ready" || result.kind === "retryable_failure") {
+        // The immediate send bounced (worker still resuming or transient
+        // error); re-queue server-side so the drain re-fires it.
         enqueueServer(prompt.text, prompt.attachments);
       }
     },
@@ -2563,20 +2629,13 @@ export function useAcpSession(
   // backoff counter and dials a fresh WS immediately. Idempotent
   // against a live socket (the reconnect path checks readyState).
   const manualReconnect = useCallback(() => {
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    if (countdownTimerRef.current) {
-      clearInterval(countdownTimerRef.current);
-      countdownTimerRef.current = null;
-    }
+    clearRetryTimers();
     retryCountRef.current = 0;
     setRetryCount(0);
     setRetryCountdown(0);
     setReconnecting(false);
     connectRef.current?.();
-  }, []);
+  }, [clearRetryTimers]);
 
   // Whether the per-row "Send now" affordance can do something useful: the
   // socket is open, no worker-down banner is up, and the worker is either

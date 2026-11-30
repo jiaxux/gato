@@ -5,10 +5,15 @@
 //! daemonised — a foreground `aoe serve` is reachable if its
 //! `serve.url` file is current.
 
+use std::time::Duration;
+
 use anyhow::{bail, Context, Result};
 use clap::Args;
 
 use super::serve::read_serve_urls;
+use super::url::extract_token;
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Args)]
 pub struct LogLevelArgs {
@@ -37,14 +42,17 @@ pub async fn run(args: LogLevelArgs) -> Result<()> {
 
     let base = primary
         .url
-        .split('?')
+        .split(['?', '#'])
         .next()
         .unwrap_or(&primary.url)
         .trim_end_matches('/');
     let endpoint = format!("{base}/api/log-level");
     let token = extract_token(&primary.url);
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("build HTTP client")?;
 
     if args.get || (args.level.is_none() && args.filter.is_none()) {
         let mut req = client.get(&endpoint);
@@ -63,7 +71,7 @@ pub async fn run(args: LogLevelArgs) -> Result<()> {
 
     let body = match (args.level.as_deref(), args.filter.as_deref()) {
         (Some(level), None) => {
-            if matches_known_level(level) {
+            if crate::logging::LogLevel::parse(level).is_some() {
                 serde_json::json!({ "level": level })
             } else {
                 bail!(
@@ -91,22 +99,47 @@ pub async fn run(args: LogLevelArgs) -> Result<()> {
     Ok(())
 }
 
-fn matches_known_level(s: &str) -> bool {
-    matches!(
-        s.trim().to_ascii_lowercase().as_str(),
-        "trace" | "debug" | "info" | "warn" | "warning" | "error"
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
 
-fn extract_token(url: &str) -> Option<&str> {
-    let query = url.split_once('?').map(|(_, q)| q)?;
-    for pair in query.split('&') {
-        if let Some(rest) = pair.strip_prefix("token=") {
-            if rest.is_empty() {
-                return None;
-            }
-            return Some(rest);
-        }
+    #[test]
+    fn clap_get_conflicts_with_level_and_filter() {
+        assert!(Cli::try_parse_from(["gato", "log-level", "--get", "debug"]).is_err());
+        assert!(Cli::try_parse_from(["gato", "log-level", "--get", "--filter", "info"]).is_err());
+        let parsed = Cli::try_parse_from(["gato", "log-level", "--get"]).unwrap();
+        let Some(Commands::LogLevel(args)) = parsed.command else {
+            panic!("expected LogLevel");
+        };
+        assert!(args.get);
+        assert!(args.level.is_none());
+        assert!(args.filter.is_none());
     }
-    None
+
+    #[test]
+    fn clap_parses_level_and_filter_args() {
+        let parsed = Cli::try_parse_from(["gato", "log-level", "debug"]).unwrap();
+        let Some(Commands::LogLevel(args)) = parsed.command else {
+            panic!("expected LogLevel");
+        };
+        assert_eq!(args.level.as_deref(), Some("debug"));
+        assert!(!args.get);
+
+        let parsed =
+            Cli::try_parse_from(["gato", "log-level", "--filter", "acp.protocol=trace"]).unwrap();
+        let Some(Commands::LogLevel(args)) = parsed.command else {
+            panic!("expected LogLevel");
+        };
+        assert_eq!(args.filter.as_deref(), Some("acp.protocol=trace"));
+    }
+
+    #[test]
+    fn shared_extract_token_handles_fragments_for_log_level() {
+        assert_eq!(
+            extract_token("http://127.0.0.1:8080/?token=tok123#view"),
+            Some("tok123")
+        );
+    }
 }

@@ -183,7 +183,7 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             timeout_secs,
         } => stop(session, all, timeout_secs).await,
         AcpCommands::Kill { session } => kill_now(&session),
-        AcpCommands::Logs { session, follow } => logs(session, follow),
+        AcpCommands::Logs { session, follow } => logs(session, follow).await,
         AcpCommands::Restart { session } => restart(&session),
         AcpCommands::History {
             session,
@@ -245,7 +245,6 @@ struct AgentVersionIssue {
     install_command: String,
 }
 
-#[cfg(feature = "serve")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DoctorFixAction {
     PrintHint { reason: String },
@@ -256,7 +255,6 @@ enum DoctorFixAction {
 /// npm-distributed adapters are installed by `adapters::install`, not
 /// here). Missing or stale gated adapters get a manual install hint; a
 /// current or ungated adapter is left alone.
-#[cfg(feature = "serve")]
 fn doctor_fix_action(
     gate: Option<crate::acp::agent_compat::VersionGate>,
     probe: &crate::acp::version_probe::ProbeStatus,
@@ -303,7 +301,6 @@ fn doctor_fix_action(
 /// the bundled install above. A bundled adapter that IS on `PATH` still
 /// gets checked, because that copy shadows the pinned one (PATH-first
 /// resolution) and a stale one would break the session anyway.
-#[cfg(feature = "serve")]
 fn skip_gate_check(binary: &str, on_path: bool) -> bool {
     !on_path && crate::acp::adapters::is_bundled(binary)
 }
@@ -319,7 +316,6 @@ fn skip_gate_check(binary: &str, on_path: bool) -> bool {
 /// or failed probe keeps the PATH copy at spawn, so it stays flagged
 /// here. Absence with nothing installed stays the presence check's
 /// report; probing cannot sharpen it.
-#[cfg(feature = "serve")]
 fn doctor_version_issue(
     gate: &crate::acp::agent_compat::VersionGate,
     probe: &crate::acp::version_probe::ProbeStatus,
@@ -366,7 +362,6 @@ fn doctor_version_issue(
 /// in the app data dir, not merely bundleable. Shared by the `--fix`
 /// reporter and the plain listing so the #1017 fallback semantics have
 /// one definition.
-#[cfg(feature = "serve")]
 fn bundled_copy_installed(binary: &str) -> bool {
     crate::session::get_app_dir()
         .is_ok_and(|app_dir| crate::acp::adapters::bundled_adapter_bin(&app_dir, binary).is_some())
@@ -377,7 +372,6 @@ fn bundled_copy_installed(binary: &str) -> bool {
 /// and credit the pinned bundle only when its own copy provably meets
 /// the floor. Skips the probe subprocess entirely when nothing usable
 /// is installed; the presence branch already reports that.
-#[cfg(feature = "serve")]
 async fn run_doctor_version_issue(
     gate: &crate::acp::agent_compat::VersionGate,
 ) -> Option<AgentVersionIssue> {
@@ -424,7 +418,6 @@ async fn run_doctor_version_issue(
 
 /// Strict stdout semver of the installed pinned copy, probed at its
 /// resolved data-dir path (`which::which` cannot see it there).
-#[cfg(feature = "serve")]
 async fn bundled_copy_strict_version(binary: &str) -> Option<semver::Version> {
     let app_dir = crate::session::get_app_dir().ok()?;
     let path = crate::acp::adapters::bundled_adapter_bin(&app_dir, binary)?;
@@ -441,14 +434,20 @@ async fn bundled_copy_strict_version(binary: &str) -> Option<semver::Version> {
 /// an older pin in the data dir; crediting it would reproduce #3267
 /// behind a green doctor, since spawn prefers it whenever the PATH copy
 /// looks stale and validate() then rejects the handshake.
-#[cfg(feature = "serve")]
 async fn bundled_copy_meets_floor(gate: &crate::acp::agent_compat::VersionGate) -> bool {
     let found = bundled_copy_strict_version(gate.binary).await;
     semver::Version::parse(gate.min_version).is_ok_and(|min| found.is_some_and(|v| v >= min))
 }
 
-#[cfg(feature = "serve")]
-async fn run_doctor_fix_action(binary: &str) {
+fn emit_fix_line(to_stderr: bool, msg: std::fmt::Arguments<'_>) {
+    if to_stderr {
+        eprintln!("{msg}");
+    } else {
+        println!("{msg}");
+    }
+}
+
+async fn run_doctor_fix_action(binary: &str, to_stderr: bool) {
     let gate = crate::acp::agent_compat::version_gate_for(
         crate::acp::agent_compat::ExpectedAgent::from_command(binary),
     );
@@ -462,18 +461,27 @@ async fn run_doctor_fix_action(binary: &str) {
             // with a bundle present the shadowing advice is simply false.
             let bundle_installed = bundled_copy_installed(binary);
             if crate::acp::adapters::is_bundled(binary) && !bundle_installed {
-                println!(
-                    "{binary}: {reason}. That copy is on your PATH and no bundled copy is \
-                     installed yet. Upgrade it ({hint}), or run `gato acp doctor --fix` to \
-                     install the pinned one."
+                emit_fix_line(
+                    to_stderr,
+                    format_args!(
+                        "{binary}: {reason}. That copy is on your PATH and no bundled copy is \
+                         installed yet. Upgrade it ({hint}), or run `gato acp doctor --fix` to \
+                         install the pinned one."
+                    ),
                 );
             } else if crate::acp::adapters::is_bundled(binary) {
-                println!(
-                    "{binary}: {reason}. gato will use its pinned bundled copy for new sessions; \
-                     upgrade the PATH copy ({hint}) or remove it to silence this."
+                emit_fix_line(
+                    to_stderr,
+                    format_args!(
+                        "{binary}: {reason}. gato will use its pinned bundled copy for new sessions; \
+                         upgrade the PATH copy ({hint}) or remove it to silence this."
+                    ),
                 );
             } else {
-                println!("{binary}: {reason}. Install manually: {hint}");
+                emit_fix_line(
+                    to_stderr,
+                    format_args!("{binary}: {reason}. Install manually: {hint}"),
+                );
             }
         }
         DoctorFixAction::Skip => {}
@@ -513,55 +521,85 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         // the host has none), then install the pinned npm ACP adapters into
         // the data dir with that Node's own npm. No `npm install -g`, no
         // sudo, a version aoe controls. See #1017.
+        // When `--json` is set, route remediation progress/hints to stderr so
+        // stdout remains valid machine-readable JSON.
         match crate::session::get_app_dir() {
-            Err(e) => println!(
-                "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
+            Err(e) => emit_fix_line(
+                json,
+                format_args!(
+                    "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
+                ),
             ),
             Ok(app_dir) => {
                 let node = match node::resolve("", &app_dir) {
                     Ok(node) => {
-                        println!("Node available: {} ({})", node.path.display(), node.version);
+                        emit_fix_line(
+                            json,
+                            format_args!(
+                                "Node available: {} ({})",
+                                node.path.display(),
+                                node.version
+                            ),
+                        );
                         Some(node)
                     }
                     Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
-                        println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
+                        emit_fix_line(
+                            json,
+                            format_args!(
+                                "Downloading Node {} runtime...",
+                                node::PINNED_NODE_VERSION
+                            ),
+                        );
                         match node::download(&app_dir).await {
                             Ok(node) => {
-                                println!(
-                                    "Installed Node {} at {}",
-                                    node.version,
-                                    node.path.display()
+                                emit_fix_line(
+                                    json,
+                                    format_args!(
+                                        "Installed Node {} at {}",
+                                        node.version,
+                                        node.path.display()
+                                    ),
                                 );
                                 Some(node)
                             }
                             Err(e) => {
-                                println!("Node download failed: {e}");
+                                emit_fix_line(json, format_args!("Node download failed: {e}"));
                                 None
                             }
                         }
                     }
                     Err(e) => {
-                        println!("Cannot probe Node: {e}");
+                        emit_fix_line(json, format_args!("Cannot probe Node: {e}"));
                         None
                     }
                 };
                 if let Some(node) = node {
                     match adapters_to_install(&adapter, all_adapters) {
-                        Err(unknown) => println!(
-                            "Unknown adapter(s): {}. Valid values: {}.",
-                            unknown.join(", "),
-                            crate::acp::adapters::BUNDLED_ADAPTERS
-                                .iter()
-                                .map(|a| a.binary)
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                        Err(unknown) => emit_fix_line(
+                            json,
+                            format_args!(
+                                "Unknown adapter(s): {}. Valid values: {}.",
+                                unknown.join(", "),
+                                crate::acp::adapters::BUNDLED_ADAPTERS
+                                    .iter()
+                                    .map(|a| a.binary)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
                         ),
                         Ok(wanted) => {
                             for binary in wanted {
-                                println!("Installing bundled ACP adapter {binary}...");
+                                emit_fix_line(
+                                    json,
+                                    format_args!("Installing bundled ACP adapter {binary}..."),
+                                );
                                 match crate::acp::adapters::install(&app_dir, &node, binary) {
-                                    Ok(()) => println!("{binary} ready."),
-                                    Err(e) => println!("{binary} install failed: {e}"),
+                                    Ok(()) => emit_fix_line(json, format_args!("{binary} ready.")),
+                                    Err(e) => emit_fix_line(
+                                        json,
+                                        format_args!("{binary} install failed: {e}"),
+                                    ),
                                 }
                             }
                         }
@@ -574,23 +612,20 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         // any bundled adapter whose PATH copy shadows the pinned one. A
         // stale global would otherwise win at spawn with `--fix` reporting
         // success. See #1017.
-        #[cfg(feature = "serve")]
         for gate in crate::acp::agent_compat::version_gates() {
             if skip_gate_check(gate.binary, find_in_path(gate.binary).is_some()) {
                 continue;
             }
-            run_doctor_fix_action(gate.binary).await;
+            run_doctor_fix_action(gate.binary, json).await;
         }
     }
     let registry = AgentRegistry::with_defaults();
 
     let node_status = check_node();
-    #[cfg(feature = "serve")]
     let mut gate_issues: Vec<(&'static str, Option<AgentVersionIssue>)> = Vec::new();
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for (name, spec) in registry.list() {
         let command_present = command_present(&spec.command);
-        #[cfg(feature = "serve")]
         let version_issue = if command_present {
             let expected = crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command);
             match crate::acp::agent_compat::version_gate_for(expected) {
@@ -633,7 +668,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     };
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        super::output::print_json(&report)?;
         return Ok(());
     }
 
@@ -661,7 +696,6 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     }
     println!();
     println!("Configured agents:");
-    let registry_for_hints = AgentRegistry::with_defaults();
     for entry in &report.agents {
         let mark = agent_mark(entry);
         println!("{} {}  ({})", mark, entry.name, entry.description);
@@ -669,7 +703,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             // Look up the binary name via the registry so we can
             // print a tailored install hint instead of generic
             // "missing".
-            if let Some(spec) = registry_for_hints.get(&entry.name) {
+            if let Some(spec) = registry.get(&entry.name) {
                 let bin = spec.command.split('/').next_back().unwrap_or(&spec.command);
                 if let Some(hint) = install_hint_for(bin) {
                     println!("    install: {hint}");
@@ -851,17 +885,38 @@ async fn stop_worker_records(
     timeout_secs: u64,
 ) {
     use crate::process::worker_registry;
+
+    if targets.is_empty() {
+        return;
+    }
+
+    // Delete EVERY registry entry and send group-SIGTERM up front so all
+    // workers tear down concurrently under one shared deadline (instead of
+    // N * timeout_secs serially). Deleting the registry before SIGTERM lets a
+    // running daemon's `restart_decision` recognize user-initiated stop rather
+    // than respawning a crashing runner. Group signals (#1689) ensure node/SDK
+    // descendants die together even if the leader PID already exited.
     for record in targets {
-        // Delete the registry entry BEFORE SIGTERM. The running daemon
-        // (if any) uses the registry-gone signal in `restart_decision`
-        // to distinguish a user-initiated stop from a crash; without
-        // this ordering, the daemon's drain task sees socket EOF first,
-        // observes the registry still present, and respawns the runner
-        // which immediately gets killed by our SIGTERM, racing into a
-        // crash loop that burns the restart budget and surfaces the
-        // "ACP agent crashed more than N times" banner.
         worker_registry::delete(&record.session_id).ok();
-        signal_and_wait(record, timeout_secs).await;
+        crate::process::worker::terminate_process_group(record.pid);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut survivors: Vec<&crate::process::worker_registry::WorkerRecord> =
+        targets.iter().collect();
+    while !survivors.is_empty() && std::time::Instant::now() < deadline {
+        survivors.retain(|r| worker_registry::is_pid_alive(r.pid));
+        if survivors.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    for record in survivors {
+        crate::process::worker::kill_process_group(record.pid);
+    }
+
+    for record in targets {
         println!(
             "Stopped agent worker for {} (PID {}).",
             record.session_id, record.pid
@@ -889,27 +944,7 @@ fn kill_now(session: &str) -> Result<()> {
     Ok(())
 }
 
-async fn signal_and_wait(
-    record: &crate::process::worker_registry::WorkerRecord,
-    timeout_secs: u64,
-) {
-    use crate::process::worker_registry;
-    // Group signals so the whole agent tree (runner + node + SDK child)
-    // goes down together, not just the runner pid. Sent unconditionally:
-    // the group can outlive its leader pid, so gating on leader liveness
-    // would skip the SIGTERM and leak surviving descendants. See #1689.
-    crate::process::worker::terminate_process_group(record.pid);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    while std::time::Instant::now() < deadline {
-        if !worker_registry::is_pid_alive(record.pid) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    crate::process::worker::kill_process_group(record.pid);
-}
-
-fn logs(session: Option<String>, follow: bool) -> Result<()> {
+async fn logs(session: Option<String>, follow: bool) -> Result<()> {
     use crate::process::worker_registry;
     let id = match session {
         Some(s) => s,
@@ -938,20 +973,51 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
         return Ok(());
     }
     if follow {
-        // Use a simple busy-poll tail rather than depending on notify
-        // crates; the runner appends a handful of lines per minute, so
-        // the wasted wake-ups are negligible.
         use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         let mut file = std::fs::File::open(&log_path)?;
         // Seek to end so we only print *new* lines, like `tail -f`.
-        file.seek(SeekFrom::End(0))?;
+        let mut pos = file.seek(SeekFrom::End(0))?;
+        #[cfg(unix)]
+        let mut cur_id = file.metadata().ok().map(|m| (m.dev(), m.ino()));
         let mut reader = BufReader::new(file);
         let mut line = String::new();
         loop {
             line.clear();
             match reader.read_line(&mut line) {
-                Ok(0) => std::thread::sleep(std::time::Duration::from_millis(200)),
-                Ok(_) => print!("{line}"),
+                Ok(0) => {
+                    // Detect rotation (replaced inode) or in-place truncation.
+                    if let Ok(meta) = std::fs::metadata(&log_path) {
+                        #[cfg(unix)]
+                        let rotated = cur_id.is_some_and(|id| (meta.dev(), meta.ino()) != id);
+                        #[cfg(not(unix))]
+                        let rotated = false;
+
+                        if rotated {
+                            if let Ok(new_file) = std::fs::File::open(&log_path) {
+                                #[cfg(unix)]
+                                {
+                                    cur_id = new_file.metadata().ok().map(|m| (m.dev(), m.ino()));
+                                }
+                                pos = 0;
+                                reader = BufReader::new(new_file);
+                                continue;
+                            }
+                        } else if meta.len() < pos {
+                            if reader.seek(SeekFrom::Start(0)).is_ok() {
+                                pos = 0;
+                                continue;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Ok(n) => {
+                    pos += n as u64;
+                    print!("{line}");
+                }
                 Err(e) => {
                     eprintln!("read error: {e}");
                     break;
@@ -1003,16 +1069,17 @@ fn restart(session: &str) -> Result<()> {
 // daemon is the only path to the disk-backed event store; there's no
 // useful read against "no daemon".
 
-use crate::acp::client::{require_daemon, HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
+use crate::acp::client::{require_daemon, HttpClient, WsMessage, REPLAY_PAGE_SIZE};
 use crate::acp::protocol::ApprovalDecisionWire;
+
+const MAX_PROMPT_STDIN_BYTES: u64 = 16 * 1024 * 1024;
 
 async fn history(session: &str, since: u64, json: bool) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     let resp = client
         .replay_paged(session, since, REPLAY_PAGE_SIZE)
-        .await
-        .map_err(map_http)?;
+        .await?;
     if resp.lost {
         eprintln!(
             "warning: retention window evicted events before seq {}; transcript is partial.",
@@ -1046,7 +1113,7 @@ async fn status(session: &str, json: bool) -> Result<()> {
     let client = HttpClient::new(endpoint.clone())?;
     // since=highest_seq returns an empty frames vec but keeps the
     // highest/lowest/lost summary intact. Cheaper than full replay.
-    let probe = client.replay(session, u64::MAX).await.map_err(map_http)?;
+    let probe = client.replay(session, u64::MAX).await?;
     if json {
         let blob = serde_json::json!({
             "session_id": session,
@@ -1056,7 +1123,7 @@ async fn status(session: &str, json: bool) -> Result<()> {
             "daemon_url": endpoint.base_url,
             "daemon_source": format!("{:?}", endpoint.source),
         });
-        println!("{}", serde_json::to_string_pretty(&blob)?);
+        super::output::print_json(&blob)?;
         return Ok(());
     }
     println!("Agent session: {session}");
@@ -1079,10 +1146,10 @@ async fn status(session: &str, json: bool) -> Result<()> {
 }
 
 async fn prompt(session: &str, text: &str) -> Result<()> {
-    let body = read_text_arg(text)?;
+    let body = read_text_arg(text).await?;
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    client.prompt(session, &body).await.map_err(map_http)?;
+    client.prompt(session, &body).await?;
     println!("prompt accepted ({} bytes)", body.len());
     Ok(())
 }
@@ -1095,10 +1162,7 @@ async fn approve(session: &str, nonce: &str, always: bool, deny: bool) -> Result
     };
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    client
-        .resolve_approval(session, nonce, decision)
-        .await
-        .map_err(map_http)?;
+    client.resolve_approval(session, nonce, decision).await?;
     println!("approval {nonce} -> {decision:?}");
     Ok(())
 }
@@ -1106,7 +1170,7 @@ async fn approve(session: &str, nonce: &str, always: bool, deny: bool) -> Result
 async fn cancel(session: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    client.cancel(session).await.map_err(map_http)?;
+    client.cancel(session).await?;
     println!(
         "{}",
         cancel_confirmation_message(crate::acp::acp_client::CANCEL_ESCALATION_GRACE.as_secs())
@@ -1133,8 +1197,7 @@ async fn switch_agent(session: &str, target: &str, model: Option<&str>) -> Resul
     let client = HttpClient::new(endpoint)?;
     let resp = client
         .switch_agent(session, target, model, Some("manual"))
-        .await
-        .map_err(map_http)?;
+        .await?;
     println!("switched agent for {session} -> {}", resp.agent);
     Ok(())
 }
@@ -1170,19 +1233,26 @@ async fn tail(session: &str, since: u64) -> Result<()> {
     Ok(())
 }
 
-fn read_text_arg(text: &str) -> Result<String> {
+async fn read_text_arg(text: &str) -> Result<String> {
     if text == "-" {
-        use std::io::Read;
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        Ok(buf.trim_end_matches('\n').to_string())
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        tokio::io::stdin()
+            .take(MAX_PROMPT_STDIN_BYTES + 1)
+            .read_to_end(&mut buf)
+            .await?;
+        if buf.len() as u64 > MAX_PROMPT_STDIN_BYTES {
+            anyhow::bail!(
+                "prompt from stdin exceeds maximum size of {} bytes",
+                MAX_PROMPT_STDIN_BYTES
+            );
+        }
+        let s =
+            String::from_utf8(buf).map_err(|e| anyhow::anyhow!("stdin is not valid UTF-8: {e}"))?;
+        Ok(s.trim_end_matches('\n').to_string())
     } else {
         Ok(text.to_string())
     }
-}
-
-fn map_http(e: HttpError) -> anyhow::Error {
-    anyhow::Error::new(e)
 }
 
 fn event_kind(event: &crate::acp::Event) -> &'static str {
@@ -1250,7 +1320,6 @@ mod tests {
         assert_eq!(parse_node_major("not a version"), None);
     }
 
-    #[cfg(feature = "serve")]
     #[test]
     fn doctor_fix_hints_missing_and_stale_gated_agents() {
         let claude = crate::acp::agent_compat::version_gate_for(
@@ -1273,7 +1342,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "serve")]
     #[test]
     fn doctor_fix_skips_current_and_ungated_agents() {
         let claude = crate::acp::agent_compat::version_gate_for(
@@ -1331,7 +1399,6 @@ mod tests {
         assert!(!skip_gate_check("opencode", true));
     }
 
-    #[cfg(feature = "serve")]
     #[test]
     fn doctor_fix_hints_non_npm_stale_agents() {
         let opencode = crate::acp::agent_compat::version_gate_for(
@@ -1351,7 +1418,6 @@ mod tests {
     }
 
     /// Gate fixture for the doctor version-issue tests.
-    #[cfg(feature = "serve")]
     fn claude_gate() -> crate::acp::agent_compat::VersionGate {
         crate::acp::agent_compat::version_gate_for(
             crate::acp::agent_compat::ExpectedAgent::ClaudeAgentAcp,
@@ -1363,7 +1429,6 @@ mod tests {
     /// gate, not mere binary presence. The exact repro from the issue:
     /// global adapter at 0.37.0 against the 0.55.0 floor, on PATH,
     /// nothing bundled, sessions dying at initialize.
-    #[cfg(feature = "serve")]
     #[test]
     fn doctor_flags_stale_gated_adapter_with_remediation() {
         let gate = claude_gate();
@@ -1389,7 +1454,6 @@ mod tests {
     /// stale, and absence stays the presence check's report instead of a
     /// second complaint. Bundle-only installs never reach this function:
     /// the runner judges them from the pinned copy itself.
-    #[cfg(feature = "serve")]
     #[test]
     fn doctor_version_issue_verdicts() {
         use crate::acp::version_probe::ProbeStatus;

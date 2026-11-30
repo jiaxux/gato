@@ -61,6 +61,14 @@ impl TrashPoller {
     pub(crate) fn is_pending(&self, id: &str) -> bool {
         self.pending.contains(id)
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test() -> Self {
+        Self {
+            worker: Worker::disconnected_for_test("aoe-trash-poller-disconnected"),
+            pending: HashSet::new(),
+        }
+    }
 }
 
 impl Default for TrashPoller {

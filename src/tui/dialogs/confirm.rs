@@ -616,4 +616,20 @@ mod tests {
         assert!(matches!(result, DialogResult::Submit(())));
         assert!(dialog.dont_ask_again());
     }
+
+    #[test]
+    fn render_tiny_viewports_do_not_panic() {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = load_theme("empire");
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut dialog =
+                ConfirmDialog::new("Delete", "Are you sure?", "delete").offering_dont_ask_again();
+            terminal
+                .draw(|f| dialog.render(f, f.area(), &theme))
+                .unwrap();
+        }
+    }
 }

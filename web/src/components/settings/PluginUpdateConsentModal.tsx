@@ -1,6 +1,7 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import type { PluginUpdateChangelog, PluginUpdateConsent } from "../../lib/api";
+import { isExternalHttpUrl } from "../../lib/pluginCommands";
 
 interface PluginUpdateConsentModalProps {
   /** The access disclosure when the update expands what the plugin can do, or
@@ -45,11 +46,20 @@ export function PluginUpdateConsentModal({
   onDecline,
   onClose,
 }: PluginUpdateConsentModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
   // While an apply/dismiss is in flight, the modal must not close: dropping it
   // would re-expose the Update button and let the same flow start concurrently.
   const closeIfIdle = () => {
     if (!busy) onClose();
   };
+
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      prev?.focus?.();
+    };
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -63,7 +73,10 @@ export function PluginUpdateConsentModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      data-local-keyboard-scope
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 outline-none"
       role="dialog"
       aria-modal="true"
       aria-label={`${needsConsent ? "Approve update for" : "Update"} ${name}`}
@@ -228,7 +241,7 @@ function PluginChangelogSection({ changelog }: { changelog: PluginUpdateChangelo
       {changelog.truncated && (
         <p className="mt-1 text-[11px] text-text-dim" data-testid="plugin-update-changelog-truncated">
           Showing the most recent entries.{" "}
-          {changelog.more_url && (
+          {isExternalHttpUrl(changelog.more_url) && (
             <a
               href={changelog.more_url}
               target="_blank"

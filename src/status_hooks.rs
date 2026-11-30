@@ -1,10 +1,11 @@
 //! Local command hooks for session status transitions.
 
 use std::collections::HashMap;
+use std::path::Path;
 #[cfg(not(test))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use gato_settings_derive::SettingsSection;
@@ -230,16 +231,47 @@ fn spawn_transition_commands(
     spawn_hook_commands(commands, context);
 }
 
+/// Evict settled debounce entries older than this so deleted/ephemeral sessions
+/// do not grow the global map unboundedly across long-lived TUI/server runs.
+const DEBOUNCE_ENTRY_TTL: Duration = Duration::from_secs(600);
+const MAX_DEBOUNCE_ENTRIES: usize = 512;
+
 #[derive(Debug, Clone)]
 struct DebounceEntry {
     stable_status: Status,
     generation: u64,
     pending_status: Option<Status>,
+    last_touched: Instant,
 }
 
 fn debounce_state() -> &'static Mutex<HashMap<String, DebounceEntry>> {
     static STATE: OnceLock<Mutex<HashMap<String, DebounceEntry>>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_debounce_state() -> std::sync::MutexGuard<'static, HashMap<String, DebounceEntry>> {
+    debounce_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn prune_debounce_state(state: &mut HashMap<String, DebounceEntry>, now: Instant) {
+    state.retain(|_, entry| {
+        entry.pending_status.is_some()
+            || now.saturating_duration_since(entry.last_touched) < DEBOUNCE_ENTRY_TTL
+    });
+    if state.len() > MAX_DEBOUNCE_ENTRIES {
+        let mut idle_entries: Vec<(String, Instant)> = state
+            .iter()
+            .filter(|(_, entry)| entry.pending_status.is_none())
+            .map(|(id, entry)| (id.clone(), entry.last_touched))
+            .collect();
+        idle_entries.sort_by_key(|(_, touched)| *touched);
+        let to_drop = state.len().saturating_sub(MAX_DEBOUNCE_ENTRIES);
+        for (id, _) in idle_entries.into_iter().take(to_drop) {
+            state.remove(&id);
+        }
+    }
 }
 
 fn run_debounced_transition(
@@ -251,13 +283,23 @@ fn run_debounced_transition(
     debounce_ms: u64,
 ) {
     let session_id = instance.id.clone();
-    let mut state = debounce_state().lock().unwrap();
+    let now = Instant::now();
+    let mut state = lock_debounce_state();
+    prune_debounce_state(&mut state, now);
+
+    if matches!(new, Status::Deleting | Status::Stopped) && commands.is_empty() {
+        state.remove(&session_id);
+        return;
+    }
+
     let entry = state.entry(session_id.clone()).or_insert(DebounceEntry {
         stable_status: old,
         generation: 0,
         pending_status: None,
+        last_touched: now,
     });
     entry.generation = entry.generation.wrapping_add(1);
+    entry.last_touched = now;
     let generation = entry.generation;
     let stable_status = entry.stable_status;
 
@@ -278,11 +320,16 @@ fn run_debounced_transition(
     let instance = instance.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(debounce_ms));
-        let mut state = debounce_state().lock().unwrap();
+        let mut state = lock_debounce_state();
         let should_run = match state.get_mut(&session_id) {
             Some(entry) if entry.generation == generation && entry.pending_status == Some(new) => {
-                entry.stable_status = new;
-                entry.pending_status = None;
+                if matches!(new, Status::Deleting | Status::Stopped) {
+                    state.remove(&session_id);
+                } else {
+                    entry.stable_status = new;
+                    entry.pending_status = None;
+                    entry.last_touched = Instant::now();
+                }
                 true
             }
             _ => false,
@@ -290,7 +337,9 @@ fn run_debounced_transition(
         drop(state);
 
         if should_run {
-            spawn_transition_commands(&instance, stable_status, new, changed_at, commands);
+            let context =
+                StatusHookContext::from_instance(&instance, stable_status, new, changed_at);
+            run_hook_commands_inline(commands, context);
         }
     });
 }
@@ -298,25 +347,37 @@ fn run_debounced_transition(
 #[cfg(not(test))]
 fn spawn_hook_commands(commands: Vec<String>, context: StatusHookContext) {
     std::thread::spawn(move || {
-        let project_path = PathBuf::from(&context.project_path);
-        for command in commands {
-            let result = run_hook_command_blocking(&command, &context, &project_path);
-            if let Err(e) = result {
-                tracing::warn!(
-                    target: "hooks.status_hooks",
-                    session_id = %context.session_id,
-                    new_status = %context.new_status.as_str(),
-                    "status hook failed: {}",
-                    e
-                );
-            }
-        }
+        run_hook_commands_inline(commands, context);
     });
+}
+
+#[cfg(not(test))]
+fn run_hook_commands_inline(commands: Vec<String>, context: StatusHookContext) {
+    let project_path = PathBuf::from(&context.project_path);
+    for command in commands {
+        let result = run_hook_command_blocking(&command, &context, &project_path);
+        if let Err(e) = result {
+            tracing::warn!(
+                target: "hooks.status_hooks",
+                session_id = %context.session_id,
+                new_status = %context.new_status.as_str(),
+                "status hook failed: {}",
+                e
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 fn spawn_hook_commands(commands: Vec<String>, context: StatusHookContext) {
-    let mut launches = recorded_launches().lock().unwrap();
+    run_hook_commands_inline(commands, context);
+}
+
+#[cfg(test)]
+fn run_hook_commands_inline(commands: Vec<String>, context: StatusHookContext) {
+    let mut launches = recorded_launches()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for command in commands {
         launches.push(RecordedLaunch {
             command,
@@ -328,52 +389,39 @@ fn spawn_hook_commands(commands: Vec<String>, context: StatusHookContext) {
 /// Upper bound on how long a single status hook may block its worker
 /// thread. A misconfigured hook (e.g. one that opens a foreground GUI
 /// app, hangs on stdin, or `tail -f`s a log) would otherwise leak the
-/// std::thread spawned in `spawn_hook_commands` for the life of the
-/// TUI. 30s is generous for sound players and notifier CLIs, short
-/// enough that a steady stream of long-stuck hooks doesn't accumulate
-/// indefinitely.
-#[cfg(not(test))]
-const HOOK_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// worker thread for the life of the TUI. 30s is generous for sound players
+/// and notifier CLIs, short enough that a steady stream of long-stuck hooks
+/// doesn't accumulate indefinitely.
+const HOOK_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[cfg(not(test))]
 fn run_hook_command_blocking(
     command: &str,
     context: &StatusHookContext,
     project_path: &Path,
 ) -> std::io::Result<()> {
-    let mut child = build_command(command, context, project_path).spawn()?;
-    let deadline = std::time::Instant::now() + HOOK_COMMAND_TIMEOUT;
-    loop {
-        match child.try_wait()? {
-            Some(status) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(format!(
-                        "command exited with status {:?}",
-                        status.code()
-                    )))
-                };
-            }
-            None => {
-                if std::time::Instant::now() >= deadline {
-                    // Best-effort kill; if the child has already exited
-                    // between the try_wait above and here, kill is a
-                    // no-op error we don't care about.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(std::io::Error::other(format!(
-                        "command timed out after {}s",
-                        HOOK_COMMAND_TIMEOUT.as_secs()
-                    )));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
+    run_hook_command_blocking_with_timeout(command, context, project_path, HOOK_COMMAND_TIMEOUT)
+}
+
+fn run_hook_command_blocking_with_timeout(
+    command: &str,
+    context: &StatusHookContext,
+    project_path: &Path,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let mut cmd = build_command(command, context, project_path);
+    match crate::process::run_with_timeout_process_group(&mut cmd, timeout)? {
+        Some(output) if output.status.success() => Ok(()),
+        Some(output) => Err(std::io::Error::other(format!(
+            "command exited with status {:?}",
+            output.status.code()
+        ))),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("command timed out after {}ms", timeout.as_millis()),
+        )),
     }
 }
 
-#[cfg(not(test))]
 fn build_command(
     command: &str,
     context: &StatusHookContext,
@@ -393,18 +441,6 @@ fn build_command(
     for (key, value) in context.env_vars() {
         child.env(key, value);
     }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            child.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-    }
-
     child
 }
 
@@ -424,24 +460,32 @@ fn recorded_launches() -> &'static std::sync::Mutex<Vec<RecordedLaunch>> {
 
 #[cfg(test)]
 pub fn take_recorded_launches() -> Vec<RecordedLaunch> {
-    std::mem::take(&mut *recorded_launches().lock().unwrap())
+    std::mem::take(
+        &mut *recorded_launches()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
 }
 
 #[cfg(test)]
 pub fn reset_debounce_state() {
-    debounce_state().lock().unwrap().clear();
+    lock_debounce_state().clear();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
-    use std::time::Instant;
 
     fn wait_for_recorded_launch_count(expected: usize) {
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
-            if recorded_launches().lock().unwrap().len() == expected {
+            if recorded_launches()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len()
+                == expected
+            {
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -640,5 +684,80 @@ mod tests {
             "AOE_STATUS_CHANGED_AT",
             "2026-05-20T10:11:12+00:00".to_string()
         )));
+    }
+
+    #[test]
+    #[serial]
+    fn debounce_evicts_deleted_and_stopped_sessions() {
+        reset_debounce_state();
+        take_recorded_launches();
+        let _debounce = DebounceOverride::set(10);
+
+        let mut instance = Instance::new("Evict Me", "/tmp/project");
+        instance.id = "evict-session".to_string();
+        let config = StatusHookConfig {
+            enabled: true,
+            on_waiting: Some("notify-waiting".to_string()),
+            ..Default::default()
+        };
+
+        run_for_transition(&instance, Status::Running, Status::Waiting, &config);
+        wait_for_recorded_launch_count(1);
+        assert!(lock_debounce_state().contains_key("evict-session"));
+
+        run_for_transition(&instance, Status::Waiting, Status::Deleting, &config);
+        assert!(
+            !lock_debounce_state().contains_key("evict-session"),
+            "Deleting transition with no commands must evict debounce state"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_hook_command_timeout_kills_descendant_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("child.pid");
+        let mut instance = Instance::new("Timeout Hook", tmp.path().to_str().unwrap());
+        instance.id = "timeout-hook".to_string();
+        let ctx = StatusHookContext::from_instance(
+            &instance,
+            Status::Running,
+            Status::Waiting,
+            Utc::now(),
+        );
+
+        let cmd = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
+        let err = run_hook_command_blocking_with_timeout(
+            &cmd,
+            &ctx,
+            tmp.path(),
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // Also exercise the default-timeout wrapper on a fast command.
+        run_hook_command_blocking("true", &ctx, tmp.path()).expect("true should succeed");
+
+        if let Ok(pid_text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(child_pid) = pid_text.trim().parse::<i32>() {
+                // Give kernel a brief moment to reap the killed descendant.
+                let mut alive = true;
+                for _ in 0..20 {
+                    let rc = unsafe { libc::kill(child_pid, 0) };
+                    if rc != 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    !alive,
+                    "descendant process {child_pid} must be terminated on hook timeout"
+                );
+            }
+        }
     }
 }

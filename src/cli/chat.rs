@@ -296,6 +296,7 @@ fn run_peers(profile: &str, args: PeersArgs) -> Result<()> {
         "TITLE", "TOOL", "STATUS", "UNREAD", "PATH"
     );
     println!("{}", "-".repeat(24 + 12 + 9 + 6 + 30 + 12 + 5));
+    let home = dirs::home_dir();
     for peer in &peers {
         let title_display = if peer.is_self {
             format!("{} (you)", peer.title)
@@ -313,7 +314,10 @@ fn run_peers(profile: &str, args: PeersArgs) -> Result<()> {
             super::truncate(&peer.tool, 12),
             super::truncate(&peer.status, 9),
             unread_str,
-            super::truncate(&shorten_path(&peer.path), 30),
+            super::truncate(
+                &super::shorten_path_with_home(&peer.path, home.as_deref()),
+                30
+            ),
             super::truncate_id(&peer.id, 8),
         );
     }
@@ -882,17 +886,6 @@ fn format_message_human(msg: &ChatMessage) -> String {
     } else {
         format!("{header}: {}", msg.body)
     }
-}
-
-fn shorten_path(path: &str) -> String {
-    if let Some(home) = dirs::home_dir() {
-        if let Some(home_str) = home.to_str() {
-            if let Some(stripped) = path.strip_prefix(home_str) {
-                return format!("~{stripped}");
-            }
-        }
-    }
-    path.to_string()
 }
 
 #[cfg(test)]

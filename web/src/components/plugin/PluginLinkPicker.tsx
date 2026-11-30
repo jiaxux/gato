@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import { openExternal, type CommandLink } from "../../lib/pluginCommands";
 
@@ -8,10 +8,19 @@ import { openExternal, type CommandLink } from "../../lib/pluginCommands";
  *  opens the chosen one. Opening happens inside the keypress/click gesture so a
  *  remote dashboard is not popup-blocked. Esc closes. */
 export function PluginLinkPicker({ links, onClose }: { links: CommandLink[]; onClose: () => void }) {
-  const open = (href: string) => {
-    openExternal(href);
-    onClose();
-  };
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  const open = useCallback(
+    (href: string) => {
+      openExternal(href);
+      onClose();
+    },
+    [onClose],
+  );
+
+  useEffect(() => {
+    dialogRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -33,13 +42,14 @@ export function PluginLinkPicker({ links, onClose }: { links: CommandLink[]; onC
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-    // `links` is stable for the lifetime of one open picker.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [links]);
+  }, [links, onClose, open]);
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/40"
+      ref={dialogRef}
+      tabIndex={-1}
+      data-local-keyboard-scope
+      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/40 outline-none"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -52,7 +62,7 @@ export function PluginLinkPicker({ links, onClose }: { links: CommandLink[]; onC
         <div className="px-2 py-1 text-xs uppercase tracking-wide text-text-dim">Open link</div>
         <ul className="flex flex-col">
           {links.map((link, i) => (
-            <li key={link.href}>
+            <li key={`${link.href}:${i}`}>
               <button
                 onClick={() => open(link.href)}
                 className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-text-primary hover:bg-surface-700"

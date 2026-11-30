@@ -6,13 +6,14 @@
 //! persisted so every UI surface reads the same state after restart.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+
+use crate::util::{exclusive_lock, now_ms, validate_uuid_id as validate_id};
 
 pub const CAMPAIGN_SCHEMA_VERSION: u32 = 1;
 pub const MAX_CAMPAIGN_LABEL_CHARS: usize = 80;
@@ -211,11 +212,27 @@ impl CampaignStore {
         let _lock = self.exclusive_lock()?;
         if let Some(key) = request.producer_key.as_deref() {
             validate_producer_key(key)?;
-            if let Some(existing) = self.find_campaign_by_producer_key(key)? {
+            let manifests = self.load_manifests()?;
+            return self.create_locked(request, &manifests);
+        }
+        self.create_locked(request, &[])
+    }
+
+    fn create_locked(
+        &self,
+        request: CampaignCreateRequest,
+        existing_manifests: &[CampaignManifest],
+    ) -> Result<CampaignManifest> {
+        if let Some(key) = request.producer_key.as_deref() {
+            validate_producer_key(key)?;
+            if let Some(existing) = existing_manifests
+                .iter()
+                .find(|campaign| campaign.producer_key.as_deref() == Some(key))
+            {
                 if existing.label == request.label
                     && existing.external_reference == request.external_reference
                 {
-                    return Ok(existing);
+                    return Ok(existing.clone());
                 }
                 bail!("campaign producer key already exists with different content");
             }
@@ -237,19 +254,32 @@ impl CampaignStore {
     }
 
     /// Return the newest active campaign, creating a local default only when
-    /// none exists. This is the TUI producer's one-key entry point.
+    /// none exists (including when earlier default campaigns completed or were
+    /// cancelled). This is the TUI producer's one-key entry point.
     pub fn ensure_default(&self) -> Result<CampaignManifest> {
-        if let Some(campaign) = self
-            .load_manifests()?
-            .into_iter()
+        let _lock = self.exclusive_lock()?;
+        let manifests = self.load_manifests()?;
+        if let Some(campaign) = manifests
+            .iter()
             .filter(|campaign| campaign.state == CampaignState::Active)
             .max_by_key(|campaign| campaign.updated_at_ms)
+            .cloned()
         {
             return Ok(campaign);
         }
+        let base_key = "aoe:tui:default";
+        let mut producer_key = base_key.to_string();
+        let mut seq: u64 = 2;
+        while manifests
+            .iter()
+            .any(|campaign| campaign.producer_key.as_deref() == Some(producer_key.as_str()))
+        {
+            producer_key = format!("{base_key}:{seq}");
+            seq += 1;
+        }
         let mut request = CampaignCreateRequest::new("Fleet campaign")?;
-        request.producer_key = Some("aoe:tui:default".to_string());
-        self.create(request)
+        request.producer_key = Some(producer_key);
+        self.create_locked(request, &manifests)
     }
 
     pub fn inspect(&self, campaign_id: &str) -> Result<CampaignManifest> {
@@ -396,17 +426,20 @@ impl CampaignStore {
     }
 
     fn load_manifests(&self) -> Result<Vec<CampaignManifest>> {
-        manifest_paths(&self.manifests_dir())?
-            .into_iter()
-            .map(|(_, path)| self.read_manifest_path(&path))
-            .collect()
-    }
-
-    fn find_campaign_by_producer_key(&self, key: &str) -> Result<Option<CampaignManifest>> {
-        Ok(self
-            .load_manifests()?
-            .into_iter()
-            .find(|campaign| campaign.producer_key.as_deref() == Some(key)))
+        let mut manifests = Vec::new();
+        for (_, path) in manifest_paths(&self.manifests_dir())? {
+            match self.read_manifest_path(&path) {
+                Ok(manifest) => manifests.push(manifest),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "fleet.campaigns",
+                        path = %path.display(),
+                        "skipping unreadable campaign manifest: {error}"
+                    );
+                }
+            }
+        }
+        Ok(manifests)
     }
 
     fn write_manifest(&self, manifest: &CampaignManifest) -> Result<()> {
@@ -441,14 +474,7 @@ impl CampaignStore {
     }
 
     fn exclusive_lock(&self) -> Result<fs::File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.root.join(STORE_LOCK_FILE))?;
-        file.lock_exclusive()?;
-        Ok(file)
+        exclusive_lock(&self.root.join(STORE_LOCK_FILE))
     }
 }
 
@@ -477,26 +503,24 @@ fn validate_manifest(manifest: &CampaignManifest) -> Result<()> {
         bail!("unsupported campaign schema {}", manifest.schema_version);
     }
     validate_id(&manifest.id, "campaign")?;
-    normalize_text(
-        manifest.label.clone(),
-        MAX_CAMPAIGN_LABEL_CHARS,
-        "campaign label",
-    )?;
+    validate_text(&manifest.label, MAX_CAMPAIGN_LABEL_CHARS, "campaign label")?;
     if manifest.tasks.len() > MAX_TASKS_PER_CAMPAIGN {
         bail!("campaign exceeds the supported task limit");
     }
     let mut ids = BTreeSet::new();
     let mut producer_keys = BTreeSet::new();
+    let mut states = BTreeMap::new();
     for task in &manifest.tasks {
         validate_id(&task.id, "task")?;
-        normalize_text(
-            task.title.clone(),
+        validate_text(
+            &task.title,
             MAX_CAMPAIGN_TASK_TITLE_CHARS,
             "campaign task title",
         )?;
         if !ids.insert(task.id.as_str()) {
             bail!("campaign task id is duplicated");
         }
+        states.insert(task.id.as_str(), task.state);
         if let Some(key) = task.producer_key.as_deref() {
             validate_producer_key(key)?;
             if !producer_keys.insert(key) {
@@ -505,15 +529,15 @@ fn validate_manifest(manifest: &CampaignManifest) -> Result<()> {
         }
     }
     for task in &manifest.tasks {
-        validate_dependencies(&manifest.tasks, &task.dependencies, Some(&task.id))?;
+        validate_dependencies_with_ids(&ids, &task.dependencies, Some(&task.id))?;
     }
     if let Some(cycle) = blocking_cycle(&manifest.tasks) {
         bail!("blocking dependency cycle: {}", cycle.join(" -> "));
     }
-    let mut expected = manifest.clone();
-    refresh_frontier(&mut expected);
-    if expected.tasks != manifest.tasks {
-        bail!("campaign ready frontier is stale");
+    for task in &manifest.tasks {
+        if expected_frontier_state(task, &states) != task.state {
+            bail!("campaign ready frontier is stale");
+        }
     }
     if derive_campaign_state(&manifest.tasks) != manifest.state {
         bail!("campaign state does not match its tasks");
@@ -527,6 +551,14 @@ fn validate_dependencies(
     target_task_id: Option<&str>,
 ) -> Result<()> {
     let ids: BTreeSet<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+    validate_dependencies_with_ids(&ids, dependencies, target_task_id)
+}
+
+fn validate_dependencies_with_ids(
+    ids: &BTreeSet<&str>,
+    dependencies: &[CampaignDependency],
+    target_task_id: Option<&str>,
+) -> Result<()> {
     let mut seen = BTreeSet::new();
     for dependency in dependencies {
         validate_id(&dependency.task_id, "dependency task")?;
@@ -543,33 +575,47 @@ fn validate_dependencies(
     Ok(())
 }
 
-fn refresh_frontier(manifest: &mut CampaignManifest) {
-    let states: BTreeMap<String, CampaignTaskState> = manifest
-        .tasks
+fn expected_frontier_state(
+    task: &CampaignTaskRecord,
+    states: &BTreeMap<&str, CampaignTaskState>,
+) -> CampaignTaskState {
+    if !matches!(
+        task.state,
+        CampaignTaskState::Planned | CampaignTaskState::Ready
+    ) {
+        return task.state;
+    }
+    let ready = task
+        .dependencies
         .iter()
-        .map(|task| (task.id.clone(), task.state))
-        .collect();
-    for task in &mut manifest.tasks {
-        if !matches!(
-            task.state,
-            CampaignTaskState::Planned | CampaignTaskState::Ready
-        ) {
-            continue;
-        }
-        let ready = task
-            .dependencies
+        .filter(|dependency| dependency.kind == DependencyKind::Blocks)
+        .all(|dependency| {
+            states
+                .get(dependency.task_id.as_str())
+                .is_some_and(|state| state.satisfies_block())
+        });
+    if ready {
+        CampaignTaskState::Ready
+    } else {
+        CampaignTaskState::Planned
+    }
+}
+
+fn refresh_frontier(manifest: &mut CampaignManifest) {
+    let next_states: Vec<CampaignTaskState> = {
+        let states: BTreeMap<&str, CampaignTaskState> = manifest
+            .tasks
             .iter()
-            .filter(|dependency| dependency.kind == DependencyKind::Blocks)
-            .all(|dependency| {
-                states
-                    .get(&dependency.task_id)
-                    .is_some_and(|state| state.satisfies_block())
-            });
-        task.state = if ready {
-            CampaignTaskState::Ready
-        } else {
-            CampaignTaskState::Planned
-        };
+            .map(|task| (task.id.as_str(), task.state))
+            .collect();
+        manifest
+            .tasks
+            .iter()
+            .map(|task| expected_frontier_state(task, &states))
+            .collect()
+    };
+    for (task, state) in manifest.tasks.iter_mut().zip(next_states) {
+        task.state = state;
     }
     manifest.state = derive_campaign_state(&manifest.tasks);
 }
@@ -728,6 +774,24 @@ fn summarize(manifest: &CampaignManifest) -> CampaignSummaryRecord {
     }
 }
 
+fn validate_text(value: &str, max: usize, kind: &str) -> Result<()> {
+    let mut words = value.split_whitespace();
+    let Some(first) = words.next() else {
+        bail!("{kind} cannot be empty");
+    };
+    let mut len = first.chars().count();
+    for word in words {
+        len += 1 + word.chars().count();
+        if len > max {
+            bail!("{kind} exceeds {max} characters");
+        }
+    }
+    if len > max {
+        bail!("{kind} exceeds {max} characters");
+    }
+    Ok(())
+}
+
 fn normalize_text(value: String, max: usize, kind: &str) -> Result<String> {
     let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
     if value.is_empty() {
@@ -739,27 +803,11 @@ fn normalize_text(value: String, max: usize, kind: &str) -> Result<String> {
     Ok(value)
 }
 
-fn validate_id(id: &str, kind: &str) -> Result<()> {
-    let parsed = uuid::Uuid::parse_str(id).with_context(|| format!("invalid {kind} id {id}"))?;
-    if parsed.to_string() != id.to_ascii_lowercase() {
-        bail!("{kind} id is not canonical");
-    }
-    Ok(())
-}
-
 fn validate_producer_key(key: &str) -> Result<()> {
     if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
         bail!("campaign producer key is empty or invalid");
     }
     Ok(())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
 }
 
 #[cfg(test)]
@@ -845,5 +893,69 @@ mod tests {
         let report = store.load().unwrap();
         assert_eq!(report.campaigns.len(), 1);
         assert_eq!(report.errors.len(), 1);
+    }
+
+    #[test]
+    fn ensure_default_mints_fresh_campaign_after_prior_default_completes_or_cancels_and_ignores_corrupt_files(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let store = CampaignStore::at_root(root.path().join("campaigns")).unwrap();
+
+        // Corrupt manifest alongside valid files must not break ensure_default or keyed create.
+        fs::write(store.manifests_dir().join("corrupt.json"), "{ not json").unwrap();
+
+        let first = store.ensure_default().unwrap();
+        assert_eq!(first.state, CampaignState::Active);
+        assert_eq!(first.producer_key.as_deref(), Some("aoe:tui:default"));
+
+        // Re-calling while active returns the same campaign.
+        assert_eq!(store.ensure_default().unwrap().id, first.id);
+
+        // Complete the first default campaign.
+        let first = store
+            .add_task(
+                &first.id,
+                CampaignTaskCreateRequest::new("Ship it").unwrap(),
+            )
+            .unwrap();
+        let task_id = first.tasks[0].id.clone();
+        let finished = store
+            .set_task_state(&first.id, &task_id, CampaignTaskState::Done)
+            .unwrap();
+        assert_eq!(finished.state, CampaignState::Completed);
+
+        // ensure_default must mint a fresh active campaign instead of returning the completed one.
+        let second = store.ensure_default().unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(second.state, CampaignState::Active);
+
+        // Adding a task to the new default succeeds.
+        let second = store
+            .add_task(
+                &second.id,
+                CampaignTaskCreateRequest::new("Next task").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(second.tasks.len(), 1);
+
+        // Cancel the second default and confirm a third active default can still be minted.
+        let second_task_id = second.tasks[0].id.clone();
+        let cancelled = store
+            .set_task_state(&second.id, &second_task_id, CampaignTaskState::Cancelled)
+            .unwrap();
+        assert_eq!(cancelled.state, CampaignState::Cancelled);
+
+        let third = store.ensure_default().unwrap();
+        assert_ne!(third.id, first.id);
+        assert_ne!(third.id, second.id);
+        assert_eq!(third.state, CampaignState::Active);
+    }
+
+    #[test]
+    fn validate_id_rejects_uppercase_uuid() {
+        let root = tempfile::tempdir().unwrap();
+        let store = CampaignStore::at_root(root.path().join("campaigns")).unwrap();
+        let upper = uuid::Uuid::new_v4().to_string().to_uppercase();
+        assert!(store.inspect(&upper).is_err());
     }
 }

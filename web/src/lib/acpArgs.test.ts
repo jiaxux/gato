@@ -6,11 +6,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  clearParseCache,
   hasArgsBody,
-  hasTodoArrayArgsText,
-  hasTodoItemsArgsText,
   humanizePermissionTitle,
   parseJsonObject,
+  parseJsonObjectCached,
   pickFirst,
   pickStr,
   previewFromArgs,
@@ -188,30 +188,44 @@ describe("todoItemsFromArgs", () => {
     ).toEqual([{ content: "Keep me", status: "completed" }]);
   });
 
-  it("detects todo args only when at least one item has content", () => {
-    expect(hasTodoItemsArgsText(JSON.stringify({ todos: [{ content: "   ", status: "pending" }] }))).toBe(false);
-    expect(hasTodoItemsArgsText(JSON.stringify({ todos: [{ content: "Real", status: "pending" }] }))).toBe(true);
+  it("ignores todo items whose content is blank", () => {
+    expect(todoItemsFromArgs({ todos: [{ content: "   ", status: "pending" }] })).toEqual([]);
+    expect(todoItemsFromArgs({ todos: [{ content: "Real", status: "pending" }] })).toHaveLength(1);
   });
 });
 
-describe("hasTodoArrayArgsText", () => {
-  it("recognizes an empty todos array as a clear-list snapshot", () => {
-    // The #2003 case: a TodoWrite that clears the list still carries the
-    // `todos` key, so it must read as a todo snapshot even with zero items.
-    expect(hasTodoArrayArgsText(JSON.stringify({ todos: [] }))).toBe(true);
+describe("parseJsonObjectCached", () => {
+  it("returns the same parsed object for the same payload", () => {
+    clearParseCache();
+    const s = JSON.stringify({ command: "ls", n: 1 });
+    const a = parseJsonObjectCached(s);
+    const b = parseJsonObjectCached(s);
+    expect(a).toEqual({ command: "ls", n: 1 });
+    expect(b).toBe(a);
   });
 
-  it("recognizes a populated todos array", () => {
-    expect(hasTodoArrayArgsText(JSON.stringify({ todos: [{ content: "Real", status: "pending" }] }))).toBe(true);
+  it("caches null for unparseable payloads and matches parseJsonObject", () => {
+    clearParseCache();
+    expect(parseJsonObjectCached("not json")).toBeNull();
+    expect(parseJsonObjectCached("not json")).toBeNull();
+    expect(parseJsonObjectCached("[1]")).toBeNull();
   });
 
-  it("rejects payloads with no todos key (a genuine non-todo tool)", () => {
-    expect(hasTodoArrayArgsText(JSON.stringify({ thought: "thinking" }))).toBe(false);
-    expect(hasTodoArrayArgsText("{}")).toBe(false);
+  it("stays bounded and evicts the least recently used entry", () => {
+    clearParseCache();
+    const first = JSON.stringify({ i: -1 });
+    const firstParsed = parseJsonObjectCached(first);
+    for (let i = 0; i < 600; i++) parseJsonObjectCached(JSON.stringify({ i }));
+    // The first entry was evicted, so a re-parse yields a fresh object.
+    const again = parseJsonObjectCached(first);
+    expect(again).toEqual(firstParsed);
+    expect(again).not.toBe(firstParsed);
   });
 
-  it("rejects a todos key that is not an array", () => {
-    expect(hasTodoArrayArgsText(JSON.stringify({ todos: "nope" }))).toBe(false);
-    expect(hasTodoArrayArgsText("not json")).toBe(false);
+  it("clearParseCache drops memoized entries", () => {
+    const s = JSON.stringify({ k: "v" });
+    const a = parseJsonObjectCached(s);
+    clearParseCache();
+    expect(parseJsonObjectCached(s)).not.toBe(a);
   });
 });

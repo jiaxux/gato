@@ -63,7 +63,7 @@ fn should_delete_branch(
 }
 
 #[tracing::instrument(target = "cli.session", skip_all, fields(profile = %profile))]
-pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
+pub fn run(profile: &str, args: RemoveArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
     // Snapshot the target without holding either lock across user-facing
@@ -124,12 +124,7 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
         // worktree bind mount, without which the git move hits EBUSY. A failure
         // here never blocks the trash; the worktree just stays in place and a
         // later reconcile pass can relocate it.
-        let mut inst = inst;
         inst.trash();
-        // The teardown's still-trashed re-check reads storage via
-        // `source_profile`; stamp it so a `-p <profile>` remove re-checks the
-        // profile it actually trashed the row in, not the default.
-        inst.source_profile = storage.profile().to_string();
         match crate::session::trash::prepare_trashed_worktree(&mut inst) {
             crate::session::trash::RelocateOutcome::Relocated { .. } => {
                 // Atomic durable check-and-commit: a peer restore or purge can

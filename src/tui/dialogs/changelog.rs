@@ -164,8 +164,9 @@ impl ChangelogDialog {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let dialog_width = (area.width * 80 / 100).clamp(60, 100);
-        let dialog_height = (area.height * 80 / 100).clamp(16, 40);
+        // Widen to u32: `area.width * 80` overflows u16 past ~819 columns.
+        let dialog_width = ((u32::from(area.width) * 80 / 100) as u16).clamp(60, 100);
+        let dialog_height = ((u32::from(area.height) * 80 / 100) as u16).clamp(16, 40);
         let dialog_area = super::centered_rect(area, dialog_width, dialog_height);
         self.dialog_area = dialog_area;
 
@@ -219,12 +220,11 @@ impl ChangelogDialog {
         // unit; mirror that centering to capture just the "[Got it]"
         // cells for the hover highlight.
         let line_width = GOT_IT_WIDTH + scroll_hint.chars().count() as u16;
-        self.got_it_button_area = if button_area.width >= line_width {
-            let got_it_x = button_area.x + (button_area.width - line_width) / 2;
-            Rect::new(got_it_x, button_area.y, GOT_IT_WIDTH, 1)
-        } else {
-            Rect::default()
-        };
+        self.got_it_button_area =
+            match crate::tui::components::buttons::centered_row_x(button_area, line_width) {
+                Some(got_it_x) => Rect::new(got_it_x, button_area.y, GOT_IT_WIDTH, 1),
+                None => Rect::default(),
+            };
 
         let button = Line::from(vec![
             Span::styled("[Got it]", Style::default().fg(theme.accent).bold()),
@@ -830,5 +830,35 @@ mod tests {
         assert_eq!(capitalize_first(""), "");
         assert_eq!(capitalize_first("a"), "A");
         assert_eq!(capitalize_first("Already"), "Already");
+    }
+
+    #[test]
+    fn got_it_button_hit_rect_aligns_with_rendered_label_odd_and_even() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("zinc");
+        for width in [80u16, 81, 100, 101] {
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let mut dialog = dialog_with(vec![DisplayLine::NoReleases]);
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let r = dialog.got_it_button_area;
+            let got: String = (r.x..r.x + r.width)
+                .map(|x| buf[(x, r.y)].symbol())
+                .collect();
+            assert_eq!(got, "[Got it]", "width={width}");
+        }
+    }
+
+    #[test]
+    fn render_tiny_and_wide_viewports_do_not_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("zinc");
+        for (w, h) in [(0, 0), (1, 1), (10, 5), (1000, 30)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut dialog = dialog_with(vec![DisplayLine::NoReleases]);
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+        }
     }
 }

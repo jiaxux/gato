@@ -833,19 +833,45 @@ pub struct RecentProjectsResponse {
     pub projects: Vec<crate::session::RecentProjectEntry>,
 }
 
+/// Build a [`SessionResponse`] off the async executor so synchronous
+/// filesystem checks (`read_tui_fullscreen`, hook urgency, swarm state)
+/// never run on a Tokio worker thread or while holding `state.instances`.
+async fn build_session_response(inst: Instance) -> SessionResponse {
+    let fallback = inst.clone();
+    tokio::task::spawn_blocking(move || {
+        let claude_fullscreen = crate::claude_settings::read_tui_fullscreen();
+        SessionResponse::from_instance(&inst, claude_fullscreen)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(
+            target: "http.api.sessions",
+            "build_session_response task failed: {e}"
+        );
+        SessionResponse::from_instance(&fallback, false)
+    })
+}
+
 /// Persisted recent projects for the new-session wizard, newest first.
 /// Read-time pruning drops entries whose directory no longer exists; the
 /// stored file (capped at write time) is left untouched, so a GET stays
 /// side-effect free.
 pub async fn get_recent_projects() -> Json<RecentProjectsResponse> {
-    let projects = crate::session::load_recent_projects()
-        .unwrap_or_else(|e| {
-            tracing::warn!(target: "http.api.sessions", "failed to load recent projects: {e}");
-            Vec::new()
-        })
-        .into_iter()
-        .filter(|p| std::path::Path::new(&p.path).is_dir())
-        .collect();
+    let projects = tokio::task::spawn_blocking(|| {
+        crate::session::load_recent_projects()
+            .unwrap_or_else(|e| {
+                tracing::warn!(target: "http.api.sessions", "failed to load recent projects: {e}");
+                Vec::new()
+            })
+            .into_iter()
+            .filter(|p| std::path::Path::new(&p.path).is_dir())
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(target: "http.api.sessions", "get_recent_projects task failed: {e}");
+        Vec::new()
+    });
     Json(RecentProjectsResponse { projects })
 }
 
@@ -1258,6 +1284,16 @@ fn merge_workspace_ordering(
             .unwrap_or_default();
         return Ok(compute_merged_ordering(sessions, &current));
     }
+    // Fast path: check the on-disk ordering before acquiring the OS flock and
+    // rewriting `workspace-ordering.json`. Nearly every 3s sidebar poll sees
+    // only already-known workspaces, so skipping the locked write avoids
+    // unconditional disk churn.
+    if let Ok(existing) = crate::session::load_workspace_ordering() {
+        let merged = compute_merged_ordering(sessions, &existing.order);
+        if merged == existing.order {
+            return Ok(existing.order);
+        }
+    }
     crate::session::update_workspace_ordering(|ord| {
         let merged = compute_merged_ordering(sessions, &ord.order);
         ord.order = merged.clone();
@@ -1321,17 +1357,32 @@ pub async fn update_workspace_ordering(
     }
 
     let new_order = body.order;
-    let result = crate::session::update_workspace_ordering(|ord| {
-        ord.order = new_order.clone();
-        Ok(())
-    });
-    if let Err(e) = result {
-        tracing::error!(target: "http.api.sessions", "Failed to persist workspace ordering: {e}");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "message": "Failed to persist ordering" })),
-        )
-            .into_response();
+    let order_to_save = new_order.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::session::update_workspace_ordering(|ord| {
+            ord.order = order_to_save;
+            Ok(())
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(target: "http.api.sessions", "Failed to persist workspace ordering: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "message": "Failed to persist ordering" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.sessions", "Workspace ordering persist task failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "message": "Failed to persist ordering" })),
+            )
+                .into_response();
+        }
     }
     (
         StatusCode::OK,
@@ -1566,7 +1617,9 @@ pub async fn rename_session(
 
     // Serialize against other mutations on this session (start, delete,
     // worktree edit) so the tied git move and the metadata write don't race.
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let live = {
@@ -1598,13 +1651,23 @@ pub async fn rename_session(
     let lock_id = id.clone();
     let lock_profile = profile.clone();
     let lock_file_watch = state.file_watch.clone();
-    let (_session_title_lock, _lifecycle_lock, storage, disk_instances) =
+    let (_session_title_lock, _lifecycle_lock, storage, disk_instances, tie_workdir_to_name) =
         match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let session_title_lock = crate::session::acquire_session_title_lock(&lock_id)?;
             let storage = Storage::new(&lock_profile, lock_file_watch)?;
             let lifecycle_lock = storage.acquire_instance_lifecycle_lock(&lock_id)?;
             let instances = storage.load()?;
-            Ok((session_title_lock, lifecycle_lock, storage, instances))
+            let tie_workdir_to_name =
+                crate::session::profile_config::resolve_config_or_warn(&lock_profile)
+                    .session
+                    .tie_workdir_to_name;
+            Ok((
+                session_title_lock,
+                lifecycle_lock,
+                storage,
+                instances,
+                tie_workdir_to_name,
+            ))
         })
         .await
         {
@@ -1653,11 +1716,7 @@ pub async fn rename_session(
 
     // Tied mode (#1927): renaming an aoe-managed worktree session also moves
     // its directory leaf to match the title, so title and dir cannot drift.
-    let tied = fresh.tie_workdir_applies(
-        crate::session::profile_config::resolve_config_or_warn(&profile)
-            .session
-            .tie_workdir_to_name,
-    );
+    let tied = fresh.tie_workdir_applies(tie_workdir_to_name);
     let duplicate_path = if tied {
         crate::session::worktree_edit::derived_worktree_path(
             std::path::Path::new(&current_path),
@@ -1862,7 +1921,7 @@ pub async fn rename_session(
         .worktree_info
         .as_ref()
         .map(|worktree| worktree.branch.as_str());
-    let mut response = {
+    let inst_snap = {
         let mut instances = state.instances.write().await;
         let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
             return super::session_not_found();
@@ -1879,14 +1938,15 @@ pub async fn rename_session(
                 renamed_branch,
             },
         );
-        SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen())
+        inst.clone()
     };
+    drop(_identity_lock);
+    let mut response = build_session_response(inst_snap).await;
     // Single-session responses are not run through list_sessions' overlay, so
     // carry the resolved tie value here too (#1927); otherwise a client that
     // trusts the mutation response would see a managed worktree claim it is
     // untied until the next list refresh.
     response.tie_workdir_to_name = tied;
-    drop(_identity_lock);
 
     let tmux_warning = if persisted_old_title != title && !is_structured {
         let rekey_id = id.clone();
@@ -1918,7 +1978,7 @@ pub async fn rename_session(
         response.warnings.push(warning);
     }
 
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 // --- Edit worktree workdir name ---
@@ -2020,7 +2080,9 @@ pub async fn set_worktree_name(
 
     // Serialize against other mutations on this session (start, delete,
     // another rename) so the git ops and the metadata write don't race.
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let live = {
@@ -2049,26 +2111,29 @@ pub async fn set_worktree_name(
     let lock_id = id.clone();
     let lock_profile = profile.clone();
     let lock_file_watch = state.file_watch.clone();
-    let (_lifecycle_lock, storage, authoritative_instances) = match tokio::task::spawn_blocking(
-        move || -> anyhow::Result<_> {
+    let (_lifecycle_lock, storage, authoritative_instances, tie_workdir_to_name) =
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let storage = Storage::new(&lock_profile, lock_file_watch)?;
             let lifecycle = storage.acquire_instance_lifecycle_lock(&lock_id)?;
             let instances = storage.load()?;
-            Ok((lifecycle, storage, instances))
-        },
-    )
-    .await
-    {
-        Ok(Ok(locked)) => locked,
-        Ok(Err(error)) => {
-            tracing::error!(target: "http.api.sessions", session = %id, %error, "Failed to lock or load worktree rename");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-        Err(error) => {
-            tracing::error!(target: "http.api.sessions", session = %id, %error, "Worktree rename lock task failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
+            let tie_workdir_to_name =
+                crate::session::profile_config::resolve_config_or_warn(&lock_profile)
+                    .session
+                    .tie_workdir_to_name;
+            Ok((lifecycle, storage, instances, tie_workdir_to_name))
+        })
+        .await
+        {
+            Ok(Ok(locked)) => locked,
+            Ok(Err(error)) => {
+                tracing::error!(target: "http.api.sessions", session = %id, %error, "Failed to lock or load worktree rename");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            Err(error) => {
+                tracing::error!(target: "http.api.sessions", session = %id, %error, "Worktree rename lock task failed");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
     let Some(mut fresh) = authoritative_instances
         .iter()
         .find(|instance| instance.id == id)
@@ -2094,11 +2159,7 @@ pub async fn set_worktree_name(
     // When tied (#1927), the directory is not edited independently: it follows
     // the title. Reject the standalone edit so no client can drift the two
     // apart, pointing callers at the unified rename.
-    if worktree_info.managed_by_aoe
-        && crate::session::profile_config::resolve_config_or_warn(&profile)
-            .session
-            .tie_workdir_to_name
-    {
+    if worktree_info.managed_by_aoe && tie_workdir_to_name {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -2273,17 +2334,18 @@ pub async fn set_worktree_name(
         }
     }
 
-    let response = {
+    let inst_snap = {
         let mut instances = state.instances.write().await;
         let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
             return super::session_not_found();
         };
         apply_worktree_name_edit(inst, &new_path, new_branch.as_deref());
-        SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen())
+        inst.clone()
     };
     drop(_identity_lock);
+    let response = build_session_response(inst_snap).await;
 
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 // --- Attach a project to an existing session (#3103) ---
@@ -2377,14 +2439,13 @@ pub async fn attach_session_project(
                 WorkerOutcome::NotRunning => ("not_running", None),
                 WorkerOutcome::RestartFailed(m) => ("restart_failed", Some(m.clone())),
             };
-            let response = {
+            let inst_snap = {
                 let instances = state.instances.read().await;
-                instances.iter().find(|i| i.id == id).map(|inst| {
-                    SessionResponse::from_instance(
-                        inst,
-                        crate::claude_settings::read_tui_fullscreen(),
-                    )
-                })
+                instances.iter().find(|i| i.id == id).cloned()
+            };
+            let response = match inst_snap {
+                Some(inst) => Some(build_session_response(inst).await),
+                None => None,
             };
             // 200 even on RestartFailed: the attachment itself succeeded and is
             // durable. The client renders the worker status so the user can see
@@ -2526,7 +2587,9 @@ pub async fn update_session_group(
         }
     }
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let profile = {
@@ -2556,20 +2619,22 @@ pub async fn update_session_group(
         return persist_failed_response();
     }
 
-    let mut instances = state.instances.write().await;
-    let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
-        tracing::warn!(
-            target: "http.api.sessions",
-            session = %id,
-            "group update: instance vanished after persist"
-        );
-        return super::session_gone_after_persist();
+    let inst_snap = {
+        let mut instances = state.instances.write().await;
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            tracing::warn!(
+                target: "http.api.sessions",
+                session = %id,
+                "group update: instance vanished after persist"
+            );
+            return super::session_gone_after_persist();
+        };
+        apply_session_group(inst, group);
+        inst.clone()
     };
-    apply_session_group(inst, group);
 
-    let response =
-        SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen());
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 // --- Update session notification preferences ---
@@ -2633,26 +2698,26 @@ pub(crate) async fn persist_session_update<F>(
 where
     F: FnOnce(&mut Vec<Instance>) + Send + 'static,
 {
-    let storage = match Storage::new(&profile, file_watch) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(
-                target: "http.api.sessions",
-                "Failed to open storage for {label}: {e}"
-            );
-            return Err(());
-        }
-    };
-    match tokio::task::spawn_blocking(move || {
-        storage.update(|instances, _groups| {
-            mutate(instances);
-            Ok(())
-        })
+    match tokio::task::spawn_blocking(move || -> Result<(), (&'static str, anyhow::Error)> {
+        let storage = Storage::new(&profile, file_watch).map_err(|e| ("open storage", e))?;
+        storage
+            .update(|instances, _groups| {
+                mutate(instances);
+                Ok(())
+            })
+            .map_err(|e| ("persist", e))
     })
     .await
     {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => {
+        Ok(Err(("open storage", e))) => {
+            tracing::error!(
+                target: "http.api.sessions",
+                "Failed to open storage for {label}: {e}"
+            );
+            Err(())
+        }
+        Ok(Err((_, e))) => {
             tracing::error!(
                 target: "http.api.sessions",
                 "Failed to persist {label}: {e}"
@@ -2713,7 +2778,9 @@ pub async fn update_session_notifications(
         }
     }
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let profile = {
@@ -2749,22 +2816,24 @@ pub async fn update_session_notifications(
         return persist_failed_response();
     }
 
-    let mut instances = state.instances.write().await;
-    let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
-        tracing::warn!(
-            target: "http.api.sessions",
-            session = %id,
-            "notification update: instance vanished after persist"
-        );
-        return super::session_gone_after_persist();
+    let inst_snap = {
+        let mut instances = state.instances.write().await;
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            tracing::warn!(
+                target: "http.api.sessions",
+                session = %id,
+                "notification update: instance vanished after persist"
+            );
+            return super::session_gone_after_persist();
+        };
+        apply(&mut inst.notify_on_waiting, waiting);
+        apply(&mut inst.notify_on_idle, idle);
+        apply(&mut inst.notify_on_error, error);
+        inst.clone()
     };
-    apply(&mut inst.notify_on_waiting, waiting);
-    apply(&mut inst.notify_on_idle, idle);
-    apply(&mut inst.notify_on_error, error);
 
-    let response =
-        SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen());
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 // --- Diff base override ---
@@ -2831,7 +2900,9 @@ pub async fn update_session_diff_base(
         Err(rej) => return rej.into_response(),
     };
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let profile = {
@@ -2902,20 +2973,22 @@ pub async fn update_session_diff_base(
         return persist_failed_response();
     }
 
-    let mut instances = state.instances.write().await;
-    let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
-        tracing::warn!(
-            target: "http.api.sessions",
-            session = %id,
-            "diff-base update: instance vanished after persist"
-        );
-        return super::session_gone_after_persist();
+    let inst_snap = {
+        let mut instances = state.instances.write().await;
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            tracing::warn!(
+                target: "http.api.sessions",
+                session = %id,
+                "diff-base update: instance vanished after persist"
+            );
+            return super::session_gone_after_persist();
+        };
+        apply_diff_base_override(inst, body.repo.as_deref(), new_override);
+        inst.clone()
     };
-    apply_diff_base_override(inst, body.repo.as_deref(), new_override);
 
-    let response =
-        SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen());
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 // --- Triage: pin / archive / snooze ---
@@ -3018,7 +3091,9 @@ pub async fn update_session_pin(
         Err(rej) => return rej.into_response(),
     };
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let profile = {
@@ -3053,24 +3128,26 @@ pub async fn update_session_pin(
         return persist_failed_response();
     }
 
-    let mut instances = state.instances.write().await;
-    let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
-        tracing::warn!(
-            target: "http.api.sessions",
-            session = %id,
-            "pin update: instance vanished after persist"
-        );
-        return super::session_gone_after_persist();
+    let inst_snap = {
+        let mut instances = state.instances.write().await;
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            tracing::warn!(
+                target: "http.api.sessions",
+                session = %id,
+                "pin update: instance vanished after persist"
+            );
+            return super::session_gone_after_persist();
+        };
+        if pinned {
+            inst.pin();
+        } else {
+            inst.unpin();
+        }
+        inst.clone()
     };
-    if pinned {
-        inst.pin();
-    } else {
-        inst.unpin();
-    }
 
-    let response =
-        SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen());
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 pub async fn update_session_color(
@@ -3107,7 +3184,9 @@ pub async fn update_session_color(
         }
     }
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let profile = {
@@ -3138,20 +3217,22 @@ pub async fn update_session_color(
         return persist_failed_response();
     }
 
-    let mut instances = state.instances.write().await;
-    let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
-        tracing::warn!(
-            target: "http.api.sessions",
-            session = %id,
-            "color update: instance vanished after persist"
-        );
-        return super::session_gone_after_persist();
+    let inst_snap = {
+        let mut instances = state.instances.write().await;
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            tracing::warn!(
+                target: "http.api.sessions",
+                session = %id,
+                "color update: instance vanished after persist"
+            );
+            return super::session_gone_after_persist();
+        };
+        let _ = inst.set_color(new_color);
+        inst.clone()
     };
-    let _ = inst.set_color(new_color);
 
-    let response =
-        SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen());
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 pub async fn update_session_archive(
@@ -3173,7 +3254,9 @@ pub async fn update_session_archive(
         Err(rej) => return rej.into_response(),
     };
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     // Read the profile without mutating memory yet. Persisting first means
@@ -3228,8 +3311,6 @@ pub async fn update_session_archive(
         } else {
             inst.unarchive();
         }
-        let response =
-            SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen());
         let structured_view;
         #[cfg(feature = "serve")]
         {
@@ -3246,7 +3327,8 @@ pub async fn update_session_archive(
         // returns here; archive does NOT short-circuit on kill_pane=false
         // because structured-view shutdown is unconditional.
         if !archived {
-            return (StatusCode::OK, Json(serde_json::json!(response))).into_response();
+            let response = build_session_response(inst_snap).await;
+            return (StatusCode::OK, Json(response)).into_response();
         }
         (structured_view, inst_snap, body.kill_pane)
     };
@@ -3293,16 +3375,17 @@ pub async fn update_session_archive(
     // archived flag (the side effects above did not mutate it, but
     // re-reading also picks up any peer write that landed during the
     // unlock window).
-    let instances = state.instances.read().await;
-    let response = match instances.iter().find(|i| i.id == id) {
-        Some(inst) => {
-            SessionResponse::from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-        }
-        None => {
-            return super::session_not_found();
+    let inst_snap = {
+        let instances = state.instances.read().await;
+        match instances.iter().find(|i| i.id == id) {
+            Some(inst) => inst.clone(),
+            None => {
+                return super::session_not_found();
+            }
         }
     };
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// `POST /api/sessions/:id/trash`. The per-instance lifecycle flock is held
@@ -3320,7 +3403,9 @@ pub async fn trash_session(
     }
     let body = body.map(|Json(body)| body).unwrap_or_default();
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
     let (profile, snapshot) = {
         let instances = state.instances.read().await;
@@ -3470,7 +3555,7 @@ pub async fn trash_session(
     let Some(durable) = durable else {
         return super::session_not_found();
     };
-    let response = {
+    let inst_snap = {
         let mut instances = state.instances.write().await;
         let Some(instance) = instances.iter_mut().find(|instance| instance.id == id) else {
             return super::session_gone_after_persist();
@@ -3479,9 +3564,10 @@ pub async fn trash_session(
         instance.pre_trash_project_path = durable.pre_trash_project_path;
         instance.lifecycle_generation = durable.lifecycle_generation;
         instance.lifecycle_reservation = durable.lifecycle_reservation;
-        SessionResponse::from_instance(instance, crate::claude_settings::read_tui_fullscreen())
+        instance.clone()
     };
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// `POST /api/sessions/:id/restore`. The lifecycle flock covers reservation
@@ -3497,7 +3583,9 @@ pub async fn restore_session(
         return super::read_only_response();
     }
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
     let profile = {
         let instances = state.instances.read().await;
@@ -3634,7 +3722,7 @@ pub async fn restore_session(
         }
     };
 
-    let response = {
+    let inst_snap = {
         let mut instances = state.instances.write().await;
         let Some(instance) = instances.iter_mut().find(|instance| instance.id == id) else {
             return super::session_gone_after_persist();
@@ -3644,9 +3732,10 @@ pub async fn restore_session(
         instance.lifecycle_generation = restored.lifecycle_generation;
         instance.lifecycle_reservation = restored.lifecycle_reservation;
         instance.untrash();
-        SessionResponse::from_instance(instance, crate::claude_settings::read_tui_fullscreen())
+        instance.clone()
     };
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// `POST /api/sessions/:id/smart-rename`. Manual "Auto-name now" recovery for
@@ -3700,33 +3789,49 @@ pub async fn force_smart_rename(
     // Passes `setting_on = true` because this is the manual "Auto-name now"
     // action, which runs on demand even when auto-rename-on-start is disabled
     // (#3039); the spawned try_smart_rename gets `force = true` below to match.
-    let resolved = crate::session::repo_config::resolve_config_with_repo_or_warn(
-        &profile,
-        std::path::Path::new(&project_path),
-    );
-    let config = &resolved.session;
-    if let Err(reason) = crate::session::smart_rename::check_eligible_resolved(
-        structured,
-        true,
-        &title,
-        &tool,
-        &config.smart_rename_agent,
-        sandboxed,
-        &command,
-        &config.agent_command_override,
-    ) {
-        use crate::session::smart_rename::SkipReason;
-        // Wording comes from the shared `user_message` so this response and the
-        // TUI's dialog cannot drift; only the status code is per-reason.
-        let status = match reason {
-            SkipReason::NotStructured => StatusCode::BAD_REQUEST,
-            _ => StatusCode::CONFLICT,
-        };
-        return (
-            status,
-            Json(serde_json::json!({ "message": reason.user_message() })),
+    let eligibility_profile = profile.clone();
+    let eligibility_project_path = project_path.clone();
+    let eligibility_title = title.clone();
+    let eligibility_tool = tool.clone();
+    let eligibility_command = command.clone();
+    let eligibility = tokio::task::spawn_blocking(move || {
+        let resolved = crate::session::repo_config::resolve_config_with_repo_or_warn(
+            &eligibility_profile,
+            std::path::Path::new(&eligibility_project_path),
+        );
+        let config = &resolved.session;
+        crate::session::smart_rename::check_eligible_resolved(
+            structured,
+            true,
+            &eligibility_title,
+            &eligibility_tool,
+            &config.smart_rename_agent,
+            sandboxed,
+            &eligibility_command,
+            &config.agent_command_override,
         )
-            .into_response();
+    })
+    .await;
+    match eligibility {
+        Ok(Ok(_)) => {}
+        Ok(Err(reason)) => {
+            use crate::session::smart_rename::SkipReason;
+            // Wording comes from the shared `user_message` so this response and the
+            // TUI's dialog cannot drift; only the status code is per-reason.
+            let status = match reason {
+                SkipReason::NotStructured => StatusCode::BAD_REQUEST,
+                _ => StatusCode::CONFLICT,
+            };
+            return (
+                status,
+                Json(serde_json::json!({ "message": reason.user_message() })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.sessions", session = %id, "force_smart_rename eligibility task failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
 
     // A sandboxed session's one-shot runs inside its container, so a stopped
@@ -3773,10 +3878,22 @@ pub async fn force_smart_rename(
         }
     }
 
-    let Some((first_user_prompt, agent_prose)) = state
-        .acp_event_store
-        .first_turn_context(&id, crate::session::smart_rename::FIRST_TURN_AGENT_BYTES)
-    else {
+    let event_store = Arc::clone(&state.acp_event_store);
+    let ctx_id = id.clone();
+    let first_turn = tokio::task::spawn_blocking(move || {
+        event_store.first_turn_context(
+            &ctx_id,
+            crate::session::smart_rename::FIRST_TURN_AGENT_BYTES,
+        )
+    })
+    .await;
+    let Some((first_user_prompt, agent_prose)) = (match first_turn {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(target: "http.api.sessions", session = %id, "force_smart_rename context task failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }) else {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "message": "No prompt to name this session from yet" })),
@@ -3850,42 +3967,53 @@ pub async fn summarize_session(
             .into_response();
     };
 
-    let config = crate::session::profile_config::resolve_config_or_warn(&profile);
-    if let Err(reason) = crate::session::conversation_summary::resolve_summary_agent(
-        structured,
-        &tool,
-        &config.session.smart_rename_agent,
-        sandboxed,
-        &command,
-        &config.session.agent_command_override,
-    ) {
-        use crate::session::smart_rename::SkipReason;
-        let (status, message) = match reason {
-            SkipReason::NotStructured => (
-                StatusCode::BAD_REQUEST,
-                "Session is not a structured-view session",
-            ),
-            SkipReason::Sandboxed => (
-                StatusCode::CONFLICT,
-                "Conversation summary is not available for sandboxed sessions",
-            ),
-            SkipReason::NoOneshot => (
-                StatusCode::CONFLICT,
-                "The summary agent has no one-shot mode",
-            ),
-            SkipReason::CommandOverridden => (
-                StatusCode::CONFLICT,
-                "The summary agent's command is overridden",
-            ),
-            // resolve_summary_agent never returns the rename-only reasons.
-            SkipReason::NameNotDefault
-            | SkipReason::Disabled
-            | SkipReason::SandboxRenameAgentMismatch => (
-                StatusCode::CONFLICT,
-                "Conversation summary is unavailable for this session",
-            ),
-        };
-        return (status, Json(serde_json::json!({ "message": message }))).into_response();
+    let eligibility = tokio::task::spawn_blocking(move || {
+        let config = crate::session::profile_config::resolve_config_or_warn(&profile);
+        crate::session::conversation_summary::resolve_summary_agent(
+            structured,
+            &tool,
+            &config.session.smart_rename_agent,
+            sandboxed,
+            &command,
+            &config.session.agent_command_override,
+        )
+    })
+    .await;
+    match eligibility {
+        Ok(Ok(_)) => {}
+        Ok(Err(reason)) => {
+            use crate::session::smart_rename::SkipReason;
+            let (status, message) = match reason {
+                SkipReason::NotStructured => (
+                    StatusCode::BAD_REQUEST,
+                    "Session is not a structured-view session",
+                ),
+                SkipReason::Sandboxed => (
+                    StatusCode::CONFLICT,
+                    "Conversation summary is not available for sandboxed sessions",
+                ),
+                SkipReason::NoOneshot => (
+                    StatusCode::CONFLICT,
+                    "The summary agent has no one-shot mode",
+                ),
+                SkipReason::CommandOverridden => (
+                    StatusCode::CONFLICT,
+                    "The summary agent's command is overridden",
+                ),
+                // resolve_summary_agent never returns the rename-only reasons.
+                SkipReason::NameNotDefault
+                | SkipReason::Disabled
+                | SkipReason::SandboxRenameAgentMismatch => (
+                    StatusCode::CONFLICT,
+                    "Conversation summary is unavailable for this session",
+                ),
+            };
+            return (status, Json(serde_json::json!({ "message": message }))).into_response();
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.sessions", session = %id, "summarize_session eligibility task failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
 
     tokio::spawn(
@@ -3916,13 +4044,15 @@ pub async fn stop_session(
         return super::read_only_response();
     }
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     // Snapshot profile, session type, and current status without mutating yet
     // so a persist failure leaves disk and memory in agreement (mirrors the
     // archive handler).
-    let (profile, is_structured, already_stopped) = {
+    let (profile, is_structured, already_stopped_snap) = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return super::session_not_found();
@@ -3942,20 +4072,16 @@ pub async fn stop_session(
             inst.status,
             Status::Stopped | Status::Deleting | Status::Creating
         );
-        (inst.source_profile.clone(), structured, already)
+        (
+            inst.source_profile.clone(),
+            structured,
+            already.then(|| inst.clone()),
+        )
     };
 
-    if already_stopped {
-        let instances = state.instances.read().await;
-        let response = match instances.iter().find(|i| i.id == id) {
-            Some(inst) => {
-                SessionResponse::from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-            }
-            None => {
-                return super::session_not_found();
-            }
-        };
-        return (StatusCode::OK, Json(serde_json::json!(response))).into_response();
+    if let Some(inst_snap) = already_stopped_snap {
+        let response = build_session_response(inst_snap).await;
+        return (StatusCode::OK, Json(response)).into_response();
     }
 
     // Structured sessions have no tmux/container teardown transaction, so
@@ -4059,16 +4185,17 @@ pub async fn stop_session(
     }
 
     // Re-read so the response reflects the Stopped status.
-    let instances = state.instances.read().await;
-    let response = match instances.iter().find(|i| i.id == id) {
-        Some(inst) => {
-            SessionResponse::from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-        }
-        None => {
-            return super::session_not_found();
+    let inst_snap = {
+        let instances = state.instances.read().await;
+        match instances.iter().find(|i| i.id == id) {
+            Some(inst) => inst.clone(),
+            None => {
+                return super::session_not_found();
+            }
         }
     };
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// Start (resume) a stopped session, the inverse of [`stop_session`]. Plain
@@ -4090,7 +4217,9 @@ pub async fn start_session(
         return super::read_only_response();
     }
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let (profile, is_structured, is_stopped, instance) = {
@@ -4117,16 +4246,8 @@ pub async fn start_session(
 
     // Only a stopped session has anything to start; otherwise return current.
     if !is_stopped {
-        let instances = state.instances.read().await;
-        let response = match instances.iter().find(|i| i.id == id) {
-            Some(inst) => {
-                SessionResponse::from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-            }
-            None => {
-                return super::session_not_found();
-            }
-        };
-        return (StatusCode::OK, Json(serde_json::json!(response))).into_response();
+        let response = build_session_response(instance).await;
+        return (StatusCode::OK, Json(response)).into_response();
     }
 
     if is_structured {
@@ -4151,24 +4272,18 @@ pub async fn start_session(
         {
             return persist_failed_response();
         }
-        {
+        let inst_snap = {
             let mut instances = state.instances.write().await;
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                inst.idle_dormant_since = None;
-                inst.status = Status::Idle;
-                inst.last_error = None;
-            }
-        }
-        let instances = state.instances.read().await;
-        let response = match instances.iter().find(|i| i.id == id) {
-            Some(inst) => {
-                SessionResponse::from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-            }
-            None => {
+            let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
                 return super::session_not_found();
-            }
+            };
+            inst.idle_dormant_since = None;
+            inst.status = Status::Idle;
+            inst.last_error = None;
+            inst.clone()
         };
-        return (StatusCode::OK, Json(serde_json::json!(response))).into_response();
+        let response = build_session_response(inst_snap).await;
+        return (StatusCode::OK, Json(response)).into_response();
     }
 
     // Plain session: restart the tmux pane, mirroring ensure_session. Show
@@ -4208,18 +4323,13 @@ pub async fn start_session(
                 crate::session::StartOutcome::ResumeFailed { sid } => Some(sid.clone()),
                 _ => None,
             };
-            let mut instances = state.instances.write().await;
-            let response = match instances.iter_mut().find(|i| i.id == id) {
-                Some(inst) => {
-                    apply_post_restart_sync(inst, &sync_base, &started);
-                    SessionResponse::from_instance(
-                        inst,
-                        crate::claude_settings::read_tui_fullscreen(),
-                    )
-                }
-                None => {
+            let inst_snap = {
+                let mut instances = state.instances.write().await;
+                let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
                     return super::session_not_found();
-                }
+                };
+                apply_post_restart_sync(inst, &sync_base, &started);
+                inst.clone()
             };
             if let Some(sid) = resume_failed_sid {
                 return (
@@ -4232,7 +4342,8 @@ pub async fn start_session(
                 )
                     .into_response();
             }
-            (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+            let response = build_session_response(inst_snap).await;
+            (StatusCode::OK, Json(response)).into_response()
         }
         Ok(Err(boxed)) => {
             let (started, e) = *boxed;
@@ -4297,7 +4408,9 @@ pub async fn update_session_snooze(
         }
     }
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let (was_structured_view, profile) = {
@@ -4382,16 +4495,17 @@ pub async fn update_session_snooze(
     #[cfg(not(feature = "serve"))]
     let _ = was_structured_view;
 
-    let instances = state.instances.read().await;
-    let response = match instances.iter().find(|i| i.id == id) {
-        Some(inst) => {
-            SessionResponse::from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-        }
-        None => {
-            return super::session_not_found();
+    let inst_snap = {
+        let instances = state.instances.read().await;
+        match instances.iter().find(|i| i.id == id) {
+            Some(inst) => inst.clone(),
+            None => {
+                return super::session_not_found();
+            }
         }
     };
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// `PATCH /api/sessions/{id}/unread` — flag a session unread (`{"unread":true}`)
@@ -4420,7 +4534,9 @@ pub async fn update_session_unread(
     };
     let mark_unread = body.unread;
 
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let _guard = lock.lock().await;
 
     let profile = {
@@ -4471,16 +4587,17 @@ pub async fn update_session_unread(
         }
     }
 
-    let instances = state.instances.read().await;
-    let response = match instances.iter().find(|i| i.id == id) {
-        Some(inst) => {
-            SessionResponse::from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-        }
-        None => {
-            return super::session_not_found();
+    let inst_snap = {
+        let instances = state.instances.read().await;
+        match instances.iter().find(|i| i.id == id) {
+            Some(inst) => inst.clone(),
+            None => {
+                return super::session_not_found();
+            }
         }
     };
-    (StatusCode::OK, Json(serde_json::json!(response))).into_response()
+    let response = build_session_response(inst_snap).await;
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 // --- Delete session ---
@@ -4625,12 +4742,19 @@ async fn purge_session_artifacts(
                         }
                     }
                     state.acp_supervisor.forget_session(id);
-                    state.acp_event_store.delete_session(id);
                 }
 
-                tokio::task::spawn_blocking(move || committed.finish())
-                    .await
-                    .map_err(|e| format!("Deletion cleanup task failed: {e}"))?
+                #[cfg(feature = "serve")]
+                let event_store = Arc::clone(&state.acp_event_store);
+                #[cfg(feature = "serve")]
+                let delete_id = id.to_string();
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(feature = "serve")]
+                    event_store.delete_session(&delete_id);
+                    committed.finish()
+                })
+                .await
+                .map_err(|e| format!("Deletion cleanup task failed: {e}"))?
             }
         }
     } else {
@@ -4696,9 +4820,18 @@ async fn purge_session_artifacts(
     }
     state.instance_locks.write().await.remove(id);
     if let Some(entry) = recent_entry {
-        if let Err(e) = crate::session::record_recent_project(entry) {
-            tracing::warn!(target: "http.api.sessions",
-                "recording recent project after delete failed: {e}");
+        match tokio::task::spawn_blocking(move || crate::session::record_recent_project(entry))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(target: "http.api.sessions",
+                    "recording recent project after delete failed: {e}");
+            }
+            Err(e) => {
+                tracing::warn!(target: "http.api.sessions",
+                    "recording recent project task failed: {e}");
+            }
         }
     }
     Ok((true, messages))
@@ -4720,7 +4853,9 @@ pub(crate) async fn reconcile_trashed_worktrees(state: &Arc<AppState>) {
             .collect()
     };
     for (id, _profile) in candidates {
-        let lock = state.instance_lock(&id).await;
+        let Some(lock) = super::existing_instance_lock(state, &id).await else {
+            continue;
+        };
         let _guard = lock.lock().await;
 
         let snapshot = {
@@ -4770,7 +4905,7 @@ pub(crate) async fn reconcile_trashed_worktrees(state: &Arc<AppState>) {
 /// #2489.
 #[cfg(feature = "serve")]
 pub(crate) async fn purge_expired_trash(state: &Arc<AppState>) {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     let now = chrono::Utc::now();
     let candidates: Vec<(String, String)> = {
@@ -4785,20 +4920,54 @@ pub(crate) async fn purge_expired_trash(state: &Arc<AppState>) {
         return;
     }
 
-    let mut retention_by_profile: HashMap<String, u32> = HashMap::new();
+    // Resolve retention and cleanup defaults once per distinct profile off the
+    // async executor so disk config reads never block Tokio worker threads.
+    let unique_profiles: Vec<String> = candidates
+        .iter()
+        .map(|(_, p)| p.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let profile_settings: HashMap<String, (u32, DeleteSessionBody)> =
+        match tokio::task::spawn_blocking(move || {
+            let mut map = HashMap::with_capacity(unique_profiles.len());
+            for profile in unique_profiles {
+                let cfg = crate::session::profile_config::resolve_config_or_warn(&profile);
+                // Permanent retention purge cleans sidecars per the profile defaults,
+                // but forces removal so a dirty worktree can't keep an expired
+                // session pinned in the trash forever.
+                let body = DeleteSessionBody {
+                    delete_worktree: cfg.worktree.auto_cleanup,
+                    delete_branch: cfg.worktree.should_delete_branch_on_cleanup(),
+                    delete_sandbox: cfg.sandbox.auto_cleanup,
+                    force_delete: true,
+                    keep_scratch: false,
+                };
+                map.insert(profile, (cfg.session.trash_retention_days, body));
+            }
+            map
+        })
+        .await
+        {
+            Ok(map) => map,
+            Err(e) => {
+                tracing::warn!(target: "http.api.sessions", "purge_expired_trash config task failed: {e}");
+                return;
+            }
+        };
+
     for (id, profile) in candidates {
-        let retention = *retention_by_profile
-            .entry(profile.clone())
-            .or_insert_with(|| {
-                crate::session::profile_config::resolve_config_or_warn(&profile)
-                    .session
-                    .trash_retention_days
-            });
+        let Some((retention, body)) = profile_settings.get(&profile) else {
+            continue;
+        };
+        let retention = *retention;
         if retention == 0 {
             continue;
         }
 
-        let lock = state.instance_lock(&id).await;
+        let Some(lock) = super::existing_instance_lock(state, &id).await else {
+            continue;
+        };
         let _guard = lock.lock().await;
 
         // Re-validate under the lock: a restore (or an earlier purge) may
@@ -4813,18 +4982,11 @@ pub(crate) async fn purge_expired_trash(state: &Arc<AppState>) {
             }
         };
 
-        // Permanent retention purge cleans sidecars per the profile defaults,
-        // but forces removal so a dirty worktree can't keep an expired
-        // session pinned in the trash forever.
-        let cfg = crate::session::profile_config::resolve_config_or_warn(&instance.source_profile);
-        let body = DeleteSessionBody {
-            delete_worktree: cfg.worktree.auto_cleanup,
-            delete_branch: cfg.worktree.should_delete_branch_on_cleanup(),
-            delete_sandbox: cfg.sandbox.auto_cleanup,
-            force_delete: true,
-            keep_scratch: false,
+        let delete_body = match profile_settings.get(&instance.source_profile) {
+            Some((_, b)) => b.clone(),
+            None => body.clone(),
         };
-        match purge_session_artifacts(state, &id, instance, &body, recent_entry).await {
+        match purge_session_artifacts(state, &id, instance, &delete_body, recent_entry).await {
             Ok((_removed, _messages)) => tracing::info!(
                 target: "http.api.sessions",
                 session = %id,
@@ -4860,7 +5022,9 @@ pub async fn delete_session(
     // Owned guard so it can move into the detached deletion task below and
     // stay held until the bookkeeping finishes, rather than only until this
     // request future is dropped.
-    let lock = state.instance_lock(&id).await;
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
     let guard = lock.lock_owned().await;
 
     // Find and clone the instance (need the full Instance for deletion)
@@ -5056,19 +5220,20 @@ fn workspace_dirty_message(instance: &Instance) -> Option<String> {
 /// shared-worktree owner last (see [`order_workspace_deletion`]). Each session
 /// goes through the shared [`purge_session_artifacts`].
 ///
-/// The owner's instance lock is acquired up front and held for the whole
-/// teardown, and the dirty-worktree gate is re-checked under that lock right
-/// before any sibling is torn down. This serializes the dirty check with the
-/// teardown so dirty + non-force stays all-or-nothing even if the worktree is
-/// dirtied between the handler preflight and now, and it cannot deadlock: a
-/// session belongs to exactly one workspace, so two workspace deletes never
-/// contend for each other's locks, and single-session deletes only ever hold
-/// one lock at a time. Sibling locks are then taken one at a time. A session
-/// already gone (a retention purge won the race) is skipped, not failed; a
-/// pre-owner failure aborts before the worktree is removed, so the shared
-/// worktree keeps its live owning session rather than being orphaned. A
-/// session whose row a concurrent restore kept (`removed == false`) is reported
-/// neither deleted nor failed.
+/// Per-instance locks for every existing workspace session are acquired up
+/// front in deterministic sorted ID order (via [`super::existing_instance_lock`])
+/// and held across the entire teardown. Sorted lock acquisition prevents AB-BA
+/// deadlocks when two overlapping `DELETE /api/workspaces` requests arrive with
+/// reversed IDs (e.g. `["A", "B"]` vs `["B", "A"]`), while existence-checked
+/// lookup ensures missing IDs never leak entries into `state.instance_locks`.
+/// The dirty-worktree gate is re-checked under those locks right before any
+/// sibling is torn down so dirty + non-force stays all-or-nothing even if the
+/// worktree is dirtied between the handler preflight and now. A session already
+/// gone (a retention purge won the race) is skipped, not failed; a pre-owner
+/// failure aborts before the worktree is removed, so the shared worktree keeps
+/// its live owning session rather than being orphaned. A session whose row a
+/// concurrent restore kept (`removed == false`) is reported neither deleted nor
+/// failed.
 async fn purge_workspace_artifacts(
     state: &Arc<AppState>,
     owner_id: String,
@@ -5079,37 +5244,56 @@ async fn purge_workspace_artifacts(
     let mut failed = Vec::new();
     let mut messages = Vec::new();
 
-    // Hold the owner lock across the entire teardown (see doc comment).
-    let owner_lock = state.instance_lock(&owner_id).await;
-    let _owner_guard = owner_lock.lock_owned().await;
+    // Acquire all existing session locks up front in deterministic sorted ID
+    // order so overlapping workspace deletes cannot AB-BA deadlock, and skip
+    // missing IDs so nonexistent probes do not leak `state.instance_locks`.
+    let mut lock_ids: Vec<String> = plan.iter().map(|(id, _)| id.clone()).collect();
+    lock_ids.sort();
+    lock_ids.dedup();
+    let mut locked_ids = std::collections::HashSet::with_capacity(lock_ids.len());
+    let mut _guards = Vec::with_capacity(lock_ids.len());
+    for lock_id in lock_ids {
+        if let Some(lock) = super::existing_instance_lock(state, &lock_id).await {
+            _guards.push(lock.lock_owned().await);
+            locked_ids.insert(lock_id);
+        }
+    }
 
-    // Authoritative dirty re-check under the owner lock, before any sibling is
+    // Authoritative dirty re-check under the locks, before any sibling is
     // torn down (#2536 review). If the worktree went dirty since the handler
     // preflight, abort with nothing deleted.
-    if owner_needs_dirty_check {
+    if owner_needs_dirty_check && locked_ids.contains(&owner_id) {
         let owner = {
             let instances = state.instances.read().await;
             instances.iter().find(|i| i.id == owner_id).cloned()
         };
         if let Some(owner) = owner {
-            if let Some(msg) = workspace_dirty_message(&owner) {
-                failed.push(WorkspaceDeleteFailure {
-                    id: owner_id,
-                    error: format!("Workspace: {msg}"),
-                });
-                return (deleted, failed, messages);
+            match tokio::task::spawn_blocking(move || workspace_dirty_message(&owner)).await {
+                Ok(Some(msg)) => {
+                    failed.push(WorkspaceDeleteFailure {
+                        id: owner_id,
+                        error: format!("Workspace: {msg}"),
+                    });
+                    return (deleted, failed, messages);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    failed.push(WorkspaceDeleteFailure {
+                        id: owner_id,
+                        error: format!("Workspace dirty check task failed: {e}"),
+                    });
+                    return (deleted, failed, messages);
+                }
             }
         }
     }
 
     for (id, body) in plan {
-        // The owner lock is already held; only siblings need their own lock,
-        // one at a time. Re-locking the owner here would self-deadlock.
-        let _sibling_guard = if id == owner_id {
-            None
-        } else {
-            Some(state.instance_lock(&id).await.lock_owned().await)
-        };
+        if !locked_ids.contains(&id) {
+            // Already absent before lock acquisition (e.g. deleted by a
+            // concurrent request or retention purge). No-op, not a failure.
+            continue;
+        }
 
         let instance = {
             let instances = state.instances.read().await;
@@ -5199,22 +5383,39 @@ pub async fn delete_workspace(
     // tearing down any session, so dirty + non-force stays all-or-nothing. The
     // owner (session_ids[0]) is the session that carries the shared worktree.
     // This is a fast early 409 for the common case; `purge_workspace_artifacts`
-    // re-checks authoritatively under the owner lock.
+    // re-checks authoritatively under the workspace locks.
     if owner_needs_dirty_check {
         let owner = {
             let instances = state.instances.read().await;
             instances.iter().find(|i| i.id == owner_id).cloned()
         };
         if let Some(owner) = owner {
-            if let Some(msg) = workspace_dirty_message(&owner) {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "error": "dirty_worktree",
-                        "message": msg,
-                    })),
-                )
-                    .into_response();
+            match tokio::task::spawn_blocking(move || workspace_dirty_message(&owner)).await {
+                Ok(Some(msg)) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "dirty_worktree",
+                            "message": msg,
+                        })),
+                    )
+                        .into_response();
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!(
+                        target: "http.api.sessions",
+                        "Workspace dirty check task panicked: {e}"
+                    );
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "error": "internal",
+                            "message": "Workspace dirty check failed",
+                        })),
+                    )
+                        .into_response();
+                }
             }
         }
     }
@@ -5884,6 +6085,54 @@ async fn wait_until_left_starting(
     }
 }
 
+async fn load_cityhall_projects_blocking(
+    profile: String,
+) -> Vec<crate::session::projects::Project> {
+    tokio::task::spawn_blocking(move || {
+        crate::session::projects::load_merged(&profile).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[cfg(feature = "serve")]
+async fn check_agent_acp_capable_blocking(
+    profile: String,
+    project_path: std::path::PathBuf,
+    tool: String,
+    agent_name: Option<String>,
+) -> bool {
+    tokio::task::spawn_blocking(move || {
+        agent_is_acp_capable(&profile, &project_path, &tool, agent_name.as_deref())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn list_profiles_blocking() -> anyhow::Result<Vec<String>> {
+    tokio::task::spawn_blocking(crate::session::list_profiles)
+        .await
+        .map_err(|e| anyhow::anyhow!("list_profiles task failed: {e}"))?
+}
+
+async fn validate_session_tool_identity_async(
+    tool: &str,
+    profile: &str,
+    project_path: &std::path::Path,
+) -> bool {
+    if crate::agents::get_agent(tool).is_some() {
+        return true;
+    }
+    let tool = tool.to_string();
+    let profile = profile.to_string();
+    let project_path = project_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        validate_session_tool_identity(&tool, &profile, &project_path)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
@@ -5903,7 +6152,7 @@ pub async fn create_session(
         // ACP-capable agent. Every client-supplied field that could escape the
         // mode (path/repos/view/scratch plus the spawn/branch fields reset
         // below) is neutralized so a crafted request cannot escape it. See #7.
-        let projects = crate::session::projects::load_merged(&state.profile).unwrap_or_default();
+        let projects = load_cityhall_projects_blocking(state.profile.clone()).await;
         if projects.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
@@ -5961,12 +6210,14 @@ pub async fn create_session(
                 .profile
                 .clone()
                 .unwrap_or_else(|| state.profile.clone());
-            if !agent_is_acp_capable(
-                &profile,
-                std::path::Path::new(&body.path),
-                &body.tool,
-                body.agent_name.as_deref(),
-            ) {
+            if !check_agent_acp_capable_blocking(
+                profile,
+                std::path::PathBuf::from(&body.path),
+                body.tool.clone(),
+                body.agent_name.clone(),
+            )
+            .await
+            {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
@@ -6158,7 +6409,7 @@ pub async fn create_session(
         // profiles/; there is no implicitly-valid profile name. Distinguish
         // an enumeration failure (I/O, permissions) from a missing profile
         // so the client doesn't see a 400 when the real problem is server-side.
-        let known = match crate::session::list_profiles() {
+        let known = match list_profiles_blocking().await {
             Ok(list) => list,
             Err(e) => {
                 tracing::error!(
@@ -6195,7 +6446,8 @@ pub async fn create_session(
         std::path::Path::new(&body.path)
     };
     if !is_remote_shell
-        && !validate_session_tool_identity(&body.tool, validation_profile, tool_config_path)
+        && !validate_session_tool_identity_async(&body.tool, validation_profile, tool_config_path)
+            .await
     {
         return (
             StatusCode::BAD_REQUEST,
@@ -6413,11 +6665,10 @@ pub async fn create_session(
         let guard = lock.lock_owned().await;
         let existing = {
             let instances = state.instances.read().await;
-            find_by_idempotency_key(&instances, key).map(|inst| {
-                SessionResponse::from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-            })
+            find_by_idempotency_key(&instances, key).cloned()
         };
-        if let Some(resp) = existing {
+        if let Some(inst) = existing {
+            let resp = build_session_response(inst).await;
             return (StatusCode::OK, Json(resp)).into_response();
         }
         Some(guard)
@@ -6482,37 +6733,56 @@ pub async fn create_session(
     {
         Ok((outcome, _created)) => {
             let instance = outcome.instance;
-            let mut resp = SessionResponse::from_instance(
-                &instance,
-                crate::claude_settings::read_tui_fullscreen(),
-            );
-            resp.warnings = outcome.warnings;
-            // Carry the resolved tie value (#1927); list_sessions' overlay does
-            // not run on this create response, so a managed worktree would
-            // otherwise report untied until the next list refresh.
-            #[cfg(feature = "serve")]
-            {
-                if resp.has_managed_worktree {
-                    resp.tie_workdir_to_name =
-                        crate::session::profile_config::resolve_config_or_warn(
-                            &instance.source_profile,
-                        )
-                        .session
-                        .tie_workdir_to_name;
+            let inst_id = instance.id.clone();
+            let inst_status = instance.status;
+            let warnings = outcome.warnings;
+            let fallback_inst = instance.clone();
+            let fallback_warnings = warnings.clone();
+            let mut resp = tokio::task::spawn_blocking(move || {
+                let mut resp = SessionResponse::from_instance(
+                    &instance,
+                    crate::claude_settings::read_tui_fullscreen(),
+                );
+                resp.warnings = warnings;
+                // Carry the resolved tie value (#1927); list_sessions' overlay does
+                // not run on this create response, so a managed worktree would
+                // otherwise report untied until the next list refresh.
+                #[cfg(feature = "serve")]
+                {
+                    if resp.has_managed_worktree {
+                        resp.tie_workdir_to_name =
+                            crate::session::profile_config::resolve_config_or_warn(
+                                &instance.source_profile,
+                            )
+                            .session
+                            .tie_workdir_to_name;
+                    }
+                    if !resp.acp_capable && !instance.is_ssh() {
+                        let session =
+                            crate::session::repo_config::resolve_config_with_repo_or_warn(
+                                &instance.source_profile,
+                                std::path::Path::new(&instance.project_path),
+                            )
+                            .session;
+                        resp.acp_capable = custom_agent_acp_capable(&session, &instance.tool);
+                    }
                 }
-                if !resp.acp_capable && !instance.is_ssh() {
-                    let session = crate::session::repo_config::resolve_config_with_repo_or_warn(
-                        &instance.source_profile,
-                        std::path::Path::new(&instance.project_path),
-                    )
-                    .session;
-                    resp.acp_capable = custom_agent_acp_capable(&session, &instance.tool);
-                }
-            }
+                resp
+            })
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    target: "http.api.sessions",
+                    "create_session response build task failed: {e}"
+                );
+                let mut resp = SessionResponse::from_instance(&fallback_inst, false);
+                resp.warnings = fallback_warnings;
+                resp
+            });
 
-            if query.wait.as_deref() == Some("ready") && instance.status == Status::Starting {
+            if query.wait.as_deref() == Some("ready") && inst_status == Status::Starting {
                 if let Some(fresh) =
-                    wait_until_left_starting(&state, &instance.id, WAIT_READY_TIMEOUT).await
+                    wait_until_left_starting(&state, &inst_id, WAIT_READY_TIMEOUT).await
                 {
                     // `wire_str`, not `as_str`: this must match the casing the
                     // same endpoint returns without `?wait=ready`, or a
@@ -6707,7 +6977,13 @@ pub async fn ensure_session(
     // Serialize concurrent ensure calls for the same session. The decision
     // phase reads tmux state and the restart phase mutates it; any other
     // ensure for this id must wait so both see a consistent view.
-    let inst_lock = state.instance_lock(&id).await;
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "not_found"})),
+        )
+            .into_response();
+    };
     let _guard = inst_lock.lock().await;
 
     let instances = state.instances.read().await;
@@ -6910,24 +7186,35 @@ pub async fn ensure_terminal(
         )
             .into_response();
     }
-    let instances = state.instances.read().await;
-    let inst = match instances.iter().find(|i| i.id == id) {
-        Some(i) => i.clone(),
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "not_found"})),
-            )
-                .into_response();
-        }
-    };
-    drop(instances);
-
     // Serialize concurrent terminal-ensure calls for the same session so two
     // parallel requests don't both try to create the same tmux session
     // (the second would fail with "duplicate session").
-    let inst_lock = state.instance_lock(&id).await;
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "not_found"})),
+        )
+            .into_response();
+    };
     let _guard = inst_lock.lock().await;
+
+    // Snapshot under the lock and release `state.instances` immediately before
+    // running synchronous tmux probes or creation on the blocking pool.
+    let Some(mut inst_clone) = ({
+        let instances = state.instances.read().await;
+        instances.iter().find(|i| i.id == id).cloned()
+    }) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "not_found"})),
+        )
+            .into_response();
+    };
+
+    enum EnsureTerminalOutcome {
+        Exists,
+        Created,
+    }
 
     // Re-check after acquiring the lock; the first caller may have created it.
     // Index 0 has the in-memory `terminal_info.created` fast path; additional
@@ -6935,46 +7222,41 @@ pub async fn ensure_terminal(
     // pane shell can exit (Ctrl+D, `exit`, SIGHUP from a destroyed tmux client,
     // etc.) while the session keeps existing (we set `remain-on-exit on`), so a
     // live-but-dead pane must be respawned the same way the TUI does on attach.
-    {
-        let instances = state.instances.read().await;
-        if let Some(i) = instances.iter().find(|i| i.id == id) {
-            let session = i.terminal_tmux_session_indexed(index).ok();
-            let known = if index == 0 {
-                i.has_terminal()
-            } else {
-                session.as_ref().map(|s| s.exists()).unwrap_or(false)
-            };
-            if known {
-                let pane_dead = session
-                    .map(|s| s.exists() && s.is_pane_dead())
-                    .unwrap_or(false);
-                if !pane_dead {
-                    return (
-                        StatusCode::OK,
-                        Json(serde_json::json!({"status": "exists"})),
-                    )
-                        .into_response();
-                }
-                tracing::warn!(
-                    target: "terminal.ws",
-                    session = %id,
-                    index,
-                    "paired terminal pane is dead, respawning"
-                );
+    let id_for_log = id.clone();
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<EnsureTerminalOutcome> {
+        let session = inst_clone.terminal_tmux_session_indexed(index).ok();
+        let known = if index == 0 {
+            inst_clone.has_terminal()
+        } else {
+            session.as_ref().map(|s| s.exists()).unwrap_or(false)
+        };
+        if known {
+            let pane_dead = session
+                .map(|s| s.exists() && s.is_pane_dead())
+                .unwrap_or(false);
+            if !pane_dead {
+                return Ok(EnsureTerminalOutcome::Exists);
             }
+            tracing::warn!(
+                target: "terminal.ws",
+                session = %id_for_log,
+                index,
+                "paired terminal pane is dead, respawning"
+            );
         }
-    }
-
-    let mut inst_clone = inst;
-
-    let result = tokio::task::spawn_blocking(move || {
         let _ = inst_clone.kill_terminal_if_dead_indexed(index);
-        inst_clone.start_terminal_with_size_indexed(index, None)
+        inst_clone.start_terminal_with_size_indexed(index, None)?;
+        Ok(EnsureTerminalOutcome::Created)
     })
     .await;
 
     match result {
-        Ok(Ok(())) => {
+        Ok(Ok(EnsureTerminalOutcome::Exists)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"status": "exists"})),
+        )
+            .into_response(),
+        Ok(Ok(EnsureTerminalOutcome::Created)) => {
             // Only index 0 carries an in-memory cache flag.
             if index == 0 {
                 let mut instances = state.instances.write().await;
@@ -7026,60 +7308,68 @@ pub async fn ensure_container_terminal(
         )
             .into_response();
     }
-    let instances = state.instances.read().await;
-    let inst = match instances.iter().find(|i| i.id == id) {
-        Some(i) => i.clone(),
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "not_found"})),
-            )
-                .into_response();
-        }
-    };
-    drop(instances);
 
-    let inst_lock = state.instance_lock(&id).await;
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "not_found"})),
+        )
+            .into_response();
+    };
     let _guard = inst_lock.lock().await;
+
+    let Some(mut inst_clone) = ({
+        let instances = state.instances.read().await;
+        instances.iter().find(|i| i.id == id).cloned()
+    }) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "not_found"})),
+        )
+            .into_response();
+    };
+
+    enum EnsureContainerTerminalOutcome {
+        Exists,
+        Created,
+    }
 
     // Same dead-pane rescue as `ensure_terminal`: an existing-but-dead
     // pane would otherwise silently swallow every keystroke from the
     // browser. Container terminals are always tmux-queried (no cache flag).
-    {
-        let instances = state.instances.read().await;
-        if let Some(i) = instances.iter().find(|i| i.id == id) {
-            let session = i.container_terminal_tmux_session_indexed(index).ok();
+    let id_for_log = id.clone();
+    let result =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<EnsureContainerTerminalOutcome> {
+            let session = inst_clone
+                .container_terminal_tmux_session_indexed(index)
+                .ok();
             if session.as_ref().map(|s| s.exists()).unwrap_or(false) {
                 let pane_dead = session
                     .map(|s| s.exists() && s.is_pane_dead())
                     .unwrap_or(false);
                 if !pane_dead {
-                    return (
-                        StatusCode::OK,
-                        Json(serde_json::json!({"status": "exists"})),
-                    )
-                        .into_response();
+                    return Ok(EnsureContainerTerminalOutcome::Exists);
                 }
                 tracing::warn!(
                     target: "terminal.ws",
-                    session = %id,
+                    session = %id_for_log,
                     index,
                     "container terminal pane is dead, respawning"
                 );
             }
-        }
-    }
-
-    let mut inst_clone = inst;
-
-    let result = tokio::task::spawn_blocking(move || {
-        let _ = inst_clone.kill_container_terminal_if_dead_indexed(index);
-        inst_clone.start_container_terminal_with_size_indexed(index, None)
-    })
-    .await;
+            let _ = inst_clone.kill_container_terminal_if_dead_indexed(index);
+            inst_clone.start_container_terminal_with_size_indexed(index, None)?;
+            Ok(EnsureContainerTerminalOutcome::Created)
+        })
+        .await;
 
     match result {
-        Ok(Ok(())) => (
+        Ok(Ok(EnsureContainerTerminalOutcome::Exists)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"status": "exists"})),
+        )
+            .into_response(),
+        Ok(Ok(EnsureContainerTerminalOutcome::Created)) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"status": "created"})),
         )
@@ -7127,21 +7417,26 @@ pub async fn kill_terminal(
         )
             .into_response();
     }
-    let instances = state.instances.read().await;
-    let inst = match instances.iter().find(|i| i.id == id) {
-        Some(i) => i.clone(),
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "not_found"})),
-            )
-                .into_response();
-        }
-    };
-    drop(instances);
 
-    let inst_lock = state.instance_lock(&id).await;
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "not_found"})),
+        )
+            .into_response();
+    };
     let _guard = inst_lock.lock().await;
+
+    let Some(inst) = ({
+        let instances = state.instances.read().await;
+        instances.iter().find(|i| i.id == id).cloned()
+    }) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "not_found"})),
+        )
+            .into_response();
+    };
 
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         // A missing session is success (the `kill_*` helpers no-op when the
@@ -7340,6 +7635,7 @@ struct DiffRepo {
 }
 
 struct DiffContext {
+    profile: String,
     repos: Vec<DiffRepo>,
 }
 
@@ -7357,7 +7653,13 @@ async fn resolve_diff_repos(
         .iter()
         .find(|i| i.id == id)
         .ok_or_else(super::session_not_found)?;
+    let profile = if inst.source_profile.is_empty() {
+        state.profile.clone()
+    } else {
+        inst.source_profile.clone()
+    };
     Ok(DiffContext {
+        profile,
         repos: diff_repos_of(inst),
     })
 }
@@ -7444,10 +7746,9 @@ pub async fn session_diff_files(
     let result = tokio::task::spawn_blocking(move || {
         use crate::git::diff;
 
-        let config_default = crate::session::Config::load_or_warn()
+        let config_default = crate::session::profile_config::resolve_config_or_warn(&ctx.profile)
             .diff
-            .default_branch
-            .clone();
+            .default_branch;
         let mut all_files: Vec<RichDiffFileInfo> = Vec::new();
         let mut per_repo_bases: Vec<RepoBase> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
@@ -7502,11 +7803,7 @@ pub async fn session_diff_files(
     .await;
 
     match result {
-        Ok(resp) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(resp).expect("RichDiffFilesResponse is always serializable")),
-        )
-            .into_response(),
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => {
             tracing::error!(target: "http.api.sessions", "Diff files panicked: {}", e);
             (
@@ -7587,19 +7884,19 @@ pub async fn session_diff_file(
     let selected_repo_name = selected_repo.name;
     let base_override = selected_repo.base_override;
     let recorded_base = selected_repo.recorded_base;
+    let profile = ctx.profile;
     let scan_state = state.clone();
 
     let result =
-        tokio::task::spawn_blocking(move || -> Result<serde_json::Value, DiffFileError> {
+        tokio::task::spawn_blocking(move || -> Result<RichFileContentsResponse, DiffFileError> {
             use crate::git::diff;
 
             let repo_path = std::path::Path::new(&project_path);
             let file_path = std::path::Path::new(&query.path);
 
-            let config_default = crate::session::Config::load_or_warn()
+            let config_default = crate::session::profile_config::resolve_config_or_warn(&profile)
                 .diff
-                .default_branch
-                .clone();
+                .default_branch;
             let base_branch = resolve_diff_base(
                 base_override.as_deref(),
                 recorded_base.as_deref(),
@@ -7663,8 +7960,7 @@ pub async fn session_diff_file(
                         truncated: false,
                     }
                 };
-                return Ok(serde_json::to_value(resp)
-                    .expect("RichFileContentsResponse is always serializable"));
+                return Ok(resp);
             }
 
             // Hand the client raw old/new text plus a server-computed unified
@@ -7711,15 +8007,12 @@ pub async fn session_diff_file(
                     truncated: false,
                 }
             };
-            Ok(
-                serde_json::to_value(resp)
-                    .expect("RichFileContentsResponse is always serializable"),
-            )
+            Ok(resp)
         })
         .await;
 
     match result {
-        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(Err(DiffFileError::BadRequest(msg))) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "bad_request", "message": msg})),
@@ -7878,6 +8171,58 @@ fn media_mime_type(ext: &str) -> Option<&'static str> {
     }
 }
 
+/// Resolve a media candidate to a canonical-prefix normalized path even when
+/// the target (or intermediate directories) does not exist. This allows
+/// workspace/home confinement to run BEFORE existence, `is_file()`, or MIME
+/// checks so out-of-bounds probes always return `403 FORBIDDEN` instead of
+/// acting as a `404`/`400`/`415` filesystem oracle.
+///
+/// Returns `(normalized_path, exists_and_canonical)`. Returns `None` if an
+/// ancestor is a dangling symlink or otherwise cannot be safely normalized
+/// (caller treats `None` as forbidden).
+fn resolve_media_candidate(candidate: &std::path::Path) -> Option<(std::path::PathBuf, bool)> {
+    use std::path::Component;
+
+    if let Ok(canonical) = candidate.canonicalize() {
+        return Some((canonical, true));
+    }
+
+    let mut cur = candidate;
+    let mut suffix: Vec<Component<'_>> = Vec::new();
+    let canonical_base = loop {
+        if let Ok(canon) = cur.canonicalize() {
+            break canon;
+        }
+        // Fail closed on a dangling symlink so its unresolved target cannot
+        // masquerade as a confined path.
+        if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+        let parent = cur.parent()?;
+        let comp = cur.components().next_back()?;
+        if parent == cur {
+            return None;
+        }
+        suffix.push(comp);
+        cur = parent;
+    };
+
+    let mut normalized = canonical_base;
+    for comp in suffix.into_iter().rev() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some((normalized, false))
+}
+
 fn resolve_session_media_path(
     roots: &[std::path::PathBuf],
     home: Option<&std::path::Path>,
@@ -7911,16 +8256,58 @@ fn resolve_session_media_path(
         std::path::PathBuf::from(cleaned)
     };
 
+    let canonical_home = home.and_then(|h| h.canonicalize().ok());
+    let is_confined = |p: &std::path::Path| -> bool {
+        roots.iter().any(|r| p.starts_with(r))
+            || canonical_home.as_ref().is_some_and(|h| p.starts_with(h))
+    };
+
+    let has_parent_dir = expanded
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
     let candidates: Vec<std::path::PathBuf> = if expanded.is_absolute() {
         vec![expanded]
     } else {
         roots.iter().map(|r| r.join(&expanded)).collect()
     };
 
-    let canonical = candidates
-        .into_iter()
-        .find_map(|c| c.canonicalize().ok())
-        .ok_or((StatusCode::NOT_FOUND, "Media file not found"))?;
+    if candidates.is_empty() {
+        if has_parent_dir {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Media path outside allowed workspace or home directory",
+            ));
+        }
+        return Err((StatusCode::NOT_FOUND, "Media file not found"));
+    }
+
+    // Check workspace/home confinement BEFORE existence, `is_file()`, or MIME
+    // checks so out-of-bounds paths always return 403 and never act as a
+    // 404/400/415 filesystem oracle.
+    let mut existing_confined: Option<std::path::PathBuf> = None;
+    let mut any_confined = false;
+    for candidate in candidates {
+        let Some((resolved, exists)) = resolve_media_candidate(&candidate) else {
+            continue;
+        };
+        if !is_confined(&resolved) {
+            continue;
+        }
+        any_confined = true;
+        if exists {
+            existing_confined = Some(resolved);
+            break;
+        }
+    }
+
+    if !any_confined {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Media path outside allowed workspace or home directory",
+        ));
+    }
+
+    let canonical = existing_confined.ok_or((StatusCode::NOT_FOUND, "Media file not found"))?;
 
     let meta = std::fs::metadata(&canonical)
         .map_err(|_| (StatusCode::NOT_FOUND, "Media file not found"))?;
@@ -7934,18 +8321,6 @@ fn resolve_session_media_path(
         .ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported media type"))?;
     let mime = media_mime_type(ext)
         .ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported media type"))?;
-
-    let canonical_home = home.and_then(|h| h.canonicalize().ok());
-    let allowed = roots.iter().any(|r| canonical.starts_with(r))
-        || canonical_home
-            .as_ref()
-            .is_some_and(|h| canonical.starts_with(h));
-    if !allowed {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Media path outside allowed workspace or home directory",
-        ));
-    }
 
     Ok((canonical, mime))
 }
@@ -8079,9 +8454,16 @@ pub async fn session_media(
                 "Media file exceeds direct preview size limit",
             ));
         }
-        let mut buf = Vec::with_capacity(total as usize);
-        file.read_to_end(&mut buf)
+        let mut buf = Vec::with_capacity((total as usize).min(MAX_MEDIA_FULL_BYTES as usize));
+        file.take(MAX_MEDIA_FULL_BYTES + 1)
+            .read_to_end(&mut buf)
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Read failed"))?;
+        if buf.len() as u64 > MAX_MEDIA_FULL_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Media file exceeds direct preview size limit",
+            ));
+        }
         Ok::<_, (StatusCode, &'static str)>(MediaServeResult::Full { bytes: buf, mime })
     })
     .await;
@@ -8091,6 +8473,7 @@ pub async fn session_media(
             let mut builder = axum::response::Response::builder()
                 .status(StatusCode::OK)
                 .header(axum::http::header::CONTENT_TYPE, mime)
+                .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .header(axum::http::header::ACCEPT_RANGES, "bytes")
                 .header(axum::http::header::CONTENT_LENGTH, bytes.len())
                 .header(axum::http::header::CACHE_CONTROL, "private, max-age=60");
@@ -8111,6 +8494,7 @@ pub async fn session_media(
             let mut builder = axum::response::Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(axum::http::header::CONTENT_TYPE, mime)
+                .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .header(axum::http::header::ACCEPT_RANGES, "bytes")
                 .header(
                     axum::http::header::CONTENT_RANGE,
@@ -8179,8 +8563,21 @@ pub struct VolumeIgnoresPreviewResponse {
 /// create to decide whether to show the snapshot-expansion confirm modal (#2045).
 /// Read-only: no `read_only` guard needed.
 pub async fn preview_volume_ignores_globs(
+    State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<VolumeIgnoresPreviewQuery>,
 ) -> impl IntoResponse {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    if let Some(ref profile) = query.profile {
+        if let Err(e) = super::validate_profile_name(profile) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "validation_failed", "message": e})),
+            )
+                .into_response();
+        }
+    }
     let result = tokio::task::spawn_blocking(move || {
         let profile = query.profile.unwrap_or_default();
         let config = crate::session::repo_config::resolve_config_with_repo(
@@ -8256,6 +8653,8 @@ pub struct SearchResponse {
     pub results: Vec<SearchHit>,
 }
 
+const MAX_SEARCH_LIMIT: usize = 200;
+
 /// Full-text search over session conversation content (#2515). Scans the
 /// structured-view event store on its read-only connection and returns
 /// one hit per matching session, newest first. The response carries only
@@ -8265,8 +8664,11 @@ pub struct SearchResponse {
 pub async fn search_sessions(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<SearchQuery>,
-) -> Json<SearchResponse> {
-    let limit = q.limit.unwrap_or(10);
+) -> impl IntoResponse {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let limit = q.limit.unwrap_or(10).clamp(1, MAX_SEARCH_LIMIT);
     // search_content does synchronous SQLite I/O plus JSON decoding; the
     // palette fires it repeatedly as the user types, so run it on the
     // blocking pool to keep slow scans off the Tokio worker threads.
@@ -8287,7 +8689,7 @@ pub async fn search_sessions(
     })
     .await
     .unwrap_or_default();
-    Json(SearchResponse { results })
+    Json(SearchResponse { results }).into_response()
 }
 
 /// Largest artifact the dashboard will serve inline. Generated screenshots
@@ -8301,7 +8703,15 @@ const MAX_ARTIFACT_BYTES: u64 = 50 * 1024 * 1024;
 /// escape it and arbitrary host paths are never served. HTML is sent as an
 /// attachment (never inline) so a generated page cannot execute script in the
 /// dashboard's authenticated origin. See #2587.
-pub async fn serve_session_artifact(Path((id, path)): Path<(String, String)>) -> impl IntoResponse {
+pub async fn serve_session_artifact(
+    State(state): State<Arc<AppState>>,
+    Path((id, path)): Path<(String, String)>,
+) -> impl IntoResponse {
+    use tokio::io::AsyncReadExt as _;
+
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     let resolved = tokio::task::spawn_blocking(move || {
         crate::session::artifacts::resolve_artifact_path(&id, &path)
     })
@@ -8313,18 +8723,33 @@ pub async fn serve_session_artifact(Path((id, path)): Path<(String, String)>) ->
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    match tokio::fs::metadata(&file_path).await {
-        Ok(m) if m.len() > MAX_ARTIFACT_BYTES => {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response()
-        }
-        Ok(_) => {}
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    }
-
-    let bytes = match tokio::fs::read(&file_path).await {
-        Ok(b) => b,
+    let file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
+    let meta = match file.metadata().await {
+        Ok(m) => m,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if !meta.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if meta.len() > MAX_ARTIFACT_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_ARTIFACT_BYTES as usize));
+    if file
+        .take(MAX_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .is_err()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
 
     use axum::http::{header, HeaderMap, HeaderValue};
     let mime = mime_guess::from_path(&file_path).first_or_octet_stream();
@@ -8768,7 +9193,8 @@ mod tests {
             let id = format!("art-{}", uuid::Uuid::new_v4());
             let dir = crate::session::artifacts::session_artifact_dir(&id).unwrap();
             std::fs::write(dir.join("shot.png"), b"\x89PNG\r\n").unwrap();
-            let resp = serve_session_artifact(AxumPath((id, "shot.png".to_string())))
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let resp = serve_session_artifact(State(state), AxumPath((id, "shot.png".to_string())))
                 .await
                 .into_response();
             assert_eq!(resp.status(), StatusCode::OK);
@@ -8788,9 +9214,13 @@ mod tests {
             let _tmp = isolate_app_dir();
             let id = format!("art-{}", uuid::Uuid::new_v4());
             crate::session::artifacts::session_artifact_dir(&id).unwrap();
-            let resp = serve_session_artifact(AxumPath((id, "../../../../etc/hosts".to_string())))
-                .await
-                .into_response();
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let resp = serve_session_artifact(
+                State(state),
+                AxumPath((id, "../../../../etc/hosts".to_string())),
+            )
+            .await
+            .into_response();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
             let body = to_bytes(resp.into_body(), 1024).await.unwrap();
             assert!(body.is_empty(), "unexpected body: {body:?}");
@@ -8810,7 +9240,8 @@ mod tests {
                 b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
             )
             .unwrap();
-            let resp = serve_session_artifact(AxumPath((id, "d.svg".to_string())))
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let resp = serve_session_artifact(State(state), AxumPath((id, "d.svg".to_string())))
                 .await
                 .into_response();
             assert_eq!(resp.status(), StatusCode::OK);
@@ -8831,9 +9262,11 @@ mod tests {
             let id = format!("art-{}", uuid::Uuid::new_v4());
             let dir = crate::session::artifacts::session_artifact_dir(&id).unwrap();
             std::fs::write(dir.join("status.html"), b"<h1>hi</h1>").unwrap();
-            let resp = serve_session_artifact(AxumPath((id, "status.html".to_string())))
-                .await
-                .into_response();
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let resp =
+                serve_session_artifact(State(state), AxumPath((id, "status.html".to_string())))
+                    .await
+                    .into_response();
             assert_eq!(resp.status(), StatusCode::OK);
             assert_eq!(
                 resp.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -8843,6 +9276,52 @@ mod tests {
                 resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
                 "attachment"
             );
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn cityhall_blocks_non_structured_session_artifact() {
+            let _tmp = isolate_app_dir();
+            let mut plain = Instance::new("plain", "/tmp/plain");
+            plain.id = format!("art-plain-{}", uuid::Uuid::new_v4());
+            let mut structured = Instance::new("structured", "/tmp/structured");
+            structured.id = format!("art-struct-{}", uuid::Uuid::new_v4());
+            structured.view = crate::session::View::Structured;
+
+            let plain_dir = crate::session::artifacts::session_artifact_dir(&plain.id).unwrap();
+            std::fs::write(plain_dir.join("shot.png"), b"\x89PNG\r\n").unwrap();
+            let struct_dir =
+                crate::session::artifacts::session_artifact_dir(&structured.id).unwrap();
+            std::fs::write(struct_dir.join("shot.png"), b"\x89PNG\r\n").unwrap();
+
+            let state = crate::server::test_support::build_test_app_state_cityhall(vec![
+                plain.clone(),
+                structured.clone(),
+            ]);
+
+            let plain_resp = serve_session_artifact(
+                State(state.clone()),
+                AxumPath((plain.id.clone(), "shot.png".to_string())),
+            )
+            .await
+            .into_response();
+            assert_eq!(plain_resp.status(), StatusCode::FORBIDDEN);
+
+            let unknown_resp = serve_session_artifact(
+                State(state.clone()),
+                AxumPath(("art-unknown".to_string(), "shot.png".to_string())),
+            )
+            .await
+            .into_response();
+            assert_eq!(unknown_resp.status(), StatusCode::FORBIDDEN);
+
+            let struct_resp = serve_session_artifact(
+                State(state),
+                AxumPath((structured.id.clone(), "shot.png".to_string())),
+            )
+            .await
+            .into_response();
+            assert_eq!(struct_resp.status(), StatusCode::OK);
         }
     }
 
@@ -10933,7 +11412,7 @@ mod tests {
         let end = source.find("pub async fn ensure_terminal").unwrap();
         let ensure_source = &source[start..end];
         let lock = ensure_source
-            .find("let inst_lock = state.instance_lock(&id).await")
+            .find("let Some(inst_lock) = super::existing_instance_lock(&state, &id).await")
             .unwrap();
         let read = ensure_source
             .find("let instances = state.instances.read().await")
@@ -10955,7 +11434,7 @@ mod tests {
         let start = source.find("pub async fn send_message").unwrap();
         let send_source = &source[start..];
         let lock = send_source
-            .find("let inst_lock = state.instance_lock(&id).await")
+            .find("let Some(inst_lock) = super::existing_instance_lock(&state, &id).await")
             .unwrap();
         let read = send_source
             .find("let instances = state.instances.read().await")
@@ -11661,7 +12140,13 @@ pub async fn send_message(
     // Without this, two POSTs racing against the same session would issue
     // overlapping `tmux send-keys -l` invocations and the bytes can interleave
     // inside the pane.
-    let inst_lock = state.instance_lock(&id).await;
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "not_found"})),
+        )
+            .into_response();
+    };
     let _guard = inst_lock.lock().await;
 
     let instances = state.instances.read().await;
@@ -11892,6 +12377,33 @@ pub async fn send_message(
 /// leaves headroom for base64's ~33% overhead plus JSON framing.
 const MAX_PASTE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
+/// Maximum standard-base64 encoded byte length for [`MAX_PASTE_IMAGE_BYTES`].
+const MAX_PASTE_IMAGE_BASE64_LEN: usize = MAX_PASTE_IMAGE_BYTES.div_ceil(3) * 4;
+
+/// Check whether an encoded `paste_image` payload exceeds the 5 MiB decoded
+/// cap *before* allocating or base64-decoding, accounting for base64's 4/3
+/// expansion and an optional `data:<mime>;base64,` prefix.
+fn paste_image_encoded_exceeds_limit(data: &str) -> bool {
+    const MAX_DATA_URL_PREFIX_LEN: usize = 128;
+    const BASE64_MARKER: &str = ";base64,";
+
+    let payload_len = if data.starts_with("data:") {
+        // Bound prefix scan to a small head slice so a huge malformed string
+        // is never scanned in full.
+        let mut end = data.len().min(MAX_DATA_URL_PREFIX_LEN);
+        while end > 0 && !data.is_char_boundary(end) {
+            end -= 1;
+        }
+        data[..end]
+            .find(BASE64_MARKER)
+            .map(|idx| data.len() - (idx + BASE64_MARKER.len()))
+            .unwrap_or(data.len())
+    } else {
+        data.len()
+    };
+    payload_len > MAX_PASTE_IMAGE_BASE64_LEN
+}
+
 /// Directory, relative to the session worktree, holding images pasted into
 /// the live terminal. It lives inside the worktree so a Docker-sandboxed
 /// pane, which mounts the worktree but cannot see the host temp dir, can
@@ -11976,6 +12488,12 @@ pub async fn paste_image(
 ) -> impl IntoResponse {
     use base64::Engine as _;
 
+    // CityHall: only act on structured sessions this mode created; refuse a
+    // non-structured (or unknown) target so a locked-down client cannot drop
+    // files into an enumerated plain session's worktree. See #7.
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     if state.read_only {
         return super::read_only_response();
     }
@@ -12005,64 +12523,99 @@ pub async fn paste_image(
             .into_response();
     }
 
-    let bytes = match base64::engine::general_purpose::STANDARD.decode(req.data.as_bytes()) {
-        Ok(b) => b,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "invalid_base64"})),
-            )
-                .into_response();
-        }
-    };
-    if bytes.is_empty() {
+    if req.data.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "empty"})),
         )
             .into_response();
     }
-    if bytes.len() > MAX_PASTE_IMAGE_BYTES {
+    if paste_image_encoded_exceeds_limit(&req.data) {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(serde_json::json!({"error": "too_large"})),
         )
             .into_response();
     }
-    let Some(mime) = super::acp::sniff_image_mime(&bytes) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "not_an_image"})),
-        )
-            .into_response();
-    };
-    let ext = paste_image_extension(mime);
+
+    enum PasteImageError {
+        InvalidBase64,
+        Empty,
+        TooLarge,
+        NotAnImage,
+        WriteFailed(std::io::Error),
+    }
 
     let project_path = instance.project_path.clone();
     let is_sandboxed = instance.is_sandboxed();
-    let write_project = project_path.clone();
-    let (host_path, file_name) =
-        match tokio::task::spawn_blocking(move || write_paste_image(&write_project, &bytes, ext))
-            .await
-        {
-            Ok(Ok(res)) => res,
-            Ok(Err(e)) => {
-                tracing::warn!(target: "http.api.sessions", "paste_image: write failed: {e}");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "write_failed"})),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                tracing::warn!(target: "http.api.sessions", "paste_image: join failed: {e}");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "write_failed"})),
-                )
-                    .into_response();
-            }
+    let encoded_data = req.data;
+    let (host_path, pane_path) = match tokio::task::spawn_blocking(move || {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded_data.as_bytes())
+            .map_err(|_| PasteImageError::InvalidBase64)?;
+        if bytes.is_empty() {
+            return Err(PasteImageError::Empty);
+        }
+        if bytes.len() > MAX_PASTE_IMAGE_BYTES {
+            return Err(PasteImageError::TooLarge);
+        }
+        let Some(mime) = super::acp::sniff_image_mime(&bytes) else {
+            return Err(PasteImageError::NotAnImage);
         };
+        let ext = paste_image_extension(mime);
+        let (host_path, file_name) =
+            write_paste_image(&project_path, &bytes, ext).map_err(PasteImageError::WriteFailed)?;
+        let pane_path = pane_visible_paste_path(&project_path, is_sandboxed, &file_name);
+        Ok((host_path, pane_path))
+    })
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(PasteImageError::InvalidBase64)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid_base64"})),
+            )
+                .into_response();
+        }
+        Ok(Err(PasteImageError::Empty)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "empty"})),
+            )
+                .into_response();
+        }
+        Ok(Err(PasteImageError::TooLarge)) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({"error": "too_large"})),
+            )
+                .into_response();
+        }
+        Ok(Err(PasteImageError::NotAnImage)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "not_an_image"})),
+            )
+                .into_response();
+        }
+        Ok(Err(PasteImageError::WriteFailed(e))) => {
+            tracing::warn!(target: "http.api.sessions", "paste_image: write failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "write_failed"})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::warn!(target: "http.api.sessions", "paste_image: join failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "write_failed"})),
+            )
+                .into_response();
+        }
+    };
 
     // Best-effort TTL cleanup: the file only needs to outlive the agent
     // reading it. A detached task keeps the worktree from accumulating blobs
@@ -12072,7 +12625,6 @@ pub async fn paste_image(
         let _ = tokio::fs::remove_file(&host_path).await;
     });
 
-    let pane_path = pane_visible_paste_path(&project_path, is_sandboxed, &file_name);
     (
         StatusCode::OK,
         Json(serde_json::json!({ "path": pane_path })),
@@ -12800,6 +13352,706 @@ mod chat_badge_session_response_tests {
         assert_eq!(
             CHAT_BADGE_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
             3
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave2_regression_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::extract::{Path as AxumPath, Query as AxumQuery};
+    use axum::http::{header, HeaderMap, HeaderValue};
+    use serial_test::serial;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    #[serial]
+    async fn delete_workspace_concurrent_overlapping_completes_without_deadlock() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+
+        // Run multiple overlapping ["A", "B"] vs ["B", "A"] workspace deletes
+        // concurrently under a 5s timeout guard. Sorted lock acquisition
+        // guarantees both tasks acquire locks in identical order, preventing
+        // AB-BA deadlock.
+        for round in 0..5 {
+            let mut a = Instance::new(&format!("ws-a-{round}"), "/tmp/ws-deadlock-test");
+            a.id = format!("ws-a-{round}");
+            a.source_profile = "default".to_string();
+            let mut b = Instance::new(&format!("ws-b-{round}"), "/tmp/ws-deadlock-test");
+            b.id = format!("ws-b-{round}");
+            b.source_profile = "default".to_string();
+
+            let storage = Storage::new_unwatched("default").unwrap();
+            storage
+                .update(|instances, _groups| {
+                    *instances = vec![a.clone(), b.clone()];
+                    Ok(())
+                })
+                .unwrap();
+
+            let state =
+                crate::server::test_support::build_test_app_state(vec![a.clone(), b.clone()]);
+
+            let req_ab = delete_workspace(
+                State(state.clone()),
+                Some(Json(DeleteWorkspaceBody {
+                    session_ids: vec![a.id.clone(), b.id.clone()],
+                    ..Default::default()
+                })),
+            );
+            let req_ba = delete_workspace(
+                State(state.clone()),
+                Some(Json(DeleteWorkspaceBody {
+                    session_ids: vec![b.id.clone(), a.id.clone()],
+                    ..Default::default()
+                })),
+            );
+
+            let (resp_ab, resp_ba) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                    tokio::join!(req_ab, req_ba)
+                })
+                .await
+                .expect("concurrent overlapping delete_workspace must not deadlock");
+
+            assert_eq!(resp_ab.into_response().status(), StatusCode::OK);
+            assert_eq!(resp_ba.into_response().status(), StatusCode::OK);
+            assert!(
+                state.instances.read().await.is_empty(),
+                "round {round}: both sessions must be removed"
+            );
+            assert!(
+                state.instance_locks.read().await.is_empty(),
+                "round {round}: instance_locks must be cleaned up"
+            );
+        }
+
+        // Nonexistent IDs in delete_workspace must not leak instance_locks either.
+        let empty_state = crate::server::test_support::build_test_app_state(Vec::new());
+        let resp = delete_workspace(
+            State(empty_state.clone()),
+            Some(Json(DeleteWorkspaceBody {
+                session_ids: vec!["ghost-a".to_string(), "ghost-b".to_string()],
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            empty_state.instance_locks.read().await.is_empty(),
+            "nonexistent workspace delete must not leak instance_locks"
+        );
+    }
+
+    #[tokio::test]
+    async fn not_found_mutations_do_not_grow_instance_locks() {
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+
+        let r = rename_session(
+            State(state.clone()),
+            AxumPath("missing-rename".to_string()),
+            Ok(Json(RenameSessionBody {
+                title: "New Name".to_string(),
+                rename_branch: false,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = set_worktree_name(
+            State(state.clone()),
+            AxumPath("missing-wt".to_string()),
+            Ok(Json(SetWorktreeNameBody {
+                name: "new-dir".to_string(),
+                rename_branch: false,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = update_session_group(
+            State(state.clone()),
+            AxumPath("missing-group".to_string()),
+            Ok(Json(UpdateGroupBody {
+                group: "team".to_string(),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = update_session_notifications(
+            State(state.clone()),
+            AxumPath("missing-notif".to_string()),
+            Ok(Json(UpdateNotificationsBody::default())),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = update_session_diff_base(
+            State(state.clone()),
+            AxumPath("missing-diff-base".to_string()),
+            Ok(Json(UpdateDiffBaseBody {
+                base_branch: Some("main".to_string()),
+                repo: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = update_session_pin(
+            State(state.clone()),
+            AxumPath("missing-pin".to_string()),
+            Ok(Json(UpdatePinBody { pinned: true })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = update_session_color(
+            State(state.clone()),
+            AxumPath("missing-color".to_string()),
+            Ok(Json(UpdateColorBody {
+                color: Some("red".to_string()),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = update_session_archive(
+            State(state.clone()),
+            AxumPath("missing-archive".to_string()),
+            Ok(Json(UpdateArchiveBody {
+                archived: true,
+                kill_pane: true,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = trash_session(
+            State(state.clone()),
+            AxumPath("missing-trash".to_string()),
+            None,
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = restore_session(
+            State(state.clone()),
+            AxumPath("missing-restore".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = stop_session(State(state.clone()), AxumPath("missing-stop".to_string()))
+            .await
+            .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = start_session(State(state.clone()), AxumPath("missing-start".to_string()))
+            .await
+            .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = update_session_snooze(
+            State(state.clone()),
+            AxumPath("missing-snooze".to_string()),
+            Ok(Json(UpdateSnoozeBody { minutes: Some(30) })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = update_session_unread(
+            State(state.clone()),
+            AxumPath("missing-unread".to_string()),
+            Ok(Json(UpdateUnreadBody { unread: true })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = delete_session(
+            State(state.clone()),
+            AxumPath("missing-delete".to_string()),
+            None,
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = ensure_session(State(state.clone()), AxumPath("missing-ensure".to_string()))
+            .await
+            .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = ensure_terminal(
+            State(state.clone()),
+            AxumPath("missing-term".to_string()),
+            AxumQuery(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = ensure_container_terminal(
+            State(state.clone()),
+            AxumPath("missing-cterm".to_string()),
+            AxumQuery(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = kill_terminal(
+            State(state.clone()),
+            AxumPath("missing-kill-term".to_string()),
+            AxumQuery(crate::server::live_ws::TerminalIndexQuery { index: 1 }),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = send_message(
+            State(state.clone()),
+            AxumPath("missing-send".to_string()),
+            Ok(Json(SendMessageRequest {
+                message: "hello".to_string(),
+                revive: false,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        assert!(
+            state.instance_locks.read().await.is_empty(),
+            "404 probes must not grow state.instance_locks (found {} entries)",
+            state.instance_locks.read().await.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_media_confinement_returns_403_before_oracles_and_sets_nosniff() {
+        let ws = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+
+        let img = ws.path().join("chart.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nhello-png-bytes").unwrap();
+        let inside_txt = ws.path().join("notes.txt");
+        std::fs::write(&inside_txt, b"notes").unwrap();
+        let outside_txt = outside.path().join("secret.txt");
+        std::fs::write(&outside_txt, b"secret").unwrap();
+        let outside_dir = outside.path().join("subdir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_missing_png = outside.path().join("does-not-exist.png");
+        let outside_missing_txt = outside.path().join("does-not-exist.txt");
+        let traversal_missing = ws
+            .path()
+            .join("nonexistent-dir/../../..")
+            .join(outside.path().file_name().unwrap())
+            .join("never.txt");
+
+        let roots = vec![ws.path().canonicalize().unwrap()];
+
+        // Every out-of-bounds path must return 403 FORBIDDEN — never 404, 400, or 415.
+        for probe in [
+            outside_txt.to_str().unwrap(),
+            outside_dir.to_str().unwrap(),
+            outside_missing_png.to_str().unwrap(),
+            outside_missing_txt.to_str().unwrap(),
+            traversal_missing.to_str().unwrap(),
+            "../../../../../../../../nonexistent-probe-12345.png",
+        ] {
+            let err = resolve_session_media_path(&roots, Some(home.path()), probe).unwrap_err();
+            assert_eq!(
+                err.0,
+                StatusCode::FORBIDDEN,
+                "out-of-bounds probe {probe:?} must return 403, got {:?}",
+                err
+            );
+        }
+
+        // In-bounds missing and non-media paths still report 404 / 415 as expected.
+        assert_eq!(
+            resolve_session_media_path(&roots, Some(home.path()), "missing-inside.png")
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            resolve_session_media_path(&roots, Some(home.path()), "notes.txt")
+                .unwrap_err()
+                .0,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+
+        // End-to-end handler test: full + partial responses carry `X-Content-Type-Options: nosniff`,
+        // and out-of-bounds nonexistent paths return 403.
+        let mut inst = Instance::new("media-test", ws.path().to_str().unwrap());
+        inst.id = "media-test".to_string();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        let full_resp = session_media(
+            State(state.clone()),
+            AxumPath("media-test".to_string()),
+            AxumQuery(SessionFileQuery {
+                path: "chart.png".to_string(),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        assert_eq!(
+            full_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .expect("full media response must set X-Content-Type-Options"),
+            "nosniff"
+        );
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        let partial_resp = session_media(
+            State(state.clone()),
+            AxumPath("media-test".to_string()),
+            AxumQuery(SessionFileQuery {
+                path: "chart.png".to_string(),
+            }),
+            range_headers,
+        )
+        .await
+        .into_response();
+        assert_eq!(partial_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .expect("partial media response must set X-Content-Type-Options"),
+            "nosniff"
+        );
+
+        let oob_resp = session_media(
+            State(state),
+            AxumPath("media-test".to_string()),
+            AxumQuery(SessionFileQuery {
+                path: outside_missing_png.to_string_lossy().into_owned(),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(oob_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn preview_volume_ignores_globs_rejects_traversal_profile_and_blocks_cityhall() {
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for bad_profile in ["../etc", "foo/bar", "..", ""] {
+            let resp = preview_volume_ignores_globs(
+                State(state.clone()),
+                AxumQuery(VolumeIgnoresPreviewQuery {
+                    path: "/tmp".to_string(),
+                    profile: Some(bad_profile.to_string()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "invalid profile {bad_profile:?} must be rejected with 400"
+            );
+        }
+
+        let cityhall_state = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        let resp = preview_volume_ignores_globs(
+            State(cityhall_state),
+            AxumQuery(VolumeIgnoresPreviewQuery {
+                path: "/tmp".to_string(),
+                profile: Some("default".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("cityhall_mode"));
+    }
+
+    #[tokio::test]
+    async fn search_sessions_blocks_cityhall_and_clamps_limit() {
+        let cityhall_state = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        let resp = search_sessions(
+            State(cityhall_state),
+            AxumQuery(SearchQuery {
+                q: "needle".to_string(),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("cityhall_mode"));
+
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for i in 0..25 {
+            let sid = format!("search-s-{i}");
+            state
+                .acp_event_store
+                .record(
+                    &sid,
+                    1,
+                    &crate::acp::state::Event::AgentMessageChunk {
+                        text: format!("finding unique-search-token-{i}"),
+                    },
+                )
+                .unwrap();
+        }
+
+        // limit=0 clamps up to 1 (never returns 0 or panics).
+        let resp_zero = search_sessions(
+            State(state.clone()),
+            AxumQuery(SearchQuery {
+                q: "unique-search-token".to_string(),
+                limit: Some(0),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_zero.status(), StatusCode::OK);
+        let bytes = to_bytes(resp_zero.into_body(), 64 * 1024).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["results"].as_array().unwrap().len(), 1);
+
+        // Huge limit is clamped rather than unbounded.
+        let resp_huge = search_sessions(
+            State(state),
+            AxumQuery(SearchQuery {
+                q: "unique-search-token".to_string(),
+                limit: Some(usize::MAX),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_huge.status(), StatusCode::OK);
+        let bytes = to_bytes(resp_huge.into_body(), 64 * 1024).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let count = parsed["results"].as_array().unwrap().len();
+        assert!(count > 1 && count <= MAX_SEARCH_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn paste_image_rejects_oversized_before_decode_and_enforces_cityhall() {
+        let dir = tempdir().unwrap();
+        let mut plain = Instance::new("plain", dir.path().to_str().unwrap());
+        plain.id = "paste-plain".to_string();
+        let mut structured = Instance::new("structured", dir.path().to_str().unwrap());
+        structured.id = "paste-struct".to_string();
+        structured.view = crate::session::View::Structured;
+
+        // Invalid base64 characters exceeding the encoded 4/3 limit MUST return
+        // 413 `too_large` rather than 400 `invalid_base64`, proving rejection
+        // occurs before base64 decoding.
+        let state = crate::server::test_support::build_test_app_state(vec![plain.clone()]);
+        let oversized_invalid = "!".repeat(MAX_PASTE_IMAGE_BASE64_LEN + 64);
+        let resp = paste_image(
+            State(state.clone()),
+            AxumPath(plain.id.clone()),
+            Ok(Json(PasteImageRequest {
+                mime_type: "image/png".to_string(),
+                data: oversized_invalid,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("too_large"));
+
+        // Data-URL prefixed oversized payload is also rejected pre-decode.
+        let prefixed_oversized = format!(
+            "data:image/png;base64,{}",
+            "!".repeat(MAX_PASTE_IMAGE_BASE64_LEN + 64)
+        );
+        let resp = paste_image(
+            State(state),
+            AxumPath(plain.id.clone()),
+            Ok(Json(PasteImageRequest {
+                mime_type: "image/png".to_string(),
+                data: prefixed_oversized,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // CityHall mode blocks plain and unknown targets with 403 `cityhall_mode`,
+        // while allowing structured targets through the CityHall gate.
+        let cityhall_state = crate::server::test_support::build_test_app_state_cityhall(vec![
+            plain.clone(),
+            structured.clone(),
+        ]);
+        for target_id in [plain.id.as_str(), "paste-unknown"] {
+            let resp = paste_image(
+                State(cityhall_state.clone()),
+                AxumPath(target_id.to_string()),
+                Ok(Json(PasteImageRequest {
+                    mime_type: "image/png".to_string(),
+                    data: String::new(),
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "CityHall must block paste_image for {target_id}"
+            );
+            let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("cityhall_mode"));
+        }
+
+        let struct_resp = paste_image(
+            State(cityhall_state),
+            AxumPath(structured.id.clone()),
+            Ok(Json(PasteImageRequest {
+                mime_type: "image/png".to_string(),
+                data: String::new(),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            struct_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "structured session should clear CityHall gate and hit empty-payload validation"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn merge_workspace_ordering_skips_rewrite_when_unchanged() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let ordering_file = app_dir.join("workspace-ordering.json");
+        let lock_file = app_dir.join(".workspace-ordering.lock");
+
+        let mut inst = Instance::new("stable", "/tmp/repo-stable");
+        inst.id = "stable-1".to_string();
+        inst.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "main".to_string(),
+            main_repo_path: "/tmp/repo-stable".to_string(),
+            managed_by_aoe: false,
+            created_at: chrono::Utc::now(),
+            base_branch: None,
+        });
+        let sessions = vec![SessionResponse::from_instance(&inst, false)];
+
+        // First call persists the new workspace.
+        let first = merge_workspace_ordering(&sessions, false).unwrap();
+        assert_eq!(first, vec!["/tmp/repo-stable::main".to_string()]);
+        assert!(ordering_file.exists());
+
+        #[cfg(unix)]
+        let before_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&ordering_file).unwrap().ino()
+        };
+        let _ = std::fs::remove_file(&lock_file);
+
+        // Second call with the same known workspace must fast-path without
+        // acquiring the flock or rewriting `workspace-ordering.json`.
+        let second = merge_workspace_ordering(&sessions, false).unwrap();
+        assert_eq!(second, first);
+        assert!(
+            !lock_file.exists(),
+            "unchanged merge_workspace_ordering must not acquire workspace-ordering flock"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after_ino = std::fs::metadata(&ordering_file).unwrap().ino();
+            assert_eq!(
+                after_ino, before_ino,
+                "unchanged merge_workspace_ordering must not rewrite workspace-ordering.json"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn session_diff_files_uses_per_profile_default_branch() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+
+        // Create a minimal git repo with a `main` branch and a `develop` branch.
+        let repo = tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("f.txt"), "base\n").unwrap();
+        run_git(&["add", "f.txt"]);
+        run_git(&["commit", "-m", "init"]);
+        run_git(&["branch", "profile-base"]);
+
+        // Configure per-profile `diff.default_branch = "profile-base"` while
+        // global config leaves `default_branch` as `"main"`.
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            "[diff]\ndefault_branch = \"main\"\n",
+        )
+        .unwrap();
+
+        let profile_dir = crate::session::get_profile_dir_path("prof-diff").unwrap();
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        std::fs::write(
+            profile_dir.join("config.toml"),
+            "[diff]\ndefault_branch = \"profile-base\"\n",
+        )
+        .unwrap();
+
+        let mut inst = Instance::new("diff-prof", repo.path().to_str().unwrap());
+        inst.id = "diff-prof-1".to_string();
+        inst.source_profile = "prof-diff".to_string();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        let resp = session_diff_files(State(state), AxumPath("diff-prof-1".to_string()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed["per_repo_bases"][0]["base_branch"],
+            serde_json::json!("profile-base")
         );
     }
 }

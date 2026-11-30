@@ -28,6 +28,20 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T | null> 
   }
 }
 
+function sessionPath(id: string, suffix = ""): string {
+  return `/api/sessions/${encodeURIComponent(id)}${suffix}`;
+}
+
+function jsonInit(method: string, body?: unknown, signal?: AbortSignal): RequestInit {
+  const init: RequestInit = {
+    method,
+    headers: { "Content-Type": "application/json" },
+  };
+  if (body !== undefined) init.body = JSON.stringify(body);
+  if (signal !== undefined) init.signal = signal;
+  return init;
+}
+
 // --- Sessions ---
 
 export interface SessionsEnvelope {
@@ -103,7 +117,7 @@ export interface EnsureSessionResult {
 
 export async function ensureSession(id: string, signal?: AbortSignal): Promise<EnsureSessionResult> {
   try {
-    const res = await fetch(`/api/sessions/${id}/ensure`, {
+    const res = await fetch(sessionPath(id, "/ensure"), {
       method: "POST",
       signal,
     });
@@ -130,11 +144,17 @@ export async function ensureSession(id: string, signal?: AbortSignal): Promise<E
   }
 }
 
-export async function ensureTerminal(id: string, index = 0, container = false): Promise<boolean> {
+export async function ensureTerminal(
+  id: string,
+  index = 0,
+  container = false,
+  signal?: AbortSignal,
+): Promise<boolean> {
   const path = container ? "container-terminal" : "terminal";
   try {
-    const res = await fetch(`/api/sessions/${id}/${path}?index=${index}`, {
+    const res = await fetch(sessionPath(id, `/${path}?index=${index}`), {
       method: "POST",
+      signal,
     });
     return res.ok;
   } catch {
@@ -165,11 +185,7 @@ function fileToBase64(file: File): Promise<string> {
 export async function pasteImage(id: string, file: File): Promise<string | null> {
   try {
     const data = await fileToBase64(file);
-    const res = await fetch(`/api/sessions/${id}/paste-image`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mime_type: file.type, data }),
-    });
+    const res = await fetch(sessionPath(id, "/paste-image"), jsonInit("POST", { mime_type: file.type, data }));
     if (!res.ok) return null;
     const body = await res.json().catch(() => ({}));
     return typeof body.path === "string" ? body.path : null;
@@ -183,7 +199,7 @@ export async function pasteImage(id: string, file: File): Promise<string | null>
  *  from the web UI (the server rejects it); closing that tab only hides it. */
 export async function killTerminal(id: string, index: number): Promise<boolean> {
   try {
-    const res = await fetch(`/api/sessions/${id}/terminal?index=${index}`, {
+    const res = await fetch(sessionPath(id, `/terminal?index=${index}`), {
       method: "DELETE",
     });
     return res.ok;
@@ -193,7 +209,7 @@ export async function killTerminal(id: string, index: number): Promise<boolean> 
 }
 
 export function getSessionDiffFiles(id: string): Promise<RichDiffFilesResponse | null> {
-  return fetchJson<RichDiffFilesResponse>(`/api/sessions/${id}/diff/files`);
+  return fetchJson<RichDiffFilesResponse>(sessionPath(id, "/diff/files"));
 }
 
 /**
@@ -205,10 +221,14 @@ export function getSessionFileContents(
   id: string,
   filePath: string,
   repoName?: string,
+  signal?: AbortSignal,
 ): Promise<RichFileContentsResponse | null> {
   const params = new URLSearchParams({ path: filePath });
   if (repoName) params.set("repo", repoName);
-  return fetchJson<RichFileContentsResponse>(`/api/sessions/${id}/diff/file?${params.toString()}`);
+  return fetchJson<RichFileContentsResponse>(
+    sessionPath(id, `/diff/file?${params.toString()}`),
+    signal ? { signal } : undefined,
+  );
 }
 
 export interface SessionFileResponse {
@@ -224,7 +244,7 @@ export interface SessionFileResponse {
  */
 export function getSessionFile(id: string, filePath: string): Promise<SessionFileResponse | null> {
   const params = new URLSearchParams({ path: filePath });
-  return fetchJson<SessionFileResponse>(`/api/sessions/${id}/file?${params.toString()}`);
+  return fetchJson<SessionFileResponse>(sessionPath(id, `/file?${params.toString()}`));
 }
 
 // --- Settings ---
@@ -1550,12 +1570,6 @@ async function fetchOk(url: string, init?: RequestInit): Promise<boolean> {
   }
 }
 
-const jsonInit = (method: string, body: unknown): RequestInit => ({
-  method,
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(body),
-});
-
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
  *  id so an optimistic row reconciles against the returned entry; re-posting the
  *  same id updates it in place rather than duplicating. Returns the stored entry
@@ -2128,6 +2142,17 @@ export async function elevateLogin(
   }
 }
 
+const logoutCleanupCallbacks = new Set<() => void>();
+
+/** Register a callback invoked during `logout()` to clear in-memory caches
+ *  without forcing `lib/api.ts` to import hook/component modules. */
+export function registerLogoutCleanup(cb: () => void): () => void {
+  logoutCleanupCallbacks.add(cb);
+  return () => {
+    logoutCleanupCallbacks.delete(cb);
+  };
+}
+
 export async function logout(): Promise<void> {
   try {
     await fetch("/api/logout", { method: "POST" });
@@ -2144,14 +2169,15 @@ export async function logout(): Promise<void> {
     } catch {
       // ignore
     }
-    // Drop the in-memory approval-sound caches so a future user on the
-    // same tab does not see the previous user's settings snapshot or
-    // hear their cached blob.
-    try {
-      const { clearApprovalSoundCache } = await import("../hooks/useApprovalSound");
-      clearApprovalSoundCache();
-    } catch {
-      // ignore
+    // Drop any registered in-memory caches (e.g. approval-sound blobs and
+    // settings snapshots) so a future user on the same tab cannot observe
+    // previous-user state.
+    for (const cleanup of logoutCleanupCallbacks) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -2167,11 +2193,7 @@ export async function renameSession(
   title: string,
 ): Promise<{ ok: boolean; message?: string; warnings?: string[] }> {
   try {
-    const res = await fetch(`/api/sessions/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title }),
-    });
+    const res = await fetch(sessionPath(id), jsonInit("PATCH", { title }));
     if (res.ok) {
       const body = await res.json().catch(() => null);
       const warnings = Array.isArray(body?.warnings)
@@ -2257,11 +2279,7 @@ export async function setWorktreeName(
   renameBranch: boolean,
 ): Promise<{ ok: boolean; message?: string }> {
   try {
-    const res = await fetch(`/api/sessions/${id}/worktree-name`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, rename_branch: renameBranch }),
-    });
+    const res = await fetch(sessionPath(id, "/worktree-name"), jsonInit("PATCH", { name, rename_branch: renameBranch }));
     if (res.ok) return { ok: true };
     let message: string | undefined;
     try {
@@ -2313,14 +2331,13 @@ export async function attachSessionProject(
   opts: { attachExistingBranch?: boolean } = {},
 ): Promise<AttachProjectResult> {
   try {
-    const res = await fetch(`/api/sessions/${id}/projects`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const res = await fetch(
+      sessionPath(id, "/projects"),
+      jsonInit("POST", {
         project,
         attach_existing_branch: opts.attachExistingBranch ?? false,
       }),
-    });
+    );
     let body: Record<string, unknown> | undefined;
     try {
       body = await res.json();
@@ -2374,15 +2391,14 @@ export async function updateSessionGroup(id: string, group: string): Promise<boo
 export async function setSessionNotifications(id: string, preset: "off" | "default" | "all"): Promise<boolean> {
   const value = preset === "off" ? false : preset === "all" ? true : null;
   try {
-    const res = await fetch(`/api/sessions/${id}/notifications`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const res = await fetch(
+      sessionPath(id, "/notifications"),
+      jsonInit("PATCH", {
         notify_on_waiting: value,
         notify_on_idle: value,
         notify_on_error: value,
       }),
-    });
+    );
     return res.ok;
   } catch {
     return false;
@@ -2394,144 +2410,70 @@ export async function setSessionNotifications(id: string, preset: "off" | "defau
  *  profile default, then auto-detection. `repo` names a workspace member;
  *  omit it for a single-repo session's own checkout, which is the only entry
  *  such a session has. See #970, #3329. */
-export async function setSessionDiffBase(
+export function setSessionDiffBase(
   id: string,
   baseBranch: string | null,
   repo?: string | null,
 ): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/diff-base`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(repo ? { base_branch: baseBranch, repo } : { base_branch: baseBranch }),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+  return fetchJson<SessionResponse>(
+    sessionPath(id, "/diff-base"),
+    jsonInit("PATCH", repo ? { base_branch: baseBranch, repo } : { base_branch: baseBranch }),
+  );
 }
 
 /** Toggle the web-only "pin" marker on a session. Pinned workspaces sink
  *  to the top of the sidebar in all sort modes (manual and lastActivity).
  *  Distinct from the TUI favorite signal. See #1581. */
-export async function setSessionPin(id: string, pinned: boolean): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/pin`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pinned }),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+export function setSessionPin(id: string, pinned: boolean): Promise<SessionResponse | null> {
+  return fetchJson<SessionResponse>(sessionPath(id, "/pin"), jsonInit("PATCH", { pinned }));
 }
 
 /** Set (or clear, with `null`) a session's color label. Rendered as a colored
  *  status dot in the sidebar; the palette is `red` / `amber` / `green`. Also
  *  settable from the CLI via `aoe session color`. See #2383. */
-export async function setSessionColor(id: string, color: string | null): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/color`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ color }),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+export function setSessionColor(id: string, color: string | null): Promise<SessionResponse | null> {
+  return fetchJson<SessionResponse>(sessionPath(id, "/color"), jsonInit("PATCH", { color }));
 }
 
 /** Archive or unarchive a session. On archive (with `killPane` true or
  *  omitted), the server tears down all tmux sessions and shuts down the
  *  ACP worker for acp-mode sessions. Sending a message auto-unarchives.
  *  See #1581, #1868. */
-export async function setSessionArchive(
+export function setSessionArchive(
   id: string,
   archived: boolean,
   killPane = true,
 ): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/archive`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ archived, kill_pane: killPane }),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+  return fetchJson<SessionResponse>(sessionPath(id, "/archive"), jsonInit("PATCH", { archived, kill_pane: killPane }));
 }
 
 /** Move a session to the trash (#2489): stops the live session (ACP
  *  shutdown, which preserves the transcript, plus optional tmux teardown)
  *  and hides it from the normal list while keeping every durable artifact so
  *  it can be restored. NOT a permanent delete; use `deleteWorkspace` for that. */
-export async function trashSession(id: string, killPane = true): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/trash`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kill_pane: killPane }),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+export function trashSession(id: string, killPane = true): Promise<SessionResponse | null> {
+  return fetchJson<SessionResponse>(sessionPath(id, "/trash"), jsonInit("POST", { kill_pane: killPane }));
 }
 
 /** Restore a trashed session (#2489): clears `trashed_at`, returning it to
  *  its prior bucket with its transcript and metadata intact. */
-export async function restoreSession(id: string): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/restore`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+export function restoreSession(id: string): Promise<SessionResponse | null> {
+  return fetchJson<SessionResponse>(sessionPath(id, "/restore"), jsonInit("POST"));
 }
 
 /** Stop a session, matching the TUI's `x` keybind: kills the tmux pane and
  *  stops (but does not remove) the Docker container for plain sessions, or
  *  shuts down the worker for structured-view sessions. The session record is
  *  preserved with status `Stopped` and can be resumed later. NOT a delete. */
-export async function stopSession(id: string): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/stop`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+export function stopSession(id: string): Promise<SessionResponse | null> {
+  return fetchJson<SessionResponse>(sessionPath(id, "/stop"), jsonInit("POST"));
 }
 
 /** Start (resume) a stopped session, the inverse of stopSession: restarts a
  *  plain session's pane or un-parks a structured session so its worker
  *  respawns. Returns null on failure. */
-export async function startSession(id: string): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+export function startSession(id: string): Promise<SessionResponse | null> {
+  return fetchJson<SessionResponse>(sessionPath(id, "/start"), jsonInit("POST"));
 }
 
 /** Snooze or unsnooze a session. Pass `null` to unsnooze, or a positive
@@ -2539,36 +2481,16 @@ export async function startSession(id: string): Promise<SessionResponse | null> 
  *  validates against the shared `validate_snooze_duration` so the bounds
  *  match the TUI dialog presets and the CLI's `aoe session snooze`. See
  *  #1581. */
-export async function setSessionSnooze(id: string, minutes: number | null): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/snooze`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ minutes }),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+export function setSessionSnooze(id: string, minutes: number | null): Promise<SessionResponse | null> {
+  return fetchJson<SessionResponse>(sessionPath(id, "/snooze"), jsonInit("PATCH", { minutes }));
 }
 
 /** Flag a session manually unread (`true`) or mark it read (`false`, clearing
  *  both auto and manual markers). Mirrors the TUI `u` toggle; the caller
  *  computes the target from the current state so an optimistic update stays in
  *  sync with the server. */
-export async function setSessionUnread(id: string, unread: boolean): Promise<SessionResponse | null> {
-  try {
-    const res = await fetch(`/api/sessions/${id}/unread`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ unread }),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SessionResponse;
-  } catch {
-    return null;
-  }
+export function setSessionUnread(id: string, unread: boolean): Promise<SessionResponse | null> {
+  return fetchJson<SessionResponse>(sessionPath(id, "/unread"), jsonInit("PATCH", { unread }));
 }
 
 export interface DeleteSessionOptions {

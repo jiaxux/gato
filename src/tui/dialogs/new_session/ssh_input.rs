@@ -177,3 +177,150 @@ impl NewSessionDialog {
         self.clear_ssh_host_ghost();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tui_input::backend::crossterm::EventHandler;
+
+    fn entry(alias: &str, hostname: Option<&str>, recent: bool) -> SshHostEntry {
+        SshHostEntry {
+            alias: alias.to_string(),
+            hostname: hostname.map(str::to_string),
+            user: None,
+            port: None,
+            recent,
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn compute_ghost_returns_none_for_empty_entries_or_empty_input() {
+        let entries = vec![entry("prod-box", None, true)];
+        assert!(compute_ssh_host_ghost(&Input::new("pr".into()), &[]).is_none());
+        assert!(compute_ssh_host_ghost(&Input::default(), &entries).is_none());
+    }
+
+    #[test]
+    fn compute_ghost_returns_none_when_cursor_not_at_end() {
+        let entries = vec![entry("prod-box", None, true)];
+        let mut inp = Input::new("prod".into());
+        inp.handle_event(&crossterm::event::Event::Key(key(KeyCode::Left)));
+        assert!(compute_ssh_host_ghost(&inp, &entries).is_none());
+    }
+
+    #[test]
+    fn compute_ghost_prefers_exact_case_then_case_insensitive_in_order() {
+        let entries = vec![
+            entry("Prod-Recent", None, true),
+            entry("prod-config", None, false),
+            entry("staging-1", None, false),
+        ];
+
+        // Exact-case prefix ("prod") prefers "prod-config" over "Prod-Recent".
+        let exact =
+            compute_ssh_host_ghost(&Input::new("prod".into()), &entries).expect("exact-case match");
+        assert_eq!(exact.ghost_text(), "-config");
+        assert_eq!(exact.full_value, "prod-config");
+
+        // Case-insensitive fallback ("PROD") preserves list order (recent first).
+        let ci = compute_ssh_host_ghost(&Input::new("PROD".into()), &entries)
+            .expect("case-insensitive match");
+        assert_eq!(ci.ghost_text(), "-Recent");
+        assert_eq!(ci.full_value, "Prod-Recent");
+
+        // Full exact match with no longer alias yields None.
+        assert!(compute_ssh_host_ghost(&Input::new("staging-1".into()), &entries).is_none());
+    }
+
+    #[test]
+    fn resolve_picked_ssh_host_maps_picker_label_and_fallback() {
+        let entries = vec![
+            entry("gpu-box", Some("10.0.0.42"), true),
+            entry("plain-host", None, false),
+        ];
+
+        let label = entries[0].picker_label();
+        assert_eq!(resolve_picked_ssh_host(&label, &entries), "gpu-box");
+        assert_eq!(
+            resolve_picked_ssh_host("custom-box  (192.168.1.5)", &entries),
+            "custom-box"
+        );
+        assert_eq!(
+            resolve_picked_ssh_host("  raw-alias  ", &entries),
+            "raw-alias"
+        );
+    }
+
+    #[test]
+    fn dialog_ssh_shortcuts_accept_ghost_and_respect_focus_and_staleness() {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], "/tmp".into());
+        dialog.enter_remote_ssh_mode(true);
+        dialog.set_ssh_host_entries(vec![
+            entry("gpu-box", Some("10.0.0.42"), true),
+            entry("gpu-box-2", Some("10.0.0.43"), false),
+        ]);
+
+        let fields = dialog.form_fields();
+        dialog.focused_field = fields.ssh_host;
+        dialog.ssh_host = Input::new("gpu".into());
+        dialog.error_message = Some("old error".into());
+        dialog.recompute_ssh_host_ghost();
+        assert_eq!(dialog.ssh_host_ghost_text(), Some("-box"));
+
+        // Wrong focused field -> shortcut ignored.
+        dialog.focused_field = fields.title;
+        assert!(!dialog.handle_ssh_host_shortcuts(key(KeyCode::Right), fields.ssh_host));
+        assert_eq!(dialog.ssh_host.value(), "gpu");
+
+        // Right arrow on focused ssh_host accepts ghost and clears error.
+        dialog.focused_field = fields.ssh_host;
+        assert!(dialog.handle_ssh_host_shortcuts(key(KeyCode::Right), fields.ssh_host));
+        assert_eq!(dialog.ssh_host.value(), "gpu-box");
+        assert!(dialog.error_message.is_none());
+        // Recomputed ghost now offers the longer sibling alias.
+        assert_eq!(dialog.ssh_host_ghost_text(), Some("-2"));
+
+        // Staleness check: mutating input without recomputing makes accept fail.
+        dialog.ssh_host = Input::new("other".into());
+        assert!(!dialog.accept_ssh_host_ghost());
+        assert_eq!(dialog.ssh_host.value(), "other");
+
+        // End key also accepts ghost.
+        dialog.ssh_host = Input::new("gpu-box".into());
+        dialog.recompute_ssh_host_ghost();
+        assert!(dialog.handle_ssh_host_shortcuts(key(KeyCode::End), fields.ssh_host));
+        assert_eq!(dialog.ssh_host.value(), "gpu-box-2");
+    }
+
+    #[test]
+    fn dialog_open_and_apply_ssh_host_picker() {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], "/tmp".into());
+        dialog.enter_remote_ssh_mode(true);
+
+        // Empty discovered hosts -> sets inline error and does not open picker.
+        dialog.set_ssh_host_entries(Vec::new());
+        dialog.open_ssh_host_picker();
+        assert!(!dialog.ssh_host_picker.is_active());
+        assert!(dialog.error_message.is_some());
+
+        // Non-empty hosts -> clears error, opens picker, apply sets alias and clears ghost.
+        let entries = vec![entry("gpu-box", Some("10.0.0.42"), true)];
+        let label = entries[0].picker_label();
+        dialog.set_ssh_host_entries(entries);
+        dialog.open_ssh_host_picker();
+        assert!(dialog.ssh_host_picker.is_active());
+        assert!(dialog.error_message.is_none());
+
+        dialog.ssh_host = Input::new("gp".into());
+        dialog.recompute_ssh_host_ghost();
+        assert!(dialog.ssh_host_ghost_text().is_some());
+
+        dialog.apply_picked_ssh_host(&label);
+        assert_eq!(dialog.ssh_host.value(), "gpu-box");
+        assert!(dialog.ssh_host_ghost_text().is_none());
+    }
+}

@@ -88,14 +88,7 @@
 //! already gates the `AOE_INSTANCE_ID` injection surface PR #1803 closed.
 
 use anyhow::Result;
-use std::fs;
 use std::path::Path;
-use tracing::{debug, info, warn};
-
-use crate::hooks::{
-    has_aoe_marker, install_codex_hooks_with_preserved_state, install_hooks, iter_hook_targets_in,
-    snapshot_codex_hooks_state, HookInstallTarget, HookTarget, HookTargetKind,
-};
 
 pub fn run() -> Result<()> {
     let home =
@@ -105,114 +98,14 @@ pub fn run() -> Result<()> {
 }
 
 pub(crate) fn run_in(home: &Path, app_dir: &Path) -> Result<()> {
-    let env_lists = collect_env_lists(app_dir);
-    debug!(
-        target: "migrations.v015",
-        home = %home.display(),
-        app_dir = %app_dir.display(),
-        env_lists = env_lists.len(),
-        "v015: scanning hook targets"
+    super::helpers::rewrite_all_hooks_in(
+        home,
+        app_dir,
+        "v015",
+        "v015: rewrote AoE hook entries to current canonical form",
+        super::helpers::rewrite_hook_target,
     );
-
-    let mut rewritten = 0usize;
-    for target in iter_hook_targets_in(home, &env_lists) {
-        if !has_aoe_marker(&target) {
-            continue;
-        }
-        match rewrite_one(&target) {
-            Ok(()) => {
-                rewritten += 1;
-                info!(
-                    target: "migrations.v015",
-                    agent = target.agent_name,
-                    path = %target.path.display(),
-                    "v015: rewrote AoE hook entries to current canonical form"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    target: "migrations.v015",
-                    agent = target.agent_name,
-                    path = %target.path.display(),
-                    error = %e,
-                    "v015: skipped (rewrite failed)"
-                );
-            }
-        }
-    }
-
-    info!(target: "migrations.v015", count = rewritten, "v015: done");
     Ok(())
-}
-
-/// Reuses the live `install_*` functions to rewrite all canonical AoE entries.
-/// As a consequence, files that had hooks for only a *subset* of the agent's
-/// declared events end up with the full canonical set after this runs (per
-/// plan §3.3, the install path is the source of truth for "what AoE hooks
-/// look like today"). We do not preserve a historical narrower-set state
-/// because there is no reliable way to distinguish "user removed event X"
-/// from "AoE never installed event X."
-fn rewrite_one(target: &HookTarget) -> Result<()> {
-    match target.kind {
-        HookTargetKind::JsonSettings | HookTargetKind::CodexJson => {
-            install_hooks(&target.path, &target.events, HookInstallTarget::Host)
-        }
-        // Defensive: `iter_hook_targets_in` does not emit `CodexToml` for
-        // any registered agent (codex declares `CodexJson`). The arm stays
-        // for `HookTargetKind` exhaustiveness and as a guard rail should a
-        // future agent reintroduce a TOML-format codex.
-        HookTargetKind::CodexToml => {
-            let preserved = snapshot_codex_hooks_state(&target.path)?;
-            install_codex_hooks_with_preserved_state(
-                &target.path,
-                &target.events,
-                preserved,
-                HookInstallTarget::Host,
-            )
-        }
-        HookTargetKind::Sidecar(sidecar) => {
-            // We deliberately do NOT invoke `sidecar.post_install_host`:
-            // Kiro's `set_kiro_default_agent_if_builtin` shells out to
-            // `kiro-cli`, which is launcher-state mutation, not file-content
-            // reconciliation.
-            (sidecar.install)(&target.path, HookInstallTarget::Host, &target.events)
-        }
-    }
-}
-
-/// Read `environment` arrays from raw TOML (global config + each profile).
-/// Migrations run before the live process commits to the current `Config`
-/// schema, so we deliberately avoid `Config::load()` here. If the
-/// `environment` schema key is renamed, both this and
-/// `crate::hooks::targets::collect_env_lists_from_session` must update.
-fn collect_env_lists(app_dir: &Path) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    if let Some(env) = read_environment_from_toml(&app_dir.join("config.toml")) {
-        out.push(env);
-    }
-    let profiles_dir = app_dir.join("profiles");
-    let Ok(entries) = fs::read_dir(&profiles_dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if let Some(env) = read_environment_from_toml(&entry.path().join("config.toml")) {
-                out.push(env);
-            }
-        }
-    }
-    out
-}
-
-fn read_environment_from_toml(path: &Path) -> Option<Vec<String>> {
-    let content = fs::read_to_string(path).ok()?;
-    let table: toml::Value = toml::from_str(&content).ok()?;
-    let env = table.get("environment")?.as_array()?;
-    Some(
-        env.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-    )
 }
 
 #[cfg(test)]

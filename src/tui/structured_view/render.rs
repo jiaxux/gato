@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use ratatui::Frame;
 use similar::{ChangeTag, TextDiff};
@@ -400,13 +400,6 @@ impl TranscriptRenderCache {
         let mut out = Vec::with_capacity(end.saturating_sub(start));
         self.for_each_line_in_range(start, end, |_, line| out.push(line.clone()));
         out
-    }
-
-    /// Materialize all wrapped lines into a `Text<'static>`. Prefer
-    /// `with_line_at` / `for_each_line_in_range` on hot paths.
-    pub(crate) fn to_text(&self) -> Text<'static> {
-        let total = self.total_lines();
-        Text::from(self.slice_lines(0, total))
     }
 }
 
@@ -1257,19 +1250,6 @@ pub struct TranscriptGeometry {
     pub text_area: Rect,
     pub first_line: usize,
     pub total_lines: usize,
-}
-
-/// Build the transcript as pre-wrapped lines at `width` columns via the
-/// block-level render cache. When `theme` is `None` (plain-text selection /
-/// media extraction), an already-warm cache for any theme is reused directly.
-pub(crate) fn wrapped_transcript(
-    state: &StructuredViewState,
-    theme: Option<&Theme>,
-    width: u16,
-) -> Text<'static> {
-    let mut cache = state.render_cache.borrow_mut();
-    cache.ensure_updated(state, theme, width);
-    cache.to_text()
 }
 
 fn plan_summary_line(plan: &[super::reducer::PlanLine], theme: &Theme) -> Line<'static> {
@@ -3692,7 +3672,10 @@ mod tests {
 
         // Steady-state redraw (e.g. scroll or selection read without theme) does ZERO work.
         let _ = render_rows(&state, 80, 24, true);
-        let _ = wrapped_transcript(&state, None, 80);
+        state
+            .render_cache
+            .borrow_mut()
+            .ensure_updated(&state, None, 80);
         {
             let c = state.render_cache.borrow();
             assert_eq!(

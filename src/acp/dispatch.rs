@@ -91,7 +91,7 @@ pub fn decide(state: &AcpState, worker: WorkerLiveness) -> PromptDispatch {
             reason: QueueReason::Compacting,
         };
     }
-    if state.steering {
+    if state.steering && worker.running {
         return PromptDispatch::Steered;
     }
     PromptDispatch::Queued {
@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn dispatch_table_covers_every_incident_by_name() {
         let queued = |r| PromptDispatch::Queued { reason: r };
-        let cases: [(&str, AcpState, WorkerLiveness, PromptDispatch); 10] = [
+        let cases: [(&str, AcpState, WorkerLiveness, PromptDispatch); 11] = [
             (
                 "idle turn, live worker: ordinary send",
                 state(false, false, false, false),
@@ -201,6 +201,16 @@ mod tests {
                 "an idle-dormant session with a stale turn_active latch parks \
                  rather than sending into a turn nothing is running",
                 state(true, false, false, false),
+                WorkerLiveness {
+                    running: false,
+                    idle_dormant: true,
+                },
+                queued(QueueReason::TurnActive),
+            ),
+            (
+                "an idle-dormant steerable session with a stale turn_active latch \
+                 must park rather than steering into a non-running worker",
+                state(true, true, false, false),
                 WorkerLiveness {
                     running: false,
                     idle_dormant: true,

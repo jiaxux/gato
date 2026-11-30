@@ -193,6 +193,7 @@ fn composite_window_borrowed(
     panes: &[(PaneGeom, &[String])],
 ) -> String {
     let mut out = String::with_capacity(usize::from(window_width) * usize::from(window_height));
+    let mut line = String::with_capacity(usize::from(window_width));
     for row in 0..window_height {
         let covered = |r: u16, c: u16| panes.iter().any(|(geom, _)| geom.covers(r, c));
         let gap_fill = |col: u16| -> char {
@@ -215,7 +216,7 @@ fn composite_window_borrowed(
             }
         };
 
-        let mut line = String::with_capacity(usize::from(window_width));
+        line.clear();
         let mut col = 0u16;
         // Whether the last thing written was pane content, whose SGR state may
         // still be live. `capture_rows_padded` only resets when it actually pads,

@@ -196,23 +196,29 @@ pub fn take_restart_marker(session_id: &str) -> bool {
     }
 }
 
-/// Atomic write (temp + rename) with 0600 perms. Avoids the half-written
-/// JSON that a naive `fs::write` would leave if the runner is killed
-/// mid-write — the dial path would then fail to parse and the entry
-/// would be swept.
+/// Atomic write (unique temp file created with 0600 perms + rename). Avoids
+/// half-written JSON, concurrent temp-file clobber between runner and daemon,
+/// and any pre-chmod umask exposure window.
 pub fn save(record: &WorkerRecord) -> Result<()> {
+    validate_session_id(&record.session_id)?;
     let dir = workers_dir()?;
-    let final_path = dir.join(format!("{}.json", record.session_id));
-    let tmp_path = dir.join(format!("{}.json.tmp", record.session_id));
+    let final_path = crate::process::worker::record_path(&dir, &record.session_id)?;
     let bytes = serde_json::to_vec_pretty(record).context("serializing worker record")?;
-    std::fs::write(&tmp_path, &bytes)
-        .with_context(|| format!("writing tmp record at {}", tmp_path.display()))?;
+    let mut tmp_builder = tempfile::Builder::new();
+    tmp_builder.prefix(".worker-record-").suffix(".tmp");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        tmp_builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp_path, &final_path)
+    let mut tmp = tmp_builder
+        .tempfile_in(&dir)
+        .with_context(|| format!("creating tmp record in {}", dir.display()))?;
+    use std::io::Write;
+    tmp.write_all(&bytes)
+        .with_context(|| format!("writing tmp record at {}", tmp.path().display()))?;
+    tmp.persist(&final_path)
+        .map_err(|e| e.error)
         .with_context(|| format!("renaming tmp record to {}", final_path.display()))?;
     Ok(())
 }
@@ -1036,6 +1042,83 @@ mod tests {
             let sock_path = socket_path_for(session_id).unwrap();
             let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
             assert_eq!(pid_source_for(session_id), Some(std::process::id()));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn save_rejects_invalid_session_id_and_uses_owner_only_perms() {
+        with_temp_home(|| {
+            let bad = WorkerRecord::new(
+                "../escape".into(),
+                42,
+                PathBuf::from("/tmp/sock"),
+                "agent".into(),
+                "agent".into(),
+                PathBuf::from("/repo"),
+                None,
+                vec![],
+                vec![],
+                None,
+                None,
+            );
+            assert!(save(&bad).is_err());
+
+            let good = WorkerRecord::new(
+                "sess-perms".into(),
+                42,
+                PathBuf::from("/tmp/sock"),
+                "agent".into(),
+                "agent".into(),
+                PathBuf::from("/repo"),
+                None,
+                vec![],
+                vec![],
+                None,
+                None,
+            );
+            save(&good).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let path = record_path("sess-perms").unwrap();
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn concurrent_saves_do_not_clobber_temp_file() {
+        with_temp_home(|| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    std::thread::spawn(move || {
+                        for iter in 0..10u32 {
+                            let rec = WorkerRecord::new(
+                                "sess-concurrent".into(),
+                                (i * 100 + iter) + 10,
+                                PathBuf::from("/tmp/sock"),
+                                "agent".into(),
+                                "agent".into(),
+                                PathBuf::from("/repo"),
+                                None,
+                                vec![],
+                                vec![],
+                                None,
+                                None,
+                            );
+                            save(&rec).expect("concurrent save must not fail with ENOENT");
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let loaded = load("sess-concurrent").unwrap().unwrap();
+            assert_eq!(loaded.session_id, "sess-concurrent");
         });
     }
 }

@@ -126,8 +126,12 @@ impl TokenManager {
         self.state.read().await.lifetime.as_secs()
     }
 
+    pub async fn grace(&self) -> Duration {
+        self.state.read().await.grace
+    }
+
     /// Clear the previous token after the grace period has expired.
-    /// Used by the rotation task after the 5-minute grace window.
+    /// Used by the rotation task after the grace window.
     pub async fn clear_previous(&self) {
         let mut state = self.state.write().await;
         state.previous = None;
@@ -135,14 +139,22 @@ impl TokenManager {
     }
 
     /// Rotate: generate new token, move current to previous with grace period.
+    /// No-op when `current` is `None` (no-auth or passphrase-only mode) so
+    /// rotation can never silently enable token auth.
     pub async fn rotate(&self) {
-        let mut state = self.state.write().await;
-        let new_token = generate_token();
-        let grace = state.grace;
+        let (new_token, grace) = {
+            let mut state = self.state.write().await;
+            if state.current.is_none() {
+                return;
+            }
+            let new_token = generate_token();
+            let grace = state.grace;
 
-        state.previous = state.current.take();
-        state.current = Some(new_token.clone());
-        state.grace_expires = Some(tokio::time::Instant::now() + grace);
+            state.previous = state.current.take();
+            state.current = Some(new_token.clone());
+            state.grace_expires = Some(tokio::time::Instant::now() + grace);
+            (new_token, grace)
+        };
 
         // Persist to disk
         if let Ok(app_dir) = crate::session::get_app_dir() {
@@ -173,11 +185,7 @@ impl TokenManager {
 
                 // After grace period, clear previous
                 tokio::time::sleep(grace).await;
-                {
-                    let mut state = manager.state.write().await;
-                    state.previous = None;
-                    state.grace_expires = None;
-                }
+                manager.clear_previous().await;
             }
         });
     }
@@ -340,16 +348,15 @@ pub struct AppState {
     /// Never a tunnel name, hostname, or `.ts.net` URL, only the mode.
     pub serve_mode: &'static str,
     /// DNS-rebinding gate: accepted `Host` values, port-stripped,
-    /// ASCII-lowercased, IPv6 unbracketed. Resolved once at launch by
-    /// `resolve_access_policy` from the bind host, `--allowed-host`, and any
-    /// auto-injected tunnel host. `access_policy` rejects an unlisted `Host`
-    /// with 403, before auth. See #2735.
-    pub allowed_hosts: Vec<String>,
+    /// ASCII-lowercased, IPv6 unbracketed. Initialized at launch by
+    /// `resolve_access_policy` and extended dynamically if a Quick Cloudflare
+    /// tunnel restarts with a fresh `*.trycloudflare.com` hostname. See #2735.
+    pub allowed_hosts: std::sync::RwLock<Vec<String>>,
     /// DNS-rebinding gate: accepted `Origin` values (scheme + host [+ port],
     /// ASCII-lowercased). A request whose `Origin` is unlisted is rejected
     /// with 403; a request with no `Origin` (curl, native TUI, non-browser
     /// WS) is exempt. Resolved alongside `allowed_hosts`. See #2735.
-    pub allowed_origins: Vec<String>,
+    pub allowed_origins: std::sync::RwLock<Vec<String>>,
     /// Per-instance mutex guarding mutations that must not interleave
     /// (e.g. `ensure_session` decide-and-restart). Entries are created on
     /// first use and live for the lifetime of the process — there are only
@@ -600,21 +607,38 @@ impl AppState {
         Ok(files)
     }
 
-    /// Get or create the per-instance serialization mutex. The outer
-    /// `RwLock` is only held long enough to insert/lookup the `Arc<Mutex>`;
-    /// the caller awaits the inner mutex without holding the map lock.
+    /// Get or create the per-instance serialization mutex. Delegates to
+    /// `SessionService::instance_lock`, which shares the same lock map.
     pub async fn instance_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        {
-            let guard = self.instance_locks.read().await;
-            if let Some(lock) = guard.get(id) {
-                return lock.clone();
-            }
+        self.session_service.instance_lock(id).await
+    }
+
+    /// Add a newly-assigned tunnel URL's host and HTTPS origin to the
+    /// DNS-rebinding allowlist (used when a Quick Cloudflare tunnel restarts
+    /// with a new random `*.trycloudflare.com` subdomain).
+    pub(crate) fn allow_tunnel_url(&self, url: &str) {
+        let Some(host) = host_from_url(url) else {
+            return;
+        };
+        let nh = norm_host(&host);
+        if nh.is_empty() {
+            return;
         }
-        let mut guard = self.instance_locks.write().await;
-        guard
-            .entry(id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        let origin = format!("https://{}", bracket_if_ipv6(&nh));
+        {
+            let mut hosts = self
+                .allowed_hosts
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            push_unique(&mut hosts, nh);
+        }
+        {
+            let mut origins = self
+                .allowed_origins
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            push_origin(&mut origins, origin);
+        }
     }
 
     /// Get or create the per-idempotency-key serialization mutex. Same
@@ -1114,9 +1138,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             }
         }
 
-        // Start health monitor (uses CancellationToken internally)
-        handle.spawn_health_monitor();
-
+        // Health monitor is started below once `state` is constructed so a
+        // restarted Quick Tunnel can update `allowed_hosts`/`serve.url`.
         Some(handle)
     } else {
         // Local mode: print URLs and a crisp QR code for the best phone-reachable URL.
@@ -1254,8 +1277,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         behind_tunnel: remote || behind_proxy,
         auth_mode,
         serve_mode,
-        allowed_hosts,
-        allowed_origins,
+        allowed_hosts: std::sync::RwLock::new(allowed_hosts),
+        allowed_origins: std::sync::RwLock::new(allowed_origins),
         instance_locks,
         idempotency_locks,
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1545,19 +1568,53 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
     login_manager.spawn_cleanup_task(state.shutdown.clone());
 
-    if remote {
+    let current_tunnel_url: Arc<RwLock<Option<String>>> =
+        Arc::new(RwLock::new(tunnel_handle.as_ref().map(|h| h.url.clone())));
+    if let Some(ref handle) = tunnel_handle {
+        let mon_state = state.clone();
+        let mon_url = Arc::clone(&current_tunnel_url);
+        handle.spawn_health_monitor_with_callback(Some(Arc::new(move |new_url: String| {
+            mon_state.allow_tunnel_url(&new_url);
+            let mon_state = mon_state.clone();
+            let mon_url = Arc::clone(&mon_url);
+            tokio::spawn(async move {
+                *mon_url.write().await = Some(new_url.clone());
+                let token = mon_state.token_manager.current_token().await;
+                if let Ok(app_dir) = crate::session::get_app_dir() {
+                    let contents =
+                        remote_serve_url_contents(&new_url, local_port, token.as_deref());
+                    write_secret_file(&app_dir.join("serve.url"), &contents).await;
+                    let primary_url = match token {
+                        Some(ref t) => format!("{new_url}/?token={t}"),
+                        None => format!("{new_url}/"),
+                    };
+                    if let Err(e) = tunnel::write_qr_png(
+                        &app_dir.join(tunnel::SERVE_QR_PNG_FILENAME),
+                        &primary_url,
+                    )
+                    .await
+                    {
+                        tracing::debug!(
+                            target: "http.middleware",
+                            "Failed to refresh serve-qr.png after quick tunnel restart: {e}"
+                        );
+                    }
+                }
+            });
+        })));
+    }
+
+    if remote && auth_token.is_some() {
         // Inline the rotation loop here rather than calling
         // token_manager.spawn_rotation_task() so we can also invalidate
         // push subscriptions whose owner hash is no longer valid after
         // rotation. Behavior otherwise matches the original: wait one
-        // lifetime, rotate, wait 300s grace, clear previous.
+        // lifetime, rotate, wait configured grace, clear previous.
+        // Only spawn when token auth is active; `--remote --auth=passphrase`
+        // runs with `auth_token = None` and must never mint a random token.
         let rot_state = state.clone();
         let rot_shutdown = state.shutdown.clone();
-        // The tunnel URL is stable across the daemon's lifetime (Tailscale
-        // and named CF tunnels are stable; quick CF rotates only on
-        // restart, which is outside this task's scope). Capture once so
-        // the rotation task can rebuild `serve.url` with the new token.
-        let rot_base_url: Option<String> = tunnel_handle.as_ref().map(|h| h.url.clone());
+        let rot_base_url = Arc::clone(&current_tunnel_url);
         tokio::spawn(async move {
             loop {
                 let lifetime = rot_state.token_manager.lifetime_secs().await;
@@ -1576,9 +1633,10 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                 // Refresh `serve.url` so the TUI display and the QR-code
                 // URL stay in sync with the rotated token. Without this
                 // the TUI keeps showing `?token=<old>`, which is invalid
-                // 5 minutes after rotation (end of grace period).
+                // after the grace period.
+                let base_url_snapshot = rot_base_url.read().await.clone();
                 if let (Some(base_url), Some(token)) =
-                    (rot_base_url.as_ref(), post_rotate_current.as_ref())
+                    (base_url_snapshot.as_ref(), post_rotate_current.as_ref())
                 {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
                         let contents = remote_serve_url_contents(base_url, local_port, Some(token));
@@ -1629,8 +1687,9 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                 // After grace period, the previous token becomes invalid.
                 // Clear it AND drop any subscriptions that were bound
                 // only to the old hash (retain_owners with only the new).
+                let grace = rot_state.token_manager.grace().await;
                 tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
+                    _ = tokio::time::sleep(grace) => {}
                     _ = rot_shutdown.cancelled() => break,
                 }
                 // Clear previous token inside TokenManager. Reuse its
@@ -2101,9 +2160,15 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/acp/disable", post(api::acp_disable))
         .route(
             "/api/sessions/{id}/queue",
-            post(api::queue_enqueue)
-                .get(api::queue_list)
-                .delete(api::queue_clear),
+            // Queued prompts accept the same 20 MiB inline base64 attachments
+            // as `/acp/prompt`. Apply the 28 MiB cap on POST only so GET/DELETE
+            // retain the global 1 MiB body limit.
+            post(axum::handler::Handler::layer(
+                api::queue_enqueue,
+                axum::extract::DefaultBodyLimit::max(28 * 1024 * 1024),
+            ))
+            .get(api::queue_list)
+            .delete(api::queue_clear),
         )
         .route(
             "/api/sessions/{id}/queue/{promptId}",
@@ -2562,12 +2627,23 @@ async fn access_policy(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    match evaluate_access(
-        host_header.as_deref(),
-        origin_header.as_deref(),
-        &state.allowed_hosts,
-        &state.allowed_origins,
-    ) {
+    let decision = {
+        let allowed_hosts = state
+            .allowed_hosts
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let allowed_origins = state
+            .allowed_origins
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        evaluate_access(
+            host_header.as_deref(),
+            origin_header.as_deref(),
+            &allowed_hosts,
+            &allowed_origins,
+        )
+    };
+    match decision {
         AccessDecision::Allow => next.run(request).await,
         AccessDecision::DenyMissingHost => {
             tracing::debug!(target: "http.access", "rejected: missing Host header");
@@ -3109,13 +3185,27 @@ fn is_compressible_mime(mime: &str) -> bool {
 /// carries a `Content-Encoding` header. Streaming/unknown-length bodies and
 /// non-200 responses (including 101 WebSocket upgrades and 304 Not Modified)
 /// pass straight through untouched.
+fn gzip_compress_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 4 + 64),
+        flate2::Compression::fast(),
+    );
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < raw.len()).then_some(compressed)
+}
+
 async fn gzip_response(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::body::{Body, HttpBody};
     use axum::http::{header, HeaderValue, StatusCode};
-    use std::io::Write;
+
+    /// Bodies larger than 64 KiB are compressed on Tokio's blocking pool so
+    /// multi-megabyte diff/replay payloads never stall async worker threads.
+    const GZIP_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
     let want_gzip = accepts_gzip(request.headers());
     let response = next.run(request).await;
@@ -3147,24 +3237,25 @@ async fn gzip_response(
     let Ok(raw) = axum::body::to_bytes(body, GZIP_MAX_DYNAMIC_BYTES).await else {
         return axum::response::Response::from_parts(parts, Body::empty());
     };
-    let mut encoder = flate2::write::GzEncoder::new(
-        Vec::with_capacity(raw.len() / 4 + 64),
-        flate2::Compression::fast(),
-    );
-    if encoder.write_all(&raw).is_ok() {
-        if let Ok(compressed) = encoder.finish() {
-            if compressed.len() < raw.len() {
-                parts
-                    .headers
-                    .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-                parts.headers.remove(header::CONTENT_LENGTH);
-                if let Ok(len_val) = HeaderValue::from_str(&compressed.len().to_string()) {
-                    parts.headers.insert(header::CONTENT_LENGTH, len_val);
-                }
-                ensure_vary_accept_encoding(&mut parts.headers);
-                return axum::response::Response::from_parts(parts, Body::from(compressed));
-            }
+    let compressed = if raw.len() > GZIP_OFFLOAD_THRESHOLD {
+        let raw_for_task = raw.clone();
+        tokio::task::spawn_blocking(move || gzip_compress_bytes(&raw_for_task))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        gzip_compress_bytes(&raw)
+    };
+    if let Some(compressed) = compressed {
+        parts
+            .headers
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        parts.headers.remove(header::CONTENT_LENGTH);
+        if let Ok(len_val) = HeaderValue::from_str(&compressed.len().to_string()) {
+            parts.headers.insert(header::CONTENT_LENGTH, len_val);
         }
+        ensure_vary_accept_encoding(&mut parts.headers);
+        return axum::response::Response::from_parts(parts, Body::from(compressed));
     }
     ensure_vary_accept_encoding(&mut parts.headers);
     axum::response::Response::from_parts(parts, Body::from(raw))
@@ -3313,25 +3404,54 @@ pub fn discover_tagged_ips() -> Vec<(IpKind, std::net::Ipv4Addr)> {
     out
 }
 
-/// Write a file with owner-only permissions (0600) to protect secrets.
-#[cfg(unix)]
+/// Write a file atomically with owner-only permissions (0600) to protect secrets.
+/// Writes to a unique sibling temp file, enforces 0600 permissions before
+/// exposing the file, and renames over `path` so concurrent readers (e.g. TUI
+/// reading `serve.url` during rotation) never see an empty/partial file and
+/// pre-existing files with looser modes are tightened.
 async fn write_secret_file(path: &std::path::Path, contents: &str) {
-    use tokio::io::AsyncWriteExt;
-    let opts = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .await;
-    if let Ok(mut file) = opts {
-        let _ = file.write_all(contents.as_bytes()).await;
-    }
-}
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
-#[cfg(not(unix))]
-async fn write_secret_file(path: &std::path::Path, contents: &str) {
-    let _ = tokio::fs::write(path, contents).await;
+    let write_res: std::io::Result<()> = async {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .await?;
+            file.write_all(contents.as_bytes()).await?;
+            file.flush().await?;
+            tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).await?;
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::fs::write(&tmp_path, contents.as_bytes()).await?;
+        }
+        tokio::fs::rename(&tmp_path, path).await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        tracing::warn!(
+            target: "auth.token",
+            path = %path.display(),
+            error = %e,
+            "failed to write secret file"
+        );
+    }
 }
 
 /// Generate a cryptographically random 64-character hex token (256 bits of entropy).
@@ -3441,7 +3561,7 @@ fn load_all_instances(file_watch: &Arc<FileWatchService>) -> anyhow::Result<Vec<
 /// `status_poll_loop` reloads from disk. Adding a new `#[serde(skip)]`
 /// field on `Instance` requires extending this function or the field is
 /// silently wiped on every poll tick.
-fn merge_runtime_fields(prior: Instance, mut fresh: Instance) -> Instance {
+fn merge_runtime_fields(prior: &Instance, mut fresh: Instance) -> Instance {
     fresh.last_error_check = prior.last_error_check;
     fresh.last_start_time = prior.last_start_time;
     // Only preserve `last_error` while the session is still in Error. A healthy
@@ -3450,10 +3570,10 @@ fn merge_runtime_fields(prior: Instance, mut fresh: Instance) -> Instance {
     // session every poll tick when a healthy transition happened through a path that
     // did not explicitly null `last_error` in-memory (issue #1271).
     if fresh.status == Status::Error {
-        fresh.last_error = prior.last_error;
+        fresh.last_error = prior.last_error.clone();
     }
-    fresh.session_id_poller = prior.session_id_poller;
-    fresh.retroactive_capture_excludes = prior.retroactive_capture_excludes;
+    fresh.session_id_poller = prior.session_id_poller.clone();
+    fresh.retroactive_capture_excludes = prior.retroactive_capture_excludes.clone();
     fresh
 }
 
@@ -3754,7 +3874,7 @@ pub(crate) async fn reload_state_instances_from_disk(
 
     let mut merged: Vec<Instance> = Vec::with_capacity(fresh.len());
     for mut row in fresh {
-        if let Some(prior) = prior_by_id.get(&row.id).cloned() {
+        if let Some(prior) = prior_by_id.get(&row.id) {
             let prior_status = prior.status;
             let prior_last_accessed = prior.last_accessed_at;
             let prior_idle_entered = prior.idle_entered_at;
@@ -4953,9 +5073,22 @@ async fn status_poll_loop(state: Arc<AppState>) {
             _ = interval.tick() => {}
         }
 
-        let prev: std::collections::HashMap<String, crate::session::Status> = {
+        // Snapshot the prior tick's live status, Unknown-escalation tracking
+        // fields (#2865), and idle-hook reconciliations in a single read-lock
+        // pass over `state.instances`.
+        let (prev, prev_unknown_tracking, prev_idle_hook_reconciliations) = {
             let instances = state.instances.read().await;
-            instances.iter().map(|i| (i.id.clone(), i.status)).collect()
+            let mut prev = std::collections::HashMap::with_capacity(instances.len());
+            let mut unknown = std::collections::HashMap::with_capacity(instances.len());
+            let mut idle_hooks = std::collections::HashMap::new();
+            for i in instances.iter() {
+                prev.insert(i.id.clone(), i.status);
+                unknown.insert(i.id.clone(), (i.ever_confirmed_present, i.unknown_since));
+                if let Some(cached) = i.idle_hook_reconciliation {
+                    idle_hooks.insert(i.id.clone(), cached);
+                }
+            }
+            (prev, unknown, idle_hooks)
         };
 
         // GC the reconciler's persistent per-session maps against the live
@@ -4975,29 +5108,6 @@ async fn status_poll_loop(state: Arc<AppState>) {
                 &mut acp_capacity_deferred,
             );
         }
-        // Snapshot of the prior tick's Unknown-escalation tracking fields,
-        // taken from the same in-memory `state.instances` this tick's
-        // `load_all_instances()` call is about to reset to defaults. Fed to
-        // `seed_unknown_tracking` below, before `update_status_with_metadata`
-        // runs, so the escalation window in
-        // `update_status_with_metadata_inner` can actually accumulate
-        // elapsed time across ticks instead of restarting at zero every
-        // 2s (#2865).
-        let (prev_unknown_tracking, prev_idle_hook_reconciliations) = {
-            let instances = state.instances.read().await;
-            let unknown = instances
-                .iter()
-                .map(|i| (i.id.clone(), (i.ever_confirmed_present, i.unknown_since)))
-                .collect();
-            let idle_hooks = instances
-                .iter()
-                .filter_map(|i| {
-                    i.idle_hook_reconciliation
-                        .map(|cached| (i.id.clone(), cached))
-                })
-                .collect();
-            (unknown, idle_hooks)
-        };
 
         // Snapshot suppression BEFORE `batch_pane_metadata()` so a worker
         // that unmarks between the scrape and the per-instance decision
@@ -5007,15 +5117,6 @@ async fn status_poll_loop(state: Arc<AppState>) {
         let suppressed_ids =
             crate::session::recovery::snapshot_recently_restarted(&state.recently_restarted);
         let file_watch_for_poll = state.file_watch.clone();
-        // Seed each freshly-disk-loaded instance's live status baseline from
-        // `prev` (the true previous-tick live status) rather than letting
-        // `update_status_with_metadata` fall back to comparing against its
-        // own possibly-stale disk-loaded `status`. Without this, every tick
-        // that finds disk out of sync with live reality (the common case,
-        // since nothing persists a passive transition until the patch below
-        // lands) misreads that mismatch as a brand new transition and
-        // restamps idle_entered_at/last_accessed_at. See #2690.
-        let prev_for_poll = prev.clone();
         // Invariant 8: read before `load_all_instances()` below. The tmux
         // scrape that follows it can block for seconds when the tmux server is
         // unreachable, which is exactly when a concurrent delete has time to
@@ -5037,20 +5138,23 @@ async fn status_poll_loop(state: Arc<AppState>) {
                     "holding tmux-backed statuses because pane metadata is unavailable",
                 );
             }
+            // Seed each freshly-disk-loaded instance's live status baseline
+            // from `prev` (the true previous-tick live status, #2690) and
+            // return `prev` alongside the results to avoid cloning the map.
             apply_tick_status_decisions(
                 &mut instances,
-                &prev_for_poll,
+                &prev,
                 &suppressed_ids,
                 pane_metadata.as_ref().ok(),
                 approval_autopilot,
             );
             let registry_snapshot = acp_reconciler::capture_worker_registry_snapshot();
             let live_worker_records = live_structured_worker_records_from(&registry_snapshot);
-            (instances, live_worker_records, registry_snapshot)
+            (instances, live_worker_records, registry_snapshot, prev)
         })
         .await;
 
-        if let Ok((mut instances, live_worker_records, registry_snapshot)) = updated {
+        if let Ok((mut instances, live_worker_records, registry_snapshot, prev)) = updated {
             // Diff BEFORE `reload_state_instances_from_disk`: for a tmux-backed
             // row, status_tx must observe the raw post-suppression,
             // post-tmux-scrape value, never the acp overlay that helper
@@ -5586,23 +5690,38 @@ async fn daemon_startup_recovery_cascade(
             // tmux probe failure does NOT collapse to "pane dead" and
             // wrongly proceed with the cascade: skip + unmark instead.
             // Mirrors Phase A's pattern at the mark site.
-            let pane_meta = match crate::tmux::batch_pane_metadata() {
-                Ok(map) => map,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "session.startup_recovery",
-                        instance_id = %id,
-                        error = %e,
-                        "tmux probe failed during recovery re-check; skipping cascade",
-                    );
-                    crate::session::recovery::drain_recovery_pending(
-                        &inst_state.recovery_pending,
-                        &inst_state.recently_restarted,
-                        &id,
-                    );
-                    return;
-                }
-            };
+            let pane_meta =
+                match tokio::task::spawn_blocking(crate::tmux::batch_pane_metadata).await {
+                    Ok(Ok(map)) => map,
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            target: "session.startup_recovery",
+                            instance_id = %id,
+                            error = %e,
+                            "tmux probe failed during recovery re-check; skipping cascade",
+                        );
+                        crate::session::recovery::drain_recovery_pending(
+                            &inst_state.recovery_pending,
+                            &inst_state.recently_restarted,
+                            &id,
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "session.startup_recovery",
+                            instance_id = %id,
+                            error = %e,
+                            "tmux probe task panicked during recovery re-check; skipping cascade",
+                        );
+                        crate::session::recovery::drain_recovery_pending(
+                            &inst_state.recovery_pending,
+                            &inst_state.recently_restarted,
+                            &id,
+                        );
+                        return;
+                    }
+                };
             let recheck_inst: Option<crate::session::Instance> = {
                 let instances = inst_state.instances.read().await;
                 instances
@@ -5836,28 +5955,37 @@ async fn acp_event_listener(state: Arc<AppState>) {
     });
 
     loop {
-        let frame = match rx.recv().await {
-            Ok(f) => f,
-            // Lagged: a missed event can desync the sidebar dot or
-            // skip persisting an `AcpSessionAssigned`. Status will
-            // reconcile on the next event; a missed acp_session_id
-            // means at most one restart loses context. Far better to
-            // continue than to exit the listener entirely.
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(
-                    target: "acp.event_listener",
-                    skipped,
-                    "broadcast lagged; status and acp_session_id may briefly desync"
-                );
-                continue;
-            }
-            // Closed: AppState dropped (shutdown). Exit cleanly.
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+        let frame = tokio::select! {
+            _ = state.shutdown.cancelled() => {
                 tracing::debug!(
                     target: "acp.event_listener",
-                    "broadcast channel closed; listener exiting"
+                    "shutdown cancelled; listener exiting"
                 );
                 return;
+            }
+            res = rx.recv() => match res {
+                Ok(f) => f,
+                // Lagged: a missed event can desync the sidebar dot or
+                // skip persisting an `AcpSessionAssigned`. Status will
+                // reconcile on the next event; a missed acp_session_id
+                // means at most one restart loses context. Far better to
+                // continue than to exit the listener entirely.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        target: "acp.event_listener",
+                        skipped,
+                        "broadcast lagged; status and acp_session_id may briefly desync"
+                    );
+                    continue;
+                }
+                // Closed: AppState dropped (shutdown). Exit cleanly.
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    tracing::debug!(
+                        target: "acp.event_listener",
+                        "broadcast channel closed; listener exiting"
+                    );
+                    return;
+                }
             }
         };
 
@@ -6632,7 +6760,7 @@ pub mod test_support {
     /// Like [`build_test_app_state`] but with CityHall client mode on, so route
     /// tests can assert the mode's 403/400 guards fire (#7).
     pub fn build_test_app_state_cityhall(prior: Vec<Instance>) -> Arc<AppState> {
-        build_test_app_state_impl(prior, Vec::new(), Vec::new(), None, true)
+        build_test_app_state_impl(prior, Vec::new(), Vec::new(), None, None, true)
     }
 
     /// Like [`build_test_app_state`] but seeds the DNS-rebinding allowlist and,
@@ -6644,7 +6772,27 @@ pub mod test_support {
         allowed_origins: Vec<String>,
         token: Option<String>,
     ) -> Arc<AppState> {
-        build_test_app_state_impl(prior, allowed_hosts, allowed_origins, token, false)
+        build_test_app_state_impl(prior, allowed_hosts, allowed_origins, token, None, false)
+    }
+
+    /// Like [`build_test_app_state_with_policy`] but also configures an
+    /// optional passphrase `LoginManager` for exercising token-only,
+    /// token+passphrase, and passphrase-only auth modes through the full router.
+    pub fn build_test_app_state_with_auth(
+        prior: Vec<Instance>,
+        allowed_hosts: Vec<String>,
+        allowed_origins: Vec<String>,
+        token: Option<String>,
+        passphrase: Option<&str>,
+    ) -> Arc<AppState> {
+        build_test_app_state_impl(
+            prior,
+            allowed_hosts,
+            allowed_origins,
+            token,
+            passphrase,
+            false,
+        )
     }
 
     fn build_test_app_state_impl(
@@ -6652,6 +6800,7 @@ pub mod test_support {
         allowed_hosts: Vec<String>,
         allowed_origins: Vec<String>,
         token: Option<String>,
+        passphrase: Option<&str>,
         cityhall_mode: bool,
     ) -> Arc<AppState> {
         let app_dir = tempfile::tempdir().expect("tempdir");
@@ -6688,13 +6837,13 @@ pub mod test_support {
             instances,
             session_service,
             token_manager: Arc::new(TokenManager::new(token, Duration::from_secs(3600))),
-            login_manager: Arc::new(login::LoginManager::new(None)),
+            login_manager: Arc::new(login::LoginManager::new(passphrase)),
             rate_limiter: Arc::new(RateLimiter::new()),
             behind_tunnel: false,
             auth_mode: "none",
             serve_mode: "local",
-            allowed_hosts,
-            allowed_origins,
+            allowed_hosts: std::sync::RwLock::new(allowed_hosts),
+            allowed_origins: std::sync::RwLock::new(allowed_origins),
             instance_locks,
             idempotency_locks,
             smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -8898,7 +9047,7 @@ mod tests {
         fresh.status = Status::Error;
         fresh.last_error = None;
 
-        let merged = merge_runtime_fields(prior, fresh);
+        let merged = merge_runtime_fields(&prior, fresh);
         assert_eq!(merged.last_error.as_deref(), Some("recovery cascade: foo"));
     }
 
@@ -9150,7 +9299,7 @@ mod tests {
         fresh.status = Status::Idle;
         fresh.last_error = None;
 
-        let merged = merge_runtime_fields(prior, fresh);
+        let merged = merge_runtime_fields(&prior, fresh);
         assert_eq!(merged.last_error, None);
     }
 
@@ -9165,7 +9314,7 @@ mod tests {
         fresh.status = Status::Idle;
         fresh.last_error = None;
 
-        let merged = merge_runtime_fields(prior, fresh);
+        let merged = merge_runtime_fields(&prior, fresh);
         assert_eq!(merged.last_error, None);
     }
 
@@ -10434,6 +10583,307 @@ mod tests {
     async fn token_manager_no_auth_mode() {
         let mgr = TokenManager::new(None, Duration::from_secs(3600));
         assert!(mgr.is_no_auth().await);
+    }
+
+    #[tokio::test]
+    async fn token_manager_no_auth_rotate_is_noop_and_grace_is_preserved() {
+        let no_auth =
+            TokenManager::with_grace(None, Duration::from_secs(3600), Duration::from_secs(42));
+        assert!(no_auth.is_no_auth().await);
+        assert_eq!(no_auth.grace().await, Duration::from_secs(42));
+        no_auth.rotate().await;
+        assert!(
+            no_auth.is_no_auth().await,
+            "rotating a None token manager must not silently enable token auth"
+        );
+        assert_eq!(no_auth.current_token().await, None);
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn live_ws_routes_require_auth_across_all_auth_modes() {
+        use tower::ServiceExt;
+
+        let live_ws_paths = [
+            "/sessions/s1/live-ws",
+            "/sessions/s1/terminal/live-ws",
+            "/sessions/s1/container-terminal/live-ws",
+        ];
+        // Non-loopback peer so the loopback bypass does not exempt passphrase checks.
+        let remote_peer: std::net::SocketAddr = "203.0.113.10:4444".parse().unwrap();
+
+        // 1. Token-only mode: unauthenticated -> 401
+        let state_token = test_support::build_test_app_state_with_auth(
+            Vec::new(),
+            vec!["localhost".to_string()],
+            vec!["http://localhost:8080".to_string()],
+            Some("secret-token".to_string()),
+            None,
+        );
+        let app_token = test_support::build_router_for_test(state_token);
+        for path in live_ws_paths {
+            let mut req = axum::http::Request::builder()
+                .uri(path)
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote_peer));
+            let resp = app_token.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "token-only mode must reject unauthenticated {path} with 401"
+            );
+        }
+
+        // 2. Token + passphrase mode: unauthenticated -> 401, and token-without-session -> 401
+        let state_both = test_support::build_test_app_state_with_auth(
+            Vec::new(),
+            vec!["localhost".to_string()],
+            vec!["http://localhost:8080".to_string()],
+            Some("secret-token".to_string()),
+            Some("correct-horse-battery-staple"),
+        );
+        let app_both = test_support::build_router_for_test(state_both);
+        for path in live_ws_paths {
+            let mut req = axum::http::Request::builder()
+                .uri(path)
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote_peer));
+            let resp = app_both.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "token+passphrase mode must reject unauthenticated {path} with 401"
+            );
+
+            let mut tok_req = axum::http::Request::builder()
+                .uri(path)
+                .header("host", "localhost")
+                .header("authorization", "Bearer secret-token")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tok_req
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote_peer));
+            let tok_resp = app_both.clone().oneshot(tok_req).await.unwrap();
+            assert_eq!(
+                tok_resp.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "token+passphrase mode must reject token-only {path} with 401 JSON (not 307)"
+            );
+        }
+
+        // 3. Passphrase-only mode: unauthenticated -> 401 JSON (not 307)
+        let state_pass = test_support::build_test_app_state_with_auth(
+            Vec::new(),
+            vec!["localhost".to_string()],
+            vec!["http://localhost:8080".to_string()],
+            None,
+            Some("correct-horse-battery-staple"),
+        );
+        let app_pass = test_support::build_router_for_test(state_pass);
+        for path in live_ws_paths {
+            let mut req = axum::http::Request::builder()
+                .uri(path)
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote_peer));
+            let resp = app_pass.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "passphrase-only mode must reject unauthenticated {path} with 401 JSON (not 307)"
+            );
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn logout_all_and_self_revoke_do_not_reappend_refresh_cookie() {
+        use base64::Engine;
+        use tower::ServiceExt;
+
+        let remote_peer: std::net::SocketAddr = "203.0.113.11:4444".parse().unwrap();
+        let binding_bytes = [0x5Au8; 32];
+        let binding_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(binding_bytes);
+
+        for (label, token) in [
+            ("passphrase-only", None),
+            ("token+passphrase", Some("secret-token".to_string())),
+        ] {
+            let state = test_support::build_test_app_state_with_auth(
+                Vec::new(),
+                vec!["localhost".to_string()],
+                vec!["http://localhost:8080".to_string()],
+                token,
+                Some("correct-horse-battery-staple"),
+            );
+            let app = test_support::build_router_for_test(state.clone());
+
+            // 1. Self-revoke DELETE /api/login/sessions/{self_id}
+            let sid1 = state
+                .login_manager
+                .create_session(&binding_bytes, "203.0.113.11", "test-ua")
+                .await;
+            assert!(state.login_manager.elevate_session(&sid1).await);
+            let mut req = axum::http::Request::builder()
+                .method(axum::http::Method::DELETE)
+                .uri(format!("/api/login/sessions/{sid1}"))
+                .header("host", "localhost")
+                .header("cookie", format!("aoe_session={sid1}"))
+                .header("x-aoe-device-binding", &binding_b64)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote_peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::OK,
+                "{label} self-revoke"
+            );
+            let session_cookies: Vec<&str> = resp
+                .headers()
+                .get_all(axum::http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter(|s| s.trim_start().starts_with("aoe_session="))
+                .collect();
+            assert_eq!(
+                session_cookies.len(),
+                1,
+                "{label} self-revoke must emit exactly one aoe_session Set-Cookie, got {session_cookies:?}"
+            );
+            assert!(
+                session_cookies[0].contains("Max-Age=0"),
+                "{label} self-revoke cookie must clear session: {}",
+                session_cookies[0]
+            );
+
+            // 2. POST /api/login/logout-all
+            let sid2 = state
+                .login_manager
+                .create_session(&binding_bytes, "203.0.113.11", "test-ua")
+                .await;
+            assert!(state.login_manager.elevate_session(&sid2).await);
+            let mut req = axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/login/logout-all")
+                .header("host", "localhost")
+                .header("cookie", format!("aoe_session={sid2}"))
+                .header("x-aoe-device-binding", &binding_b64)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote_peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::OK,
+                "{label} logout-all"
+            );
+            let session_cookies: Vec<&str> = resp
+                .headers()
+                .get_all(axum::http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter(|s| s.trim_start().starts_with("aoe_session="))
+                .collect();
+            assert_eq!(
+                session_cookies.len(),
+                1,
+                "{label} logout-all must emit exactly one aoe_session Set-Cookie, got {session_cookies:?}"
+            );
+            assert!(
+                session_cookies[0].contains("Max-Age=0"),
+                "{label} logout-all cookie must clear session: {}",
+                session_cookies[0]
+            );
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn queue_enqueue_accepts_body_over_1_mib() {
+        use tower::ServiceExt;
+
+        let state = test_support::build_test_app_state(Vec::new());
+        let app = test_support::build_router_for_test(state);
+        let peer: std::net::SocketAddr = "127.0.0.1:4444".parse().unwrap();
+
+        // >1.5 MiB JSON payload simulating an inline base64 screenshot attachment.
+        let large_b64 = "A".repeat(1_600_000);
+        let payload = serde_json::json!({
+            "text": "check this screenshot",
+            "attachments": [{
+                "kind": "image",
+                "mime_type": "image/png",
+                "data_base64": large_b64
+            }]
+        })
+        .to_string();
+        assert!(payload.len() > 1024 * 1024);
+
+        let mut req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/sessions/nonexistent-id/queue")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        let resp = app.oneshot(req).await.unwrap();
+        // Reaching the handler (404 for nonexistent session or 400 for bad PNG)
+        // proves the global 1 MiB body cap did not reject it with 413.
+        assert_ne!(
+            resp.status(),
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "POST /api/sessions/{{id}}/queue must accept >1 MiB attachment payloads"
+        );
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn acp_event_listener_exits_cleanly_on_shutdown() {
+        let state = test_support::build_test_app_state(Vec::new());
+        let handle = tokio::spawn(acp_event_listener(state.clone()));
+        state.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("acp_event_listener must exit on shutdown.cancel()")
+            .expect("acp_event_listener task must not panic");
+    }
+
+    #[tokio::test]
+    async fn write_secret_file_is_atomic_and_tightens_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.token");
+
+        // Pre-create with overly permissive mode on unix to confirm atomic
+        // replacement tightens the inode permissions to 0600.
+        std::fs::write(&path, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        write_secret_file(&path, "new-secret-value").await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new-secret-value");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret file must be rewritten with mode 0600");
+        }
     }
 
     // Pins the `MissedTickBehavior::Delay` contract on `tokio::time::interval`;

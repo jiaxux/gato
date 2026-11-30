@@ -634,12 +634,13 @@ fn remove_aoe_entries(matchers: &mut Vec<Value>) {
         let Some(hooks_arr) = matcher.get("hooks").and_then(|h| h.as_array()) else {
             return true;
         };
-        // Keep the matcher group only if it has at least one non-AoE hook
-        !hooks_arr.iter().all(|hook| {
-            hook.get("command")
-                .and_then(|c| c.as_str())
-                .is_some_and(is_aoe_hook_command)
-        })
+        // Keep empty user matcher groups and any group with at least one non-AoE hook.
+        hooks_arr.is_empty()
+            || !hooks_arr.iter().all(|hook| {
+                hook.get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(is_aoe_hook_command)
+            })
     });
 }
 
@@ -741,23 +742,6 @@ pub(super) const CODEX_HOOK_EVENT_NAMES: &[&str] = &[
     "PostCompact",
 ];
 
-/// Install AoE status hooks into Codex's `config.toml`.
-///
-/// Codex also stores hook trust state in this file. Keep every AoE mutation
-/// behind the lock and atomic replace below so repeated launches cannot leave
-/// duplicated hook blocks or torn TOML.
-///
-/// Idempotent on disk: when the on-disk file already encodes the same
-/// AoE-managed hook subtree, it is not rewritten (same inode, same bytes).
-#[cfg(test)]
-pub(crate) fn install_codex_hooks(
-    config_path: &Path,
-    events: impl AsRef<[crate::agents::ResolvedHookEvent]>,
-    target: HookInstallTarget,
-) -> Result<()> {
-    install_codex_hooks_with_preserved_state(config_path, events, None, target)
-}
-
 /// Read `[hooks.state]` from `config_path` under the codex config lock and
 /// return it for later restoration. Inverse of [`restore_codex_hooks_state`];
 /// returns `Ok(None)` when the file is absent so callers can no-op the
@@ -767,7 +751,7 @@ pub(crate) fn snapshot_codex_hooks_state(config_path: &Path) -> Result<Option<to
         return Ok(None);
     }
 
-    with_codex_config_lock(config_path, || {
+    with_config_lock(config_path, "toml.lock", || {
         let config = read_codex_config(config_path)?;
         Ok(config
             .get("hooks")
@@ -785,7 +769,7 @@ pub(crate) fn snapshot_codex_hooks_state(config_path: &Path) -> Result<Option<to
 /// `state` already present at `config_path`; pair only with a fresh
 /// snapshot from the authoritative source.
 pub(crate) fn restore_codex_hooks_state(config_path: &Path, state: toml_edit::Item) -> Result<()> {
-    with_codex_config_lock(config_path, || {
+    with_config_lock(config_path, "toml.lock", || {
         let mut config = read_codex_config(config_path)?;
         let hooks = ensure_codex_hooks_table(&mut config)?;
         hooks.insert("state", state);
@@ -794,63 +778,21 @@ pub(crate) fn restore_codex_hooks_state(config_path: &Path, state: toml_edit::It
     })
 }
 
-pub(crate) fn install_codex_hooks_with_preserved_state(
-    config_path: &Path,
-    events: impl AsRef<[crate::agents::ResolvedHookEvent]>,
-    preserved_state: Option<toml_edit::Item>,
-    target: HookInstallTarget,
-) -> Result<()> {
-    with_codex_config_lock(config_path, || {
-        let mut config = read_codex_config(config_path)?;
-        if codex_hooks_feature_is_disabled(&config, config_path) {
-            return Ok(());
-        }
-
-        let before = config.to_string();
-
-        if let Some(state) = preserved_state {
-            let hooks = ensure_codex_hooks_table(&mut config)?;
-            if !hooks.contains_key("state") {
-                hooks.insert("state", state);
-            }
-        }
-        remove_codex_aoe_hooks(&mut config)?;
-        merge_codex_hooks(&mut config, events.as_ref(), target)?;
-
-        if config.to_string() == before {
-            tracing::debug!(target: "hooks.install",
-                "AoE hooks in {} already up to date; skipping write",
-                config_path.display());
-            return Ok(());
-        }
-
-        write_codex_config(config_path, &config)?;
-        tracing::info!(target: "hooks.install",
-            "Installed AoE hooks in {}", config_path.display());
-        Ok(())
-    })
-}
-
-fn with_codex_config_lock<T>(config_path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let lock_base_path = crate::session::resolve_symlink_chain(config_path)?;
-    with_config_lock(&lock_base_path, "toml.lock", f)
-}
-
-/// Generic advisory-lock helper for hook settings files. Holds an exclusive
-/// `flock` on `<path>.<lock_extension>` while `f` runs, so concurrent
-/// installers (typical pattern: two `aoe` instances booting at the same
-/// time) cannot interleave a stale read with a fresh write on the same
-/// settings file. Lock-on-error releases via the match arm below.
+/// Generic advisory-lock helper for hook settings files. Resolves symlink
+/// chains first so two callers pointing at the same target file (one via
+/// symlink, one directly) contend on the same `<target>.<lock_extension>`
+/// lock file, and holds an exclusive `flock` while `f` runs.
 fn with_config_lock<T>(
     path: &Path,
     lock_extension: &str,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     use std::os::unix::fs::OpenOptionsExt;
-    if let Some(parent) = path.parent() {
+    let lock_base_path = crate::session::resolve_symlink_chain(path)?;
+    if let Some(parent) = lock_base_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let lock_path = path.with_extension(lock_extension);
+    let lock_path = lock_base_path.with_extension(lock_extension);
     let lock_file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -915,86 +857,6 @@ fn ensure_codex_hooks_table(config: &mut toml_edit::DocumentMut) -> Result<&mut 
     hooks_item
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("Codex hooks key is not a TOML table"))
-}
-
-fn ensure_codex_event_array<'a>(
-    hooks: &'a mut toml_edit::Table,
-    event_name: &str,
-) -> Result<&'a mut toml_edit::ArrayOfTables> {
-    if !hooks.contains_key(event_name) {
-        hooks.insert(
-            event_name,
-            toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
-        );
-    }
-
-    let event_item = hooks
-        .get_mut(event_name)
-        .ok_or_else(|| anyhow::anyhow!("hooks.{event_name} was not created"))?;
-    if !event_item.is_array_of_tables() {
-        if event_item.as_array().is_some_and(|arr| arr.is_empty()) {
-            *event_item = toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
-        } else {
-            let old_item = std::mem::take(event_item);
-            match old_item.into_array_of_tables() {
-                Ok(array) => {
-                    *event_item = toml_edit::Item::ArrayOfTables(array);
-                }
-                Err(old_item) => {
-                    *event_item = old_item;
-                    return Err(anyhow::anyhow!(
-                        "Codex hooks.{event_name} is not an array of matcher groups"
-                    ));
-                }
-            }
-        }
-    }
-
-    event_item.as_array_of_tables_mut().ok_or_else(|| {
-        anyhow::anyhow!("Codex hooks.{event_name} is not an array of matcher groups")
-    })
-}
-
-fn merge_codex_hooks(
-    config: &mut toml_edit::DocumentMut,
-    events: &[crate::agents::ResolvedHookEvent],
-    target: HookInstallTarget,
-) -> Result<()> {
-    let hooks = ensure_codex_hooks_table(config)?;
-
-    for event in events {
-        let Some(status) = event.status else {
-            continue;
-        };
-
-        let event_array = ensure_codex_event_array(hooks, &event.name)?;
-        event_array.push(codex_matcher_group(event, status, target));
-    }
-
-    Ok(())
-}
-
-fn codex_matcher_group(
-    event: &crate::agents::ResolvedHookEvent,
-    status: crate::agents::HookStatus,
-    target: HookInstallTarget,
-) -> toml_edit::Table {
-    let mut group = toml_edit::Table::new();
-    if let Some(matcher) = &event.matcher {
-        group.insert("matcher", toml_edit::value(matcher.as_str()));
-    }
-
-    let mut handler = toml_edit::Table::new();
-    handler.insert("type", toml_edit::value("command"));
-    handler.insert(
-        "command",
-        toml_edit::value(hook_command(status.as_str(), target)),
-    );
-
-    let mut handlers = toml_edit::ArrayOfTables::new();
-    handlers.push(handler);
-    group.insert("hooks", toml_edit::Item::ArrayOfTables(handlers));
-    group
 }
 
 fn remove_codex_aoe_hooks(config: &mut toml_edit::DocumentMut) -> Result<bool> {
@@ -1089,35 +951,13 @@ pub(super) fn codex_toml_table_command(table: &dyn toml_edit::TableLike) -> Opti
     table.get("command").and_then(toml_edit::Item::as_str)
 }
 
-fn codex_hooks_feature_is_disabled(config: &toml_edit::DocumentMut, config_path: &Path) -> bool {
-    let disabled = config
-        .get("features")
-        .and_then(|features| {
-            let features = features.as_table_like()?;
-            features
-                .get("hooks")
-                .or_else(|| features.get("codex_hooks"))
-        })
-        .and_then(toml_edit::Item::as_bool)
-        .is_some_and(|enabled| !enabled);
-
-    if disabled {
-        tracing::warn!(target: "hooks.install",
-            "Codex hooks are explicitly disabled in {}; skipping AoE status hooks",
-            config_path.display()
-        );
-    }
-
-    disabled
-}
-
 /// Remove AoE status hooks from Codex's `config.toml`.
 pub fn uninstall_codex_hooks(config_path: &Path) -> Result<bool> {
     if !config_path.exists() {
         return Ok(false);
     }
 
-    let modified = with_codex_config_lock(config_path, || {
+    let modified = with_config_lock(config_path, "toml.lock", || {
         let mut config = read_codex_config(config_path)?;
         if !remove_codex_aoe_hooks(&mut config)? {
             return Ok(false);
@@ -1205,7 +1045,7 @@ pub fn disable_gemini_folder_trust(settings_path: &Path) -> Result<()> {
 /// preserves every other key in the file, including an existing `[projects.*]`
 /// block.
 pub fn trust_codex_project(config_path: &Path, project_path: &str) -> Result<()> {
-    with_codex_config_lock(config_path, || {
+    with_config_lock(config_path, "toml.lock", || {
         let mut config = read_codex_config(config_path)?;
         let before = config.to_string();
 
@@ -1708,28 +1548,39 @@ pub fn uninstall_kimi_hooks(config_path: &Path) -> Result<bool> {
             toml_edit::DocumentMut::new()
         });
 
-        let Some(hooks) = config
-            .as_table_mut()
-            .get_mut("hooks")
-            .and_then(|item| item.as_array_of_tables_mut())
-        else {
+        let Some(hooks_item) = config.as_table_mut().get_mut("hooks") else {
             return Ok(false);
         };
 
-        let before = hooks.len();
-        hooks.retain(|entry| {
-            !entry
-                .get("command")
-                .and_then(|c| c.as_str())
-                .is_some_and(is_aoe_hook_command)
-        });
+        let (modified, is_empty) = if let Some(hooks) = hooks_item.as_array_of_tables_mut() {
+            let before = hooks.len();
+            hooks.retain(|entry| {
+                !entry
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(is_aoe_hook_command)
+            });
+            (hooks.len() != before, hooks.is_empty())
+        } else if let Some(hooks) = hooks_item.as_array_mut() {
+            let before = hooks.len();
+            hooks.retain(|entry| {
+                !entry
+                    .as_inline_table()
+                    .and_then(|t| t.get("command"))
+                    .and_then(|c| c.as_str())
+                    .is_some_and(is_aoe_hook_command)
+            });
+            (hooks.len() != before, hooks.is_empty())
+        } else {
+            return Ok(false);
+        };
 
-        if hooks.len() == before {
+        if !modified {
             return Ok(false);
         }
 
         // Drop an emptied `hooks` array so uninstall leaves no residue.
-        if hooks.is_empty() {
+        if is_empty {
             config.as_table_mut().remove("hooks");
         }
 
@@ -1907,7 +1758,7 @@ pub fn install_antigravity_hooks_with_events(
             if event.name == "PreToolUse" {
                 continue;
             }
-            let cmd = if event.name == "PreInvocation" {
+            let cmd = if event.name == "PreInvocation" || event.name == "SessionStart" {
                 antigravity_status_and_session_id_hook_command(status.as_str(), target)
             } else {
                 antigravity_status_hook_command(status.as_str(), target)
@@ -2116,6 +1967,27 @@ pub fn install_hermes_hooks_with_events(
         }
         let hooks_map = hooks_value.as_mapping_mut().expect("ensured mapping above");
 
+        // Prune existing AoE hooks across ALL events first so disabled events
+        // do not leave orphaned AoE hooks behind.
+        let existing_keys: Vec<serde_yaml::Value> = hooks_map.keys().cloned().collect();
+        for event_key in existing_keys {
+            if let Some(arr) = hooks_map
+                .get_mut(&event_key)
+                .and_then(|v| v.as_sequence_mut())
+            {
+                arr.retain(|hook| {
+                    !hook
+                        .as_mapping()
+                        .and_then(|m| m.get(serde_yaml::Value::String("command".into())))
+                        .and_then(|c| c.as_str())
+                        .is_some_and(is_aoe_hook_command)
+                });
+                if arr.is_empty() {
+                    hooks_map.remove(&event_key);
+                }
+            }
+        }
+
         for event in events {
             let Some(status) = event.status else {
                 continue;
@@ -2129,20 +2001,16 @@ pub fn install_hermes_hooks_with_events(
             }
             let arr = entries.as_sequence_mut().expect("ensured sequence above");
 
-            arr.retain(|hook| {
-                !hook
-                    .as_mapping()
-                    .and_then(|m| m.get(serde_yaml::Value::String("command".into())))
-                    .and_then(|c| c.as_str())
-                    .is_some_and(is_aoe_hook_command)
-            });
-
             let mut entry = serde_yaml::Mapping::new();
             entry.insert(
                 serde_yaml::Value::String("command".into()),
                 serde_yaml::Value::String(hook_command(status.as_str(), target)),
             );
             arr.push(serde_yaml::Value::Mapping(entry));
+        }
+
+        if hooks_map.is_empty() {
+            root.remove(&hooks_key);
         }
 
         let yaml_changed = config != yaml_before;
@@ -2189,74 +2057,119 @@ pub fn install_hermes_hooks_with_events(
     })
 }
 
-/// Remove AoE hooks from Hermes's `config.yaml`.
+/// Remove AoE hooks from Hermes's `config.yaml` and purge AoE approvals from
+/// the companion `shell-hooks-allowlist.json`.
 pub fn uninstall_hermes_hooks(config_path: &Path) -> Result<bool> {
-    if !config_path.exists() {
+    let allowlist_path = config_path
+        .parent()
+        .map(|dir| dir.join("shell-hooks-allowlist.json"));
+    let allowlist_exists = allowlist_path.as_ref().is_some_and(|p| p.exists());
+    if !config_path.exists() && !allowlist_exists {
         return Ok(false);
     }
 
     with_config_lock(config_path, "yaml.lock", || {
-        let content = std::fs::read_to_string(config_path)?;
-        let mut config: serde_yaml::Value = if content.trim().is_empty() {
-            return Ok(false);
-        } else {
-            serde_yaml::from_str(&content)
-                .with_context(|| format!("Failed to parse {}", config_path.display()))?
-        };
+        let mut yaml_modified = false;
+        if config_path.exists() {
+            let content = std::fs::read_to_string(config_path)?;
+            if !content.trim().is_empty() {
+                let mut config: serde_yaml::Value = serde_yaml::from_str(&content)
+                    .with_context(|| format!("Failed to parse {}", config_path.display()))?;
+                if let Some(root) = config.as_mapping_mut() {
+                    let hooks_key = serde_yaml::Value::String("hooks".to_string());
+                    if let Some(hooks_map) =
+                        root.get_mut(&hooks_key).and_then(|v| v.as_mapping_mut())
+                    {
+                        let event_keys: Vec<serde_yaml::Value> =
+                            hooks_map.keys().cloned().collect();
+                        for event_key in event_keys {
+                            if let Some(arr) = hooks_map
+                                .get_mut(&event_key)
+                                .and_then(|v| v.as_sequence_mut())
+                            {
+                                let before = arr.len();
+                                arr.retain(|hook| {
+                                    !hook
+                                        .as_mapping()
+                                        .and_then(|m| {
+                                            m.get(serde_yaml::Value::String("command".into()))
+                                        })
+                                        .and_then(|c| c.as_str())
+                                        .is_some_and(is_aoe_hook_command)
+                                });
+                                if arr.len() != before {
+                                    yaml_modified = true;
+                                }
+                            }
+                        }
 
-        let Some(root) = config.as_mapping_mut() else {
-            return Ok(false);
-        };
-        let hooks_key = serde_yaml::Value::String("hooks".to_string());
-        let Some(hooks_value) = root.get_mut(&hooks_key) else {
-            return Ok(false);
-        };
-        let Some(hooks_map) = hooks_value.as_mapping_mut() else {
-            return Ok(false);
-        };
-
-        let mut modified = false;
-        let event_keys: Vec<serde_yaml::Value> = hooks_map.keys().cloned().collect();
-        for event_key in event_keys {
-            if let Some(arr) = hooks_map
-                .get_mut(&event_key)
-                .and_then(|v| v.as_sequence_mut())
-            {
-                let before = arr.len();
-                arr.retain(|hook| {
-                    !hook
-                        .as_mapping()
-                        .and_then(|m| m.get(serde_yaml::Value::String("command".into())))
-                        .and_then(|c| c.as_str())
-                        .is_some_and(is_aoe_hook_command)
-                });
-                if arr.len() != before {
-                    modified = true;
+                        if yaml_modified {
+                            let empty_events: Vec<serde_yaml::Value> = hooks_map
+                                .iter()
+                                .filter(|(_, v)| v.as_sequence().is_some_and(|a| a.is_empty()))
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for key in empty_events {
+                                hooks_map.remove(&key);
+                            }
+                            if hooks_map.is_empty() {
+                                root.remove(&hooks_key);
+                            }
+                            let formatted = serde_yaml::to_string(&config)?;
+                            crate::session::atomic_write(config_path, formatted.as_bytes())?;
+                            tracing::info!(
+                                target: "hooks.uninstall",
+                                "Removed AoE hooks from {}",
+                                config_path.display()
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        if !modified {
-            return Ok(false);
-        }
+        let allowlist_modified = match allowlist_path.as_deref() {
+            Some(path) if path.exists() => remove_aoe_from_hermes_allowlist(path)?,
+            _ => false,
+        };
 
-        let empty_events: Vec<serde_yaml::Value> = hooks_map
-            .iter()
-            .filter(|(_, v)| v.as_sequence().is_some_and(|a| a.is_empty()))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in empty_events {
-            hooks_map.remove(&key);
-        }
-        if hooks_map.is_empty() {
-            root.remove(&hooks_key);
-        }
-
-        let formatted = serde_yaml::to_string(&config)?;
-        crate::session::atomic_write(config_path, formatted.as_bytes())?;
-        tracing::info!(target: "hooks.uninstall", "Removed AoE hooks from {}", config_path.display());
-        Ok(true)
+        Ok(yaml_modified || allowlist_modified)
     })
+}
+
+fn remove_aoe_from_hermes_allowlist(allowlist_path: &Path) -> Result<bool> {
+    let content = std::fs::read_to_string(allowlist_path)?;
+    if content.trim().is_empty() {
+        return Ok(false);
+    }
+    let Ok(mut data) = serde_json::from_str::<Value>(&content) else {
+        return Ok(false);
+    };
+    let Some(approvals) = data
+        .as_object_mut()
+        .and_then(|o| o.get_mut("approvals"))
+        .and_then(|a| a.as_array_mut())
+    else {
+        return Ok(false);
+    };
+    let before = approvals.len();
+    approvals.retain(|entry| {
+        !entry
+            .get("command")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_aoe_hook_command)
+    });
+    if approvals.len() == before {
+        return Ok(false);
+    }
+    let formatted = serde_json::to_string_pretty(&data)?;
+    crate::session::atomic_write(allowlist_path, formatted.as_bytes())?;
+    tracing::info!(
+        target: "hooks.uninstall",
+        "Removed AoE entries from {}",
+        allowlist_path.display()
+    );
+    Ok(true)
 }
 
 /// Pre-populate Hermes's per-user shell-hook allowlist so registration runs
@@ -2293,6 +2206,26 @@ fn render_hermes_allowlist(
         })
         .ok_or_else(|| anyhow::anyhow!("allowlist root is not a JSON object with approvals[]"))?;
 
+    // Snapshot existing `(event, command) -> approved_at` so unchanged entries
+    // retain their original approval timestamp, then purge ALL prior AoE
+    // approvals so obsolete hook versions and disabled events don't accumulate.
+    let preserved_timestamps: std::collections::HashMap<(String, String), Value> = approvals
+        .iter()
+        .filter_map(|entry| {
+            let ev = entry.get("event").and_then(|v| v.as_str())?.to_string();
+            let cmd = entry.get("command").and_then(|v| v.as_str())?.to_string();
+            let approved_at = entry.get("approved_at")?.clone();
+            Some(((ev, cmd), approved_at))
+        })
+        .collect();
+
+    approvals.retain(|entry| {
+        !entry
+            .get("command")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_aoe_hook_command)
+    });
+
     for event in events {
         let Some(status) = event.status else {
             continue;
@@ -2302,19 +2235,9 @@ fn render_hermes_allowlist(
         // (event, command) already exists; only fresh entries get `now`.
         // A `null` value is preserved verbatim: the field records
         // first-approval time, so a null stays a null on re-render.
-        let preserved = approvals.iter().find_map(|entry| {
-            let same = entry.get("event").and_then(|v| v.as_str()) == Some(event.name.as_str())
-                && entry.get("command").and_then(|v| v.as_str()) == Some(&cmd);
-            if same {
-                entry.get("approved_at").cloned()
-            } else {
-                None
-            }
-        });
-        approvals.retain(|entry| {
-            !(entry.get("event").and_then(|v| v.as_str()) == Some(event.name.as_str())
-                && entry.get("command").and_then(|v| v.as_str()) == Some(&cmd))
-        });
+        let preserved = preserved_timestamps
+            .get(&(event.name.clone(), cmd.clone()))
+            .cloned();
         approvals.push(serde_json::json!({
             "event": event.name,
             "command": cmd,
@@ -2393,6 +2316,23 @@ pub fn install_kiro_hooks_with_events(
             .cloned()
             .unwrap_or_default();
 
+        // Prune existing AoE hooks across ALL events first so disabled events
+        // do not leave orphaned AoE hooks behind.
+        let existing_keys: Vec<String> = hooks_obj.keys().cloned().collect();
+        for key in existing_keys {
+            if let Some(arr) = hooks_obj.get_mut(&key).and_then(|v| v.as_array_mut()) {
+                arr.retain(|hook| {
+                    !hook
+                        .get("command")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(is_aoe_hook_command)
+                });
+                if arr.is_empty() {
+                    hooks_obj.remove(&key);
+                }
+            }
+        }
+
         for event in events {
             let Some(status) = event.status else {
                 continue;
@@ -2401,12 +2341,6 @@ pub fn install_kiro_hooks_with_events(
                 .entry(event.name.clone())
                 .or_insert_with(|| Value::Array(Vec::new()));
             if let Some(arr) = entries.as_array_mut() {
-                arr.retain(|hook| {
-                    !hook
-                        .get("command")
-                        .and_then(|c| c.as_str())
-                        .is_some_and(is_aoe_hook_command)
-                });
                 arr.push(serde_json::json!({ "command": hook_command(status.as_str(), target) }));
             }
         }
@@ -2492,15 +2426,36 @@ fn find_kiro_agent_file_by_name(agents_dir: &Path, name: &str) -> Option<PathBuf
 /// output: returns `null` when unset, `"kiro_default"` for the built-in, or
 /// `"custom-name"` for a user-chosen agent.
 pub fn set_kiro_default_agent_if_builtin() {
-    let output = std::process::Command::new("kiro-cli")
+    let output = match std::process::Command::new("kiro-cli")
         .args(["settings", "chat.defaultAgent", "--format", "json"])
-        .output();
-    let current_default = output
-        .as_ref()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout.clone()).ok())
-        .unwrap_or_default();
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            tracing::debug!(
+                target: "hooks.install",
+                "kiro-cli settings chat.defaultAgent failed (exit {:?}): {}; skipping set-default",
+                o.status.code(),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            return;
+        }
+        Err(e) => {
+            tracing::debug!(
+                target: "hooks.install",
+                "kiro-cli not available for settings query: {}; skipping set-default",
+                e
+            );
+            return;
+        }
+    };
+    let Ok(current_default) = String::from_utf8(output.stdout) else {
+        tracing::debug!(
+            target: "hooks.install",
+            "kiro-cli settings chat.defaultAgent returned non-UTF-8 output; skipping set-default"
+        );
+        return;
+    };
     // With --format json, unset returns "null", set returns "\"agent-name\""
     let trimmed = current_default.trim();
     let is_builtin_default =
@@ -2633,12 +2588,6 @@ mod tests {
 
     fn claude_events() -> Vec<crate::agents::ResolvedHookEvent> {
         let agent = crate::agents::get_agent("claude").unwrap();
-        crate::agents::resolved_hook_events(agent, &crate::session::config::Config::default())
-            .unwrap()
-    }
-
-    fn codex_events() -> Vec<crate::agents::ResolvedHookEvent> {
-        let agent = crate::agents::get_agent("codex").unwrap();
         crate::agents::resolved_hook_events(agent, &crate::session::config::Config::default())
             .unwrap()
     }
@@ -2885,28 +2834,9 @@ mod tests {
         assert_eq!(content["model"], "opus");
     }
 
-    #[test]
-    fn test_install_codex_hooks_writes_config_toml() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        let config_path = codex_dir.join("config.toml");
-
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        let config: toml::Value =
-            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert!(config["hooks"]["SessionStart"].is_array());
-        assert!(config["hooks"]["UserPromptSubmit"].is_array());
-        assert!(config["hooks"]["PreToolUse"].is_array());
-        assert!(config["hooks"]["PermissionRequest"].is_array());
-        assert!(config["hooks"]["PostToolUse"].is_array());
-        assert!(config["hooks"]["Stop"].is_array());
-        assert!(!codex_dir.join("hooks.json").exists());
-    }
-
     #[cfg(unix)]
     #[test]
-    fn test_install_codex_hooks_preserves_symlinked_config() {
+    fn test_uninstall_codex_hooks_preserves_symlinked_config() {
         use std::os::unix::fs::symlink;
 
         let tmp = TempDir::new().unwrap();
@@ -2916,28 +2846,19 @@ mod tests {
         std::fs::create_dir_all(&dotfiles_dir).unwrap();
 
         let target_path = dotfiles_dir.join("codex-config.toml");
-        std::fs::write(&target_path, "model = \"gpt-5.3-codex\"\n").unwrap();
+        let aoe_cmd = hook_command("running", HookInstallTarget::Host);
+        std::fs::write(
+            &target_path,
+            format!(
+                "model = \"gpt-5.3-codex\"\n\n[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = {:?}\n",
+                aoe_cmd
+            ),
+        )
+        .unwrap();
         let config_path = codex_dir.join("config.toml");
         symlink("../dotfiles/codex-config.toml", &config_path).unwrap();
 
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        assert!(
-            std::fs::symlink_metadata(&config_path)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "Codex config path must remain a symlink"
-        );
-        let config_text = std::fs::read_to_string(&target_path).unwrap();
-        assert!(config_text.contains("model = \"gpt-5.3-codex\""));
-        let config: toml::Value = toml::from_str(&config_text).unwrap();
-        assert!(config["hooks"]["SessionStart"].is_array());
-        assert!(config["hooks"]["UserPromptSubmit"].is_array());
-        assert!(target_path.with_extension("toml.lock").exists());
-        assert!(!config_path.with_extension("toml.lock").exists());
-
-        uninstall_codex_hooks(&config_path).unwrap();
+        assert!(uninstall_codex_hooks(&config_path).unwrap());
         assert!(
             std::fs::symlink_metadata(&config_path)
                 .unwrap()
@@ -2945,6 +2866,8 @@ mod tests {
                 .is_symlink(),
             "Codex config path must remain a symlink after uninstall"
         );
+        assert!(target_path.with_extension("toml.lock").exists());
+        assert!(!config_path.with_extension("toml.lock").exists());
         let after = std::fs::read_to_string(&target_path).unwrap();
         assert!(
             after.contains("model = \"gpt-5.3-codex\""),
@@ -3179,265 +3102,6 @@ mod tests {
     }
 
     #[test]
-    fn test_install_codex_hooks_preserves_disabled_flag_and_skips_install() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        std::fs::create_dir_all(&codex_dir).unwrap();
-        std::fs::write(
-            codex_dir.join("config.toml"),
-            "# keep this comment\nmodel = \"gpt-5.3-codex\"\n\n[features]\nweb_search = true\nhooks = false\n",
-        )
-        .unwrap();
-
-        let config_path = codex_dir.join("config.toml");
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        let config = std::fs::read_to_string(&config_path).unwrap();
-        assert!(config.contains("# keep this comment"));
-        assert!(config.contains("model = \"gpt-5.3-codex\""));
-        assert!(config.contains("web_search = true"));
-        assert!(config.contains("hooks = false"));
-        assert!(!config.contains("hooks = true"));
-        assert!(!config.contains("aoe-hooks"));
-    }
-
-    #[test]
-    fn test_install_codex_hooks_preserves_inline_user_hooks_state_and_is_idempotent() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        std::fs::create_dir_all(&codex_dir).unwrap();
-        let config_path = codex_dir.join("config.toml");
-        std::fs::write(
-            &config_path,
-            r#"model = "gpt-5.3-codex"
-hooks = { PreToolUse = [{ matcher = "Bash", hooks = [{ type = "command", command = "echo user-hook" }] }], state = { user = { enabled = true, trusted_hash = "keep" } } }
-"#,
-        )
-        .unwrap();
-
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        let config_text = std::fs::read_to_string(config_path).unwrap();
-        let config: toml::Value = toml::from_str(&config_text).unwrap();
-        let pre_tool = config["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre_tool.len(), 2);
-        assert_eq!(
-            pre_tool[0]["hooks"][0]["command"].as_str(),
-            Some("echo user-hook")
-        );
-        assert_eq!(
-            config["hooks"]["state"]["user"]["trusted_hash"].as_str(),
-            Some("keep")
-        );
-        assert_eq!(config_text.matches("sh -c").count(), codex_events().len());
-    }
-
-    #[test]
-    fn test_install_codex_hooks_preserves_hooks_state_on_existing_aoe_hooks() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        std::fs::create_dir_all(&codex_dir).unwrap();
-        let config_path = codex_dir.join("config.toml");
-        std::fs::write(
-            &config_path,
-            format!(
-                r#"[hooks.state]
-existing = {{ enabled = true, trusted_hash = "hook-trust" }}
-
-[[hooks.PreToolUse]]
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = {:?}
-"#,
-                hook_command("running", HookInstallTarget::Host)
-            ),
-        )
-        .unwrap();
-
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        let config_text = std::fs::read_to_string(config_path).unwrap();
-        let config: toml::Value = toml::from_str(&config_text).unwrap();
-        let pre_tool = config["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre_tool.len(), 1);
-        assert_eq!(
-            config["hooks"]["state"]["existing"]["trusted_hash"].as_str(),
-            Some("hook-trust")
-        );
-        assert_eq!(config_text.matches("sh -c").count(), codex_events().len());
-    }
-
-    #[test]
-    fn test_install_codex_hooks_does_not_overwrite_newer_hooks_state() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        std::fs::create_dir_all(&codex_dir).unwrap();
-        let config_path = codex_dir.join("config.toml");
-        std::fs::write(
-            &config_path,
-            r#"[hooks.state.current]
-enabled = true
-trusted_hash = "new"
-"#,
-        )
-        .unwrap();
-
-        let mut stale_state = toml_edit::Table::new();
-        stale_state.insert("enabled", toml_edit::value(true));
-        stale_state.insert("trusted_hash", toml_edit::value("old"));
-        let mut preserved_state = toml_edit::Table::new();
-        preserved_state.insert("stale", toml_edit::Item::Table(stale_state));
-        let preserved_state = toml_edit::Item::Table(preserved_state);
-
-        install_codex_hooks_with_preserved_state(
-            &config_path,
-            codex_events(),
-            Some(preserved_state),
-            HookInstallTarget::Host,
-        )
-        .unwrap();
-
-        let config_text = std::fs::read_to_string(config_path).unwrap();
-        let config: toml::Value = toml::from_str(&config_text).unwrap();
-        assert_eq!(
-            config["hooks"]["state"]["current"]["trusted_hash"].as_str(),
-            Some("new")
-        );
-        assert!(config["hooks"]["state"].get("stale").is_none());
-    }
-
-    #[test]
-    fn test_install_codex_hooks_collapses_duplicated_aoe_blocks() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        std::fs::create_dir_all(&codex_dir).unwrap();
-        let config_path = codex_dir.join("config.toml");
-        let installed_once = format!(
-            r#"[hooks]
-
-[[hooks.SessionStart]]
-
-[[hooks.SessionStart.hooks]]
-type = "command"
-command = {:?}
-
-[[hooks.PreToolUse]]
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = {:?}
-
-[[hooks.Stop]]
-
-[[hooks.Stop.hooks]]
-type = "command"
-command = {:?}
-
-[[hooks.SessionStart]]
-
-[[hooks.SessionStart.hooks]]
-type = "command"
-command = {:?}
-
-[[hooks.PreToolUse]]
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = {:?}
-
-[[hooks.Stop]]
-
-[[hooks.Stop.hooks]]
-type = "command"
-command = {:?}
-
-[hooks.state.trusted]
-enabled = true
-trusted_hash = "sha256:keep"
-
-[projects."/tmp/aoe-project"]
-trust_level = "trusted"
-"#,
-            hook_command("idle", HookInstallTarget::Host),
-            hook_command("running", HookInstallTarget::Host),
-            hook_command("idle", HookInstallTarget::Host),
-            hook_command("idle", HookInstallTarget::Host),
-            hook_command("running", HookInstallTarget::Host),
-            hook_command("idle", HookInstallTarget::Host)
-        );
-        std::fs::write(&config_path, installed_once).unwrap();
-
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        let config_text = std::fs::read_to_string(config_path).unwrap();
-        let config: toml::Value = toml::from_str(&config_text).unwrap();
-        for event in codex_events() {
-            assert_eq!(config["hooks"][event.name].as_array().unwrap().len(), 1);
-        }
-        assert_eq!(
-            config["hooks"]["state"]["trusted"]["trusted_hash"].as_str(),
-            Some("sha256:keep")
-        );
-        assert_eq!(
-            config["projects"]["/tmp/aoe-project"]["trust_level"].as_str(),
-            Some("trusted")
-        );
-        assert_eq!(config_text.matches("sh -c").count(), codex_events().len());
-    }
-
-    #[test]
-    fn test_install_codex_hooks_concurrent_rewrites_keep_valid_toml() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        std::fs::create_dir_all(&codex_dir).unwrap();
-        let config_path = codex_dir.join("config.toml");
-        std::fs::write(
-            &config_path,
-            r#"model = "gpt-5.3-codex"
-
-[projects."/tmp/aoe-project"]
-trust_level = "trusted"
-"#,
-        )
-        .unwrap();
-
-        let workers = 8;
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
-        let mut handles = Vec::new();
-        for _ in 0..workers {
-            let barrier = barrier.clone();
-            let config_path = config_path.clone();
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                for _ in 0..8 {
-                    install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host)
-                        .unwrap();
-                    let config_text = std::fs::read_to_string(&config_path).unwrap();
-                    config_text.parse::<toml_edit::DocumentMut>().unwrap();
-                }
-            }));
-        }
-
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        let config_text = std::fs::read_to_string(config_path).unwrap();
-        let config: toml::Value = toml::from_str(&config_text).unwrap();
-        for event in codex_events() {
-            assert_eq!(config["hooks"][event.name].as_array().unwrap().len(), 1);
-        }
-        assert_eq!(
-            config["projects"]["/tmp/aoe-project"]["trust_level"].as_str(),
-            Some("trusted")
-        );
-        assert_eq!(config_text.matches("sh -c").count(), codex_events().len());
-    }
-
-    #[test]
     fn test_disable_gemini_folder_trust_creates_nested_flag() {
         let tmp = TempDir::new().unwrap();
         let settings_path = tmp.path().join(".gemini").join("settings.json");
@@ -3657,69 +3321,34 @@ trust_level = "trusted"
     }
 
     #[test]
-    fn test_install_codex_hooks_preserves_inline_disabled_flag_and_skips_install() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        std::fs::create_dir_all(&codex_dir).unwrap();
-        std::fs::write(
-            codex_dir.join("config.toml"),
-            r#"model = "gpt-5.3-codex"
-features = { web_search = true, hooks = false }
-"#,
-        )
-        .unwrap();
-
-        let config_path = codex_dir.join("config.toml");
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        let config = std::fs::read_to_string(&config_path).unwrap();
-        assert!(config.contains("model = \"gpt-5.3-codex\""));
-        assert!(config.contains("web_search = true"));
-        assert!(config.contains("hooks = false"));
-        assert!(!config.contains("aoe-hooks"));
-    }
-
-    #[test]
-    fn test_install_codex_hooks_respects_deprecated_disabled_alias() {
-        let tmp = TempDir::new().unwrap();
-        let codex_dir = tmp.path().join(".codex");
-        std::fs::create_dir_all(&codex_dir).unwrap();
-        std::fs::write(
-            codex_dir.join("config.toml"),
-            r#"model = "gpt-5.3-codex"
-features = { web_search = true, codex_hooks = false }
-"#,
-        )
-        .unwrap();
-
-        let config_path = codex_dir.join("config.toml");
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        let config = std::fs::read_to_string(config_path).unwrap();
-        assert!(!config.contains("aoe-hooks"));
-    }
-
-    #[test]
     fn test_uninstall_codex_hooks_removes_toml_entries() {
         let tmp = TempDir::new().unwrap();
         let codex_dir = tmp.path().join(".codex");
         std::fs::create_dir_all(&codex_dir).unwrap();
         let config_path = codex_dir.join("config.toml");
+        let aoe_cmd = hook_command("running", HookInstallTarget::Host);
         std::fs::write(
             &config_path,
-            r#"[hooks.state]
-user = { enabled = true, trusted_hash = "keep" }
+            format!(
+                r#"[hooks.state]
+user = {{ enabled = true, trusted_hash = "keep" }}
 
 [[hooks.PreToolUse]]
 matcher = "Bash"
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = "echo user-hook"
+
+[[hooks.PreToolUse]]
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = {:?}
 "#,
+                aoe_cmd
+            ),
         )
         .unwrap();
 
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
         let modified = uninstall_codex_hooks(&config_path).unwrap();
         assert!(modified);
 
@@ -6639,72 +6268,204 @@ max_context_size = 200000
     }
 
     #[test]
-    fn test_install_codex_hooks_preserves_foreign_root_key_and_comment() {
-        let tmp = TempDir::new().unwrap();
-        let config_path = tmp.path().join("config.toml");
-        let original = "# user comment\n\
-                        model = \"gpt-5.3-codex\"\n\
-                        approval_policy = \"on-failure\"\n";
-        std::fs::write(&config_path, original).unwrap();
-
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-
-        let after = std::fs::read_to_string(&config_path).unwrap();
-        assert!(
-            after.contains("# user comment"),
-            "user comment must survive toml_edit round-trip; got:\n{after}"
-        );
-        assert!(after.contains("model = \"gpt-5.3-codex\""));
-        assert!(after.contains("approval_policy = \"on-failure\""));
-        let parsed: toml::Value = toml::from_str(&after).unwrap();
-        assert!(parsed["hooks"]["SessionStart"].is_array());
+    fn test_remove_aoe_entries_preserves_empty_user_matcher_group() {
+        let mut matchers = vec![
+            serde_json::json!({ "matcher": "Bash", "hooks": [] }),
+            serde_json::json!({
+                "matcher": "*",
+                "hooks": [{ "type": "command", "command": hook_command("running", HookInstallTarget::Host) }]
+            }),
+        ];
+        remove_aoe_entries(&mut matchers);
+        assert_eq!(matchers.len(), 1);
+        assert_eq!(matchers[0]["matcher"], "Bash");
+        assert_eq!(matchers[0]["hooks"], serde_json::json!([]));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn test_install_codex_hooks_no_rewrite_when_unchanged() {
-        use std::os::unix::fs::MetadataExt;
+    fn test_uninstall_kimi_hooks_handles_inline_array_form() {
         let tmp = TempDir::new().unwrap();
-        let config_path = tmp.path().join("config.toml");
-
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-        let ino_before = std::fs::metadata(&config_path).unwrap().ino();
-        let bytes_before = std::fs::read(&config_path).unwrap();
-
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-        assert_eq!(
-            std::fs::metadata(&config_path).unwrap().ino(),
-            ino_before,
-            "second install must not replace the inode"
-        );
-        assert_eq!(std::fs::read(&config_path).unwrap(), bytes_before);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_install_codex_with_preserved_state_no_rewrite_when_unchanged() {
-        use std::os::unix::fs::MetadataExt;
-        let tmp = TempDir::new().unwrap();
-        let config_path = tmp.path().join("config.toml");
-
-        install_codex_hooks(&config_path, codex_events(), HookInstallTarget::Host).unwrap();
-        let preserved = snapshot_codex_hooks_state(&config_path).unwrap();
-        let ino_before = std::fs::metadata(&config_path).unwrap().ino();
-        let bytes_before = std::fs::read(&config_path).unwrap();
-
-        install_codex_hooks_with_preserved_state(
-            &config_path,
-            codex_events(),
-            preserved,
-            HookInstallTarget::Host,
+        let path = tmp.path().join("config.toml");
+        let aoe_cmd = hook_command("running", HookInstallTarget::Host);
+        std::fs::write(
+            &path,
+            format!(
+                "hooks = [\n  {{ event = \"Stop\", command = \"echo user\" }},\n  {{ event = \"PreToolUse\", command = {:?} }}\n]\n",
+                aoe_cmd
+            ),
         )
         .unwrap();
 
-        assert_eq!(
-            std::fs::metadata(&config_path).unwrap().ino(),
-            ino_before,
-            "preserved-state install must not replace the inode when state and events are clean"
+        assert!(uninstall_kimi_hooks(&path).unwrap());
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("echo user"));
+        assert!(!after.contains(AOE_HOOK_MARKER));
+        // Second uninstall is a no-op.
+        assert!(!uninstall_kimi_hooks(&path).unwrap());
+    }
+
+    fn test_hook_event(
+        name: &str,
+        status: Option<crate::agents::HookStatus>,
+    ) -> crate::agents::ResolvedHookEvent {
+        crate::agents::ResolvedHookEvent {
+            name: name.to_string(),
+            matcher: None,
+            status,
+            session_id_capture: false,
+            waiting_tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_install_antigravity_hooks_keeps_session_start_sid_when_status_configured() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("hooks.json");
+        let events = vec![
+            test_hook_event("SessionStart", Some(crate::agents::HookStatus::Running)),
+            test_hook_event("Stop", Some(crate::agents::HookStatus::Idle)),
+        ];
+
+        install_antigravity_hooks_with_events(&path, HookInstallTarget::Host, &events).unwrap();
+        let content: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let cmd = content[ANTIGRAVITY_AOE_HOOK_GROUP]["SessionStart"][0]["command"]
+            .as_str()
+            .expect("SessionStart command");
+        assert!(
+            cmd.contains("printf running"),
+            "status write missing: {cmd}"
         );
-        assert_eq!(std::fs::read(&config_path).unwrap(), bytes_before);
+        assert!(
+            cmd.contains("__extract-session-id"),
+            "SessionStart sid capture must not be overwritten: {cmd}"
+        );
+    }
+
+    #[test]
+    fn test_install_hermes_hooks_prunes_disabled_events_and_obsolete_allowlist() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.yaml");
+        let allowlist_path = tmp.path().join("shell-hooks-allowlist.json");
+
+        // Pre-populate a user allowlist entry and an obsolete AoE allowlist entry.
+        let obsolete_aoe_cmd = format!("sh -c 'echo old; exit 0 # {AOE_HOOK_MARKER}'");
+        std::fs::write(
+            &allowlist_path,
+            serde_json::json!({
+                "approvals": [
+                    { "event": "turn_end", "command": "echo user", "approved_at": "2026-01-01T00:00:00Z" },
+                    { "event": "legacy_ev", "command": obsolete_aoe_cmd, "approved_at": "2026-01-01T00:00:00Z" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let full_events = vec![
+            test_hook_event("turn_start", Some(crate::agents::HookStatus::Running)),
+            test_hook_event("turn_end", Some(crate::agents::HookStatus::Idle)),
+        ];
+        install_hermes_hooks_with_events(&config_path, HookInstallTarget::Host, &full_events)
+            .unwrap();
+
+        // Disable `turn_start` on re-install.
+        let reduced_events = vec![
+            test_hook_event("turn_start", None),
+            test_hook_event("turn_end", Some(crate::agents::HookStatus::Idle)),
+        ];
+        install_hermes_hooks_with_events(&config_path, HookInstallTarget::Host, &reduced_events)
+            .unwrap();
+
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let hooks = yaml["hooks"].as_mapping().unwrap();
+        assert!(
+            !hooks.contains_key(serde_yaml::Value::String("turn_start".into())),
+            "disabled event must be pruned from Hermes config.yaml"
+        );
+        assert!(hooks.contains_key(serde_yaml::Value::String("turn_end".into())));
+
+        let allowlist: Value =
+            serde_json::from_str(&std::fs::read_to_string(&allowlist_path).unwrap()).unwrap();
+        let approvals = allowlist["approvals"].as_array().unwrap();
+        assert_eq!(
+            approvals.len(),
+            2,
+            "expected user entry + turn_end only: {approvals:?}"
+        );
+        assert!(approvals.iter().any(|a| a["command"] == "echo user"));
+        assert!(approvals.iter().any(|a| a["event"] == "turn_end"
+            && a["command"].as_str().unwrap().contains(AOE_HOOK_MARKER)));
+
+        // Uninstall must clean both config.yaml and AoE entries from allowlist.json.
+        assert!(uninstall_hermes_hooks(&config_path).unwrap());
+        let allowlist_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&allowlist_path).unwrap()).unwrap();
+        let approvals_after = allowlist_after["approvals"].as_array().unwrap();
+        assert_eq!(approvals_after.len(), 1);
+        assert_eq!(approvals_after[0]["command"], "echo user");
+    }
+
+    #[test]
+    fn test_install_kiro_hooks_prunes_disabled_events() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("aoe-hooks.json");
+
+        let full = vec![
+            test_hook_event("agentSpawn", Some(crate::agents::HookStatus::Running)),
+            test_hook_event("stop", Some(crate::agents::HookStatus::Idle)),
+        ];
+        install_kiro_hooks_with_events(&path, HookInstallTarget::Host, &full).unwrap();
+
+        let reduced = vec![
+            test_hook_event("agentSpawn", None),
+            test_hook_event("stop", Some(crate::agents::HookStatus::Idle)),
+        ];
+        install_kiro_hooks_with_events(&path, HookInstallTarget::Host, &reduced).unwrap();
+
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let hooks = doc["hooks"].as_object().unwrap();
+        assert!(
+            !hooks.contains_key("agentSpawn"),
+            "disabled event must be pruned from Kiro config"
+        );
+        assert!(hooks.contains_key("stop"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn test_set_kiro_default_agent_skips_when_settings_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("kiro.log");
+        let shim = tmp.path().join("kiro-cli");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}\nif [ \"$1\" = \"settings\" ]; then exit 1; fi\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_path = std::env::var("PATH").unwrap_or_default();
+        unsafe {
+            std::env::set_var("PATH", format!("{}:{}", tmp.path().display(), prev_path));
+        }
+        set_kiro_default_agent_if_builtin();
+        unsafe {
+            std::env::set_var("PATH", &prev_path);
+        }
+
+        let invocations = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = invocations.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["settings chat.defaultAgent --format json"],
+            "must not invoke `agent set-default` when settings query fails"
+        );
     }
 }

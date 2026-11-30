@@ -9,32 +9,15 @@
 
 use anyhow::Result;
 use std::fs;
-use std::path::PathBuf;
-use tracing::{debug, info};
+use std::path::Path;
+use tracing::{debug, info, warn};
 
 pub fn run() -> Result<()> {
     let app_dir = crate::session::get_app_dir()?;
-
-    // Migrate global config
-    let global_config = app_dir.join("config.toml");
-    migrate_config_file(&global_config)?;
-
-    // Migrate all profile configs
-    let profiles_dir = app_dir.join("profiles");
-    if profiles_dir.exists() {
-        for entry in fs::read_dir(&profiles_dir)? {
-            let entry = entry?;
-            if entry.path().is_dir() {
-                let profile_config = entry.path().join("config.toml");
-                migrate_config_file(&profile_config)?;
-            }
-        }
-    }
-
-    Ok(())
+    super::helpers::for_each_config_path(&app_dir, migrate_config_file)
 }
 
-fn migrate_config_file(path: &PathBuf) -> Result<()> {
+fn migrate_config_file(path: &Path) -> Result<()> {
     if !path.exists() {
         debug!("Config file {} does not exist, skipping", path.display());
         return Ok(());
@@ -64,6 +47,17 @@ fn migrate_config_file(path: &PathBuf) -> Result<()> {
         return Ok(());
     };
 
+    // Guard against malformed non-table `session` before mutating [sandbox]
+    // so we neither panic nor drop `yolo_mode_default = true`.
+    if yolo_enabled && doc.get("session").is_some_and(|s| !s.is_table()) {
+        warn!(
+            target: "migrations.v003",
+            path = %path.display(),
+            "v003: session key is not a table; skipping yolo_mode_default migration"
+        );
+        return Ok(());
+    }
+
     info!(
         "Migrating yolo_mode_default={} from [sandbox] to [session] in {}",
         yolo_enabled,
@@ -77,11 +71,13 @@ fn migrate_config_file(path: &PathBuf) -> Result<()> {
 
     // Set in [session] (only if it was true -- false is the default anyway)
     if yolo_enabled {
-        let session = doc
+        let Some(session) = doc
             .entry("session")
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
-            .expect("session should be a table");
+        else {
+            return Ok(());
+        };
 
         // Only set if not already present (don't overwrite an explicit value)
         session
@@ -218,5 +214,25 @@ yolo_mode_default = false
             result["session"]["yolo_mode_default"].as_bool(),
             Some(false)
         );
+    }
+
+    #[test]
+    fn test_migrate_non_table_session_does_not_panic_or_drop_setting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        let content = r#"
+session = "not-a-table"
+
+[sandbox]
+yolo_mode_default = true
+"#;
+        fs::write(&config_path, content).unwrap();
+
+        migrate_config_file(&config_path).unwrap();
+
+        let result: toml::Table = fs::read_to_string(&config_path).unwrap().parse().unwrap();
+        assert_eq!(result["session"].as_str(), Some("not-a-table"));
+        assert_eq!(result["sandbox"]["yolo_mode_default"].as_bool(), Some(true));
     }
 }

@@ -15,6 +15,7 @@
 // stateful API (toggleRepoCollapsed, updateRepoAppearance) round-trips
 // through localStorage.
 
+import { StrictMode } from "react";
 import { renderHook, act } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
@@ -388,5 +389,25 @@ describe("useRepoGroups sortMode = attention (#1640)", () => {
     // Scratch stays bottom for stable cross-toggle placement, matching
     // lastActivity, even though it holds an urgent Waiting session.
     expect(result.current.groups.map((g) => g.id)).toEqual(["/repo-a", SCRATCH_GROUP_ID]);
+  });
+
+  it("toggles collapse cleanly on the first click under React StrictMode", () => {
+    const wA = workspace("a1", "/repo-a", [session({ id: "s-a" })]);
+    const { result } = renderHook(() => useRepoGroups([wA], ["a1"]), {
+      wrapper: StrictMode,
+    });
+    expect(result.current.groups[0]!.collapsed).toBe(false);
+
+    act(() => {
+      result.current.toggleRepoCollapsed("/repo-a");
+    });
+    expect(result.current.groups[0]!.collapsed).toBe(true);
+    expect(window.localStorage.getItem("aoe-repo-collapsed-/repo-a")).toBe("1");
+
+    act(() => {
+      result.current.toggleRepoCollapsed("/repo-a");
+    });
+    expect(result.current.groups[0]!.collapsed).toBe(false);
+    expect(window.localStorage.getItem("aoe-repo-collapsed-/repo-a")).toBeNull();
   });
 });

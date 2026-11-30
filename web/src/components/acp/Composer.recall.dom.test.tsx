@@ -52,16 +52,20 @@ function Harness({
   editQueuedPrompt = () => {},
   enqueuePrompt = () => {},
   queue = QUEUE,
+  turnActive = true,
+  onNew = async () => {},
 }: {
   editQueuedPrompt?: (id: string, text: string) => void;
   enqueuePrompt?: (text: string) => void;
   queue?: QueuedPrompt[];
+  turnActive?: boolean;
+  onNew?: () => Promise<void>;
 }) {
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
     messages: [],
-    isRunning: true,
+    isRunning: turnActive,
     convertMessage: (m) => m,
-    onNew: async () => {},
+    onNew,
   });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -77,7 +81,7 @@ function Harness({
         sessionUsage={null as never}
         availableCommands={[] as never}
         connected={true}
-        turnActive={true}
+        turnActive={turnActive}
         enqueuePrompt={enqueuePrompt}
         promptCapabilities={null}
         pendingAttachments={[]}
@@ -205,6 +209,50 @@ describe("<Composer> queue recall (#2147)", () => {
     // ArrowUp finds the cursor id gone and exits, leaving the text put.
     rerender(<Harness queue={[QUEUE[0]!]} />);
     fireEvent.keyDown(getComposer(), { key: "ArrowUp" });
+    await waitFor(() => expect(screen.queryByText(/Editing queued message/)).toBeNull());
+    expect(getComposer().value).toBe("second queued");
+  });
+
+  // P1 #8: idle desktop Enter used to fall through to the primitive's
+  // Enter-to-send, which posted a duplicate via onNew and left the banner up.
+  it("idle desktop Enter while browsing edits the recalled entry in place (no onNew duplicate)", async () => {
+    const editQueuedPrompt = vi.fn();
+    const enqueuePrompt = vi.fn();
+    const onNew = vi.fn(async () => {});
+    render(
+      <Harness turnActive={false} editQueuedPrompt={editQueuedPrompt} enqueuePrompt={enqueuePrompt} onNew={onNew} />,
+    );
+    const ta = getComposer();
+    ta.focus();
+    ta.setSelectionRange(0, 0);
+    fireEvent.keyDown(ta, { key: "ArrowUp" });
+    await waitFor(() => expect(getComposer().value).toBe("second queued"));
+
+    fireEvent.change(getComposer(), { target: { value: "second queued edited" } });
+    fireEvent.keyDown(getComposer(), { key: "Enter" });
+
+    await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited"));
+    await waitFor(() => expect(screen.queryByText(/Editing queued message/)).toBeNull());
+    expect(onNew).not.toHaveBeenCalled();
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+
+  it("the recall banner tracks the live queue without a keystroke (drain / reorder)", async () => {
+    const { rerender } = render(<Harness />);
+    const ta = getComposer();
+    ta.focus();
+    ta.setSelectionRange(0, 0);
+    fireEvent.keyDown(ta, { key: "ArrowUp" });
+    await waitFor(() => expect(getComposer().value).toBe("second queued"));
+    expect(screen.queryByText(/Editing queued message 1 of 2/)).not.toBeNull();
+
+    // A newer entry lands behind the browsed one: position and total update.
+    const grown: QueuedPrompt[] = [...QUEUE, { id: "q-c", text: "third queued", queuedAt: "2026-01-01T00:00:02Z" }];
+    rerender(<Harness queue={grown} />);
+    await waitFor(() => expect(screen.queryByText(/Editing queued message 2 of 3/)).not.toBeNull());
+
+    // The browsed entry drains in the background: the banner clears on its own.
+    rerender(<Harness queue={[QUEUE[0]!]} />);
     await waitFor(() => expect(screen.queryByText(/Editing queued message/)).toBeNull());
     expect(getComposer().value).toBe("second queued");
   });

@@ -232,20 +232,20 @@ pub fn encode_tmux_key_or_literal(token: &str, literal: bool, application_cursor
 
 /// Wrap `bytes` in DECSET 2004 bracketed-paste markers (`ESC [ 200 ~` ..
 /// `ESC [ 201 ~`). Any embedded closing marker (`ESC [ 201 ~`) inside `bytes`
-/// is stripped so pasted text cannot break out of bracketed paste mode.
+/// — including nested constructions such as `\x1b[\x1b[201~201~` — is stripped
+/// iteratively so pasted text cannot break out of bracketed paste mode.
 pub fn wrap_bracketed_paste(bytes: &[u8]) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(bytes.len() + BRACKETED_PASTE_START.len() + BRACKETED_PASTE_END.len());
+    let start_len = BRACKETED_PASTE_START.len();
+    let end_len = BRACKETED_PASTE_END.len();
+    let mut out = Vec::with_capacity(bytes.len() + start_len + end_len);
     out.extend_from_slice(BRACKETED_PASTE_START);
 
-    // Strip any embedded `ESC [ 201 ~` sequence to prevent paste breakout.
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(BRACKETED_PASTE_END) {
-            i += BRACKETED_PASTE_END.len();
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+    // Push byte-by-byte and truncate whenever the body ends with `ESC [ 201 ~`.
+    // Runs in O(N) time and collapses arbitrarily nested breakout sequences.
+    for &b in bytes {
+        out.push(b);
+        if out.len() >= start_len + end_len && out[out.len() - end_len..] == *BRACKETED_PASTE_END {
+            out.truncate(out.len() - end_len);
         }
     }
 
@@ -363,5 +363,19 @@ mod tests {
         );
         assert_eq!(encode_paste(b"abc", false), b"abc");
         assert_eq!(encode_paste(b"abc", true), b"\x1b[200~abc\x1b[201~");
+    }
+
+    #[test]
+    fn bracketed_paste_strips_nested_breakout_sequences() {
+        // Single-pass stripping leaves `\x1b[201~` intact for nested inputs like
+        // `\x1b[\x1b[201~201~`; iterative tail truncation must collapse all levels.
+        let nested = b"\x1b[\x1b[201~201~";
+        assert_eq!(wrap_bracketed_paste(nested), b"\x1b[200~\x1b[201~");
+
+        let triple_nested = b"pre\x1b[\x1b[\x1b[201~201~201~post";
+        assert_eq!(
+            wrap_bracketed_paste(triple_nested),
+            b"\x1b[200~prepost\x1b[201~"
+        );
     }
 }

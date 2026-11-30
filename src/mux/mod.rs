@@ -197,20 +197,14 @@ pub fn configured_detach_key() -> String {
 /// Human-readable detach keybinding hint for UI banners and dialogs
 /// (e.g. `"Ctrl+b d"`, `"Ctrl+a d"`, or `"Ctrl+\\"`).
 pub fn detach_key_display() -> String {
-    match configured_detach_key().as_str() {
-        "ctrl-a" | "c-a" => "Ctrl+a d".to_string(),
-        "ctrl-backslash" | "ctrl-\\" | "c-\\" => "Ctrl+\\".to_string(),
-        _ => "Ctrl+b d".to_string(),
-    }
+    attach::DetachKey::parse(&configured_detach_key())
+        .display_label()
+        .to_string()
 }
 
 /// Short prefix label matching [`crate::tmux::tmux_prefix_display`] (e.g. `"Ctrl+b"`).
 pub fn detach_prefix_display() -> &'static str {
-    match configured_detach_key().as_str() {
-        "ctrl-a" | "c-a" => "Ctrl+a",
-        "ctrl-backslash" | "ctrl-\\" | "c-\\" => "Ctrl+\\",
-        _ => "Ctrl+b",
-    }
+    attach::DetachKey::parse(&configured_detach_key()).prefix_label()
 }
 
 /// Resolve the Unix domain socket path for `gato __muxd`.
@@ -328,6 +322,57 @@ mod tests {
         {
             assert_eq!(active_backend(), MuxBackendKind::Tmux);
             assert!(!is_native());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn detach_display_helpers_match_detach_key_from_str_for_all_aliases() {
+        let prev_env = std::env::var_os(GATO_MUX_DETACH_KEY_ENV);
+        let prev_cfg = CONFIGURED_DETACH_KEY.read().ok().and_then(|g| g.clone());
+        unsafe {
+            std::env::remove_var(GATO_MUX_DETACH_KEY_ENV);
+        }
+
+        let aliases = [
+            "ctrl-b",
+            "ctrl+b",
+            "c-b",
+            "ctrl+b d",
+            "ctrl-b d",
+            "ctrl-a",
+            "ctrl+a",
+            "c-a",
+            "ctrl+a d",
+            "ctrl-a d",
+            "ctrl-backslash",
+            "ctrl+\\",
+            "ctrl-\\",
+            "c-\\",
+            "backslash",
+        ];
+        for raw in aliases {
+            set_configured_detach_key(raw.to_string());
+            let parsed: attach::DetachKey = raw.parse().expect("valid detach key alias");
+            assert_eq!(
+                detach_key_display(),
+                parsed.display_label(),
+                "display mismatch for '{raw}'"
+            );
+            assert_eq!(
+                detach_prefix_display(),
+                parsed.prefix_label(),
+                "prefix mismatch for '{raw}'"
+            );
+        }
+
+        if let Ok(mut guard) = CONFIGURED_DETACH_KEY.write() {
+            *guard = prev_cfg;
+        }
+        if let Some(val) = prev_env {
+            unsafe {
+                std::env::set_var(GATO_MUX_DETACH_KEY_ENV, val);
+            }
         }
     }
 }

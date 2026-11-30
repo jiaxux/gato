@@ -38,27 +38,26 @@ impl TmuxTestSession {
     }
 }
 
+/// Shared test helper checking whether external `tmux` is installed and runs cleanly.
+pub(crate) fn tmux_available() -> bool {
+    crate::tmux::is_tmux_available()
+}
+
 impl Drop for TmuxTestSession {
     fn drop(&mut self) {
         // Best-effort, idempotent. Drop must not panic, so the Result is
         // discarded: a missing tmux server or already-dead session is fine.
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &self.name])
-            .output();
+        if let Some(target) = crate::tmux::utils::exact_session_target(&self.name) {
+            let _ = crate::tmux::tmux_command()
+                .args(["kill-session", "-t", &target])
+                .output();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tmux_available() -> bool {
-        crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
 
     #[test]
     #[serial_test::serial]

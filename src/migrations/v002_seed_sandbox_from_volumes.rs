@@ -14,7 +14,9 @@
 
 use anyhow::Result;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use tempfile::TempDir;
 use tracing::info;
 
 /// Mapping from legacy named volume to the host-relative sandbox directory.
@@ -101,17 +103,15 @@ fn find_local_image() -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Extract contents of a named volume into a temp directory using a locally
-/// available image. Returns the temp dir path on success. Caller is responsible
-/// for cleaning up the temp dir.
-fn extract_volume_to_temp(volume_name: &str, image: &str) -> Result<std::path::PathBuf> {
-    let tmp = std::env::temp_dir().join(format!("aoe-migration-{}", volume_name));
-    if tmp.exists() {
-        std::fs::remove_dir_all(&tmp)?;
-    }
-    std::fs::create_dir_all(&tmp)?;
+/// Extract contents of a named volume into a private temporary directory
+/// (0700 via `TempDir::new`, avoiding predictable `/tmp/aoe-migration-*`
+/// paths) using a locally available image.
+fn extract_volume_to_temp(volume_name: &str, image: &str) -> Result<TempDir> {
+    let tmp = tempfile::Builder::new()
+        .prefix("aoe-migration-")
+        .tempdir()?;
 
-    let tmp_str = tmp.to_string_lossy();
+    let tmp_str = tmp.path().to_string_lossy();
     let output = Command::new("docker")
         .args([
             "run",
@@ -125,10 +125,10 @@ fn extract_volume_to_temp(volume_name: &str, image: &str) -> Result<std::path::P
             "-c",
             "cp -a /vol/. /host/",
         ])
+        .stdin(Stdio::null())
         .output()?;
 
     if !output.status.success() {
-        let _ = std::fs::remove_dir_all(&tmp);
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!(
             "Failed to extract volume {}: {}",
@@ -149,14 +149,14 @@ fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let target = dest.join(entry.file_name());
-        let metadata = match std::fs::metadata(entry.path()) {
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
             Ok(m) => m,
             Err(_) => continue,
         };
 
-        if metadata.is_dir() {
+        if metadata.file_type().is_dir() {
             count += merge_into(&entry.path(), &target)?;
-        } else if !target.exists() {
+        } else if metadata.file_type().is_file() && !target.exists() {
             std::fs::copy(entry.path(), &target)?;
             count += 1;
         }
@@ -165,38 +165,31 @@ fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
     Ok(count)
 }
 
-/// Wait for a child process with a timeout. Kills the process if it exceeds the deadline.
-fn wait_with_timeout(
-    mut child: Child,
-    timeout: std::time::Duration,
-) -> std::io::Result<ExitStatus> {
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait()? {
-            Some(status) => return Ok(status),
-            None if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "process timed out",
-                ));
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(200)),
-        }
-    }
+pub fn run() -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        info!("Cannot determine home directory, skipping volume migration");
+        return Ok(());
+    };
+    run_in(&home)
 }
 
-pub fn run() -> Result<()> {
+fn run_in(home: &Path) -> Result<()> {
     if !docker_available() {
         info!("Docker not available, skipping volume migration");
         return Ok(());
     }
 
-    let Some(home) = dirs::home_dir() else {
-        info!("Cannot determine home directory, skipping volume migration");
+    // Check for legacy volumes BEFORE inspecting or pulling any container
+    // images so clean/modern installs never pay for `docker image inspect` or
+    // a 15s `docker pull alpine`.
+    let existing_volumes: Vec<&VolumeMigration> = VOLUME_MIGRATIONS
+        .iter()
+        .filter(|m| volume_exists(m.volume_name))
+        .collect();
+    if existing_volumes.is_empty() {
+        info!("No legacy auth volumes found, skipping volume migration");
         return Ok(());
-    };
+    }
 
     // Find a locally available image to use for extraction. Avoids pulling
     // images (which can fail if Docker's credential helper has keychain issues).
@@ -206,15 +199,16 @@ pub fn run() -> Result<()> {
             img
         }
         None => {
-            // Try pulling alpine as a last resort, with a timeout so we don't hang
-            // on slow/absent networks.
+            // Try pulling alpine as a last resort, with a process-group timeout
+            // so we don't hang on slow/absent networks or orphan children.
             info!("No local images found, attempting to pull alpine (15s timeout)");
-            let pull = Command::new("docker")
-                .args(["pull", "alpine"])
-                .spawn()
-                .and_then(|child| wait_with_timeout(child, std::time::Duration::from_secs(15)));
-            match pull {
-                Ok(status) if status.success() => "alpine".to_string(),
+            let mut pull_cmd = Command::new("docker");
+            pull_cmd.args(["pull", "alpine"]).stdin(Stdio::null());
+            match crate::process::run_with_timeout_process_group(
+                &mut pull_cmd,
+                Duration::from_secs(15),
+            ) {
+                Ok(Some(output)) if output.status.success() => "alpine".to_string(),
                 _ => {
                     tracing::warn!(target: "migrations",
                         "No container images available for volume migration. \
@@ -226,11 +220,7 @@ pub fn run() -> Result<()> {
         }
     };
 
-    for migration in VOLUME_MIGRATIONS {
-        if !volume_exists(migration.volume_name) {
-            continue;
-        }
-
+    for migration in existing_volumes {
         let sandbox_dir = home.join(migration.sandbox_rel);
 
         info!(
@@ -239,7 +229,7 @@ pub fn run() -> Result<()> {
             sandbox_dir.display()
         );
 
-        // Extract to a temp dir first, then merge only missing files.
+        // Extract to a private temp dir first, then merge only missing files.
         let tmp = match extract_volume_to_temp(migration.volume_name, &image) {
             Ok(t) => t,
             Err(e) => {
@@ -248,7 +238,7 @@ pub fn run() -> Result<()> {
             }
         };
 
-        match merge_into(&tmp, &sandbox_dir) {
+        match merge_into(tmp.path(), &sandbox_dir) {
             Ok(n) => {
                 info!(
                     "Merged {} new file(s) from volume {} into {}",
@@ -265,12 +255,128 @@ pub fn run() -> Result<()> {
                 );
             }
         }
-
-        // Clean up temp dir.
-        if let Err(e) = std::fs::remove_dir_all(&tmp) {
-            tracing::debug!(target: "migrations", "Failed to clean up temp dir {}: {}", tmp.display(), e);
-        }
+        // `tmp` drops here, automatically removing the private extraction dir.
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    #[test]
+    fn merge_into_copies_missing_files_and_preserves_existing() {
+        let src = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+
+        std::fs::create_dir_all(src.path().join("nested")).unwrap();
+        std::fs::write(src.path().join("creds.json"), "from-volume").unwrap();
+        std::fs::write(src.path().join("nested/token.txt"), "new-token").unwrap();
+
+        // Pre-existing file in dest must NOT be overwritten.
+        std::fs::write(dest.path().join("creds.json"), "already-present").unwrap();
+
+        let copied = merge_into(src.path(), dest.path()).unwrap();
+        assert_eq!(copied, 1);
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("creds.json")).unwrap(),
+            "already-present"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("nested/token.txt")).unwrap(),
+            "new-token"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn skips_image_inspect_and_pull_when_no_legacy_volumes_exist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("docker.log");
+        let shim = dir.path().join("docker");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}\nif [ \"$1\" = \"info\" ]; then exit 0; fi\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_path = std::env::var("PATH").unwrap_or_default();
+        unsafe {
+            std::env::set_var("PATH", format!("{}:{}", dir.path().display(), prev_path));
+        }
+        let home = TempDir::new().unwrap();
+        run_in(home.path()).unwrap();
+        unsafe {
+            std::env::set_var("PATH", &prev_path);
+        }
+
+        let invocations = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !invocations.contains("image inspect") && !invocations.contains("pull "),
+            "must not inspect or pull images when no legacy volumes exist: {invocations:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn extracts_existing_volume_via_private_tempdir_and_merges() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("docker.log");
+        let shim = dir.path().join("docker");
+        // Fake docker shim: reports aoe-claude-auth exists, alpine image exists,
+        // and on `docker run` writes a credential file into the mounted `/host` dir.
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$@\" >> {log}\n\
+                 if [ \"$1\" = \"info\" ]; then exit 0; fi\n\
+                 if [ \"$1\" = \"volume\" ] && [ \"$2\" = \"inspect\" ] && [ \"$3\" = \"aoe-claude-auth\" ]; then exit 0; fi\n\
+                 if [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ] && [ \"$3\" = \"alpine\" ]; then exit 0; fi\n\
+                 if [ \"$1\" = \"run\" ]; then\n\
+                   for arg in \"$@\"; do\n\
+                     case \"$arg\" in\n\
+                       *:/host) host_dir=${{arg%:/host}}; printf 'secret' > \"$host_dir/.credentials.json\"; exit 0 ;;\n\
+                     esac\n\
+                   done\n\
+                 fi\n\
+                 exit 1\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_path = std::env::var("PATH").unwrap_or_default();
+        unsafe {
+            std::env::set_var("PATH", format!("{}:{}", dir.path().display(), prev_path));
+        }
+        let home = TempDir::new().unwrap();
+        run_in(home.path()).unwrap();
+        unsafe {
+            std::env::set_var("PATH", &prev_path);
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".claude/sandbox/.credentials.json")).unwrap(),
+            "secret"
+        );
+        let invocations = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !invocations.contains("aoe-migration-aoe-claude-auth"),
+            "must not use predictable /tmp/aoe-migration-<vol> path: {invocations:?}"
+        );
+    }
 }

@@ -6,60 +6,27 @@
 //! mirroring the requires-elevation settings fields.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::AppState;
+use super::{error_response, mutation_gate, read_only_response, AppState};
 use crate::plugin;
 use crate::plugin::install::OperationLog;
-use crate::server::auth::{handler_elevated, AuthenticatedSession, LoopbackTrusted};
+use crate::server::auth::{AuthenticatedSession, LoopbackTrusted};
 
 const CAP_COMPOSER_READ: &str = "composer.read";
-
-fn error_response(status: StatusCode, code: &str, message: String) -> Response {
-    (status, Json(json!({ "error": code, "message": message }))).into_response()
-}
-
-/// Resolve the read-only and elevation gates shared by every mutation.
-/// Elevation goes through `handler_elevated`, so a loopback-trusted
-/// caller passes without a session (#2610): the loopback bypass paths
-/// never insert `AuthenticatedSession`, and treating that as
-/// not-elevated made these mutations unreachable from localhost.
-async fn mutation_gate(
-    state: &AppState,
-    session: Option<&AuthenticatedSession>,
-    loopback_trusted: bool,
-) -> Result<(), Response> {
-    if state.read_only {
-        return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "read_only",
-            "Server is in read-only mode".into(),
-        ));
-    }
-    // CityHall renders the Plugins tab read-only: install / uninstall / enable /
-    // update all mutate host-side state (an install runs arbitrary code from a
-    // client-supplied source), and elevation is no barrier for a locked-down
-    // user who holds the passphrase or runs with `--auth=none`. See #7.
-    if let Some(resp) = super::cityhall_block(state) {
-        return Err(resp);
-    }
-    if !handler_elevated(state, session, loopback_trusted).await {
-        return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "elevation_required",
-            "Re-enter the passphrase to continue".into(),
-        ));
-    }
-    Ok(())
-}
+const MAX_PLUGIN_ICON_BYTES: usize = 2 * 1024 * 1024;
 
 /// `GET /api/plugins`: every known plugin plus load errors.
 pub async fn list_plugins() -> Json<serde_json::Value> {
@@ -101,6 +68,46 @@ fn content_type_for_icon(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug)]
+enum IconReadError {
+    NotFound,
+    TooLarge,
+}
+
+/// Open and read a plugin's icon beneath its install directory using a
+/// `cap_std` capability handle, rejecting directories/special files and capping
+/// reads at `max_bytes`.
+fn read_plugin_icon(
+    dir: &std::path::Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<(&'static str, Vec<u8>), IconReadError> {
+    let target = resolve_plugin_icon_path(dir, rel).ok_or(IconReadError::NotFound)?;
+    let content_type = content_type_for_icon(&target).ok_or(IconReadError::NotFound)?;
+    let root = dir.canonicalize().map_err(|_| IconReadError::NotFound)?;
+    let rel_canonical = target
+        .strip_prefix(&root)
+        .map_err(|_| IconReadError::NotFound)?;
+    let cap_dir =
+        Dir::open_ambient_dir(&root, ambient_authority()).map_err(|_| IconReadError::NotFound)?;
+    let mut file = cap_dir
+        .open(rel_canonical)
+        .map_err(|_| IconReadError::NotFound)?;
+    let meta = file.metadata().map_err(|_| IconReadError::NotFound)?;
+    if !meta.is_file() {
+        return Err(IconReadError::NotFound);
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| IconReadError::NotFound)?;
+    if bytes.len() > max_bytes {
+        return Err(IconReadError::TooLarge);
+    }
+    Ok((content_type, bytes))
+}
+
 /// `GET /api/plugins/{id}/icon`: stream an installed plugin's `icon_asset`
 /// from its install directory. Mirrors `serve_sound_file`'s allowlist-then-read
 /// shape: the manifest path is re-validated and re-joined against the
@@ -115,19 +122,13 @@ pub async fn serve_plugin_icon(Path(id): Path<String>) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let resolved = tokio::task::spawn_blocking(move || resolve_plugin_icon_path(&dir, &rel)).await;
-    let path = match resolved {
-        Ok(Some(p)) => p,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-
-    let Some(content_type) = content_type_for_icon(&path) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let read =
+        tokio::task::spawn_blocking(move || read_plugin_icon(&dir, &rel, MAX_PLUGIN_ICON_BYTES))
+            .await;
+    let (content_type, bytes) = match read {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(IconReadError::TooLarge)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Ok(Err(IconReadError::NotFound)) | Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
 
     (
@@ -135,6 +136,7 @@ pub async fn serve_plugin_icon(Path(id): Path<String>) -> Response {
         [
             (axum::http::header::CONTENT_TYPE, content_type),
             (axum::http::header::CACHE_CONTROL, "private, max-age=3600"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         bytes,
     )
@@ -281,24 +283,24 @@ pub struct PluginActionBody {
 pub async fn invoke_plugin_action(
     State(state): State<std::sync::Arc<AppState>>,
     Path(id): Path<String>,
-    Json(body): Json<PluginActionBody>,
+    body: Result<Json<PluginActionBody>, JsonRejection>,
 ) -> Response {
     if state.read_only {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "read_only",
-            "Server is in read-only mode".into(),
-        );
+        return read_only_response();
     }
     // Plugin panes are hidden in CityHall (plugins are display only).
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
     let Some(host) = state.plugin_host.as_ref() else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "no_host",
-            "Plugin host is not running".into(),
+            "Plugin host is not running",
         );
     };
     // Read the UI revision before forwarding, not the value the dashboard
@@ -363,19 +365,19 @@ pub struct InvokeCommandBody {
 pub async fn invoke_plugin_command(
     State(state): State<std::sync::Arc<AppState>>,
     Path(fqid): Path<String>,
-    Json(body): Json<InvokeCommandBody>,
+    body: Result<Json<InvokeCommandBody>, JsonRejection>,
 ) -> Response {
     if state.read_only {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "read_only",
-            "Server is in read-only mode".into(),
-        );
+        return read_only_response();
     }
     // Plugin commands are not surfaced in CityHall (plugins are display only).
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
     // Resolve fqid -> (plugin_id, has_action). Plugin ids contain dots, so match
     // against the registry rather than string-splitting the fqid.
     let mut resolved: Option<(String, bool)> = None;
@@ -420,7 +422,7 @@ pub async fn invoke_plugin_command(
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "no_host",
-            "Plugin host is not running".into(),
+            "Plugin host is not running",
         );
     };
     let params = json!({ "command": fqid, "session_id": body.session_id });
@@ -468,11 +470,11 @@ pub async fn plugin_update_preview(
     Path(id): Path<String>,
 ) -> Response {
     if state.read_only {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "read_only",
-            "Server is in read-only mode".into(),
-        );
+        return read_only_response();
+    }
+    // Plugin updates are hidden and closed in CityHall (plugins are display only).
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
     }
     match plugin::install::preview_update(&id).await {
         Ok(preview) => Json(preview).into_response(),
@@ -501,11 +503,15 @@ pub async fn apply_plugin_update(
     session: Option<axum::Extension<AuthenticatedSession>>,
     loopback: Option<axum::Extension<LoopbackTrusted>>,
     Path(id): Path<String>,
-    Json(body): Json<ApplyUpdateBody>,
+    body: Result<Json<ApplyUpdateBody>, JsonRejection>,
 ) -> Response {
     if let Err(resp) = mutation_gate(&state, session.as_deref(), loopback.is_some()).await {
         return resp;
     }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
     let plugin_id = id.clone();
     let fingerprint = body.expected_fingerprint;
     start_job(state, PluginJobKind::Update, id, move |log| async move {
@@ -530,11 +536,15 @@ pub async fn dismiss_plugin_update(
     session: Option<axum::Extension<AuthenticatedSession>>,
     loopback: Option<axum::Extension<LoopbackTrusted>>,
     Path(id): Path<String>,
-    Json(body): Json<DismissUpdateBody>,
+    body: Result<Json<DismissUpdateBody>, JsonRejection>,
 ) -> Response {
     if let Err(resp) = mutation_gate(&state, session.as_deref(), loopback.is_some()).await {
         return resp;
     }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
     let result = tokio::task::spawn_blocking(move || {
         plugin::install::dismiss_update(&id, &body.fingerprint)
     })
@@ -557,11 +567,15 @@ pub async fn set_plugin_enabled(
     session: Option<axum::Extension<AuthenticatedSession>>,
     loopback: Option<axum::Extension<LoopbackTrusted>>,
     Path(id): Path<String>,
-    Json(body): Json<SetEnabledBody>,
+    body: Result<Json<SetEnabledBody>, JsonRejection>,
 ) -> Response {
     if let Err(resp) = mutation_gate(&state, session.as_deref(), loopback.is_some()).await {
         return resp;
     }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
     let result =
         tokio::task::spawn_blocking(move || plugin::install::set_enabled(&id, body.enabled)).await;
     match result {
@@ -645,6 +659,35 @@ impl Default for PluginJobRegistry {
     }
 }
 
+enum BeginJobError {
+    AlreadyActive,
+    DirUnavailable(anyhow::Error),
+}
+
+struct ActiveJobGuard {
+    jobs: std::sync::Arc<PluginJobRegistry>,
+    id: String,
+    finished: bool,
+}
+
+impl ActiveJobGuard {
+    fn finish(mut self, result: anyhow::Result<()>) {
+        self.finished = true;
+        self.jobs.finish(&self.id, result);
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.jobs.finish(
+                &self.id,
+                Err(anyhow::anyhow!("plugin lifecycle job panicked")),
+            );
+        }
+    }
+}
+
 impl PluginJobRegistry {
     pub fn new() -> Self {
         Self {
@@ -653,27 +696,35 @@ impl PluginJobRegistry {
         }
     }
 
-    /// Begin a job if no other lifecycle mutation is active. Returns the job id
-    /// and its log path, or `None` if one is already running.
-    fn begin(&self, kind: PluginJobKind, target: String) -> Option<(String, PathBuf)> {
+    fn lock_jobs(&self) -> std::sync::MutexGuard<'_, HashMap<String, PluginJob>> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Begin a job if no other lifecycle mutation is active. Returns the job id,
+    /// its log path, and any stale finished-job log paths to unlink off-thread.
+    fn begin(
+        &self,
+        kind: PluginJobKind,
+        target: String,
+    ) -> Result<(String, PathBuf, Vec<PathBuf>), BeginJobError> {
         if self
             .active
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return None;
+            return Err(BeginJobError::AlreadyActive);
         }
         let log_path = match plugin::plugins_dir() {
             Ok(dir) => dir
                 .join("jobs")
                 .join(format!("{}.log", uuid::Uuid::new_v4())),
-            Err(_) => {
+            Err(e) => {
                 self.active.store(false, Ordering::SeqCst);
-                return None;
+                return Err(BeginJobError::DirUnavailable(e));
             }
         };
         let id = uuid::Uuid::new_v4().to_string();
-        self.prune();
+        let stale_logs = self.prune_stale_entries();
         let job = PluginJob {
             id: id.clone(),
             kind,
@@ -683,13 +734,13 @@ impl PluginJobRegistry {
             finished_at: None,
             log_path: log_path.clone(),
         };
-        self.jobs.lock().unwrap().insert(id.clone(), job);
-        Some((id, log_path))
+        self.lock_jobs().insert(id.clone(), job);
+        Ok((id, log_path, stale_logs))
     }
 
     /// Mark a job done and release the single-active guard.
     fn finish(&self, id: &str, result: anyhow::Result<()>) {
-        if let Some(job) = self.jobs.lock().unwrap().get_mut(id) {
+        if let Some(job) = self.lock_jobs().get_mut(id) {
             job.finished_at = Some(chrono::Utc::now().timestamp());
             job.status = match result {
                 Ok(()) => PluginJobStatus::Succeeded,
@@ -702,26 +753,31 @@ impl PluginJobRegistry {
     }
 
     pub fn get(&self, id: &str) -> Option<PluginJob> {
-        self.jobs.lock().unwrap().get(id).cloned()
+        self.lock_jobs().get(id).cloned()
     }
 
-    /// Drop finished jobs older than the TTL and remove their log files.
-    fn prune(&self) {
+    /// Drop finished jobs older than the TTL from the in-memory map and return
+    /// their log paths so filesystem removal happens outside the mutex and off
+    /// the async executor.
+    fn prune_stale_entries(&self) -> Vec<PathBuf> {
         let cutoff = chrono::Utc::now().timestamp() - FINISHED_JOB_TTL_SECS;
-        self.jobs.lock().unwrap().retain(|_, job| {
+        let mut stale_paths = Vec::new();
+        self.lock_jobs().retain(|_, job| {
             let stale = job.finished_at.is_some_and(|t| t < cutoff);
             if stale {
-                let _ = std::fs::remove_file(&job.log_path);
+                stale_paths.push(job.log_path.clone());
             }
             !stale
         });
+        stale_paths
     }
 }
 
 /// Begin a lifecycle job, spawn its work, and return `202 { job_id }`. Returns
-/// `409` when another lifecycle mutation is already running. The work runs in a
-/// detached task; its build output and host-side progress lines land in the job
-/// log file, which the dashboard tails via `plugin_job_status`.
+/// `409` when another lifecycle mutation is already running, or `500` if the
+/// plugins directory cannot be resolved. The work runs in a detached task; its
+/// build output and host-side progress lines land in the job log file, which
+/// the dashboard tails via `plugin_job_status`.
 // ponytail: install/update run their (synchronous) build inside this async
 // task, parking one runtime worker for the build's duration. The single-active
 // guard caps that at one parked worker; switch to a dedicated blocking thread
@@ -736,21 +792,46 @@ where
     F: FnOnce(OperationLog) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
-    let Some((job_id, log_path)) = state.plugin_jobs.begin(kind, target) else {
-        return error_response(
-            StatusCode::CONFLICT,
-            "plugin_job_active",
-            "Another plugin operation is already running".into(),
-        );
+    let (job_id, log_path, stale_logs) = match state.plugin_jobs.begin(kind, target) {
+        Ok(tuple) => tuple,
+        Err(BeginJobError::AlreadyActive) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "plugin_job_active",
+                "Another plugin operation is already running",
+            );
+        }
+        Err(BeginJobError::DirUnavailable(e)) => {
+            tracing::error!(target: "http.api.plugins", "failed to resolve plugins dir: {e:#}");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("Failed to resolve plugins directory: {e:#}"),
+            );
+        }
     };
+    if !stale_logs.is_empty() {
+        tokio::task::spawn_blocking(move || {
+            for path in stale_logs {
+                let _ = std::fs::remove_file(path);
+            }
+        });
+    }
     let jobs = state.plugin_jobs.clone();
     let id = job_id.clone();
     tokio::spawn(async move {
+        // RAII guard ensures `active` is released and the job is marked Failed
+        // even if `run` panics or the task is cancelled.
+        let guard = ActiveJobGuard {
+            jobs,
+            id,
+            finished: false,
+        };
         let result = match OperationLog::file(&log_path) {
             Ok(log) => run(log).await,
             Err(e) => Err(e),
         };
-        jobs.finish(&id, result);
+        guard.finish(result);
     });
     (StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))).into_response()
 }
@@ -766,19 +847,19 @@ pub struct InstallPreviewBody {
 /// powers the approval UI (elevation is required on the actual install).
 pub async fn preview_plugin_install(
     State(state): State<std::sync::Arc<AppState>>,
-    Json(body): Json<InstallPreviewBody>,
+    body: Result<Json<InstallPreviewBody>, JsonRejection>,
 ) -> Response {
     if state.read_only {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "read_only",
-            "Server is in read-only mode".into(),
-        );
+        return read_only_response();
     }
     // The marketplace / install flow is hidden and closed in CityHall.
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
     match plugin::install::preview_install(&body.source).await {
         Ok(consent) => Json(consent).into_response(),
         Err(e) => error_response(StatusCode::BAD_GATEWAY, "preview_failed", format!("{e:#}")),
@@ -800,11 +881,15 @@ pub async fn start_plugin_install(
     State(state): State<std::sync::Arc<AppState>>,
     session: Option<axum::Extension<AuthenticatedSession>>,
     loopback: Option<axum::Extension<LoopbackTrusted>>,
-    Json(body): Json<StartInstallBody>,
+    body: Result<Json<StartInstallBody>, JsonRejection>,
 ) -> Response {
     if let Err(resp) = mutation_gate(&state, session.as_deref(), loopback.is_some()).await {
         return resp;
     }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
     let source = body.source.clone();
     let fingerprint = body.expected_fingerprint;
     start_job(
@@ -902,13 +987,17 @@ mod tests {
     #[test]
     fn registry_allows_one_active_job_then_releases_on_finish() {
         let reg = PluginJobRegistry::new();
-        let (id1, _) = reg
+        let (id1, _, _) = reg
             .begin(PluginJobKind::Install, "gh:a/b".into())
+            .ok()
             .expect("first job begins");
         // A second lifecycle mutation is rejected while one is active: config
         // and lockfile writes are not concurrency-safe.
         assert!(
-            reg.begin(PluginJobKind::Uninstall, "x".into()).is_none(),
+            matches!(
+                reg.begin(PluginJobKind::Uninstall, "x".into()),
+                Err(BeginJobError::AlreadyActive)
+            ),
             "second job rejected while one is active"
         );
         assert!(matches!(
@@ -924,13 +1013,154 @@ mod tests {
 
         // The guard is released, so a new job can begin and a failure records
         // its message.
-        let (id2, _) = reg
+        let (id2, _, _) = reg
             .begin(PluginJobKind::Update, "gh:c/d".into())
+            .ok()
             .expect("job begins after the prior one finished");
         reg.finish(&id2, Err(anyhow::anyhow!("boom")));
         match reg.get(&id2).unwrap().status {
             PluginJobStatus::Failed { error } => assert!(error.contains("boom"), "{error}"),
             other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn start_job_releases_lock_and_marks_failed_on_task_panic() {
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let resp = start_job(
+            std::sync::Arc::clone(&state),
+            PluginJobKind::Install,
+            "gh:panic/test".into(),
+            |_log| async move {
+                panic!("simulated plugin job panic");
+            },
+        );
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let job_id = v["job_id"].as_str().expect("job_id").to_string();
+
+        // Wait briefly for the spawned task to panic and unwind ActiveJobGuard.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let status = loop {
+            if let Some(job) = state.plugin_jobs.get(&job_id) {
+                if !matches!(job.status, PluginJobStatus::Running) {
+                    break job.status;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for panicked job to mark failed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(
+            matches!(status, PluginJobStatus::Failed { ref error } if error.contains("panicked")),
+            "expected Failed(panicked), got {status:?}"
+        );
+
+        // Subsequent job MUST succeed rather than being permanently locked out with 409.
+        let (id2, _, _) = state
+            .plugin_jobs
+            .begin(PluginJobKind::Update, "gh:after/panic".into())
+            .ok()
+            .expect("next job must not be permanently locked out");
+        state.plugin_jobs.finish(&id2, Ok(()));
+    }
+
+    #[test]
+    fn read_plugin_icon_enforces_regular_file_and_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory named `dir.png` must be rejected (is_file check).
+        std::fs::create_dir(dir.path().join("dir.png")).unwrap();
+        assert!(matches!(
+            read_plugin_icon(dir.path(), "dir.png", 1024),
+            Err(IconReadError::NotFound)
+        ));
+
+        // Oversized icon must return TooLarge instead of reading unbounded bytes.
+        std::fs::write(dir.path().join("big.png"), vec![0u8; 2048]).unwrap();
+        assert!(matches!(
+            read_plugin_icon(dir.path(), "big.png", 1024),
+            Err(IconReadError::TooLarge)
+        ));
+
+        // Normal file within cap succeeds.
+        std::fs::write(dir.path().join("ok.png"), b"pngdata").unwrap();
+        let (ct, bytes) = read_plugin_icon(dir.path(), "ok.png", 1024).expect("reads icon");
+        assert_eq!(ct, "image/png");
+        assert_eq!(bytes, b"pngdata");
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn plugin_update_preview_blocked_in_cityhall_mode() {
+        let state = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        let resp = plugin_update_preview(State(state), Path("dev.example.p".into())).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn plugin_mutations_return_403_read_only_on_malformed_json() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::routing::post;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let mut raw = std::sync::Arc::try_unwrap(
+            crate::server::test_support::build_test_app_state(Vec::new()),
+        )
+        .ok()
+        .expect("unique test AppState");
+        raw.read_only = true;
+        let state = std::sync::Arc::new(raw);
+
+        let app = Router::new()
+            .route("/api/plugins/{id}/action", post(invoke_plugin_action))
+            .route(
+                "/api/plugins/commands/{fqid}/invoke",
+                post(invoke_plugin_command),
+            )
+            .route("/api/plugins/{id}/update/apply", post(apply_plugin_update))
+            .route(
+                "/api/plugins/{id}/update/dismiss",
+                post(dismiss_plugin_update),
+            )
+            .route("/api/plugins/{id}/enabled", post(set_plugin_enabled))
+            .route("/api/plugins/install/preview", post(preview_plugin_install))
+            .route("/api/plugins/install", post(start_plugin_install))
+            .with_state(state);
+
+        for uri in [
+            "/api/plugins/p1/action",
+            "/api/plugins/commands/plugin.p1.run/invoke",
+            "/api/plugins/p1/update/apply",
+            "/api/plugins/p1/update/dismiss",
+            "/api/plugins/p1/enabled",
+            "/api/plugins/install/preview",
+            "/api/plugins/install",
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from("{not-valid-json"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{uri} must return 403 read_only before JSON parsing, not 422"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["error"], "read_only", "{uri} body={v}");
         }
     }
 

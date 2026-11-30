@@ -284,14 +284,33 @@ fn parse_ssh_config_recursive(
             chunk.clear();
         };
 
+    let mut active_host_header: Option<String> = None;
     for raw_line in content.lines() {
         if let Some((key, value)) = split_ssh_directive(raw_line) {
-            if key == "include" {
-                flush_chunk(&mut chunk, out, seen_aliases);
-                for included in resolve_include_patterns(value, base_dir) {
-                    parse_ssh_config_recursive(&included, depth + 1, visited, out, seen_aliases);
+            match key.as_str() {
+                "host" | "match" => {
+                    active_host_header = Some(raw_line.to_string());
                 }
-                continue;
+                "include" => {
+                    flush_chunk(&mut chunk, out, seen_aliases);
+                    for included in resolve_include_patterns(value, base_dir) {
+                        parse_ssh_config_recursive(
+                            &included,
+                            depth + 1,
+                            visited,
+                            out,
+                            seen_aliases,
+                        );
+                    }
+                    // Preserve any enclosing `Host` / `Match` stanza so directives
+                    // appearing after `Include` inside that stanza stay attached.
+                    if let Some(ref header) = active_host_header {
+                        chunk.push_str(header);
+                        chunk.push('\n');
+                    }
+                    continue;
+                }
+                _ => {}
             }
         }
         chunk.push_str(raw_line);
@@ -462,5 +481,30 @@ Host bastion
         assert_eq!(merged[1].hostname.as_deref(), Some("10.0.0.1"));
         assert_eq!(merged[2].alias, "beta");
         assert!(!merged[2].recent);
+    }
+
+    #[test]
+    fn parse_ssh_config_file_preserves_host_stanza_after_include() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("extra.conf"),
+            "Host sidecar\n  HostName 10.0.0.99\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config"),
+            "Host prod\n  Include extra.conf\n  HostName 10.0.0.5\n  User deploy\n  Port 2222\n",
+        )
+        .unwrap();
+
+        let entries = parse_ssh_config_file(&dir.path().join("config"));
+        let prod = entries
+            .iter()
+            .find(|e| e.alias == "prod")
+            .expect("prod host should be parsed");
+        assert_eq!(prod.hostname.as_deref(), Some("10.0.0.5"));
+        assert_eq!(prod.user.as_deref(), Some("deploy"));
+        assert_eq!(prod.port, Some(2222));
+        assert!(entries.iter().any(|e| e.alias == "sidecar"));
     }
 }

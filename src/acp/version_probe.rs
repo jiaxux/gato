@@ -197,7 +197,7 @@ pub fn warning_for_probe(gate: VersionGate, probe: &ProbeStatus) -> Option<Versi
 }
 
 pub fn gates_needed_by_instances(instances: &[Instance]) -> Vec<VersionGate> {
-    let registry = AgentRegistry::with_defaults();
+    let registry = AgentRegistry::defaults();
     let mut seen = HashSet::new();
     let mut gates = Vec::new();
     // Only host-run structured sessions gate on the host toolchain. A

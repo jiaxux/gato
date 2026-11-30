@@ -25,10 +25,20 @@ import { AssistantRuntimeProvider, useExternalStoreRuntime, type ThreadMessageLi
 
 import { Composer } from "./Composer";
 
-function HarnessComposer({ sessionId }: { sessionId: string }) {
+const NO_MESSAGES: ThreadMessageLike[] = [];
+
+function HarnessComposer({
+  sessionId,
+  messages = NO_MESSAGES,
+  isRunning = false,
+}: {
+  sessionId: string;
+  messages?: ThreadMessageLike[];
+  isRunning?: boolean;
+}) {
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
-    messages: [],
-    isRunning: false,
+    messages,
+    isRunning,
     convertMessage: (m) => m,
     onNew: async () => {},
   });
@@ -188,5 +198,31 @@ describe("Composer per-session draft persistence", () => {
     // flush must still persist the text.
     unmount();
     expect(window.localStorage.getItem("acp:draft:sess-a")).toBe("typed then switched");
+  });
+
+  // P1 #9a: the store-sync effect used to re-run on every `aui` identity
+  // change. A store update (new messages / isRunning) landing after Send but
+  // before `composer.text` committed "" re-stamped the pre-send text into the
+  // draft ref, so the unmount flush wrote the just-sent prompt back.
+  it("does not resurrect a just-sent draft when the store churns before the clear commits", async () => {
+    const first = mountComposer("sess-churn");
+    fireEvent.change(first.textarea, { target: { value: "sent text" } });
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(window.localStorage.getItem("acp:draft:sess-churn")).toBe("sent text");
+
+    const sentTurn: ThreadMessageLike[] = [{ role: "user", content: "sent text" }];
+    act(() => {
+      fireEvent.click(first.getByLabelText("Send message"));
+      // Runtime churn right after the send, before timers flush setText("").
+      first.rerender(<HarnessComposer sessionId="sess-churn" messages={sentTurn} isRunning />);
+    });
+    first.unmount();
+    expect(window.localStorage.getItem("acp:draft:sess-churn") ?? "").toBe("");
+
+    const back = mountComposer("sess-churn");
+    await flushComposer();
+    expect(back.textarea.value).toBe("");
   });
 });

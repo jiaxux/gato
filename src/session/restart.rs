@@ -166,4 +166,16 @@ mod tests {
 
         assert!(!should_send_restart_wake(&outcome));
     }
+
+    #[test]
+    fn restart_wake_triggers_for_all_live_outcomes_and_suppresses_errors() {
+        assert!(should_send_restart_wake(&Ok(StartOutcome::Fresh)));
+        assert!(should_send_restart_wake(&Ok(StartOutcome::Resumed)));
+        assert!(should_send_restart_wake(&Ok(
+            StartOutcome::FreshAfterFailedResume {
+                sid: "sid-1".to_string(),
+            }
+        )));
+        assert!(!should_send_restart_wake(&Err("launch failed".to_string())));
+    }
 }

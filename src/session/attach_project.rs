@@ -158,15 +158,17 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// The branch a session's worktrees are on, if it has one.
 ///
-/// A single-repo worktree session records it on `worktree_info`, which is
-/// checked first; a multi-repo workspace session records it on
-/// `workspace_info`. A plain in-place session has neither: aoe never
-/// created a branch for it, so there is no session branch to mirror and
-/// [`branch_for_plain_session`] supplies one instead.
+/// A single-repo aoe-managed worktree session records it on `worktree_info`,
+/// which is checked first; a multi-repo workspace session records it on
+/// `workspace_info`. An unmanaged user worktree (`managed_by_aoe == false`)
+/// converts via `WorktreePrimary` (just like an in-place session, since we
+/// never move the user's checkout), so it also derives a fresh branch from
+/// [`branch_for_plain_session`] rather than reusing the checked-out branch.
 fn session_branch(instance: &super::Instance) -> Option<&str> {
     instance
         .worktree_info
         .as_ref()
+        .filter(|w| w.managed_by_aoe)
         .map(|w| w.branch.as_str())
         .or_else(|| instance.workspace_info.as_ref().map(|w| w.branch.as_str()))
 }
@@ -277,6 +279,7 @@ enum Conversion {
         primary: WorkspaceRepo,
         create_branch: bool,
         base: Option<String>,
+        init_submodules: bool,
     },
 }
 
@@ -317,10 +320,11 @@ fn plan_conversion(
     let primary_name = repo_leaf_name(&main_repo);
     let git_wt = GitWorktree::new(main_repo.clone())?;
     let config = super::repo_config::resolve_config_with_repo_or_warn(profile, &main_repo);
+    let short_id: String = instance.id.chars().take(8).collect();
     let workspace_dir = git_wt.compute_path(
         session_branch(instance).unwrap_or(&branch_for_plain_session(&instance.title)),
         &config.worktree.workspace_path_template,
-        &instance.id[..8.min(instance.id.len())],
+        &short_id,
     )?;
     if workspace_dir.exists() {
         bail!(
@@ -414,6 +418,7 @@ fn plan_conversion(
         },
         create_branch: plan.create,
         base: plan.base,
+        init_submodules: config.worktree.init_submodules,
     })
 }
 
@@ -611,11 +616,18 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
     let moved_to = (!matches!(conversion, Conversion::Append { .. }))
         .then(|| workspace_dir.to_string_lossy().to_string());
 
+    let mut warnings = Vec::new();
     let primary = match &conversion {
         Conversion::Append { .. } => None,
         Conversion::MoveIn { primary, from, .. } => {
             let to = PathBuf::from(&primary.worktree_path);
-            let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))?;
+            let primary_git = match GitWorktree::new(PathBuf::from(&primary.main_repo_path)) {
+                Ok(g) => g,
+                Err(e) => {
+                    undo.run();
+                    return Err(e.into());
+                }
+            };
             if let Err(e) = primary_git.move_worktree(from, &to) {
                 undo.run();
                 return Err(e).with_context(|| {
@@ -632,21 +644,29 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             primary,
             create_branch,
             base,
+            init_submodules: primary_init_submodules,
             ..
         } => {
             let to = PathBuf::from(&primary.worktree_path);
-            let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))?
-                .with_init_submodules(init_submodules);
-            if let Err(e) =
-                primary_git.create_worktree(&primary.branch, &to, *create_branch, base.as_deref())
+            let primary_git = match GitWorktree::new(PathBuf::from(&primary.main_repo_path)) {
+                Ok(g) => g.with_init_submodules(*primary_init_submodules),
+                Err(e) => {
+                    undo.run();
+                    return Err(e.into());
+                }
+            };
+            match primary_git.create_worktree(&primary.branch, &to, *create_branch, base.as_deref())
             {
-                undo.run();
-                return Err(e).with_context(|| {
-                    format!(
-                        "could not create a worktree for this session's own repo in {}",
-                        workspace_dir.display()
-                    )
-                });
+                Ok(w) => warnings.extend(w),
+                Err(e) => {
+                    undo.run();
+                    return Err(e).with_context(|| {
+                        format!(
+                            "could not create a worktree for this session's own repo in {}",
+                            workspace_dir.display()
+                        )
+                    });
+                }
             }
             undo.created_primary = Some((
                 primary.main_repo_path.clone(),
@@ -657,13 +677,13 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         }
     };
 
-    let warnings = match git_wt.create_worktree(
+    match git_wt.create_worktree(
         &plan.branch,
         &worktree_path,
         plan.create,
         plan.base.as_deref(),
     ) {
-        Ok(w) => w,
+        Ok(w) => warnings.extend(w),
         Err(e) => {
             undo.run();
             return Err(e)
@@ -855,11 +875,30 @@ pub fn attach_planned(
     let workspace = prepared.workspace_info.clone();
     let new_project_path = prepared.project_path().to_string();
     let converted = prepared.outcome.moved_to.is_some();
+    let expected_repo_count = instance.all_repos().len();
+    let expected_had_workspace = instance.workspace_info.is_some();
+    let expected_project_path = instance.project_path.clone();
     let persisted = storage.update(|instances, _groups| {
         let inst = instances
             .iter_mut()
             .find(|i| i.id == id)
             .with_context(|| format!("session not found: {id}"))?;
+        if inst.scratch
+            || matches!(
+                inst.status,
+                super::Status::Creating | super::Status::Deleting
+            )
+            || inst.is_trashed()
+            || inst.is_archived()
+        {
+            bail!("session '{id}' changed lifecycle state during attach");
+        }
+        if inst.all_repos().len() != expected_repo_count
+            || inst.workspace_info.is_some() != expected_had_workspace
+            || inst.project_path != expected_project_path
+        {
+            bail!("session '{id}' was modified concurrently during attach");
+        }
         inst.workspace_info = Some(workspace);
         if converted {
             // The session now works in the workspace directory, and its old
@@ -1681,5 +1720,228 @@ mod tests {
 
         // A plain in-place session has no aoe-created branch to mirror.
         assert_eq!(session_branch(&Instance::new("Plain", "/tmp/plain")), None);
+
+        // An unmanaged user worktree converts via WorktreePrimary like an
+        // in-place session and must not advertise its checked-out branch.
+        let mut unmanaged = Instance::new("UserWT", "/tmp/user-wt");
+        unmanaged.worktree_info = Some(WorktreeInfo {
+            branch: "user-branch".to_string(),
+            main_repo_path: "/tmp/src/backend".to_string(),
+            managed_by_aoe: false,
+            created_at: Utc::now(),
+            base_branch: None,
+        });
+        assert_eq!(session_branch(&unmanaged), None);
+    }
+
+    fn init_git_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        for args in [
+            ["config", "user.email", "test@example.com"],
+            ["config", "user.name", "Test User"],
+            ["config", "commit.gpgsign", "false"],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn worktree_primary_uses_primary_repo_init_submodules_and_utf8_id() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let primary_repo = root.path().join("primary");
+        let added_repo = root.path().join("added");
+        init_git_repo(&primary_repo);
+        init_git_repo(&added_repo);
+
+        // Primary repo sets init_submodules = true; added repo sets init_submodules = false.
+        let primary_cfg = primary_repo.join(".agent-of-empires");
+        std::fs::create_dir_all(&primary_cfg).unwrap();
+        std::fs::write(
+            primary_cfg.join("config.toml"),
+            "[worktree]\ninit_submodules = true\n",
+        )
+        .unwrap();
+        let added_cfg = added_repo.join(".agent-of-empires");
+        std::fs::create_dir_all(&added_cfg).unwrap();
+        std::fs::write(
+            added_cfg.join("config.toml"),
+            "[worktree]\ninit_submodules = false\n",
+        )
+        .unwrap();
+        // Commit the config files so primary_repo is clean.
+        for repo in [&primary_repo, &added_repo] {
+            assert!(std::process::Command::new("git")
+                .args(["add", "."])
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .status
+                .success());
+            assert!(std::process::Command::new("git")
+                .args(["commit", "-m", "add config"])
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+
+        let mut inst = Instance::new("My Task", primary_repo.to_str().unwrap());
+        // Non-ASCII ID must not panic when taking 8 chars for workspace template.
+        inst.id = "éééééééé-extra".to_string();
+
+        let attach_plan = plan(&inst, "default", &added_repo, ExistingBranch::Refuse).unwrap();
+        assert!(!attach_plan.init_submodules);
+        match &attach_plan.conversion {
+            Conversion::WorktreePrimary {
+                init_submodules, ..
+            } => assert!(
+                *init_submodules,
+                "WorktreePrimary must use primary repo's init_submodules, not added repo's"
+            ),
+            _ => panic!("expected WorktreePrimary conversion"),
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn execute_rolls_back_workspace_dir_when_primary_git_open_fails() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let primary_repo = root.path().join("primary");
+        let added_repo = root.path().join("added");
+        init_git_repo(&primary_repo);
+        init_git_repo(&added_repo);
+
+        let inst = Instance::new("Rollback Test", primary_repo.to_str().unwrap());
+        let attach_plan = plan(&inst, "default", &added_repo, ExistingBranch::Refuse).unwrap();
+        let ws_dir = attach_plan.workspace_dir().to_path_buf();
+        assert!(!ws_dir.exists());
+
+        // Remove primary repo's .git before execute so GitWorktree::new fails
+        // after create_dir_all(&workspace_dir).
+        std::fs::remove_dir_all(primary_repo.join(".git")).unwrap();
+
+        assert!(execute(&inst, attach_plan).is_err());
+        assert!(
+            !ws_dir.exists(),
+            "workspace_dir must be rolled back when primary GitWorktree::new fails"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unmanaged_worktree_conversion_keeps_branches_consistent() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let primary_repo = root.path().join("primary");
+        let added_repo = root.path().join("added");
+        init_git_repo(&primary_repo);
+        init_git_repo(&added_repo);
+
+        let user_wt = root.path().join("user-wt");
+        assert!(std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "user-custom",
+                user_wt.to_str().unwrap(),
+            ])
+            .current_dir(&primary_repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        let mut inst = Instance::new("Feature Work", user_wt.to_str().unwrap());
+        inst.worktree_info = Some(WorktreeInfo {
+            branch: "user-custom".to_string(),
+            main_repo_path: primary_repo.to_string_lossy().to_string(),
+            managed_by_aoe: false,
+            created_at: Utc::now(),
+            base_branch: None,
+        });
+
+        let attach_plan = plan(&inst, "default", &added_repo, ExistingBranch::Refuse).unwrap();
+        let prepared = execute(&inst, attach_plan).unwrap();
+        let expected_branch = branch_for_plain_session("Feature Work");
+        assert_eq!(prepared.workspace_info.branch, expected_branch);
+        assert_eq!(prepared.workspace_info.repos.len(), 2);
+        assert_eq!(prepared.workspace_info.repos[0].branch, expected_branch);
+        assert_eq!(prepared.workspace_info.repos[1].branch, expected_branch);
+        prepared.rollback();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn attach_planned_rejects_and_rolls_back_on_concurrent_mutation() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let primary_repo = root.path().join("primary");
+        let added_repo = root.path().join("added");
+        init_git_repo(&primary_repo);
+        init_git_repo(&added_repo);
+
+        let storage = Storage::new_unwatched("default").unwrap();
+        let inst = Instance::new("Concurrent", primary_repo.to_str().unwrap());
+        let id = inst.id.clone();
+        let inst_seed = inst.clone();
+        storage
+            .update(|instances, _| {
+                instances.push(inst_seed);
+                Ok(())
+            })
+            .unwrap();
+
+        let attach_plan = plan(&inst, "default", &added_repo, ExistingBranch::Refuse).unwrap();
+        let ws_dir = attach_plan.workspace_dir().to_path_buf();
+
+        // Simulate concurrent archiving/deletion between plan() and attach_planned().
+        storage
+            .update(|instances, _| {
+                instances.iter_mut().find(|i| i.id == id).unwrap().archive();
+                Ok(())
+            })
+            .unwrap();
+
+        let err = attach_planned(&storage, &id, &inst, attach_plan).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("lifecycle state"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !ws_dir.exists(),
+            "failed persist must roll back the created workspace_dir"
+        );
     }
 }

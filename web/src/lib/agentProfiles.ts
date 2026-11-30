@@ -183,104 +183,6 @@ const GEMINI: AgentProfile = {
   specialTitles: { skillNames: [], scheduleNames: [], harnessNames: [] },
 };
 
-const VIBE: AgentProfile = {
-  key: "vibe",
-  subagentToolNames: [],
-  capabilities: {
-    todos: false,
-    skills: false,
-    wakeup: false,
-    subagents: false,
-    legacyModeFallback: false,
-    heartbeatKeepalives: false,
-  },
-  parentMetaNamespaces: [],
-  mcpPrefixes: ["mcp__"],
-  aliases: {},
-  specialTitles: { skillNames: [], scheduleNames: [], harnessNames: [] },
-};
-
-const PI: AgentProfile = {
-  key: "pi",
-  subagentToolNames: [],
-  capabilities: {
-    todos: false,
-    skills: false,
-    wakeup: false,
-    subagents: false,
-    legacyModeFallback: false,
-    heartbeatKeepalives: false,
-  },
-  parentMetaNamespaces: [],
-  mcpPrefixes: ["mcp__"],
-  aliases: {},
-  specialTitles: { skillNames: [], scheduleNames: [], harnessNames: [] },
-};
-
-// Oh My Pi uses native ACP and emits standard ToolKind values for its tools.
-// Its parent linkage metadata is unobserved, so specialised cards and
-// indentation stay disabled. `/new` starts a fresh conversation.
-const OMP: AgentProfile = {
-  key: "omp",
-  subagentToolNames: [],
-  capabilities: {
-    todos: false,
-    skills: false,
-    wakeup: false,
-    subagents: false,
-    legacyModeFallback: false,
-    heartbeatKeepalives: false,
-  },
-  parentMetaNamespaces: [],
-  mcpPrefixes: ["mcp__"],
-  aliases: {},
-  specialTitles: { skillNames: [], scheduleNames: [], harnessNames: [] },
-};
-
-// Kimi Code (Moonshot AI) via native `kimi acp`. Kimi is Claude-influenced
-// (skills, plan mode, `mcp__` MCP naming), but its ACP tool-title surface
-// hasn't been verified hands-on, so specialised cards stay off and tools
-// render through the generic kind path. `/new` starts a fresh conversation,
-// mirroring the Rust KIMI profile.
-const KIMI: AgentProfile = {
-  key: "kimi",
-  subagentToolNames: [],
-  capabilities: {
-    todos: false,
-    skills: false,
-    wakeup: false,
-    subagents: false,
-    legacyModeFallback: false,
-    heartbeatKeepalives: false,
-  },
-  parentMetaNamespaces: [],
-  mcpPrefixes: ["mcp__"],
-  aliases: {},
-  specialTitles: { skillNames: [], scheduleNames: [], harnessNames: [] },
-};
-
-const ANTIGRAVITY: AgentProfile = {
-  key: "antigravity",
-  subagentToolNames: [],
-  capabilities: {
-    todos: false,
-    skills: false,
-    wakeup: false,
-    subagents: false,
-    legacyModeFallback: false,
-    heartbeatKeepalives: false,
-  },
-  parentMetaNamespaces: [],
-  mcpPrefixes: ["mcp__"],
-  aliases: {},
-  specialTitles: { skillNames: [], scheduleNames: [], harnessNames: [] },
-};
-
-const AOE_AGENT: AgentProfile = {
-  ...CLAUDE,
-  key: "aoe-agent",
-};
-
 /** Permissive fallback for unknown agent keys: kind-only dispatch with
  *  no claude-specific specials. Keeps custom or future agents working
  *  through the generic card path rather than crashing. */
@@ -299,6 +201,23 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
   mcpPrefixes: ["mcp__"],
   aliases: {},
   specialTitles: { skillNames: [], scheduleNames: [], harnessNames: [] },
+};
+
+function defaultProfileFor(key: string): AgentProfile {
+  return { ...DEFAULT_AGENT_PROFILE, key };
+}
+
+const VIBE: AgentProfile = defaultProfileFor("vibe");
+const PI: AgentProfile = defaultProfileFor("pi");
+// Oh My Pi uses native ACP and emits standard ToolKind values for its tools.
+const OMP: AgentProfile = defaultProfileFor("omp");
+// Kimi Code (Moonshot AI) via native `kimi acp`, mirroring the Rust KIMI profile.
+const KIMI: AgentProfile = defaultProfileFor("kimi");
+const ANTIGRAVITY: AgentProfile = defaultProfileFor("antigravity");
+
+const AOE_AGENT: AgentProfile = {
+  ...CLAUDE,
+  key: "aoe-agent",
 };
 
 const PROFILES: Record<string, AgentProfile> = {

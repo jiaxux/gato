@@ -382,4 +382,43 @@ describe("SkillsManager provenance tint", () => {
     expect(toneFor("mine")).toBe("primary");
     expect(toneFor("review")).toBe("neutral");
   });
+
+  it("clears stale detail/draft on skill switch so Save cannot overwrite skill B with skill A's body", async () => {
+    const secondManaged: SkillSummary = {
+      ...managed,
+      directory: "other-managed",
+      name: "Other Managed",
+      description: "Second managed skill",
+    };
+    let resolveSecond!: (d: SkillDetail | null) => void;
+    fetchSkills.mockResolvedValue(response([managed, secondManaged]));
+    fetchSkill.mockImplementation((_source, directory) => {
+      if (directory === "other-managed") {
+        return new Promise<SkillDetail | null>((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+      return Promise.resolve(detail(managed));
+    });
+
+    render(<SkillsManager />);
+    const editorA = (await screen.findByLabelText("SKILL.md content")) as HTMLTextAreaElement;
+    expect(editorA.value).toContain("name: mine");
+
+    // Switch to skill B while fetchSkill("other-managed") is still pending.
+    fireEvent.click(skillButton("other-managed"));
+
+    // Stale editor content from skill A must disappear immediately and Save must be disabled.
+    expect(screen.queryByLabelText("SKILL.md content")).toBeNull();
+    expect(screen.getByText("Loading skill...")).toBeTruthy();
+    const saveBtn = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    fireEvent.click(saveBtn);
+    expect(updateSkill).not.toHaveBeenCalled();
+
+    // Once skill B resolves, its own content renders.
+    resolveSecond(detail(secondManaged));
+    const editorB = (await screen.findByLabelText("SKILL.md content")) as HTMLTextAreaElement;
+    expect(editorB.value).toContain("name: other-managed");
+  });
 });

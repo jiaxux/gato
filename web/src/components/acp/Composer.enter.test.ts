@@ -51,6 +51,20 @@ describe("decideEnterAction (#1129)", () => {
 
   it("desktop + idle + plain Enter -> 'default' (primitive handles Send)", () => {
     expect(decideEnterAction(plainEnter, { isMobile: false, turnActive: false })).toBe("default");
+    expect(decideEnterAction(plainEnter, { isMobile: false, turnActive: false, browsing: false })).toBe("default");
+  });
+
+  it("desktop + idle + browsing the queue + plain Enter -> 'send' (edit in place, not onNew duplicate)", () => {
+    expect(decideEnterAction(plainEnter, { isMobile: false, turnActive: false, browsing: true })).toBe("send");
+    expect(decideEnterAction(plainEnter, { isMobile: false, turnActive: true, browsing: true })).toBe("send");
+    // Modifiers, IME and touch-primary still defer to the primitive.
+    expect(decideEnterAction({ ...plainEnter, shiftKey: true }, { isMobile: false, turnActive: false, browsing: true })).toBe(
+      "default",
+    );
+    expect(
+      decideEnterAction({ ...plainEnter, isComposing: true }, { isMobile: false, turnActive: false, browsing: true }),
+    ).toBe("default");
+    expect(decideEnterAction(plainEnter, { isMobile: true, turnActive: false, browsing: true })).toBe("default");
   });
 });
 

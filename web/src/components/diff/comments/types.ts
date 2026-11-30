@@ -55,12 +55,7 @@ export interface AnchoredComment {
   status: AnchorStatus;
   /** True when the current snippet for the comment's range no longer
    *  matches `comment.capturedSnippet`. Not surfaced in v1 UI but
-   *  computed in `anchor.ts` so a future "[changed]" chip can be added
+   *  computed in `anchorToContents.ts` so a future "[changed]" chip can be added
    *  without refactoring the matching logic. */
   contentChanged: boolean;
-  /** Index of the matching hunk when status === "active". */
-  hunkIndex?: number;
-  /** Row index inside the hunk where the comment card should be
-   *  rendered (last line of the range). */
-  endRowIndex?: number;
 }

@@ -113,8 +113,23 @@ fn load_cache() -> Option<UpdateCache> {
 fn save_cache(cache: &UpdateCache) -> Result<()> {
     let path = cache_path()?;
     let content = serde_json::to_string_pretty(cache)?;
-    fs::write(&path, content)?;
+    crate::session::atomic_write(&path, content.as_bytes())?;
     Ok(())
+}
+
+fn is_cache_fresh(
+    now: chrono::DateTime<chrono::Utc>,
+    checked_at: chrono::DateTime<chrono::Utc>,
+    max_age: chrono::Duration,
+    current_version: &str,
+    cached_latest: &str,
+) -> (bool, chrono::Duration, bool) {
+    let age = now - checked_at;
+    // Invalidate cache if current version is newer than cached latest
+    // (user upgraded and cache is stale), or if clock jumped backward (age < 0).
+    let current_is_newer = is_newer_version(current_version, cached_latest);
+    let fresh = age >= chrono::Duration::zero() && age < max_age && !current_is_newer;
+    (fresh, age, current_is_newer)
 }
 
 #[tracing::instrument(target = "update.fetch", skip_all, fields(current = %current_version, force))]
@@ -133,14 +148,16 @@ pub async fn check_for_update(current_version: &str, force: bool) -> Result<Upda
 
     if !force {
         if let Some(cache) = load_cache() {
-            let age = chrono::Utc::now() - cache.checked_at;
             let max_age = chrono::Duration::hours(UPDATE_CHECK_INTERVAL_HOURS as i64);
+            let (fresh, age, current_is_newer) = is_cache_fresh(
+                chrono::Utc::now(),
+                cache.checked_at,
+                max_age,
+                current_version,
+                &cache.latest_version,
+            );
 
-            // Invalidate cache if current version is newer than cached latest
-            // (user upgraded and cache is stale)
-            let current_is_newer = is_newer_version(current_version, &cache.latest_version);
-
-            if age < max_age && !current_is_newer {
+            if fresh {
                 tracing::info!(
                     target: "update.cache",
                     age_hours = age.num_hours(),
@@ -233,7 +250,15 @@ pub async fn check_for_update(current_version: &str, force: bool) -> Result<Upda
 #[tracing::instrument(target = "update.fetch", skip_all)]
 async fn fetch_releases(client: &crate::github::GitHubClient) -> Result<Vec<ReleaseInfo>> {
     let releases = client.list_releases(GITHUB_OWNER, GITHUB_REPO, 20).await?;
-    Ok(releases.into_iter().map(release_info_from).collect())
+    Ok(stable_releases_from(releases))
+}
+
+fn stable_releases_from(releases: Vec<crate::github::GitHubRelease>) -> Vec<ReleaseInfo> {
+    releases
+        .into_iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .map(release_info_from)
+        .collect()
 }
 
 fn release_info_from(release: crate::github::GitHubRelease) -> ReleaseInfo {
@@ -259,31 +284,102 @@ fn filter_releases(releases: Vec<ReleaseInfo>, from_version: Option<&str>) -> Ve
     match from_version {
         Some(from) => releases
             .into_iter()
-            .take_while(|r| r.version != from)
+            .filter(|r| is_newer_version(&r.version, from))
             .collect(),
         None => releases,
     }
 }
 
-pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
-    let latest_parts = version_parts(latest);
-    let current_parts = version_parts(current);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedVersion<'a> {
+    core: Vec<u32>,
+    prerelease: Option<&'a str>,
+}
 
-    for i in 0..latest_parts.len().max(current_parts.len()) {
-        let l = latest_parts.get(i).copied().unwrap_or(0);
-        let c = current_parts.get(i).copied().unwrap_or(0);
-        if l > c {
-            return true;
-        }
-        if l < c {
-            return false;
+fn parse_version(v: &str) -> Option<ParsedVersion<'_>> {
+    let trimmed = v.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return None;
+    }
+    let without_build = stripped
+        .split_once('+')
+        .map_or(stripped, |(before, _)| before);
+    let (core_str, prerelease) = match without_build.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
+        Some((core, _)) => (core, None),
+        None => (without_build, None),
+    };
+    if core_str.is_empty() {
+        return None;
+    }
+    let mut core = Vec::new();
+    for seg in core_str.split('.') {
+        core.push(seg.parse::<u32>().ok()?);
+    }
+    if core.is_empty() {
+        return None;
+    }
+    Some(ParsedVersion { core, prerelease })
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut a_it = a.split('.');
+    let mut b_it = b.split('.');
+    loop {
+        match (a_it.next(), b_it.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ai), Some(bi)) => {
+                let ord = match (ai.parse::<u64>(), bi.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ai.cmp(bi),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
         }
     }
-    false
+}
+
+fn cmp_versions(a: &ParsedVersion<'_>, b: &ParsedVersion<'_>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let len = a.core.len().max(b.core.len());
+    for i in 0..len {
+        let ac = a.core.get(i).copied().unwrap_or(0);
+        let bc = b.core.get(i).copied().unwrap_or(0);
+        match ac.cmp(&bc) {
+            Ordering::Equal => {}
+            non_eq => return non_eq,
+        }
+    }
+    match (a.prerelease, b.prerelease) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(ap), Some(bp)) => cmp_prerelease(ap, bp),
+    }
+}
+
+pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
+    let (Some(latest_parsed), Some(current_parsed)) =
+        (parse_version(latest), parse_version(current))
+    else {
+        return false;
+    };
+    cmp_versions(&latest_parsed, &current_parsed) == std::cmp::Ordering::Greater
 }
 
 fn version_parts(v: &str) -> Vec<u32> {
-    v.split('.').filter_map(|s| s.parse().ok()).collect()
+    parse_version(v).map(|p| p.core).unwrap_or_default()
 }
 
 /// Classify the semver distance between the running build and a cached latest.
@@ -527,5 +623,93 @@ mod tests {
 
         let filtered = filter_releases(releases, None);
         assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn test_version_comparison_v_prefix_prerelease_and_build_metadata() {
+        // Leading 'v' stripped cleanly instead of dropping major version.
+        assert!(!is_newer_version("v1.2.3", "1.2.3"));
+        assert!(is_newer_version("v1.2.4", "1.2.3"));
+        assert!(!is_newer_version("v1.2.3", "1.2.4"));
+
+        // Prereleases never sort above newer patches or their own release.
+        assert!(!is_newer_version("1.2.0-beta.5", "1.2.4"));
+        assert!(!is_newer_version("2.0.0-alpha.1", "2.0.0"));
+        assert!(!is_newer_version("2.0.0-rc.1", "2.0.0"));
+        assert!(is_newer_version("2.0.0", "2.0.0-rc.1"));
+        assert!(is_newer_version("2.0.0-rc.2", "2.0.0-rc.1"));
+        assert!(is_newer_version("2.0.0-rc.10", "2.0.0-rc.2"));
+        assert!(is_newer_version("2.0.0-rc.1", "2.0.0-beta.9"));
+
+        // Build metadata ignored in precedence.
+        assert!(!is_newer_version("1.2.3+build.99", "1.2.3"));
+        assert!(is_newer_version("1.2.4+build.1", "1.2.3+build.99"));
+        assert!(!is_newer_version("1.2.3-rc.1+20250101", "1.2.3"));
+
+        // Garbage strings never report newer.
+        assert!(!is_newer_version("garbage", "1.0.0"));
+        assert!(!is_newer_version("1.0.0", "garbage"));
+    }
+
+    #[test]
+    fn test_stable_releases_filters_drafts_and_prereleases() {
+        let raw = vec![
+            crate::github::GitHubRelease {
+                tag_name: "v2.0.0-rc.1".to_string(),
+                body: Some("rc".to_string()),
+                published_at: None,
+                draft: false,
+                prerelease: true,
+                assets: vec![],
+            },
+            crate::github::GitHubRelease {
+                tag_name: "v2.0.0".to_string(),
+                body: Some("draft".to_string()),
+                published_at: None,
+                draft: true,
+                prerelease: false,
+                assets: vec![],
+            },
+            crate::github::GitHubRelease {
+                tag_name: "v1.9.0".to_string(),
+                body: Some("stable".to_string()),
+                published_at: None,
+                draft: false,
+                prerelease: false,
+                assets: vec![],
+            },
+        ];
+
+        let stable = stable_releases_from(raw);
+        assert_eq!(stable.len(), 1);
+        assert_eq!(stable[0].version, "1.9.0");
+    }
+
+    #[test]
+    fn test_cache_ttl_rejects_backward_clock_skew() {
+        let now = chrono::Utc::now();
+        let future_checked_at = now + chrono::Duration::hours(2);
+        let max_age = chrono::Duration::hours(24);
+        let (fresh, age, _) = is_cache_fresh(now, future_checked_at, max_age, "1.0.0", "1.0.0");
+        assert!(age < chrono::Duration::zero());
+        assert!(!fresh, "backward clock skew must invalidate cache");
+
+        let recent_checked_at = now - chrono::Duration::hours(1);
+        let (fresh, _, _) = is_cache_fresh(now, recent_checked_at, max_age, "1.0.0", "1.0.0");
+        assert!(fresh);
+    }
+
+    #[test]
+    fn test_filter_releases_ignores_older_when_from_version_absent_or_newer() {
+        let releases = vec![make_release("0.5.0"), make_release("0.4.3")];
+
+        // Running a version newer than every cached release => empty, not all older ones.
+        let filtered = filter_releases(releases.clone(), Some("0.6.0"));
+        assert!(filtered.is_empty());
+
+        // Intermediate unlisted version => only strictly newer releases returned.
+        let filtered = filter_releases(releases, Some("0.4.5"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].version, "0.5.0");
     }
 }

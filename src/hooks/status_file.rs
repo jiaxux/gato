@@ -69,13 +69,12 @@ fn read_hook_status_inner(
     include_idle_modified: bool,
 ) -> Option<HookStatusSnapshot> {
     let dir = dir_guard::open_instance_dir_read_only(instance_id).ok()??;
-    let bytes = dir_guard::read_file_at(dir.as_fd(), "status", STATUS_FILE_READ_CAP).ok()??;
+    let (bytes, meta) =
+        dir_guard::read_file_with_metadata_at(dir.as_fd(), "status", STATUS_FILE_READ_CAP)
+            .ok()??;
     let status = parse_status(&bytes)?;
     let modified = if include_idle_modified && status == Status::Idle {
-        dir_guard::metadata_at(dir.as_fd(), "status")
-            .ok()
-            .flatten()
-            .and_then(|meta| meta.modified().ok())
+        meta.modified().ok()
     } else {
         None
     };
@@ -92,10 +91,12 @@ fn read_hook_status_inner(
 /// one that a missed idle hook left standing after the turn ended.
 ///
 /// Returns `None` when the file is absent or its mtime can't be read.
+/// Backward clock skew (mtime in the future) maps to `Duration::ZERO`.
 pub fn read_hook_status_age(instance_id: &str) -> Option<std::time::Duration> {
     let dir = dir_guard::open_instance_dir_read_only(instance_id).ok()??;
     let meta = dir_guard::metadata_at(dir.as_fd(), "status").ok()??;
-    meta.modified().ok()?.elapsed().ok()
+    let modified = meta.modified().ok()?;
+    Some(modified.elapsed().unwrap_or(std::time::Duration::ZERO))
 }
 
 fn parse_status(bytes: &[u8]) -> Option<Status> {
@@ -249,6 +250,36 @@ mod tests {
     fn test_read_hook_status_age_none_when_absent() {
         let (_g, _, _tmp) = BaseGuard::ready();
         assert_eq!(read_hook_status_age("age_absent_instance"), None);
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn test_read_hook_status_age_backward_clock_skew_returns_zero() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        write_status_via_guard("age_future", "running");
+        let future = SystemTime::now() + Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(base.join("age_future").join("status"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(future))
+            .unwrap();
+        assert_eq!(read_hook_status_age("age_future"), Some(Duration::ZERO));
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn test_read_hook_status_snapshot_includes_modified_only_for_idle() {
+        let (_g, _, _tmp) = BaseGuard::ready();
+        write_status_via_guard("snap_idle", "idle");
+        let idle = read_hook_status_snapshot("snap_idle").expect("idle snapshot");
+        assert_eq!(idle.status, Status::Idle);
+        assert!(idle.modified.is_some());
+
+        write_status_via_guard("snap_run", "running");
+        let running = read_hook_status_snapshot("snap_run").expect("running snapshot");
+        assert_eq!(running.status, Status::Running);
+        assert!(running.modified.is_none());
     }
 
     #[test]

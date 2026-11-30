@@ -22,7 +22,10 @@ pub fn is_pid_alive(pid: u32) -> bool {
     use nix::errno::Errno;
     use nix::sys::signal::kill;
     use nix::unistd::Pid;
-    match kill(Pid::from_raw(pid as i32), None) {
+    let Some(raw) = i32::try_from(pid).ok().filter(|&p| p > 0) else {
+        return false;
+    };
+    match kill(Pid::from_raw(raw), None) {
         Ok(()) => true,
         Err(Errno::ESRCH) => false,
         Err(_) => true,
@@ -153,7 +156,10 @@ fn connect_with_timeout(path: &Path) -> Option<std::os::unix::net::UnixStream> {
 fn signal_process_group(pid: u32, sig: nix::sys::signal::Signal) {
     use nix::sys::signal::{kill, killpg};
     use nix::unistd::Pid;
-    let p = Pid::from_raw(pid as i32);
+    let Some(raw) = i32::try_from(pid).ok().filter(|&p| p > 1) else {
+        return;
+    };
+    let p = Pid::from_raw(raw);
     let _ = killpg(p, sig);
     let _ = kill(p, sig);
 }
@@ -197,16 +203,55 @@ pub fn kill_own_process_group_if_leader(_own_pid: u32) -> bool {
     false
 }
 
+/// Whether any process (including an unreaped zombie leader) is still a
+/// member of process group `pid`. Probes with `killpg(pid, 0)`: `ESRCH` means
+/// the group is empty; any other error (e.g. `EPERM`) means it exists. Invalid
+/// pids (`0`, `1`, `> i32::MAX`) report `false` so callers never signal them.
+#[cfg(unix)]
+pub fn process_group_alive(pid: u32) -> bool {
+    use nix::errno::Errno;
+    use nix::sys::signal::killpg;
+    use nix::unistd::Pid;
+    let Some(raw) = i32::try_from(pid).ok().filter(|&p| p > 1) else {
+        return false;
+    };
+    match killpg(Pid::from_raw(raw), None) {
+        Ok(()) => true,
+        Err(Errno::ESRCH) => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn process_group_alive(_pid: u32) -> bool {
+    false
+}
+
 /// Reap a worker process group with SIGKILL escalation: SIGTERM the group,
-/// wait `grace` for it to exit, then SIGKILL the group. A bare SIGTERM can
-/// leave a grandchild that ignores it alive under PID 1, so the escalation
-/// is what actually guarantees the tree dies. `killpg` ignores ESRCH, so
-/// the SIGKILL on an already-empty group is a no-op. See #1921.
+/// wait up to `grace` for it to empty, then SIGKILL the group if anything is
+/// still alive. A bare SIGTERM can leave a grandchild that ignores it alive
+/// under PID 1, so the escalation is what actually guarantees the tree dies.
+/// Returning as soon as the group is empty avoids a fixed stall, and skipping
+/// the SIGKILL for an already-empty group avoids signalling a PGID the kernel
+/// may have released for reuse. See #1921.
 #[cfg(unix)]
 pub async fn reap_group_escalating(pid: u32, grace: std::time::Duration) {
     terminate_process_group(pid);
-    tokio::time::sleep(grace).await;
-    kill_process_group(pid);
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        if !process_group_alive(pid) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = std::time::Duration::from_millis(50).min(deadline - now);
+        tokio::time::sleep(step).await;
+    }
+    if process_group_alive(pid) {
+        kill_process_group(pid);
+    }
 }
 
 /// Defense-in-depth check on a worker id before it is interpolated into
@@ -375,6 +420,45 @@ mod tests {
     fn is_pid_alive_unlikely_pid() {
         // A very high value that won't realistically be allocated.
         assert!(!is_pid_alive(2_000_000_000));
+    }
+
+    #[test]
+    fn pid_guards_reject_zero_and_i32_overflow() {
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        assert!(!is_pid_alive((i32::MAX as u32) + 1));
+        assert!(!process_group_alive(0));
+        assert!(!process_group_alive(1));
+        assert!(!process_group_alive(u32::MAX));
+        // Must be safe no-ops and NOT signal our own process group or all processes.
+        terminate_process_group(0);
+        terminate_process_group(1);
+        terminate_process_group(u32::MAX);
+        kill_process_group(0);
+        kill_process_group(1);
+        kill_process_group(u32::MAX);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_group_escalating_returns_early_for_empty_group() {
+        // A group leader that exits on SIGTERM must not stall the full grace.
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let reaper = std::thread::spawn(move || child.wait());
+        let start = std::time::Instant::now();
+        reap_group_escalating(pid, std::time::Duration::from_secs(5)).await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(4),
+            "reap must return once the group is empty, not stall for the full grace"
+        );
+        let _ = reaper.join();
+        assert!(!process_group_alive(pid));
     }
 
     #[test]

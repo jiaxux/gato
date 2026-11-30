@@ -4,6 +4,8 @@ import { createOnigurumaEngine } from "shiki/engine/oniguruma";
 
 let instance: HighlighterCore | null = null;
 let loading: Promise<HighlighterCore> | null = null;
+const loadingThemes = new Map<string, Promise<boolean>>();
+const loadingLangs = new Map<string, Promise<void>>();
 
 /** Shiki theme module imports for every theme an AoE-resolved theme
  *  can name. Unknown values fall back to `DEFAULT_SHIKI_THEME`. Lazy
@@ -45,35 +47,57 @@ export async function getHighlighter(): Promise<HighlighterCore> {
     themes: [import("shiki/themes/github-dark.mjs")],
     langs: [],
     engine: createOnigurumaEngine(import("shiki/wasm")),
-  }).then((hl) => {
-    instance = hl;
-    return hl;
-  });
+  })
+    .then((hl) => {
+      instance = hl;
+      return hl;
+    })
+    .catch((err) => {
+      loading = null;
+      throw err;
+    });
   return loading;
+}
+
+async function loadBundledTheme(hl: HighlighterCore, name: string): Promise<boolean> {
+  if (hl.getLoadedThemes().includes(name)) return true;
+  const importer = SHIKI_THEME_IMPORTS[name];
+  if (!importer) return false;
+  const inflight = loadingThemes.get(name);
+  if (inflight) return inflight;
+  const promise = (async () => {
+    try {
+      const mod = await importer();
+      const theme = (mod as { default: unknown }).default;
+      if (theme) {
+        await hl.loadTheme(theme as Parameters<typeof hl.loadTheme>[0]);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      loadingThemes.delete(name);
+    }
+  })();
+  loadingThemes.set(name, promise);
+  return promise;
 }
 
 /** Lazy-load a Shiki theme module and register it on the singleton
  *  highlighter. Returns the name the caller should pass to
  *  `codeToHtml` / `codeToTokens`: the requested name if it loaded
  *  cleanly, otherwise an appearance-appropriate fallback
- *  (`github-dark` / `github-light`) so a light AoE theme isn't
- *  rendered with a dark syntax palette. Idempotent. */
+ *  (`github-dark` / `github-light`) — ensuring the fallback itself is
+ *  loaded into Shiki before returning it. Idempotent. */
 export async function ensureThemeLoaded(name: string, appearance?: "dark" | "light"): Promise<string> {
-  const importer = SHIKI_THEME_IMPORTS[name];
-  if (!importer) return fallbackShikiTheme(appearance);
   const hl = await getHighlighter();
-  if (hl.getLoadedThemes().includes(name)) return name;
-  try {
-    const mod = await importer();
-    const theme = (mod as { default: unknown }).default;
-    if (theme) {
-      await hl.loadTheme(theme as Parameters<typeof hl.loadTheme>[0]);
-      return name;
-    }
-  } catch {
-    // Module load failed; fall through.
+  if (await loadBundledTheme(hl, name)) return name;
+  const fallback = fallbackShikiTheme(appearance);
+  if (fallback !== name && (await loadBundledTheme(hl, fallback))) {
+    return fallback;
   }
-  return fallbackShikiTheme(appearance);
+  return DEFAULT_SHIKI_THEME;
 }
 
 const EXT_TO_LANG: Record<string, () => Promise<unknown>> = {
@@ -222,12 +246,22 @@ export async function loadLanguage(langKey: string): Promise<void> {
   if (!importer) return;
   const hl = await getHighlighter();
   if (hl.getLoadedLanguages().includes(langKey)) return;
-  const mod = await importer();
-  // Shiki language modules export the lang object as default.
-  const lang = (mod as { default: unknown }).default;
-  if (lang) {
-    await hl.loadLanguage(lang as Parameters<typeof hl.loadLanguage>[0]);
-  }
+  const inflight = loadingLangs.get(langKey);
+  if (inflight) return inflight;
+  const promise = (async () => {
+    try {
+      const mod = await importer();
+      // Shiki language modules export the lang object as default.
+      const lang = (mod as { default: unknown }).default;
+      if (lang) {
+        await hl.loadLanguage(lang as Parameters<typeof hl.loadLanguage>[0]);
+      }
+    } finally {
+      loadingLangs.delete(langKey);
+    }
+  })();
+  loadingLangs.set(langKey, promise);
+  return promise;
 }
 
 export type { ThemedToken };

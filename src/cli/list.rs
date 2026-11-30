@@ -253,7 +253,7 @@ fn table_shows_state(scope: SessionScope) -> bool {
 pub async fn run(profile: &str, args: ListArgs) -> Result<()> {
     let scope: SessionScope = args.state.into();
     if args.all {
-        return run_all_profiles(args.json, scope).await;
+        return run_all_profiles(args.json, scope);
     }
 
     let storage = Storage::open_unwatched(profile)?;
@@ -295,29 +295,34 @@ pub async fn run(profile: &str, args: ListArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_all_profiles(json: bool, scope: SessionScope) -> Result<()> {
-    let profiles = crate::session::list_profiles()?;
-
-    if profiles.is_empty() {
-        println!("No profiles found.");
-        return Ok(());
-    }
-
-    if json {
-        let mut all_sessions: Vec<SessionJson> = Vec::new();
-        for profile_name in &profiles {
-            if let Ok(storage) = Storage::open_unwatched(profile_name) {
-                if let Ok((instances, _)) = storage.load_with_groups() {
-                    for inst in &instances {
-                        if !SessionScope::matches(Some(scope), inst) {
-                            continue;
-                        }
-                        all_sessions.push(session_json(inst, profile_name));
+fn collect_all_profiles_sessions(profiles: &[String], scope: SessionScope) -> Vec<SessionJson> {
+    let mut all_sessions: Vec<SessionJson> = Vec::new();
+    for profile_name in profiles {
+        if let Ok(storage) = Storage::open_unwatched(profile_name) {
+            if let Ok((instances, _)) = storage.load_with_groups() {
+                for inst in &instances {
+                    if !SessionScope::matches(Some(scope), inst) {
+                        continue;
                     }
+                    all_sessions.push(session_json(inst, profile_name));
                 }
             }
         }
+    }
+    all_sessions
+}
+
+fn run_all_profiles(json: bool, scope: SessionScope) -> Result<()> {
+    let profiles = crate::session::list_profiles()?;
+
+    if json {
+        let all_sessions = collect_all_profiles_sessions(&profiles, scope);
         super::output::print_json(&all_sessions)?;
+        return Ok(());
+    }
+
+    if profiles.is_empty() {
+        println!("No profiles found.");
         return Ok(());
     }
 
@@ -437,5 +442,17 @@ mod tests {
                 "default state=all must list every session"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn all_profiles_json_with_zero_profiles_produces_empty_array() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let profiles = crate::session::list_profiles().unwrap();
+        assert!(profiles.is_empty());
+        let sessions = collect_all_profiles_sessions(&profiles, SessionScope::All);
+        assert_eq!(serde_json::to_string(&sessions).unwrap(), "[]");
+        // And the top-level all-profiles JSON path succeeds cleanly with 0 profiles.
+        run_all_profiles(true, SessionScope::All).unwrap();
     }
 }

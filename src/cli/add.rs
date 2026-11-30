@@ -204,7 +204,7 @@ pub struct AddArgs {
 }
 
 #[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
-pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
+pub fn run(profile: &str, args: AddArgs) -> Result<()> {
     // Fail fast before any filesystem side effects: --interactive must
     // have a real terminal to read the name from, otherwise the prompt
     // would block on EOF or a PTY harness would hang.
@@ -482,6 +482,45 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         None
     };
 
+    // Resolve parent session eagerly (pure lookup on already-loaded instances)
+    // before any worktree/workspace/scratch creation so invalid `--parent`
+    // flags leave zero filesystem artifacts behind.
+    let mut group_path = args.group.clone();
+    let parent_id = if let Some(parent_ref) = &args.parent {
+        let parent = super::resolve_session(parent_ref, &instances)?;
+        if parent.is_sub_session() {
+            bail!("Cannot create sub-session of a sub-session (single level only)");
+        }
+        group_path = Some(parent.group_path.clone());
+        Some(parent.id.clone())
+    } else {
+        None
+    };
+
+    // Validate sandbox runtime availability before creating worktrees/scratch
+    // dirs so `--sandbox` without Docker/Podman leaves zero orphaned artifacts.
+    let use_sandbox = args.sandbox || args.sandbox_image.is_some();
+    let runtime = containers::get_container_runtime();
+    let sandbox_available = if !is_ssh && (use_sandbox || config.sandbox.enabled_by_default) {
+        let available = runtime.is_available();
+        if !available && use_sandbox {
+            bail!(
+                "Container runtime is not installed or not accessible.\n\
+                 Install a supported runtime to use sandbox mode.\n\
+                 Tip: Use 'gato add' without --sandbox to run directly on host"
+            );
+        }
+        available
+    } else {
+        false
+    };
+
+    // Disarmable RAII cleanup guard: once any worktree, workspace, scratch dir,
+    // or container is created below, every early error path (`?` / `bail!`)
+    // tears down those partial resources automatically until `storage.update`
+    // commits the session row and disarms the guard.
+    let mut cleanup_guard = PartialSessionGuard::new(args.create_branch);
+
     if let Some(branch_raw) = explicit_worktree_branch(&args) {
         use crate::git::GitWorktree;
         use crate::session::WorktreeInfo;
@@ -545,6 +584,8 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
             }
 
             path = ws_result.workspace_path;
+            cleanup_guard.path = path.clone();
+            cleanup_guard.workspace_info = Some(ws_result.workspace_info.clone());
             workspace_info_opt = Some(ws_result.workspace_info);
 
             for w in &ws_result.warnings {
@@ -658,13 +699,16 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
 
                 path = worktree_path;
 
-                worktree_info_opt = Some(WorktreeInfo {
+                let wt_info = WorktreeInfo {
                     branch: branch.to_string(),
                     main_repo_path: main_repo_path.to_string_lossy().to_string(),
                     managed_by_aoe: true,
                     created_at: Utc::now(),
                     base_branch: base,
-                });
+                };
+                cleanup_guard.path = path.clone();
+                cleanup_guard.worktree_info = Some(wt_info.clone());
+                worktree_info_opt = Some(wt_info);
 
                 for w in &warnings {
                     eprintln!("⚠ {}", w);
@@ -675,36 +719,15 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         }
     }
 
-    // Resolve parent session if specified
-    let mut group_path = args.group.clone();
-    let parent_id = if let Some(parent_ref) = &args.parent {
-        let parent = super::resolve_session(parent_ref, &instances)?;
-        if parent.is_sub_session() {
-            bail!("Cannot create sub-session of a sub-session (single level only)");
-        }
-        group_path = Some(parent.group_path.clone());
-        Some(parent.id.clone())
-    } else {
-        None
-    };
-
     // The title was resolved before worktree creation (so a tied session could
     // seed its directory leaf from it); run the path-dependent duplicate check
     // now that `path` points at the final worktree/workspace directory.
     if is_duplicate_session(&instances, &final_title, path.to_str().unwrap_or(""), None) {
-        cleanup_partial_session(
-            &path,
-            worktree_info_opt.as_ref(),
-            workspace_info_opt.as_ref(),
-            args.create_branch,
-            None,
-            None,
-        );
         return Err(duplicate_session_error(&final_title));
     }
 
     let mut instance = Instance::new(&final_title, path.to_str().unwrap_or(""));
-    instance.source_profile = profile.to_string();
+    instance.source_profile = storage.profile().to_string();
     instance.ssh_info = ssh_info.clone();
 
     // Scratch sessions: provision a fresh scratch directory keyed on the
@@ -715,6 +738,8 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         path = dir;
         instance.project_path = path.to_string_lossy().to_string();
         instance.scratch = true;
+        cleanup_guard.path = path.clone();
+        cleanup_guard.scratch_dir = Some(path.clone());
     }
 
     if let Some(group) = &group_path {
@@ -978,44 +1003,32 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         }
     }
 
-    // Handle sandbox setup (never auto-sandbox Remote SSH sessions).
-    let use_sandbox = args.sandbox || args.sandbox_image.is_some();
-
-    let runtime = containers::get_container_runtime();
-    if !is_ssh && (use_sandbox || config.sandbox.enabled_by_default) {
-        if !runtime.is_available() {
-            if use_sandbox {
-                bail!(
-                    "Container runtime is not installed or not accessible.\n\
-                     Install a supported runtime to use sandbox mode.\n\
-                     Tip: Use 'gato add' without --sandbox to run directly on host"
-                );
-            }
-        } else {
-            // Surface env-resolution warnings before container creation so
-            // typos and missing host vars don't silently produce empty
-            // values inside the sandbox. Same source the TUI path uses.
-            for w in crate::session::validate_env_entries(&config.sandbox.environment) {
-                eprintln!("⚠ {}", w);
-            }
-
-            let container_name = containers::DockerContainer::generate_name(&instance.id);
-            let image = resolve_sandbox_image(
-                args.sandbox_image.as_deref(),
-                &config.sandbox.default_image,
-                runtime.default_sandbox_image(),
-            );
-            instance.sandbox_info = Some(SandboxInfo {
-                enabled: true,
-                container_id: None,
-                image,
-                container_name,
-                extra_env: None,
-                custom_instruction: config.sandbox.custom_instruction.clone(),
-                before_start_env: Vec::new(),
-                container_workdir: None,
-            });
+    // Handle sandbox setup (runtime availability was validated up front above).
+    if sandbox_available {
+        // Surface env-resolution warnings before container creation so
+        // typos and missing host vars don't silently produce empty
+        // values inside the sandbox. Same source the TUI path uses.
+        for w in crate::session::validate_env_entries(&config.sandbox.environment) {
+            eprintln!("⚠ {}", w);
         }
+
+        let container_name = containers::DockerContainer::generate_name(&instance.id);
+        let image = resolve_sandbox_image(
+            args.sandbox_image.as_deref(),
+            &config.sandbox.default_image,
+            runtime.default_sandbox_image(),
+        );
+        instance.sandbox_info = Some(SandboxInfo {
+            enabled: true,
+            container_id: None,
+            image,
+            container_name,
+            extra_env: None,
+            custom_instruction: config.sandbox.custom_instruction.clone(),
+            before_start_env: Vec::new(),
+            container_workdir: None,
+        });
+        cleanup_guard.container_session_id = Some(instance.id.clone());
     }
 
     // Check for repository hooks.
@@ -1164,45 +1177,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         Ok(())
     })();
 
-    if let Err(e) = hook_result {
-        cleanup_partial_session(
-            &path,
-            instance.worktree_info.as_ref(),
-            instance.workspace_info.as_ref(),
-            args.create_branch,
-            if instance.scratch {
-                Some(std::path::Path::new(&instance.project_path))
-            } else {
-                None
-            },
-            instance.sandbox_info.as_ref().map(|_| instance.id.as_str()),
-        );
-        return Err(e);
-    }
+    hook_result?;
 
     // Hooks and all slow preparation are complete. Serialize only the final
     // authoritative identity check and insert so a concurrent add or rename
     // cannot commit the same `(title, project_path)` pair.
-    let _identity_lock = match acquire_session_identity_lock() {
-        Ok(lock) => lock,
-        Err(error) => {
-            cleanup_partial_session(
-                &path,
-                instance.worktree_info.as_ref(),
-                instance.workspace_info.as_ref(),
-                args.create_branch,
-                if instance.scratch {
-                    Some(std::path::Path::new(&instance.project_path))
-                } else {
-                    None
-                },
-                instance.sandbox_info.as_ref().map(|_| instance.id.as_str()),
-            );
-            return Err(error);
-        }
-    };
+    let _identity_lock = acquire_session_identity_lock()?;
 
-    let persist_result = storage.update(|all_instances, groups| {
+    let persisted = storage.update(|all_instances, groups| {
         if is_duplicate_session(
             all_instances.iter(),
             &instance.title,
@@ -1218,40 +1200,12 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
             *groups = group_tree.get_all_groups();
         }
         Ok(true)
-    });
-    match persist_result {
-        Ok(true) => {}
-        Ok(false) => {
-            cleanup_partial_session(
-                &path,
-                instance.worktree_info.as_ref(),
-                instance.workspace_info.as_ref(),
-                args.create_branch,
-                if instance.scratch {
-                    Some(std::path::Path::new(&instance.project_path))
-                } else {
-                    None
-                },
-                instance.sandbox_info.as_ref().map(|_| instance.id.as_str()),
-            );
-            return Err(duplicate_session_error(&instance.title));
-        }
-        Err(e) => {
-            cleanup_partial_session(
-                &path,
-                instance.worktree_info.as_ref(),
-                instance.workspace_info.as_ref(),
-                args.create_branch,
-                if instance.scratch {
-                    Some(std::path::Path::new(&instance.project_path))
-                } else {
-                    None
-                },
-                instance.sandbox_info.as_ref().map(|_| instance.id.as_str()),
-            );
-            return Err(e);
-        }
+    })?;
+    if !persisted {
+        return Err(duplicate_session_error(&instance.title));
     }
+    // Session row is durably committed; disarm the partial-session cleanup guard.
+    cleanup_guard.disarm();
     drop(_identity_lock);
 
     println!("✓ Added session: {}", final_title);
@@ -1401,10 +1355,6 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     Ok(())
 }
 
-/// Prompt for a session title on stderr, mirroring the TUI `n` flow's
-/// "auto-generates if empty" field. Empty input or EOF keeps
-/// `default_title`; a non-empty line is trimmed and used. Only reached in
-/// `--interactive` mode, which already verified stdin is a terminal.
 /// Resolve the session title string (no path-dependent duplicate check).
 ///
 /// `--title` wins; otherwise the default is the worktree branch name, or a
@@ -1436,6 +1386,10 @@ fn explicit_worktree_branch(args: &AddArgs) -> Option<&str> {
         .filter(|branch| !branch.is_empty())
 }
 
+/// Prompt for a session title on stderr, mirroring the TUI `n` flow's
+/// "auto-generates if empty" field. Empty input or EOF keeps
+/// `default_title`; a non-empty line is trimmed and used. Only reached in
+/// `--interactive` mode, which already verified stdin is a terminal.
 fn prompt_session_title(default_title: &str) -> Result<String> {
     use std::io::Write;
 
@@ -1454,6 +1408,54 @@ fn prompt_session_title(default_title: &str) -> Result<String> {
     } else {
         trimmed.to_string()
     })
+}
+
+/// Disarmable RAII guard that runs [`cleanup_partial_session`] on drop unless
+/// [`PartialSessionGuard::disarm`] is called after the session row is durably
+/// committed. Ensures any late validation failure (`--agent`, `--structured-view`,
+/// hooks, duplicate race, storage write error) leaves zero orphaned worktrees,
+/// workspaces, newly created branches, scratch dirs, or containers.
+struct PartialSessionGuard {
+    armed: bool,
+    path: PathBuf,
+    worktree_info: Option<crate::session::WorktreeInfo>,
+    workspace_info: Option<crate::session::WorkspaceInfo>,
+    created_branch: bool,
+    scratch_dir: Option<PathBuf>,
+    container_session_id: Option<String>,
+}
+
+impl PartialSessionGuard {
+    fn new(created_branch: bool) -> Self {
+        Self {
+            armed: true,
+            path: PathBuf::new(),
+            worktree_info: None,
+            workspace_info: None,
+            created_branch,
+            scratch_dir: None,
+            container_session_id: None,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartialSessionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            cleanup_partial_session(
+                &self.path,
+                self.worktree_info.as_ref(),
+                self.workspace_info.as_ref(),
+                self.created_branch,
+                self.scratch_dir.as_deref(),
+                self.container_session_id.as_deref(),
+            );
+        }
+    }
 }
 
 fn cleanup_partial_session(
@@ -1497,6 +1499,9 @@ fn cleanup_partial_session(
                 {
                     let _ =
                         git_wt.remove_worktree(std::path::Path::new(&repo.worktree_path), false);
+                    if created_branch && !repo.branch_preexisting {
+                        let _ = git_wt.delete_branch(&repo.branch);
+                    }
                 }
             }
         }
@@ -1537,63 +1542,65 @@ fn resolve_tool_for_add(args: &AddArgs, config: &crate::session::Config) -> Resu
         // Remote SSH sessions run the agent binary on the remote host, so do
         // not require it to exist on the local $PATH.
         if !is_ssh {
-            // Verify the binary that will actually launch is on PATH before
-            // creating the session. A configured session.agent_command_override
-            // (or custom_agents) entry replaces the built-in binary, so check the
-            // resolved command, not the built-in name, otherwise `--cmd opencode`
-            // falsely bails when only the override binary (e.g.
-            // opencode-plannotator) is installed. See #1910.
-            match override_launch_binary(&tool_name, &config.session) {
-                Some(bin) => {
-                    // Use the same detection as tmux (login-shell PATH fallback
-                    // included) so an override binary visible only after shell
-                    // init isn't rejected here while the non-override path accepts
-                    // it. See #1910.
-                    if !crate::tmux::is_binary_on_path(&bin) {
-                        bail!(
-                            "'{}' (from session.agent_command_override) is not installed or not on $PATH.\n\
-                             See all supported agents: gato agents",
-                            bin
-                        );
-                    }
-                }
-                None => {
-                    if let Some(agent_def) = crate::agents::get_agent(&tool_name) {
-                        if !crate::tmux::is_agent_available(agent_def) {
-                            bail!(
-                                "'{}' is not installed or not on $PATH.\n\
-                                 Install with: {}\n\
-                                 See all supported agents: gato agents",
-                                agent_def.binary,
-                                agent_def.install_hint
-                            );
-                        }
-                    }
-                }
-            }
+            ensure_tool_binary_available(&tool_name, &config.session)?;
         }
         Ok(tool_name)
     } else {
         // Use default_tool from resolved config, then first available tool, then "claude".
         // Check custom_agents first (exact match) before resolve_tool_name (substring match),
         // so names like "lenovo-claude" resolve as the custom agent, not built-in "claude".
-        let available_tools = crate::tmux::AvailableTools::detect();
-        let tools_list = available_tools.available_list();
-        Ok(config
-            .session
-            .default_tool
-            .as_deref()
-            .and_then(|name| {
-                if config.session.custom_agents.contains_key(name) {
-                    Some(name)
-                } else {
-                    crate::agents::resolve_tool_name(name)
-                }
-            })
-            .or_else(|| tools_list.first().map(|s| s.as_str()))
-            .unwrap_or("claude")
-            .to_string())
+        // Detect PATH tools lazily only when config doesn't already specify a valid default.
+        let configured_default = config.session.default_tool.as_deref().and_then(|name| {
+            if config.session.custom_agents.contains_key(name) {
+                Some(name.to_string())
+            } else {
+                crate::agents::resolve_tool_name(name).map(str::to_string)
+            }
+        });
+        Ok(configured_default.unwrap_or_else(|| {
+            let detected = crate::tmux::AvailableTools::detect();
+            detected
+                .available_list()
+                .first()
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| "claude".to_string())
+        }))
     }
+}
+
+/// Verify that the binary which will actually launch for a built-in tool is
+/// available on `$PATH`. Shared by `--cmd` and `--tool` so a configured
+/// `session.agent_command_override` (e.g. `opencode-plannotator`) is honored
+/// identically on both paths (#1910).
+fn ensure_tool_binary_available(
+    tool_name: &str,
+    session: &crate::session::config::SessionConfig,
+) -> Result<()> {
+    match override_launch_binary(tool_name, session) {
+        Some(bin) => {
+            if !crate::tmux::is_binary_on_path(&bin) {
+                bail!(
+                    "'{}' (from session.agent_command_override) is not installed or not on $PATH.\n\
+                     See all supported agents: gato agents",
+                    bin
+                );
+            }
+        }
+        None => {
+            if let Some(agent_def) = crate::agents::get_agent(tool_name) {
+                if !crate::tmux::is_agent_available(agent_def) {
+                    bail!(
+                        "'{}' is not installed or not on $PATH.\n\
+                         Install with: {}\n\
+                         See all supported agents: gato agents",
+                        agent_def.binary,
+                        agent_def.install_hint
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn detect_tool(cmd: &str) -> Result<String> {
@@ -1681,17 +1688,7 @@ fn resolve_named_tool(
 
     if let Some(tool_name) = crate::agents::resolve_tool_name(name) {
         if !is_ssh {
-            if let Some(agent_def) = crate::agents::get_agent(tool_name) {
-                if !crate::tmux::is_agent_available(agent_def) {
-                    bail!(
-                        "'{}' is not installed or not on $PATH.\n\
-                         Install with: {}\n\
-                         See all supported agents: gato agents",
-                        agent_def.binary,
-                        agent_def.install_hint
-                    );
-                }
-            }
+            ensure_tool_binary_available(tool_name, &config.session)?;
         }
         return Ok(NamedToolSelection::BuiltIn(tool_name.to_string()));
     }
@@ -1899,5 +1896,180 @@ mod tests {
         assert!(Wrapper::try_parse_from(["gato", "--ssh", "dev", "--sandbox"]).is_err());
         assert!(Wrapper::try_parse_from(["gato", "--ssh", "dev", "-w", "feat"]).is_err());
         assert!(Wrapper::try_parse_from(["gato", "--remote-tmux"]).is_err());
+    }
+
+    #[test]
+    fn resolve_named_tool_honors_agent_command_override() {
+        let mut cfg = crate::session::Config::default();
+        // Use a binary guaranteed to exist on Unix even when the built-in agent
+        // (`opencode`) is not installed.
+        cfg.session
+            .agent_command_override
+            .insert("opencode".to_string(), "/bin/sh".to_string());
+        let selected = super::resolve_named_tool("opencode", &cfg, false)
+            .expect("--tool must accept a built-in whose agent_command_override binary exists");
+        assert_eq!(selected.name(), "opencode");
+
+        // Conversely, a missing override binary must fail naming the override.
+        cfg.session.agent_command_override.insert(
+            "opencode".to_string(),
+            "/nonexistent-gato-override-binary-xyz".to_string(),
+        );
+        let err = super::resolve_named_tool("opencode", &cfg, false)
+            .err()
+            .expect("missing override binary must error");
+        assert!(
+            err.to_string().contains("agent_command_override"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn cleanup_partial_session_deletes_new_workspace_branches_and_keeps_preexisting() {
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_repo = |name: &str| {
+            let repo_dir = tmp.path().join(name);
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            assert!(Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success());
+            assert!(Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success());
+            assert!(Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(repo_dir.join("README.md"), "hi\n").unwrap();
+            assert!(Command::new("git")
+                .args(["add", "."])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success());
+            assert!(Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success());
+            repo_dir
+        };
+
+        let repo_new = make_repo("repo-new");
+        let repo_pre = make_repo("repo-pre");
+        // Create the branch beforehand in repo_pre so it is preexisting.
+        assert!(Command::new("git")
+            .args(["branch", "feat/cleanup-test"])
+            .current_dir(&repo_pre)
+            .status()
+            .unwrap()
+            .success());
+
+        let ws_dir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let wt_new = ws_dir.join("repo-new");
+        let wt_pre = ws_dir.join("repo-pre");
+
+        let git_new = crate::git::GitWorktree::new(repo_new.clone()).unwrap();
+        git_new
+            .create_worktree("feat/cleanup-test", &wt_new, true, None)
+            .unwrap();
+        let git_pre = crate::git::GitWorktree::new(repo_pre.clone()).unwrap();
+        git_pre
+            .create_worktree("feat/cleanup-test", &wt_pre, false, None)
+            .unwrap();
+
+        let ws_info = crate::session::WorkspaceInfo {
+            branch: "feat/cleanup-test".to_string(),
+            workspace_dir: ws_dir.to_string_lossy().to_string(),
+            repos: vec![
+                crate::session::WorkspaceRepo {
+                    name: "repo-new".to_string(),
+                    source_path: repo_new.to_string_lossy().to_string(),
+                    branch: "feat/cleanup-test".to_string(),
+                    worktree_path: wt_new.to_string_lossy().to_string(),
+                    main_repo_path: repo_new.to_string_lossy().to_string(),
+                    managed_by_aoe: true,
+                    branch_preexisting: false,
+                    base_branch: None,
+                    base_branch_override: None,
+                },
+                crate::session::WorkspaceRepo {
+                    name: "repo-pre".to_string(),
+                    source_path: repo_pre.to_string_lossy().to_string(),
+                    branch: "feat/cleanup-test".to_string(),
+                    worktree_path: wt_pre.to_string_lossy().to_string(),
+                    main_repo_path: repo_pre.to_string_lossy().to_string(),
+                    managed_by_aoe: true,
+                    branch_preexisting: true,
+                    base_branch: None,
+                    base_branch_override: None,
+                },
+            ],
+            created_at: chrono::Utc::now(),
+            cleanup_on_delete: true,
+        };
+
+        super::cleanup_partial_session(&ws_dir, None, Some(&ws_info), true, None, None);
+
+        assert!(!ws_dir.exists(), "workspace dir should be removed");
+        let branch_exists = |repo: &std::path::Path| {
+            Command::new("git")
+                .args(["rev-parse", "--verify", "refs/heads/feat/cleanup-test"])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(
+            !branch_exists(&repo_new),
+            "newly created workspace branch must be deleted on partial cleanup"
+        );
+        assert!(
+            branch_exists(&repo_pre),
+            "preexisting workspace branch must be preserved on partial cleanup"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn partial_session_guard_cleans_scratch_dir_unless_disarmed() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+
+        let dir1 = crate::session::scratch::provision_scratch_dir("guard-drop-1").unwrap();
+        assert!(dir1.exists());
+        {
+            let mut g = super::PartialSessionGuard::new(false);
+            g.path = dir1.clone();
+            g.scratch_dir = Some(dir1.clone());
+        }
+        assert!(
+            !dir1.exists(),
+            "armed guard must clean up scratch dir when dropped on early error"
+        );
+
+        let dir2 = crate::session::scratch::provision_scratch_dir("guard-keep-2").unwrap();
+        assert!(dir2.exists());
+        {
+            let mut g = super::PartialSessionGuard::new(false);
+            g.path = dir2.clone();
+            g.scratch_dir = Some(dir2.clone());
+            g.disarm();
+        }
+        assert!(
+            dir2.exists(),
+            "disarmed guard must preserve scratch dir after commit"
+        );
     }
 }

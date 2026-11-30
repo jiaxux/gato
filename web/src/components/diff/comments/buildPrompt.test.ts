@@ -3,7 +3,6 @@ import {
   buildCommentsMarkdown,
   buildDiffCommentsPrompt,
   parseDiffCommentsSentinel,
-  stripDiffCommentsSentinel,
 } from "./buildPrompt";
 import type { DiffComment } from "./types";
 
@@ -225,16 +224,5 @@ describe("parseDiffCommentsSentinel (legacy decode fallback)", () => {
   it("returns null for a malformed payload", () => {
     const broken = "<!-- aoe:diff-comments:v1 not-base64!@# -->\nbody\n";
     expect(parseDiffCommentsSentinel(broken)).toBeNull();
-  });
-
-  it("strips the sentinel to recover the visible body", () => {
-    const prompt = legacySentinel({
-      intro: "Intro:",
-      outro: "Outro.",
-      isMultiRepo: false,
-      comments: [mk({})],
-    });
-    const body = stripDiffCommentsSentinel(prompt);
-    expect(body).toBe("body\n");
   });
 });

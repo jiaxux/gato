@@ -788,4 +788,75 @@ describe("AgentChatDrawer", () => {
     expect(msg2.getAttribute("data-thread-state")).toBe("idle");
     expect(msg3.getAttribute("data-thread-state")).toBe("idle");
   });
+
+  it("clears old messages on peer filter switch and ignores in-flight send results for a previous peer filter", async () => {
+    let resolveSend!: (res: Response) => void;
+    const frontendMsg: ChatMessage = {
+      seq: 5,
+      ts: "2026-11-29T10:05:00Z",
+      from_id: "peer-frontend",
+      from_title: "frontend",
+      from_tool: "codex",
+      to_id: "human",
+      to_group: null,
+      to_title: "You",
+      reply_to: null,
+      kind: "message",
+      body: "Frontend-only message",
+      delivered: true,
+    };
+    const backendOnlySent: ChatMessage = {
+      seq: 99,
+      ts: "2026-11-29T10:06:00Z",
+      from_id: "human",
+      from_title: "You",
+      from_tool: "human",
+      to_id: "peer-backend",
+      to_group: null,
+      to_title: "backend",
+      reply_to: null,
+      kind: "message",
+      body: "Backend-only inflight message",
+      delivered: true,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/chat/peers")) {
+        return Promise.resolve(jsonResponse({ profile: "main", peers: PEERS }));
+      }
+      if (url === "/api/chat/send" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveSend = resolve;
+        });
+      }
+      if (url.includes("peer_id=peer-frontend")) {
+        return Promise.resolve(jsonResponse({ profile: "main", messages: [frontendMsg], latest_seq: 5 }));
+      }
+      return Promise.resolve(jsonResponse({ profile: "main", messages: INITIAL_MESSAGES, latest_seq: 2 }));
+    });
+
+    const { getByRole, getByPlaceholderText, queryByText, findByText } = render(
+      <AgentChatDrawer onClose={vi.fn()} activeSessionId="peer-backend" />,
+    );
+
+    await findByText("Which API port are you using?");
+
+    // Start sending a message to peer-backend while staying on the All tab.
+    const textarea = getByPlaceholderText(/Message backend/i);
+    fireEvent.change(textarea, { target: { value: "Backend-only inflight message" } });
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+
+    // Switch peer filter to peer-frontend before POST /api/chat/send resolves.
+    fireEvent.click(getByRole("tab", { name: /frontend/i }));
+    await findByText("Frontend-only message");
+    expect(queryByText("Which API port are you using?")).toBeNull();
+
+    // Now the earlier send to peer-backend resolves: it must NOT appear in peer-frontend's feed.
+    resolveSend(jsonResponse({ ok: true, message: backendOnlySent, delivery: { delivered: true, woke_waiter: false } }));
+    await waitFor(() => {
+      expect(queryByText(/Sent #99/)).toBeTruthy();
+    });
+    expect(queryByText("Backend-only inflight message")).toBeNull();
+  });
 });

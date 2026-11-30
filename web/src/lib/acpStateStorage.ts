@@ -184,35 +184,6 @@ function parseLegacyEntry(raw: string | null): { queuedCount: number; rateLimit:
   }
 }
 
-// Parse the newest `queuedAt` (epoch ms) out of a raw persisted entry,
-// honoring the TTL. Returns null when the entry is missing, expired,
-// corrupt, has no queued rows, or carries no parseable timestamp.
-function parseNewestQueuedAt(raw: string | null): number | null {
-  if (raw === null) return null;
-  try {
-    const parsed = JSON.parse(raw) as PersistedEntry | null;
-    if (
-      !parsed ||
-      typeof parsed.savedAt !== "number" ||
-      Number.isNaN(parsed.savedAt) ||
-      Date.now() - parsed.savedAt > STATE_TTL_MS
-    ) {
-      return null;
-    }
-    const q = (parsed.state as Partial<AcpState> | undefined)?.queuedPrompts;
-    if (!Array.isArray(q)) return null;
-    let newest: number | null = null;
-    for (const row of q) {
-      const at = Date.parse(row?.queuedAt ?? "");
-      if (Number.isNaN(at)) continue;
-      if (newest === null || at > newest) newest = at;
-    }
-    return newest;
-  } catch {
-    return null;
-  }
-}
-
 // Publish a session's current queued-prompt count. Called by useStructuredView's
 // cacheSet / persistState; value-equality guarded so repeated writes during
 // streaming do not trigger redundant notifications.
@@ -244,6 +215,17 @@ export function clearQueueCount(sessionId?: string): void {
   }
   queueCounts.delete(sessionId);
   rateLimits.delete(sessionId);
+  // Load the persisted meta index first: on a cold page (no badge read yet)
+  // `metaEntries` is still empty, so the delete below would miss and leave
+  // the session's stale `{ queuedCount, rateLimit }` in localStorage to
+  // resurrect the deleted session's badge on the next read.
+  if (typeof window !== "undefined") {
+    try {
+      ensureMetaLoaded();
+    } catch {
+      // Storage blocked; nothing persisted to prune.
+    }
+  }
   if (metaEntries.delete(sessionId)) {
     if (metaEntries.size === 0) {
       safeRemoveItem(META_STORAGE_KEY);
@@ -284,20 +266,6 @@ export function getQueuedCount(sessionId: string): number {
   queueCounts.set(sessionId, hydrated.queuedCount);
   if (!rateLimits.has(sessionId)) rateLimits.set(sessionId, hydrated.rateLimit);
   return hydrated.queuedCount;
-}
-
-// Read the epoch-ms timestamp of the newest queued prompt persisted for
-// a session, or null when there is none. Used by the background drain
-// arming check to tell a queue this browser just parked from one
-// restored out of storage days later. Uncached: the arming check
-// memoises its own verdict and only asks once per session per page load.
-export function getNewestQueuedAt(sessionId: string): number | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return parseNewestQueuedAt(window.localStorage.getItem(storageKey(sessionId)));
-  } catch {
-    return null;
-  }
 }
 
 // Side-effect-free read of a session's last-known rate-limit info (null

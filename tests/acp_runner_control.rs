@@ -26,9 +26,17 @@ use std::time::{Duration, Instant};
 /// XDG resolution the runner uses.
 fn app_dir(home: &Path, xdg: &Path) -> PathBuf {
     if cfg!(any(target_os = "linux", target_os = "macos")) {
-        xdg.join("agent-of-empires-dev")
+        xdg.join(if cfg!(debug_assertions) {
+            "gato-dev"
+        } else {
+            "gato"
+        })
     } else {
-        home.join(".agent-of-empires-dev")
+        home.join(if cfg!(debug_assertions) {
+            ".gato-dev"
+        } else {
+            ".gato"
+        })
     }
 }
 

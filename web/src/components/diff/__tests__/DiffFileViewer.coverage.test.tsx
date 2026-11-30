@@ -24,6 +24,8 @@ const mock = vi.hoisted(() => ({
   error: null as string | null,
   anchored: [] as Array<{ status: "active" | "stale"; comment: Record<string, unknown> }>,
   snippet: "captured" as string | null,
+  anchorSpy: vi.fn(),
+  processFileSpy: vi.fn(),
 }));
 
 vi.mock("../../../hooks/useFileContents", () => ({
@@ -40,7 +42,10 @@ vi.mock("../../../hooks/useShikiTheme", () => ({
 }));
 
 vi.mock("../comments/anchorToContents", () => ({
-  anchorCommentsToContents: () => mock.anchored,
+  anchorCommentsToContents: (...args: unknown[]) => {
+    mock.anchorSpy(...args);
+    return mock.anchored;
+  },
 }));
 
 vi.mock("../comments/extractSnippetFromContents", () => ({
@@ -85,7 +90,10 @@ vi.mock("../pierre/DiffWorkerPoolProvider", () => ({
 }));
 
 vi.mock("@pierre/diffs", () => ({
-  processFile: () => ({ name: "parsed" }),
+  processFile: (patch: string, opts: { cacheKey?: string }) => {
+    mock.processFileSpy(patch, opts);
+    return { name: "parsed" };
+  },
 }));
 
 // FileDiff stand-in: render the annotations it was handed (so card / form
@@ -153,6 +161,8 @@ beforeEach(() => {
   mock.error = null;
   mock.anchored = [];
   mock.snippet = "captured";
+  mock.anchorSpy.mockReset();
+  mock.processFileSpy.mockReset();
   // A generous width so split layout can engage if selected.
   class WideRO {
     cb: ResizeObserverCallback;
@@ -321,5 +331,42 @@ describe("DiffFileViewer comments", () => {
   it("leaves line selection off when comments are disabled and find is closed", () => {
     render(<DiffFileViewer sessionId="s1" filePath="a.ts" />);
     expect(screen.getByTestId("pierre-diff").getAttribute("data-selection")).toBe("false");
+  });
+
+  it("includes sessionId in processFile cacheKey when switching sessions for the same path and revision", () => {
+    const { rerender } = render(<DiffFileViewer sessionId="s1" filePath="a.ts" revision={3} />);
+    expect(mock.processFileSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ cacheKey: "s1::a.ts:3" }),
+    );
+
+    rerender(<DiffFileViewer sessionId="s2" filePath="a.ts" revision={3} />);
+    expect(mock.processFileSpy).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ cacheKey: "s2::a.ts:3" }),
+    );
+  });
+
+  it("skips anchoring against mismatched scrimmed contents and blocks scrim clicks while loading File B", () => {
+    // Still holding File A's contents while File B is loading.
+    mock.contents = baseContents; // file.path === "a.ts"
+    mock.loading = true;
+    mock.anchored = [{ status: "stale", comment: { id: "c-b", side: "new", endLine: 1 } }];
+
+    const { container } = render(
+      <DiffFileViewer sessionId="s1" filePath="b.ts" commentsEnabled commentsStore={commentsStore()} />,
+    );
+
+    // Must NOT call anchorCommentsToContents on mismatched file contents or flash stale banner.
+    expect(mock.anchorSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText(/stale comment/)).toBeNull();
+
+    // Scrim blocks pointer events (no pointer-events-none).
+    const scrim = screen.getByText("Loading diff...").parentElement as HTMLElement;
+    expect(scrim.className).not.toContain("pointer-events-none");
+
+    // Clicking select-line while mismatched-loading must NOT open a comment draft.
+    fireEvent.click(screen.getByTestId("select-line"));
+    expect(container.querySelector('[data-testid="comment-form"]')).toBeNull();
   });
 });

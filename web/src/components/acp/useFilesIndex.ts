@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-export interface FuzzyFilterItem {
+interface FuzzyFilterItem {
   label: string;
   description?: string;
   /** Optional precomputed lowercase label so hot-path filtering over
@@ -86,6 +86,17 @@ function getFetchCache(): FetchScopedCache | null {
   return scoped;
 }
 
+/** Side-effect-free cache lookup, safe to call during render: never evicts
+ *  an expired entry and never refreshes LRU order. */
+function peekCachedFiles(sessionId: string): string[] | null {
+  const entry = getFetchCache()?.entries.get(sessionId);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > FILES_CACHE_TTL_MS) return null;
+  return entry.files;
+}
+
+/** Cache lookup for effects/callbacks: evicts expired entries and refreshes
+ *  the hit's LRU position. */
 function readCachedFiles(sessionId: string): string[] | null {
   const scoped = getFetchCache();
   if (!scoped) return null;
@@ -161,9 +172,17 @@ export function useFilesIndex(sessionId: string): {
   /** Re-run the fetch, so a failed list is not a dead end. */
   reload: () => void;
 } {
-  const [attempt, setAttempt] = useState(0);
+  // Reload counter scoped to the session it was bumped for, reset as soon as
+  // sessionId changes so one Refresh never makes another session (or a later
+  // return to this session) bypass the cache / in-flight dedupe.
+  const [reloads, setReloads] = useState<{ sessionId: string; count: number }>(() => ({ sessionId, count: 0 }));
+  if (reloads.sessionId !== sessionId) {
+    setReloads({ sessionId, count: 0 });
+  }
+  const attempt = reloads.sessionId === sessionId ? reloads.count : 0;
   const requestKey = `${sessionId}\0${attempt}`;
-  const cached = attempt === 0 ? readCachedFiles(sessionId) : null;
+  // Pure peek: render must not evict entries or reorder the LRU.
+  const cached = sessionId && attempt === 0 ? peekCachedFiles(sessionId) : null;
 
   const [state, setState] = useState<FilesFetchState>(() =>
     cached !== null
@@ -171,20 +190,44 @@ export function useFilesIndex(sessionId: string): {
       : { key: "", files: EMPTY_FILES, loading: true, error: false },
   );
 
+  // Adopt a cache hit into state as soon as it is observed (React's
+  // "adjust state while rendering" pattern) so the resolved list is pinned to
+  // this requestKey. Without this a cached session switch only lived in the
+  // render-time `cached` fallback, and once the 60s TTL expired the next
+  // rerender flipped to `files: [], loading: true` with no effect left to
+  // re-fetch (the deps never changed).
+  if (cached !== null && state.key !== requestKey) {
+    setState({ key: requestKey, files: cached, loading: false, error: false });
+  }
+
   const reload = useCallback(() => {
-    const scoped = getFetchCache();
-    scoped?.entries.delete(sessionId);
-    setAttempt((n) => n + 1);
+    if (!sessionId) return;
+    getFetchCache()?.entries.delete(sessionId);
+    setReloads((prev) => ({ sessionId, count: prev.sessionId === sessionId ? prev.count + 1 : 1 }));
   }, [sessionId]);
 
   useEffect(() => {
+    // No session yet: nothing to list, and `/api/sessions//acp/files` is
+    // never a valid request.
+    if (!sessionId) return;
+    let cancelled = false;
     if (attempt === 0) {
+      // Refreshes LRU position on hit. Render already adopted the hit in the
+      // common case; the microtask sync covers a sibling populating the cache
+      // between render and effect without tripping set-state-in-effect.
       const hit = readCachedFiles(sessionId);
       if (hit !== null) {
-        return;
+        void Promise.resolve(hit).then((list) => {
+          if (cancelled) return;
+          setState((prev) =>
+            prev.key === requestKey ? prev : { key: requestKey, files: list, loading: false, error: false },
+          );
+        });
+        return () => {
+          cancelled = true;
+        };
       }
     }
-    let cancelled = false;
     fetchSessionFiles(sessionId, attempt > 0)
       .then((list) => {
         if (cancelled) return;
@@ -199,9 +242,10 @@ export function useFilesIndex(sessionId: string): {
     };
   }, [sessionId, attempt, requestKey]);
 
-  const files = state.key === requestKey ? state.files : (cached ?? EMPTY_FILES);
-  const loading = state.key === requestKey ? state.loading : cached === null;
-  const error = state.key === requestKey ? state.error : false;
+  const current = state.key === requestKey;
+  const files = !sessionId ? EMPTY_FILES : current ? state.files : (cached ?? EMPTY_FILES);
+  const loading = !sessionId ? false : current ? state.loading : cached === null;
+  const error = !sessionId ? false : current ? state.error : false;
 
   return useMemo(() => ({ files, loading, error, reload }), [files, loading, error, reload]);
 }

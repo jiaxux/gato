@@ -336,3 +336,29 @@ describe("AskUserQuestionCard extended field kinds", () => {
     expect(prompt.className).not.toContain("truncate");
   });
 });
+
+describe("AskUserQuestionCard radio group isolation (P1 #15)", () => {
+  it("gives two concurrent cards with the same field_key distinct radio names", () => {
+    const onResolve = vi.fn().mockResolvedValue(undefined);
+    const a = { ...makeElicitation([singleSelect]), nonce: "e-a" };
+    const b = { ...makeElicitation([singleSelect]), nonce: "e-b" };
+    render(
+      <>
+        <AskUserQuestionCard elicitation={a} onResolve={onResolve} />
+        <AskUserQuestionCard elicitation={b} onResolve={onResolve} />
+      </>,
+    );
+    const radios = screen.getAllByRole("radio") as HTMLInputElement[];
+    expect(radios).toHaveLength(4);
+    const names = new Set(radios.map((r) => r.name));
+    expect(names.size).toBe(2);
+    expect(radios[0].name).toBe(radios[1].name);
+    expect(radios[0].name).not.toBe(radios[2].name);
+
+    // Selecting in one card doesn't clear the other's selection.
+    fireEvent.click(radios[0]);
+    fireEvent.click(radios[3]);
+    expect(radios[0].checked).toBe(true);
+    expect(radios[3].checked).toBe(true);
+  });
+});

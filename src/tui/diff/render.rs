@@ -1,8 +1,10 @@
 //! Rendering for the diff view
 
+use std::path::PathBuf;
+
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Scrollbar,
@@ -14,21 +16,55 @@ use similar::ChangeTag;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::DiffView;
-use crate::git::diff::FileStatus;
+use crate::git::diff::{FileDiff, FileStatus};
+use crate::tui::dialogs::centered_rect;
 use crate::tui::styles::Theme;
 
 /// Truncate a string from the left, adding an ellipsis prefix if it doesn't fit.
+///
+/// Widths are measured in terminal columns (wide CJK/emoji count as 2) and the
+/// cut always lands on a `char` boundary, so multi-byte paths never panic.
 fn truncate_left(s: &str, max_width: usize) -> String {
-    if s.len() <= max_width {
+    if UnicodeWidthStr::width(s) <= max_width {
         return s.to_string();
     }
-    if max_width <= 1 {
-        return ".".to_string();
+    if max_width == 0 {
+        return String::new();
     }
-    // "..." + tail of the string
-    let tail_len = max_width.saturating_sub(1);
-    let start = s.len() - tail_len;
+    // "…" + the longest tail that fits in the remaining columns.
+    let budget = max_width - 1;
+    let mut used = 0usize;
+    let mut start = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        used += cw;
+        start = idx;
+    }
     format!("\u{2026}{}", &s[start..])
+}
+
+/// Everything the formatted diff/Markdown lines depend on. When any of it
+/// changes the cached lines are rebuilt; otherwise scrolling and idle redraws
+/// reuse them instead of re-parsing Markdown / re-formatting every diff line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenderedLinesKey {
+    selected_file: usize,
+    path: PathBuf,
+    width: u16,
+    split_view: bool,
+    markdown_rendered: bool,
+    content_generation: u64,
+    palette: [Color; 5],
+}
+
+/// Cached formatted lines for the diff pane, see [`RenderedLinesKey`].
+#[derive(Debug, Clone)]
+pub(crate) struct RenderedLinesCache {
+    key: RenderedLinesKey,
+    lines: Vec<Line<'static>>,
 }
 
 impl DiffView {
@@ -249,7 +285,11 @@ impl DiffView {
                 // Measure and pad by terminal column width, not scalar count,
                 // so wide (CJK/emoji) characters keep the two columns aligned.
                 let raw = l.content.trim_end_matches('\n');
-                let mut content = if UnicodeWidthStr::width(raw) > content_w {
+                let mut content = if content_w == 0 {
+                    // No room for content at all: an ellipsis would overflow
+                    // the column budget and shove the divider out of line.
+                    String::new()
+                } else if UnicodeWidthStr::width(raw) > content_w {
                     let budget = content_w.saturating_sub(1);
                     let mut used = 0usize;
                     let mut truncated = String::new();
@@ -304,121 +344,165 @@ impl DiffView {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let markdown_lines = self
-            .current_markdown_source()
-            .map(|source| crate::tui::markdown::render_wrapped(source, inner.width));
-        if let Some(lines) = markdown_lines {
-            self.render_scrollable_lines(frame, area, inner, lines);
-            return;
-        }
-
-        if let Some(file) = self.files.get(self.selected_file) {
-            if let Some(diff) = self.diff_cache.get(&file.path) {
-                if diff.is_binary {
+        let markdown = self.current_markdown_source().is_some();
+        if !markdown {
+            let Some(file) = self.files.get(self.selected_file) else {
+                let msg =
+                    Paragraph::new("No file selected").style(Style::default().fg(theme.dimmed));
+                frame.render_widget(msg, inner);
+                return;
+            };
+            match self.diff_cache.get(&file.path) {
+                None => {
+                    let msg =
+                        Paragraph::new("Loading diff...").style(Style::default().fg(theme.dimmed));
+                    frame.render_widget(msg, inner);
+                    return;
+                }
+                Some(diff) if diff.is_binary => {
                     let msg =
                         Paragraph::new("Binary file").style(Style::default().fg(theme.dimmed));
                     frame.render_widget(msg, inner);
                     return;
                 }
-
-                // Compute max line number for dynamic width
-                let max_line_num = diff
-                    .hunks
-                    .iter()
-                    .flat_map(|h| &h.lines)
-                    .flat_map(|l| l.old_line_num.into_iter().chain(l.new_line_num))
-                    .max()
-                    .unwrap_or(0);
-                let num_width = max_line_num.max(1).ilog10() as usize + 1;
-                let blank: String = " ".repeat(num_width);
-
-                let split = self.split_view && inner.width >= 80;
-                let half_content_w =
-                    ((inner.width as usize).saturating_sub(2) / 2).saturating_sub(num_width + 3);
-
-                // Build all diff lines
-                let mut lines: Vec<Line> = Vec::new();
-
-                for hunk in &diff.hunks {
-                    let header = format!(
-                        "@@ -{},{} +{},{} @@",
-                        hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-                    );
-                    lines.push(Line::from(Span::styled(
-                        header,
-                        Style::default().fg(theme.diff_header),
-                    )));
-
-                    if split {
-                        for row in super::split::build_split_rows(hunk) {
-                            let mut spans =
-                                Self::split_cell(row.left, true, num_width, half_content_w, theme);
-                            spans.push(Span::styled(
-                                " \u{2502} ",
-                                Style::default().fg(theme.border),
-                            ));
-                            spans.extend(Self::split_cell(
-                                row.right,
-                                false,
-                                num_width,
-                                half_content_w,
-                                theme,
-                            ));
-                            lines.push(Line::from(spans));
-                        }
-                    } else {
-                        for line in &hunk.lines {
-                            let (prefix, style) = match line.tag {
-                                ChangeTag::Delete => ("-", Style::default().fg(theme.diff_delete)),
-                                ChangeTag::Insert => ("+", Style::default().fg(theme.diff_add)),
-                                ChangeTag::Equal => (" ", Style::default().fg(theme.dimmed)),
-                            };
-
-                            let old_num = line
-                                .old_line_num
-                                .map(|n| format!("{:>w$}", n, w = num_width))
-                                .unwrap_or_else(|| blank.clone());
-                            let new_num = line
-                                .new_line_num
-                                .map(|n| format!("{:>w$}", n, w = num_width))
-                                .unwrap_or_else(|| blank.clone());
-
-                            let content = line.content.trim_end_matches('\n');
-
-                            lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("{} {} ", old_num, new_num),
-                                    Style::default().fg(theme.dimmed),
-                                ),
-                                Span::styled(prefix, style),
-                                Span::styled(content.to_string(), style),
-                            ]));
-                        }
-                    }
-
-                    lines.push(Line::from(""));
-                }
-
-                self.render_scrollable_lines(frame, area, inner, lines);
-            } else {
-                let msg =
-                    Paragraph::new("Loading diff...").style(Style::default().fg(theme.dimmed));
-                frame.render_widget(msg, inner);
+                Some(_) => {}
             }
-        } else {
-            let msg = Paragraph::new("No file selected").style(Style::default().fg(theme.dimmed));
-            frame.render_widget(msg, inner);
         }
+
+        // Both branches above guarantee a selected file exists.
+        let Some(path) = self.files.get(self.selected_file).map(|f| f.path.clone()) else {
+            return;
+        };
+        let key = RenderedLinesKey {
+            selected_file: self.selected_file,
+            path,
+            width: inner.width,
+            split_view: self.split_view,
+            markdown_rendered: markdown,
+            content_generation: self.content_generation,
+            palette: [
+                theme.diff_header,
+                theme.diff_delete,
+                theme.diff_add,
+                theme.dimmed,
+                theme.border,
+            ],
+        };
+        let fresh = self
+            .rendered_lines_cache
+            .as_ref()
+            .is_some_and(|cache| cache.key == key);
+        if !fresh {
+            let lines = if markdown {
+                self.current_markdown_source()
+                    .map(|source| crate::tui::markdown::render_wrapped(source, inner.width))
+                    .unwrap_or_default()
+            } else {
+                self.diff_cache
+                    .get(&key.path)
+                    .map(|diff| Self::build_diff_lines(diff, self.split_view, inner.width, theme))
+                    .unwrap_or_default()
+            };
+            self.rendered_lines_cache = Some(RenderedLinesCache { key, lines });
+        }
+
+        self.render_cached_lines(frame, area, inner);
     }
 
-    fn render_scrollable_lines<'a>(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        inner: Rect,
-        lines: Vec<Line<'a>>,
-    ) {
-        let total_lines = lines.len();
+    /// Format every hunk of `diff` as unified or side-by-side rows.
+    fn build_diff_lines(
+        diff: &FileDiff,
+        split_view: bool,
+        width: u16,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        // Compute max line number for dynamic width
+        let max_line_num = diff
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .flat_map(|l| l.old_line_num.into_iter().chain(l.new_line_num))
+            .max()
+            .unwrap_or(0);
+        let num_width = max_line_num.max(1).ilog10() as usize + 1;
+        let blank: String = " ".repeat(num_width);
+
+        let split = split_view && width >= 80;
+        let half_content_w = ((width as usize).saturating_sub(2) / 2).saturating_sub(num_width + 3);
+
+        // Build all diff lines
+        let mut lines: Vec<Line<'static>> = Vec::new();
+
+        for hunk in &diff.hunks {
+            let header = format!(
+                "@@ -{},{} +{},{} @@",
+                hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+            );
+            lines.push(Line::from(Span::styled(
+                header,
+                Style::default().fg(theme.diff_header),
+            )));
+
+            if split {
+                for row in super::split::build_split_rows(hunk) {
+                    let mut spans =
+                        Self::split_cell(row.left, true, num_width, half_content_w, theme);
+                    spans.push(Span::styled(
+                        " \u{2502} ",
+                        Style::default().fg(theme.border),
+                    ));
+                    spans.extend(Self::split_cell(
+                        row.right,
+                        false,
+                        num_width,
+                        half_content_w,
+                        theme,
+                    ));
+                    lines.push(Line::from(spans));
+                }
+            } else {
+                for line in &hunk.lines {
+                    let (prefix, style) = match line.tag {
+                        ChangeTag::Delete => ("-", Style::default().fg(theme.diff_delete)),
+                        ChangeTag::Insert => ("+", Style::default().fg(theme.diff_add)),
+                        ChangeTag::Equal => (" ", Style::default().fg(theme.dimmed)),
+                    };
+
+                    let old_num = line
+                        .old_line_num
+                        .map(|n| format!("{:>w$}", n, w = num_width))
+                        .unwrap_or_else(|| blank.clone());
+                    let new_num = line
+                        .new_line_num
+                        .map(|n| format!("{:>w$}", n, w = num_width))
+                        .unwrap_or_else(|| blank.clone());
+
+                    let content = line.content.trim_end_matches('\n');
+
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{} {} ", old_num, new_num),
+                            Style::default().fg(theme.dimmed),
+                        ),
+                        Span::styled(prefix, style),
+                        Span::styled(content.to_string(), style),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+        }
+
+        lines
+    }
+
+    /// Paint the visible window of `rendered_lines_cache` plus a scrollbar
+    /// when it overflows. Only the visible lines are cloned per frame.
+    fn render_cached_lines(&mut self, frame: &mut Frame, area: Rect, inner: Rect) {
+        let total_lines = self
+            .rendered_lines_cache
+            .as_ref()
+            .map_or(0, |cache| cache.lines.len());
         let visible_lines = inner.height as usize;
         self.total_lines = total_lines.min(u16::MAX as usize) as u16;
         self.visible_lines = inner.height;
@@ -429,13 +513,25 @@ impl DiffView {
         }
 
         let scroll = self.scroll_offset as usize;
-        let visible: Vec<Line> = lines.into_iter().skip(scroll).take(visible_lines).collect();
+        let visible: Vec<Line> = self
+            .rendered_lines_cache
+            .as_ref()
+            .map(|cache| {
+                cache
+                    .lines
+                    .iter()
+                    .skip(scroll)
+                    .take(visible_lines)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         frame.render_widget(Paragraph::new(visible), inner);
 
-        if total_lines > visible_lines {
+        if total_lines > visible_lines && area.width > 0 && area.height > 2 {
             let scrollbar_area = Rect {
                 x: area.x + area.width - 1,
-                y: area.y + 1,
+                y: area.y.saturating_add(1),
                 width: 1,
                 height: area.height.saturating_sub(2),
             };
@@ -534,17 +630,12 @@ impl DiffView {
 
         // Center the dialog. Height caps at 20 but grows to fit when fewer branches;
         // when branches overflow, scroll indicators handle the remainder.
-        let dialog_width = 40u16;
-        let dialog_height = (state.branches.len() as u16 + 2).clamp(3, 20);
-        let dialog_x = (area.width.saturating_sub(dialog_width)) / 2;
-        let dialog_y = (area.height.saturating_sub(dialog_height)) / 2;
-
-        let dialog_area = Rect {
-            x: area.x + dialog_x,
-            y: area.y + dialog_y,
-            width: dialog_width,
-            height: dialog_height,
-        };
+        // `centered_rect` clamps both dimensions to `area`.
+        let dialog_height = state.branches.len().saturating_add(2).clamp(3, 20) as u16;
+        let dialog_area = centered_rect(area, 40, dialog_height);
+        if dialog_area.width == 0 || dialog_area.height == 0 {
+            return;
+        }
 
         frame.render_widget(Clear, dialog_area);
 
@@ -615,11 +706,14 @@ impl DiffView {
         frame.render_widget(Paragraph::new(lines), inner);
 
         // Render scrollbar when branches overflow, matching the diff content pane style
-        if state.branches.len() > inner.height as usize {
+        if state.branches.len() > inner.height as usize
+            && dialog_area.width > 0
+            && dialog_area.height > 2
+        {
             let max_scroll = state.branches.len().saturating_sub(inner.height as usize);
             let scrollbar_area = Rect {
                 x: dialog_area.x + dialog_area.width - 1,
-                y: dialog_area.y + 1,
+                y: dialog_area.y.saturating_add(1),
                 width: 1,
                 height: dialog_area.height.saturating_sub(2),
             };
@@ -633,18 +727,7 @@ impl DiffView {
     }
 
     fn render_help(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let dialog_width = 55u16;
-        let dialog_height = 21u16;
-
-        let x = area.x + (area.width.saturating_sub(dialog_width)) / 2;
-        let y = area.y + (area.height.saturating_sub(dialog_height)) / 2;
-
-        let dialog_area = Rect {
-            x,
-            y,
-            width: dialog_width.min(area.width),
-            height: dialog_height.min(area.height),
-        };
+        let dialog_area = centered_rect(area, 55, 21);
 
         frame.render_widget(Clear, dialog_area);
 
@@ -1097,5 +1180,152 @@ mod tests {
         assert!(out.contains("br-0"));
         assert!(out.contains("br-1"));
         assert!(out.contains("br-2"));
+    }
+
+    fn one_line_diff(
+        path: &str,
+        content: &str,
+    ) -> (crate::git::diff::DiffFile, crate::git::diff::FileDiff) {
+        use crate::git::diff::{DiffHunk, DiffLine, FileDiff};
+        let file = diff_file(path);
+        let diff = FileDiff {
+            file: file.clone(),
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+                lines: (0..40)
+                    .map(|i| DiffLine {
+                        tag: ChangeTag::Equal,
+                        old_line_num: Some(i + 1),
+                        new_line_num: Some(i + 1),
+                        content: format!("{content} {i}\n"),
+                    })
+                    .collect(),
+            }],
+            is_binary: false,
+        };
+        (file, diff)
+    }
+
+    #[test]
+    fn render_survives_tiny_areas() {
+        let sizes = [(0u16, 0u16), (1, 1), (10, 5), (1, 30), (30, 1)];
+        for (w, h) in sizes {
+            for split in [false, true] {
+                // Plain diff with overflowing lines (exercises the scrollbar).
+                let (file, diff) = one_line_diff("src/日本語/ファイル.rs", "内容 🦀");
+                let mut view = DiffView::test_default();
+                view.files = vec![file.clone()];
+                view.diff_cache.insert(file.path.clone(), diff);
+                view.split_view = split;
+                render_diff_to_string(&mut view, w, h);
+
+                // Rendered Markdown.
+                let mut view = DiffView::test_default();
+                view.files = vec![diff_file("README.md")];
+                view.file_contents_cache.insert(
+                    std::path::PathBuf::from("README.md"),
+                    markdown_contents("README.md", FileStatus::Modified, "", "# T\n\nbody"),
+                );
+                render_diff_to_string(&mut view, w, h);
+
+                // Overlays: help, warning, and an overflowing branch picker.
+                let mut view = DiffView::test_default();
+                view.show_help = true;
+                view.warning_dialog = Some(crate::tui::dialogs::InfoDialog::new("Warning", "tiny"));
+                render_diff_to_string(&mut view, w, h);
+
+                let branches: Vec<String> = (0..40).map(|i| format!("b-{i}")).collect();
+                let mut view = make_view_with_branches(branches, 39);
+                render_diff_to_string(&mut view, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_left_is_char_boundary_and_width_safe() {
+        // ASCII fits / truncates as before.
+        assert_eq!(truncate_left("src/main.rs", 20), "src/main.rs");
+        assert_eq!(truncate_left("src/main.rs", 8), "\u{2026}main.rs");
+
+        // Multi-byte (2-byte) chars: never slice mid-char.
+        let out = truncate_left("dir/ééééééé.rs", 6);
+        assert!(out.starts_with('\u{2026}'));
+        assert!(UnicodeWidthStr::width(out.as_str()) <= 6, "{out}");
+        assert!(out.ends_with("é.rs"), "{out}");
+
+        // Wide CJK (2 columns each): measured by display width.
+        let out = truncate_left("项目/源代码/文件名.rs", 10);
+        assert!(UnicodeWidthStr::width(out.as_str()) <= 10, "{out}");
+        assert_eq!(out, "\u{2026}文件名.rs");
+        // Odd budget can't split a wide char: 9 columns leave one unused.
+        assert_eq!(truncate_left("项目/源代码/文件名.rs", 9), "\u{2026}件名.rs");
+
+        // Emoji.
+        let out = truncate_left("🦀🦀🦀🦀/🦀.rs", 6);
+        assert!(UnicodeWidthStr::width(out.as_str()) <= 6, "{out}");
+        assert!(out.ends_with("🦀.rs"), "{out}");
+
+        // A string whose byte length exceeds the width but whose display
+        // width fits is returned untouched.
+        assert_eq!(truncate_left("ééé", 3), "ééé");
+
+        // Degenerate budgets.
+        assert_eq!(truncate_left("项目", 1), "\u{2026}");
+        assert_eq!(truncate_left("项目", 0), "");
+    }
+
+    #[test]
+    fn split_cell_with_zero_content_width_keeps_cell_width() {
+        use crate::git::diff::DiffLine;
+        let theme = load_theme("empire");
+        let line = DiffLine {
+            tag: ChangeTag::Insert,
+            old_line_num: None,
+            new_line_num: Some(7),
+            content: "something long\n".to_string(),
+        };
+        let spans = DiffView::split_cell(Some(&line), false, 2, 0, &theme);
+        let width: usize = spans.iter().map(|s| s.width()).sum();
+        assert_eq!(width, 2 + 2);
+        assert!(!spans.iter().any(|s| s.content.contains('\u{2026}')));
+    }
+
+    #[test]
+    fn rendered_lines_are_cached_and_invalidated_on_reload() {
+        let (file, diff) = one_line_diff("a.rs", "first");
+        let mut view = DiffView::test_default();
+        view.files = vec![file.clone()];
+        view.diff_cache.insert(file.path.clone(), diff);
+
+        let out = render_diff_to_string(&mut view, 120, 24);
+        assert!(out.contains("first 0"), "got:\n{out}");
+        let key = view.rendered_lines_cache.as_ref().unwrap().key.clone();
+
+        // Scrolling reuses the cache.
+        view.scroll_down(3);
+        render_diff_to_string(&mut view, 120, 24);
+        assert_eq!(view.rendered_lines_cache.as_ref().unwrap().key, key);
+
+        // Width change rebuilds.
+        render_diff_to_string(&mut view, 100, 24);
+        assert_ne!(view.rendered_lines_cache.as_ref().unwrap().key, key);
+
+        // A content reload invalidates even with an identical key shape.
+        let (_, diff) = one_line_diff("a.rs", "second");
+        view.diff_cache.insert(file.path.clone(), diff);
+        view.invalidate_rendered_lines();
+        view.scroll_offset = 0;
+        let out = render_diff_to_string(&mut view, 100, 24);
+        assert!(out.contains("second 0"), "got:\n{out}");
+        assert!(!out.contains("first 0"), "got:\n{out}");
+
+        // Toggling split view rebuilds.
+        let before = view.rendered_lines_cache.as_ref().unwrap().key.clone();
+        view.split_view = true;
+        render_diff_to_string(&mut view, 100, 24);
+        assert_ne!(view.rendered_lines_cache.as_ref().unwrap().key, before);
     }
 }

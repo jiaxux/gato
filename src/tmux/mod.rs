@@ -308,17 +308,26 @@ pub struct PaneMetadata {
     pub pane_dead: bool,
     pub pane_current_command: Option<String>,
     pub pane_start_command_is_protected: bool,
+    pub pane_pid: Option<u32>,
 }
 
 static SESSION_CACHE: RwLock<SessionCache> = RwLock::new(SessionCache {
     data: None,
     time: None,
+    native_pane_meta: None,
 });
 
 struct SessionCache {
     data: Option<HashMap<String, i64>>,
     time: Option<Instant>,
+    /// Single-use short-TTL handoff of `PaneMetadata` collected during native
+    /// `refresh_session_cache()` so an immediately following
+    /// `batch_pane_metadata()` in the same poll tick reuses the same
+    /// `client.metadata(None)` RPC instead of issuing a duplicate round-trip.
+    native_pane_meta: Option<(Instant, HashMap<String, PaneMetadata>)>,
 }
+
+const NATIVE_META_HANDOFF_TTL: Duration = Duration::from_millis(250);
 const TMUX_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn run_tmux_command_with_timeout_inner(
@@ -437,21 +446,44 @@ pub fn list_session_names() -> anyhow::Result<Vec<String>> {
 pub fn refresh_session_cache() -> SessionCacheRefresh {
     let start = Instant::now();
     if crate::mux::is_native() {
-        let (new_data, outcome) = match with_native_existing(|client| client.metadata(None)) {
+        let (new_data, new_meta, outcome) = match with_native_existing(|client| {
+            client.metadata(None)
+        }) {
             Ok(Some(metas)) => {
                 let mut map = HashMap::with_capacity(metas.len());
+                let mut pane_map = HashMap::with_capacity(metas.len());
                 for m in metas {
-                    map.insert(m.name, m.last_activity_secs);
+                    map.insert(m.name.clone(), m.last_activity_secs);
+                    if m.name.starts_with(SESSION_PREFIX) {
+                        let cmd = m.current_command.trim().to_string();
+                        pane_map.insert(
+                            m.name,
+                            PaneMetadata {
+                                pane_dead: m.dead,
+                                pane_current_command: (!cmd.is_empty()).then_some(cmd),
+                                pane_start_command_is_protected: m.start_command_protected,
+                                pane_pid: m.pid,
+                            },
+                        );
+                    }
                 }
-                (Some(map), SessionCacheRefresh::Populated)
+                (
+                    Some(map),
+                    Some((Instant::now(), pane_map)),
+                    SessionCacheRefresh::Populated,
+                )
             }
             Ok(None) => {
                 tracing::trace!(target: "tmux.cache", "no native mux daemon running; cache cleared");
-                (None, SessionCacheRefresh::NoServer)
+                (
+                    None,
+                    Some((Instant::now(), HashMap::new())),
+                    SessionCacheRefresh::NoServer,
+                )
             }
             Err(e) => {
                 tracing::warn!(target: "tmux.cache", error = %e, "native mux metadata failed; cache state unknown");
-                (None, SessionCacheRefresh::Unknown)
+                (None, None, SessionCacheRefresh::Unknown)
             }
         };
         let sessions = new_data.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -464,6 +496,7 @@ pub fn refresh_session_cache() -> SessionCacheRefresh {
         if let Ok(mut cache) = SESSION_CACHE.write() {
             cache.data = new_data;
             cache.time = Some(Instant::now());
+            cache.native_pane_meta = new_meta;
         }
         return outcome;
     }
@@ -515,6 +548,7 @@ pub fn refresh_session_cache() -> SessionCacheRefresh {
     if let Ok(mut cache) = SESSION_CACHE.write() {
         cache.data = new_data;
         cache.time = Some(Instant::now());
+        cache.native_pane_meta = None;
     }
     outcome
 }
@@ -990,10 +1024,26 @@ pub fn stop_all_sessions() -> anyhow::Result<usize> {
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
     if crate::mux::is_native() {
+        // Reuse the single-use metadata snapshot captured by an immediately
+        // preceding `refresh_session_cache()` within the same poll tick.
+        if let Ok(mut cache) = SESSION_CACHE.write() {
+            if let Some((captured_at, map)) = cache.native_pane_meta.take() {
+                if captured_at.elapsed() <= NATIVE_META_HANDOFF_TTL {
+                    tracing::trace!(
+                        target: "tmux.pane",
+                        sessions = map.len(),
+                        "batch pane metadata reused from native session cache refresh",
+                    );
+                    return Ok(map);
+                }
+            }
+        }
         let result = match with_native_existing(|client| client.metadata(None)) {
             Ok(Some(metas)) => {
-                let mut map = HashMap::new();
+                let mut map = HashMap::with_capacity(metas.len());
+                let mut session_map = HashMap::with_capacity(metas.len());
                 for m in metas {
+                    session_map.insert(m.name.clone(), m.last_activity_secs);
                     if !m.name.starts_with(SESSION_PREFIX) {
                         continue;
                     }
@@ -1004,12 +1054,25 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
                             pane_dead: m.dead,
                             pane_current_command: (!cmd.is_empty()).then_some(cmd),
                             pane_start_command_is_protected: m.start_command_protected,
+                            pane_pid: m.pid,
                         },
                     );
                 }
+                if let Ok(mut cache) = SESSION_CACHE.write() {
+                    cache.data = Some(session_map);
+                    cache.time = Some(Instant::now());
+                    cache.native_pane_meta = None;
+                }
                 Ok(map)
             }
-            Ok(None) => Ok(HashMap::new()),
+            Ok(None) => {
+                if let Ok(mut cache) = SESSION_CACHE.write() {
+                    cache.data = None;
+                    cache.time = Some(Instant::now());
+                    cache.native_pane_meta = None;
+                }
+                Ok(HashMap::new())
+            }
             Err(e) => Err(e),
         };
         tracing::trace!(
@@ -1026,7 +1089,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
         "list-panes",
         "-a",
         "-F",
-        "#{session_name}|#{pane_index}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
+        "#{session_name}|#{pane_index}|#{pane_dead}|#{pane_pid}|#{pane_current_command}|#{pane_start_command}",
     ]);
     let output = run_tmux_command_with_timeout(&mut command);
 
@@ -1200,14 +1263,16 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
     let mut map = HashMap::new();
 
     for line in output.lines() {
-        let mut parts = line.splitn(5, FIELD_SEP);
+        let mut parts = line.splitn(6, FIELD_SEP);
         let (
             Some(session_name),
             Some(pane_index),
             Some(pane_dead),
+            Some(pane_pid_str),
             Some(pane_current_command),
             Some(pane_start_command),
         ) = (
+            parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
@@ -1243,6 +1308,7 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
                 },
                 pane_start_command_is_protected: pane_start_command
                     .contains(utils::PANE_ENV_FILE_PREFIX),
+                pane_pid: pane_pid_str.parse::<u32>().ok().filter(|&pid| pid > 0),
             },
         );
     }
@@ -1294,6 +1360,7 @@ impl SessionCacheGuard {
         if let Ok(mut cache) = SESSION_CACHE.write() {
             cache.data = None;
             cache.time = Some(Instant::now());
+            cache.native_pane_meta = None;
         }
     }
 
@@ -1302,6 +1369,7 @@ impl SessionCacheGuard {
         if let Ok(mut cache) = SESSION_CACHE.write() {
             cache.data = Some(names.iter().map(|n| (n.to_string(), 0)).collect());
             cache.time = Some(Instant::now());
+            cache.native_pane_meta = None;
         }
     }
 }
@@ -1312,6 +1380,7 @@ impl Drop for SessionCacheGuard {
         if let Ok(mut cache) = SESSION_CACHE.write() {
             cache.data = self.prev_data.take();
             cache.time = self.prev_time;
+            cache.native_pane_meta = None;
         }
     }
 }
@@ -1539,8 +1608,12 @@ pub fn session_exists(name: &str) -> bool {
             .unwrap_or(false);
     }
 
+    let Some(target) = utils::exact_session_target(name) else {
+        return false;
+    };
+
     tmux_command()
-        .args(["has-session", "-t", name])
+        .args(["has-session", "-t", &target])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -1572,35 +1645,37 @@ pub fn get_current_session_name() -> Option<String> {
 }
 
 pub fn is_tmux_available() -> bool {
-    tmux_command().arg("-V").output().is_ok()
-}
-
-/// True when `binary` resolves on the user's PATH. An absolute or relative
-/// path is checked for existence; a bare name is looked up with `which`,
-/// falling back to a login shell so version-manager PATHs (NVM, etc.) are
-/// loaded. Used by the `aoe add` override availability check; agent
-/// detection routes through `agent_available_direct` + `login_shell_probe`
-/// so a multi-agent scan shares one login shell. See #1910.
-pub(crate) fn is_binary_on_path(binary: &str) -> bool {
-    if binary.contains('/') || binary.contains('\\') {
-        return std::path::Path::new(binary).exists();
-    }
-    // First try direct `which` (fast path).
-    let direct = Command::new("which")
-        .arg(binary)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if direct {
-        return true;
-    }
-    // Fall back to a login shell so version-manager PATHs (NVM, etc.) are loaded.
-    let shell = crate::session::user_shell();
-    Command::new(&shell)
-        .args(["-lc", &format!("which {}", shell_words::quote(binary))])
+    tmux_command()
+        .arg("-V")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// True when `binary` resolves to an executable file on the user's PATH. An
+/// absolute or relative path is checked directly (`is_file()` + execute bits);
+/// a bare name scans `$PATH` in-process first (zero subprocess forks) and falls
+/// back to a bounded login-shell probe so version-manager PATHs (NVM, etc.) are
+/// loaded. Used by the `aoe add` override availability check; agent detection
+/// routes through `agent_available_direct` + `login_shell_probe` so a
+/// multi-agent scan shares one login shell. See #1910.
+pub(crate) fn is_binary_on_path(binary: &str) -> bool {
+    if binary.is_empty() {
+        return false;
+    }
+    if binary.contains('/') || binary.contains('\\') {
+        return is_executable_file(std::path::Path::new(binary));
+    }
+    if find_in_path_env(binary, std::env::var_os("PATH").as_deref()) {
+        return true;
+    }
+    // Fall back to a timed login shell so version-manager PATHs (NVM, etc.) are loaded.
+    let shell = crate::session::user_shell();
+    agent_probe_output(
+        Command::new(&shell).args(["-lc", &format!("command -v {}", shell_words::quote(binary))]),
+        AGENT_PROBE_TIMEOUT,
+    )
+    .is_some_and(|o| o.status.success())
 }
 
 const AGENT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2461,6 +2536,7 @@ mod tests {
                             pane_dead: false,
                             pane_current_command: None,
                             pane_start_command_is_protected: false,
+                            pane_pid: None,
                         },
                     )
                 })
@@ -2685,11 +2761,12 @@ mod tests {
 
     #[test]
     fn test_parse_pane_metadata_basic() {
-        let output = format!("{P}my_proj_abc12345|0|0|claude|claude\n");
+        let output = format!("{P}my_proj_abc12345|0|0|12345|claude|claude\n");
         let map = parse_pane_metadata(&output);
         assert_eq!(map.len(), 1);
         let meta = map.get(&format!("{P}my_proj_abc12345")).unwrap();
         assert!(!meta.pane_dead);
+        assert_eq!(meta.pane_pid, Some(12345));
         assert_eq!(meta.pane_current_command.as_deref(), Some("claude"));
         assert!(!meta.pane_start_command_is_protected);
     }
@@ -2697,8 +2774,8 @@ mod tests {
     #[test]
     fn test_parse_pane_metadata_protected_wrapper_shell_is_not_stale() {
         let output = format!(
-            "{P}protected_abc12345|0|0|sh|/bin/sh -c 'prepare | . /tmp/aoe-pane-env-123 | exec claude'\n\
-             {P}interactive_def67890|0|0|sh|sh\n"
+            "{P}protected_abc12345|0|0|1001|sh|/bin/sh -c 'prepare | . /tmp/aoe-pane-env-123 | exec claude'\n\
+             {P}interactive_def67890|0|0|1002|sh|sh\n"
         );
         let map = parse_pane_metadata(&output);
 
@@ -2721,16 +2798,17 @@ mod tests {
 
     #[test]
     fn test_parse_pane_metadata_dead_pane() {
-        let output = format!("{P}proj_abc12345|0|1|bash|bash\n");
+        let output = format!("{P}proj_abc12345|0|1|0|bash|bash\n");
         let map = parse_pane_metadata(&output);
         let meta = map.get(&format!("{P}proj_abc12345")).unwrap();
         assert!(meta.pane_dead);
+        assert_eq!(meta.pane_pid, None);
     }
 
     #[test]
     fn test_parse_pane_metadata_filters_non_aoe_sessions() {
         let output = format!(
-            "user_session|0|0|bash|bash\n{P}proj_abc12345|0|0|claude|claude\nmy_tmux|0|0|vim|vim\n"
+            "user_session|0|0|111|bash|bash\n{P}proj_abc12345|0|0|222|claude|claude\nmy_tmux|0|0|333|vim|vim\n"
         );
         let map = parse_pane_metadata(&output);
         assert_eq!(map.len(), 1);
@@ -2740,23 +2818,25 @@ mod tests {
     #[test]
     fn test_parse_pane_metadata_filters_non_zero_panes() {
         let output =
-            format!("{P}proj_abc12345|0|0|claude|claude\n{P}proj_abc12345|1|0|bash|bash\n");
+            format!("{P}proj_abc12345|0|0|111|claude|claude\n{P}proj_abc12345|1|0|222|bash|bash\n");
         let map = parse_pane_metadata(&output);
         assert_eq!(map.len(), 1);
         let meta = map.get(&format!("{P}proj_abc12345")).unwrap();
         assert_eq!(meta.pane_current_command.as_deref(), Some("claude"));
+        assert_eq!(meta.pane_pid, Some(111));
     }
 
     #[test]
     fn test_parse_pane_metadata_first_window_wins() {
         // Two windows both have pane 0, first window's data should be kept
         let output =
-            format!("{P}proj_abc12345|0|0|claude|claude\n{P}proj_abc12345|0|1|bash|bash\n");
+            format!("{P}proj_abc12345|0|0|111|claude|claude\n{P}proj_abc12345|0|1|222|bash|bash\n");
         let map = parse_pane_metadata(&output);
         assert_eq!(map.len(), 1);
         let meta = map.get(&format!("{P}proj_abc12345")).unwrap();
         assert!(!meta.pane_dead);
         assert_eq!(meta.pane_current_command.as_deref(), Some("claude"));
+        assert_eq!(meta.pane_pid, Some(111));
     }
 
     #[test]
@@ -2766,7 +2846,7 @@ mod tests {
 
     #[test]
     fn test_parse_pane_metadata_malformed_lines() {
-        let output = format!("too|few|fields\n{P}proj_abc12345|0|0|claude|claude\n\n");
+        let output = format!("too|few|fields\n{P}proj_abc12345|0|0|42|claude|claude\n\n");
         let map = parse_pane_metadata(&output);
         assert_eq!(map.len(), 1);
     }
@@ -2775,14 +2855,19 @@ mod tests {
     fn test_parse_pane_metadata_empty_command() {
         let output = format!("{P}proj_abc12345|0|0||sh\n");
         let map = parse_pane_metadata(&output);
+        // 5-field line lacks pane_pid; ensure 6-field line with empty command parses properly
+        assert!(map.is_empty());
+        let output = format!("{P}proj_abc12345|0|0|99||sh\n");
+        let map = parse_pane_metadata(&output);
         let meta = map.get(&format!("{P}proj_abc12345")).unwrap();
         assert!(meta.pane_current_command.is_none());
+        assert_eq!(meta.pane_pid, Some(99));
     }
 
     #[test]
     fn test_parse_pane_metadata_multiple_sessions() {
         let output = format!(
-            "{P}proj_a_abc12345|0|0|claude|claude\n{P}proj_b_def67890|0|0|opencode|opencode\n{P}proj_c_ghi11111|0|1|bash|bash\n"
+            "{P}proj_a_abc12345|0|0|101|claude|claude\n{P}proj_b_def67890|0|0|202|opencode|opencode\n{P}proj_c_ghi11111|0|1|303|bash|bash\n"
         );
         let map = parse_pane_metadata(&output);
         assert_eq!(map.len(), 3);
@@ -2803,13 +2888,7 @@ mod tests {
         assert!(map.get(&format!("{P}proj_c_ghi11111")).unwrap().pane_dead);
     }
 
-    fn tmux_available() -> bool {
-        tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
+    use super::test_helpers::tmux_available;
 
     #[test]
     #[serial_test::serial]
@@ -3224,5 +3303,66 @@ other_session|0|0|33333\n\
             detect_agents_in_path_fast(&[claude, codex], Some(synthetic_path.as_os_str()));
         assert!(found_after_memo.contains("claude"));
         assert!(found_after_memo.contains("codex"));
+    }
+
+    #[test]
+    fn is_binary_on_path_rejects_directories_and_non_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("some_dir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(
+            !is_binary_on_path(&subdir.to_string_lossy()),
+            "directory path must not be treated as an executable binary"
+        );
+
+        let non_exec = dir.path().join("plain_file");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                !is_binary_on_path(&non_exec.to_string_lossy()),
+                "non-executable file must not pass is_binary_on_path"
+            );
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                is_binary_on_path(&non_exec.to_string_lossy()),
+                "executable file path must pass is_binary_on_path"
+            );
+        }
+        assert!(!is_binary_on_path(""));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn session_exists_does_not_prefix_match_sibling_session() {
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let base = format!("aoe_test_exact_prefix_{}", std::process::id());
+        let sibling = format!("{base}_t1");
+        let _guard = test_helpers::TmuxTestSession::from_name(&sibling);
+
+        let created = tmux_command()
+            .args(["new-session", "-d", "-s", &sibling, "sleep 30"])
+            .output();
+        let Ok(out) = created else {
+            return;
+        };
+        if !out.status.success() {
+            eprintln!("Skipping test: tmux new-session blocked in sandbox");
+            return;
+        }
+
+        let _cache_guard = SessionCacheGuard::capture();
+        _cache_guard.force_present(&[&sibling]);
+
+        assert!(session_exists(&sibling), "exact sibling session must exist");
+        assert!(
+            !session_exists(&base),
+            "base session name must NOT prefix-match sibling '{sibling}'"
+        );
     }
 }

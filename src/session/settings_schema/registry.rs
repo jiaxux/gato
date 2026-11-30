@@ -2,6 +2,8 @@
 //! flat list. Sections are added here as they migrate onto `#[derive(SettingsSection)]`.
 //! This is the single list the TUI, web, and server all consume.
 
+use std::sync::LazyLock;
+
 use super::FieldDescriptor;
 use crate::session::config::{
     AcpConfig, AuthConfig, DiffConfig, LoggingConfig, MuxConfig, SandboxConfig, SessionConfig,
@@ -11,8 +13,7 @@ use crate::session::config::{
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
 
-/// All settings descriptors, in section then field order.
-pub fn schema() -> Vec<FieldDescriptor> {
+static CORE_SCHEMA: LazyLock<Vec<FieldDescriptor>> = LazyLock::new(|| {
     let mut out = Vec::new();
     out.extend(ThemeConfig::settings_descriptors());
     out.extend(UpdatesConfig::settings_descriptors());
@@ -31,6 +32,16 @@ pub fn schema() -> Vec<FieldDescriptor> {
     out.extend(SkillsConfig::settings_descriptors());
     out.extend(LoggingConfig::settings_descriptors());
     out
+});
+
+/// Borrow the cached static core settings descriptors without allocating.
+pub(crate) fn schema_ref() -> &'static [FieldDescriptor] {
+    &CORE_SCHEMA
+}
+
+/// All settings descriptors, in section then field order.
+pub fn schema() -> Vec<FieldDescriptor> {
+    CORE_SCHEMA.clone()
 }
 
 /// The schema as the running process sees it: the static core [`schema`] plus
@@ -39,7 +50,7 @@ pub fn schema() -> Vec<FieldDescriptor> {
 /// it, and the TUI builds its Plugins tab from it, so plugin settings render and
 /// validate through the exact same path as core settings.
 pub fn runtime_schema() -> Vec<FieldDescriptor> {
-    let mut out = schema();
+    let mut out = CORE_SCHEMA.clone();
     for p in crate::plugin::registry().active() {
         out.extend(super::plugin::plugin_field_descriptors(
             p.id(),
@@ -51,9 +62,10 @@ pub fn runtime_schema() -> Vec<FieldDescriptor> {
 
 /// Look up a single field's descriptor by `section` and `field`.
 pub fn descriptor(section: &str, field: &str) -> Option<FieldDescriptor> {
-    schema()
-        .into_iter()
+    schema_ref()
+        .iter()
         .find(|d| d.section == section && d.field == field)
+        .cloned()
 }
 
 #[cfg(test)]

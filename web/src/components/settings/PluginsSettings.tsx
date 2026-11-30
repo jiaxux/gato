@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   applyPluginUpdate,
@@ -19,6 +19,7 @@ import {
   type PluginUpdateStatus,
   type PluginView,
 } from "../../lib/api";
+import { isExternalHttpUrl } from "../../lib/pluginCommands";
 import { reportInfo } from "../../lib/toastBus";
 import { PluginDetailModal } from "./PluginDetailModal";
 import { PluginIdentityIcon } from "./PluginIdentityIcon";
@@ -97,6 +98,33 @@ export function PluginsSettings({
 
   // An installed external plugin awaiting uninstall confirmation.
   const [confirmUninstall, setConfirmUninstall] = useState<PluginView | null>(null);
+  const uninstallModalRef = useRef<HTMLDivElement>(null);
+  const discoverSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!confirmUninstall) return;
+    const prev = document.activeElement as HTMLElement | null;
+    uninstallModalRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setConfirmUninstall(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      prev?.focus?.();
+    };
+  }, [confirmUninstall]);
 
   // The active lifecycle job (install / update / uninstall) the progress modal
   // is following; null when none is running.
@@ -329,9 +357,11 @@ export function PluginsSettings({
   };
 
   const onDiscover = async () => {
+    const seq = ++discoverSeqRef.current;
     setDiscovering(true);
     setDiscoverError(null);
     const res = await discoverPlugins(discoverQuery);
+    if (!mountedRef.current || seq !== discoverSeqRef.current) return;
     if (res.kind === "ok") {
       setDiscoverResults(res.results);
     } else {
@@ -437,9 +467,16 @@ export function PluginsSettings({
                         {r.badge}
                       </span>
                       <span className="text-text-dim">★ {r.stars}</span>
-                      <a href={r.html_url} target="_blank" rel="noreferrer" className="text-text-dim hover:underline">
-                        GitHub ↗
-                      </a>
+                      {isExternalHttpUrl(r.html_url) && (
+                        <a
+                          href={r.html_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-text-dim hover:underline"
+                        >
+                          GitHub ↗
+                        </a>
+                      )}
                     </div>
                     {r.description && <p className="mt-1 text-text-dim">{r.description}</p>}
                     <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -586,7 +623,7 @@ export function PluginsSettings({
                           <button
                             type="button"
                             className="rounded border border-surface-700 px-2 py-0.5 text-[11px] hover:bg-surface-800 disabled:opacity-50"
-                            disabled={updatingId === plugin.id}
+                            disabled={updatingId !== null}
                             onClick={() => void onUpdate(plugin)}
                             data-testid={`plugin-update-${plugin.id}`}
                           >
@@ -671,7 +708,10 @@ export function PluginsSettings({
 
       {confirmUninstall && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          ref={uninstallModalRef}
+          tabIndex={-1}
+          data-local-keyboard-scope
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 outline-none"
           role="dialog"
           aria-modal="true"
           aria-label={`Uninstall ${confirmUninstall.name}`}

@@ -17,7 +17,10 @@ use super::{
     CategoryRow, FieldValue, SettingsCategory, SettingsFocus, SettingsScope, SettingsView,
 };
 use crate::tui::components::hover::paint_hover_bg;
-use crate::tui::components::{set_input_cursor_position, truncate_to_width};
+use crate::tui::components::{
+    focused_input_spans, input_scroll, set_input_cursor_position, truncate_to_width,
+};
+use crate::tui::dialogs::centered_rect;
 use crate::tui::styles::Theme;
 
 /// Detect if we're running over SSH
@@ -173,19 +176,22 @@ impl SettingsView {
         let count_w = count_text.width() as u16;
 
         let query_area = Rect {
-            width: inner.width.saturating_sub(count_w + 2),
+            width: inner.width.saturating_sub(count_w.saturating_add(2)),
             ..inner
         };
-        let prompt = Span::styled("/ ", Style::default().fg(theme.accent));
+        let prompt_text = "/ ";
+        let prompt_w = prompt_text.width();
+        let prompt = Span::styled(prompt_text, Style::default().fg(theme.accent));
+        let available_width = query_area.width.saturating_sub(prompt_w as u16) as usize;
         let mut spans = vec![prompt];
-        spans.extend(Self::build_cursor_spans(
-            input.value(),
-            input.cursor(),
+        spans.extend(Self::build_scrolled_cursor_spans(
+            input,
+            available_width,
             theme,
         ));
         frame.render_widget(Paragraph::new(Line::from(spans)), query_area);
         if self.editing_cursor_visible() {
-            set_input_cursor_position(frame, query_area, "/ ".width(), input);
+            set_input_cursor_position(frame, query_area, prompt_w, input);
         }
 
         if inner.width > count_w {
@@ -212,18 +218,28 @@ impl SettingsView {
         content_area: Rect,
         theme: &Theme,
     ) {
-        let width = bar_area.width.saturating_sub(4).max(20);
-        let x = bar_area.x + 2;
+        // Inset 2 cols on each side when wide enough; clamp strictly inside
+        // `bar_area` when the terminal is narrow (< 24 cols).
+        let width = bar_area.width.saturating_sub(4).max(20).min(bar_area.width);
+        let x = bar_area.x + bar_area.width.saturating_sub(width) / 2;
         let y = content_area.y;
         // Rows + borders, capped to the content area so the footer
         // hints stay visible.
-        let height = (self.search_hits.len().max(1) as u16 + 2).min(content_area.height);
+        let height = self
+            .search_hits
+            .len()
+            .max(1)
+            .saturating_add(2)
+            .min(content_area.height as usize) as u16;
         let dialog_area = Rect {
             x,
             y,
             width,
             height,
         };
+        if dialog_area.width == 0 || dialog_area.height == 0 {
+            return;
+        }
         self.search_popup_area = dialog_area;
 
         frame.render_widget(Clear, dialog_area);
@@ -610,15 +626,18 @@ impl SettingsView {
                 )]),
                 Line::from(""),
             ];
-            let warning_widget = Paragraph::new(warning);
-            let warning_area = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 3,
-            };
-            frame.render_widget(warning_widget, warning_area);
-            3u16
+            let warning_height = 3u16.min(inner.height);
+            if warning_height > 0 {
+                let warning_widget = Paragraph::new(warning);
+                let warning_area = Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width,
+                    height: warning_height,
+                };
+                frame.render_widget(warning_widget, warning_area);
+            }
+            warning_height
         } else {
             0u16
         };
@@ -691,10 +710,10 @@ impl SettingsView {
         }
 
         // Render scrollbar if content overflows
-        if total_content_height > fields_viewport_height {
+        if total_content_height > fields_viewport_height && area.width > 0 && area.height > 2 {
             let scrollbar_area = Rect {
                 x: area.x + area.width - 1,
-                y: area.y + 1,
+                y: area.y.saturating_add(1),
                 width: 1,
                 height: area.height.saturating_sub(2),
             };
@@ -855,6 +874,7 @@ impl SettingsView {
         }
         let value_area = Rect {
             y: area.y + desc_height,
+            height: area.height.saturating_sub(desc_height),
             ..area
         };
 
@@ -971,27 +991,25 @@ impl SettingsView {
         }
     }
 
-    /// Build spans for text with an inverse-video cursor at the given position
-    fn build_cursor_spans(value: &str, cursor_pos: usize, theme: &Theme) -> Vec<Span<'static>> {
+    /// Build horizontally-scrolled spans for an active `Input` with an
+    /// inverse-video cursor, matching `set_input_cursor_position` so long
+    /// values scroll in lockstep with the hardware terminal cursor.
+    fn build_scrolled_cursor_spans(
+        input: &Input,
+        available_width: usize,
+        theme: &Theme,
+    ) -> Vec<Span<'static>> {
         let value_style = Style::default().fg(theme.accent);
         let cursor_style = Style::default().fg(theme.background).bg(theme.accent);
-
-        let before: String = value.chars().take(cursor_pos).collect();
-        let cursor_char: String = value
-            .chars()
-            .nth(cursor_pos)
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| " ".to_string());
-        let after: String = value.chars().skip(cursor_pos + 1).collect();
-
-        let mut spans = Vec::new();
-        if !before.is_empty() {
-            spans.push(Span::styled(before, value_style));
-        }
-        spans.push(Span::styled(cursor_char, cursor_style));
-        if !after.is_empty() {
-            spans.push(Span::styled(after, value_style));
-        }
+        let scroll = input_scroll(input, available_width);
+        let (spans, _) = focused_input_spans(
+            input.value(),
+            input.cursor(),
+            scroll,
+            available_width,
+            value_style,
+            cursor_style,
+        );
         spans
     }
 
@@ -1003,7 +1021,7 @@ impl SettingsView {
         input: &Input,
         theme: &Theme,
     ) {
-        let spans = Self::build_cursor_spans(input.value(), input.cursor(), theme);
+        let spans = Self::build_scrolled_cursor_spans(input, area.width as usize, theme);
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
         if self.editing_cursor_visible() {
             set_input_cursor_position(frame, area, 0, input);
@@ -1020,15 +1038,17 @@ impl SettingsView {
         theme: &Theme,
     ) {
         let value_style = Style::default().fg(theme.accent);
+        let prefix_w = prefix.width();
+        let available_width = area.width.saturating_sub(prefix_w as u16) as usize;
         let mut spans = vec![Span::styled(prefix.to_string(), value_style)];
-        spans.extend(Self::build_cursor_spans(
-            input.value(),
-            input.cursor(),
+        spans.extend(Self::build_scrolled_cursor_spans(
+            input,
+            available_width,
             theme,
         ));
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
         if self.editing_cursor_visible() {
-            set_input_cursor_position(frame, area, prefix.width(), input);
+            set_input_cursor_position(frame, area, prefix_w, input);
         }
     }
 
@@ -1156,10 +1176,10 @@ impl SettingsView {
             // header, leaving the user staring at blank rows with no cue
             // that `a` starts an entry (issue #2932).
             if items.is_empty() && !list_state.adding_new {
-                let hint_y = area.y + 2;
-                if hint_y < area.y + area.height {
+                let hint_y = area.y.saturating_add(2);
+                if hint_y < area.y.saturating_add(area.height) {
                     let hint_area = Rect {
-                        x: area.x + 2,
+                        x: area.x.saturating_add(2).min(area.right()),
                         y: hint_y,
                         width: area.width.saturating_sub(2),
                         height: 1,
@@ -1174,13 +1194,16 @@ impl SettingsView {
 
             // Render items
             for (i, item) in items.iter().enumerate() {
-                let item_y = area.y + 2 + i as u16;
-                if item_y >= area.y + area.height {
+                let item_y = area
+                    .y
+                    .saturating_add(2)
+                    .saturating_add(i.min(u16::MAX as usize) as u16);
+                if item_y >= area.y.saturating_add(area.height) {
                     break;
                 }
 
                 let item_area = Rect {
-                    x: area.x + 2,
+                    x: area.x.saturating_add(2).min(area.right()),
                     y: item_y,
                     width: area.width.saturating_sub(2),
                     height: 1,
@@ -1215,10 +1238,13 @@ impl SettingsView {
 
             // Show add prompt if adding new
             if list_state.adding_new {
-                let add_y = area.y + 2 + items.len() as u16;
-                if add_y < area.y + area.height {
+                let add_y = area
+                    .y
+                    .saturating_add(2)
+                    .saturating_add(items.len().min(u16::MAX as usize) as u16);
+                if add_y < area.y.saturating_add(area.height) {
                     let add_area = Rect {
-                        x: area.x + 2,
+                        x: area.x.saturating_add(2).min(area.right()),
                         y: add_y,
                         width: area.width.saturating_sub(2),
                         height: 1,
@@ -1360,7 +1386,10 @@ impl SettingsView {
         };
 
         // Key hints sit on the first footer row, exactly where they were.
-        let help_area = Rect { height: 1, ..inner };
+        let help_area = Rect {
+            height: inner.height.min(1),
+            ..inner
+        };
         let help = Paragraph::new(Line::from(spans)).alignment(ratatui::layout::Alignment::Center);
         frame.render_widget(help, help_area);
 
@@ -1396,18 +1425,7 @@ impl SettingsView {
     }
 
     fn render_help_overlay(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let dialog_width = 58u16;
-        let dialog_height = 28u16;
-
-        let x = area.x + (area.width.saturating_sub(dialog_width)) / 2;
-        let y = area.y + (area.height.saturating_sub(dialog_height)) / 2;
-
-        let dialog_area = Rect {
-            x,
-            y,
-            width: dialog_width.min(area.width),
-            height: dialog_height.min(area.height),
-        };
+        let dialog_area = centered_rect(area, 58, 28);
 
         frame.render_widget(Clear, dialog_area);
 
@@ -2144,6 +2162,192 @@ mod status_message_tests {
         assert!(
             msg.starts_with("Memory Limit: "),
             "error should be prefixed with the field label, got {msg:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn render_survives_tiny_areas() {
+        let (_temp, _guard, mut view) = fresh_view();
+        let theme = load_theme("empire");
+        let sizes = [(0u16, 0u16), (1, 1), (10, 5), (1, 30), (30, 1), (20, 10)];
+
+        for (w, h) in sizes {
+            // Normal mode with overflowing fields (exercises scrollbar).
+            view.search_input = None;
+            view.show_help = false;
+            view.editing_input = None;
+            view.list_edit_state = None;
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    view.render(f, area, &theme);
+                })
+                .unwrap();
+
+            // Search popup open (exercises narrow dropdown clamping).
+            view.open_search();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    view.render(f, area, &theme);
+                })
+                .unwrap();
+            assert!(
+                view.search_popup_area
+                    .x
+                    .saturating_add(view.search_popup_area.width)
+                    <= w,
+                "search dropdown must not exceed area width {w}: {:?}",
+                view.search_popup_area
+            );
+            view.close_search();
+
+            // Help overlay.
+            view.show_help = true;
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    view.render(f, area, &theme);
+                })
+                .unwrap();
+            view.show_help = false;
+
+            // Active text input + expanded list.
+            view.fields = vec![SettingField {
+                kind: FieldKind::HostEnvironment,
+                label: "List".to_string(),
+                description: "Long description text to wrap at tiny widths.".to_string(),
+                value: FieldValue::List(vec!["A=1".to_string(), "B=2".to_string()]),
+                category: SettingsCategory::Sandbox,
+                has_override: false,
+                inherited_display: None,
+            }];
+            view.selected_field = 0;
+            view.list_edit_state = Some(super::super::ListEditState {
+                selected_index: 0,
+                editing_item: Some(tui_input::Input::new("A=1234567890".to_string())),
+                adding_new: true,
+            });
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    view.render(f, area, &theme);
+                })
+                .unwrap();
+            view.list_edit_state = None;
+        }
+
+        // Sound tab with SSH_TTY set exercises the SSH warning banner clamping.
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("SSH_TTY", v),
+                    None => std::env::remove_var("SSH_TTY"),
+                }
+            }
+        }
+        let _restore = EnvRestore(std::env::var_os("SSH_TTY"));
+        std::env::set_var("SSH_TTY", "/dev/pts/0");
+        if let Some(idx) = view
+            .categories
+            .iter()
+            .position(|r| *r == super::super::CategoryRow::Tab(SettingsCategory::Sound))
+        {
+            view.selected_category = idx;
+            view.rebuild_fields();
+        }
+        for (w, h) in sizes {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    view.render(f, area, &theme);
+                })
+                .unwrap();
+        }
+    }
+
+    /// Expanded `List` rows must obey `value_area.height = area.height - desc_height`
+    /// so items below the clipped viewport do not overwrite the bottom border
+    /// or spill into the footer.
+    #[test]
+    #[serial]
+    fn clipped_expanded_list_does_not_spill_below_panel() {
+        let (_temp, _guard, mut view) = fresh_view();
+        let theme = load_theme("empire");
+
+        view.fields = vec![SettingField {
+            kind: FieldKind::HostEnvironment,
+            label: "Environment".to_string(),
+            description: "alpha bravo charlie delta echo foxtrot golf hotel".to_string(),
+            value: FieldValue::List(vec![
+                "ROW0".to_string(),
+                "ROW1".to_string(),
+                "SPILLROW2".to_string(),
+                "SPILLROW3".to_string(),
+                "SPILLROW4".to_string(),
+            ]),
+            category: SettingsCategory::Sandbox,
+            has_override: false,
+            inherited_display: None,
+        }];
+        view.selected_field = 0;
+        view.list_edit_state = Some(super::super::ListEditState::default());
+
+        // 8-row panel inside a 14-row buffer so any spill below row 7 is visible.
+        let area = Rect::new(0, 0, 30, 8);
+        let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+        terminal
+            .draw(|f| view.render_fields(f, area, &theme, true, None))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+
+        let border_row = row_text(&buf, 7);
+        assert!(
+            !border_row.chars().any(|c| c.is_ascii_alphabetic()),
+            "expanded list must not overwrite panel bottom border, got {border_row:?}"
+        );
+        for y in 8..14 {
+            let below = row_text(&buf, y);
+            assert!(
+                below.trim().is_empty(),
+                "expanded list must not spill past panel onto row {y}: {below:?}"
+            );
+        }
+    }
+
+    /// Long text input scrolls horizontally so the tail around the cursor stays
+    /// visible alongside the hardware cursor position.
+    #[test]
+    #[serial]
+    fn long_editing_input_scrolls_text_with_cursor() {
+        let (_temp, _guard, mut view) = fresh_view();
+        let theme = load_theme("empire");
+        let long_text = format!("{}TAILMARK", "a".repeat(80));
+        view.fields = vec![SettingField {
+            kind: FieldKind::HostEnvironment,
+            label: "Field".to_string(),
+            description: "desc".to_string(),
+            value: FieldValue::Text(long_text.clone()),
+            category: SettingsCategory::Sandbox,
+            has_override: false,
+            inherited_display: None,
+        }];
+        view.selected_field = 0;
+        view.editing_input = Some(tui_input::Input::new(long_text));
+
+        let area = Rect::new(0, 0, 40, 8);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|f| view.render_fields(f, area, &theme, true, None))
+            .unwrap();
+        let all = buffer_text(terminal.backend().buffer());
+        assert!(
+            all.contains("TAILMARK"),
+            "scrolled text input should reveal the end near the cursor, got:\n{all}"
         );
     }
 }

@@ -21,7 +21,10 @@ import "./index.css";
 applyWebFontsToDocument(getWebSettingsSnapshot());
 
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js");
+  navigator.serviceWorker.register("/sw.js").catch(() => {
+    // Private/restricted browser contexts reject SW registration; ignore so
+    // it does not trip window.onunhandledrejection and spam /api/client-log.
+  });
 }
 
 installFetchErrorToasts();

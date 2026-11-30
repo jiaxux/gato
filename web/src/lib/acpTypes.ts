@@ -11,9 +11,9 @@ export type ApprovalDecision = "Allow" | "AllowAlways" | "Deny" | "Cancelled";
 
 export type SessionMode = "Default" | "Plan" | "AcceptEdits" | "BypassPermissions";
 
-export type PlanStepStatus = "Pending" | "InProgress" | "Done" | "Cancelled";
+type PlanStepStatus = "Pending" | "InProgress" | "Done" | "Cancelled";
 
-export interface PlanStep {
+interface PlanStep {
   id: string;
   title: string;
   detail?: string | null;
@@ -156,7 +156,7 @@ export interface AvailableCommand {
 export type ConfigOptionCategory = "mode" | "model" | "thought_level" | (string & {});
 
 /** One choice in a `Select`-kind ConfigOptionDescriptor. */
-export interface ConfigOptionChoice {
+interface ConfigOptionChoice {
   value: string;
   name: string;
   description?: string | null;
@@ -180,7 +180,7 @@ export interface ConfigOptionDescriptor {
  *  non-blocking notice when the adapter rejects a `set_config_option`
  *  call. Auto-clears when the next `ConfigOptionsUpdated` snapshot
  *  confirms the originally-requested value. */
-export interface ConfigOptionSwitchFailure {
+interface ConfigOptionSwitchFailure {
   configId: string;
   value: string;
   reason: string;
@@ -257,7 +257,7 @@ export interface Elicitation {
   } | null;
 }
 
-export type ElicitationOutcome = "Accepted" | "Declined" | "Cancelled";
+type ElicitationOutcome = "Accepted" | "Declined" | "Cancelled";
 
 /** Resolution payload POSTed to
  *  `/api/sessions/{id}/acp/elicitations/{nonce}`. Mirror of
@@ -565,7 +565,7 @@ export type AcpEvent =
 /** Metadata-only attachment ref as it rides on a `UserPromptSent`
  *  event from the server (mirrors Rust `PromptAttachmentRef`). The
  *  bytes are fetched lazily from the replay GET endpoint. See #1000. */
-export interface PromptAttachmentRefWire {
+interface PromptAttachmentRefWire {
   id: string;
   kind: PromptAttachmentKind;
   mime_type: string;
@@ -1082,6 +1082,12 @@ export interface ActivityRow {
   /** Server row ids coalesced into this trailing `message` row so
    *  re-delivered appends (reconnect/replay overlap) stay idempotent. */
   mergedIds?: string[];
+  /** Set on an optimistic `user_prompt` overlay row whose POST failed (4xx /
+   *  5xx / network) and that no server row will ever reconcile. Kept visible
+   *  until the next prompt or `/clear` so the user sees what they tried to
+   *  send, then dropped (see {@link dropFailedOptimisticRows}) so it never
+   *  floats below later turns. Client-only; never on a server row. */
+  sendFailed?: boolean;
   at: string; // ISO-8601
 }
 
@@ -1179,8 +1185,24 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
   };
 }
 
+/** Drop settled failed optimistic prompt rows (`sendFailed`), except the one
+ *  with `keepId` (a late `UserPromptSent` echo for a POST that looked failed
+ *  client-side but reached the daemon; its server row reconciles it).
+ *  Returns `rows` unchanged when nothing was dropped. */
+export function dropFailedOptimisticRows(rows: ActivityRow[], keepId?: string | null): ActivityRow[] {
+  if (!rows.some((r) => r.sendFailed && r.id !== keepId)) return rows;
+  return rows.filter((r) => !r.sendFailed || r.id === keepId);
+}
+
 function canCoalesceMessage(prev: ActivityRow, incoming: ActivityRow): boolean {
-  return prev.kind === "message" && incoming.kind === "message" && prev.group_id === incoming.group_id;
+  // Rows without a server `group_id` never coalesce: `undefined === undefined`
+  // would otherwise glue unrelated messages (e.g. two separate turns) together.
+  return (
+    prev.kind === "message" &&
+    incoming.kind === "message" &&
+    prev.group_id !== undefined &&
+    prev.group_id === incoming.group_id
+  );
 }
 
 /** Propagate a cached `session_cleared` index onto `next` when `existing` had
@@ -1357,10 +1379,15 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
   // Scan backwards: streaming patches almost always target the trailing row (O(1)).
   let idx = -1;
   for (let i = existing.length - 1; i >= 0; i -= 1) {
-    if (existing[i]!.id === row.id) {
+    const r = existing[i]!;
+    if (r.id === row.id) {
       idx = i;
       break;
     }
+    // The patched id was coalesced into a trailing message row: appending it
+    // would render its text twice. Mirror `mergeServerRows` and keep the
+    // coalesced row as-is.
+    if (r.mergedIds !== undefined && r.mergedIds.includes(row.id)) return existing;
   }
   if (idx === -1) {
     const out = existing.concat(row);
@@ -1536,6 +1563,11 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.usageBaseline = { cost: priorUsage + priorBaseline };
       next.sessionUsage = null;
     }
+    if (event === "SessionCleared") {
+      // A failed prompt's overlay row must not survive `/clear` and float
+      // below the fresh conversation. See #97 P0 #4.
+      next.optimisticRows = dropFailedOptimisticRows(next.optimisticRows);
+    }
     return next;
   }
   if ("ToolCallStarted" in event) {
@@ -1677,6 +1709,9 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.workerIdleStopped = true;
       next.workerStopped = false;
       next.workerRestarting = false;
+      // A dormant worker supersedes any unresponsive / orphaned escalation.
+      next.agentUnresponsive = false;
+      next.agentOrphaned = false;
     }
     return next;
   }
@@ -1737,6 +1772,10 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     }
     next.serverTurnActive = true;
     next.turnActive = true;
+    // A newer prompt landed (this client or another device): retire failed
+    // overlay rows so they don't float below the new turn. Keep the row this
+    // echo acknowledges; its server row reconciles it. See #97 P0 #4.
+    next.optimisticRows = dropFailedOptimisticRows(next.optimisticRows, pid);
     if (!isSteeredContinuation(state)) {
       applyNewTurnResets(next);
     }
@@ -1748,6 +1787,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.promptSeq += 1;
     next.serverTurnActive = true;
     next.turnActive = true;
+    next.optimisticRows = dropFailedOptimisticRows(next.optimisticRows);
     if (!isSteeredContinuation(state)) {
       applyNewTurnResets(next);
     }
@@ -1830,7 +1870,13 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     // handshake.
     next.workerStopped = false;
     next.workerRestarting = false;
+    next.workerIdleStopped = false;
     next.agentUnresponsive = false;
+    next.agentOrphaned = false;
+    // Compatibility verdicts and mode-switch failures were about the prior
+    // backend, not the one now running.
+    next.incompatibleAgent = null;
+    next.modeSwitchFailed = null;
     // Per-adapter selectors belong to the previous backend. See #1403.
     next.configOptions = [];
     next.configOptionSwitchFailed = null;
@@ -1960,11 +2006,44 @@ function toolCallEqual(a: ToolCall | null, b: ToolCall | null): boolean {
   ) {
     return false;
   }
-  const aDiffs = a.diffs?.length ?? 0;
-  const bDiffs = b.diffs?.length ?? 0;
-  if (aDiffs !== bDiffs) return false;
-  if (aDiffs > 0 && a.diffs !== b.diffs) return false;
-  if ((a.memory_recall ?? null) !== (b.memory_recall ?? null)) return false;
+  // Structural (not reference) equality: every WS frame is freshly
+  // JSON-parsed, so a reference check on `diffs` / `memory_recall` failed
+  // memoization on every frame while a tool card was active.
+  if (!diffsEqual(a.diffs, b.diffs)) return false;
+  if (!memoryRecallEqual(a.memory_recall, b.memory_recall)) return false;
+  return true;
+}
+
+function diffsEqual(a: DiffPreview[] | null | undefined, b: DiffPreview[] | null | undefined): boolean {
+  if (a === b) return true;
+  const aLen = a?.length ?? 0;
+  const bLen = b?.length ?? 0;
+  if (aLen !== bLen) return false;
+  for (let i = 0; i < aLen; i += 1) {
+    const da = a![i]!;
+    const db = b![i]!;
+    if (
+      da.path !== db.path ||
+      (da.old_text ?? null) !== (db.old_text ?? null) ||
+      (da.new_text ?? null) !== (db.new_text ?? null) ||
+      da.created_at !== db.created_at
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function memoryRecallEqual(a: MemoryRecall | null | undefined, b: MemoryRecall | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return !a && !b;
+  if (a.mode !== b.mode || (a.synthesized_text ?? null) !== (b.synthesized_text ?? null)) return false;
+  const ap = a.paths ?? [];
+  const bp = b.paths ?? [];
+  if (ap.length !== bp.length) return false;
+  for (let i = 0; i < ap.length; i += 1) {
+    if (ap[i] !== bp[i]) return false;
+  }
   return true;
 }
 
@@ -2211,31 +2290,39 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
  *  and its earlier `started_at` win) and drop the duplicate. Also covers a
  *  plain frame overlap at the seam. */
 export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: ActivityRow[]): ActivityRow[] {
+  if (olderRows.length === 0) return tailRows;
   const startIndexById = new Map<string, number>();
-  tailRows.forEach((row, i) => {
+  // Every id the tail already renders (including ids coalesced into a
+  // trailing message row), so an overlapping non-tool row at the seam is
+  // dropped instead of rendering twice under a duplicate key.
+  const tailIds = new Set<string>();
+  for (let i = 0; i < tailRows.length; i += 1) {
+    const row = tailRows[i]!;
+    tailIds.add(row.id);
+    if (row.mergedIds) for (const mid of row.mergedIds) tailIds.add(mid);
     if (row.kind === "tool_start" && row.toolCallId) startIndexById.set(row.toolCallId, i);
-  });
-  if (startIndexById.size === 0) return olderRows.concat(tailRows);
+  }
 
-  let tail = tailRows;
+  // Cloned lazily, at most once, the first time a seam start merges.
+  let tail: ActivityRow[] | null = null;
   const prepended: ActivityRow[] = [];
   for (const row of olderRows) {
     const idx = row.kind === "tool_start" && row.toolCallId ? startIndexById.get(row.toolCallId) : undefined;
     if (idx === undefined) {
-      prepended.push(row);
+      if (!tailIds.has(row.id)) prepended.push(row);
       continue;
     }
-    const existing = tail[idx];
+    const existing = (tail ?? tailRows)[idx];
     if (existing && existing.kind === "tool_start" && existing.tool && row.tool) {
       const merged = mergeToolStart(existing.tool, row.tool);
       // Keep the real start's timestamp; the synth placeholder carried the
       // completion time, which would zero out the duration label (#1060).
       if (row.tool.started_at) merged.started_at = row.tool.started_at;
-      tail = tail.slice();
+      if (tail === null) tail = tailRows.slice();
       tail[idx] = { ...existing, tool: merged, text: merged.name, at: merged.started_at };
     }
   }
-  return prepended.concat(tail);
+  return prepended.concat(tail ?? tailRows);
 }
 
 /** Append an optimistic `elicitation_answered` overlay row recording the

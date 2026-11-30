@@ -374,6 +374,28 @@ pub fn set_input_cursor_position(
     frame.set_cursor_position(Position::new(x, area.y));
 }
 
+/// Place the terminal cursor at a `ratatui_textarea::TextArea`'s screen
+/// cursor, clamped into `inner` (the text area's content rect, inside any
+/// block). Call after rendering the text area so its screen map matches
+/// `inner`. A zero-sized `inner` leaves the cursor alone.
+pub(crate) fn set_textarea_cursor_position(
+    frame: &mut Frame,
+    inner: Rect,
+    text_area: &ratatui_textarea::TextArea<'_>,
+) {
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let cursor = text_area.screen_cursor();
+    let max_x = inner.x.saturating_add(inner.width.saturating_sub(1));
+    let max_y = inner.y.saturating_add(inner.height.saturating_sub(1));
+    let col = u16::try_from(cursor.col).unwrap_or(u16::MAX);
+    let row = u16::try_from(cursor.row).unwrap_or(u16::MAX);
+    let cursor_x = inner.x.saturating_add(col).min(max_x);
+    let cursor_y = inner.y.saturating_add(row).min(max_y);
+    frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

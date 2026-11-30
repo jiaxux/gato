@@ -29,15 +29,15 @@ pub enum WorktreeCommands {
 }
 
 #[tracing::instrument(target = "cli.session", skip_all, fields(profile = %profile))]
-pub async fn run(profile: &str, command: WorktreeCommands) -> Result<()> {
+pub fn run(profile: &str, command: WorktreeCommands) -> Result<()> {
     match command {
-        WorktreeCommands::List => list_worktrees().await,
-        WorktreeCommands::Info { identifier } => show_info(profile, &identifier).await,
-        WorktreeCommands::Cleanup { force } => cleanup_orphaned(profile, force).await,
+        WorktreeCommands::List => list_worktrees(),
+        WorktreeCommands::Info { identifier } => show_info(profile, &identifier),
+        WorktreeCommands::Cleanup { force } => cleanup_orphaned(profile, force),
     }
 }
 
-async fn list_worktrees() -> Result<()> {
+fn list_worktrees() -> Result<()> {
     let current_dir = std::env::current_dir()?;
 
     if !GitWorktree::is_git_repo(&current_dir) {
@@ -48,6 +48,7 @@ async fn list_worktrees() -> Result<()> {
     let git_wt = GitWorktree::new(main_repo)?;
 
     let worktrees = git_wt.list_worktrees()?;
+    let home = dirs::home_dir();
 
     println!("Git Worktrees:\n");
     println!("{:<40} {:<30} {:<10}", "PATH", "BRANCH", "TYPE");
@@ -68,7 +69,8 @@ async fn list_worktrees() -> Result<()> {
             "worktree"
         };
 
-        let shortened_path = shorten_path(&wt.path);
+        let shortened_path =
+            super::shorten_path_with_home(&wt.path.to_string_lossy(), home.as_deref());
 
         println!("{:<40} {:<30} {:<10}", shortened_path, branch, wt_type);
     }
@@ -78,7 +80,7 @@ async fn list_worktrees() -> Result<()> {
     Ok(())
 }
 
-async fn show_info(profile: &str, identifier: &str) -> Result<()> {
+fn show_info(profile: &str, identifier: &str) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let (instances, _) = storage.load_with_groups()?;
 
@@ -153,6 +155,49 @@ async fn show_info(profile: &str, identifier: &str) -> Result<()> {
     Ok(())
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn insert_tracked_paths(tracked: &mut HashSet<PathBuf>, instances: &[crate::session::Instance]) {
+    for inst in instances {
+        if !inst.project_path.is_empty() {
+            tracked.insert(normalize_path(Path::new(&inst.project_path)));
+        }
+        if let Some(pre) = &inst.pre_trash_project_path {
+            if !pre.is_empty() {
+                tracked.insert(normalize_path(Path::new(pre)));
+            }
+        }
+        for repo in inst.all_repos() {
+            if !repo.worktree_path.is_empty() {
+                tracked.insert(normalize_path(Path::new(&repo.worktree_path)));
+            }
+        }
+    }
+}
+
+/// Collect every worktree path referenced by any session across ALL profiles
+/// (not just the active profile), including multi-repo workspace repos and
+/// canonicalized symlink paths, so `worktree cleanup --force` never deletes a
+/// worktree owned by another profile or workspace repo.
+fn collect_all_profiles_tracked_paths(
+    current_instances: &[crate::session::Instance],
+) -> HashSet<PathBuf> {
+    let mut tracked = HashSet::new();
+    insert_tracked_paths(&mut tracked, current_instances);
+    if let Ok(profiles) = crate::session::list_profiles() {
+        for profile_name in profiles {
+            if let Ok(profile_storage) = Storage::open_unwatched(&profile_name) {
+                if let Ok((profile_instances, _)) = profile_storage.load_with_groups() {
+                    insert_tracked_paths(&mut tracked, &profile_instances);
+                }
+            }
+        }
+    }
+    tracked
+}
+
 /// Split a repo's worktrees into the ones `cleanup` may remove and the ones it
 /// must leave alone, dropping the main worktree and anything a session still
 /// points at.
@@ -165,13 +210,18 @@ async fn show_info(profile: &str, identifier: &str) -> Result<()> {
 fn partition_orphaned_worktrees(
     worktrees: Vec<WorktreeEntry>,
     main_repo: &Path,
-    tracked_paths: &HashSet<String>,
+    tracked_paths: &HashSet<PathBuf>,
     protected_branches: &HashSet<String>,
 ) -> (Vec<WorktreeEntry>, Vec<WorktreeEntry>) {
+    let main_repo_norm = normalize_path(main_repo);
     worktrees
         .into_iter()
         .filter(|wt| {
-            wt.path != main_repo && !tracked_paths.contains(&wt.path.to_string_lossy().to_string())
+            let wt_norm = normalize_path(&wt.path);
+            wt.path != main_repo
+                && wt_norm != main_repo_norm
+                && !tracked_paths.contains(&wt.path)
+                && !tracked_paths.contains(&wt_norm)
         })
         .partition(|wt| {
             !wt.branch
@@ -180,7 +230,7 @@ fn partition_orphaned_worktrees(
         })
 }
 
-async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
+fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let (instances, _groups) = storage.load_with_groups()?;
 
@@ -203,17 +253,15 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         }
     }
 
-    // Find worktrees not associated with any session
+    // Find worktrees not associated with any session across ALL profiles
     let mut protected_worktrees = Vec::new();
+    let mut git_wt_handle: Option<GitWorktree> = None;
     let current_dir = std::env::current_dir()?;
     if GitWorktree::is_git_repo(&current_dir) {
         let main_repo = GitWorktree::find_main_repo(&current_dir)?;
         let git_wt = GitWorktree::new(main_repo)?;
         let worktrees = git_wt.list_worktrees()?;
-        let tracked: HashSet<String> = instances
-            .iter()
-            .map(|inst| inst.project_path.clone())
-            .collect();
+        let tracked = collect_all_profiles_tracked_paths(&instances);
 
         (orphaned_worktrees, protected_worktrees) = partition_orphaned_worktrees(
             worktrees,
@@ -221,6 +269,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
             &tracked,
             &git_wt.protected_default_branch_names()?,
         );
+        git_wt_handle = Some(git_wt);
     }
 
     if !protected_worktrees.is_empty() {
@@ -304,12 +353,11 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         println!("✓ Removed {} orphaned sessions", orphaned_sessions.len());
     }
 
-    // Remove orphaned worktrees
-    if !orphaned_worktrees.is_empty() {
-        let current_dir = std::env::current_dir()?;
-        let main_repo = GitWorktree::find_main_repo(&current_dir)?;
-        let git_wt = GitWorktree::new(main_repo)?;
-
+    // Remove orphaned worktrees (reusing the GitWorktree opened above)
+    if let Some(git_wt) = git_wt_handle
+        .as_ref()
+        .filter(|_| !orphaned_worktrees.is_empty())
+    {
         for wt in &orphaned_worktrees {
             match git_wt.remove_worktree(&wt.path, true) {
                 Ok(_) => {
@@ -328,21 +376,11 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn shorten_path(path: &Path) -> String {
-    let path_str = path.to_string_lossy();
-    if let Some(home) = dirs::home_dir() {
-        if let Some(home_str) = home.to_str() {
-            if let Some(stripped) = path_str.strip_prefix(home_str) {
-                return format!("~{}", stripped);
-            }
-        }
-    }
-    path_str.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{Instance, WorkspaceInfo, WorkspaceRepo};
+    use chrono::Utc;
 
     fn entry(path: &str, branch: Option<&str>) -> WorktreeEntry {
         WorktreeEntry {
@@ -363,7 +401,7 @@ mod tests {
             entry("/p/wt/orphan", Some("feature/orphan")),
             entry("/p/wt/detached", None),
         ];
-        let tracked = HashSet::from(["/p/wt/tracked".to_string()]);
+        let tracked = HashSet::from([PathBuf::from("/p/wt/tracked")]);
         let protected = HashSet::from(["main".to_string()]);
 
         let (removable, kept) =
@@ -380,6 +418,130 @@ mod tests {
         assert_eq!(
             kept.iter().map(|w| w.path.clone()).collect::<Vec<_>>(),
             vec![PathBuf::from("/p/main")]
+        );
+    }
+
+    #[test]
+    fn partition_orphaned_worktrees_protects_workspace_repos_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_wt = tmp.path().join("real-repo-b");
+        std::fs::create_dir_all(&real_wt).unwrap();
+        let symlink_wt = tmp.path().join("link-repo-b");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_wt, &symlink_wt).unwrap();
+        #[cfg(not(unix))]
+        let symlink_wt = real_wt.clone();
+
+        let orphan_wt = tmp.path().join("orphan-wt");
+        std::fs::create_dir_all(&orphan_wt).unwrap();
+
+        let mut ws_inst = Instance::new("ws", "/tmp/ws-root");
+        ws_inst.workspace_info = Some(WorkspaceInfo {
+            branch: "feat/multi".to_string(),
+            workspace_dir: "/tmp/ws-root".to_string(),
+            repos: vec![
+                WorkspaceRepo {
+                    name: "repo-a".to_string(),
+                    source_path: "/src/repo-a".to_string(),
+                    branch: "feat/multi".to_string(),
+                    worktree_path: "/tmp/ws-root/repo-a".to_string(),
+                    main_repo_path: "/src/repo-a".to_string(),
+                    managed_by_aoe: true,
+                    branch_preexisting: false,
+                    base_branch: None,
+                    base_branch_override: None,
+                },
+                WorkspaceRepo {
+                    name: "repo-b".to_string(),
+                    source_path: "/src/repo-b".to_string(),
+                    branch: "feat/multi".to_string(),
+                    // Session recorded via symlinked path, while git reports real path.
+                    worktree_path: symlink_wt.to_string_lossy().to_string(),
+                    main_repo_path: "/src/repo-b".to_string(),
+                    managed_by_aoe: true,
+                    branch_preexisting: false,
+                    base_branch: None,
+                    base_branch_override: None,
+                },
+            ],
+            created_at: Utc::now(),
+            cleanup_on_delete: true,
+        });
+
+        let mut tracked = HashSet::new();
+        insert_tracked_paths(&mut tracked, &[ws_inst]);
+
+        let worktrees = vec![
+            WorktreeEntry {
+                path: PathBuf::from("/tmp/ws-root/repo-a"),
+                branch: Some("feat/multi".to_string()),
+                is_detached: false,
+            },
+            WorktreeEntry {
+                path: real_wt.clone(),
+                branch: Some("feat/multi".to_string()),
+                is_detached: false,
+            },
+            WorktreeEntry {
+                path: orphan_wt.clone(),
+                branch: Some("feat/orphan".to_string()),
+                is_detached: false,
+            },
+        ];
+
+        let (removable, kept) = partition_orphaned_worktrees(
+            worktrees,
+            Path::new("/src/main"),
+            &tracked,
+            &HashSet::new(),
+        );
+        assert!(kept.is_empty());
+        assert_eq!(
+            removable.iter().map(|w| w.path.clone()).collect::<Vec<_>>(),
+            vec![orphan_wt],
+            "both workspace repo worktrees (including symlinked path) must be protected"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn collect_all_profiles_tracked_paths_protects_other_profile_worktrees() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let tmp = tempfile::tempdir().unwrap();
+        let other_wt = tmp.path().join("other-profile-wt");
+        std::fs::create_dir_all(&other_wt).unwrap();
+
+        let p1 = Storage::new_unwatched("prof-one").unwrap();
+        p1.update(|insts, _| {
+            insts.push(Instance::new("s1", "/tmp/p1-only"));
+            Ok(())
+        })
+        .unwrap();
+
+        let p2 = Storage::new_unwatched("prof-two").unwrap();
+        p2.update(|insts, _| {
+            insts.push(Instance::new("s2", &other_wt.to_string_lossy()));
+            Ok(())
+        })
+        .unwrap();
+
+        // Running cleanup from prof-one must still see prof-two's worktree as tracked.
+        let (p1_instances, _) = p1.load_with_groups().unwrap();
+        let tracked = collect_all_profiles_tracked_paths(&p1_instances);
+        let worktrees = vec![WorktreeEntry {
+            path: other_wt.clone(),
+            branch: Some("feat/p2".to_string()),
+            is_detached: false,
+        }];
+        let (removable, _) = partition_orphaned_worktrees(
+            worktrees,
+            Path::new("/src/main"),
+            &tracked,
+            &HashSet::new(),
+        );
+        assert!(
+            removable.is_empty(),
+            "worktree owned by another profile must never be marked orphaned"
         );
     }
 }

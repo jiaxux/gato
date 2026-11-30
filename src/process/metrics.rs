@@ -93,20 +93,11 @@ impl MetricsSampler {
     pub(crate) fn sample(&mut self, instances: &[Instance]) -> MetricsSnapshot {
         let now = Instant::now();
         let elapsed = self.last_at.map(|at| now.duration_since(at).as_secs_f64());
-        let memory = sample_memory();
-        let (host_cpu, direct_cpu, load_average, swap) = sample_system();
+        let (memory, (host_cpu, direct_cpu, load_average, swap)) = sample_memory_and_system();
         let (processes, snapshot_cpu) = process_snapshot_with_cpu();
-        let cpu_fraction = direct_cpu.or(snapshot_cpu).or_else(|| {
-            self.last_host_cpu
-                .zip(host_cpu)
-                .and_then(|((old_total, old_idle), (total, idle))| {
-                    let total_delta = total.checked_sub(old_total)?;
-                    let idle_delta = idle.checked_sub(old_idle)?;
-                    (total_delta > 0).then(|| {
-                        (total_delta.saturating_sub(idle_delta)) as f64 / total_delta as f64
-                    })
-                })
-        });
+        let cpu_fraction = direct_cpu
+            .or(snapshot_cpu)
+            .or_else(|| compute_host_cpu_fraction(self.last_host_cpu, host_cpu));
 
         let agents = aggregate_agents(instances, &processes, elapsed, &self.last_process_cpu);
         let counts = AgentCounts {
@@ -116,10 +107,12 @@ impl MetricsSampler {
 
         self.last_at = Some(now);
         self.last_host_cpu = host_cpu;
-        self.last_process_cpu = processes
-            .iter()
-            .map(|p| ((p.pid, p.start_id), p.cpu_seconds))
-            .collect();
+        self.last_process_cpu.clear();
+        self.last_process_cpu.extend(
+            processes
+                .iter()
+                .map(|p| ((p.pid, p.start_id), p.cpu_seconds)),
+        );
 
         MetricsSnapshot {
             memory,
@@ -133,6 +126,20 @@ impl MetricsSampler {
             agents,
         }
     }
+}
+
+fn compute_host_cpu_fraction(
+    last_host_cpu: Option<(u64, u64)>,
+    host_cpu: Option<(u64, u64)>,
+) -> Option<f64> {
+    last_host_cpu
+        .zip(host_cpu)
+        .and_then(|((old_total, old_idle), (total, idle))| {
+            let total_delta = total.checked_sub(old_total)?;
+            let idle_delta = idle.checked_sub(old_idle)?;
+            (total_delta > 0)
+                .then(|| (total_delta.saturating_sub(idle_delta)) as f64 / total_delta as f64)
+        })
 }
 
 fn eligible_instance(inst: &Instance) -> bool {
@@ -272,17 +279,7 @@ fn aggregate_agents(
         if !by_pid.contains_key(&root) {
             continue;
         }
-        let mut stack = vec![root];
-        let mut pids = Vec::new();
-        while let Some(pid) = stack.pop() {
-            if !claimed.insert(pid) {
-                continue;
-            }
-            pids.push(pid);
-            if let Some(children) = by_parent.get(&pid) {
-                stack.extend(children);
-            }
-        }
+        let pids = collect_claimed_subtree(root, &by_parent, &mut claimed);
         // The pid tree is still walked for a sandboxed session, so its pane
         // processes are claimed and cannot be double-counted onto a neighbour,
         // but its figures come from the container instead: the pane holds a
@@ -308,19 +305,9 @@ fn aggregate_agents(
         let Some(root) = by_pid.get(&rec.pid) else {
             continue;
         };
-        if !claimed.insert(root.pid) {
+        let pids = collect_claimed_subtree(root.pid, &by_parent, &mut claimed);
+        if pids.is_empty() {
             continue;
-        }
-        let mut stack = vec![root.pid];
-        let mut pids = Vec::new();
-        while let Some(pid) = stack.pop() {
-            if pid != root.pid && !claimed.insert(pid) {
-                continue;
-            }
-            pids.push(pid);
-            if let Some(children) = by_parent.get(&pid) {
-                stack.extend(children);
-            }
         }
         // A sandboxed structured session wraps its agent in `docker exec` just
         // as a tmux pane does (see `spawn_runner_detached`), so the host tree
@@ -344,13 +331,41 @@ fn aggregate_agents(
         });
     }
 
-    rows.sort_by(|a, b| {
-        b.cpu_fraction
-            .partial_cmp(&a.cpu_fraction)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_agent_metrics(&mut rows);
     rows
+}
+
+fn collect_claimed_subtree(
+    root: u32,
+    by_parent: &HashMap<u32, Vec<u32>>,
+    claimed: &mut HashSet<u32>,
+) -> Vec<u32> {
+    let mut stack = vec![root];
+    let mut pids = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if !claimed.insert(pid) {
+            continue;
+        }
+        pids.push(pid);
+        if let Some(children) = by_parent.get(&pid) {
+            stack.extend(children);
+        }
+    }
+    pids
+}
+
+fn sort_agent_metrics(rows: &mut [AgentMetric]) {
+    rows.sort_by(|a, b| {
+        let ac = a.cpu_fraction.filter(|v| v.is_finite());
+        let bc = b.cpu_fraction.filter(|v| v.is_finite());
+        match (ac, bc) {
+            (Some(av), Some(bv)) => bv.total_cmp(&av),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 fn logical_cpus() -> usize {
@@ -359,33 +374,18 @@ fn logical_cpus() -> usize {
         .unwrap_or(1)
 }
 
-pub(crate) fn sample_memory() -> MemorySample {
+fn sample_memory_and_system() -> (MemorySample, SystemReading) {
     #[cfg(target_os = "linux")]
     {
-        super::linux::sample_memory()
+        super::linux::sample_memory_and_system()
     }
     #[cfg(target_os = "macos")]
     {
-        super::macos::sample_memory()
+        (super::macos::sample_memory(), super::macos::sample_system())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        MemorySample::default()
-    }
-}
-
-fn sample_system() -> SystemReading {
-    #[cfg(target_os = "linux")]
-    {
-        super::linux::sample_system()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        super::macos::sample_system()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        (None, None, None, (0, 0))
+        (MemorySample::default(), (None, None, None, (0, 0)))
     }
 }
 
@@ -401,5 +401,184 @@ fn process_snapshot_with_cpu() -> (Vec<ProcessRecord>, Option<f64>) {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         (Vec::new(), None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::containers::stats::ContainerStats;
+
+    fn proc_rec(
+        pid: u32,
+        ppid: u32,
+        start_id: u64,
+        rss_bytes: u64,
+        cpu_seconds: f64,
+    ) -> ProcessRecord {
+        ProcessRecord {
+            pid,
+            ppid,
+            start_id,
+            rss_bytes,
+            cpu_seconds,
+        }
+    }
+
+    #[test]
+    fn memory_sample_used_bytes_and_fraction() {
+        let zero = MemorySample::default();
+        assert_eq!(zero.used_bytes(), 0);
+        assert_eq!(zero.used_fraction(), 0.0);
+
+        let sample = MemorySample {
+            total_bytes: 1000,
+            available_bytes: 250,
+            ..Default::default()
+        };
+        assert_eq!(sample.used_bytes(), 750);
+        assert!((sample.used_fraction() - 0.75).abs() < 1e-12);
+
+        // Saturates cleanly if available exceeds total.
+        let skewed = MemorySample {
+            total_bytes: 100,
+            available_bytes: 200,
+            ..Default::default()
+        };
+        assert_eq!(skewed.used_bytes(), 0);
+        assert_eq!(skewed.used_fraction(), 0.0);
+    }
+
+    #[test]
+    fn host_figures_handles_pid_reuse_and_clock_regression() {
+        let p1 = proc_rec(10, 1, 100, 4096, 12.0);
+        let p2 = proc_rec(11, 10, 200, 8192, 5.0);
+        let p3 = proc_rec(12, 10, 300, 1024, 3.0);
+        let by_pid: HashMap<u32, &ProcessRecord> =
+            [(10, &p1), (11, &p2), (12, &p3)].into_iter().collect();
+
+        // p1 matches start_id (delta +2.0s);
+        // p2 has mismatched start_id (PID reused -> ignored);
+        // p3 has regressed cpu_seconds (3.0 < 8.0 -> clamped to 0.0).
+        let previous: HashMap<(u32, u64), f64> =
+            [((10, 100), 10.0), ((11, 999), 1.0), ((12, 300), 8.0)]
+                .into_iter()
+                .collect();
+
+        let (cpu, rss, procs) = host_figures(&[10, 11, 12], &by_pid, Some(2.0), &previous);
+        assert_eq!(rss, Some(4096 + 8192 + 1024));
+        assert_eq!(procs, Some(3));
+        let expected_cpu = 2.0 / 2.0 / logical_cpus() as f64;
+        assert!((cpu.unwrap() - expected_cpu).abs() < 1e-12);
+
+        // Zero or missing elapsed time yields None CPU without panicking.
+        assert_eq!(host_figures(&[10], &by_pid, None, &previous).0, None);
+        assert_eq!(host_figures(&[10], &by_pid, Some(0.0), &previous).0, None);
+    }
+
+    #[test]
+    fn container_figures_scales_cpu_and_handles_missing_entry() {
+        let mut stats = crate::containers::stats::StatsMap::new();
+        stats.insert(
+            "aoe-sbx".to_string(),
+            ContainerStats {
+                cpu_percent: 200.0,
+                mem_used_bytes: 512 * 1024 * 1024,
+                pids: 7,
+            },
+        );
+        let (cpu, mem, pids) = container_figures(&stats, "aoe-sbx");
+        assert!((cpu.unwrap() - 2.0 / logical_cpus() as f64).abs() < 1e-12);
+        assert_eq!(mem, Some(512 * 1024 * 1024));
+        assert_eq!(pids, Some(7));
+
+        assert_eq!(container_figures(&stats, "absent"), (None, None, None));
+    }
+
+    #[test]
+    fn compute_host_cpu_fraction_handles_normal_and_wrap() {
+        assert_eq!(compute_host_cpu_fraction(None, Some((100, 50))), None);
+        assert_eq!(
+            compute_host_cpu_fraction(Some((100, 50)), Some((100, 50))),
+            None
+        );
+        // Counter wrap / regression returns None instead of panicking.
+        assert_eq!(
+            compute_host_cpu_fraction(Some((200, 50)), Some((100, 60))),
+            None
+        );
+        assert_eq!(
+            compute_host_cpu_fraction(Some((100, 80)), Some((200, 70))),
+            None
+        );
+        // Normal delta: total +100, idle +25 -> busy 75%.
+        let frac = compute_host_cpu_fraction(Some((100, 50)), Some((200, 75))).unwrap();
+        assert!((frac - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sort_agent_metrics_is_total_with_nan_inf_and_none() {
+        let mut rows = vec![
+            AgentMetric {
+                id: "z-none".into(),
+                cpu_fraction: None,
+                ..Default::default()
+            },
+            AgentMetric {
+                id: "b-nan".into(),
+                cpu_fraction: Some(f64::NAN),
+                ..Default::default()
+            },
+            AgentMetric {
+                id: "c-inf".into(),
+                cpu_fraction: Some(f64::INFINITY),
+                ..Default::default()
+            },
+            AgentMetric {
+                id: "d-low".into(),
+                cpu_fraction: Some(0.1),
+                ..Default::default()
+            },
+            AgentMetric {
+                id: "a-high".into(),
+                cpu_fraction: Some(0.9),
+                ..Default::default()
+            },
+            AgentMetric {
+                id: "e-tie-b".into(),
+                cpu_fraction: Some(0.5),
+                ..Default::default()
+            },
+            AgentMetric {
+                id: "a-tie-a".into(),
+                cpu_fraction: Some(0.5),
+                ..Default::default()
+            },
+        ];
+        // Must never panic under Rust driftsort even with NaN/Inf/None mixed in.
+        sort_agent_metrics(&mut rows);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["a-high", "a-tie-a", "e-tie-b", "d-low", "b-nan", "c-inf", "z-none"]
+        );
+    }
+
+    #[test]
+    fn collect_claimed_subtree_deduplicates_overlapping_and_cyclic_trees() {
+        let mut by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+        by_parent.insert(10, vec![20, 30]);
+        by_parent.insert(20, vec![40]);
+        // Cycle back to root.
+        by_parent.insert(40, vec![10]);
+
+        let mut claimed = HashSet::new();
+        let mut first = collect_claimed_subtree(10, &by_parent, &mut claimed);
+        first.sort_unstable();
+        assert_eq!(first, vec![10, 20, 30, 40]);
+
+        // Second claim on any already-claimed subtree node yields empty (no double-count).
+        let second = collect_claimed_subtree(20, &by_parent, &mut claimed);
+        assert!(second.is_empty());
     }
 }

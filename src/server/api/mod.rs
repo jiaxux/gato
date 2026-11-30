@@ -124,6 +124,60 @@ pub(super) fn read_only_response() -> axum::response::Response {
         .into_response()
 }
 
+/// Canonical JSON error envelope `{ "error": code, "message": message }`.
+pub(super) fn error_response(
+    status: axum::http::StatusCode,
+    code: &str,
+    message: impl Into<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "error": code,
+            "message": message.into(),
+        })),
+    )
+        .into_response()
+}
+
+/// Resolve the read-only, CityHall, and passphrase-elevation gates shared by
+/// privileged host mutations (plugins, skills).
+pub(super) async fn mutation_gate(
+    state: &AppState,
+    session: Option<&crate::server::auth::AuthenticatedSession>,
+    loopback_trusted: bool,
+) -> Result<(), axum::response::Response> {
+    if state.read_only {
+        return Err(read_only_response());
+    }
+    if let Some(resp) = cityhall_block(state) {
+        return Err(resp);
+    }
+    if !crate::server::auth::handler_elevated(state, session, loopback_trusted).await {
+        return Err(error_response(
+            axum::http::StatusCode::FORBIDDEN,
+            "elevation_required",
+            "Re-enter the passphrase to continue",
+        ));
+    }
+    Ok(())
+}
+
+/// Return the per-instance serialization mutex ONLY if `id` currently exists in
+/// `state.instances`. Checking existence first prevents 404 probes for arbitrary
+/// ids from leaking unbounded entries into `state.instance_locks`.
+pub(super) async fn existing_instance_lock(
+    state: &AppState,
+    id: &str,
+) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+    let exists = state.instances.read().await.iter().any(|i| i.id == id);
+    if !exists {
+        return None;
+    }
+    Some(state.instance_lock(id).await)
+}
+
 /// Canonical 403 body for CityHall client mode (`AOE_CITYHALL_MODE`). Terminal
 /// (keystrokes + raw pane/output reads), diff, project management, agent/worker
 /// lifecycle + config, git clone/probe, and uncurated settings/profile writes
@@ -339,8 +393,12 @@ mod tests {
                     "update_session_unread",
                     "stop_session",
                     "force_smart_rename",
+                    "summarize_session",
                     "start_session",
                     "update_workspace_ordering",
+                    "delete_workspace",
+                    "kill_terminal",
+                    "paste_image",
                 ],
             ),
             ("api/git.rs", include_str!("git.rs"), &["clone_repo"]),
@@ -364,6 +422,7 @@ mod tests {
                 include_str!("system.rs"),
                 &[
                     "update_settings",
+                    "update_theme",
                     "dismiss_update",
                     "patch_web_ui_state",
                     "mark_web_tour_seen",
@@ -382,7 +441,9 @@ mod tests {
                 include_str!("acp.rs"),
                 &[
                     "spawn_acp",
+                    "install_agent",
                     "shutdown_acp",
+                    "switch_acp_agent",
                     "acp_prompt",
                     "acp_prompt_diff_comments",
                     "acp_cancel",
@@ -394,6 +455,11 @@ mod tests {
                     "resolve_approval",
                     "resolve_elicitation",
                 ],
+            ),
+            (
+                "api/queue.rs",
+                include_str!("queue.rs"),
+                &["queue_enqueue", "queue_edit", "queue_remove", "queue_clear"],
             ),
             (
                 "server/push.rs",
@@ -412,7 +478,27 @@ mod tests {
             (
                 "api/plugins.rs",
                 include_str!("plugins.rs"),
-                &["invoke_plugin_action"],
+                &[
+                    "invoke_plugin_action",
+                    "invoke_plugin_command",
+                    "set_plugin_enabled",
+                    "preview_plugin_install",
+                    "start_plugin_install",
+                    "start_plugin_uninstall",
+                    "apply_plugin_update",
+                    "dismiss_plugin_update",
+                ],
+            ),
+            (
+                "api/skills.rs",
+                include_str!("skills.rs"),
+                &[
+                    "create_skill",
+                    "edit_skill",
+                    "delete_skill",
+                    "adopt_skill",
+                    "sync_skills",
+                ],
             ),
             (
                 "api/chat.rs",
@@ -424,8 +510,12 @@ mod tests {
         let guard_patterns: &[&str] = &[
             "state.read_only",
             "self.read_only",
-            // Acp handlers use the shared helper from api/acp.rs.
+            // Acp/queue handlers use the shared helper from api/acp.rs.
             "read_only_block(",
+            // Plugins/skills privileged mutations gate via api::mutation_gate
+            // (directly or via the FromRequestParts SkillMutationGuard).
+            "mutation_gate(",
+            "SkillMutationGuard",
         ];
         let body_terminators: &[&str] = &["\npub async fn ", "\npub fn ", "\nasync fn ", "\nfn "];
 
@@ -543,6 +633,10 @@ mod tests {
                     "stop_session",
                     "start_session",
                     "update_workspace_ordering",
+                    "delete_workspace",
+                    "kill_terminal",
+                    "paste_image",
+                    "summarize_session",
                 ],
             ),
             ("api/git.rs", include_str!("git.rs"), &["clone_repo"]),
@@ -566,6 +660,7 @@ mod tests {
                 include_str!("system.rs"),
                 &[
                     "update_settings",
+                    "update_theme",
                     "dismiss_update",
                     "patch_web_ui_state",
                     "mark_tip_seen",
@@ -582,7 +677,9 @@ mod tests {
                 include_str!("acp.rs"),
                 &[
                     "spawn_acp",
+                    "install_agent",
                     "shutdown_acp",
+                    "switch_acp_agent",
                     "acp_prompt",
                     "acp_prompt_diff_comments",
                     "acp_cancel",
@@ -593,6 +690,36 @@ mod tests {
                     "acp_set_config_option",
                     "resolve_approval",
                     "resolve_elicitation",
+                ],
+            ),
+            (
+                "api/queue.rs",
+                include_str!("queue.rs"),
+                &["queue_enqueue", "queue_edit", "queue_remove", "queue_clear"],
+            ),
+            (
+                "api/plugins.rs",
+                include_str!("plugins.rs"),
+                &[
+                    "invoke_plugin_action",
+                    "invoke_plugin_command",
+                    "set_plugin_enabled",
+                    "preview_plugin_install",
+                    "start_plugin_install",
+                    "start_plugin_uninstall",
+                    "apply_plugin_update",
+                    "dismiss_plugin_update",
+                ],
+            ),
+            (
+                "api/skills.rs",
+                include_str!("skills.rs"),
+                &[
+                    "create_skill",
+                    "edit_skill",
+                    "delete_skill",
+                    "adopt_skill",
+                    "sync_skills",
                 ],
             ),
             (
@@ -655,8 +782,13 @@ mod tests {
                 let signature = &after_open[..end_off];
                 // Only handlers that take a JSON body need the lazy
                 // pattern. If the signature mentions `Json<` at all,
-                // the only safe forms are inside `Result<` or `Option<`.
+                // the only safe forms are inside `Result<` or `Option<`,
+                // OR guarded by a `FromRequestParts` gate extractor like
+                // `SkillMutationGuard` (which Axum runs before body extractors).
                 if !signature.contains("Json<") {
+                    continue;
+                }
+                if signature.contains("SkillMutationGuard") {
                     continue;
                 }
                 // Catch both eager forms:

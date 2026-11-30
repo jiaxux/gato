@@ -13,9 +13,14 @@ import {
 import type { HooksOverride, ProfileInfo, ProfileSettingsResponse } from "../../lib/types";
 import { buildEffectiveHooks } from "../../lib/profileHooks";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
+import { validateProfileName } from "./validateProfileName";
 
 interface Props {
   readOnly?: boolean;
+  /** Optional externally-managed profiles list (from SettingsView) so header
+   *  and Profiles tab stay in sync after create/rename/delete/set-default. */
+  profiles?: ProfileInfo[];
+  onProfilesChanged?: () => Promise<void> | void;
 }
 
 // Sections deep-linked into the rest of the Settings tabs (scoped to the
@@ -29,16 +34,17 @@ const EDIT_SECTIONS: ReadonlyArray<{ tab: string; label: string }> = [
   { tab: "worktree", label: "Worktree" },
 ];
 
-function validateName(name: string): string | null {
-  if (!name) return "Name is required";
-  if (!/^[a-zA-Z0-9_-]+$/.test(name)) return "Only letters, digits, hyphens, and underscores";
-  return null;
-}
-
-export function ProfilesSection({ readOnly }: Props) {
+export function ProfilesSection({ readOnly, profiles: externalProfiles, onProfilesChanged }: Props) {
   const navigate = useNavigate();
-  const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
-  const [selected, setSelected] = useState<string>("");
+  const [ownProfiles, setOwnProfiles] = useState<ProfileInfo[]>([]);
+  const profiles = externalProfiles ?? ownProfiles;
+  const managedExternally = externalProfiles !== undefined;
+
+  const initialExternal = externalProfiles
+    ? (externalProfiles.find((p) => p.is_default)?.name ?? externalProfiles[0]?.name ?? "")
+    : "";
+  const [selected, setSelected] = useState<string>(initialExternal);
+  const [seededExternal, setSeededExternal] = useState(initialExternal !== "");
   const [profileSettings, setProfileSettings] = useState<ProfileSettingsResponse | null>(null);
   const [globalHooks, setGlobalHooks] = useState<HooksOverride | undefined>(undefined);
   const [description, setDescription] = useState("");
@@ -47,26 +53,44 @@ export function ProfilesSection({ readOnly }: Props) {
   const [renaming, setRenaming] = useState(false);
   const [inputValue, setInputValue] = useState("");
 
+  if (externalProfiles && !seededExternal && externalProfiles.length > 0) {
+    setSeededExternal(true);
+    setSelected(externalProfiles.find((p) => p.is_default)?.name ?? externalProfiles[0]?.name ?? "");
+  }
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   // A request id guards against a slow response for a previously-selected
-  // profile winning after a fast switch.
+  // profile winning after a fast switch, and invalidates in-flight loads on unmount.
   const loadSeq = useRef(0);
   // Set once the user edits the description, so the async load's late
   // `setDescription` can't clobber an in-progress edit.
   const descriptionDirty = useRef(false);
 
-  const loadProfileSettings = (name: string) => {
-    const seq = ++loadSeq.current;
+  const selectProfile = (name: string) => {
     descriptionDirty.current = false;
+    setSelected(name);
     if (!name) {
       setProfileSettings(null);
       setGlobalHooks(undefined);
       setDescription("");
       setError(null);
-      return;
     }
-    Promise.all([getProfileSettings(name), fetchSettings()])
+  };
+
+  useEffect(() => {
+    if (!selected) return;
+    const seq = ++loadSeq.current;
+    descriptionDirty.current = false;
+    Promise.all([getProfileSettings(selected), fetchSettings()])
       .then(([profile, global]) => {
-        if (seq !== loadSeq.current) return;
+        if (!mountedRef.current || seq !== loadSeq.current) return;
         setProfileSettings(profile);
         setGlobalHooks(global?.hooks as HooksOverride | undefined);
         setError(null);
@@ -75,33 +99,40 @@ export function ProfilesSection({ readOnly }: Props) {
         }
       })
       .catch(() => {
-        if (seq !== loadSeq.current) return;
+        if (!mountedRef.current || seq !== loadSeq.current) return;
         setProfileSettings(null);
         setGlobalHooks(undefined);
         setDescription("");
         setError("Failed to load profile settings");
       });
-  };
+    return () => {
+      loadSeq.current += 1;
+    };
+  }, [selected]);
 
   const reload = async () => {
+    if (onProfilesChanged) {
+      await onProfilesChanged();
+      return;
+    }
     const list = await fetchProfiles();
-    setProfiles(list);
+    if (mountedRef.current) setOwnProfiles(list);
   };
 
   useEffect(() => {
+    if (managedExternally) return;
     let cancelled = false;
     (async () => {
       const list = await fetchProfiles();
       if (cancelled) return;
-      setProfiles(list);
+      setOwnProfiles(list);
       const current = list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "";
       setSelected(current);
-      loadProfileSettings(current);
     })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [managedExternally]);
 
   const closeInput = () => {
     setCreating(false);
@@ -112,19 +143,19 @@ export function ProfilesSection({ readOnly }: Props) {
 
   const handleCreate = async () => {
     const trimmed = inputValue.trim();
-    const err = validateName(trimmed);
+    const err = validateProfileName(trimmed);
     if (err) {
       setError(err);
       return;
     }
     const ok = await createProfile(trimmed);
+    if (!mountedRef.current) return;
     if (!ok) {
       setError("Failed to create profile");
       return;
     }
     closeInput();
-    setSelected(trimmed);
-    loadProfileSettings(trimmed);
+    selectProfile(trimmed);
     await reload();
   };
 
@@ -134,39 +165,39 @@ export function ProfilesSection({ readOnly }: Props) {
       closeInput();
       return;
     }
-    const err = validateName(trimmed);
+    const err = validateProfileName(trimmed);
     if (err) {
       setError(err);
       return;
     }
     const ok = await renameProfile(selected, trimmed);
+    if (!mountedRef.current) return;
     if (!ok) {
       setError("Failed to rename profile");
       return;
     }
     closeInput();
-    setSelected(trimmed);
-    loadProfileSettings(trimmed);
+    selectProfile(trimmed);
     await reload();
   };
 
   const handleDelete = async (name: string) => {
     if (!confirm(`Delete profile "${name}"?`)) return;
     const ok = await deleteProfile(name);
+    if (!mountedRef.current) return;
     if (!ok) {
       setError("Failed to delete profile");
       return;
     }
     if (selected === name) {
-      setSelected("");
-      loadProfileSettings("");
+      selectProfile("");
     }
     await reload();
   };
 
   const handleSetDefault = async (name: string) => {
     const ok = await setDefaultProfile(name);
-    if (ok) await reload();
+    if (ok && mountedRef.current) await reload();
   };
 
   const handleSaveDescription = async () => {
@@ -175,6 +206,7 @@ export function ProfilesSection({ readOnly }: Props) {
     const ok = await updateProfileSettings(selected, {
       description: trimmed ? trimmed : null,
     });
+    if (!mountedRef.current) return;
     if (!ok) {
       setError("Failed to save description");
       return;
@@ -254,10 +286,7 @@ export function ProfilesSection({ readOnly }: Props) {
             <button
               key={p.name}
               type="button"
-              onClick={() => {
-                setSelected(p.name);
-                loadProfileSettings(p.name);
-              }}
+              onClick={() => selectProfile(p.name)}
               className={`flex items-center justify-between rounded-md px-3 py-2 text-sm text-left cursor-pointer ${
                 p.name === selected ? "bg-surface-700 text-text-primary" : "text-text-secondary hover:bg-surface-800"
               }`}

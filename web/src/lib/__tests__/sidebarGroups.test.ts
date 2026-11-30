@@ -15,7 +15,7 @@ import {
   buildNestedSidebarGroups,
   buildOrgGroups,
   buildSessionGroups,
-  nestedSidebarGroupHasLiveWorkspace,
+  nestedSidebarGroupShouldRender,
   NO_ORG_GROUP_ID,
   repoGroupToSidebarGroup,
   sidebarGroupHasLiveWorkspace,
@@ -355,14 +355,36 @@ describe("buildNestedSidebarGroups", () => {
         ],
       }),
     ]);
-    expect(nestedSidebarGroupHasLiveWorkspace(allSunk[0]!)).toBe(false);
+    expect(nestedSidebarGroupShouldRender(allSunk[0]!)).toBe(false);
 
     const live = buildNested([
       repoGroup({
         workspaces: [workspace("w1", [session({ id: "a", group_path: "feature" })])],
       }),
     ]);
-    expect(nestedSidebarGroupHasLiveWorkspace(live[0]!)).toBe(true);
+    expect(nestedSidebarGroupShouldRender(live[0]!)).toBe(true);
+  });
+
+  it("archivableWorkspaces excludes trashed sessions as well as already-archived ones", () => {
+    const g = repoGroupToSidebarGroup({
+      id: "/repo-a",
+      repoPath: "/repo-a",
+      displayName: "repo-a",
+      defaultDisplayName: "repo-a",
+      alias: null,
+      color: null,
+      remoteOwner: null,
+      remoteOwnerKey: null,
+      status: "idle",
+      collapsed: false,
+      registeredProjects: [],
+      workspaces: [
+        workspace("live", [session({ id: "s-live" })]),
+        workspace("archived", [session({ id: "s-arch", archived_at: "2025-01-02T00:00:00Z" })]),
+        workspace("trashed", [session({ id: "s-trash", trashed_at: "2025-01-03T00:00:00Z" })]),
+      ],
+    });
+    expect(archivableWorkspaces(g).map((w) => w.id)).toEqual(["live"]);
   });
 });
 

@@ -77,7 +77,7 @@ pub fn load(instance: &Instance) -> Result<SessionMemory> {
     let raw = tmux
         .capture_pane(PANE_HISTORY_LINES)
         .context("capture recent pane history")?;
-    let content = crate::session::smart_rename::strip_ansi(&raw);
+    let content = crate::tmux::utils::strip_ansi(&raw);
     let content = content.trim().to_string();
     if content.is_empty() {
         anyhow::bail!(
@@ -177,25 +177,75 @@ fn find_codex_transcript(dir: &Path, session_id: &str, depth: usize) -> Option<P
     None
 }
 
+const MAX_HUGE_LINE_BACKTRACK: u64 = 8 * 1024 * 1024;
+
 fn read_file_tail(path: &Path, max_bytes: u64) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let len = file
         .metadata()
         .with_context(|| format!("stat {}", path.display()))?
         .len();
-    let start = len.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start))
-        .with_context(|| format!("seek {}", path.display()))?;
-    let mut bytes = Vec::with_capacity((len - start).min(max_bytes) as usize);
-    file.read_to_end(&mut bytes)
-        .with_context(|| format!("read {}", path.display()))?;
-    if start > 0 {
-        if let Some(newline) = bytes.iter().position(|b| *b == b'\n') {
-            bytes.drain(..=newline);
-        } else {
-            bytes.clear();
+    if len == 0 || max_bytes == 0 {
+        return Ok(String::new());
+    }
+
+    let read_window = |file: &mut File, end: u64| -> Result<(u64, Vec<u8>)> {
+        let start = end.saturating_sub(max_bytes);
+        file.seek(SeekFrom::Start(start))
+            .with_context(|| format!("seek {}", path.display()))?;
+        let to_read = (end - start).min(max_bytes) as usize;
+        let mut buf = Vec::with_capacity(to_read);
+        file.by_ref()
+            .take(to_read as u64)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("read {}", path.display()))?;
+        Ok((start, buf))
+    };
+
+    let trim_leading_partial = |start: u64, bytes: &mut Vec<u8>| {
+        if start > 0 {
+            if let Some(newline) = bytes.iter().position(|b| *b == b'\n') {
+                bytes.drain(..=newline);
+            } else {
+                bytes.clear();
+            }
+        }
+    };
+
+    let (start, mut bytes) = read_window(&mut file, len)?;
+    trim_leading_partial(start, &mut bytes);
+
+    // If the trailing JSONL line exceeded `max_bytes` (e.g. a base64
+    // screenshot), scan backward up to `MAX_HUGE_LINE_BACKTRACK` to recover
+    // the nearest preceding complete lines instead of returning empty memory.
+    if bytes.is_empty() && start > 0 {
+        let floor = start.saturating_sub(MAX_HUGE_LINE_BACKTRACK);
+        let mut cursor = start;
+        while cursor > floor {
+            let chunk_start = cursor.saturating_sub(max_bytes).max(floor);
+            let chunk_len = (cursor - chunk_start) as usize;
+            file.seek(SeekFrom::Start(chunk_start))
+                .with_context(|| format!("seek {}", path.display()))?;
+            let mut chunk = Vec::with_capacity(chunk_len);
+            file.by_ref()
+                .take(chunk_len as u64)
+                .read_to_end(&mut chunk)
+                .with_context(|| format!("read {}", path.display()))?;
+            if let Some(pos) = chunk.iter().rposition(|b| *b == b'\n') {
+                let end = chunk_start + pos as u64 + 1;
+                let (earlier_start, mut earlier) = read_window(&mut file, end)?;
+                trim_leading_partial(earlier_start, &mut earlier);
+                if !earlier.is_empty() {
+                    bytes = earlier;
+                    break;
+                }
+                cursor = chunk_start + pos as u64;
+            } else {
+                cursor = chunk_start;
+            }
         }
     }
+
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -324,7 +374,7 @@ fn extract_content_text(content: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn is_command_wrapper(text: &str) -> bool {
+pub(crate) fn is_command_wrapper(text: &str) -> bool {
     text.starts_with("<local-command-") || text.starts_with("<command-")
 }
 
@@ -381,7 +431,7 @@ fn load_structured_event_rows(session_id: &str) -> Result<Vec<(u64, crate::acp::
     }
     let conn = Connection::open_with_flags(
         &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("open read-only ACP memory at {}", db_path.display()))?;
     conn.busy_timeout(std::time::Duration::from_millis(250))?;
@@ -488,5 +538,56 @@ mod tests {
         let memory = load(&instance).unwrap();
         assert_eq!(memory.source, MemorySource::CodexTranscript);
         assert_eq!(memory.content, "[Assistant]\nCodex context");
+    }
+
+    #[test]
+    fn read_file_tail_recovers_earlier_lines_when_last_line_exceeds_window() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("transcript.jsonl");
+        let early = "{\"type\":\"user\",\"message\":{\"content\":\"Remember this\"}}\n";
+        let giant_line = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":\"{}\"}}}}\n",
+            "A".repeat(400 * 1024)
+        );
+        std::fs::write(&file, format!("{early}{giant_line}")).unwrap();
+
+        let tail = read_file_tail(&file, MAX_TRANSCRIPT_READ_BYTES).unwrap();
+        let rendered = render_jsonl_memory(&tail, extract_claude_message)
+            .expect("earlier conversation lines must survive a huge trailing JSONL line");
+        assert!(rendered.contains("Remember this"));
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    #[serial_test::serial]
+    fn load_structured_event_rows_opens_db_under_uri_special_chars_path() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let special_dir = temp.path().join("app#1?x%20dir");
+        std::fs::create_dir_all(&special_dir).unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(&special_dir);
+
+        let db_path = crate::session::get_app_dir().unwrap().join("acp_events.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE acp_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL, event_json TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        let event = crate::acp::state::Event::UserPromptSent {
+            prompt_id: None,
+            text: "hello from special path".to_string(),
+            attachments: vec![],
+        };
+        conn.execute(
+            "INSERT INTO acp_events (session_id, seq, event_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["sess-special", 1i64, serde_json::to_string(&event).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let rows = load_structured_event_rows("sess-special")
+            .expect("SQLite open must not interpret #/?/% as URI syntax");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 1);
     }
 }

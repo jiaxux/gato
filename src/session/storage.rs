@@ -348,14 +348,23 @@ pub(crate) fn acquire_storage_flock(dir: &Path, name: &str) -> Result<StorageFlo
         .truncate(false)
         .open(&path)?;
 
-    if let Err(e) = file.try_lock_exclusive() {
+    fn try_lock_exclusive_retrying(file: &fs::File) -> std::io::Result<()> {
+        loop {
+            match file.try_lock_exclusive() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
+    if let Err(e) = try_lock_exclusive_retrying(&file) {
         if e.kind() != std::io::ErrorKind::WouldBlock {
             return Err(e.into());
         }
         let started = Instant::now();
         let mut warned = false;
         loop {
-            match file.try_lock_exclusive() {
+            match try_lock_exclusive_retrying(&file) {
                 Ok(()) => {
                     let waited = started.elapsed();
                     if waited >= FLOCK_WAIT_WARN_AFTER {
@@ -564,13 +573,18 @@ impl Storage {
     }
 
     pub fn load(&self) -> Result<Vec<Instance>> {
-        if !self.sessions_path.exists() {
-            return Ok(Vec::new());
-        }
+        self.load_with_raw().map(|(instances, _)| instances)
+    }
 
-        let content = fs::read_to_string(&self.sessions_path)?;
+    fn load_with_raw(&self) -> Result<(Vec<Instance>, Option<Vec<u8>>)> {
+        let content = match fs::read_to_string(&self.sessions_path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+            Err(e) => return Err(e.into()),
+        };
+        let raw_bytes = content.as_bytes().to_vec();
         if content.trim().is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Some(raw_bytes)));
         }
 
         // Fast path: deserialize the valid array directly without building an
@@ -579,7 +593,7 @@ impl Storage {
             for inst in &mut instances {
                 inst.set_file_watch(self.file_watch.clone());
             }
-            return Ok(instances);
+            return Ok((instances, Some(raw_bytes)));
         }
 
         // Slow fallback for corrupt rows: deserialise the outer array as opaque
@@ -612,7 +626,7 @@ impl Storage {
             self.quarantine_corrupt_rows(&corrupt);
         }
 
-        Ok(instances)
+        Ok((instances, Some(raw_bytes)))
     }
 
     fn quarantine_corrupt_rows(&self, rows: &[serde_json::Value]) {
@@ -673,46 +687,75 @@ impl Storage {
     }
 
     pub fn load_with_groups(&self) -> Result<(Vec<Instance>, Vec<Group>)> {
-        let instances = self.load()?;
+        let (instances, groups, _) = self.load_with_groups_and_raw()?;
+        Ok((instances, groups))
+    }
+
+    fn load_with_groups_and_raw(&self) -> Result<(Vec<Instance>, Vec<Group>, Option<Vec<u8>>)> {
+        let (instances, raw_sessions) = self.load_with_raw()?;
 
         let groups_path = self.sessions_path.with_file_name("groups.json");
-        let groups = if groups_path.exists() {
-            let content = fs::read_to_string(&groups_path)?;
-            if content.trim().is_empty() {
-                Vec::new()
-            } else if let Ok(groups) = serde_json::from_str::<Vec<Group>>(&content) {
-                groups
-            } else {
-                let rows: Vec<serde_json::Value> = serde_json::from_str(&content)?;
-                let mut groups = Vec::with_capacity(rows.len());
-                let mut corrupt: Vec<serde_json::Value> = Vec::new();
-                for (idx, row) in rows.into_iter().enumerate() {
-                    match <Group as serde::Deserialize>::deserialize(&row) {
-                        Ok(group) => groups.push(group),
-                        Err(e) => {
-                            tracing::warn!(
-                                profile = %self.profile,
-                                row = idx,
-                                error = %e,
-                                path = %groups_path.display(),
-                                "skipping corrupt group row"
-                            );
-                            corrupt.push(row);
+        let groups = match fs::read_to_string(&groups_path) {
+            Ok(content) => {
+                if content.trim().is_empty() {
+                    Vec::new()
+                } else if let Ok(groups) = serde_json::from_str::<Vec<Group>>(&content) {
+                    groups
+                } else {
+                    let rows: Vec<serde_json::Value> = serde_json::from_str(&content)?;
+                    let mut groups = Vec::with_capacity(rows.len());
+                    let mut corrupt: Vec<serde_json::Value> = Vec::new();
+                    for (idx, row) in rows.into_iter().enumerate() {
+                        match <Group as serde::Deserialize>::deserialize(&row) {
+                            Ok(group) => groups.push(group),
+                            Err(e) => {
+                                tracing::warn!(
+                                    profile = %self.profile,
+                                    row = idx,
+                                    error = %e,
+                                    path = %groups_path.display(),
+                                    "skipping corrupt group row"
+                                );
+                                corrupt.push(row);
+                            }
                         }
                     }
-                }
 
-                if !corrupt.is_empty() {
-                    self.quarantine_corrupt_group_rows(&corrupt);
-                }
+                    if !corrupt.is_empty() {
+                        self.quarantine_corrupt_group_rows(&corrupt);
+                    }
 
-                groups
+                    groups
+                }
             }
-        } else {
-            Vec::new()
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
         };
 
-        Ok((instances, groups))
+        Ok((instances, groups, raw_sessions))
+    }
+
+    /// Locked read-only inspection of `sessions.json` and `groups.json` under
+    /// both the per-profile mutex and the storage flock, without serializing
+    /// or rewriting either file.
+    #[allow(dead_code)]
+    pub(crate) fn read_locked<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&[Instance], &[Group]) -> Result<R>,
+    {
+        let _mu = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let profile_dir = self.sessions_path.parent().ok_or_else(|| {
+            anyhow!(
+                "sessions_path missing parent: {}",
+                self.sessions_path.display()
+            )
+        })?;
+        let _flock = acquire_storage_flock(profile_dir, STORAGE_LOCK_FILENAME)?;
+        let (instances, groups) = self.load_with_groups()?;
+        f(&instances, &groups)
     }
 
     /// Locked load -> mutate -> save. The closure receives mutable references
@@ -720,8 +763,8 @@ impl Storage {
     /// On `Ok` from the closure, both files are serialised before any disk
     /// write, so a serialisation failure on either side leaves both files
     /// untouched. Likewise, an `Err` from the closure leaves both files
-    /// untouched. `groups.json` is only rewritten when the closure actually
-    /// changed the groups vec (most callers only touch instances).
+    /// untouched. Both `groups.json` and `sessions.json` are skipped when
+    /// their persisted bytes are unchanged.
     ///
     /// `groups.json` is written first, `sessions.json` second. Per-file
     /// notify semantics: each `notify_local_change` call is gated by the
@@ -751,13 +794,14 @@ impl Storage {
             )
         })?;
         let _flock = acquire_storage_flock(profile_dir, STORAGE_LOCK_FILENAME)?;
-        let (mut instances, mut groups) = self.load_with_groups()?;
+        let (mut instances, mut groups, raw_sessions) = self.load_with_groups_and_raw()?;
         let groups_before = groups.clone();
         let result = f(&mut instances, &mut groups)?;
 
         // Pre-serialise both buffers so a serde failure on either side
         // aborts before any file is touched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
+        let instances_changed = raw_sessions.as_deref() != Some(instances_buf.as_slice());
         let groups_changed = groups != groups_before;
         let groups_buf = if groups_changed {
             Some(serde_json::to_vec_pretty(&groups)?)
@@ -778,13 +822,15 @@ impl Storage {
             // notify is guaranteed to read the post-rename file.
             self.file_watch.notify_local_change(&groups_path);
         }
-        #[cfg(test)]
-        if self.fail_writes_for_test {
-            anyhow::bail!("injected sessions write failure");
-        }
+        if instances_changed {
+            #[cfg(test)]
+            if self.fail_writes_for_test {
+                anyhow::bail!("injected sessions write failure");
+            }
 
-        atomic_write(&self.sessions_path, &instances_buf)?;
-        self.file_watch.notify_local_change(&self.sessions_path);
+            atomic_write(&self.sessions_path, &instances_buf)?;
+            self.file_watch.notify_local_change(&self.sessions_path);
+        }
         Ok(result)
     }
 }
@@ -800,10 +846,13 @@ fn workspace_ordering_path() -> Result<PathBuf> {
 
 pub fn load_workspace_ordering() -> Result<WorkspaceOrdering> {
     let path = workspace_ordering_path()?;
-    if !path.exists() {
-        return Ok(WorkspaceOrdering::default());
-    }
-    let content = fs::read_to_string(&path)?;
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WorkspaceOrdering::default());
+        }
+        Err(e) => return Err(e.into()),
+    };
     if content.trim().is_empty() {
         return Ok(WorkspaceOrdering::default());
     }
@@ -936,10 +985,11 @@ pub fn load_recent_projects() -> Result<Vec<RecentProjectEntry>> {
 
 fn load_recent_projects_inner() -> Result<RecentProjects> {
     let path = recent_projects_path()?;
-    if !path.exists() {
-        return Ok(RecentProjects::default());
-    }
-    let content = fs::read_to_string(&path)?;
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RecentProjects::default()),
+        Err(e) => return Err(e.into()),
+    };
     if content.trim().is_empty() {
         return Ok(RecentProjects::default());
     }
@@ -2509,6 +2559,38 @@ mod tests {
         assert_eq!(recovered_insts[0].title, "good-session");
         assert_eq!(recovered_groups.len(), 1);
         assert_eq!(recovered_groups[0].path, "work");
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_update_skips_sessions_write_when_unchanged() -> Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+
+        let storage = Storage::new_unwatched("test-noop-update")?;
+        storage.update(|instances, _groups| {
+            instances.push(Instance::new("stable", "/tmp/stable"));
+            Ok(())
+        })?;
+
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let times = fs::FileTimes::new().set_modified(past);
+        fs::File::options()
+            .write(true)
+            .open(&storage.sessions_path)?
+            .set_times(times)?;
+        let before_mtime = fs::metadata(&storage.sessions_path)?.modified()?;
+
+        // A no-op `update` must not rewrite sessions.json or change its mtime.
+        let count = storage.update(|instances, _groups| Ok(instances.len()))?;
+        assert_eq!(count, 1);
+
+        let after_mtime = fs::metadata(&storage.sessions_path)?.modified()?;
+        assert_eq!(
+            before_mtime, after_mtime,
+            "no-op Storage::update must leave sessions.json mtime untouched"
+        );
         Ok(())
     }
 }

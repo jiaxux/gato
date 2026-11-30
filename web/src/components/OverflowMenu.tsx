@@ -23,7 +23,10 @@ export function OverflowMenu({ items, triggerDataTour }: Props) {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
     const onKeydown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener("mousedown", onDocClick);
     document.addEventListener("keydown", onKeydown);
@@ -34,7 +37,7 @@ export function OverflowMenu({ items, triggerDataTour }: Props) {
   }, [open]);
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className="relative" data-local-keyboard-scope={open ? "" : undefined}>
       <button
         onClick={() => setOpen((o) => !o)}
         data-tour={triggerDataTour}

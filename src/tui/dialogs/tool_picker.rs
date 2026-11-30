@@ -13,6 +13,10 @@ pub struct ToolPickerDialog {
     cursor: usize,
     dialog_area: Rect,
     list_area: Rect,
+    /// List state persisted across frames: ratatui scrolls `offset` to keep
+    /// the selection visible, and mouse rows must map through that same
+    /// offset to resolve the item actually drawn on that row.
+    list_state: ListState,
 }
 
 struct ToolPickerEntry {
@@ -39,6 +43,7 @@ impl ToolPickerDialog {
             cursor: 0,
             dialog_area: Rect::default(),
             list_area: Rect::default(),
+            list_state: ListState::default(),
         }
     }
 
@@ -47,11 +52,11 @@ impl ToolPickerDialog {
         if !self.list_area.contains(pos) {
             return None;
         }
-        let row_in_list = (row - self.list_area.y) as usize;
-        if row_in_list >= self.items.len() {
+        let idx = self.list_state.offset() + (row - self.list_area.y) as usize;
+        if idx >= self.items.len() {
             return None;
         }
-        Some(row_in_list)
+        Some(idx)
     }
 
     pub fn handle_click(&mut self, col: u16, row: u16) -> DialogResult<String> {
@@ -116,7 +121,9 @@ impl ToolPickerDialog {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let width = 50u16.min(area.width.saturating_sub(4));
         // +2 for borders, +1 for the footer hint row.
-        let height = (self.items.len() as u16 + 3).min(area.height.saturating_sub(4));
+        let height = (self.items.len().min(u16::MAX as usize) as u16)
+            .saturating_add(3)
+            .min(area.height.saturating_sub(4));
         let dialog_area = centered_rect(area, width, height);
         self.dialog_area = dialog_area;
 
@@ -177,9 +184,8 @@ impl ToolPickerDialog {
                 .add_modifier(Modifier::BOLD),
         );
 
-        let mut state = ListState::default();
-        state.select(Some(self.cursor));
-        frame.render_stateful_widget(list, list_area, &mut state);
+        self.list_state.select(Some(self.cursor));
+        frame.render_stateful_widget(list, list_area, &mut self.list_state);
 
         let footer = Line::from(vec![
             Span::styled("↑↓", Style::default().fg(theme.hint)),
@@ -190,5 +196,125 @@ impl ToolPickerDialog {
             Span::raw(" close"),
         ]);
         frame.render_widget(Paragraph::new(footer), footer_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::styles::load_theme;
+    use crossterm::event::KeyModifiers;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::collections::HashMap;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn dialog(n: usize) -> ToolPickerDialog {
+        let tools: HashMap<String, ToolSessionConfig> = (0..n)
+            .map(|i| {
+                (
+                    format!("tool{i:02}"),
+                    ToolSessionConfig {
+                        command: format!("cmd{i}"),
+                        hotkey: None,
+                        background: false,
+                    },
+                )
+            })
+            .collect();
+        ToolPickerDialog::new(&tools)
+    }
+
+    fn render(d: &mut ToolPickerDialog, w: u16, h: u16) -> Vec<String> {
+        let theme = load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| d.render(f, f.area(), &theme)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn row_of(screen: &[String], name: &str) -> Option<u16> {
+        screen
+            .iter()
+            .position(|l| l.contains(name))
+            .map(|r| r as u16)
+    }
+
+    #[test]
+    fn items_sorted_and_keys_navigate() {
+        let mut d = dialog(3);
+        assert_eq!(d.items[0].name, "tool00");
+        d.handle_key(key(KeyCode::End));
+        assert_eq!(d.cursor, 2);
+        d.handle_key(key(KeyCode::Down));
+        assert_eq!(d.cursor, 2);
+        d.handle_key(key(KeyCode::Home));
+        d.handle_key(key(KeyCode::Up));
+        assert_eq!(d.cursor, 0);
+        match d.handle_key(key(KeyCode::Enter)) {
+            DialogResult::Submit(name) => assert_eq!(name, "tool00"),
+            _ => panic!("expected submit"),
+        }
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancel
+        ));
+    }
+
+    #[test]
+    fn scrolled_click_and_hover_map_to_drawn_item() {
+        let mut d = dialog(30);
+        d.handle_key(key(KeyCode::End));
+        // 14 rows tall: dialog height 10, list area 7 rows.
+        let screen = render(&mut d, 60, 14);
+        assert!(d.list_state.offset() > 0, "list must have scrolled");
+        assert!(row_of(&screen, "tool29").is_some(), "selection visible");
+        assert!(row_of(&screen, "tool00").is_none());
+
+        let row = row_of(&screen, "tool25").expect("tool25 drawn");
+        let col = d.list_area.x + 1;
+        assert!(d.handle_hover(col, row));
+        assert_eq!(d.cursor, 25, "hover maps through the scroll offset");
+
+        let row = row_of(&screen, "tool27").expect("tool27 drawn");
+        match d.handle_click(col, row) {
+            DialogResult::Submit(name) => assert_eq!(name, "tool27"),
+            _ => panic!("expected submit"),
+        }
+        assert!(matches!(d.handle_click(0, 0), DialogResult::Cancel));
+    }
+
+    #[test]
+    fn unscrolled_click_maps_directly() {
+        let mut d = dialog(3);
+        let screen = render(&mut d, 60, 20);
+        assert_eq!(d.list_state.offset(), 0);
+        let row = row_of(&screen, "tool01").unwrap();
+        match d.handle_click(d.list_area.x, row) {
+            DialogResult::Submit(name) => assert_eq!(name, "tool01"),
+            _ => panic!("expected submit"),
+        }
+    }
+
+    #[test]
+    fn tiny_areas_do_not_panic() {
+        for n in [0, 1, 30] {
+            for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+                let mut d = dialog(n);
+                d.handle_key(key(KeyCode::End));
+                render(&mut d, w, h);
+                let _ = d.handle_click(0, 0);
+                let _ = d.handle_hover(0, 0);
+            }
+        }
     }
 }

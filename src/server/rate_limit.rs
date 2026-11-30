@@ -104,12 +104,10 @@ impl RateLimiter {
         }
 
         // Coalesce bursts: failures landing within COALESCE_WINDOW of the last
-        // recorded failure count as the same attempt. A single page load fires
-        // many parallel API calls; without this, one user burns all 5 slots
-        // instantly. Serial brute-force is unaffected (attackers pace slower
-        // than 500ms/attempt would be pointless).
+        // counted failure collapse into the same attempt. Do NOT advance
+        // `last_failure` on coalesced hits, or a sustained stream faster than
+        // COALESCE_WINDOW would slide the window forever and stay at count == 1.
         if record.count > 0 && now.duration_since(record.last_failure) < COALESCE_WINDOW {
-            record.last_failure = now;
             return false;
         }
 
@@ -276,5 +274,29 @@ mod tests {
         }
         // Additional failures while locked return false (no new lockout triggered)
         assert!(!limiter.record_failure(ip).await);
+    }
+
+    #[tokio::test]
+    async fn sustained_sub_coalesce_stream_triggers_lockout() {
+        // Regression: advancing `last_failure` on coalesced hits let an
+        // attacker sending failures faster than COALESCE_WINDOW (500ms) keep
+        // `count == 1` indefinitely.
+        let limiter = RateLimiter::new();
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+
+        let mut locked = false;
+        // 30 attempts * 100ms = 3.0s (> 4 * 500ms needed for 5 counted hits).
+        for _ in 0..30 {
+            if limiter.record_failure(ip).await {
+                locked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            locked,
+            "sustained sub-500ms failure stream must still trigger lockout"
+        );
+        assert!(limiter.check_locked(ip).await.is_some());
     }
 }

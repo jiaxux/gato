@@ -94,7 +94,7 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
 
     let mut last_pct: i64 = -1;
     let mut on_progress = |bytes: u64, total: Option<u64>| {
-        if let Some(total) = total {
+        if let Some(total) = total.filter(|&t| t > 0) {
             let pct = (bytes as f64 / total as f64 * 100.0) as i64;
             if pct != last_pct && pct % 5 == 0 {
                 eprint!("\rDownloading… {pct}%");

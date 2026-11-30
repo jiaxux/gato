@@ -24,7 +24,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::github::{GitHubClient, GitHubClientConfig, GitHubRepo, DEFAULT_USER_AGENT};
+use crate::github::{GitHubClient, GitHubRepo, DEFAULT_USER_AGENT};
 
 /// Characters to percent-encode in a `raw.githubusercontent.com` path while
 /// keeping `/` (segment separators) and the unreserved set intact. The path is
@@ -330,16 +330,7 @@ fn rank(mut results: Vec<DiscoveryResult>) -> Vec<DiscoveryResult> {
 }
 
 fn client() -> Result<GitHubClient> {
-    Ok(GitHubClient::unauthenticated(GitHubClientConfig {
-        api_base: api_base(),
-        user_agent: DEFAULT_USER_AGENT.to_string(),
-        timeout: Duration::from_secs(30),
-    })?)
-}
-
-fn api_base() -> String {
-    std::env::var("AOE_UPDATE_API_BASE")
-        .unwrap_or_else(|_| crate::github::DEFAULT_GITHUB_API_BASE.to_string())
+    Ok(super::fetch::github_client(Duration::from_secs(30))?)
 }
 
 /// The manifest fields a detail view shows, parsed leniently (unknown and
@@ -517,10 +508,13 @@ pub async fn details(source: &str) -> Result<PluginDetail> {
     let reference = parsed.reference();
     let client = client()?;
 
-    let manifest = match client
-        .get_repo_file(owner, repo, "aoe-plugin.toml", reference)
-        .await
-    {
+    // Fetch `aoe-plugin.toml` and release tags concurrently to halve modal latency.
+    let (file_res, releases_res) = tokio::join!(
+        client.get_repo_file(owner, repo, "aoe-plugin.toml", reference),
+        client.list_releases(owner, repo, 30),
+    );
+
+    let manifest = match file_res {
         Ok(text) => toml::from_str::<RawManifest>(&text)
             .map(|m| DetailManifest {
                 id: m.id,
@@ -559,9 +553,7 @@ pub async fn details(source: &str) -> Result<PluginDetail> {
 
     // Release tags are best-effort: a repo with no releases is normal, so a
     // failure here just yields an empty list rather than failing the request.
-    let release_tags = client
-        .list_releases(owner, repo, 30)
-        .await
+    let release_tags = releases_res
         .map(|rs| rs.into_iter().map(|r| r.tag_name).collect())
         .unwrap_or_default();
 
@@ -728,7 +720,10 @@ mod tests {
             url,
             "https://raw.githubusercontent.com/acme/widget/HEAD/aoe-plugin.toml"
         );
-        assert!(!url.starts_with(&api_base()), "{url}");
+        assert!(
+            !url.starts_with(&crate::plugin::fetch::github_api_base()),
+            "{url}"
+        );
     }
 
     #[test]

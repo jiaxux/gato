@@ -22,11 +22,6 @@ export interface AcpPrefs {
    *  `CardChromeProps.startedAt` in ToolCards.tsx for the upstream
    *  limitation. */
   showToolDurations: boolean;
-  /** Resolved `acp.replay_events` from the active profile. Cap
-   *  on the in-memory activity buffer the reducer holds (so the
-   *  rendered transcript matches the user's chosen retention).
-   *  0 means unlimited. See #1111. */
-  replayEvents: number;
   /** Resolved `acp.compaction_reminder` from the active profile. Gates
    *  the compaction reminder banner above the composer. Off by default:
    *  the usage chip already reports the percentage passively, and a
@@ -39,7 +34,6 @@ export interface AcpPrefs {
 
 const DEFAULT_PREFS: AcpPrefs = {
   showToolDurations: true,
-  replayEvents: 0,
   compactionReminder: false,
   compactionReminderPercent: 75,
 };

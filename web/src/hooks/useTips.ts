@@ -3,7 +3,7 @@
 // the modal open state and which tip it opens on, marks tips seen on view, and
 // toggles the show-on-startup preference. Keeping this in the hook (not the App
 // component) keeps the logic unit-testable and out of the App.tsx giant.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { fetchTips, markTipSeen, setShowTips, type TipDto } from "../lib/api";
 
 /** Inputs to the startup auto-pop decision. Kept as primitives so the decision
@@ -114,16 +114,21 @@ export function useTips(): UseTipsResult {
 
   const close = useCallback(() => setIsOpen(false), []);
 
-  return {
-    enabled,
-    tips,
-    loaded,
-    hasUnseen: enabled && firstUnseen !== -1,
-    isOpen,
-    startIndex,
-    open,
-    close,
-    markSeen,
-    setEnabled,
-  };
+  const hasUnseen = enabled && firstUnseen !== -1;
+
+  return useMemo(
+    () => ({
+      enabled,
+      tips,
+      loaded,
+      hasUnseen,
+      isOpen,
+      startIndex,
+      open,
+      close,
+      markSeen,
+      setEnabled,
+    }),
+    [enabled, tips, loaded, hasUnseen, isOpen, startIndex, open, close, markSeen, setEnabled],
+  );
 }

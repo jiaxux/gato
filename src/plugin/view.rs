@@ -85,3 +85,103 @@ impl LoadedPlugin {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::registry::ValidationState;
+    use super::*;
+    use gato_plugin_api::{PluginManifest, TrustLevel};
+    use std::path::PathBuf;
+
+    fn plugin(
+        manifest: &str,
+        trust: TrustLevel,
+        dir: Option<PathBuf>,
+        granted: bool,
+    ) -> LoadedPlugin {
+        LoadedPlugin {
+            manifest: PluginManifest::from_toml_str(manifest).unwrap(),
+            enabled: true,
+            trust,
+            validation: if matches!(trust, TrustLevel::Builtin) {
+                ValidationState::Builtin
+            } else {
+                ValidationState::Community
+            },
+            source: dir.as_ref().map(|_| "gh:acme/thing".to_string()),
+            dir,
+            manifest_hash: "sha256:abc".to_string(),
+            granted,
+        }
+    }
+
+    const WITH_ICON_ASSET: &str = r#"
+id = "acme.thing"
+name = "Thing"
+version = "1.0.0"
+api_version = 7
+icon = "sparkles"
+icon_asset = "assets/icon.png"
+capabilities = ["net"]
+"#;
+
+    #[test]
+    fn icon_asset_url_requires_both_asset_and_install_dir() {
+        let installed = plugin(
+            WITH_ICON_ASSET,
+            TrustLevel::Community,
+            Some(PathBuf::from("/tmp/plugins/acme.thing")),
+            true,
+        );
+        let view = installed.view();
+        assert_eq!(
+            view.icon_asset_url.as_deref(),
+            Some("/api/plugins/acme.thing/icon")
+        );
+        assert_eq!(view.icon.as_deref(), Some("sparkles"));
+        assert_eq!(view.capabilities, vec!["net".to_string()]);
+
+        // Same manifest without an on-disk dir (as for a builtin): no URL.
+        let no_dir = plugin(WITH_ICON_ASSET, TrustLevel::Builtin, None, true);
+        assert!(no_dir.view().icon_asset_url.is_none());
+
+        // An install dir but no icon_asset: no URL.
+        let no_asset = plugin(
+            "id = \"acme.plain\"\nname = \"Plain\"\nversion = \"0.1.0\"\napi_version = 2\n",
+            TrustLevel::Community,
+            Some(PathBuf::from("/tmp/plugins/acme.plain")),
+            true,
+        );
+        assert!(no_asset.view().icon_asset_url.is_none());
+    }
+
+    #[test]
+    fn needs_reapproval_maps_from_trust_and_grant() {
+        let ungranted = plugin(
+            WITH_ICON_ASSET,
+            TrustLevel::Community,
+            Some(PathBuf::from("/tmp/p")),
+            false,
+        );
+        let view = ungranted.view();
+        assert!(view.needs_reapproval);
+        assert!(!view.granted);
+        assert!(!view.builtin);
+        assert_eq!(view.validation, "community");
+
+        let granted = plugin(
+            WITH_ICON_ASSET,
+            TrustLevel::Community,
+            Some(PathBuf::from("/tmp/p")),
+            true,
+        );
+        assert!(!granted.view().needs_reapproval);
+
+        // A builtin never needs reapproval, even if `granted` were false.
+        let builtin = plugin(WITH_ICON_ASSET, TrustLevel::Builtin, None, false);
+        let view = builtin.view();
+        assert!(view.builtin);
+        assert!(!view.needs_reapproval);
+        assert_eq!(view.validation, "builtin");
+    }
+}

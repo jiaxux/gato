@@ -35,21 +35,7 @@ impl Nonce {
         rand::rng()
             .try_fill_bytes(&mut buf)
             .expect("OS rng should not fail for 16 bytes");
-        Self(hex::encode_lower(&buf))
-    }
-}
-
-/// Tiny hex helper local to this module to avoid pulling in a crate just for
-/// nonce display. Lowercase, no separators, no prefix.
-mod hex {
-    pub fn encode_lower(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0xF) as usize] as char);
-        }
-        out
+        Self(super::encode_hex_lower(&buf))
     }
 }
 

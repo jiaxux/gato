@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
@@ -10,6 +10,48 @@ pub(in crate::tui::dialogs) struct PathGhostCompletion {
     pub(super) input_snapshot: String,
     pub(super) cursor_snapshot: usize,
     pub(super) ghost_text: String,
+}
+
+/// Single-entry cache of sorted subdirectory names for the last scanned parent
+/// directory, avoiding a full `read_dir` + per-entry `stat` on every keystroke
+/// within the same parent directory.
+#[derive(Default)]
+pub(super) struct PathDirCache {
+    cached: Option<(PathBuf, Vec<String>)>,
+}
+
+impl PathDirCache {
+    fn subdirs_for(&mut self, base_dir: &Path) -> Option<&[String]> {
+        let hit = self
+            .cached
+            .as_ref()
+            .is_some_and(|(cached_dir, _)| cached_dir == base_dir);
+        if !hit {
+            let entries = std::fs::read_dir(base_dir).ok()?;
+            let mut dirs = Vec::new();
+            for entry in entries.flatten() {
+                if !entry_is_dir(&entry) {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                if let Some(name) = file_name.to_str() {
+                    dirs.push(name.to_string());
+                }
+            }
+            dirs.sort();
+            self.cached = Some((base_dir.to_path_buf(), dirs));
+        }
+        self.cached.as_ref().map(|(_, dirs)| dirs.as_slice())
+    }
+}
+
+fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+        Ok(_) => false,
+        Err(_) => entry.path().is_dir(),
+    }
 }
 
 fn char_to_byte_idx(value: &str, char_idx: usize) -> usize {
@@ -75,9 +117,13 @@ fn path_completion_base(parent_prefix: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-/// Compute a path ghost completion for any Input field.
+/// Compute a path ghost completion for any Input field, reusing cached
+/// subdirectory listings when the parent directory has not changed.
 /// Returns None if no completion is available.
-pub(super) fn compute_path_ghost(input: &Input) -> Option<PathGhostCompletion> {
+pub(super) fn compute_path_ghost(
+    input: &Input,
+    cache: &mut PathDirCache,
+) -> Option<PathGhostCompletion> {
     let value = input.value().to_string();
     let char_len = value.chars().count();
     let cursor_char = input.cursor().min(char_len);
@@ -93,29 +139,19 @@ pub(super) fn compute_path_ghost(input: &Input) -> Option<PathGhostCompletion> {
 
     let base_dir = path_completion_base(parent_prefix)?;
     let include_hidden = current_segment.starts_with('.');
-    let mut matches = Vec::new();
-    let entries = std::fs::read_dir(&base_dir).ok()?;
+    let dirs = cache.subdirs_for(&base_dir)?;
 
-    for entry in entries.flatten() {
-        if !entry.path().is_dir() {
-            continue;
-        }
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !include_hidden && name.starts_with('.') {
-            continue;
-        }
-        if name.starts_with(current_segment) {
-            matches.push(name.to_string());
-        }
-    }
+    let matches: Vec<String> = dirs
+        .iter()
+        .filter(|name| {
+            (include_hidden || !name.starts_with('.')) && name.starts_with(current_segment)
+        })
+        .cloned()
+        .collect();
 
     if matches.is_empty() {
         return None;
     }
-    matches.sort();
 
     let ghost_text = if matches.len() == 1 {
         let remainder = &matches[0][current_segment.len()..];
@@ -249,7 +285,14 @@ impl NewSessionDialog {
     }
 
     pub(super) fn recompute_path_ghost(&mut self) {
-        self.path_ghost = compute_path_ghost(&self.path);
+        self.path_ghost = compute_path_ghost(&self.path, &mut self.path_dir_cache);
+    }
+
+    pub(super) fn recompute_workspace_repo_ghost(&mut self) {
+        self.workspace_repo_ghost = self
+            .workspace_repo_editing_input
+            .as_ref()
+            .and_then(|input| compute_path_ghost(input, &mut self.path_dir_cache));
     }
 
     pub(super) fn accept_path_ghost(&mut self) -> bool {
@@ -304,5 +347,93 @@ mod tests {
         // `$HOME` is intentionally not handled: path inputs use `~`, not
         // shell-style variable references.
         assert_eq!(expand_tilde("$HOME/foo"), "$HOME/foo");
+    }
+
+    #[test]
+    fn test_path_dir_cache_reuses_same_parent_and_refreshes_on_change() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        std::fs::create_dir(dir_a.path().join("alpha")).expect("mkdir alpha");
+        std::fs::write(dir_a.path().join("alpha-file"), "file").expect("write file");
+        std::fs::create_dir(dir_b.path().join("beta")).expect("mkdir beta");
+
+        let mut cache = PathDirCache::default();
+
+        // First scan populates cache for dir_a.
+        let inp1 = Input::new(format!("{}/a", dir_a.path().display()));
+        let g1 = compute_path_ghost(&inp1, &mut cache).expect("should match alpha");
+        assert_eq!(g1.ghost_text, "lpha/");
+
+        // Create a new sibling directory in dir_a after caching.
+        std::fs::create_dir(dir_a.path().join("apricot")).expect("mkdir apricot");
+
+        // Same parent dir -> cache hit: still sees only the cached listing
+        // (`alpha`), without re-reading disk.
+        let inp2 = Input::new(format!("{}/ap", dir_a.path().display()));
+        assert!(
+            compute_path_ghost(&inp2, &mut cache).is_none(),
+            "same parent dir should reuse cached subdirs instead of re-reading disk"
+        );
+        let inp3 = Input::new(format!("{}/al", dir_a.path().display()));
+        let g3 = compute_path_ghost(&inp3, &mut cache).expect("cached alpha still matches");
+        assert_eq!(g3.ghost_text, "pha/");
+
+        // Switching to a different parent dir replaces the cache entry.
+        let inp_b = Input::new(format!("{}/b", dir_b.path().display()));
+        let gb = compute_path_ghost(&inp_b, &mut cache).expect("should match beta");
+        assert_eq!(gb.ghost_text, "eta/");
+
+        // Returning to dir_a misses the cache and refreshes from disk, now seeing `apricot`.
+        let g_refresh =
+            compute_path_ghost(&inp2, &mut cache).expect("refreshed dir_a sees apricot");
+        assert_eq!(g_refresh.ghost_text, "ricot/");
+    }
+
+    #[test]
+    fn test_path_dir_cache_handles_hidden_dirs_without_rereading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".secret")).expect("mkdir .secret");
+        std::fs::create_dir(dir.path().join("visible")).expect("mkdir visible");
+
+        let mut cache = PathDirCache::default();
+
+        // Initial scan with non-hidden prefix still caches hidden dirs too.
+        let inp_vis = Input::new(format!("{}/v", dir.path().display()));
+        let gv = compute_path_ghost(&inp_vis, &mut cache).expect("should match visible");
+        assert_eq!(gv.ghost_text, "isible/");
+
+        // Remove `.secret` on disk: if it came from cache, `.s` still resolves.
+        std::fs::remove_dir(dir.path().join(".secret")).expect("rmdir .secret");
+
+        let inp_hid = Input::new(format!("{}/.s", dir.path().display()));
+        let gh = compute_path_ghost(&inp_hid, &mut cache).expect("hidden dir served from cache");
+        assert_eq!(gh.ghost_text, "ecret/");
+
+        // Empty segment excludes hidden dirs when non-hidden exist.
+        let inp_empty = Input::new(format!("{}/", dir.path().display()));
+        let ge = compute_path_ghost(&inp_empty, &mut cache).expect("matches visible");
+        assert_eq!(ge.ghost_text, "visible/");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_path_dir_cache_follows_dir_symlinks_and_skips_file_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_dir = tempfile::tempdir().expect("target dir");
+        let target_file = dir.path().join("plain.txt");
+        std::fs::write(&target_file, "hi").expect("write file");
+
+        symlink(target_dir.path(), dir.path().join("link-dir")).expect("symlink dir");
+        symlink(&target_file, dir.path().join("link-file")).expect("symlink file");
+
+        let mut cache = PathDirCache::default();
+        let inp = Input::new(format!("{}/link-", dir.path().display()));
+        let ghost = compute_path_ghost(&inp, &mut cache).expect("symlink to dir should match");
+        assert_eq!(
+            ghost.ghost_text, "dir/",
+            "only directory symlinks should be completed, not file symlinks"
+        );
     }
 }

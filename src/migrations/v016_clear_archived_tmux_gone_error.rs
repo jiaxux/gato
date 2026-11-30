@@ -29,18 +29,7 @@ pub fn run() -> Result<()> {
 }
 
 pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
-    let profiles_dir = app_dir.join("profiles");
-    if profiles_dir.exists() {
-        for entry in fs::read_dir(&profiles_dir)? {
-            let entry = entry?;
-            if entry.path().is_dir() {
-                clear_archived_error(&entry.path().join("sessions.json"))?;
-            }
-        }
-    }
-    // Legacy top-level sessions.json (pre-profiles layout).
-    clear_archived_error(&app_dir.join("sessions.json"))?;
-    Ok(())
+    super::helpers::for_each_sessions_path(app_dir, clear_archived_error)
 }
 
 /// Demote any archived session still persisted at `status = "error"` back to

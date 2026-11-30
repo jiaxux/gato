@@ -113,6 +113,15 @@ pub struct DiffView {
     /// `Storage` writes so the local in-process Local fast path fires when
     /// the diff view persists a `base_branch_override`.
     pub(crate) file_watch: Arc<FileWatchService>,
+
+    /// Bumped whenever `diff_cache` / `file_contents_cache` gain or lose
+    /// entries, so `rendered_lines_cache` can never serve lines built from
+    /// stale diff/content data.
+    pub(crate) content_generation: u64,
+
+    /// Fully formatted diff / rendered-Markdown lines for the current
+    /// selection, reused across frames while the inputs are unchanged.
+    pub(crate) rendered_lines_cache: Option<render::RenderedLinesCache>,
 }
 
 impl DiffView {
@@ -194,6 +203,8 @@ impl DiffView {
             file_list_inner: ratatui::layout::Rect::default(),
             file_list_scroll_offset: 0,
             file_watch,
+            content_generation: 0,
+            rendered_lines_cache: None,
         };
 
         view.refresh_files()?;
@@ -205,6 +216,7 @@ impl DiffView {
         self.files = compute_changed_files(&self.repo_path, &self.base_branch)?;
         self.diff_cache.clear();
         self.file_contents_cache.clear();
+        self.invalidate_rendered_lines();
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
@@ -253,6 +265,7 @@ impl DiffView {
             ) {
                 Ok(diff) => {
                     self.diff_cache.insert(path.clone(), diff);
+                    self.invalidate_rendered_lines();
                 }
                 Err(e) => {
                     self.error_message = Some(format!("Failed to compute diff: {}", e));
@@ -262,6 +275,13 @@ impl DiffView {
         }
 
         self.diff_cache.get(&path)
+    }
+
+    /// Drop the cached formatted lines and bump the content generation so any
+    /// cache key built before a diff/content reload no longer matches.
+    pub(crate) fn invalidate_rendered_lines(&mut self) {
+        self.content_generation = self.content_generation.wrapping_add(1);
+        self.rendered_lines_cache = None;
     }
 
     /// Get or compute the old/new bodies for the selected Markdown file.
@@ -276,6 +296,7 @@ impl DiffView {
             match compute_file_contents(&self.repo_path, &path, &self.base_branch) {
                 Ok(contents) => {
                     self.file_contents_cache.insert(path.clone(), contents);
+                    self.invalidate_rendered_lines();
                 }
                 Err(e) => {
                     self.error_message = Some(format!("Failed to read file contents: {e}"));
@@ -430,7 +451,7 @@ impl DiffView {
     /// Scroll diff content down
     pub fn scroll_down(&mut self, amount: u16) {
         let max_scroll = self.total_lines.saturating_sub(self.visible_lines);
-        self.scroll_offset = (self.scroll_offset + amount).min(max_scroll);
+        self.scroll_offset = self.scroll_offset.saturating_add(amount).min(max_scroll);
     }
 
     /// Scroll diff content up
@@ -466,7 +487,7 @@ impl DiffView {
 
     /// Grow the file list panel
     pub fn grow_file_list(&mut self) {
-        self.file_list_width = (self.file_list_width + 5).min(80);
+        self.file_list_width = self.file_list_width.saturating_add(5).min(80);
         self.save_file_list_width();
     }
 
@@ -543,6 +564,8 @@ impl DiffView {
             file_list_inner: ratatui::layout::Rect::default(),
             file_list_scroll_offset: 0,
             file_watch: FileWatchService::noop(),
+            content_generation: 0,
+            rendered_lines_cache: None,
         }
     }
 }

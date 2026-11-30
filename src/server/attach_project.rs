@@ -93,20 +93,18 @@ pub(crate) async fn attach_project(
     // worker whose working directory is about to move.
     let _guard = inst_lock.lock().await;
 
-    let (profile, was_running) = {
+    let profile = {
         let instances = state.instances.read().await;
         let inst = instances
             .iter()
             .find(|i| i.id == id)
             .ok_or(AttachError::NotFound)?;
-        (
-            inst.source_profile.clone(),
-            matches!(
-                state.acp_supervisor.worker_state(id).await,
-                crate::acp::supervisor::AcpWorkerState::Running
-            ),
-        )
+        inst.source_profile.clone()
     };
+    let was_running = matches!(
+        state.acp_supervisor.worker_state(id).await,
+        crate::acp::supervisor::AcpWorkerState::Running
+    );
 
     if was_running {
         let store = state.acp_event_store.clone();
@@ -314,48 +312,107 @@ async fn mirror_conversion(state: &Arc<AppState>, id: &str, outcome: &AttachOutc
     }
 }
 
+/// Build the [`crate::acp::supervisor::SpawnRequest`] for respawning a
+/// session's worker after project attachment. Resolves the configured agent
+/// (honoring `inst.agent_name`), threads `inst.acp_effort`, and attaches the
+/// freshly-ensured `sandbox_info`.
+async fn build_worker_spawn_request(
+    state: &Arc<AppState>,
+    id: &str,
+    sandbox_info: Option<crate::session::SandboxInfo>,
+) -> Result<crate::acp::supervisor::SpawnRequest, String> {
+    let (
+        tool,
+        agent_override,
+        cwd,
+        model,
+        effort,
+        stored_acp_session_id,
+        fork_from,
+        source_profile,
+        yolo_mode,
+        acp_mode_id,
+        command,
+    ) = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return Err("session disappeared mid-restart".to_string());
+        };
+        (
+            inst.tool.clone(),
+            inst.agent_name.clone(),
+            PathBuf::from(&inst.project_path),
+            inst.agent_model.clone(),
+            inst.acp_effort.clone(),
+            inst.acp_session_id.clone(),
+            inst.fork_pending.clone(),
+            inst.source_profile.clone(),
+            inst.yolo_mode,
+            inst.acp_mode_id.clone(),
+            inst.command.clone(),
+        )
+    };
+
+    let agent = state
+        .acp_supervisor
+        .pick_agent_for_tool(&tool, agent_override.as_deref(), &source_profile, &cwd)
+        .await;
+    let effort_explicit = effort.is_some();
+    let agent_command_override =
+        crate::server::acp_reconciler::command_override_for_spawn(&tool, &command);
+
+    Ok(crate::acp::supervisor::SpawnRequest {
+        session_id: id.to_string(),
+        agent,
+        tool,
+        // The mirrored instance, so this is the workspace directory when the
+        // attach converted the session, not the path it started from.
+        cwd,
+        additional_dirs: vec![],
+        provider_env: vec![],
+        model,
+        effort,
+        effort_explicit,
+        // The whole point of taking the session down and bringing it back:
+        // resume the same conversation.
+        stored_acp_session_id,
+        // Threaded for the same continuity reason as the stored session id:
+        // a session whose structured fork has not completed its first
+        // connect still needs session/fork on the respawn, or the restart
+        // loses the linkage to its parent.
+        fork_from,
+        sandbox_info,
+        source_profile: Some(source_profile),
+        yolo_mode,
+        acp_mode_id,
+        agent_command_override,
+        seed_history_replay: false,
+    })
+}
+
 /// Start the session's worker again, in the workspace the conversion produced.
 ///
 /// Resume, not a fresh session: `stored_acp_session_id` is threaded through so
 /// the handshake sends `session/load` and the transcript survives. Never
 /// `shutdown_and_delete`, which fires a protocol `session/delete` and destroys
-/// resumability (#1710).
+/// resumability (#1710). Caller holds `instance_lock(id)`, so sandbox container
+/// recreation uses `ensure_container_for_session_locked`.
 async fn spawn_worker(state: &Arc<AppState>, id: &str) -> WorkerOutcome {
-    let request = {
-        let instances = state.instances.read().await;
-        let Some(inst) = instances.iter().find(|i| i.id == id) else {
-            return WorkerOutcome::RestartFailed("session disappeared mid-restart".to_string());
+    let sandbox_info =
+        match crate::acp::sandbox::ensure_container_for_session_locked(&state.instances, id, false)
+            .await
+        {
+            Ok(info) => info,
+            Err(e) => {
+                return WorkerOutcome::RestartFailed(format!(
+                    "sandbox container ensure failed: {e}"
+                ));
+            }
         };
-        crate::acp::supervisor::SpawnRequest {
-            session_id: id.to_string(),
-            agent: inst.tool.clone(),
-            tool: inst.tool.clone(),
-            // The mirrored instance, so this is the workspace directory when the
-            // attach converted the session, not the path it started from.
-            cwd: PathBuf::from(&inst.project_path),
-            additional_dirs: vec![],
-            provider_env: vec![],
-            model: inst.agent_model.clone(),
-            effort: None,
-            effort_explicit: false,
-            // The whole point of taking the session down and bringing it back:
-            // resume the same conversation.
-            stored_acp_session_id: inst.acp_session_id.clone(),
-            // Threaded for the same continuity reason as the stored session id:
-            // a session whose structured fork has not completed its first
-            // connect still needs session/fork on the respawn, or the restart
-            // loses the linkage to its parent.
-            fork_from: inst.fork_pending.clone(),
-            sandbox_info: inst.sandbox_info.clone(),
-            source_profile: Some(inst.source_profile.clone()),
-            yolo_mode: inst.yolo_mode,
-            acp_mode_id: inst.acp_mode_id.clone(),
-            agent_command_override: crate::server::acp_reconciler::command_override_for_spawn(
-                &inst.tool,
-                &inst.command,
-            ),
-            seed_history_replay: false,
-        }
+
+    let request = match build_worker_spawn_request(state, id, sandbox_info).await {
+        Ok(req) => req,
+        Err(msg) => return WorkerOutcome::RestartFailed(msg),
     };
 
     match state.acp_supervisor.spawn(request).await {
@@ -377,5 +434,52 @@ async fn clear_sandbox_pins(state: &Arc<AppState>, id: &str) {
             sandbox.container_id = None;
             sandbox.container_workdir = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn build_worker_spawn_request_preserves_agent_name_effort_and_sandbox() {
+        let mut inst = crate::session::Instance::new("attach-test", "/tmp/attach-workspace");
+        inst.id = "sess-attach-1".to_string();
+        inst.tool = "claude".to_string();
+        inst.agent_name = Some("codex".to_string());
+        inst.acp_effort = Some("high".to_string());
+        inst.acp_mode_id = Some("plan".to_string());
+        inst.acp_session_id = Some("acp-prev-123".to_string());
+
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let ensured_sandbox = crate::session::SandboxInfo {
+            enabled: true,
+            container_id: Some("cid-fresh-999".to_string()),
+            image: "aoe-sandbox:latest".to_string(),
+            container_name: "aoe-sandbox-test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            container_workdir: Some("/workspace".to_string()),
+            before_start_env: Vec::new(),
+        };
+
+        let req =
+            build_worker_spawn_request(&state, "sess-attach-1", Some(ensured_sandbox.clone()))
+                .await
+                .expect("spawn request built");
+
+        assert_eq!(req.agent, "codex", "agent_name override must be preserved");
+        assert_eq!(req.tool, "claude");
+        assert_eq!(req.effort.as_deref(), Some("high"));
+        assert!(req.effort_explicit);
+        assert_eq!(req.acp_mode_id.as_deref(), Some("plan"));
+        assert_eq!(req.stored_acp_session_id.as_deref(), Some("acp-prev-123"));
+        assert_eq!(
+            req.sandbox_info
+                .as_ref()
+                .and_then(|s| s.container_id.as_deref()),
+            Some("cid-fresh-999"),
+            "ensured sandbox container_id must be threaded into SpawnRequest"
+        );
     }
 }

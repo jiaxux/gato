@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type { ProjectInfo, Workspace, RepoGroup } from "../lib/types";
 import { mergeRegisteredProjects, unpinnedSavedProjects } from "../lib/registeredProjects";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
@@ -30,6 +30,24 @@ export const SCRATCH_GROUP_ID = "__scratch__";
 
 function loadCollapsed(id: string): boolean {
   return safeGetItem(`${COLLAPSED_KEY_PREFIX}${id}`) === "1";
+}
+
+function loadAllCollapsed(): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  if (typeof window === "undefined") return out;
+  try {
+    const ls = window.localStorage;
+    if (!ls) return out;
+    for (let i = 0; i < ls.length; i++) {
+      const k = ls.key(i);
+      if (k && k.startsWith(COLLAPSED_KEY_PREFIX) && ls.getItem(k) === "1") {
+        out[k.slice(COLLAPSED_KEY_PREFIX.length)] = true;
+      }
+    }
+  } catch {
+    // storage disabled; default all expanded
+  }
+  return out;
 }
 
 function isMultiRepoWorkspace(ws: Workspace): boolean {
@@ -80,8 +98,10 @@ export function useRepoGroups(
   updateRepoAppearance: (repoId: string, update: RepoAppearanceUpdate) => void;
   reorderRepoGroups: (orderedGroupIds: string[]) => void;
 } {
-  const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
+  const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>(loadAllCollapsed);
+  const collapsedMapRef = useRef<Record<string, boolean>>(collapsedMap);
   const [appearanceMap, setAppearanceMap] = useState(loadRepoAppearances);
+  const appearanceMapRef = useRef(appearanceMap);
   const [groupOrder, setGroupOrder] = useState<string[]>(loadRepoGroupOrder);
 
   const { groups, savedProjects } = useMemo(() => {
@@ -157,7 +177,7 @@ export function useRepoGroups(
     for (const [repoPath, repoWorkspaces] of byRepo) {
       const sorted = sortWorkspaces(repoWorkspaces);
       const hasActive = sorted.some((ws) => ws.status === "active");
-      const collapsed = collapsedMap[repoPath] ?? loadCollapsed(repoPath);
+      const collapsed = collapsedMap[repoPath] ?? false;
       const remoteOwner = sorted[0]?.sessions[0]?.remote_owner ?? null;
       const remoteOwnerKey = sorted[0]?.sessions[0]?.remote_owner_key ?? null;
       const appearance = appearanceMap[repoPath];
@@ -184,7 +204,7 @@ export function useRepoGroups(
     if (multiRepo.length > 0) {
       const sorted = sortWorkspaces(multiRepo);
       const hasActive = sorted.some((ws) => ws.status === "active");
-      const collapsed = collapsedMap[MULTI_REPO_GROUP_ID] ?? loadCollapsed(MULTI_REPO_GROUP_ID);
+      const collapsed = collapsedMap[MULTI_REPO_GROUP_ID] ?? false;
       const appearance = appearanceMap[MULTI_REPO_GROUP_ID];
       const defaultDisplayName = "Multi-repo";
       repoGroups.push({
@@ -208,7 +228,7 @@ export function useRepoGroups(
     if (scratch.length > 0) {
       const sorted = sortWorkspaces(scratch);
       const hasActive = sorted.some((ws) => ws.status === "active");
-      const collapsed = collapsedMap[SCRATCH_GROUP_ID] ?? loadCollapsed(SCRATCH_GROUP_ID);
+      const collapsed = collapsedMap[SCRATCH_GROUP_ID] ?? false;
       const appearance = appearanceMap[SCRATCH_GROUP_ID];
       const defaultDisplayName = "Scratch";
       repoGroups.push({
@@ -237,118 +257,94 @@ export function useRepoGroups(
     const merged = mergeRegisteredProjects(repoGroups, [...projects], {
       alias: (repoPath) => appearanceMap[repoPath]?.alias ?? null,
       color: (repoPath) => appearanceMap[repoPath]?.color ?? null,
-      collapsed: (repoPath) => collapsedMap[repoPath] ?? loadCollapsed(repoPath),
+      collapsed: (repoPath) => collapsedMap[repoPath] ?? false,
     });
 
     const isSyntheticGroup = (id: string) => id === MULTI_REPO_GROUP_ID || id === SCRATCH_GROUP_ID;
-    // A pinned-but-empty project: registered, with no live workspace. It
-    // sorts below populated real repos but above the synthetic Multi-repo /
-    // Scratch buckets, so a stale pin never leapfrogs active work. This only
-    // governs the unranked fallback: an explicit drag rank still wins for any
-    // group (preserving the dragged-synthetic-above-real behavior). See #2047.
     const isRegisteredEmpty = (g: RepoGroup) => g.workspaces.length === 0 && g.registeredProjects.length > 0;
+    const SYNTHETIC_BOTTOM = Number.MAX_SAFE_INTEGER;
+
+    // Precompute sort keys once in O(N) instead of recomputing across every
+    // comparison in the O(N log N) comparator.
+    interface GroupSortKey {
+      registeredEmpty: boolean;
+      pluginVal: PluginSortValue | undefined;
+      urgent: boolean;
+      attentionRank: number;
+      favorited: boolean;
+      lastActivityMs: number;
+      manualKey: number;
+      minWorkspaceRank: number;
+    }
+    const sortKeys = new Map<string, GroupSortKey>();
+    for (const g of merged) {
+      const registeredEmpty = isRegisteredEmpty(g);
+      const storedRank = groupRank.get(g.id);
+      const fallbackRank = isSyntheticGroup(g.id) ? SYNTHETIC_BOTTOM : registeredEmpty ? SYNTHETIC_BOTTOM - 1 : -1;
+      let minWorkspaceRank = Infinity;
+      if (!pluginSort && sortMode === "manual") {
+        for (const w of g.workspaces) {
+          const r = rankOf(w.id);
+          if (r < minWorkspaceRank) minWorkspaceRank = r;
+        }
+      }
+      sortKeys.set(g.id, {
+        registeredEmpty,
+        pluginVal: pluginSort ? repoGroupPluginSortValue(g.workspaces, pluginSort) : undefined,
+        urgent: !pluginSort && sortMode === "attention" ? repoGroupIsUrgent(g.workspaces) : false,
+        attentionRank: !pluginSort && sortMode === "attention" ? repoGroupAttentionRank(g.workspaces) : 99,
+        favorited: !pluginSort && sortMode === "attention" ? repoGroupIsFavorited(g.workspaces) : false,
+        lastActivityMs:
+          pluginSort || sortMode === "attention" || sortMode === "lastActivity"
+            ? repoGroupLastActivityMs(g.workspaces)
+            : 0,
+        manualKey: storedRank != null ? storedRank : fallbackRank,
+        minWorkspaceRank,
+      });
+    }
 
     merged.sort((a, b) => {
+      const ka = sortKeys.get(a.id)!;
+      const kb = sortKeys.get(b.id)!;
       if (pluginSort) {
-        // Computed order like lastActivity: manual group drag does not apply,
-        // synthetic groups stay pinned to the bottom (real repos, then
-        // multi-repo, then scratch), and registered-empty groups sink below
-        // populated real repos. Among real groups: best plugin scalar in the
-        // chosen direction (unvalued groups sink), then most-recent activity,
-        // then a deterministic repoPath tie-break. See #2401.
         if (a.id === SCRATCH_GROUP_ID) return 1;
         if (b.id === SCRATCH_GROUP_ID) return -1;
         if (a.id === MULTI_REPO_GROUP_ID) return 1;
         if (b.id === MULTI_REPO_GROUP_ID) return -1;
-        const ae = isRegisteredEmpty(a);
-        const be = isRegisteredEmpty(b);
-        if (ae !== be) return ae ? 1 : -1;
-        const av: PluginSortValue | undefined = repoGroupPluginSortValue(a.workspaces, pluginSort);
-        const bv: PluginSortValue | undefined = repoGroupPluginSortValue(b.workspaces, pluginSort);
-        const cmp = compareSortValues(av, bv, pluginSort.direction);
+        if (ka.registeredEmpty !== kb.registeredEmpty) return ka.registeredEmpty ? 1 : -1;
+        const cmp = compareSortValues(ka.pluginVal, kb.pluginVal, pluginSort.direction);
         if (cmp !== 0) return cmp;
-        const ak = repoGroupLastActivityMs(a.workspaces);
-        const bk = repoGroupLastActivityMs(b.workspaces);
-        if (ak !== bk) return bk - ak;
+        if (ka.lastActivityMs !== kb.lastActivityMs) return kb.lastActivityMs - ka.lastActivityMs;
         return a.repoPath.localeCompare(b.repoPath);
       }
       if (sortMode === "attention") {
-        // Computed order, like lastActivity: manual group drag does not
-        // apply and synthetic groups stay pinned to the bottom in a stable
-        // order (real repos, then multi-repo, then scratch), kept
-        // consistent with lastActivity rather than letting a scratch group
-        // with one Waiting session leapfrog every real repo. Among real
-        // groups: urgent first, then best attention rank, then favorited,
-        // then most-recent activity, then a deterministic repoPath
-        // tie-break. See #1640.
         if (a.id === SCRATCH_GROUP_ID) return 1;
         if (b.id === SCRATCH_GROUP_ID) return -1;
         if (a.id === MULTI_REPO_GROUP_ID) return 1;
         if (b.id === MULTI_REPO_GROUP_ID) return -1;
-        const ae = isRegisteredEmpty(a);
-        const be = isRegisteredEmpty(b);
-        if (ae !== be) return ae ? 1 : -1;
-        const au = repoGroupIsUrgent(a.workspaces);
-        const bu = repoGroupIsUrgent(b.workspaces);
-        if (au !== bu) return au ? -1 : 1;
-        const ar = repoGroupAttentionRank(a.workspaces);
-        const br = repoGroupAttentionRank(b.workspaces);
-        if (ar !== br) return ar - br;
-        const af = repoGroupIsFavorited(a.workspaces);
-        const bf = repoGroupIsFavorited(b.workspaces);
-        if (af !== bf) return af ? -1 : 1;
-        const ak = repoGroupLastActivityMs(a.workspaces);
-        const bk = repoGroupLastActivityMs(b.workspaces);
-        if (ak !== bk) return bk - ak;
+        if (ka.registeredEmpty !== kb.registeredEmpty) return ka.registeredEmpty ? 1 : -1;
+        if (ka.urgent !== kb.urgent) return ka.urgent ? -1 : 1;
+        if (ka.attentionRank !== kb.attentionRank) return ka.attentionRank - kb.attentionRank;
+        if (ka.favorited !== kb.favorited) return ka.favorited ? -1 : 1;
+        if (ka.lastActivityMs !== kb.lastActivityMs) return kb.lastActivityMs - ka.lastActivityMs;
         return a.repoPath.localeCompare(b.repoPath);
       }
       if (sortMode === "lastActivity") {
-        // The order is computed here, so manual group order (and group
-        // drag) does not apply; synthetic groups stay pinned to the
-        // bottom in a stable order: real repos → multi-repo → scratch.
         if (a.id === SCRATCH_GROUP_ID) return 1;
         if (b.id === SCRATCH_GROUP_ID) return -1;
         if (a.id === MULTI_REPO_GROUP_ID) return 1;
         if (b.id === MULTI_REPO_GROUP_ID) return -1;
-        const ae = isRegisteredEmpty(a);
-        const be = isRegisteredEmpty(b);
-        if (ae !== be) return ae ? 1 : -1;
-        const ak = repoGroupLastActivityMs(a.workspaces);
-        const bk = repoGroupLastActivityMs(b.workspaces);
-        if (ak !== bk) return bk - ak;
+        if (ka.registeredEmpty !== kb.registeredEmpty) return ka.registeredEmpty ? 1 : -1;
+        if (ka.lastActivityMs !== kb.lastActivityMs) return kb.lastActivityMs - ka.lastActivityMs;
         return a.repoPath.localeCompare(b.repoPath);
       }
-      // Manual mode: an explicit group order wins for any group the user
-      // has dragged, real or synthetic. A group with no stored position
-      // falls back by type, a brand-new real project floats to the top
-      // (matching new-workspace behavior), while an untouched synthetic
-      // group sinks to its default bottom. Once dragged, a synthetic
-      // group holds its chosen spot like any other. See #1644.
-      const ag = groupRank.get(a.id);
-      const bg = groupRank.get(b.id);
-      const SYNTHETIC_BOTTOM = Number.MAX_SAFE_INTEGER;
-      // Unranked fallback by type: a brand-new real project floats to the top
-      // (-1, matching new-workspace behavior), a pinned-but-empty project
-      // sinks below real repos but above synthetic, and an untouched
-      // synthetic group sits at the bottom. A stored rank overrides all of
-      // this. See #1644, #2047.
-      const fallbackRank = (g: RepoGroup) =>
-        isSyntheticGroup(g.id) ? SYNTHETIC_BOTTOM : isRegisteredEmpty(g) ? SYNTHETIC_BOTTOM - 1 : -1;
-      const keyOf = (g: RepoGroup, rank: number | undefined) => (rank != null ? rank : fallbackRank(g));
-      const ka = keyOf(a, ag);
-      const kb = keyOf(b, bg);
-      if (ka !== kb) return ka - kb;
-      if (ka === SYNTHETIC_BOTTOM) {
-        // Two untouched synthetic groups: multi-repo above scratch.
+      if (ka.manualKey !== kb.manualKey) return ka.manualKey - kb.manualKey;
+      if (ka.manualKey === SYNTHETIC_BOTTOM) {
         if (a.id === MULTI_REPO_GROUP_ID) return -1;
         if (b.id === MULTI_REPO_GROUP_ID) return 1;
         return 0;
       }
-      // Two untouched real groups: fall back to the derived min-rank,
-      // then a deterministic repoPath tie-break.
-      const am = Math.min(...a.workspaces.map((w) => rankOf(w.id)));
-      const bm = Math.min(...b.workspaces.map((w) => rankOf(w.id)));
-      if (am !== bm) return am - bm;
+      if (ka.minWorkspaceRank !== kb.minWorkspaceRank) return ka.minWorkspaceRank - kb.minWorkspaceRank;
       return a.repoPath.localeCompare(b.repoPath);
     });
 
@@ -363,25 +359,27 @@ export function useRepoGroups(
     return { groups: merged, savedProjects };
   }, [workspaces, workspaceOrdering, sortMode, pluginSort, projects, collapsedMap, appearanceMap, groupOrder]);
 
+  // Persist outside state updaters so React StrictMode double-invoking state
+  // updaters never writes storage on pass 1 and reads back the mutated value
+  // on pass 2 (which previously caused the first collapse click to no-op).
   const toggleRepoCollapsed = useCallback((repoId: string) => {
-    setCollapsedMap((prev) => {
-      const current = prev[repoId] ?? loadCollapsed(repoId);
-      const next = !current;
-      if (next) {
-        safeSetItem(`${COLLAPSED_KEY_PREFIX}${repoId}`, "1");
-      } else {
-        safeRemoveItem(`${COLLAPSED_KEY_PREFIX}${repoId}`);
-      }
-      return { ...prev, [repoId]: next };
-    });
+    const current = collapsedMapRef.current[repoId] ?? loadCollapsed(repoId);
+    const next = !current;
+    if (next) {
+      safeSetItem(`${COLLAPSED_KEY_PREFIX}${repoId}`, "1");
+    } else {
+      safeRemoveItem(`${COLLAPSED_KEY_PREFIX}${repoId}`);
+    }
+    const updated = { ...collapsedMapRef.current, [repoId]: next };
+    collapsedMapRef.current = updated;
+    setCollapsedMap(updated);
   }, []);
 
   const updateRepoAppearance = useCallback((repoId: string, update: RepoAppearanceUpdate) => {
-    setAppearanceMap((prev) => {
-      const next = applyRepoAppearanceUpdate(prev, repoId, update);
-      persistRepoAppearances(next);
-      return next;
-    });
+    const next = applyRepoAppearanceUpdate(appearanceMapRef.current, repoId, update);
+    appearanceMapRef.current = next;
+    persistRepoAppearances(next);
+    setAppearanceMap(next);
   }, []);
 
   // Persist the full ordered list of real repo-group ids handed up by the

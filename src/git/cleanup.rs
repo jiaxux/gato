@@ -41,7 +41,7 @@ fn prune_empty_parent_dirs(worktree_path: &Path, main_repo: &Path) {
     let main_canonical = main_repo
         .canonicalize()
         .unwrap_or_else(|_| main_repo.to_path_buf());
-    let home = dirs::home_dir();
+    let home = dirs::home_dir().map(|h| h.canonicalize().unwrap_or(h));
 
     let mut current = worktree_path.parent().map(|p| p.to_path_buf());
     let mut hops = 0;
@@ -237,52 +237,10 @@ fn describe_status(status: git2::Status) -> &'static str {
 /// before running preclean, surfaces the message as a deletion error,
 /// and skips both preclean and host-side worktree removal for that
 /// path.
-pub fn dirty_worktree_message(worktree_path: &Path) -> Option<String> {
-    let dirty = list_dirty_files(worktree_path);
-    if dirty.is_empty() {
-        return None;
-    }
+fn format_dirty_file_list(header: &str, dirty: &[String]) -> String {
     let total = dirty.len();
-    let mut out = String::with_capacity(96 + total * 32);
-    out.push_str("contains modified or untracked files, use --force to delete");
-    out.push('\n');
-    out.push('\n');
-    out.push_str(&format!(
-        "Uncommitted changes ({}; force delete will discard these):",
-        total
-    ));
-    for entry in dirty.iter().take(MAX_DIRTY_FILES_LISTED) {
-        out.push('\n');
-        out.push_str("  ");
-        out.push_str(entry);
-    }
-    if total > MAX_DIRTY_FILES_LISTED {
-        out.push('\n');
-        out.push_str(&format!(
-            "  ... and {} more",
-            total - MAX_DIRTY_FILES_LISTED
-        ));
-    }
-    Some(out)
-}
-
-/// Build an enriched error message for a failed worktree removal. When the
-/// failure is caused by uncommitted/untracked files, list the offending paths
-/// (capped at `MAX_DIRTY_FILES_LISTED`) so the user can decide whether
-/// re-running with "force delete" is safe.
-pub fn enrich_worktree_remove_error(stderr: &str, worktree_path: &Path) -> String {
-    if !is_dirty_worktree_error(stderr) {
-        return stderr.to_string();
-    }
-
-    let dirty = list_dirty_files(worktree_path);
-    if dirty.is_empty() {
-        return stderr.to_string();
-    }
-
-    let total = dirty.len();
-    let mut out = String::with_capacity(stderr.len() + 64 + total * 32);
-    out.push_str(stderr);
+    let mut out = String::with_capacity(header.len() + 64 + total * 32);
+    out.push_str(header);
     out.push('\n');
     out.push('\n');
     out.push_str(&format!(
@@ -302,6 +260,34 @@ pub fn enrich_worktree_remove_error(stderr: &str, worktree_path: &Path) -> Strin
         ));
     }
     out
+}
+
+pub fn dirty_worktree_message(worktree_path: &Path) -> Option<String> {
+    let dirty = list_dirty_files(worktree_path);
+    if dirty.is_empty() {
+        return None;
+    }
+    Some(format_dirty_file_list(
+        "contains modified or untracked files, use --force to delete",
+        &dirty,
+    ))
+}
+
+/// Build an enriched error message for a failed worktree removal. When the
+/// failure is caused by uncommitted/untracked files, list the offending paths
+/// (capped at `MAX_DIRTY_FILES_LISTED`) so the user can decide whether
+/// re-running with "force delete" is safe.
+pub fn enrich_worktree_remove_error(stderr: &str, worktree_path: &Path) -> String {
+    if !is_dirty_worktree_error(stderr) {
+        return stderr.to_string();
+    }
+
+    let dirty = list_dirty_files(worktree_path);
+    if dirty.is_empty() {
+        return stderr.to_string();
+    }
+
+    format_dirty_file_list(stderr, &dirty)
 }
 
 /// Returns true if a `git worktree remove` stderr indicates the failure was
@@ -368,6 +354,7 @@ fn read_linked_worktree_gitdir(worktree_path: &Path) -> Option<PathBuf> {
 }
 
 /// Recover the linked worktree's administrative name from its `.git` pointer.
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_linked_worktree_name(worktree_path: &Path) -> Option<String> {
     read_linked_worktree_gitdir(worktree_path)?
         .file_name()
@@ -392,8 +379,8 @@ pub fn manual_submodule_worktree_cleanup(
     // worktrees; unlock first so an aoe-locked entry is actually removed.
     git_wt.unlock_worktree(worktree_path);
 
-    if let Some(name) = read_linked_worktree_name(worktree_path) {
-        let modules_dir = main_repo.join(".git/worktrees").join(&name).join("modules");
+    if let Some(gitdir) = read_linked_worktree_gitdir(worktree_path) {
+        let modules_dir = gitdir.join("modules");
         if modules_dir.exists() {
             if let Err(e) = std::fs::remove_dir_all(&modules_dir) {
                 tracing::debug!(target: "git.worktree",

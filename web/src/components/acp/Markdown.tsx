@@ -28,6 +28,7 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
 import { ensureThemeLoaded, getHighlighter, langKeyForExt, loadLanguage } from "../../lib/highlighter";
+import { makeHighlightCacheKey, readHighlightCache, writeHighlightCache } from "./highlightCache";
 import { useShikiTheme } from "../../hooks/useShikiTheme";
 import { parseFileRef, resolveArtifactUrl, resolveToRepoRelative } from "../../lib/fileRef";
 import { useAcpFileRef } from "./AcpFileRefContext";
@@ -232,30 +233,8 @@ function TableWithScroll({ children, ...rest }: React.ComponentPropsWithoutRef<"
   );
 }
 
-// Bounded LRU cache for Shiki-highlighted HTML blocks so re-mounting or
-// re-rendering completed code blocks never re-invokes Shiki WASM.
-const SHIKI_CACHE_MAX = 200;
 const SHIKI_STREAM_DEBOUNCE_MS = 180;
 const SHIKI_MAX_CODE_CHARS = 50_000;
-const shikiHtmlCache = new Map<string, string>();
-
-function readShikiCache(key: string): string | undefined {
-  const hit = shikiHtmlCache.get(key);
-  if (hit !== undefined) {
-    shikiHtmlCache.delete(key);
-    shikiHtmlCache.set(key, hit);
-  }
-  return hit;
-}
-
-function writeShikiCache(key: string, html: string): void {
-  if (shikiHtmlCache.has(key)) shikiHtmlCache.delete(key);
-  shikiHtmlCache.set(key, html);
-  if (shikiHtmlCache.size > SHIKI_CACHE_MAX) {
-    const oldest = shikiHtmlCache.keys().next().value;
-    if (oldest !== undefined) shikiHtmlCache.delete(oldest);
-  }
-}
 
 /**
  * Shiki-backed code block. Loads the language module on demand the
@@ -270,11 +249,14 @@ function ShikiSyntaxHighlighter({ language, code }: SyntaxHighlighterProps) {
   const prevCodeRef = useRef<string | null>(null);
 
   const langKey = language ? (langKeyForExt(language) ?? language) : null;
-  const cacheKey =
-    langKey && code.length <= SHIKI_MAX_CODE_CHARS
-      ? `${langKey}:${shiki.theme}:${shiki.appearance}:${code}`
-      : null;
-  const cachedHtml = cacheKey ? readShikiCache(cacheKey) : undefined;
+  const cacheKey = useMemo(
+    () =>
+      langKey && code.length <= SHIKI_MAX_CODE_CHARS
+        ? makeHighlightCacheKey(langKey, shiki.theme, shiki.appearance, code)
+        : null,
+    [langKey, shiki.theme, shiki.appearance, code],
+  );
+  const cachedHtml = cacheKey ? readHighlightCache(cacheKey) : undefined;
 
   useEffect(() => {
     const isStreamingUpdate = prevCodeRef.current !== null && prevCodeRef.current !== code;
@@ -291,7 +273,7 @@ function ShikiSyntaxHighlighter({ language, code }: SyntaxHighlighterProps) {
         const hl = await getHighlighter();
         if (cancelled) return;
         const out = hl.codeToHtml(code, { lang: langKey, theme: resolvedTheme });
-        writeShikiCache(cacheKey, out);
+        writeHighlightCache(cacheKey, out);
         if (!cancelled) setHighlighted({ key: cacheKey, html: out });
       } catch {
         // Unknown lang → fall through to plain rendering.

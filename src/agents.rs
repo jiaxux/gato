@@ -1622,6 +1622,26 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     if cmd_lower.is_empty() {
         return Some("claude");
     }
+    // Pass 1: exact token or path-basename match across all agents before
+    // substring fallback so short names/aliases like "agent" (cursor) or "pi"
+    // do not hijack paths like "/opt/agent-tools/omp" or "/opt/api/kimi".
+    for raw_token in cmd_lower.split_whitespace() {
+        if raw_token.starts_with('-') || raw_token.contains('=') {
+            continue;
+        }
+        let token = raw_token.trim_matches(|c| c == '"' || c == '\'');
+        let basename = token.rsplit(['/', '\\']).next().unwrap_or(token);
+        let basename = basename.strip_suffix(".exe").unwrap_or(basename);
+        for agent in AGENTS {
+            if token == agent.name
+                || basename == agent.name
+                || agent.aliases.iter().any(|&a| token == a || basename == a)
+            {
+                return Some(agent.name);
+            }
+        }
+    }
+    // Pass 2: substring fallback for wrapper commands / package specs.
     for agent in AGENTS {
         if cmd_lower.contains(agent.name) {
             return Some(agent.name);
@@ -2065,6 +2085,21 @@ mod tests {
         assert_eq!(resolve_tool_name(""), Some("claude"));
         assert_eq!(resolve_tool_name("agent"), Some("cursor"));
         assert_eq!(resolve_tool_name("unknown-tool"), None);
+        // Exact basename match must win over earlier-in-AGENTS substring matches
+        // ("agent" alias of cursor, "pi").
+        assert_eq!(resolve_tool_name("/opt/agent-tools/omp"), Some("omp"));
+        assert_eq!(
+            resolve_tool_name("/opt/agent-tools/omp --model sonnet"),
+            Some("omp")
+        );
+        assert_eq!(resolve_tool_name("/opt/api/kimi"), Some("kimi"));
+        assert_eq!(
+            resolve_tool_name("FOO=agent /opt/api/kimi --yolo"),
+            Some("kimi")
+        );
+        assert_eq!(resolve_tool_name("claude --agent kimi"), Some("claude"));
+        assert_eq!(resolve_tool_name("/usr/local/bin/agent"), Some("cursor"));
+        assert_eq!(resolve_tool_name("npx @google/gemini-cli"), Some("gemini"));
     }
 
     #[test]

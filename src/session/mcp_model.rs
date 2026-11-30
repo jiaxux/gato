@@ -27,7 +27,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+use super::project_mcp::{
+    resolve_standard_server, ProjectMcpServer, ProjectMcpTransport, StandardRawServer,
+};
 
 /// Where a resolved server came from, carrying the dynamic name where the layer
 /// needs one (the agent key, the profile name). `label` renders the provenance
@@ -225,6 +227,16 @@ pub fn resolve_effective(
         );
         Vec::new()
     });
+    resolve_effective_with_native(agent_key, profile, cwd, native)
+}
+
+fn resolve_effective_with_native(
+    agent_key: &str,
+    profile: Option<&str>,
+    cwd: &Path,
+    native: Vec<ProjectMcpServer>,
+) -> Vec<ResolvedMcpServer> {
+    let effective_profile = super::config::effective_profile(profile.unwrap_or_default());
 
     let global = match super::get_app_dir() {
         Ok(app_dir) => load_global_mcp_servers(&app_dir).unwrap_or_else(|e| {
@@ -237,7 +249,7 @@ pub fn resolve_effective(
         }
     };
 
-    let per_profile = match super::get_profile_dir_path(profile.unwrap_or_default()) {
+    let per_profile = match super::get_profile_dir_path(&effective_profile) {
         Ok(profile_dir) => load_profile_mcp_servers(&profile_dir).unwrap_or_else(|e| {
             warn!(target: "acp.mcp", error = %e, "failed to load per-profile MCP config; contributing none from it");
             Vec::new()
@@ -289,7 +301,7 @@ pub fn resolve_effective(
         },
         McpLayer {
             provenance: McpProvenance::Profile {
-                name: profile.unwrap_or_default().to_string(),
+                name: effective_profile,
             },
             servers: per_profile,
         },
@@ -328,18 +340,32 @@ pub struct McpSurfaceView {
 /// reconcile updates the snapshot (silent adoption of new servers); conflicts
 /// and removals persist until the user resolves them.
 pub fn resolve_surface(agent: &str, profile: Option<&str>, cwd: &Path) -> McpSurfaceView {
-    let effective = resolve_effective(agent, profile, cwd);
-
-    let reconcile = match load_native_mcp_servers_checked_from_home(agent) {
-        Ok(read) => super::mcp_state::reconcile_agent(agent, &read).unwrap_or_else(|e| {
-            warn!(target: "acp.mcp", agent = %agent, error = %e, "failed to reconcile MCP drift store");
-            Default::default()
-        }),
+    // Read the agent's native config ONCE and feed the same snapshot to both
+    // effective-set resolution (with disabled entries filtered out) and drift
+    // reconciliation, avoiding a double parse of large files like ~/.claude.json
+    // and eliminating TOCTOU drift between the two views.
+    let (native_enabled, reconcile) = match load_native_mcp_servers_checked_from_home(agent) {
+        Ok(read) => {
+            let enabled: Vec<ProjectMcpServer> = read
+                .servers
+                .iter()
+                .filter(|server| !read.disabled_names.contains(&server.name))
+                .cloned()
+                .collect();
+            let reconcile =
+                super::mcp_state::reconcile_agent(agent, &read).unwrap_or_else(|e| {
+                    warn!(target: "acp.mcp", agent = %agent, error = %e, "failed to reconcile MCP drift store");
+                    Default::default()
+                });
+            (enabled, reconcile)
+        }
         Err(e) => {
-            warn!(target: "acp.mcp", agent = %agent, error = %e, "failed to read native MCP config for drift");
-            Default::default()
+            warn!(target: "acp.mcp", agent = %agent, error = %e, "failed to read native MCP config");
+            (Vec::new(), Default::default())
         }
     };
+
+    let effective = resolve_effective_with_native(agent, profile, cwd, native_enabled);
 
     let kept_on_removal = reconcile
         .removed
@@ -520,54 +546,21 @@ fn open_optional(path: &Path) -> Result<Option<std::fs::File>> {
     }
 }
 
-/// On-disk shape of a standard `mcpServers` entry (Claude `~/.claude.json` and
-/// the AoE-owned `mcp.json` layers share this shape). Unknown keys are ignored.
+/// On-disk shape of a standard `mcpServers` JSON file (Claude `~/.claude.json`).
+/// Entries are captured as raw `serde_json::Value` and decoded per-entry inside
+/// [`convert_tolerant`] so a single mistyped entry (e.g. `env: { PORT: 8080 }`
+/// or `args: "--x"`) is skipped without discarding valid sibling servers.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StandardConfigFile {
     #[serde(default)]
-    mcp_servers: BTreeMap<String, StandardRawServer>,
+    mcp_servers: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StandardRawServer {
-    #[serde(default, rename = "type")]
-    transport: Option<String>,
-    command: Option<String>,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    url: Option<String>,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
-}
-
-fn convert_standard(name: String, raw: StandardRawServer) -> Result<ProjectMcpServer> {
-    let transport = match raw.transport.as_deref() {
-        None | Some("stdio") => ProjectMcpTransport::Stdio {
-            command: raw
-                .command
-                .with_context(|| format!("MCP server \"{name}\" is missing \"command\""))?,
-            args: raw.args,
-            env: raw.env,
-        },
-        Some("http") => ProjectMcpTransport::Http {
-            url: raw
-                .url
-                .with_context(|| format!("MCP server \"{name}\" is missing \"url\""))?,
-            headers: raw.headers,
-        },
-        Some("sse") => ProjectMcpTransport::Sse {
-            url: raw
-                .url
-                .with_context(|| format!("MCP server \"{name}\" is missing \"url\""))?,
-            headers: raw.headers,
-        },
-        Some(other) => bail!("MCP server \"{name}\" has unknown type \"{other}\""),
-    };
-    Ok(ProjectMcpServer { name, transport })
+fn convert_standard_value(name: String, value: serde_json::Value) -> Result<ProjectMcpServer> {
+    let raw: StandardRawServer =
+        serde_json::from_value(value).with_context(|| format!("decoding MCP server \"{name}\""))?;
+    resolve_standard_server(name, raw)
 }
 
 /// Read a standard `mcpServers` JSON config, streaming so a large host file
@@ -579,16 +572,21 @@ fn read_standard_json(path: &Path) -> Result<NativeRead> {
     };
     let parsed: StandardConfigFile = serde_json::from_reader(BufReader::new(file))
         .with_context(|| format!("parsing native MCP config at {}", path.display()))?;
-    Ok(convert_tolerant(parsed.mcp_servers, path, convert_standard))
+    Ok(convert_tolerant(
+        parsed.mcp_servers,
+        path,
+        convert_standard_value,
+    ))
 }
 
 /// On-disk shape of a Gemini `mcpServers` entry. Transport is selected by which
 /// of `command` / `httpUrl` / `url` is present; more than one is ambiguous.
+/// Decoded per-entry so one mistyped server does not discard sibling entries.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiConfigFile {
     #[serde(default)]
-    mcp_servers: BTreeMap<String, GeminiRawServer>,
+    mcp_servers: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -605,7 +603,9 @@ struct GeminiRawServer {
     headers: BTreeMap<String, String>,
 }
 
-fn convert_gemini(name: String, raw: GeminiRawServer) -> Result<ProjectMcpServer> {
+fn convert_gemini_value(name: String, value: serde_json::Value) -> Result<ProjectMcpServer> {
+    let raw: GeminiRawServer = serde_json::from_value(value)
+        .with_context(|| format!("decoding Gemini MCP server \"{name}\""))?;
     let transport = match (raw.command, raw.http_url, raw.url) {
         (Some(command), None, None) => ProjectMcpTransport::Stdio {
             command,
@@ -634,16 +634,21 @@ fn read_gemini_json(path: &Path) -> Result<NativeRead> {
     };
     let parsed: GeminiConfigFile = serde_json::from_reader(BufReader::new(file))
         .with_context(|| format!("parsing native MCP config at {}", path.display()))?;
-    Ok(convert_tolerant(parsed.mcp_servers, path, convert_gemini))
+    Ok(convert_tolerant(
+        parsed.mcp_servers,
+        path,
+        convert_gemini_value,
+    ))
 }
 
 /// On-disk shape of a Codex `[mcp_servers.<name>]` entry. `command` selects
-/// stdio; `url` selects streamable http (newer Codex). The TOML key is already
-/// snake_case, so no rename is needed.
+/// stdio; `url` selects streamable http (newer Codex). Entries are captured as
+/// `toml::Value` and decoded per-entry so one mistyped server does not discard
+/// sibling entries.
 #[derive(Debug, Deserialize)]
 struct CodexConfigFile {
     #[serde(default)]
-    mcp_servers: BTreeMap<String, CodexRawServer>,
+    mcp_servers: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -659,7 +664,10 @@ struct CodexRawServer {
     enabled: Option<toml::Value>,
 }
 
-fn convert_codex(name: String, raw: CodexRawServer) -> Result<ProjectMcpServer> {
+fn convert_codex_value(name: String, value: toml::Value) -> Result<ProjectMcpServer> {
+    let raw: CodexRawServer = value
+        .try_into()
+        .with_context(|| format!("decoding Codex MCP server \"{name}\""))?;
     match &raw.enabled {
         None | Some(toml::Value::Boolean(_)) => {}
         Some(_) => bail!("MCP server \"{name}\" has non-boolean \"enabled\""),
@@ -696,10 +704,15 @@ fn read_codex_toml(path: &Path) -> Result<NativeRead> {
     let disabled_names = parsed
         .mcp_servers
         .iter()
-        .filter(|(_, raw)| matches!(raw.enabled, Some(toml::Value::Boolean(false))))
+        .filter(|(_, raw)| {
+            matches!(
+                raw.as_table().and_then(|t| t.get("enabled")),
+                Some(toml::Value::Boolean(false))
+            )
+        })
         .map(|(name, _)| name.clone())
         .collect();
-    let mut read = convert_tolerant(parsed.mcp_servers, path, convert_codex);
+    let mut read = convert_tolerant(parsed.mcp_servers, path, convert_codex_value);
     read.disabled_names = disabled_names;
     Ok(read)
 }
@@ -1293,5 +1306,86 @@ enabled = {enabled}
         let home = tempfile::tempdir().unwrap();
         write(home.path(), ".codex/config.toml", "this = = not toml");
         assert!(load_native_mcp_servers("codex", home.path()).is_err());
+    }
+
+    #[test]
+    fn native_configs_skip_single_mistyped_entry_without_dropping_siblings() {
+        let home = tempfile::tempdir().unwrap();
+
+        // Claude standard JSON: bad env value type + bad args type skip only bad entries.
+        write(
+            home.path(),
+            ".claude.json",
+            r#"{ "mcpServers": {
+                "good": { "command": "ok" },
+                "bad-env": { "command": "x", "env": { "PORT": 8080 } },
+                "bad-args": { "command": "y", "args": "--not-array" }
+            } }"#,
+        );
+        let claude = load_native_mcp_servers_checked("claude", home.path()).unwrap();
+        assert_eq!(names(&claude.servers), vec!["good"]);
+        assert_eq!(claude.skipped, vec!["bad-args", "bad-env"]);
+
+        // Gemini JSON: bad entry skipped while valid sibling survives.
+        write(
+            home.path(),
+            ".gemini/settings.json",
+            r#"{ "mcpServers": {
+                "good": { "httpUrl": "https://example.test/mcp" },
+                "bad": { "command": "x", "env": { "PORT": 8080 } }
+            } }"#,
+        );
+        let gemini = load_native_mcp_servers_checked("gemini", home.path()).unwrap();
+        assert_eq!(names(&gemini.servers), vec!["good"]);
+        assert_eq!(gemini.skipped, vec!["bad"]);
+
+        // Codex TOML: bad entry skipped while valid sibling survives.
+        write(
+            home.path(),
+            ".codex/config.toml",
+            r#"
+[mcp_servers.good]
+command = "ok"
+
+[mcp_servers.bad]
+command = "x"
+args = "--not-array"
+"#,
+        );
+        let codex = load_native_mcp_servers_checked("codex", home.path()).unwrap();
+        assert_eq!(names(&codex.servers), vec!["good"]);
+        assert_eq!(codex.skipped, vec!["bad"]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_effective_with_none_profile_emits_resolved_default_profile_provenance() {
+        let home = set_tmp_home();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let default_profile = crate::session::config::resolve_default_profile();
+        let profile_dir = crate::session::get_profile_dir(&default_profile).unwrap();
+        std::fs::write(
+            profile_dir.join("mcp.json"),
+            r#"{ "mcpServers": { "prof-srv": { "command": "p" } } }"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_effective("claude", None, &cwd);
+        let entry = resolved
+            .iter()
+            .find(|s| s.def.name == "prof-srv")
+            .expect("profile server resolved");
+        assert_eq!(
+            entry.provenance,
+            McpProvenance::Profile {
+                name: default_profile.clone()
+            }
+        );
+        assert_eq!(
+            entry.provenance.label(),
+            format!("profile:{default_profile}")
+        );
     }
 }

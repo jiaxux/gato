@@ -91,6 +91,9 @@ pub fn detect_install_method() -> Result<InstallMethod> {
     let home = dirs::home_dir().context("locating home directory")?;
     let home = home.canonicalize().unwrap_or(home);
     let prefix = classify_path_prefix(&exe, &home);
+    if matches!(prefix, InstallMethod::Nix | InstallMethod::Cargo) {
+        return Ok(prefix);
+    }
     let brew_path = probe_brew_aoe_path();
     Ok(classify_with_brew(prefix, brew_path.as_deref(), &exe))
 }
@@ -129,7 +132,7 @@ fn probe_brew_aoe_path_with_timeout(timeout: std::time::Duration) -> Option<Path
     let stdout = String::from_utf8(output.stdout).ok()?;
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if trimmed.ends_with("/aoe") || trimmed.ends_with("/bin/aoe") {
+        if trimmed.ends_with("/aoe") {
             return Some(PathBuf::from(trimmed));
         }
     }
@@ -267,45 +270,119 @@ fn sanity_check_binary(binary: &Path, expected_version: &str) -> Result<()> {
     Ok(())
 }
 
-/// Atomically replace `target` with `source`. Both paths must be on the
-/// same filesystem (callers ensure this by placing the temp file in the
-/// same parent directory as the target). On `EACCES`, falls back to two
-/// sequential `sudo` invocations (`sudo mv` then `sudo chmod 0755`); the
-/// user gets one password prompt thanks to sudo's timestamp cache.
+/// Atomically replace `target` with `source`. Sets executable permissions on
+/// `source` before renaming so `target` is never observed non-executable.
+/// On `EACCES` (or cross-device move when staging fell back to system temp),
+/// falls back to `sudo_replace`, which stages on the target filesystem
+/// (`sudo cp`, `sudo chmod 0755`, `sudo mv -f`) so the final swap stays atomic.
 ///
 /// On Unix, this is safe to do while the target is the running binary -
 /// the kernel keeps the old inode alive for the running process.
 fn atomic_replace(source: &Path, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(source, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("setting permissions on {}", source.display()))?;
     match std::fs::rename(source, target) {
-        Ok(()) => {
-            #[cfg(unix)]
-            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))?;
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => sudo_replace(source, target),
         Err(e) => Err(e).with_context(|| format!("renaming to {}", target.display())),
     }
 }
 
+fn staged_sudo_target(target: &Path) -> PathBuf {
+    let mut staged_os = target.as_os_str().to_os_string();
+    staged_os.push(".new");
+    PathBuf::from(staged_os)
+}
+
+fn cleanup_sudo_staged(staged: &Path) {
+    let mut rm_cmd = Command::new("sudo");
+    rm_cmd.args(["rm", "-f", "--"]).arg(staged);
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut rm_cmd);
+    let _ = rm_cmd.status();
+}
+
 fn sudo_replace(source: &Path, target: &Path) -> Result<()> {
-    let mut mv_cmd = Command::new("sudo");
-    mv_cmd.arg("mv").arg(source).arg(target);
+    let staged = staged_sudo_target(target);
+
+    let mut cp_cmd = Command::new("sudo");
+    cp_cmd.args(["cp", "--"]).arg(source).arg(&staged);
     // Runs inside the same guarded window; see `extract_tarball`.
     #[cfg(unix)]
-    crate::process::reset_signals_on_exec(&mut mv_cmd);
-    let mv_status = mv_cmd.status().context("invoking `sudo mv`")?;
-    if !mv_status.success() {
-        anyhow::bail!("sudo mv failed (exit {})", mv_status);
+    crate::process::reset_signals_on_exec(&mut cp_cmd);
+    let cp_status = cp_cmd.status().context("invoking `sudo cp`")?;
+    if !cp_status.success() {
+        anyhow::bail!("sudo cp failed (exit {})", cp_status);
     }
+
     let mut chmod_cmd = Command::new("sudo");
-    chmod_cmd.arg("chmod").arg("0755").arg(target);
+    chmod_cmd.args(["chmod", "--", "0755"]).arg(&staged);
     #[cfg(unix)]
     crate::process::reset_signals_on_exec(&mut chmod_cmd);
-    let chmod_status = chmod_cmd.status().context("invoking `sudo chmod`")?;
+    let chmod_status = match chmod_cmd.status().context("invoking `sudo chmod`") {
+        Ok(status) => status,
+        Err(e) => {
+            cleanup_sudo_staged(&staged);
+            return Err(e);
+        }
+    };
     if !chmod_status.success() {
+        cleanup_sudo_staged(&staged);
         anyhow::bail!("sudo chmod failed (exit {})", chmod_status);
     }
+
+    let mut mv_cmd = Command::new("sudo");
+    mv_cmd.args(["mv", "-f", "--"]).arg(&staged).arg(target);
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut mv_cmd);
+    let mv_status = match mv_cmd.status().context("invoking `sudo mv`") {
+        Ok(status) => status,
+        Err(e) => {
+            cleanup_sudo_staged(&staged);
+            return Err(e);
+        }
+    };
+    if !mv_status.success() {
+        cleanup_sudo_staged(&staged);
+        anyhow::bail!("sudo mv failed (exit {})", mv_status);
+    }
     Ok(())
+}
+
+/// Create the update staging directory. Prefer `parent` so `atomic_replace`
+/// renames on the same filesystem without sudo; when `parent` is write-protected
+/// (`PermissionDenied`, e.g. `/usr/local/bin`), fall back to the system temp dir
+/// and signal that `sudo_replace` should be used to stage onto the target FS.
+fn create_update_workdir(parent: &Path) -> Result<(TempDir, bool)> {
+    match TempDir::new_in(parent) {
+        Ok(dir) => Ok((dir, false)),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let dir = TempDir::new().context("creating fallback temp dir for update")?;
+            Ok((dir, true))
+        }
+        Err(e) => Err(e).context("creating temp dir for update"),
+    }
+}
+
+fn install_downloaded_tarball(
+    tarball_path: &Path,
+    workdir_path: &Path,
+    platform: &str,
+    version: &str,
+    binary_path: &Path,
+    needs_sudo_replace: bool,
+) -> Result<()> {
+    let extracted = extract_tarball(tarball_path, workdir_path, platform)?;
+    sanity_check_binary(&extracted, version)?;
+    if needs_sudo_replace {
+        #[cfg(unix)]
+        std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("setting permissions on {}", extracted.display()))?;
+        sudo_replace(&extracted, binary_path)
+    } else {
+        atomic_replace(&extracted, binary_path)
+    }
 }
 
 /// Probes whether the directory containing `binary_path` is writable
@@ -338,16 +415,30 @@ pub async fn update_via_tarball(
         .parent()
         .context("binary path has no parent directory")?;
 
-    // Same-filesystem temp dir so the rename in atomic_replace works.
-    let workdir = TempDir::new_in(parent).context("creating temp dir for update")?;
+    let (workdir, needs_sudo_replace) = create_update_workdir(parent)?;
 
     let tarball_path = workdir.path().join(format!("aoe-{platform}.tar.gz"));
     let url = release_tarball_url(version, platform);
     download_tarball(&url, &tarball_path, on_progress).await?;
 
-    let extracted = extract_tarball(&tarball_path, workdir.path(), platform)?;
-    sanity_check_binary(&extracted, version)?;
-    atomic_replace(&extracted, binary_path)?;
+    let workdir_path = workdir.path().to_path_buf();
+    let binary_path = binary_path.to_path_buf();
+    let version = version.to_string();
+    let platform = platform.to_string();
+    tokio::task::spawn_blocking(move || {
+        // Keep `workdir` alive until extraction and replacement finish.
+        let _workdir = workdir;
+        install_downloaded_tarball(
+            &tarball_path,
+            &workdir_path,
+            &platform,
+            &version,
+            &binary_path,
+            needs_sudo_replace,
+        )
+    })
+    .await
+    .context("update install task panicked")??;
     Ok(())
 }
 
@@ -880,13 +971,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use tempfile::TempDir;
 
-        fn write_sudo_shim(dir: &Path) {
-            let shim = dir.join("sudo");
-            std::fs::write(&shim, "#!/bin/sh\nexec \"$@\"\n").unwrap();
-            #[cfg(unix)]
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
         fn write_failing_sudo_shim(dir: &Path) {
             let shim = dir.join("sudo");
             // Returns 1, never execs the wrapped command. Models the user
@@ -911,12 +995,22 @@ mod tests {
 
         #[test]
         #[serial]
-        fn sudo_replace_moves_then_chmods() {
+        fn sudo_replace_stages_chmods_and_atomically_moves() {
             let dir = TempDir::new().unwrap();
-            write_sudo_shim(dir.path());
+            let log = dir.path().join("sudo.log");
+            let shim = dir.path().join("sudo");
+            std::fs::write(
+                &shim,
+                format!("#!/bin/sh\necho \"$@\" >> {}\nexec \"$@\"\n", log.display()),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 
             let source = dir.path().join("source");
             std::fs::write(&source, b"new").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
             let target = dir.path().join("target");
             std::fs::write(&target, b"old").unwrap();
             #[cfg(unix)]
@@ -926,18 +1020,28 @@ mod tests {
                 sudo_replace(&source, &target).expect("sudo_replace should succeed");
             });
 
-            assert!(!source.exists(), "source should be moved");
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert!(
+                !staged_sudo_target(&target).exists(),
+                "staged .new file should have been moved into place"
+            );
             #[cfg(unix)]
             {
                 let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o755, "chmod should set 0o755");
             }
+
+            let invocations = std::fs::read_to_string(&log).unwrap();
+            let lines: Vec<_> = invocations.lines().collect();
+            assert_eq!(lines.len(), 3, "expected cp, chmod, mv; got {lines:?}");
+            assert!(lines[0].starts_with("cp -- "));
+            assert!(lines[1].starts_with("chmod -- 0755 "));
+            assert!(lines[2].starts_with("mv -f -- "));
         }
 
         #[test]
         #[serial]
-        fn sudo_replace_propagates_failure_from_mv() {
+        fn sudo_replace_propagates_failure_from_cp() {
             let dir = TempDir::new().unwrap();
             write_failing_sudo_shim(dir.path());
 
@@ -950,10 +1054,146 @@ mod tests {
                     sudo_replace(&source, &target).expect_err("failing sudo should propagate");
                 let s = err.to_string();
                 assert!(
-                    s.contains("sudo mv failed"),
-                    "expected mv-failed error, got: {s}"
+                    s.contains("sudo cp failed"),
+                    "expected cp-failed error, got: {s}"
                 );
             });
+        }
+
+        #[test]
+        #[serial]
+        fn sudo_replace_cleans_staged_file_on_mv_failure() {
+            let dir = TempDir::new().unwrap();
+            let shim = dir.path().join("sudo");
+            std::fs::write(
+                &shim,
+                "#!/bin/sh\nif [ \"$1\" = \"mv\" ]; then exit 1; fi\nexec \"$@\"\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let source = dir.path().join("source");
+            std::fs::write(&source, b"new").unwrap();
+            let target = dir.path().join("target");
+            std::fs::write(&target, b"old").unwrap();
+
+            with_path_prepended(dir.path(), || {
+                let err = sudo_replace(&source, &target).expect_err("mv failure should propagate");
+                assert!(
+                    err.to_string().contains("sudo mv failed"),
+                    "expected mv-failed error, got: {err}"
+                );
+            });
+
+            assert!(
+                !staged_sudo_target(&target).exists(),
+                "staged .new file should be cleaned up on mv failure"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial]
+        fn readonly_parent_dir_falls_back_to_system_temp_and_replaces_via_sudo() {
+            if nix::unistd::geteuid().is_root() {
+                // Root bypasses 0555 directory permissions.
+                return;
+            }
+            let root = TempDir::new().unwrap();
+            let readonly_parent = root.path().join("bin");
+            std::fs::create_dir_all(&readonly_parent).unwrap();
+            let target = readonly_parent.join("aoe");
+            std::fs::write(&target, b"#!/bin/sh\necho aoe 0.1.0\n").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Build a tarball containing a valid candidate binary.
+            let stage = TempDir::new().unwrap();
+            let platform = current_platform_string().unwrap();
+            let candidate_name = format!("aoe-{platform}");
+            let candidate = stage.path().join(&candidate_name);
+            std::fs::write(&candidate, b"#!/bin/sh\necho aoe 0.9.0\n").unwrap();
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Make parent read-only (0555) BEFORE creating the update workdir.
+            std::fs::set_permissions(&readonly_parent, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+
+            // Verify fallback succeeds instead of failing EACCES.
+            let (workdir, needs_sudo) = create_update_workdir(&readonly_parent)
+                .expect("0555 parent should fall back to system temp dir");
+            assert!(needs_sudo, "fallback should mark needs_sudo = true");
+            assert_ne!(
+                workdir.path().parent(),
+                Some(readonly_parent.as_path()),
+                "fallback workdir must live outside read-only parent"
+            );
+
+            let tarball = workdir.path().join(format!("aoe-{platform}.tar.gz"));
+            let tar_status = Command::new("tar")
+                .args(["czf"])
+                .arg(&tarball)
+                .arg("-C")
+                .arg(stage.path())
+                .arg(&candidate_name)
+                .status()
+                .expect("tar czf");
+            assert!(tar_status.success());
+
+            // Sudo shim simulates elevated privileges on the 0555 dir by
+            // temporarily restoring u+w, executing the wrapped command, then
+            // returning to 0555.
+            let shim_dir = TempDir::new().unwrap();
+            let shim = shim_dir.path().join("sudo");
+            std::fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\nchmod 0755 \"{}\"\n\"$@\"\nrc=$?\nchmod 0555 \"{}\"\nexit $rc\n",
+                    readonly_parent.display(),
+                    readonly_parent.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            with_path_prepended(shim_dir.path(), || {
+                install_downloaded_tarball(
+                    &tarball,
+                    workdir.path(),
+                    platform,
+                    "0.9.0",
+                    &target,
+                    needs_sudo,
+                )
+                .expect("install_downloaded_tarball should succeed via sudo fallback");
+            });
+
+            // Restore permissions before assertions/cleanup so TempDir drops cleanly.
+            std::fs::set_permissions(&readonly_parent, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+
+            let body = std::fs::read_to_string(&target).unwrap();
+            assert!(body.contains("0.9.0"), "target should be updated: {body:?}");
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn atomic_replace_sets_executable_before_rename() {
+            let dir = TempDir::new().unwrap();
+            let source = dir.path().join("aoe-new");
+            let target = dir.path().join("aoe");
+            std::fs::write(&source, b"new-bin").unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(&target, b"old-bin").unwrap();
+
+            atomic_replace(&source, &target).expect("atomic_replace should succeed");
+            assert!(!source.exists());
+            assert_eq!(std::fs::read(&target).unwrap(), b"new-bin");
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
         }
     }
 

@@ -11,8 +11,9 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Bot, ChevronDown, Maximize2, Square, X } from "lucide-react";
 
-import { useBackgroundAgents } from "../../hooks/useAcpSession";
+import { useBackgroundAgents } from "../../lib/acpStateCache";
 import type { BackgroundAgent, BackgroundAgentStatus, BackgroundAgentTool } from "../../lib/acpTypes";
+import { formatElapsedMs } from "./formatDuration";
 
 export const BackgroundAgentsPanel = memo(function BackgroundAgentsPanel({ sessionId }: { sessionId: string | null }) {
   const agents = useBackgroundAgents(sessionId);
@@ -296,15 +297,6 @@ function Elapsed({ startedAt, endedAt, active }: { startedAt: string; endedAt: s
   const end = endedAt ? Date.parse(endedAt) : now;
   if (!Number.isFinite(end)) return null;
   return (
-    <span className="shrink-0 text-[11px] tabular-nums text-text-dim">{formatElapsed(Math.max(0, end - start))}</span>
+    <span className="shrink-0 text-[11px] tabular-nums text-text-dim">{formatElapsedMs(Math.max(0, end - start))}</span>
   );
-}
-
-function formatElapsed(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h ${m % 60}m`;
 }

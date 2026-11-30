@@ -10,14 +10,7 @@
 //! boot.
 
 use anyhow::Result;
-use std::fs;
 use std::path::Path;
-use tracing::{debug, info, warn};
-
-use crate::hooks::{
-    has_aoe_marker, install_codex_hooks_with_preserved_state, install_hooks, iter_hook_targets_in,
-    snapshot_codex_hooks_state, HookInstallTarget, HookTarget, HookTargetKind,
-};
 
 pub fn run() -> Result<()> {
     let home =
@@ -27,100 +20,21 @@ pub fn run() -> Result<()> {
 }
 
 pub(crate) fn run_in(home: &Path, app_dir: &Path) -> Result<()> {
-    let env_lists = collect_env_lists(app_dir);
-    debug!(
-        target: "migrations.v027",
-        home = %home.display(),
-        app_dir = %app_dir.display(),
-        env_lists = env_lists.len(),
-        "v027: scanning hook targets"
+    super::helpers::rewrite_all_hooks_in(
+        home,
+        app_dir,
+        "v027",
+        "v027: rewrote AoE hook entries for atomic status writes and subagent guard",
+        super::helpers::rewrite_hook_target,
     );
-
-    let mut rewritten = 0usize;
-    for target in iter_hook_targets_in(home, &env_lists) {
-        if !has_aoe_marker(&target) {
-            continue;
-        }
-        match rewrite_one(&target) {
-            Ok(()) => {
-                rewritten += 1;
-                info!(
-                    target: "migrations.v027",
-                    agent = target.agent_name,
-                    path = %target.path.display(),
-                    "v027: rewrote AoE hook entries for atomic status writes and subagent guard"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    target: "migrations.v027",
-                    agent = target.agent_name,
-                    path = %target.path.display(),
-                    error = %e,
-                    "v027: skipped (rewrite failed)"
-                );
-            }
-        }
-    }
-
-    info!(target: "migrations.v027", count = rewritten, "v027: done");
     Ok(())
-}
-
-fn rewrite_one(target: &HookTarget) -> Result<()> {
-    match target.kind {
-        HookTargetKind::JsonSettings | HookTargetKind::CodexJson => {
-            install_hooks(&target.path, &target.events, HookInstallTarget::Host)
-        }
-        HookTargetKind::CodexToml => {
-            let preserved = snapshot_codex_hooks_state(&target.path)?;
-            install_codex_hooks_with_preserved_state(
-                &target.path,
-                &target.events,
-                preserved,
-                HookInstallTarget::Host,
-            )
-        }
-        HookTargetKind::Sidecar(sidecar) => {
-            (sidecar.install)(&target.path, HookInstallTarget::Host, &target.events)
-        }
-    }
-}
-
-fn collect_env_lists(app_dir: &Path) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    if let Some(env) = read_environment_from_toml(&app_dir.join("config.toml")) {
-        out.push(env);
-    }
-    let profiles_dir = app_dir.join("profiles");
-    let Ok(entries) = fs::read_dir(&profiles_dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if let Some(env) = read_environment_from_toml(&entry.path().join("config.toml")) {
-                out.push(env);
-            }
-        }
-    }
-    out
-}
-
-fn read_environment_from_toml(path: &Path) -> Option<Vec<String>> {
-    let content = fs::read_to_string(path).ok()?;
-    let table: toml::Value = toml::from_str(&content).ok()?;
-    let env = table.get("environment")?.as_array()?;
-    Some(
-        env.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+    use std::fs;
     use tempfile::TempDir;
 
     const NON_ATOMIC_CLAUDE_STOP_CMD: &str = "sh -c 'unset IFS; set -f; umask 077; \

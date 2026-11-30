@@ -23,7 +23,7 @@ import { SessionStep } from "./steps/SessionStep";
 import { AgentPickerEssentials } from "./steps/AgentPickerEssentials";
 import { AgentOptions } from "./steps/AgentOptions";
 import { LaunchFooter } from "./LaunchFooter";
-import { initialData, reducer, type WizardData } from "./wizardReducer";
+import { initialData, reducer, type WizardData, type WizardState } from "./wizardReducer";
 import { commandMapsFromSettings, EMPTY_COMMAND_MAPS, type CommandMaps } from "./commandMaps";
 
 /** localStorage key persisting the last tool the user picked in the
@@ -118,9 +118,9 @@ interface Props {
   nameOnly?: boolean;
 }
 
-export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }: Props) {
+function buildInitialState(prefill: WizardPrefill | undefined): WizardState {
   const baseInitial = buildInitialData();
-  const prefillData: WizardData = prefill
+  const data: WizardData = prefill
     ? {
         ...baseInitial,
         path: prefill.scratch ? "" : prefill.path || "",
@@ -137,16 +137,19 @@ export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }:
         extraRepoPaths: prefill.scratch ? [] : baseInitial.extraRepoPaths,
       }
     : baseInitial;
-
-  const [state, dispatch] = useReducer(reducer, {
-    data: prefillData,
+  return {
+    data,
     isSubmitting: false,
     error: null,
     agents: [],
     groups: [],
     profiles: [],
     dockerAvailable: false,
-  });
+  };
+}
+
+export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }: Props) {
+  const [state, dispatch] = useReducer(reducer, prefill, buildInitialState);
 
   // "More options" fold. Local UI state (not reducer/domain data),
   // persisted per browser so it stays open for users who expanded it.
@@ -180,9 +183,23 @@ export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }:
   } | null>(null);
 
   useEffect(() => {
-    fetchAgents().then((a) => dispatch({ type: "SET_AGENTS", agents: a }));
-    fetchGroups().then((g) => dispatch({ type: "SET_GROUPS", groups: g }));
-    fetchDockerStatus().then((d) => dispatch({ type: "SET_DOCKER", available: d.available }));
+    let cancelled = false;
+    fetchAgents().then((a) => {
+      if (!cancelled) dispatch({ type: "SET_AGENTS", agents: a });
+    });
+    // Name-only mode (CityHall) hides project/agent/profile/sandbox controls;
+    // skip the unused groups/docker/profiles/settings fetches on mount.
+    if (nameOnly) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    fetchGroups().then((g) => {
+      if (!cancelled) dispatch({ type: "SET_GROUPS", groups: g });
+    });
+    fetchDockerStatus().then((d) => {
+      if (!cancelled) dispatch({ type: "SET_DOCKER", available: d.available });
+    });
 
     // Seed the wizard with the resolved (global + active profile) defaults so
     // single-profile users get yolo_mode_default and friends without ever
@@ -192,13 +209,14 @@ export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }:
     // otherwise fall back to default permissions, ignoring the profile.
     // See #1142.
     fetchProfiles().then((p) => {
+      if (cancelled) return;
       dispatch({ type: "SET_PROFILES", profiles: p });
       // Prefer an explicit prefill profile; otherwise use the server's active
       // profile (`is_default: true`). If neither resolves, pass undefined so
       // `fetchSettings` loads the unresolved global config.
       const effectiveProfile = prefill?.profile || p.find((x) => x.is_default)?.name || "";
       fetchSettings(effectiveProfile || undefined).then((s) => {
-        if (!s) return;
+        if (cancelled || !s) return;
         setCommandMaps(commandMapsFromSettings(s));
         const sandbox = s.sandbox as Record<string, unknown> | undefined;
         const session = s.session as Record<string, unknown> | undefined;
@@ -227,6 +245,9 @@ export function SessionWizard({ onClose, onCreated, prefill, nameOnly = false }:
         });
       });
     });
+    return () => {
+      cancelled = true;
+    };
     // prefill is captured at first render; we don't want to re-seed defaults
     // (and stomp on user edits) if the parent re-renders with a new object
     // identity.

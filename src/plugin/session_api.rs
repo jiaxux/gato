@@ -252,29 +252,32 @@ async fn sessions_create(
     let plugin_id = ctx.plugin_id.clone();
 
     let outcome = admit_and_create(deps, ctx, &plugin_id, req).await;
-    match &outcome {
-        Ok(resp) => deps.policy.audit(
-            &plugin_id,
-            serde_json::json!({
-                "op": "sessions.create",
-                "decision": "ok",
-                "session": resp.session_id,
-                "created": resp.created,
-            }),
-        ),
-        Err(e) => deps.policy.audit(
-            &plugin_id,
-            serde_json::json!({
-                "op": "sessions.create",
-                "decision": "denied",
-                "code": e.code,
-                "kind": e.data.as_ref().and_then(|d| d.get("kind")).cloned(),
-            }),
-        ),
-    }
+    let record = match &outcome {
+        Ok(resp) => serde_json::json!({
+            "op": "sessions.create",
+            "decision": "ok",
+            "session": resp.session_id,
+            "created": resp.created,
+        }),
+        Err(e) => serde_json::json!({
+            "op": "sessions.create",
+            "decision": "denied",
+            "code": e.code,
+            "kind": e.data.as_ref().and_then(|d| d.get("kind")).cloned(),
+        }),
+    };
+    audit_off_thread(&deps.policy, &plugin_id, record).await;
     let resp = outcome?;
     serde_json::to_value(resp)
         .map_err(|e| DispatchError::internal(format!("serialize create response: {e}")))
+}
+
+/// Record an audit entry without blocking a runtime worker on the ledger's
+/// SQLite write (which can wait up to the connection's busy timeout).
+async fn audit_off_thread(policy: &Arc<AutomationPolicy>, plugin_id: &str, record: Value) {
+    let policy = Arc::clone(policy);
+    let plugin_id = plugin_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || policy.audit(&plugin_id, record)).await;
 }
 
 async fn admit_and_create(
@@ -346,12 +349,13 @@ async fn admit_and_create(
     // spawn. The pin is keyed by the agent the session spawns as, see
     // `pinned_model_for_tool`. Config resolution reads files; keep it off the
     // runtime thread like the canonicalization below.
-    let requested_model = req
+    let requested_model: Option<String> = req
         .model_id
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty());
-    if let Some(model) = requested_model {
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(model) = requested_model.clone() {
         let profile = deps.profile.clone();
         let agent_id = req.agent_id.clone();
         let pinned = tokio::task::spawn_blocking(move || {
@@ -363,7 +367,7 @@ async fn admit_and_create(
         })
         .await
         .map_err(|e| DispatchError::internal(format!("resolve profile config: {e}")))?;
-        if let Some(pinned) = pinned.filter(|pinned| pinned != model) {
+        if let Some(pinned) = pinned.filter(|pinned| *pinned != model) {
             return Err(DispatchError {
                 code: codes::INVALID_PARAMS,
                 message: format!(
@@ -381,8 +385,10 @@ async fn admit_and_create(
     }
 
     // Model must be advertised when the catalog is discovered; with an
-    // undiscovered catalog it passes through and the adapter arbitrates.
-    if let (Some(model), Some(entry)) = (req.model_id.as_deref(), entry) {
+    // undiscovered catalog it passes through and the adapter arbitrates. The
+    // trimmed id is checked (and later stored) so surrounding whitespace never
+    // turns a valid model into `unknown_model`.
+    if let (Some(model), Some(entry)) = (requested_model.as_deref(), entry) {
         let advertised = entry.options.iter().any(|opt| {
             opt.category == ConfigOptionCategory::Model
                 && opt.options.iter().any(|c| c.value == model)
@@ -505,7 +511,7 @@ async fn admit_and_create(
         acp_mode_id: req.mode_id.clone(),
         view: crate::session::View::Structured,
         agent_name: None,
-        agent_model: req.model_id.clone(),
+        agent_model: requested_model.clone(),
         agent_effort: None,
         import_acp_session_id: None,
         fork_seed: None,
@@ -532,9 +538,15 @@ async fn admit_and_create(
         }
     }
 
-    let active_sessions = {
+    // Count live sessions and claim a reservation while still holding the
+    // instances read lock: a concurrent create cannot insert its instance (it
+    // needs the write lock) and then drop its reservation inside our
+    // count-then-admit window, which would let us under-count and overshoot
+    // the cap. The admission touches the SQLite ledger, so it runs on the
+    // blocking pool; the reservation is held until the create resolves.
+    let _reservation = {
         let instances = deps.session_service.instances.read().await;
-        instances
+        let active_sessions = instances
             .iter()
             .filter(|i| {
                 i.created_by_plugin.as_deref() == Some(plugin_id)
@@ -542,11 +554,16 @@ async fn admit_and_create(
                     && !i.is_snoozed()
                     && !i.is_trashed()
             })
-            .count()
+            .count();
+        let policy = Arc::clone(&deps.policy);
+        let owner = plugin_id.to_string();
+        let admitted =
+            tokio::task::spawn_blocking(move || policy.admit_create(&owner, active_sessions))
+                .await
+                .map_err(|e| DispatchError::internal(format!("admission task failed: {e}")))?;
+        drop(instances);
+        admitted?
     };
-    // Held until the create resolves so concurrent different-key creates
-    // cannot overshoot the cap.
-    let _reservation = deps.policy.admit_create(plugin_id, active_sessions)?;
 
     let initial_turn_text = req.initial_turn.as_ref().map(|t| t.text.as_str());
     let (outcome, created) = deps
@@ -596,7 +613,11 @@ async fn sessions_turn_send(
     let plugin_id = ctx.plugin_id.clone();
 
     let result = async {
-        deps.policy.admit_turn(&plugin_id)?;
+        let policy = Arc::clone(&deps.policy);
+        let owner = plugin_id.clone();
+        tokio::task::spawn_blocking(move || policy.admit_turn(&owner))
+            .await
+            .map_err(|e| DispatchError::internal(format!("admission task failed: {e}")))??;
         deps.session_service
             .send_turn(
                 &SessionCaller::Plugin {
@@ -613,7 +634,8 @@ async fn sessions_turn_send(
     }
     .await;
 
-    deps.policy.audit(
+    audit_off_thread(
+        &deps.policy,
         &plugin_id,
         serde_json::json!({
             "op": "sessions.turn.send",
@@ -623,7 +645,8 @@ async fn sessions_turn_send(
                 e.data.as_ref().and_then(|d| d.get("kind")).cloned()
             }),
         }),
-    );
+    )
+    .await;
     result?;
     Ok(serde_json::json!({}))
 }

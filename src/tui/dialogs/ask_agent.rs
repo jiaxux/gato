@@ -12,9 +12,9 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::{Input, InputRequest};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
-use crate::tui::components::render_text_field_with_ghost;
+use crate::tui::components::{render_text_field_with_ghost, truncate_to_width};
 use crate::tui::styles::Theme;
 
 /// Compact session descriptor displayed in [`AskAgentDialog`].
@@ -591,8 +591,8 @@ impl AskAgentDialog {
             let title_budget = content_budget.saturating_sub(used_tools).max(4);
             let (src_budget, dst_budget) =
                 split_pair_budget(source.title.width(), target.title.width(), title_budget);
-            let src_title = truncate_cols(&source.title, src_budget.max(2));
-            let dst_title = truncate_cols(&target.title, dst_budget.max(2));
+            let src_title = truncate_to_width(&source.title, src_budget.max(2));
+            let dst_title = truncate_to_width(&target.title, dst_budget.max(2));
 
             let src_bg = theme.pill_bg();
             let dst_bg = theme.session_selection;
@@ -815,7 +815,7 @@ impl AskAgentDialog {
                             prefix.width() + idx_marker.width() + dot.width() + meta.width() + 1,
                         )
                         .max(6);
-                    let title_text = truncate_cols(&peer.title, title_budget);
+                    let title_text = truncate_to_width(&peer.title, title_budget);
                     let dot_color = status_color(&peer.status, &peer.state, theme);
 
                     let (rail_style, idx_style, title_style, meta_style) = if is_selected {
@@ -1267,31 +1267,6 @@ fn status_color(status: &str, state: &str, theme: &Theme) -> Color {
         "error" => theme.error,
         _ => theme.dimmed,
     }
-}
-
-fn truncate_cols(text: &str, max_cols: usize) -> String {
-    if max_cols == 0 {
-        return String::new();
-    }
-    if text.width() <= max_cols {
-        return text.to_string();
-    }
-    if max_cols == 1 {
-        return "…".to_string();
-    }
-    let budget = max_cols - 1;
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
 }
 
 #[cfg(test)]
@@ -1866,5 +1841,17 @@ mod tests {
             .expect("missing # cell");
         assert_eq!(buf[(hash_x, prompt_y)].fg, theme.waiting);
         assert!(buf[(hash_x, prompt_y)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn render_tiny_viewports_do_not_panic() {
+        let mut dialog = AskAgentDialog::new(
+            "default".to_string(),
+            peer("a", "backend", "claude", "running", "active"),
+            vec![peer("b", "frontend", "codex", "idle", "ready")],
+        );
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let _ = render_dialog_buffer(&mut dialog, w, h);
+        }
     }
 }

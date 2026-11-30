@@ -22,7 +22,8 @@
 
 use serde_json::Value;
 
-use super::{schema, validate_value, FieldDescriptor, WebWritePolicy};
+use super::registry::schema_ref;
+use super::{validate_value, FieldDescriptor, WebWritePolicy, WidgetKind};
 
 /// Which endpoint a patch arrived on. The per-profile endpoint additionally
 /// accepts the top-level `description` string (a profile-only field that has
@@ -91,9 +92,9 @@ impl PatchRejection {
 }
 
 /// Look up `section.field`, or `None` if the section/field pair is unknown.
-fn lookup(section: &str, field: &str) -> Option<FieldDescriptor> {
-    schema()
-        .into_iter()
+fn lookup(section: &str, field: &str) -> Option<&'static FieldDescriptor> {
+    schema_ref()
+        .iter()
         .find(|d| d.section == section && d.field == field)
 }
 
@@ -124,7 +125,7 @@ pub fn strip_local_only(patch: &mut Value) {
         };
         fields.retain(|field, _| {
             !matches!(
-                lookup(section, field).map(|d| d.web_write),
+                lookup(section, field).map(|d| &d.web_write),
                 Some(WebWritePolicy::LocalOnly { .. })
             )
         });
@@ -133,14 +134,16 @@ pub fn strip_local_only(patch: &mut Value) {
 
 /// Validate every leaf of a settings PATCH body against the schema. Returns the
 /// first rejection encountered, or `Ok(())` if every leaf is a known field the
-/// web may write (given `elevated`) carrying a well-formed value. A `null` leaf
-/// is an override-clear request and skips value validation.
+/// web may write (given `elevated`) carrying a well-formed value. On
+/// `Scope::Profile`, a `null` leaf clears an override and skips value
+/// validation; on `Scope::Global`, `null` is only accepted for genuinely
+/// nullable fields (`OptionalText` and `custom:default-tool`).
 ///
 /// Call [`strip_local_only`] first: this function does not special-case the
 /// `local_only` policy (host-execution surfaces are removed before they get
 /// here), it only gates unknown fields, elevation, and value validity.
 pub fn validate_patch(patch: &Value, scope: Scope, elevated: bool) -> Result<(), PatchRejection> {
-    validate_patch_with(&schema(), patch, scope, elevated)
+    validate_patch_with(schema_ref(), patch, scope, elevated)
 }
 
 /// [`validate_patch`] against an explicit descriptor list. The server passes
@@ -156,12 +159,16 @@ pub fn validate_patch_with(
         return Err(PatchRejection::Malformed("<root>".into()));
     };
     for (section, value) in obj {
-        // `description` is a profile-only top-level string with no descriptor.
+        // `description` is a profile-only top-level string (or null to clear)
+        // with no schema descriptor.
         if section == "description" {
-            if scope == Scope::Profile && value.is_string() {
+            if scope != Scope::Profile {
+                return Err(PatchRejection::UnknownSection(section.clone()));
+            }
+            if value.is_string() || value.is_null() {
                 continue;
             }
-            return Err(PatchRejection::UnknownSection(section.clone()));
+            return Err(PatchRejection::Malformed(section.clone()));
         }
         if !descriptors.iter().any(|d| d.section == *section) {
             return Err(PatchRejection::UnknownSection(section.clone()));
@@ -182,9 +189,19 @@ pub fn validate_patch_with(
                     });
                 }
             }
-            // A null leaf clears a profile override; nothing to validate.
             if val.is_null() {
-                continue;
+                let allows_global_null = matches!(&d.widget, WidgetKind::OptionalText { .. })
+                    || matches!(
+                        &d.widget,
+                        WidgetKind::Custom { id } if id == "default-tool"
+                    );
+                if scope == Scope::Profile || allows_global_null {
+                    continue;
+                }
+                return Err(PatchRejection::Invalid {
+                    path,
+                    reason: "cannot be null".into(),
+                });
             }
             if let Err(e) = validate_value(&d.validation, val) {
                 return Err(PatchRejection::Invalid {
@@ -306,8 +323,8 @@ mod tests {
         assert!(matches!(err, PatchRejection::NeedsElevation { .. }));
         assert!(validate_patch(&body, Scope::Global, true).is_ok());
 
-        let descriptor = schema()
-            .into_iter()
+        let descriptor = schema_ref()
+            .iter()
             .find(|field| field.section == "session" && field.field == "approval_autopilot")
             .expect("approval_autopilot descriptor");
         assert!(!descriptor.profile_overridable);
@@ -382,5 +399,55 @@ mod tests {
         let err =
             validate_patch(&json!({"theme": "not-an-object"}), Scope::Global, true).unwrap_err();
         assert!(matches!(err, PatchRejection::Malformed(_)));
+    }
+
+    #[test]
+    fn global_null_rejected_on_non_optional_fields_and_allowed_on_optional() {
+        // Non-optional core fields (both validated and ValidationKind::None toggles)
+        // must reject null on Scope::Global rather than crashing serde deserialization.
+        let err = validate_patch(
+            &json!({"acp": {"max_concurrent_workers": null}}),
+            Scope::Global,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PatchRejection::Invalid { ref path, .. } if path == "acp.max_concurrent_workers")
+        );
+
+        let err = validate_patch(
+            &json!({"web": {"notify_on_idle": null}}),
+            Scope::Global,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PatchRejection::Invalid { ref path, .. } if path == "web.notify_on_idle")
+        );
+
+        // OptionalText and nullable custom:default-tool still accept null globally.
+        assert!(validate_patch(
+            &json!({"diff": {"default_branch": null}}),
+            Scope::Global,
+            true
+        )
+        .is_ok());
+        assert!(validate_patch(
+            &json!({"session": {"default_tool": null}}),
+            Scope::Global,
+            true
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn profile_description_accepts_null_and_rejects_non_string_as_malformed() {
+        assert!(validate_patch(&json!({"description": null}), Scope::Profile, true).is_ok());
+        let err = validate_patch(&json!({"description": 123}), Scope::Profile, true).unwrap_err();
+        assert!(matches!(err, PatchRejection::Malformed(ref s) if s == "description"));
+
+        // Still rejected as UnknownSection on Scope::Global even when null.
+        let err = validate_patch(&json!({"description": null}), Scope::Global, true).unwrap_err();
+        assert!(matches!(err, PatchRejection::UnknownSection(ref s) if s == "description"));
     }
 }

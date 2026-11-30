@@ -34,7 +34,17 @@ fn current_status() -> TelemetryStatus {
 }
 
 pub async fn get_telemetry_status() -> impl IntoResponse {
-    (StatusCode::OK, Json(current_status())).into_response()
+    match tokio::task::spawn_blocking(current_status).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(e) => {
+            tracing::error!(target: "http.api.telemetry", "telemetry status task failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "internal", "message": "Failed to read telemetry status"})),
+            )
+                .into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -47,43 +57,47 @@ pub async fn set_telemetry_consent(
     body: Result<Json<ConsentRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(req) = match body {
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
 
-    if let Err(e) = crate::session::update_config(|config| {
-        config.telemetry.enabled = req.enabled;
-    }) {
-        tracing::error!(target: "http.api.telemetry", "failed to save telemetry consent: {e}");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "save_failed", "message": "Failed to save telemetry setting"})),
-        )
-            .into_response();
+    let enabled = req.enabled;
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<TelemetryStatus> {
+        crate::session::update_config(|config| {
+            config.telemetry.enabled = enabled;
+        })?;
+        crate::session::update_app_state(|state| {
+            state.has_responded_to_telemetry = true;
+        })?;
+        // Reconcile the install id (no-op under DO_NOT_TRACK). The daemon, not
+        // the browser, owns the id.
+        crate::telemetry::apply_opt_in_change(enabled);
+        Ok(current_status())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(status)) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(target: "http.api.telemetry", "failed to save telemetry consent: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "save_failed", "message": "Failed to save telemetry setting"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.telemetry", "telemetry consent task failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "save_failed", "message": "Failed to save telemetry setting"})),
+            )
+                .into_response()
+        }
     }
-    if let Err(e) = crate::session::update_app_state(|state| {
-        state.has_responded_to_telemetry = true;
-    }) {
-        tracing::error!(target: "http.api.telemetry", "failed to save telemetry consent: {e}");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "save_failed", "message": "Failed to save telemetry setting"})),
-        )
-            .into_response();
-    }
-    // Reconcile the install id (no-op under DO_NOT_TRACK). The daemon, not the
-    // browser, owns the id.
-    crate::telemetry::apply_opt_in_change(req.enabled);
-    (StatusCode::OK, Json(current_status())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -106,13 +120,7 @@ pub async fn post_telemetry_seen(
     body: Result<Json<SeenRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(req) = match body {
         Ok(b) => b,
@@ -177,13 +185,7 @@ pub async fn post_telemetry_structured_interaction(
     body: Result<Json<StructuredInteractionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(req) = match body {
         Ok(b) => b,

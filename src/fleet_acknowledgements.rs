@@ -6,12 +6,13 @@
 //! one-shot projection off the interactive path.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+
+use crate::util::{exclusive_lock, now_ms};
 
 pub const ATTENTION_ACK_SCHEMA_VERSION: u32 = 1;
 
@@ -79,16 +80,16 @@ impl AttentionAcknowledgementStore {
         }
         manifest.acknowledgements.push(Acknowledgement {
             item_id: item_id.to_string(),
-            acknowledged_at_ms: crate::trials::now_ms(),
+            acknowledged_at_ms: now_ms(),
         });
-        manifest
-            .acknowledgements
-            .sort_by_key(|acknowledgement| acknowledgement.acknowledged_at_ms);
-        let excess = manifest
-            .acknowledgements
-            .len()
-            .saturating_sub(MAX_ACKNOWLEDGEMENTS);
-        if excess > 0 {
+        if manifest.acknowledgements.len() > MAX_ACKNOWLEDGEMENTS {
+            manifest
+                .acknowledgements
+                .sort_by_key(|acknowledgement| acknowledgement.acknowledged_at_ms);
+            let excess = manifest
+                .acknowledgements
+                .len()
+                .saturating_sub(MAX_ACKNOWLEDGEMENTS);
             manifest.acknowledgements.drain(..excess);
         }
         crate::session::atomic_write(&self.path(), &serde_json::to_vec_pretty(&manifest)?)
@@ -117,14 +118,7 @@ impl AttentionAcknowledgementStore {
     }
 
     fn exclusive_lock(&self) -> Result<fs::File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.root.join(LOCK_FILE))?;
-        file.lock_exclusive()?;
-        Ok(file)
+        exclusive_lock(&self.root.join(LOCK_FILE))
     }
 }
 

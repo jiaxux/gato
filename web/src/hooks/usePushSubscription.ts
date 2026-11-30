@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isIOS, isStandalone } from "../lib/platform";
 
 // Minimal end-to-end push hook. Returns the current state and primitives
@@ -54,36 +54,51 @@ function base64UrlToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
 
 export function usePushSubscription() {
   const [state, setState] = useState<PushState>({ kind: "loading" });
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const safeSetState = useCallback((next: PushState) => {
+    if (mountedRef.current) setState(next);
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!isSecureOrigin()) {
-      setState({ kind: "unsupported", reason: "insecure-origin" });
+      safeSetState({ kind: "unsupported", reason: "insecure-origin" });
       return;
     }
     if (!supportsPush()) {
       if (isIOS() && !isStandalone()) {
-        setState({ kind: "unsupported", reason: "ios-not-standalone" });
+        safeSetState({ kind: "unsupported", reason: "ios-not-standalone" });
       } else {
-        setState({ kind: "unsupported", reason: "no-api" });
+        safeSetState({ kind: "unsupported", reason: "no-api" });
       }
       return;
     }
     try {
       const resp = await fetch("/api/push/status");
+      if (!mountedRef.current) return;
       if (resp.ok) {
         const data = (await resp.json()) as { enabled: boolean };
+        if (!mountedRef.current) return;
         if (!data.enabled) {
-          setState({ kind: "disabled-by-server" });
+          safeSetState({ kind: "disabled-by-server" });
           return;
         }
       }
       const perm = Notification.permission;
       if (perm === "denied") {
-        setState({ kind: "denied" });
+        safeSetState({ kind: "denied" });
         return;
       }
       const reg = await navigator.serviceWorker.ready;
       const sub = await reg.pushManager.getSubscription();
+      if (!mountedRef.current) return;
       if (perm === "granted" && sub) {
         // Auto-heal: re-register the existing browser subscription on every
         // open. The server upserts by endpoint, so this re-binds the sub's
@@ -98,17 +113,17 @@ export function usePushSubscription() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys }),
         }).catch(() => {});
-        setState({ kind: "enabled" });
+        safeSetState({ kind: "enabled" });
       } else {
-        setState({ kind: "off" });
+        safeSetState({ kind: "off" });
       }
     } catch (e) {
-      setState({
+      safeSetState({
         kind: "error",
         message: e instanceof Error ? e.message : String(e),
       });
     }
-  }, []);
+  }, [safeSetState]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -119,32 +134,34 @@ export function usePushSubscription() {
 
   const enable = useCallback(async () => {
     if (!isSecureOrigin()) {
-      setState({ kind: "unsupported", reason: "insecure-origin" });
+      safeSetState({ kind: "unsupported", reason: "insecure-origin" });
       return;
     }
     if (!supportsPush()) {
       if (isIOS() && !isStandalone()) {
-        setState({ kind: "unsupported", reason: "ios-not-standalone" });
+        safeSetState({ kind: "unsupported", reason: "ios-not-standalone" });
       } else {
-        setState({ kind: "unsupported", reason: "no-api" });
+        safeSetState({ kind: "unsupported", reason: "no-api" });
       }
       return;
     }
-    setState({ kind: "asking" });
+    safeSetState({ kind: "asking" });
     try {
       const perm = await Notification.requestPermission();
+      if (!mountedRef.current) return;
       if (perm !== "granted") {
         if (isIOS() && !isStandalone()) {
-          setState({ kind: "unsupported", reason: "ios-not-standalone" });
+          safeSetState({ kind: "unsupported", reason: "ios-not-standalone" });
         } else {
-          setState({ kind: "denied" });
+          safeSetState({ kind: "denied" });
         }
         return;
       }
-      setState({ kind: "subscribing" });
+      safeSetState({ kind: "subscribing" });
       const vapidResp = await fetch("/api/push/vapid-public-key");
+      if (!mountedRef.current) return;
       if (!vapidResp.ok) {
-        setState({
+        safeSetState({
           kind: "error",
           message: `Server returned ${vapidResp.status} for VAPID key`,
         });
@@ -153,11 +170,13 @@ export function usePushSubscription() {
       const { public_key } = (await vapidResp.json()) as {
         public_key: string;
       };
+      if (!mountedRef.current) return;
       const reg = await navigator.serviceWorker.ready;
       const sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: base64UrlToUint8Array(public_key),
       });
+      if (!mountedRef.current) return;
       const json = sub.toJSON();
       const subscribeResp = await fetch("/api/push/subscribe", {
         method: "POST",
@@ -171,23 +190,23 @@ export function usePushSubscription() {
         // Roll back the browser-side subscription so we don't end up with
         // a subscription the server has no record of.
         await sub.unsubscribe().catch(() => {});
-        setState({
+        safeSetState({
           kind: "error",
           message: `Server returned ${subscribeResp.status} on subscribe`,
         });
         return;
       }
-      setState({ kind: "enabled" });
+      safeSetState({ kind: "enabled" });
     } catch (e) {
-      setState({
+      safeSetState({
         kind: "error",
         message: e instanceof Error ? e.message : String(e),
       });
     }
-  }, []);
+  }, [safeSetState]);
 
-  const disable = useCallback(async () => {
-    setState({ kind: "disabling" });
+  const disable = useCallback(async (): Promise<boolean> => {
+    safeSetState({ kind: "disabling" });
     try {
       const reg = await navigator.serviceWorker.ready;
       const sub = await reg.pushManager.getSubscription();
@@ -200,22 +219,25 @@ export function usePushSubscription() {
           body: JSON.stringify({ endpoint }),
         }).catch(() => {});
       }
-      setState({ kind: "off" });
+      safeSetState({ kind: "off" });
+      return true;
     } catch (e) {
-      setState({
+      safeSetState({
         kind: "error",
         message: e instanceof Error ? e.message : String(e),
       });
+      return false;
     }
-  }, []);
+  }, [safeSetState]);
 
   const sendTest = useCallback(async () => {
-    setState({ kind: "sending-test" });
+    safeSetState({ kind: "sending-test" });
     try {
       const reg = await navigator.serviceWorker.ready;
       const sub = await reg.pushManager.getSubscription();
+      if (!mountedRef.current) return;
       if (!sub) {
-        setState({ kind: "error", message: "No active subscription" });
+        safeSetState({ kind: "error", message: "No active subscription" });
         return;
       }
       const resp = await fetch("/api/push/test", {
@@ -224,20 +246,20 @@ export function usePushSubscription() {
         body: JSON.stringify({ endpoint: sub.endpoint }),
       });
       if (!resp.ok) {
-        setState({
+        safeSetState({
           kind: "error",
           message: `Test failed: server returned ${resp.status}`,
         });
         return;
       }
-      setState({ kind: "enabled" });
+      safeSetState({ kind: "enabled" });
     } catch (e) {
-      setState({
+      safeSetState({
         kind: "error",
         message: e instanceof Error ? e.message : String(e),
       });
     }
-  }, []);
+  }, [safeSetState]);
 
   // Re-subscribe: unsubscribe then re-subscribe in a single click. Used
   // by the "Re-subscribe" affordance in NotificationSettings to refresh
@@ -246,7 +268,8 @@ export function usePushSubscription() {
   // before the origin-tracking landed have no recorded origin and get
   // skipped on send (#1188); re-subscribing refreshes the entry.
   const resubscribe = useCallback(async () => {
-    await disable();
+    const disabled = await disable();
+    if (!disabled || !mountedRef.current) return;
     await enable();
   }, [disable, enable]);
 

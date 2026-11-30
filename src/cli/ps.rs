@@ -625,18 +625,21 @@ fn collect_tmux_states(instances: &mut [Instance]) -> Vec<TmuxState> {
             &inst.id,
             &crate::tmux::Session::generate_name(&inst.id, &inst.title),
         );
-        inst.update_status_with_metadata(meta.get(&name), Some(&name));
+        let pane_meta = meta.get(&name);
+        inst.update_status_with_metadata(pane_meta, Some(&name));
         let agent = if inst.tool.is_empty() {
-            meta.get(&name)
+            pane_meta
                 .and_then(|m| m.pane_current_command.clone())
                 .unwrap_or_default()
         } else {
             inst.tool.clone()
         };
+        let pid =
+            pane_meta.and_then(|m| m.pane_pid.or_else(|| crate::process::get_pane_pid(&name)));
         states.push(TmuxState {
             session_name: name.clone(),
             status: inst.status,
-            pid: crate::process::get_pane_pid(&name),
+            pid,
             activity_epoch: crate::tmux::session_activity(&name),
             agent,
         });
@@ -654,7 +657,7 @@ fn collect_tmux_states(instances: &mut [Instance]) -> Vec<TmuxState> {
             } else {
                 Status::Idle
             },
-            pid: crate::process::get_pane_pid(name),
+            pid: m.pane_pid.or_else(|| crate::process::get_pane_pid(name)),
             activity_epoch: crate::tmux::session_activity(name),
             agent: m.pane_current_command.clone().unwrap_or_default(),
         });
@@ -703,7 +706,7 @@ fn collect_acp_states() -> Vec<AcpState> {
 }
 
 #[tracing::instrument(target = "cli.ps", skip_all, fields(profile = %profile))]
-pub async fn run(profile: &str, profile_explicit: bool, args: PsArgs) -> Result<()> {
+pub fn run(profile: &str, profile_explicit: bool, args: PsArgs) -> Result<()> {
     #[cfg(not(feature = "serve"))]
     if args.acp {
         anyhow::bail!("--acp requires a build with the serve feature");

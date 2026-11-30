@@ -31,7 +31,7 @@ pub struct McpListArgs {
     pub json: bool,
 }
 
-pub async fn run(profile: &str, command: McpCommands) -> Result<()> {
+pub fn run(profile: &str, command: McpCommands) -> Result<()> {
     match command {
         McpCommands::List(args) => list(profile, args),
     }
@@ -50,14 +50,14 @@ fn list(profile: &str, args: McpListArgs) -> Result<()> {
     let view = resolve_surface(&agent, profile_opt, &cwd);
 
     if args.json {
-        print_json(&agent, &view);
+        print_json(&agent, &view)?;
     } else {
         print_table(&agent, &view);
     }
     Ok(())
 }
 
-fn print_json(agent: &str, view: &McpSurfaceView) {
+fn print_json(agent: &str, view: &McpSurfaceView) -> Result<()> {
     let conflicts: Vec<_> = view
         .conflicts
         .iter()
@@ -78,7 +78,7 @@ fn print_json(agent: &str, view: &McpSurfaceView) {
         "conflicts": conflicts,
         "driftPaused": view.drift_paused,
     });
-    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    super::output::print_json(&out)
 }
 
 fn print_table(agent: &str, view: &McpSurfaceView) {

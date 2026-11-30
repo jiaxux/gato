@@ -193,6 +193,27 @@ fn marker_path(session_id: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{}.json", fingerprint(session_id))))
 }
 
+/// Best-effort cleanup of `<app_dir>/approval-autopilot/<sha256(id)>.json` on session purge.
+pub(crate) fn delete_marker_for_session(session_id: &str) {
+    let Ok(app_dir) = crate::session::get_app_dir() else {
+        return;
+    };
+    let path = app_dir
+        .join(STATE_DIR)
+        .join(format!("{}.json", fingerprint(session_id)));
+    if let Err(e) = fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::debug!(
+                target: "session.delete",
+                session_id = %session_id,
+                path = %path.display(),
+                error = %e,
+                "failed to remove approval-autopilot marker"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 fn create_private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -323,5 +344,28 @@ mod tests {
             approved_at_unix_ms: 20_000,
         };
         assert!(should_suppress(&marker, "new", 19_999));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn marker_write_read_and_delete_roundtrip() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let path = marker_path("sess-autopilot-test").unwrap();
+        let mut file = open_private_marker(&path).unwrap();
+        let marker = ApprovalMarker {
+            fingerprint: "fp-123".to_string(),
+            approved_at_unix_ms: 42_000,
+        };
+        write_marker(&mut file, &marker).unwrap();
+        let loaded = read_marker(&mut file).expect("marker must round-trip");
+        assert_eq!(loaded.fingerprint, marker.fingerprint);
+        assert_eq!(loaded.approved_at_unix_ms, marker.approved_at_unix_ms);
+        drop(file);
+
+        delete_marker_for_session("sess-autopilot-test");
+        assert!(
+            !path.exists(),
+            "delete_marker_for_session must remove marker file"
+        );
     }
 }

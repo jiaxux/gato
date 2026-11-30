@@ -544,6 +544,26 @@ struct Inner {
 
 /// The revision scope an entry belongs to: its session id, or `""` for a global
 /// (session-less) slot. Shared by writes and the snapshot so they key alike.
+/// Byte length of `value`'s compact JSON serialization, computed without
+/// materializing the string.
+fn serialized_len(value: &Value) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
 fn scope_of(session_id: Option<&str>) -> String {
     session_id.unwrap_or("").to_string()
 }
@@ -636,7 +656,7 @@ impl UiStore {
     ) -> Result<(), UiError> {
         check_scope(slot, session_id)?;
         let normalized = validate_payload(slot, payload).map_err(UiError::BadRequest)?;
-        if normalized.to_string().len() > max_payload_bytes(slot) {
+        if serialized_len(&normalized) > max_payload_bytes(slot) {
             return Err(UiError::BadRequest("payload too large".into()));
         }
         let key = EntryKey {
@@ -650,12 +670,14 @@ impl UiStore {
             return Err(UiError::StaleWorker);
         }
         if !inner.entries.contains_key(&key) {
-            let scope = scope_of(session_id);
+            let scope = session_id.unwrap_or("");
             let mut plugin_entries = 0usize;
             let mut scope_entries = 0usize;
             for existing in inner.entries.keys().filter(|k| k.plugin_id == plugin_id) {
                 plugin_entries += 1;
-                if scope_of(existing.session_id.as_deref()) == scope {
+                // Same scope semantics as `scope_of` (None == ""), without
+                // allocating a String per existing entry.
+                if existing.session_id.as_deref().unwrap_or("") == scope {
                     scope_entries += 1;
                 }
             }
@@ -880,7 +902,7 @@ fn check_block_depth(blocks: Option<&[Value]>) -> Result<(), String> {
 
 fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
     fn normalize<T: serde::de::DeserializeOwned + Serialize>(raw: &Value) -> Result<Value, String> {
-        let parsed: T = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+        let parsed: T = serde::Deserialize::deserialize(raw).map_err(|e| e.to_string())?;
         serde_json::to_value(parsed).map_err(|e| e.to_string())
     }
     match slot {
@@ -892,19 +914,19 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
         UiSlot::Card => normalize::<CardPayload>(raw),
         UiSlot::Pane | UiSlot::HomePane => {
             let parsed: PanePayload =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde::Deserialize::deserialize(raw).map_err(|e| e.to_string())?;
             check_block_depth(parsed.blocks.as_deref())?;
             serde_json::to_value(parsed).map_err(|e| e.to_string())
         }
         UiSlot::SettingsPage => {
             let parsed: SettingsPagePayload =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde::Deserialize::deserialize(raw).map_err(|e| e.to_string())?;
             check_block_depth(parsed.blocks.as_deref())?;
             serde_json::to_value(parsed).map_err(|e| e.to_string())
         }
         UiSlot::ComposerAction => {
             let parsed: ComposerActionPayload =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde::Deserialize::deserialize(raw).map_err(|e| e.to_string())?;
             if parsed.label.is_empty() {
                 return Err("composer action label is required".into());
             }
@@ -922,7 +944,7 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
         }
         UiSlot::ToolCardBadge => {
             let parsed: ToolCardBadgePayload =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde::Deserialize::deserialize(raw).map_err(|e| e.to_string())?;
             for badge in &parsed.items {
                 if badge.target.name().is_empty() {
                     return Err("tool-card badge target name is required".into());
@@ -1948,5 +1970,16 @@ mod tests {
         s.clear_plugin("acme.kit", g);
         assert_eq!(s.revision("acme.kit", Some("s1")), 2);
         assert_eq!(s.revision("acme.kit", Some("s2")), 2);
+    }
+
+    #[test]
+    fn serialized_len_matches_to_string_len() {
+        for v in [
+            json!(null),
+            json!({"text": "héllo \"quoted\"", "n": [1, 2.5, -3], "nested": {"a": true}}),
+            json!("plain"),
+        ] {
+            assert_eq!(serialized_len(&v), v.to_string().len());
+        }
     }
 }

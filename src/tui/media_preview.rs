@@ -63,7 +63,11 @@ const MAX_WALK_DEPTH: usize = 6;
 const MAX_MEDIA_FILES: usize = 500;
 const MAX_WALK_ENTRIES: usize = 10_000;
 const MAX_CACHE_ENTRIES: usize = 12;
+const MAX_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CAPTURE_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CAPTURE_STDERR_BYTES: usize = 64 * 1024;
 const DIRECT_PNG_MAX_BYTES: usize = 1_500_000;
+const MAX_FALLBACK_PNG_BYTES: u64 = 8 * 1024 * 1024;
 const DIRECT_PNG_MAX_WIDTH: u32 = 1600;
 const DIRECT_PNG_MAX_HEIGHT: u32 = 1200;
 
@@ -394,6 +398,7 @@ pub(crate) struct MediaPreviewView {
     /// Small FIFO/LRU cache of rendered PNG frames.
     cache: HashMap<RenderKey, RenderedFrame>,
     cache_order: VecDeque<RenderKey>,
+    cache_bytes: usize,
     /// Active key currently being rendered in the background (if any).
     loading_key: Option<RenderKey>,
     /// Last render error for the currently selected item.
@@ -405,6 +410,15 @@ pub(crate) struct MediaPreviewView {
     result_tx: mpsc::Sender<RenderResult>,
     result_rx: mpsc::Receiver<RenderResult>,
     worker: RenderWorker,
+    wake: Arc<Notify>,
+    /// Background directory discovery scan state so opening/refreshing the
+    /// previewer never blocks the UI thread on up to 10k `readdir`/`stat` calls.
+    scan_generation: u64,
+    scan_rx: Option<mpsc::Receiver<(u64, Vec<MediaEntry>)>>,
+    scan_preferred_path: Option<PathBuf>,
+    /// Cached `terminal_cell_pixel_aspect()` keyed by terminal `(cols, rows)`
+    /// so steady frames avoid per-frame `ioctl(TIOCGWINSZ)`.
+    cached_cell_aspect: Option<(u16, u16, f64, f64)>,
     /// Latest graphic placement computed during `render()` for `KittyIconRenderer`.
     current_graphic: Option<MediaGraphic>,
     /// Hit-test areas captured during `render()` for mouse interaction.
@@ -445,11 +459,13 @@ impl MediaPreviewView {
         kitty_enabled: bool,
         wake: Arc<Notify>,
     ) -> Self {
-        let entries = discover_media_files(&workspace_root, &chat_snapshot);
-        let filtered_indices: Vec<usize> = (0..entries.len()).collect();
         let (result_tx, result_rx) = mpsc::channel();
         let generation = Arc::new(AtomicU64::new(1));
-        let worker = RenderWorker::new(Arc::clone(&generation), result_tx.clone(), wake);
+        let worker = RenderWorker::new(
+            Arc::clone(&generation),
+            result_tx.clone(),
+            Arc::clone(&wake),
+        );
         let mut view = Self {
             session_id,
             workspace_root,
@@ -457,8 +473,8 @@ impl MediaPreviewView {
             chat_snapshot,
             layout,
             kitty_enabled,
-            entries,
-            filtered_indices,
+            entries: Vec::new(),
+            filtered_indices: Vec::new(),
             selected: 0,
             filter_active: false,
             filter_query: String::new(),
@@ -468,6 +484,7 @@ impl MediaPreviewView {
             meta_by_path: HashMap::new(),
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
+            cache_bytes: 0,
             loading_key: None,
             last_error: None,
             generation,
@@ -475,6 +492,11 @@ impl MediaPreviewView {
             result_tx,
             result_rx,
             worker,
+            wake,
+            scan_generation: 0,
+            scan_rx: None,
+            scan_preferred_path: None,
+            cached_cell_aspect: None,
             current_graphic: None,
             outer_area: Rect::default(),
             list_area: Rect::default(),
@@ -486,12 +508,51 @@ impl MediaPreviewView {
             slide_from: 0.0,
             slide_open_settled: layout != MediaPreviewLayout::Docked,
         };
-        if let Some(path) = initial_path {
-            view.focus_path(&path);
-        } else {
-            view.ensure_current_rendered();
+        if let Some(ref path) = initial_path {
+            view.focus_path(path);
         }
+        view.start_discovery_scan(initial_path);
         view
+    }
+
+    fn start_discovery_scan(&mut self, preferred_path: Option<PathBuf>) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let gen = self.scan_generation;
+        self.scan_preferred_path = preferred_path;
+        let root = self.workspace_root.clone();
+        let chat = self.chat_snapshot.clone();
+        let wake = Arc::clone(&self.wake);
+        let (tx, rx) = mpsc::channel();
+        self.scan_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("gato-media-scan".to_string())
+            .spawn(move || {
+                let entries = discover_media_files(&root, &chat);
+                let _ = tx.send((gen, entries));
+                wake.notify_one();
+            });
+    }
+
+    fn apply_discovered_entries(
+        &mut self,
+        mut discovered: Vec<MediaEntry>,
+        preferred_path: Option<PathBuf>,
+    ) {
+        // Preserve a pinned external entry (e.g. from `focus_path`) if it wasn't
+        // inside the workspace walk.
+        if let Some(ref pref) = preferred_path {
+            let already_present = discovered.iter().any(|e| e.path == *pref);
+            if !already_present {
+                if let Some(existing) = self.entries.iter().find(|e| e.path == *pref).cloned() {
+                    discovered.insert(0, existing);
+                }
+            }
+        }
+        self.entries = discovered;
+        // Clear stale indices before rebuilding so nothing ever indexes `entries`
+        // with pre-refresh indices.
+        self.filtered_indices.clear();
+        self.apply_filter_with_preferred(preferred_path.as_deref());
     }
 
     pub(crate) fn session_id(&self) -> &str {
@@ -674,10 +735,33 @@ impl MediaPreviewView {
         self.current_graphic.as_ref()
     }
 
-    /// Drain completed background render jobs. Returns true when state changed
-    /// so the caller knows a repaint is needed.
+    /// Drain completed background scan and render jobs. Returns true when state
+    /// changed so the caller knows a repaint is needed.
     pub(crate) fn poll(&mut self) -> bool {
         let mut changed = false;
+
+        if let Some(rx) = &self.scan_rx {
+            match rx.try_recv() {
+                Ok((gen, discovered)) => {
+                    self.scan_rx = None;
+                    if gen == self.scan_generation {
+                        let preferred = self
+                            .selected_entry()
+                            .map(|e| e.path.clone())
+                            .or_else(|| self.scan_preferred_path.take());
+                        self.scan_preferred_path = None;
+                        self.apply_discovered_entries(discovered, preferred);
+                        changed = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.scan_rx = None;
+                    self.scan_preferred_path = None;
+                }
+            }
+        }
+
         let current_gen = self.generation.load(Ordering::Relaxed);
         let active_key = self.current_render_key();
         while let Ok(res) = self.result_rx.try_recv() {
@@ -895,7 +979,13 @@ impl MediaPreviewView {
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.current_graphic = None;
         self.outer_area = area;
+        self.list_area = Rect::default();
+        self.preview_area = Rect::default();
         self.buttons = ToolbarButtons::default();
+
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
 
         let outer = Layout::default()
             .direction(Direction::Vertical)
@@ -904,7 +994,7 @@ impl MediaPreviewView {
         let body = outer[0];
         let footer_area = outer[1];
 
-        let list_w = ((body.width as usize * 32) / 100).clamp(24, 48) as u16;
+        let list_w = (((body.width as usize * 32) / 100).clamp(24, 48) as u16).min(body.width);
         let panes = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(list_w), Constraint::Min(20)])
@@ -923,7 +1013,12 @@ impl MediaPreviewView {
         self.current_graphic = None;
         self.outer_area = area;
         self.list_area = Rect::default();
+        self.preview_area = Rect::default();
         self.buttons = ToolbarButtons::default();
+
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
 
         self.render_media_pane(frame, area, theme);
         if !self.slide_closing && self.docked_slide_progress() >= 1.0 {
@@ -977,28 +1072,35 @@ impl MediaPreviewView {
             let pad_top = list_rect.height.saturating_sub(5) / 2;
             let mut msg = vec![Line::from(""); pad_top as usize];
             if self.entries.is_empty() {
-                msg.extend([
-                    Line::from(Span::styled(
-                        "No media in workspace",
-                        Style::default().fg(theme.text).bold(),
-                    )),
-                    Line::from(Span::styled(
-                        "Images, PDFs, and videos appear here.",
-                        Style::default().fg(theme.dimmed),
-                    )),
-                    Line::from(""),
-                    Line::from(vec![
-                        Span::styled("Press ", Style::default().fg(theme.dimmed)),
-                        Span::styled(
-                            " r ",
-                            Style::default()
-                                .fg(theme.help_key)
-                                .bg(theme.keycap_bg())
-                                .bold(),
-                        ),
-                        Span::styled(" to rescan", Style::default().fg(theme.secondary_text())),
-                    ]),
-                ]);
+                if self.scan_rx.is_some() {
+                    msg.push(Line::from(Span::styled(
+                        "Scanning workspace…",
+                        Style::default().fg(theme.hint),
+                    )));
+                } else {
+                    msg.extend([
+                        Line::from(Span::styled(
+                            "No media in workspace",
+                            Style::default().fg(theme.text).bold(),
+                        )),
+                        Line::from(Span::styled(
+                            "Images, PDFs, and videos appear here.",
+                            Style::default().fg(theme.dimmed),
+                        )),
+                        Line::from(""),
+                        Line::from(vec![
+                            Span::styled("Press ", Style::default().fg(theme.dimmed)),
+                            Span::styled(
+                                " r ",
+                                Style::default()
+                                    .fg(theme.help_key)
+                                    .bg(theme.keycap_bg())
+                                    .bold(),
+                            ),
+                            Span::styled(" to rescan", Style::default().fg(theme.secondary_text())),
+                        ]),
+                    ]);
+                }
             } else {
                 msg.push(Line::from(Span::styled(
                     "No matching media",
@@ -1226,6 +1328,7 @@ impl MediaPreviewView {
             return;
         };
 
+        let term_area = frame.area();
         if let Some(rendered) = self.cache.get(&key) {
             if self.kitty_enabled {
                 // Reserve the bottom line for dimensions / format metadata and
@@ -1285,17 +1388,29 @@ impl MediaPreviewView {
                     && (!self.is_docked()
                         || self.docked_slide_progress() >= DOCKED_GRAPHIC_PROGRESS_THRESHOLD)
                 {
-                    let (cw, ch) = terminal_cell_pixel_aspect();
+                    let (cw, ch) = match self.cached_cell_aspect {
+                        Some((w, h, cw, ch)) if w == term_area.width && h == term_area.height => {
+                            (cw, ch)
+                        }
+                        _ => {
+                            let (cw, ch) = terminal_cell_pixel_aspect();
+                            self.cached_cell_aspect =
+                                Some((term_area.width, term_area.height, cw, ch));
+                            (cw, ch)
+                        }
+                    };
                     let (x, y, cols, rows) =
                         fit_image_rect(canvas, rendered.width, rendered.height, cw, ch);
-                    self.current_graphic = Some(MediaGraphic {
-                        key: rendered.graphic_key,
-                        x,
-                        y,
-                        cols,
-                        rows,
-                        png_b64: Arc::clone(&rendered.png_b64),
-                    });
+                    if cols > 0 && rows > 0 {
+                        self.current_graphic = Some(MediaGraphic {
+                            key: rendered.graphic_key,
+                            x,
+                            y,
+                            cols,
+                            rows,
+                            png_b64: Arc::clone(&rendered.png_b64),
+                        });
+                    }
                 }
             } else {
                 let pad_top = body_rect.height.saturating_sub(6) / 2;
@@ -1676,8 +1791,12 @@ impl MediaPreviewView {
     }
 
     fn apply_filter(&mut self) {
-        let q = self.filter_query.trim().to_ascii_lowercase();
         let prev_path = self.selected_entry().map(|e| e.path.clone());
+        self.apply_filter_with_preferred(prev_path.as_deref());
+    }
+
+    fn apply_filter_with_preferred(&mut self, preferred_path: Option<&Path>) {
+        let q = self.filter_query.trim().to_ascii_lowercase();
         self.filtered_indices = self
             .entries
             .iter()
@@ -1689,7 +1808,7 @@ impl MediaPreviewView {
             })
             .map(|(i, _)| i)
             .collect();
-        self.selected = prev_path
+        self.selected = preferred_path
             .and_then(|p| {
                 self.filtered_indices
                     .iter()
@@ -1707,22 +1826,12 @@ impl MediaPreviewView {
         self.generation.fetch_add(1, Ordering::Release);
         self.worker.cancel_pending();
         self.loading_key = None;
-        self.entries = discover_media_files(&self.workspace_root, &self.chat_snapshot);
         self.cache.clear();
         self.cache_order.clear();
+        self.cache_bytes = 0;
         self.meta_by_path.clear();
         self.last_error = None;
-        self.apply_filter();
-        if let Some(p) = prev_path {
-            if let Some(pos) = self
-                .filtered_indices
-                .iter()
-                .position(|&idx| self.entries[idx].path == p)
-            {
-                self.selected = pos;
-            }
-        }
-        self.ensure_current_rendered();
+        self.start_discovery_scan(prev_path);
     }
 
     fn ensure_current_rendered(&mut self) {
@@ -1772,17 +1881,31 @@ impl MediaPreviewView {
     }
 
     fn insert_cache(&mut self, key: RenderKey, frame: RenderedFrame) {
-        if self.cache.contains_key(&key) {
+        let frame_bytes = frame.png_b64.len();
+        if let Some(old) = self.cache.remove(&key) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.png_b64.len());
             self.touch_cache(&key);
         } else {
-            if self.cache_order.len() >= MAX_CACHE_ENTRIES {
-                if let Some(oldest) = self.cache_order.pop_front() {
-                    self.cache.remove(&oldest);
-                }
-            }
             self.cache_order.push_back(key.clone());
         }
-        self.cache.insert(key, frame);
+        self.cache.insert(key.clone(), frame);
+        self.cache_bytes = self.cache_bytes.saturating_add(frame_bytes);
+
+        while self.cache_order.len() > MAX_CACHE_ENTRIES
+            || (self.cache_bytes > MAX_CACHE_TOTAL_BYTES && self.cache_order.len() > 1)
+        {
+            if let Some(oldest) = self.cache_order.pop_front() {
+                if oldest == key {
+                    self.cache_order.push_back(oldest);
+                    break;
+                }
+                if let Some(evicted) = self.cache.remove(&oldest) {
+                    self.cache_bytes = self.cache_bytes.saturating_sub(evicted.png_b64.len());
+                }
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -2067,16 +2190,6 @@ fn extract_media_paths_with_canon(text: &str, root: &Path) -> Vec<(PathBuf, Path
         }
     }
     found
-}
-
-/// Extract existing media file paths referenced in terminal output, returning
-/// them in reverse order (most recently mentioned first), deduplicated.
-#[allow(dead_code)]
-pub(crate) fn extract_media_paths_from_text(text: &str, root: &Path) -> Vec<PathBuf> {
-    extract_media_paths_with_canon(text, root)
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect()
 }
 
 fn is_media_token_sep(c: char) -> bool {
@@ -2421,7 +2534,16 @@ fn run_command_cancellable(
                                 if let Some(pipe) = stdout.as_mut() {
                                     match pipe.read(&mut chunk) {
                                         Ok(0) => stdout = None,
-                                        Ok(n) => stdout_buf.extend_from_slice(&chunk[..n]),
+                                        Ok(n) => {
+                                            if stdout_buf.len().saturating_add(n)
+                                                > MAX_CAPTURE_STDOUT_BYTES
+                                            {
+                                                let _ = child.kill();
+                                                let _ = child.wait();
+                                                return Err(CommandAbort::TimedOut);
+                                            }
+                                            stdout_buf.extend_from_slice(&chunk[..n]);
+                                        }
                                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                                         Err(_) => stdout = None,
                                     }
@@ -2429,7 +2551,14 @@ fn run_command_cancellable(
                             } else if let Some(pipe) = stderr.as_mut() {
                                 match pipe.read(&mut chunk) {
                                     Ok(0) => stderr = None,
-                                    Ok(n) => stderr_buf.extend_from_slice(&chunk[..n]),
+                                    Ok(n) => {
+                                        let remaining = MAX_CAPTURE_STDERR_BYTES
+                                            .saturating_sub(stderr_buf.len());
+                                        if remaining > 0 {
+                                            stderr_buf
+                                                .extend_from_slice(&chunk[..n.min(remaining)]);
+                                        }
+                                    }
                                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                                     Err(_) => stderr = None,
                                 }
@@ -2450,17 +2579,35 @@ fn run_command_cancellable(
             }
         }
 
-        if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CommandAbort::Cancelled);
+        // Child may still be running after closing pipes or on poll error; wait
+        // via bounded `try_wait` so cancel/timeout never wedges the worker.
+        loop {
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CommandAbort::Cancelled);
+            }
+            if started.elapsed() >= SUBPROCESS_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CommandAbort::TimedOut);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(Output {
+                        status,
+                        stdout: stdout_buf,
+                        stderr: stderr_buf,
+                    });
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CommandAbort::SpawnFailed);
+                }
+            }
         }
-        let status = child.wait().map_err(|_| CommandAbort::SpawnFailed)?;
-        Ok(Output {
-            status,
-            stdout: stdout_buf,
-            stderr: stderr_buf,
-        })
     }
 
     #[cfg(not(unix))]
@@ -2579,23 +2726,45 @@ fn render_image_png(path: &Path, cancel: &CancelToken) -> Result<Vec<u8>, Option
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
     if ext.eq_ignore_ascii_case("png") {
-        let bytes = std::fs::read(path).map_err(|e| Some(format!("Failed to read image: {e}")))?;
+        use std::io::Read;
+        let meta =
+            std::fs::metadata(path).map_err(|e| Some(format!("Failed to stat image: {e}")))?;
+        let file_len = meta.len();
+        let mut header = [0u8; 24];
+        let header_ok = std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .is_ok();
         if cancel.is_cancelled() {
             return Err(None);
         }
-        if let Some((w, h)) = parse_png_dimensions(&bytes) {
-            if bytes.len() <= DIRECT_PNG_MAX_BYTES
-                && w <= DIRECT_PNG_MAX_WIDTH
-                && h <= DIRECT_PNG_MAX_HEIGHT
-            {
-                return Ok(bytes);
+        if header_ok {
+            if let Some((w, h)) = parse_png_dimensions(&header) {
+                if file_len <= DIRECT_PNG_MAX_BYTES as u64
+                    && w <= DIRECT_PNG_MAX_WIDTH
+                    && h <= DIRECT_PNG_MAX_HEIGHT
+                {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| Some(format!("Failed to read image: {e}")))?;
+                    return Ok(bytes);
+                }
             }
         }
-        // Downsample large PNGs for fast SSH upload; fall back to original bytes.
+        // Downsample large PNGs before reading them into RAM; fall back to
+        // reading the original only when bounded by `MAX_FALLBACK_PNG_BYTES`.
         match convert_raster_to_png(path, cancel) {
             Ok(resized) => return Ok(resized),
             Err(None) => return Err(None),
-            Err(Some(_)) => return Ok(bytes),
+            Err(Some(_)) => {
+                if file_len > MAX_FALLBACK_PNG_BYTES {
+                    return Err(Some(format!(
+                        "PNG ({}) is too large to display directly; install `magick` or `ffmpeg` to downsample.",
+                        format_bytes(file_len)
+                    )));
+                }
+                let bytes =
+                    std::fs::read(path).map_err(|e| Some(format!("Failed to read image: {e}")))?;
+                return Ok(bytes);
+            }
         }
     }
 
@@ -2902,7 +3071,10 @@ pub(crate) fn fit_image_rect(
     cell_w_px: f64,
     cell_h_px: f64,
 ) -> (u16, u16, u16, u16) {
-    if pane.width == 0 || pane.height == 0 || img_w == 0 || img_h == 0 {
+    if pane.width == 0 || pane.height == 0 {
+        return (pane.x, pane.y, 0, 0);
+    }
+    if img_w == 0 || img_h == 0 {
         return (pane.x, pane.y, pane.width.max(1), pane.height.max(1));
     }
     let max_w_px = f64::from(pane.width) * cell_w_px;
@@ -2940,16 +3112,30 @@ fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
     col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
 }
 
-fn truncate_left(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+fn truncate_left(s: &str, max_width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    if max_width == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
+    if s.width() <= max_width {
         return s.to_string();
     }
-    let skip = count.saturating_sub(max_chars.saturating_sub(1));
-    format!("…{}", s.chars().skip(skip).collect::<String>())
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1;
+    let mut used = 0usize;
+    let mut start_byte = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        start_byte = idx;
+    }
+    format!("…{}", &s[start_byte..])
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -3476,6 +3662,7 @@ mod tests {
 
         // Switching to already-cached `b` bumps generation so `a`'s late error
         // cannot pollute `last_error` on `b`.
+        view.scan_rx = None;
         view.focus_path(&b);
         assert!(view.loading_key.is_none());
         view.result_tx
@@ -3567,10 +3754,13 @@ mod tests {
             Some(paren.clone())
         );
 
-        // CJK-separated mentions are discovered in `extract_media_paths_from_text` too
+        // CJK-separated mentions are discovered in `extract_media_paths_with_canon` too
         // (most recently mentioned first).
         let cjk = "看图：figs/loss.png，还有：figs/plot(1).png。";
-        let found = extract_media_paths_from_text(cjk, root);
+        let found: Vec<PathBuf> = extract_media_paths_with_canon(cjk, root)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
         assert_eq!(found, vec![paren, plain]);
 
         // Plain lines without extensions return None immediately.
@@ -3684,5 +3874,89 @@ mod tests {
         }
 
         worker.shutdown();
+    }
+
+    #[test]
+    fn render_full_handles_zero_and_tiny_areas_and_fit_image_rect_zero_pane() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        assert_eq!(
+            fit_image_rect(Rect::new(5, 7, 0, 0), 800, 600, 10.0, 20.0),
+            (5, 7, 0, 0)
+        );
+        assert_eq!(
+            fit_image_rect(Rect::new(5, 7, 0, 10), 800, 600, 10.0, 20.0),
+            (5, 7, 0, 0)
+        );
+
+        // CJK display-width truncation must never exceed max_width.
+        use unicode_width::UnicodeWidthStr;
+        let truncated = truncate_left("目录/图表测试.png", 8);
+        assert!(truncated.starts_with('…'));
+        assert!(
+            truncated.width() <= 8,
+            "got `{truncated}` width {}",
+            truncated.width()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let img = root.join("plot.png");
+        std::fs::write(&img, b"fake").unwrap();
+
+        let mut view = MediaPreviewView::new(
+            "sess-tiny".to_string(),
+            root.to_path_buf(),
+            "tiny".to_string(),
+            String::new(),
+            Some(img),
+            MediaPreviewLayout::Full,
+            true,
+            Arc::new(Notify::new()),
+        );
+        let theme = crate::tui::styles::load_theme("kanagawa-wave");
+        for (w, h) in [(0, 0), (1, 1), (40, 0), (0, 10), (4, 3)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| view.render(f, f.area(), &theme)).unwrap();
+        }
+    }
+
+    #[test]
+    fn refresh_when_entries_shrink_below_selected_does_not_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let p1 = root.join("a.png");
+        let p2 = root.join("b.png");
+        let p3 = root.join("c.png");
+        std::fs::write(&p1, b"png").unwrap();
+        std::fs::write(&p2, b"png").unwrap();
+        std::fs::write(&p3, b"png").unwrap();
+
+        let mut view = MediaPreviewView::new(
+            "sess-shrink".to_string(),
+            root.to_path_buf(),
+            "shrink".to_string(),
+            String::new(),
+            None,
+            MediaPreviewLayout::Full,
+            false,
+            Arc::new(Notify::new()),
+        );
+        view.scan_rx = None;
+        let initial = discover_media_files(root, "");
+        view.apply_discovered_entries(initial, None);
+        assert_eq!(view.entries.len(), 3);
+        view.selected = 2; // last entry
+
+        // Shrink workspace to 1 file and apply the refreshed entry list.
+        std::fs::remove_file(&p2).unwrap();
+        std::fs::remove_file(&p3).unwrap();
+        let shrunk = discover_media_files(root, "");
+        assert_eq!(shrunk.len(), 1);
+        view.apply_discovered_entries(shrunk, None);
+        assert_eq!(view.filtered_indices.len(), 1);
+        assert_eq!(view.selected, 0);
+        assert_eq!(view.selected_path(), Some(p1.as_path()));
     }
 }

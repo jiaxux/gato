@@ -26,12 +26,20 @@ export function useConversationSearch(query: string): SearchResult {
   const [state, setState] = useState<SearchState>({ query: "", results: [], loading: false });
   const normalized = query.trim();
   const enabled = normalized.length >= MIN_CHARS;
+  const [trackedQuery, setTrackedQuery] = useState(normalized);
 
-  // All setState happens inside async callbacks (the debounce timer and the
-  // fetch resolution), never synchronously in the effect body, mirroring the
-  // async-only discipline in useSessions so this stays a real external-sync
-  // effect rather than a render-cascade. The too-short case is derived at
-  // return time, so no effect run is needed to clear results.
+  // Drop stale in-flight loading state immediately when the query changes so
+  // aborting an in-flight search (e.g. clearing and retyping the same query)
+  // never resurrects a stale `loading: true` before the debounce fires.
+  if (normalized !== trackedQuery) {
+    setTrackedQuery(normalized);
+    if (state.loading || state.query !== normalized) {
+      setState({ query: "", results: [], loading: false });
+    }
+  }
+
+  // All async setState happens inside callbacks (the debounce timer and the
+  // fetch resolution), never synchronously in the effect body.
   useEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
@@ -52,7 +60,5 @@ export function useConversationSearch(query: string): SearchResult {
   // Suppress results that belong to a previous query (the new query's fetch
   // has not settled yet), so stale hits never stay selectable in the palette.
   if (!enabled) return { results: [], loading: false };
-  return state.query === normalized
-    ? { results: state.results, loading: state.loading }
-    : { results: [], loading: state.loading };
+  return state.query === normalized ? { results: state.results, loading: state.loading } : { results: [], loading: false };
 }

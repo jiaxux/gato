@@ -527,9 +527,22 @@ fn serve_launch_path() -> Result<PathBuf> {
 /// the daemon's bind host/port, tunnel URL, auth posture, and profile,
 /// which should not be world-readable on a shared machine.
 fn write_serve_launch(state: &ServeLaunch) -> Result<()> {
+    use std::io::Write;
+
     let path = serve_launch_path()?;
     let json = serde_json::to_string_pretty(state)?;
-    std::fs::write(&path, json).with_context(|| format!("writing {}", path.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.write_all(json.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -845,14 +858,60 @@ fn classify_daemon_probe(
     }
 }
 
+/// Short-TTL cache for a verified daemon PID so repeated callers (e.g. TUI
+/// frames calling `cached_serve_mode_label()` and `daemon_pid()`) do not fork
+/// `ps` on macOS on every tick. Still guarded on every read by `serve.pid`
+/// content matching the cached PID AND a cheap `kill(pid, 0)` liveness probe,
+/// and invalidated immediately on stop or stale cleanup.
+struct VerifiedDaemonPid {
+    pid_path: PathBuf,
+    pid: i32,
+    verified_at: std::time::Instant,
+}
+
+const DAEMON_PID_VERIFY_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+static VERIFIED_DAEMON_PID_CACHE: Mutex<Option<VerifiedDaemonPid>> = Mutex::new(None);
+
+fn invalidate_verified_daemon_pid_cache() {
+    if let Ok(mut guard) = VERIFIED_DAEMON_PID_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+fn check_verified_daemon_pid_cache(pid_path: &std::path::Path, pid: i32) -> bool {
+    let Ok(guard) = VERIFIED_DAEMON_PID_CACHE.lock() else {
+        return false;
+    };
+    guard.as_ref().is_some_and(|entry| {
+        entry.pid_path == pid_path
+            && entry.pid == pid
+            && entry.verified_at.elapsed() < DAEMON_PID_VERIFY_TTL
+    })
+}
+
+fn store_verified_daemon_pid_cache(pid_path: PathBuf, pid: i32) {
+    if let Ok(mut guard) = VERIFIED_DAEMON_PID_CACHE.lock() {
+        *guard = Some(VerifiedDaemonPid {
+            pid_path,
+            pid,
+            verified_at: std::time::Instant::now(),
+        });
+    }
+}
+
 fn remove_stale_serve_state(pid_path: &std::path::Path) {
+    invalidate_verified_daemon_pid_cache();
     let _ = std::fs::remove_file(pid_path);
     if let Ok(dir) = crate::session::get_app_dir() {
-        let _ = std::fs::remove_file(dir.join("serve.url"));
-        let _ = std::fs::remove_file(dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME));
-        let _ = std::fs::remove_file(dir.join("serve.mode"));
-        let _ = std::fs::remove_file(dir.join("serve.passphrase"));
-        let _ = std::fs::remove_file(dir.join("serve.launch"));
+        for name in [
+            "serve.url",
+            crate::server::tunnel::SERVE_QR_PNG_FILENAME,
+            "serve.mode",
+            "serve.passphrase",
+            "serve.launch",
+        ] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
     }
 }
 
@@ -864,12 +923,21 @@ pub(crate) enum DaemonStatus {
 }
 
 pub(crate) fn daemon_status() -> DaemonStatus {
+    daemon_status_with_inspector(inspect_daemon_process)
+}
+
+fn daemon_status_with_inspector(
+    inspect: impl FnOnce(i32) -> DaemonProcessIdentity,
+) -> DaemonStatus {
     let Ok(path) = pid_file_path() else {
         return DaemonStatus::Unverified;
     };
     let pid_str = match std::fs::read_to_string(&path) {
         Ok(pid) => pid,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DaemonStatus::Absent,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            invalidate_verified_daemon_pid_cache();
+            return DaemonStatus::Absent;
+        }
         Err(_) => return DaemonStatus::Unverified,
     };
     let Some(pid) = parse_positive_pid(&pid_str) else {
@@ -878,14 +946,22 @@ pub(crate) fn daemon_status() -> DaemonStatus {
 
     let probe = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
     match classify_daemon_probe(probe) {
-        DaemonProbeDisposition::VerifyIdentity => match inspect_daemon_process(pid) {
-            DaemonProcessIdentity::Verified => DaemonStatus::Verified(pid as u32),
-            DaemonProcessIdentity::Foreign => {
-                remove_stale_serve_state(&path);
-                DaemonStatus::Absent
+        DaemonProbeDisposition::VerifyIdentity => {
+            if check_verified_daemon_pid_cache(&path, pid) {
+                return DaemonStatus::Verified(pid as u32);
             }
-            DaemonProcessIdentity::Indeterminate => DaemonStatus::Unverified,
-        },
+            match inspect(pid) {
+                DaemonProcessIdentity::Verified => {
+                    store_verified_daemon_pid_cache(path, pid);
+                    DaemonStatus::Verified(pid as u32)
+                }
+                DaemonProcessIdentity::Foreign => {
+                    remove_stale_serve_state(&path);
+                    DaemonStatus::Absent
+                }
+                DaemonProcessIdentity::Indeterminate => DaemonStatus::Unverified,
+            }
+        }
         DaemonProbeDisposition::Stale => {
             remove_stale_serve_state(&path);
             DaemonStatus::Absent
@@ -1002,6 +1078,16 @@ pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
         );
     }
 
+    // Block remote mode without passphrase before spawning any tunnel/Tailscale
+    // subprocess probes so invalid invocations fail fast.
+    if args.remote && args.passphrase.is_none() {
+        bail!(
+            "Refusing to start in remote mode without a passphrase.\n\
+             --remote exposes terminal access to the internet.\n\
+             Add --passphrase <VALUE> or set AOE_SERVE_PASSPHRASE."
+        );
+    }
+
     // Remote mode: check cloudflared (only when Tailscale Funnel can't carry the
     // traffic) and force localhost binding. start_server() prefers Tailscale when
     // it's available, so requiring cloudflared up front would falsely reject
@@ -1077,15 +1163,6 @@ pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
         }
     }
 
-    // Block remote mode without passphrase
-    if args.remote && args.passphrase.is_none() {
-        bail!(
-            "Refusing to start in remote mode without a passphrase.\n\
-             --remote exposes terminal access to the internet.\n\
-             Add --passphrase <VALUE> or set AOE_SERVE_PASSPHRASE."
-        );
-    }
-
     if args.daemon {
         return start_daemon(profile, &args);
     }
@@ -1140,16 +1217,7 @@ pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .is_some_and(|pid| pid == std::process::id());
         if is_ours {
-            let _ = tokio::fs::remove_file(&path).await;
-            if let Ok(dir) = crate::session::get_app_dir() {
-                let _ = tokio::fs::remove_file(dir.join("serve.url")).await;
-                let _ =
-                    tokio::fs::remove_file(dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME))
-                        .await;
-                let _ = tokio::fs::remove_file(dir.join("serve.mode")).await;
-                let _ = tokio::fs::remove_file(dir.join("serve.passphrase")).await;
-                let _ = tokio::fs::remove_file(dir.join("serve.launch")).await;
-            }
+            remove_stale_serve_state(&path);
         }
     }
 
@@ -1162,13 +1230,7 @@ pub async fn run(profile: &str, mut args: ServeArgs) -> Result<()> {
 /// redirect, by the TUI serve dialog for the tail pane, and by `aoe logs`
 /// for the viewer target.
 pub fn stdio_redirect_path() -> Result<PathBuf> {
-    let dir = crate::session::get_app_dir()?;
-    let log_cfg = crate::session::load_config()
-        .ok()
-        .flatten()
-        .map(|c| c.logging)
-        .unwrap_or_default();
-    Ok(crate::logging::resolve_log_path(&log_cfg, &dir))
+    super::logs::resolved_log_path()
 }
 
 /// URL a CityHall-hosted workspace fetches its config bundle from. Unset means
@@ -1516,6 +1578,31 @@ pub(crate) async fn stop_daemon() -> Result<()> {
     let pid_str = tokio::fs::read_to_string(&path).await?;
     let pid = parse_positive_pid(&pid_str)
         .ok_or_else(|| anyhow::anyhow!("Invalid PID in {}: {}", path.display(), pid_str.trim()))?;
+    // Probe liveness BEFORE inspecting the command line: for a dead PID, `ps`
+    // exits non-zero (Indeterminate), which would otherwise bail before stale
+    // PID files can ever be cleaned up.
+    let probe = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
+    match classify_daemon_probe(probe) {
+        DaemonProbeDisposition::Stale => {
+            if let Err(e) = tokio::fs::remove_file(&path).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.into());
+                }
+            }
+            remove_stale_serve_state(&path);
+            println!("Daemon was not running (stale PID file cleaned up)");
+            return Ok(());
+        }
+        DaemonProbeDisposition::Indeterminate => {
+            bail!(
+                "Could not verify whether PID {} is a gato serve daemon; \
+                 preserving serve state. Retry once process inspection works.",
+                pid
+            );
+        }
+        DaemonProbeDisposition::VerifyIdentity => {}
+    }
+
     tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to daemon");
 
     match inspect_daemon_process(pid) {
@@ -1543,6 +1630,8 @@ pub(crate) async fn stop_daemon() -> Result<()> {
             );
         }
     }
+
+    invalidate_verified_daemon_pid_cache();
 
     // Send SIGTERM
     match nix::sys::signal::kill(
@@ -1573,30 +1662,17 @@ pub(crate) async fn stop_daemon() -> Result<()> {
             }
             // The daemon's own cleanup may have already removed some
             // of these; that's fine.
-            let _ = tokio::fs::remove_file(&path).await;
-            if let Ok(dir) = crate::session::get_app_dir() {
-                let _ = tokio::fs::remove_file(dir.join("serve.url")).await;
-                let _ =
-                    tokio::fs::remove_file(dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME))
-                        .await;
-                let _ = tokio::fs::remove_file(dir.join("serve.mode")).await;
-                let _ = tokio::fs::remove_file(dir.join("serve.passphrase")).await;
-                let _ = tokio::fs::remove_file(dir.join("serve.launch")).await;
-            }
+            remove_stale_serve_state(&path);
             println!("Stopped gato serve daemon (PID {})", pid);
         }
         Err(nix::errno::Errno::ESRCH) => {
             // Process doesn't exist; clean up stale PID file
-            tokio::fs::remove_file(&path).await?;
-            if let Ok(dir) = crate::session::get_app_dir() {
-                let _ = tokio::fs::remove_file(dir.join("serve.url")).await;
-                let _ =
-                    tokio::fs::remove_file(dir.join(crate::server::tunnel::SERVE_QR_PNG_FILENAME))
-                        .await;
-                let _ = tokio::fs::remove_file(dir.join("serve.mode")).await;
-                let _ = tokio::fs::remove_file(dir.join("serve.passphrase")).await;
-                let _ = tokio::fs::remove_file(dir.join("serve.launch")).await;
+            if let Err(e) = tokio::fs::remove_file(&path).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.into());
+                }
             }
+            remove_stale_serve_state(&path);
             println!("Daemon was not running (stale PID file cleaned up)");
         }
         Err(e) => bail!("Failed to stop daemon (PID {}): {}", pid, e),
@@ -2511,5 +2587,130 @@ mod tests {
         launch.auth_mode = AuthMode::Token;
         launch.remote = false;
         assert!(!launch_needs_passphrase(&launch));
+    }
+
+    #[test]
+    fn extract_url_host_parses_ipv4_ipv6_ports_and_paths() {
+        assert_eq!(
+            extract_url_host("http://localhost:8080/app?token=abc#top"),
+            "localhost"
+        );
+        assert_eq!(extract_url_host("https://[::1]:8443/chat"), "::1");
+        assert_eq!(
+            extract_url_host("https://my-box.tailnet.ts.net/#section"),
+            "my-box.tailnet.ts.net"
+        );
+        assert_eq!(extract_url_host("http://192.168.1.5:3000"), "192.168.1.5");
+        assert_eq!(extract_url_host("example.com:9000/x"), "example.com");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stop_daemon_cleans_up_stale_pid_and_sibling_files() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+
+        // Spawn a short-lived process and wait for it to exit so we get a real
+        // dead PID that returns ESRCH from kill(pid, 0).
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        let files = [
+            "serve.pid",
+            "serve.url",
+            "serve.mode",
+            "serve.passphrase",
+            "serve.launch",
+        ];
+        std::fs::write(app_dir.join("serve.pid"), dead_pid.to_string()).unwrap();
+        for name in &files[1..] {
+            std::fs::write(app_dir.join(name), "stale").unwrap();
+        }
+
+        stop_daemon()
+            .await
+            .expect("stale PID file must be cleaned up instead of failing");
+
+        for name in &files {
+            assert!(
+                !app_dir.join(name).exists(),
+                "stale serve file {name} should have been removed"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn daemon_pid_cache_hits_and_invalidates_on_change_or_removal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        invalidate_verified_daemon_pid_cache();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let pid_path = app_dir.join("serve.pid");
+
+        // Write our own live PID so `kill(pid, None)` succeeds.
+        let my_pid = std::process::id();
+        std::fs::write(&pid_path, my_pid.to_string()).unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let first = daemon_status_with_inspector(|_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            DaemonProcessIdentity::Verified
+        });
+        assert_eq!(first, DaemonStatus::Verified(my_pid));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second call within TTL must hit the cache and skip inspection.
+        let second = daemon_status_with_inspector(|_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            DaemonProcessIdentity::Verified
+        });
+        assert_eq!(second, DaemonStatus::Verified(my_pid));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "second call within TTL should hit verified PID cache"
+        );
+
+        // Removing serve.pid immediately invalidates cache and reports Absent.
+        std::fs::remove_file(&pid_path).unwrap();
+        assert_eq!(
+            daemon_status_with_inspector(|_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                DaemonProcessIdentity::Verified
+            }),
+            DaemonStatus::Absent
+        );
+
+        // Re-creating serve.pid after invalidation must re-run inspector.
+        std::fs::write(&pid_path, my_pid.to_string()).unwrap();
+        let third = daemon_status_with_inspector(|_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            DaemonProcessIdentity::Verified
+        });
+        assert_eq!(third, DaemonStatus::Verified(my_pid));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "re-created serve.pid after invalidation must re-verify"
+        );
+        invalidate_verified_daemon_pid_cache();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn write_serve_launch_uses_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        write_serve_launch(&sample_launch()).unwrap();
+        let path = serve_launch_path().unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "serve.launch must be owner-only 0600");
     }
 }

@@ -43,25 +43,34 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
     // Registry agents only. The picker is populated from the static registry,
     // and a custom agent's `agent_acp_cmd` can carry hostnames or secrets we
     // should not blind-spawn from a settings GET.
-    let registry = AgentRegistry::with_defaults();
+    let registry = AgentRegistry::defaults();
     let Some(mut spec) = registry.get(agent).cloned() else {
         return Ok(false);
     };
-    // Absent adapter would just ENOENT at exec; skip the spawn entirely.
-    if !crate::cli::acp::command_present(&spec.command) {
+    // Offload sync PATH lookup, data-dir resolution, and tempdir creation off
+    // the async runtime.
+    let prep = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<Option<(crate::acp::AgentSpec, tempfile::TempDir)>> {
+            // Absent adapter would just ENOENT at exec; skip the spawn entirely.
+            if !crate::cli::acp::command_present(&spec.command) {
+                return Ok(None);
+            }
+            if spec.command.contains(crate::acp::AOE_DATA_DIR_PLACEHOLDER) {
+                if let Ok(data_dir) = crate::session::get_app_dir() {
+                    spec.command = crate::acp::substitute_data_dir(&spec.command, &data_dir);
+                }
+            }
+            // Throwaway absolute cwd: `session/new` requires an existing absolute
+            // directory, but a handshake writes nothing to it. Dropped on return.
+            let tmp = tempfile::tempdir()?;
+            Ok(Some((spec, tmp)))
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("probe prep task panicked: {e}"))??;
+    let Some((spec, tmp)) = prep else {
         return Ok(false);
-    }
-    if spec.command.contains("${aoe_data_dir}") {
-        if let Ok(data_dir) = crate::session::get_app_dir() {
-            spec.command = spec
-                .command
-                .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
-        }
-    }
-
-    // Throwaway absolute cwd: `session/new` requires an existing absolute
-    // directory, but a handshake writes nothing to it. Dropped on return.
-    let tmp = tempfile::tempdir()?;
+    };
 
     let config = SpawnConfig {
         wrapper_substitution: None,
@@ -91,52 +100,71 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
     // Probe-scoped id so it never collides with a real structured-view worker.
     let session_id = AcpSessionId(format!("__probe__{agent}"));
 
-    let mut client =
-        match tokio::time::timeout(SPAWN_TIMEOUT, AcpClient::spawn(config, session_id.clone()))
-            .await
-        {
-            Ok(Ok(client)) => client,
-            Ok(Err(e)) => {
-                tracing::debug!(target: "acp.probe", agent, error = %e, "probe handshake failed");
-                return Ok(false);
-            }
-            // ponytail: a wedged handshake leaks the child (no kill_on_drop on the
-            // spawn), reaped at daemon exit. Acceptable on the settings probe path;
-            // add kill_on_drop to spawn_subprocess if this ever bites.
-            Err(_) => {
-                tracing::debug!(target: "acp.probe", agent, "probe handshake timed out");
-                return Ok(false);
-            }
-        };
+    // Pass `SPAWN_TIMEOUT` directly into `spawn_with_timeout` (and rely on its
+    // `StdioHandshakeGuard`) so a wedged handshake kills the child process and
+    // aborts the connection task rather than leaking it.
+    let mut client = match AcpClient::spawn_with_timeout(config, session_id, SPAWN_TIMEOUT).await {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::debug!(target: "acp.probe", agent, error = %e, "probe handshake failed");
+            return Ok(false);
+        }
+    };
 
-    let recorded = tokio::time::timeout(DRAIN_TIMEOUT, drain_first_snapshot(&mut client, agent))
-        .await
-        .unwrap_or(false);
+    let mut real_acp_session_id: Option<String> = None;
+    let recorded = tokio::time::timeout(
+        DRAIN_TIMEOUT,
+        drain_first_snapshot(&mut client, agent, &mut real_acp_session_id),
+    )
+    .await
+    .unwrap_or(false);
 
-    // Best-effort teardown; both calls are internally bounded.
-    let _ = client.delete_session(session_id.0.clone()).await;
+    // Best-effort teardown using the adapter's real `acp_session_id` (captured
+    // from `Event::AcpSessionAssigned`), never our synthetic `__probe__` id.
+    if let Some(real_id) = real_acp_session_id {
+        let _ = client.delete_session(real_id).await;
+    }
     let _ = client.shutdown().await;
     Ok(recorded)
 }
 
-/// Drain events until the first non-empty `ConfigOptionsUpdated`, record it, and
-/// return `true`. Returns `false` if the stream ends first.
-async fn drain_first_snapshot(client: &mut AcpClient, agent: &str) -> bool {
+/// Drain events until both the first non-empty `ConfigOptionsUpdated` has been
+/// recorded and `Event::AcpSessionAssigned` has supplied the adapter's real
+/// `acp_session_id` (recording into `acp_session_id` in place so even a
+/// timeout retains it for cleanup). Returns `true` if options were recorded.
+async fn drain_first_snapshot(
+    client: &mut AcpClient,
+    agent: &str,
+    acp_session_id: &mut Option<String>,
+) -> bool {
+    let mut recorded = false;
     while let Some(event) = client.next_event().await {
-        if let Event::ConfigOptionsUpdated { options } = event {
-            if options.is_empty() {
-                continue;
+        match event {
+            Event::AcpSessionAssigned { acp_session_id: id } => {
+                *acp_session_id = Some(id);
+                if recorded {
+                    return true;
+                }
             }
-            let agent = agent.to_string();
-            let now = chrono::Utc::now().to_rfc3339();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::acp::option_catalog::record(&agent, &options, now)
-            })
-            .await;
-            return true;
+            Event::ConfigOptionsUpdated { options } => {
+                if options.is_empty() || recorded {
+                    continue;
+                }
+                let agent = agent.to_string();
+                let now = chrono::Utc::now().to_rfc3339();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::acp::option_catalog::record(&agent, &options, now)
+                })
+                .await;
+                recorded = true;
+                if acp_session_id.is_some() {
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
-    false
+    recorded
 }
 
 #[cfg(test)]
@@ -151,5 +179,60 @@ mod tests {
         assert!(!probe_agent("definitely-not-an-agent-xyz")
             .await
             .expect("unknown agent is a clean no-op"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn drain_first_snapshot_captures_real_acp_session_id_regardless_of_order() {
+        use crate::acp::state::{ConfigOptionCategory, ConfigOptionDescriptor};
+
+        struct EnvGuard {
+            home: Option<std::ffi::OsString>,
+            xdg: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.home.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+                match self.xdg.take() {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard {
+            home: std::env::var_os("HOME"),
+            xdg: std::env::var_os("XDG_CONFIG_HOME"),
+        };
+        std::env::set_var("HOME", tmp.path());
+        std::env::set_var("XDG_CONFIG_HOME", tmp.path().join(".config"));
+
+        let (mut client, tx) = AcpClient::fake_for_test(AcpSessionId("__probe__test-agent".into()));
+        tx.send(Event::ConfigOptionsUpdated {
+            options: vec![ConfigOptionDescriptor {
+                id: "model".into(),
+                name: "Model".into(),
+                description: None,
+                category: ConfigOptionCategory::Model,
+                current_value: "m1".into(),
+                options: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+        tx.send(Event::AcpSessionAssigned {
+            acp_session_id: "adapter-real-sid-42".into(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+
+        let mut captured = None;
+        let recorded = drain_first_snapshot(&mut client, "test-agent-probe", &mut captured).await;
+        assert!(recorded);
+        assert_eq!(captured.as_deref(), Some("adapter-real-sid-42"));
     }
 }

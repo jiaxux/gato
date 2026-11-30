@@ -131,35 +131,33 @@ pub fn plugin_field_descriptors(
         .collect()
 }
 
+fn integer_validation(min: Option<i64>, max: Option<i64>) -> ValidationKind {
+    match (min, max) {
+        (Some(lo), max) if lo >= 0 && max.is_none_or(|hi| hi >= 0) => ValidationKind::RangeU64 {
+            min: lo as u64,
+            max: max.map(|hi| hi as u64),
+        },
+        _ => ValidationKind::RangeI64 { min, max },
+    }
+}
+
 fn widget_and_validation(s: &SettingContribution) -> (WidgetKind, ValidationKind) {
     match s.value_type {
-        SettingType::Bool => (WidgetKind::Toggle, ValidationKind::None),
+        SettingType::Bool => (WidgetKind::Toggle, ValidationKind::BoolValue),
         SettingType::String => (
             WidgetKind::Text {
                 multiline: s.multiline,
                 mono: false,
             },
-            ValidationKind::None,
+            ValidationKind::StringValue,
         ),
-        SettingType::Integer => {
-            let widget = WidgetKind::Number {
+        SettingType::Integer => (
+            WidgetKind::Number {
                 min: s.min,
                 max: s.max,
-            };
-            // RangeU64 is the only integer gate the host has; use it when the
-            // declared bounds are non-negative (the common plugin counter
-            // case), otherwise leave it ungated rather than misreport a signed
-            // range.
-            let validation = if s.min.unwrap_or(0) >= 0 && s.max.unwrap_or(0) >= 0 {
-                ValidationKind::RangeU64 {
-                    min: s.min.unwrap_or(0) as u64,
-                    max: s.max.map(|m| m as u64),
-                }
-            } else {
-                ValidationKind::None
-            };
-            (widget, validation)
-        }
+            },
+            integer_validation(s.min, s.max),
+        ),
         SettingType::Select => (
             WidgetKind::Select {
                 options: s.options.iter().map(|o| SelectOption::new(o, o)).collect(),
@@ -230,18 +228,7 @@ fn object_field_descriptor(f: &gato_plugin_api::ObjectFieldContribution) -> Obje
                 min: f.min,
                 max: f.max,
             },
-            if f.min.unwrap_or(0) >= 0 && f.max.unwrap_or(0) >= 0 {
-                ValidationKind::RangeU64 {
-                    min: f.min.unwrap_or(0) as u64,
-                    max: f.max.map(|m| m as u64),
-                }
-            } else {
-                // Bounds go negative; RangeU64 cannot express them.
-                ValidationKind::RangeI64 {
-                    min: f.min,
-                    max: f.max,
-                }
-            },
+            integer_validation(f.min, f.max),
         ),
         T::Select => (
             ObjectFieldWidget::Select {
@@ -466,5 +453,121 @@ mod tests {
             true
         )
         .is_err());
+    }
+
+    #[test]
+    fn bool_string_and_signed_integer_settings_enforce_types_and_bounds() {
+        let mut signed = contrib("offset", SettingType::Integer);
+        signed.min = Some(-10);
+        signed.max = Some(5);
+
+        let unbounded = contrib("delta", SettingType::Integer);
+
+        let descriptors = plugin_field_descriptors(
+            "acme.kit",
+            &[
+                contrib("enabled", SettingType::Bool),
+                contrib("label", SettingType::String),
+                signed,
+                unbounded,
+            ],
+        );
+
+        assert_eq!(descriptors[0].validation, ValidationKind::BoolValue);
+        assert_eq!(descriptors[1].validation, ValidationKind::StringValue);
+        assert_eq!(
+            descriptors[2].validation,
+            ValidationKind::RangeI64 {
+                min: Some(-10),
+                max: Some(5)
+            }
+        );
+        assert_eq!(
+            descriptors[3].validation,
+            ValidationKind::RangeI64 {
+                min: None,
+                max: None
+            }
+        );
+
+        // Wrong JSON types and null on Global must be rejected.
+        for bad in [
+            json!({ "plugin:acme.kit": { "enabled": "yes" } }),
+            json!({ "plugin:acme.kit": { "enabled": null } }),
+            json!({ "plugin:acme.kit": { "label": 42 } }),
+            json!({ "plugin:acme.kit": { "label": null } }),
+            json!({ "plugin:acme.kit": { "offset": -11 } }),
+            json!({ "plugin:acme.kit": { "offset": 6 } }),
+            json!({ "plugin:acme.kit": { "offset": "0" } }),
+            json!({ "plugin:acme.kit": { "delta": "nan" } }),
+        ] {
+            assert!(
+                super::super::validate_patch_with(
+                    &descriptors,
+                    &bad,
+                    super::super::Scope::Global,
+                    true,
+                )
+                .is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        // Valid values including negative integers for signed and unbounded fields pass.
+        for good in [
+            json!({ "plugin:acme.kit": { "enabled": true } }),
+            json!({ "plugin:acme.kit": { "label": "ok" } }),
+            json!({ "plugin:acme.kit": { "offset": -10 } }),
+            json!({ "plugin:acme.kit": { "offset": 5 } }),
+            json!({ "plugin:acme.kit": { "delta": -999 } }),
+        ] {
+            assert!(
+                super::super::validate_patch_with(
+                    &descriptors,
+                    &good,
+                    super::super::Scope::Global,
+                    true,
+                )
+                .is_ok(),
+                "expected acceptance for {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn object_list_unbounded_integer_accepts_negatives() {
+        let mut field = gato_plugin_api::ObjectFieldContribution {
+            key: "delta".to_string(),
+            label: String::new(),
+            description: String::new(),
+            value_type: gato_plugin_api::ObjectFieldType::Integer,
+            required: false,
+            options: Vec::new(),
+            min: None,
+            max: None,
+            default: None,
+            multiline: false,
+            option_source: None,
+            depends_on: Vec::new(),
+        };
+        let desc = object_field_descriptor(&field);
+        assert_eq!(
+            desc.validation,
+            ValidationKind::RangeI64 {
+                min: None,
+                max: None
+            }
+        );
+
+        field.min = Some(0);
+        field.max = Some(10);
+        let non_neg = object_field_descriptor(&field);
+        assert_eq!(
+            non_neg.validation,
+            ValidationKind::RangeU64 {
+                min: 0,
+                max: Some(10)
+            }
+        );
     }
 }

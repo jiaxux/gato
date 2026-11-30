@@ -119,7 +119,10 @@ fn parse_stats_line(line: &str) -> Option<(String, ContainerStats)> {
     if name.is_empty() {
         return None;
     }
-    let cpu_percent = cpu.strip_suffix('%')?.trim().parse().ok()?;
+    let cpu_percent: f64 = cpu.strip_suffix('%')?.trim().parse().ok()?;
+    if !cpu_percent.is_finite() || cpu_percent < 0.0 {
+        return None;
+    }
     // MemUsage is "used / limit"; the limit is the container's cap, which no
     // health surface shows today, so only the used side is kept.
     let mem_used_bytes = parse_size(mem.split('/').next()?)?;
@@ -152,7 +155,7 @@ fn parse_size(text: &str) -> Option<u64> {
         "TiB" => 1024f64.powi(4),
         _ => return None,
     };
-    (value >= 0.0).then(|| (value * multiplier).round() as u64)
+    (value.is_finite() && value >= 0.0).then(|| (value * multiplier).round() as u64)
 }
 
 #[cfg(test)]
@@ -198,8 +201,14 @@ mod tests {
             // a live, idle container.
             "aoe-sandbox-a\t--\t-- / --\t0",
             "aoe-sandbox-a\t12.0\t1MiB / 2MiB\t3", // CPU missing its percent
-            "aoe-sandbox-a\t12.0%\t1MiB / 2MiB",   // truncated row
-            "\t12.0%\t1MiB / 2MiB\t3",             // no name
+            "aoe-sandbox-a\tNaN%\t1MiB / 2MiB\t3", // non-finite CPU
+            "aoe-sandbox-a\tinf%\t1MiB / 2MiB\t3",
+            "aoe-sandbox-a\t-inf%\t1MiB / 2MiB\t3",
+            "aoe-sandbox-a\t-1.0%\t1MiB / 2MiB\t3",
+            "aoe-sandbox-a\t1.0%\tNaNMiB / 2MiB\t3",
+            "aoe-sandbox-a\t1.0%\tinfMiB / 2MiB\t3",
+            "aoe-sandbox-a\t12.0%\t1MiB / 2MiB", // truncated row
+            "\t12.0%\t1MiB / 2MiB\t3",           // no name
             "",
         ];
         for line in cases {

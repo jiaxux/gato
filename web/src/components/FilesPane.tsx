@@ -1,7 +1,10 @@
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useFilesIndex } from "./acp/useFilesIndex";
-import { FileContentViewer } from "./diff/FileContentViewer";
+
+const FileContentViewer = lazy(() =>
+  import("./diff/FileContentViewer").then((m) => ({ default: m.FileContentViewer })),
+);
 
 interface Props {
   sessionId: string | null;
@@ -44,7 +47,11 @@ export function FilesPane({ sessionId }: Props) {
   }
 
   if (selected) {
-    return <FileContentViewer sessionId={sessionId} filePath={selected} onBack={() => handleBack(selected)} />;
+    return (
+      <Suspense fallback={null}>
+        <FileContentViewer sessionId={sessionId} filePath={selected} onBack={() => handleBack(selected)} />
+      </Suspense>
+    );
   }
 
   return (

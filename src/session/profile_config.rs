@@ -118,6 +118,7 @@ pub fn save_profile_config(profile: &str, config: &ProfileConfig) -> Result<()> 
 }
 
 struct CachedResolvedConfig {
+    entry_gen: u64,
     global_gen: u64,
     profile_stamp: super::lua_config::FileStamp,
     cityhall_mode: bool,
@@ -126,13 +127,53 @@ struct CachedResolvedConfig {
 
 const RESOLVED_CONFIG_CACHE_MAX_ENTRIES: usize = 32;
 
+static RESOLVED_ENTRY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static RESOLVED_CONFIG_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, String), CachedResolvedConfig>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Tracks the last `entry_gen` installed into `tmux::status_rules` per profile
+/// so `resolve_config` cache hits skip redundant write locks and regex
+/// recompilations.
+static LAST_INSTALLED_STATUS_RULES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 pub(crate) fn invalidate_profile_config_cache() {
-    if let Ok(mut cache) = RESOLVED_CONFIG_CACHE.lock() {
+    {
+        let mut cache = RESOLVED_CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         cache.clear();
+    }
+    {
+        let mut installed = LAST_INSTALLED_STATUS_RULES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        installed.clear();
+    }
+}
+
+fn ensure_status_rules_installed(profile: &str, entry_gen: u64, config: &Config) {
+    {
+        let installed = LAST_INSTALLED_STATUS_RULES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if installed.get(profile) == Some(&entry_gen) {
+            return;
+        }
+    }
+    crate::tmux::status_rules::install_from_config(profile, config);
+    {
+        let mut installed = LAST_INSTALLED_STATUS_RULES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if installed.len() >= RESOLVED_CONFIG_CACHE_MAX_ENTRIES && !installed.contains_key(profile)
+        {
+            installed.clear();
+        }
+        installed.insert(profile.to_string(), entry_gen);
     }
 }
 
@@ -172,24 +213,33 @@ pub fn resolve_config(profile: &str) -> Result<Config> {
     let cityhall_mode = std::env::var_os("AOE_CITYHALL_MODE").is_some();
     let cache_key = (app_dir, profile.to_string());
 
-    {
-        let cache = RESOLVED_CONFIG_CACHE
+    let cached_hit = {
+        let mut cache = RESOLVED_CONFIG_CACHE
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(cached) = cache.get(&cache_key) {
+        cache.get_mut(&cache_key).and_then(|cached| {
             if cached.global_gen == global_gen
-                && cached.profile_stamp == profile_stamp
                 && cached.cityhall_mode == cityhall_mode
+                && cached
+                    .profile_stamp
+                    .matches_and_upgrade(&profile_stamp, &profile_path)
             {
-                crate::tmux::status_rules::install_from_config(profile, &cached.config);
-                return Ok(cached.config.clone());
+                Some((cached.entry_gen, cached.config.clone()))
+            } else {
+                None
             }
-        }
+        })
+    };
+
+    if let Some((entry_gen, config)) = cached_hit {
+        ensure_status_rules_installed(profile, entry_gen, &config);
+        return Ok(config);
     }
 
     let profile_config = load_profile_config(profile)?;
     let mut config = merge_configs(global, &profile_config);
     apply_cityhall_overrides(&mut config);
+    let entry_gen = RESOLVED_ENTRY_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     {
         let mut cache = RESOLVED_CONFIG_CACHE
             .lock()
@@ -200,6 +250,7 @@ pub fn resolve_config(profile: &str) -> Result<Config> {
         cache.insert(
             cache_key,
             CachedResolvedConfig {
+                entry_gen,
                 global_gen,
                 profile_stamp,
                 cityhall_mode,
@@ -208,10 +259,10 @@ pub fn resolve_config(profile: &str) -> Result<Config> {
         );
     }
     // (Re)install the declarative status-rule registry from the effective
-    // config. The status poll hot path never loads config, so this resolve,
-    // which every polling surface passes through at startup, is where
-    // `[[agents.<name>.status_rules]]` edits become visible.
-    crate::tmux::status_rules::install_from_config(profile, &config);
+    // config outside the cache lock. The status poll hot path never loads
+    // config, so this resolve, which every polling surface passes through at
+    // startup, is where `[[agents.<name>.status_rules]]` edits become visible.
+    ensure_status_rules_installed(profile, entry_gen, &config);
     Ok(config)
 }
 
@@ -230,8 +281,14 @@ pub fn resolve_config_or_warn(profile: &str) -> Config {
             // Keep the status-rule registry consistent with the config the
             // caller proceeds with: a failed resolve must not leave this
             // profile's rules from an earlier successful resolve installed.
-            // Only this profile's entries are cleared; other profiles' rules
-            // are untouched.
+            // Clear the last-installed marker so a later successful resolve
+            // will reinstall.
+            {
+                let mut installed = LAST_INSTALLED_STATUS_RULES
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                installed.remove(profile);
+            }
             crate::tmux::status_rules::install_from_config(profile, &fallback);
             fallback
         }
@@ -255,13 +312,31 @@ pub fn merge_configs(global: Config, profile: &ProfileConfig) -> Config {
 /// arrays replace), and deserialize back into a typed [`Config`].
 ///
 /// This works for every section without per-field arms, so adding a config
-/// field never touches a merge function. The deserialize is infallible in
-/// practice because every override-writing path (file load, server PATCH, TUI)
-/// type-checks against the schema first; see `validate_overrides_typecheck`.
+/// field never touches a merge function. If unchecked or incompatible
+/// overrides fail to deserialize, logs a warning and returns `global.clone()`
+/// rather than panicking.
 pub fn merge_configs_generic(global: &Config, overrides: &serde_json::Value) -> Config {
-    let mut base = serde_json::to_value(global).expect("Config serializes to JSON");
+    let mut base = match serde_json::to_value(global) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                target: "session.profile",
+                "Failed to serialize global config during merge: {e}"
+            );
+            return global.clone();
+        }
+    };
     crate::session::settings_schema::merge_json(&mut base, overrides);
-    serde_json::from_value(base).expect("merged config deserializes")
+    match serde_json::from_value(base) {
+        Ok(merged) => merged,
+        Err(e) => {
+            tracing::warn!(
+                target: "session.profile",
+                "Failed to deserialize merged config overrides; keeping global config: {e}"
+            );
+            global.clone()
+        }
+    }
 }
 
 /// Validate Docker volume format (`host:container[:options]`)
@@ -1013,5 +1088,14 @@ mod tests {
 
         let after_cityhall = resolve_config(profile).unwrap();
         assert_eq!(after_cityhall.acp.max_concurrent_workers, 11);
+    }
+
+    #[test]
+    fn merge_configs_generic_returns_global_instead_of_panicking_on_bad_override() {
+        let mut global = Config::default();
+        global.default_profile = "work".to_string();
+        let bad_override = json!({ "worktree": { "enabled": "not-a-bool" } });
+        let merged = merge_configs_generic(&global, &bad_override);
+        assert_eq!(merged.default_profile, "work");
     }
 }

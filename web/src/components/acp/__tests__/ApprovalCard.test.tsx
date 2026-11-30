@@ -6,7 +6,7 @@
 // <pre> or the word "null".
 
 import { describe, expect, it, vi } from "vitest";
-import { render } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ApprovalCard } from "../ApprovalCard";
 import type { Approval } from "../../../lib/acpTypes";
 
@@ -36,5 +36,21 @@ describe("ApprovalCard args rendering (#1713)", () => {
     const { container } = render(<ApprovalCard approval={approvalWith('{"path":"/tmp/x"}')} onResolve={vi.fn()} />);
     expect(container.textContent).toContain("/tmp/x");
     expect(container.textContent).not.toContain("No raw args provided by agent.");
+  });
+});
+
+describe("ApprovalCard retry after a failed resolve (P0)", () => {
+  it("keeps Allow enabled in the rolled-back phase and resolves on retry", async () => {
+    const onResolve = vi.fn().mockRejectedValueOnce(new Error("503")).mockResolvedValueOnce(undefined);
+    render(<ApprovalCard approval={approvalWith('{"path":"/tmp/x"}')} onResolve={onResolve} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    });
+    const allow = screen.getByRole("button", { name: "Allow" }) as HTMLButtonElement;
+    expect(allow.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(allow);
+    });
+    expect(onResolve).toHaveBeenCalledTimes(2);
   });
 });

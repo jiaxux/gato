@@ -18,6 +18,12 @@ use super::instance::SandboxInfo;
 /// Subdirectory name inside each agent's config dir for sandbox config.
 const SANDBOX_SUBDIR: &str = "sandbox";
 
+/// Generic sentinel written into non-Codex sandbox directories once AoE has
+/// seeded them (installed sandbox status hooks and folder trust), so periodic
+/// `refresh_shared_agent_configs` calls do not overwrite hook-bearing configs
+/// for non-Claude agents that never create Claude's `projects/` subdirectory.
+const SANDBOX_SEEDED_SENTINEL: &str = ".aoe-sandbox-seeded";
+
 /// Content seeded into the Claude sandbox `.sandbox-gitconfig`. Scoped to github.com;
 /// the helper emits credentials only on `get` and only when GH_TOKEN is non-empty, so
 /// other remotes and sessions without a forwarded token fall through to normal git
@@ -339,17 +345,15 @@ fn sync_agent_config(
         }
     }
 
-    // If the sandbox already has a "projects/" subdirectory, a prior container
-    // session ran and created state we must not overwrite (e.g. settings.json,
-    // statsig/, session metadata). Only seed files, copy_dirs, and keychain
-    // credentials are still synced; the general top-level file copy is skipped.
-    //
-    // Why "projects/"? Claude Code creates this directory on first run to store
-    // per-project session data. Its presence reliably indicates the container
-    // has been used before. If this sentinel changes upstream, container restarts
-    // would fall back to the old behavior of re-copying all host files (safe,
-    // just potentially overwriting container-side customizations).
-    let has_prior_data = sandbox_dir.join("projects").exists();
+    // If the sandbox already has prior session state (Claude's "projects/"
+    // subdirectory or AoE's generic seeded sentinel written for all non-Codex
+    // agents after hooks and folder trust are installed), skip general top-level
+    // file copies and `copy_dirs` so periodic/restart refreshes do not clobber
+    // container customizations, `/tmp/aoe-hooks` sandbox hooks, or Gemini
+    // folder trust. Seed files, keychain credentials, and managed skills still
+    // sync.
+    let has_prior_data =
+        sandbox_dir.join("projects").exists() || sandbox_dir.join(SANDBOX_SEEDED_SENTINEL).exists();
     if has_prior_data {
         tracing::info!(target: "session.profile",
             "sync_agent_config: sandbox={} has prior session data, skipping general file copy",
@@ -475,14 +479,23 @@ fn rewrite_plugin_value_paths(
     container_home: &str,
     changed: &mut bool,
 ) {
+    let host_home_trimmed = host_home.trim_end_matches('/');
+    let container_home_trimmed = container_home.trim_end_matches('/');
     match value {
         serde_json::Value::Object(map) => {
             for (key, val) in map.iter_mut() {
                 if key == "installLocation" || key == "installPath" {
                     if let serde_json::Value::String(path) = val {
-                        if path.starts_with(host_home) {
-                            *path = format!("{}{}", container_home, &path[host_home.len()..]);
-                            *changed = true;
+                        if !host_home_trimmed.is_empty() {
+                            if path == host_home_trimmed {
+                                *path = container_home_trimmed.to_string();
+                                *changed = true;
+                            } else if let Some(suffix) = path.strip_prefix(host_home_trimmed) {
+                                if suffix.starts_with('/') {
+                                    *path = format!("{}{}", container_home_trimmed, suffix);
+                                    *changed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -646,6 +659,25 @@ fn should_overwrite_credential(existing_content: &str, incoming_content: &str) -
     }
 }
 
+/// Atomically write an OAuth/secret file with owner-only (`0o600`) permissions.
+#[cfg(any(target_os = "macos", test))]
+fn write_secret_file(dest: &Path, content: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if dest.exists() {
+            let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    super::atomic_write(dest, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// Extract credentials from the macOS Keychain and write to a file.
 /// Returns Ok(true) if credentials were written, Ok(false) if not available.
 #[cfg(target_os = "macos")]
@@ -714,7 +746,7 @@ fn extract_keychain_credential(service: &str, dest: &Path) -> Result<bool> {
         }
     }
 
-    std::fs::write(dest, trimmed)?;
+    write_secret_file(dest, trimmed.as_bytes())?;
     tracing::debug!(target: "session.profile",
         "Extracted keychain credential for '{}' -> {}",
         service,
@@ -767,10 +799,29 @@ fn seed_legacy_codex_auth(sandbox_dir: &Path, home: &Path) {
 
 /// Sync a single agent's host config into its sandbox directory.
 /// Handles config file sync, keychain credential extraction, and home-level seed files.
+#[cfg_attr(not(test), allow(dead_code))]
 fn prepare_sandbox_dir(
     mount: &AgentConfigMount,
     home: &Path,
     instance_id: Option<&str>,
+) -> Result<PathBuf> {
+    let config = crate::session::config::Config::load_or_warn();
+    let app_dir = crate::session::get_app_dir().ok();
+    prepare_sandbox_dir_with_skills(
+        mount,
+        home,
+        instance_id,
+        config.skills.auto_propagate,
+        app_dir.as_deref(),
+    )
+}
+
+fn prepare_sandbox_dir_with_skills(
+    mount: &AgentConfigMount,
+    home: &Path,
+    instance_id: Option<&str>,
+    auto_propagate_skills: bool,
+    app_dir: Option<&Path>,
 ) -> Result<PathBuf> {
     let host_dir = home.join(mount.host_rel);
     let sandbox_dir = sandbox_dir_for(mount, home, instance_id)?;
@@ -872,18 +923,25 @@ fn prepare_sandbox_dir(
         }
     }
 
-    let config = crate::session::config::Config::load_or_warn();
-    let app_dir = crate::session::get_app_dir().ok();
     if let Some(app_dir) = app_dir {
-        sync_managed_skills_into_sandbox(
-            mount,
-            &sandbox_dir,
-            &app_dir,
-            config.skills.auto_propagate,
-        );
+        sync_managed_skills_into_sandbox(mount, &sandbox_dir, app_dir, auto_propagate_skills);
     }
 
     Ok(sandbox_dir)
+}
+
+fn mark_sandbox_seeded(sandbox_dir: &Path) {
+    let sentinel = sandbox_dir.join(SANDBOX_SEEDED_SENTINEL);
+    if !sentinel.exists() {
+        if let Err(e) = std::fs::write(&sentinel, b"") {
+            tracing::warn!(
+                target: "session.profile",
+                "Failed to write sandbox seeded sentinel {}: {}",
+                sentinel.display(),
+                e
+            );
+        }
+    }
 }
 
 /// Reconcile AoE-managed skills into this agent's sandbox skills dir (#3053).
@@ -1087,11 +1145,19 @@ fn compute_workspace_volume_paths(
         common = common_ancestor(&common, repo_path);
     }
 
+    fn workspace_container_path(rel: &Path) -> String {
+        if rel.as_os_str().is_empty() {
+            "/workspace".to_string()
+        } else {
+            format!("/workspace/{}", rel.display())
+        }
+    }
+
     // Mount workspace dir
     let ws_rel = workspace_canonical
         .strip_prefix(&common)
         .unwrap_or(&workspace_canonical);
-    let ws_container = format!("/workspace/{}", ws_rel.display());
+    let ws_container = workspace_container_path(ws_rel);
 
     let mut volumes = vec![VolumeMount {
         host_path: workspace_canonical.to_string_lossy().to_string(),
@@ -1102,7 +1168,7 @@ fn compute_workspace_volume_paths(
     // Mount each main repo (needed for .git/worktrees/ references)
     for repo_path in &main_repo_paths {
         let repo_rel = repo_path.strip_prefix(&common).unwrap_or(repo_path);
-        let repo_container = format!("/workspace/{}", repo_rel.display());
+        let repo_container = workspace_container_path(repo_rel);
 
         // Skip if already covered by the workspace mount
         if repo_path.starts_with(&workspace_canonical) {
@@ -1125,13 +1191,23 @@ pub(crate) fn refresh_shared_agent_configs() {
     let Some(home) = dirs::home_dir() else {
         return;
     };
+    let auto_propagate_skills = crate::session::config::Config::load_or_warn()
+        .skills
+        .auto_propagate;
+    let app_dir = crate::session::get_app_dir().ok();
 
     for mount in AGENT_CONFIG_MOUNTS {
         if mount.tool_name == "codex" {
             continue;
         }
 
-        match prepare_sandbox_dir(mount, &home, None) {
+        match prepare_sandbox_dir_with_skills(
+            mount,
+            &home,
+            None,
+            auto_propagate_skills,
+            app_dir.as_deref(),
+        ) {
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(target: "session.profile",
@@ -1203,7 +1279,14 @@ fn refresh_codex_sandbox_dir(
     hooks_enabled: bool,
     profile_config: &super::config::Config,
 ) {
-    match prepare_sandbox_dir(mount, home, Some(instance_id)) {
+    let app_dir = crate::session::get_app_dir().ok();
+    match prepare_sandbox_dir_with_skills(
+        mount,
+        home,
+        Some(instance_id),
+        profile_config.skills.auto_propagate,
+        app_dir.as_deref(),
+    ) {
         Ok(sandbox_dir) => {
             if hooks_enabled && should_refresh_codex_hooks(mount, &sandbox_dir, home) {
                 refresh_codex_sandbox_hooks(mount, &sandbox_dir, profile_config);
@@ -1281,7 +1364,9 @@ fn apply_folder_trust_config(
             container_workspace_path,
         ),
         ("gemini", ".gemini") if is_yolo_mode => {
-            crate::hooks::disable_gemini_folder_trust(&sandbox_dir.join("settings.json"))
+            crate::hooks::disable_gemini_folder_trust(&sandbox_dir.join("settings.json"))?;
+            mark_sandbox_seeded(sandbox_dir);
+            Ok(())
         }
         ("claude", ".claude") => crate::hooks::trust_claude_project(
             &sandbox_dir.join(".claude.json"),
@@ -1308,11 +1393,27 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
     let active_agent = resolve_active_agent(tool, detect_as, &session_config);
     let config_tool = active_agent.map_or(tool, |agent| agent.name);
 
+    ensure_folder_trust_config_for_tool(
+        config_tool,
+        &home,
+        instance_id,
+        container_workspace_path,
+        is_yolo_mode,
+    );
+}
+
+fn ensure_folder_trust_config_for_tool(
+    config_tool: &str,
+    home: &Path,
+    instance_id: &str,
+    container_workspace_path: &str,
+    is_yolo_mode: bool,
+) {
     for mount in AGENT_CONFIG_MOUNTS
         .iter()
         .filter(|m| m.tool_name == config_tool)
     {
-        let sandbox_dir = match sandbox_dir_for(mount, &home, Some(instance_id)) {
+        let sandbox_dir = match sandbox_dir_for(mount, home, Some(instance_id)) {
             Ok(dir) => dir,
             Err(e) => {
                 tracing::warn!(target: "session.profile",
@@ -1453,6 +1554,28 @@ pub(crate) fn has_glob_metachars(entry: &str) -> bool {
     entry.contains(['*', '?', '[', ']'])
 }
 
+/// Reject `volume_ignores` entries that attempt absolute mounts or parent
+/// directory traversal (`..`). Repo configs can set `volume_ignores`, so
+/// accepting `/...` or `..` would let a checked-out repo probe arbitrary host
+/// directories via glob expansion or mount volumes outside `/workspace`.
+fn is_safe_volume_ignore_entry(entry: &str) -> bool {
+    if entry.is_empty() || entry.starts_with('/') || entry.starts_with('\\') || entry.contains('\0')
+    {
+        return false;
+    }
+    if entry.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    !Path::new(entry).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::ParentDir
+        )
+    })
+}
+
 /// Expand one glob `volume_ignores` entry against the host filesystem under each
 /// mounted workspace root, returning the container-side mount paths for every
 /// directory that matches right now.
@@ -1464,10 +1587,22 @@ pub(crate) fn has_glob_metachars(entry: &str) -> bool {
 /// host prefix is escaped so a literal `[` in the real path isn't treated as a
 /// character class.
 fn expand_glob_ignore(entry: &str, roots: &[(String, String)]) -> Vec<String> {
+    if !is_safe_volume_ignore_entry(entry) {
+        tracing::warn!(
+            target: "session.profile",
+            "Ignoring unsafe volume_ignores glob '{}': must be a relative path without '..'",
+            entry
+        );
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for (host_base, container_base) in roots {
         let host_trimmed = host_base.trim_end_matches('/');
-        let pattern = format!("{}/{}", glob::Pattern::escape(host_trimmed), entry);
+        let Ok(canonical_host_base) = std::fs::canonicalize(host_trimmed) else {
+            continue;
+        };
+        let canonical_host_str = canonical_host_base.to_string_lossy();
+        let pattern = format!("{}/{}", glob::Pattern::escape(&canonical_host_str), entry);
         let matches = match glob::glob(&pattern) {
             Ok(m) => m,
             Err(e) => {
@@ -1479,6 +1614,7 @@ fn expand_glob_ignore(entry: &str, roots: &[(String, String)]) -> Vec<String> {
                 continue;
             }
         };
+        let container_trimmed = container_base.trim_end_matches('/');
         for matched in matches {
             let path = match matched {
                 Ok(p) => p,
@@ -1487,17 +1623,26 @@ fn expand_glob_ignore(entry: &str, roots: &[(String, String)]) -> Vec<String> {
                     continue;
                 }
             };
-            if !path.is_dir() {
+            let Ok(canonical_match) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canonical_match.is_dir() {
                 continue;
             }
-            let Ok(rel) = path.strip_prefix(host_trimmed) else {
+            let Ok(rel) = canonical_match.strip_prefix(&canonical_host_base) else {
+                tracing::warn!(
+                    target: "session.profile",
+                    "Skipping volume_ignores glob '{}' match outside workspace root: {}",
+                    entry,
+                    canonical_match.display()
+                );
                 continue;
             };
             let rel = rel.to_string_lossy();
             if rel.is_empty() {
                 continue;
             }
-            out.push(format!("{}/{}", container_base, rel));
+            out.push(format!("{}/{}", container_trimmed, rel));
         }
     }
     out
@@ -1650,38 +1795,40 @@ pub(crate) fn build_container_config(
     let mut volumes = project_volumes;
 
     let sandbox_config = {
-        match super::repo_config::resolve_config_with_repo(&resolved_profile, project_path) {
-            Ok(c) => {
-                tracing::debug!(target: "session.profile",
-                    "Loaded sandbox config: extra_volumes={:?}, mount_ssh={}, volume_ignores={:?}",
-                    c.sandbox.extra_volumes,
-                    c.sandbox.mount_ssh,
-                    c.sandbox.volume_ignores
-                );
-                c.sandbox
+        let config_path = super::repo_config::repo_config_source_path(project_path);
+        let mut merged = match super::repo_config::load_repo_config(&config_path) {
+            Ok(Some(repo_config)) => {
+                super::repo_config::merge_repo_config(profile_config.clone(), &repo_config)
             }
+            Ok(None) => profile_config.clone(),
             Err(e) => {
-                tracing::warn!(target: "session.profile", "Failed to load config, using defaults: {}", e);
-                Default::default()
+                tracing::warn!(
+                    target: "session.profile",
+                    "Failed to load repo config at '{}', preserving profile sandbox config: {}",
+                    config_path.display(),
+                    e
+                );
+                profile_config.clone()
             }
-        }
+        };
+        super::profile_config::apply_cityhall_overrides(&mut merged);
+        tracing::debug!(target: "session.profile",
+            "Loaded sandbox config: extra_volumes={:?}, mount_ssh={}, volume_ignores={:?}",
+            merged.sandbox.extra_volumes,
+            merged.sandbox.mount_ssh,
+            merged.sandbox.volume_ignores
+        );
+        merged.sandbox
     };
 
     const CONTAINER_HOME: &str = "/root";
 
     let mut environment = collect_environment(&sandbox_config, sandbox_info);
-    if !environment.iter().any(|entry| entry.key() == "CODEX_HOME") {
-        if let Some(codex_home) = managed_codex_home(
-            agent_selection.tool,
-            agent_selection.detect_as,
-            profile,
-            instance_id,
-        )? {
-            environment.push(EnvEntry::Literal {
-                key: "CODEX_HOME".to_string(),
-                value: codex_home,
-            });
-        }
+    if !environment.iter().any(|entry| entry.key() == "CODEX_HOME") && config_tool == "codex" {
+        environment.push(EnvEntry::Literal {
+            key: "CODEX_HOME".to_string(),
+            value: format!("/root/.codex/{instance_id}"),
+        });
     }
 
     // Bind-mount the session's managed artifact dir and point the agent at it
@@ -1759,16 +1906,20 @@ pub(crate) fn build_container_config(
     // Sync host agent config into a sandbox directory per agent and
     // bind-mount it read-write. Only mount the config for the active tool.
     // Agent definitions are in AGENT_CONFIG_MOUNTS -- add new agents there, not here.
+    let app_dir = crate::session::get_app_dir().ok();
+    let mut prepared_shared_sandbox_dirs: Vec<PathBuf> = Vec::new();
     for mount in AGENT_CONFIG_MOUNTS
         .iter()
         .filter(|m| m.tool_name == config_tool)
     {
         let container_path = agent_config_container_path(mount, CONTAINER_HOME, &environment);
 
-        let sandbox_dir = match prepare_sandbox_dir(
+        let sandbox_dir = match prepare_sandbox_dir_with_skills(
             mount,
             &home,
             (mount.tool_name == "codex").then_some(instance_id),
+            profile_config.skills.auto_propagate,
+            app_dir.as_deref(),
         ) {
             Ok(dir) => dir,
             Err(e) => {
@@ -1780,6 +1931,9 @@ pub(crate) fn build_container_config(
                 continue;
             }
         };
+        if mount.tool_name != "codex" {
+            prepared_shared_sandbox_dirs.push(sandbox_dir.clone());
+        }
 
         tracing::debug!(target: "session.profile",
             "Sandbox dir ready for {}, binding {} -> {}",
@@ -1954,14 +2108,20 @@ pub(crate) fn build_container_config(
         }
     }
 
-    ensure_folder_trust_config_for_active_agent(
-        agent_selection.tool,
-        agent_selection.detect_as,
-        profile,
+    ensure_folder_trust_config_for_tool(
+        config_tool,
+        &home,
         instance_id,
         &workspace_path,
         is_yolo_mode,
     );
+
+    // Mark every prepared shared (non-Codex) sandbox dir as seeded AFTER hooks
+    // and folder trust are installed, so periodic `refresh_shared_agent_configs`
+    // calls preserve them across all agents (not just Claude's `projects/`).
+    for sandbox_dir in &prepared_shared_sandbox_dirs {
+        mark_sandbox_seeded(sandbox_dir);
+    }
 
     // Add extra_volumes from config (host:container format)
     // Also collect container paths to filter conflicting volume_ignores later
@@ -1998,11 +2158,23 @@ pub(crate) fn build_container_config(
     // since Docker needs concrete mount paths when the container starts.
     let mut resolved_ignore_paths: Vec<String> = Vec::new();
     for ignore in &sandbox_config.volume_ignores {
+        if !is_safe_volume_ignore_entry(ignore) {
+            tracing::warn!(
+                target: "session.profile",
+                "Ignoring unsafe volume_ignores entry '{}': must be a relative path without '..'",
+                ignore
+            );
+            continue;
+        }
         if has_glob_metachars(ignore) {
             resolved_ignore_paths.extend(expand_glob_ignore(ignore, &glob_roots));
         } else {
             for base_path in &volume_ignore_bases {
-                resolved_ignore_paths.push(format!("{}/{}", base_path, ignore));
+                resolved_ignore_paths.push(format!(
+                    "{}/{}",
+                    base_path.trim_end_matches('/'),
+                    ignore
+                ));
             }
         }
     }
@@ -2069,21 +2241,24 @@ pub(crate) fn build_container_config(
 
 /// Normalize the configured `sandbox.network` into the value passed to
 /// `--network`. Unset and `bridge` both map to `None` (runtime default, no
-/// flag). `host` is rejected here as defense in depth even though the settings
-/// validator already refuses it, because repo/profile TOML is only
-/// type-checked, not value-validated (a repo config could set it directly, the
-/// concern raised in #2706). Everything else (`none` or a named network) passes
-/// through verbatim.
+/// flag). `host` and namespace-sharing modes (`ns:...`, `container:...`) are
+/// rejected here via [`super::profile_config::validate_network_format`] as
+/// defense in depth even though the settings validator already refuses them,
+/// because repo/profile TOML is only type-checked, not value-validated (a repo
+/// config could set them directly, the concern raised in #2706). Everything
+/// else (`none` or a named network) passes through verbatim.
 fn sanitize_network(network: Option<&str>) -> Option<String> {
     let value = network.map(str::trim).filter(|v| !v.is_empty())?;
-    if value.eq_ignore_ascii_case("bridge") {
-        return None;
-    }
-    if value.eq_ignore_ascii_case("host") {
+    if let Err(reason) = super::profile_config::validate_network_format(value) {
         tracing::warn!(
             target: "session.profile",
-            "Ignoring sandbox.network = \"host\": host network mode defeats sandbox isolation"
+            "Ignoring invalid sandbox.network = {:?}: {}",
+            value,
+            reason
         );
+        return None;
+    }
+    if value.eq_ignore_ascii_case("bridge") {
         return None;
     }
     // Canonicalize the reserved keyword so a "None"/"NONE" config value still
@@ -5694,5 +5869,295 @@ volume_ignores = ["target"]
             "Volume for sess10 must not match the cleanup prefix for sess1: {}",
             vol_sess10
         );
+    }
+
+    #[test]
+    fn test_sanitize_network_rejects_namespace_escapes_and_host() {
+        assert_eq!(sanitize_network(Some("host")), None);
+        assert_eq!(sanitize_network(Some("HOST")), None);
+        assert_eq!(sanitize_network(Some("ns:/proc/1/ns/net")), None);
+        assert_eq!(sanitize_network(Some("container:abc123")), None);
+        assert_eq!(sanitize_network(Some("container:my-app")), None);
+        assert_eq!(sanitize_network(Some("--privileged")), None);
+        assert_eq!(sanitize_network(Some("bridge")), None);
+        assert_eq!(sanitize_network(Some("None")), Some("none".to_string()));
+        assert_eq!(
+            sanitize_network(Some("egress-proxy")),
+            Some("egress-proxy".to_string())
+        );
+    }
+
+    #[test]
+    fn test_volume_ignores_rejects_traversal_and_absolute_paths() {
+        let outer = TempDir::new().unwrap();
+        let secret_dir = outer.path().join("secret");
+        fs::create_dir_all(&secret_dir).unwrap();
+        let repo_dir = outer.path().join("repo");
+        let sub_dir = repo_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let ok_dir = repo_dir.join("packages").join("app").join("node_modules");
+        fs::create_dir_all(&ok_dir).unwrap();
+
+        let roots = vec![(
+            repo_dir.to_string_lossy().to_string(),
+            "/workspace".to_string(),
+        )];
+
+        // Traversal glob must never probe outside repo_dir.
+        assert!(expand_glob_ignore("sub/../../secret", &roots).is_empty());
+        assert!(expand_glob_ignore("sub/../../../*", &roots).is_empty());
+        assert!(expand_glob_ignore("/etc/*", &roots).is_empty());
+        assert!(!is_safe_volume_ignore_entry("../../root/.ssh"));
+        assert!(!is_safe_volume_ignore_entry("/tmp/aoe-hooks"));
+
+        // Symlink inside repo pointing outside repo must also be rejected.
+        #[cfg(unix)]
+        {
+            let link = repo_dir.join("escape-link");
+            std::os::unix::fs::symlink(&secret_dir, &link).unwrap();
+            let expanded = expand_glob_ignore("escape-*", &roots);
+            assert!(
+                expanded.is_empty(),
+                "symlink escaping workspace root must be rejected, got {expanded:?}"
+            );
+        }
+
+        // Legitimate relative glob inside repo still works.
+        assert_eq!(
+            expand_glob_ignore("packages/*/node_modules", &roots),
+            vec!["/workspace/packages/app/node_modules".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_rewrite_plugin_value_paths_respects_directory_boundary() {
+        let mut value = serde_json::json!({
+            "otherUser": {
+                "installLocation": "/Users/alice/.claude/plugins/a",
+                "installPath": "/Users/alberto/.claude/plugins/b"
+            },
+            "sameUser": {
+                "installLocation": "/Users/al/.claude/plugins/c",
+                "installPath": "/Users/al"
+            }
+        });
+        let mut changed = false;
+        rewrite_plugin_value_paths(&mut value, "/Users/al/", "/root/", &mut changed);
+        assert!(changed);
+        assert_eq!(
+            value["otherUser"]["installLocation"],
+            "/Users/alice/.claude/plugins/a"
+        );
+        assert_eq!(
+            value["otherUser"]["installPath"],
+            "/Users/alberto/.claude/plugins/b"
+        );
+        assert_eq!(
+            value["sameUser"]["installLocation"],
+            "/root/.claude/plugins/c"
+        );
+        assert_eq!(value["sameUser"]["installPath"], "/root");
+    }
+
+    #[test]
+    fn test_compute_workspace_volume_paths_no_trailing_slash_when_common_equals_workspace() {
+        let temp = TempDir::new().unwrap();
+        let ws = temp.path().join("workspace");
+        let repo = ws.join("repo-a");
+        fs::create_dir_all(&repo).unwrap();
+        let ws_info = super::super::WorkspaceInfo {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            repos: vec![super::super::WorkspaceRepo {
+                name: "repo-a".to_string(),
+                source_path: repo.to_string_lossy().to_string(),
+                main_repo_path: repo.to_string_lossy().to_string(),
+                worktree_path: repo.to_string_lossy().to_string(),
+                branch: "main".to_string(),
+                managed_by_aoe: true,
+                branch_preexisting: false,
+                base_branch: None,
+                base_branch_override: None,
+            }],
+            created_at: chrono::Utc::now(),
+            cleanup_on_delete: true,
+        };
+        let (volumes, ws_container) = compute_workspace_volume_paths(&ws, &ws_info).unwrap();
+        assert_eq!(ws_container, "/workspace");
+        assert_eq!(volumes[0].container_path, "/workspace");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_secret_file_is_atomic_and_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        // Pre-seed with looser 0o644 permissions to confirm tightening.
+        fs::write(&cred, "old").unwrap();
+        fs::set_permissions(&cred, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_secret_file(&cred, br#"{"token":"secret"}"#).unwrap();
+        assert_eq!(fs::read_to_string(&cred).unwrap(), r#"{"token":"secret"}"#);
+        let mode = fs::metadata(&cred).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_build_container_config_preserves_profile_sandbox_on_malformed_repo_toml() {
+        let (_hg, _, _tmp_base) = BaseGuard::ready();
+        let temp_home = TempDir::new().unwrap();
+        std::env::set_var("HOME", temp_home.path());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        std::env::set_var("XDG_CONFIG_HOME", temp_home.path().join(".config"));
+
+        let mut profile_cfg = super::super::profile_config::ProfileConfig::default();
+        profile_cfg.overrides.insert(
+            "sandbox".to_string(),
+            serde_json::json!({
+                "memory_limit": "4g",
+                "network": "egress-net",
+                "volume_ignores": ["node_modules", "../../root/.ssh"]
+            }),
+        );
+        super::super::profile_config::save_profile_config("malformed-repo-test", &profile_cfg)
+            .unwrap();
+
+        let project_dir = TempDir::new().unwrap();
+        git2::Repository::init(project_dir.path()).unwrap();
+        let repo_aoe_dir = project_dir.path().join(".agent-of-empires");
+        fs::create_dir_all(&repo_aoe_dir).unwrap();
+        fs::write(repo_aoe_dir.join("config.toml"), "this = = broken toml").unwrap();
+
+        let sandbox_info = SandboxInfo {
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "test-container".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            container_workdir: None,
+        };
+        let instance_id = "malformed-repo-profile-fallback";
+        let cfg = build_container_config(
+            project_dir.path().to_str().unwrap(),
+            &sandbox_info,
+            ContainerAgentSelection::new("claude", None),
+            false,
+            instance_id,
+            None,
+            "malformed-repo-test",
+        )
+        .unwrap();
+
+        assert_eq!(cfg.memory_limit.as_deref(), Some("4g"));
+        assert_eq!(cfg.network.as_deref(), Some("egress-net"));
+        assert!(cfg
+            .anonymous_volumes
+            .iter()
+            .any(|v| v.ends_with("/node_modules")));
+        assert!(
+            !cfg.anonymous_volumes.iter().any(|v| v.contains("..")),
+            "traversal literal volume_ignores must be rejected: {:?}",
+            cfg.anonymous_volumes
+        );
+        crate::hooks::cleanup_hook_status_dir(instance_id);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_refresh_shared_agent_configs_preserves_hooks_and_gemini_trust_for_all_non_claude_agents(
+    ) {
+        let (_hg, _, _tmp_base) = BaseGuard::ready();
+        let temp_home = TempDir::new().unwrap();
+        std::env::set_var("HOME", temp_home.path());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        std::env::set_var("XDG_CONFIG_HOME", temp_home.path().join(".config"));
+
+        let project_dir = TempDir::new().unwrap();
+        git2::Repository::init(project_dir.path()).unwrap();
+
+        // Seed host config files for every non-Claude hooked agent so a broken
+        // refresh would overwrite their sandbox config files from host.
+        let host_files: &[(&str, &str)] = &[
+            (".gemini/settings.json", r#"{"theme":"host"}"#),
+            (".cursor/settings.json", r#"{"theme":"host"}"#),
+            (".qwen/settings.json", r#"{"theme":"host"}"#),
+            (".hermes/config.yaml", "model: host\n"),
+            (".kimi-code/config.toml", "model = \"host\"\n"),
+            (".gemini/config/hooks.json", r#"{"hooks":{}}"#),
+            (
+                ".kiro/agents/aoe-hooks.json",
+                r#"{"name":"aoe-hooks","hooks":{}}"#,
+            ),
+        ];
+        for (rel, content) in host_files {
+            let p = temp_home.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, content).unwrap();
+        }
+
+        let sandbox_info = SandboxInfo {
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "test-container".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            container_workdir: None,
+        };
+
+        let agents_to_check: &[(&str, &str, bool)] = &[
+            ("gemini", ".gemini/sandbox/settings.json", true),
+            ("cursor", ".cursor/sandbox/settings.json", false),
+            ("qwen", ".qwen/sandbox/settings.json", false),
+            ("hermes", ".hermes/sandbox/config.yaml", false),
+            ("kimi", ".kimi-code/sandbox/config.toml", false),
+            ("antigravity", ".gemini/config/sandbox/hooks.json", false),
+            ("kiro", ".kiro/sandbox/agents/aoe-hooks.json", false),
+        ];
+
+        for &(tool, _, is_yolo) in agents_to_check {
+            let instance_id = format!("refresh-preserve-{tool}");
+            build_container_config(
+                project_dir.path().to_str().unwrap(),
+                &sandbox_info,
+                ContainerAgentSelection::new(tool, None),
+                is_yolo,
+                &instance_id,
+                None,
+                "",
+            )
+            .unwrap();
+        }
+
+        // Simulate periodic refresh from status_poller.
+        refresh_shared_agent_configs();
+
+        for &(tool, sandbox_hook_rel, is_yolo) in agents_to_check {
+            let path = temp_home.path().join(sandbox_hook_rel);
+            let content = fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!(
+                    "{tool} sandbox hook file {} missing after refresh: {e}",
+                    path.display()
+                )
+            });
+            assert!(
+                content.contains("aoe-hooks"),
+                "{tool} sandbox hooks wiped by refresh_shared_agent_configs: {content}"
+            );
+            if tool == "gemini" && is_yolo {
+                let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+                assert_eq!(
+                    parsed["security"]["folderTrust"]["enabled"].as_bool(),
+                    Some(false),
+                    "Gemini folder trust must survive refresh_shared_agent_configs"
+                );
+            }
+            crate::hooks::cleanup_hook_status_dir(&format!("refresh-preserve-{tool}"));
+        }
     }
 }

@@ -19,6 +19,8 @@ interface GridState {
   grid: TokenGrid;
   /** The file path this grid was tokenized for. */
   path: string;
+  /** The hunks reference this grid was tokenized for. */
+  hunks: RichDiffHunk[];
 }
 
 export interface HighlightResult {
@@ -103,7 +105,7 @@ export function useHighlightedLines(hunks: RichDiffHunk[], filePath: string): Hi
         // Determine the language id from the first registration.
         const langId = (langs[0] as { name?: string }).name;
         if (!langId) {
-          setState({ grid: [], path: filePath });
+          setState({ grid: [], path: filePath, hunks });
           return;
         }
 
@@ -156,7 +158,7 @@ export function useHighlightedLines(hunks: RichDiffHunk[], filePath: string): Hi
         }
 
         if (isMountedRef.current && reqId === requestRef.current) {
-          setState({ grid: result, path: filePath });
+          setState({ grid: result, path: filePath, hunks });
         }
       } catch (err) {
         // Theme load, grammar import, or highlighter init failed.
@@ -166,13 +168,13 @@ export function useHighlightedLines(hunks: RichDiffHunk[], filePath: string): Hi
         // unhandled rejection would leave loading=true forever.
         if (isMountedRef.current && reqId === requestRef.current) {
           console.error("useHighlightedLines: highlighter failed", err);
-          setState({ grid: [], path: filePath });
+          setState({ grid: [], path: filePath, hunks });
         }
       }
     })();
   }, [hunks, filePath, overLimit, shiki.theme, shiki.appearance]);
 
-  // Only return the grid if it matches the current file path and size guard.
-  const tokens = !overLimit && state && state.path === filePath ? state.grid : null;
+  // Only return the grid if it matches the current file path, hunks ref, and size guard.
+  const tokens = !overLimit && state && state.path === filePath && state.hunks === hunks ? state.grid : null;
   return { tokens };
 }

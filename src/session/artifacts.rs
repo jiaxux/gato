@@ -66,10 +66,7 @@ pub fn session_artifact_dir(instance_id: &str) -> Result<PathBuf> {
 /// so a lexical `..` or an in-dir symlink pointing outside the root cannot
 /// escape: the resolved target simply fails `starts_with(root)`.
 pub fn resolve_artifact_path(instance_id: &str, rel: &str) -> Option<PathBuf> {
-    if super::validate_instance_id(instance_id).is_err() {
-        return None;
-    }
-    let base = artifacts_root().ok()?.join(instance_id);
+    let base = artifact_dir_path(instance_id)?;
     let root = base.canonicalize().ok()?;
     let candidate = base.join(rel.trim_start_matches('/'));
     let resolved = candidate.canonicalize().ok()?;
@@ -77,6 +74,24 @@ pub fn resolve_artifact_path(instance_id: &str, rel: &str) -> Option<PathBuf> {
         Some(resolved)
     } else {
         None
+    }
+}
+
+/// Best-effort cleanup of `<app_dir>/artifacts/<instance_id>` on session purge.
+pub(crate) fn delete_session_artifacts(instance_id: &str) {
+    let Some(path) = artifact_dir_path(instance_id) else {
+        return;
+    };
+    if let Err(e) = fs::remove_dir_all(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::debug!(
+                target: "session.delete",
+                session_id = %instance_id,
+                path = %path.display(),
+                error = %e,
+                "failed to remove session artifact directory"
+            );
+        }
     }
 }
 
@@ -178,5 +193,20 @@ mod tests {
     fn resolve_rejects_unsafe_instance_id() {
         let _tmp = isolate_app_dir();
         assert!(resolve_artifact_path("../etc", "hosts").is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn resolve_does_not_create_missing_artifacts_root() {
+        let _tmp = isolate_app_dir();
+        let root = crate::session::get_app_dir()
+            .unwrap()
+            .join(ARTIFACTS_SUBDIR);
+        assert!(!root.exists());
+        assert!(resolve_artifact_path("missing-session", "file.png").is_none());
+        assert!(
+            !root.exists(),
+            "read-only resolve_artifact_path must not create artifacts root"
+        );
     }
 }

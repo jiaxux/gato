@@ -257,8 +257,15 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     if args.socket.exists() {
         let _ = std::fs::remove_file(&args.socket);
     }
-    let listener = UnixListener::bind(&args.socket)
-        .with_context(|| format!("bind {}", args.socket.display()))?;
+    let listener = match UnixListener::bind(&args.socket)
+        .with_context(|| format!("bind {}", args.socket.display()))
+    {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_file(&control_socket);
+            return Err(e);
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -269,7 +276,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // built entirely from `args`, our pid, and the socket bound above, so it
     // needs no agent handle; saving first means a save failure has no agent
     // process (nor any node/`claude` descendants the adapter might spawn) to
-    // leak, only the socket to remove.
+    // leak, only the sockets to remove.
     let our_pid = std::process::id();
     let record = WorkerRecord::new(
         args.session_id.clone(),
@@ -290,6 +297,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     );
     if let Err(e) = worker_registry::save(&record).context("writing registry record") {
         let _ = std::fs::remove_file(&args.socket);
+        let _ = std::fs::remove_file(&control_socket);
         return Err(e);
     }
 
@@ -321,11 +329,22 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         let label = args.session_id.clone();
         let per_session_log = worker_registry::log_path_for(&args.session_id).ok();
         tokio::spawn(async move {
+            let mut log_file = match per_session_log {
+                Some(path) => tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .await
+                    .ok(),
+                None => None,
+            };
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 debug!(target: "acp.runner.agent.stderr", session = %label, "{line}");
-                if let Some(path) = per_session_log.as_ref() {
-                    append_agent_stderr_line(path, &line);
+                if let Some(file) = log_file.as_mut() {
+                    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+                    let formatted = format!("[{ts}] agent.stderr: {line}\n");
+                    let _ = file.write_all(formatted.as_bytes()).await;
                 }
             }
         });
@@ -502,8 +521,9 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
                 session = %session_id,
                 "shutdown signal received; terminating agent"
             );
-            let _ = agent_child.start_kill();
-            let _ = agent_child.wait().await;
+            worker_registry::delete(&session_id).ok();
+            terminate_agent_process_group(our_pid, &mut agent_child, Duration::from_millis(250))
+                .await;
         }
         reason = &mut watchdog_rx => {
             if let Ok(reason) = reason {
@@ -530,8 +550,11 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
                     warn!(target: "acp.runner", session = %session_id, "control accept task failed: {error}");
                 }
             }
-            let _ = agent_child.start_kill();
-            let _ = agent_child.wait().await;
+            if !preserve_registry {
+                worker_registry::delete(&session_id).ok();
+            }
+            terminate_agent_process_group(our_pid, &mut agent_child, Duration::from_millis(250))
+                .await;
         }
     }
 
@@ -648,23 +671,27 @@ async fn self_terminate_agent_tree(
         worker_registry::delete(session_id).ok();
     }
 
-    // Polite SIGTERM to the agent (node) so a cooperative adapter can
-    // flush; the group SIGKILL below is the guarantee.
+    terminate_agent_process_group(own_pid, agent_child, Duration::from_secs(2)).await;
+}
+
+/// Politely SIGTERM the agent child, wait up to `grace`, then SIGKILL our
+/// entire process group (runner + adapter + grandchildren) when we are the
+/// group leader (falling back to killing just `agent_child`). Callers must
+/// complete any required registry cleanup beforehand because the group SIGKILL
+/// terminates the runner itself too.
+async fn terminate_agent_process_group(own_pid: u32, agent_child: &mut Child, grace: Duration) {
     #[cfg(unix)]
-    if let Some(agent_pid) = agent_child.id() {
+    if let Some(raw) = agent_child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|&p| p > 1)
+    {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
-        let _ = kill(Pid::from_raw(agent_pid as i32), Signal::SIGTERM);
+        let _ = kill(Pid::from_raw(raw), Signal::SIGTERM);
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await;
+    let _ = tokio::time::timeout(grace, agent_child.wait()).await;
 
-    // Final hammer. When the runner is its own process-group leader (via
-    // setsid), SIGKILLing the group reaps the node wrapper and its `claude`
-    // grandchild together, and the runner itself, which is exactly the
-    // intent: nothing is left to clean up. The platform-specific
-    // group-leader check and kill live in `process::worker`. If we are not
-    // the leader (setsid failed) or the platform is non-unix, fall back to
-    // killing just the direct child and exit normally.
     if !crate::process::worker::kill_own_process_group_if_leader(own_pid) {
         let _ = agent_child.start_kill();
         let _ = agent_child.wait().await;
@@ -869,71 +896,70 @@ impl RunnerShared {
     /// Forward a line to the daemon if attached; else buffer. Returns
     /// whether forwarding happened (false → buffered/consumed).
     async fn deliver_line(&self, line: &[u8]) -> bool {
-        // #2976 Phase B: a response to a request the RUNNER issued
-        // (`initialize` / `session/*` during the runner-owned handshake) is
-        // consumed here and never forwarded to the daemon, which drives
-        // those over the control channel and would drop the stray response.
-        // Agent server->client requests (id + method) and notifications
-        // (no id) are not runner responses and fall through to the relay.
-        if let Some(id) = parse_response_id(line) {
-            let responder = self.pending_client_responses.lock().await.remove(&id);
-            if let Some(tx) = responder {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
-                    let _ = tx.send(value);
+        // Parse the lightweight `(id, method)` header once per streaming line.
+        // Notifications (99% of agent output) have `id: None` and skip every
+        // downstream request/response parse and lock.
+        let peek = serde_json::from_slice::<JsonRpcPeek>(line).ok();
+        let mut prompt_completed = None;
+
+        if let Some(peek) = peek {
+            if let Some(id_val) = peek.id {
+                match peek.method {
+                    // Response (`id` present, `method` absent).
+                    None => {
+                        if let Some(id) = id_val.as_i64() {
+                            // #2976 Phase B: a response to a request the RUNNER
+                            // issued (`initialize` / `session/*` during the
+                            // runner-owned handshake) is consumed here and
+                            // never forwarded to the daemon.
+                            let responder = self.pending_client_responses.lock().await.remove(&id);
+                            if let Some(tx) = responder {
+                                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line)
+                                {
+                                    let _ = tx.send(value);
+                                }
+                                return false;
+                            }
+
+                            // Phase A #1054: only parse the full response body
+                            // when `id` actually matches a tracked prompt.
+                            if self.prompt_requests.lock().await.contains(&id) {
+                                if let Some((resp_id, outcome)) = parse_response(line) {
+                                    if self.prompt_requests.lock().await.remove(&resp_id) {
+                                        prompt_completed = Some(ControlBody::PromptCompleted {
+                                            prompt_req_id: resp_id,
+                                            outcome,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        // #2979: refresh the cached handshake session when this
+                        // line answers a daemon-driven relay `session/new`.
+                        self.refresh_session_cache_from_relay_id(&id_val, line)
+                            .await;
+                    }
+                    // Agent -> daemon request (`id` and `method` both present).
+                    Some(method) => {
+                        if let Some(id) = id_val.as_i64() {
+                            let mut map = self.outstanding_requests.lock().await;
+                            if map.len() >= MAX_OUTSTANDING_REQUESTS {
+                                let before = map.len();
+                                map.retain(|_, m| m.as_str() == PERMISSION_METHOD);
+                                warn!(
+                                    target: "acp.runner",
+                                    before,
+                                    after = map.len(),
+                                    "outstanding_requests soft cap reached; evicted non-permission ids"
+                                );
+                            }
+                            map.insert(id, method);
+                        }
+                    }
                 }
-                return false;
             }
         }
-
-        // Peek-parse outgoing agent → daemon traffic to track outstanding
-        // requests. A line with both a numeric `id` and a `method` is a
-        // request the agent is making to the daemon; record it so we can
-        // synthesize a cancellation response if the daemon disconnects
-        // before answering. Notifications (no id) and responses (id but
-        // no method) are not requests; ignore them here.
-        if let Some((id, method)) = parse_request(line) {
-            let mut map = self.outstanding_requests.lock().await;
-            if map.len() >= MAX_OUTSTANDING_REQUESTS {
-                let before = map.len();
-                map.retain(|_, m| m.as_str() == PERMISSION_METHOD);
-                warn!(
-                    target: "acp.runner",
-                    before,
-                    after = map.len(),
-                    "outstanding_requests soft cap reached; evicted non-permission ids"
-                );
-            }
-            map.insert(id, method);
-        }
-
-        // Phase A #1054: if this is the agent's response to a tracked
-        // `session/prompt`, surface a native turn-complete over the
-        // control channel. Gated on actually tracking a prompt so a busy
-        // session does not JSON-parse every agent line twice (this on top
-        // of `note_daemon_response`). Independent of the byte-relay
-        // outbound below, since the control channel is a separate socket.
-        let prompt_completed = if !self.prompt_requests.lock().await.is_empty() {
-            if let Some((id, outcome)) = parse_response(line) {
-                if self.prompt_requests.lock().await.remove(&id) {
-                    Some(ControlBody::PromptCompleted {
-                        prompt_req_id: id,
-                        outcome,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // #2979: refresh the cached handshake session when this line answers
-        // a daemon-driven relay `session/new` (conversation reset). Gated on
-        // a non-empty tracking set so idle traffic isn't re-parsed; the
-        // response is forwarded to the daemon below either way.
-        self.refresh_session_cache_from_relay(line).await;
 
         let mut guard = self.active_outbound.lock().await;
         if let Some(out) = guard.as_mut() {
@@ -965,15 +991,16 @@ impl RunnerShared {
         }
         pending.push_back(line.to_vec());
         drop(pending);
+        drop(guard);
         if let Some(body) = prompt_completed {
             self.emit_control(body).await;
         }
-        drop(guard);
         false
     }
 
     /// Peek-parse a daemon → agent line: if it's a response (id without
     /// method) clear the matching outstanding request.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn note_daemon_response(&self, line: &[u8]) {
         if let Some(id) = parse_response_id(line) {
             self.outstanding_requests.lock().await.remove(&id);
@@ -1127,6 +1154,7 @@ impl RunnerShared {
     /// Peek a daemon to agent line: if it is a `session/prompt` request,
     /// record its id so the matching response (agent to daemon) reports a
     /// native turn-complete. Phase A of #1054.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn note_prompt_request(&self, line: &[u8]) {
         if let Some((id, method)) = parse_request(line) {
             if method == PROMPT_METHOD {
@@ -1194,7 +1222,7 @@ impl RunnerShared {
     /// under the control lock mark the channel persistent, drain any
     /// completion buffered across a no-daemon gap, and retain the outbound
     /// so the handshake and every turn's `PromptCompleted` can be written
-    /// to it. Returns false if the initial `Hello` write failed.
+    /// to it. Returns false if the initial `Hello` or pending drain write failed.
     async fn install_v2_control(
         &self,
         out: &mut Option<tokio::net::unix::OwnedWriteHalf>,
@@ -1208,18 +1236,20 @@ impl RunnerShared {
         if !write_control_frame(&mut w, &hello).await {
             return false;
         }
-        let pending = {
-            let mut ch = self.control.lock().await;
-            ch.persistent = true;
-            ch.pending.take()
-        };
-        if let Some(body) = pending {
+        // Hold `self.control` across the bounded pending-frame write and
+        // `ch.outbound = Some(w)` so a concurrent `emit_control` cannot slip in
+        // between draining `pending` and installing `outbound` (stranding or
+        // dropping a `PromptCompleted`).
+        let mut ch = self.control.lock().await;
+        if let Some(body) = ch.pending.take() {
             if !write_control_frame(&mut w, &body).await {
-                self.control.lock().await.pending = Some(body);
+                ch.pending = Some(body);
+                ch.persistent = false;
                 return false;
             }
         }
-        self.control.lock().await.outbound = Some(w);
+        ch.persistent = true;
+        ch.outbound = Some(w);
         true
     }
 
@@ -1366,14 +1396,14 @@ impl RunnerShared {
     /// forwarding a duplicate `initialize` / `session/*` to the
     /// already-initialized agent. This guards the downgrade case where a v1
     /// daemon (which drives the handshake over the relay) reattaches to a
-    /// runner a v2 daemon already handshook. Returns the synthesized
-    /// response line to send back to the daemon, or None to forward the
-    /// line to the agent unchanged.
-    async fn intercept_handshake(&self, line: &[u8]) -> Option<Vec<u8>> {
-        let (id, method) = parse_request(line)?;
+    /// runner a v2 daemon already handshook. Operates on an already-parsed
+    /// numeric request `(id, method)` to avoid re-parsing the JSON line.
+    /// Returns the synthesized response line to send back to the daemon, or
+    /// `None` to forward the line to the agent unchanged.
+    async fn intercept_handshake_peek(&self, id: i64, method: &str) -> Option<Vec<u8>> {
         let result = {
             let hs = self.handshake.lock().await;
-            match method.as_str() {
+            match method {
                 "initialize" => hs.initialized.clone()?,
                 "session/new" | "session/load" | "session/fork" => {
                     hs.session.as_ref().map(|(_, r)| r.clone())?
@@ -1389,23 +1419,56 @@ impl RunnerShared {
 
     /// Track a daemon-issued relay `session/new` for a driven conversation
     /// reset (#2979), so its response can refresh the handshake cache.
-    /// The daemon's crate connection uses string UUID request ids, which
-    /// `intercept_handshake` / `parse_request` (i64-only) never match, so
-    /// the request passes through to the agent untouched; this only
-    /// records the id for the fanout to correlate. Bounded: at most a
-    /// handful of resets can ever be in flight, so a small cap guards
-    /// against ids whose responses never arrive.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn note_relay_session_new(&self, line: &[u8]) {
         let Some((id_key, method)) = parse_request_any_id(line) else {
             return;
         };
-        if method != "session/new" {
-            return;
+        if method == "session/new" {
+            self.record_relay_session_new(id_key).await;
         }
+    }
+
+    async fn record_relay_session_new(&self, id_key: String) {
         let mut set = self.relay_session_news.lock().await;
         if set.len() < MAX_RELAY_SESSION_NEWS {
             set.insert(id_key);
         }
+    }
+
+    /// Fast-path helper called from `deliver_line` after `JsonRpcPeek` has
+    /// already confirmed this line is a response with `id_val`. Avoids
+    /// deserializing the full response body unless `id_val` is actually tracked.
+    async fn refresh_session_cache_from_relay_id(&self, id_val: &serde_json::Value, line: &[u8]) {
+        let id_key = {
+            let mut set = self.relay_session_news.lock().await;
+            if set.is_empty() {
+                return;
+            }
+            let key = id_val.to_string();
+            if !set.remove(&key) {
+                return;
+            }
+            key
+        };
+        let Some((parsed_key, result)) = parse_response_any_id(line) else {
+            return;
+        };
+        if parsed_key != id_key {
+            return;
+        }
+        let Some(result) = result else {
+            return;
+        };
+        let Some(sid) = result.get("sessionId").and_then(|v| v.as_str()) else {
+            return;
+        };
+        info!(
+            target: "acp.runner",
+            new_acp_session_id = %sid,
+            "daemon-driven session/new observed on the relay; refreshing handshake cache"
+        );
+        self.handshake.lock().await.session = Some((sid.to_string(), result));
     }
 
     /// If `line` answers a tracked relay `session/new`, refresh the cached
@@ -1414,6 +1477,7 @@ impl RunnerShared {
     /// conversation. The response is NOT swallowed; the daemon still owns
     /// it. An error response just clears the tracking (the reset failed and
     /// the old session stays live).
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn refresh_session_cache_from_relay(&self, line: &[u8]) {
         if self.relay_session_news.lock().await.is_empty() {
             return;
@@ -1519,6 +1583,7 @@ fn parse_request(line: &[u8]) -> Option<(i64, String)> {
 /// UUID-string request ids, which the i64 trackers deliberately never
 /// match. Used to correlate a daemon-driven relay `session/new` (#2979)
 /// with its response.
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_request_any_id(line: &[u8]) -> Option<(String, String)> {
     let peek: JsonRpcPeek = serde_json::from_slice(line).ok()?;
     let id = peek.id?;
@@ -1545,6 +1610,7 @@ fn parse_response_any_id(line: &[u8]) -> Option<(String, Option<serde_json::Valu
 /// Extract the response id from a JSON-RPC response line, i.e. a line
 /// with an `id` field but no `method`. Notifications and requests
 /// return None.
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_response_id(line: &[u8]) -> Option<i64> {
     let peek: JsonRpcPeek = serde_json::from_slice(line).ok()?;
     if peek.method.is_some() {
@@ -1727,20 +1793,40 @@ async fn handle_connection(
         match read {
             Ok(0) => break, // EOF: daemon closed the connection.
             Ok(_) => {
-                // #2976: once the runner owns the session, answer a relay
-                // handshake re-send from cache rather than double-initialize
-                // the agent (v1-daemon downgrade reattach).
-                if let Some(synth) = shared.intercept_handshake(&line).await {
-                    shared.deliver_line(&synth).await;
-                    continue;
+                // Single lightweight peek per daemon -> agent line instead of
+                // 4 redundant serde_json::from_slice passes.
+                if let Ok(peek) = serde_json::from_slice::<JsonRpcPeek>(&line) {
+                    if let Some(id_val) = peek.id {
+                        match peek.method {
+                            Some(method) => {
+                                if let Some(id) = id_val.as_i64() {
+                                    // #2976: answer a relay handshake re-send from
+                                    // cache rather than double-initializing.
+                                    if let Some(synth) =
+                                        shared.intercept_handshake_peek(id, &method).await
+                                    {
+                                        shared.deliver_line(&synth).await;
+                                        continue;
+                                    }
+                                    if method == PROMPT_METHOD {
+                                        shared.prompt_requests.lock().await.insert(id);
+                                    }
+                                }
+                                // #2979: track daemon-driven relay `session/new`
+                                // (UUID string id) so its response refreshes the
+                                // handshake cache.
+                                if method == "session/new" {
+                                    shared.record_relay_session_new(id_val.to_string()).await;
+                                }
+                            }
+                            None => {
+                                if let Some(id) = id_val.as_i64() {
+                                    shared.outstanding_requests.lock().await.remove(&id);
+                                }
+                            }
+                        }
+                    }
                 }
-                shared.note_daemon_response(&line).await;
-                shared.note_prompt_request(&line).await;
-                // #2979: a daemon-driven conversation reset issues
-                // `session/new` over the relay (string id, so the i64
-                // trackers above ignore it); record it so the fanout can
-                // refresh the cached handshake session from the response.
-                shared.note_relay_session_new(&line).await;
                 let mut stdin = agent_stdin.lock().await;
                 if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
                     warn!(
@@ -2097,22 +2183,6 @@ fn write_runner_startup_marker(path: &Path, session_id: &str) {
         f,
         "[{ts}] runner.startup: structured view runner up session={session_id}"
     );
-}
-
-/// Append one line of agent stderr to the per-session log file with a
-/// timestamp prefix. Best-effort: a write failure is ignored so the
-/// runner does not crash when disk fills, lost permissions, etc.
-fn append_agent_stderr_line(path: &Path, line: &str) {
-    use std::io::Write;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
-        return;
-    };
-    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
-    let _ = writeln!(f, "[{ts}] agent.stderr: {line}");
 }
 
 fn open_log_file(path: &Path) -> Result<()> {
@@ -2582,5 +2652,41 @@ mod tests {
             map.len() <= MAX_OUTSTANDING_REQUESTS,
             "map stays within the cap after eviction"
         );
+    }
+
+    #[tokio::test]
+    async fn install_v2_control_drains_pending_atomically_and_marks_persistent() {
+        let shared = RunnerShared::new();
+        let pending_body = ControlBody::PromptCompleted {
+            prompt_req_id: 42,
+            outcome: PromptOutcome::Completed {
+                stop_reason: Some("end_turn".into()),
+            },
+        };
+        shared.control.lock().await.pending = Some(pending_body.clone());
+
+        let (peer, ours) = tokio::net::UnixStream::pair().unwrap();
+        let (mut peer_read, _peer_write) = peer.into_split();
+        let (_r, w) = ours.into_split();
+        let mut opt_w = Some(w);
+
+        assert!(shared.install_v2_control(&mut opt_w, "sess-v2").await);
+        {
+            let ch = shared.control.lock().await;
+            assert!(ch.persistent);
+            assert!(ch.outbound.is_some());
+            assert!(ch.pending.is_none());
+        }
+        // Peer receives Hello followed by the drained PromptCompleted.
+        let first = control_protocol::read_frame(&mut peer_read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, ControlBody::Hello { .. }));
+        let second = control_protocol::read_frame(&mut peer_read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, pending_body);
     }
 }

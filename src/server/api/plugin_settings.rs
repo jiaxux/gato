@@ -79,7 +79,13 @@ pub async fn resolve_option_source(
             // the display label when it knows the pinned model.
             if let Some(agent) = depends.first().filter(|a| !a.is_empty()) {
                 if let Some(model) = pinned_model_for_agent(&state.profile, agent).await {
-                    let label = catalog_options(Some(agent), CatalogCategory::Model)
+                    let agent_owned = agent.clone();
+                    let catalog_opts = tokio::task::spawn_blocking(move || {
+                        catalog_options_from_disk(&agent_owned, CatalogCategory::Model).0
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let label = catalog_opts
                         .into_iter()
                         .find(|opt| opt.value == model)
                         .map(|opt| opt.label)
@@ -120,17 +126,16 @@ fn installed_agent_options<'a>(
 /// only offered as a choice when the host could actually launch it, so the
 /// picker never lists uninstalled harnesses (#3-plugin-cron picker fix).
 async fn acp_agent_options(profile: &str) -> Vec<SelectOption> {
-    let registry = crate::acp::AgentRegistry::with_defaults();
-    let mut opts = installed_agent_options(registry.list(), crate::cli::acp::command_present);
-
-    // Custom ACP agents live in the per-profile config; resolve the profile
-    // (global -> profile, no repo) and keep entries whose command parses as a
-    // valid ACP adapter. Config IO runs off the async runtime.
+    // Both adapter `$PATH` scanning and per-profile config reads are blocking
+    // I/O; run them together off the async runtime.
     let profile = profile.to_string();
-    let custom = tokio::task::spawn_blocking(move || {
+    let mut opts = tokio::task::spawn_blocking(move || {
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let mut opts = installed_agent_options(registry.list(), crate::cli::acp::command_present);
+
         let session = crate::session::profile_config::resolve_config_or_warn(&profile).session;
         let detect_as = &session.agent_detect_as;
-        session
+        let custom = session
             .agent_acp_cmd
             .iter()
             .filter(|(name, cmd)| {
@@ -148,14 +153,14 @@ async fn acp_agent_options(profile: &str) -> Vec<SelectOption> {
                             && crate::acp::inherited_acp_base(name, detect_as).is_some()
                     })
                     .cloned(),
-            )
-            .collect::<Vec<_>>()
+            );
+        for name in custom {
+            opts.push(SelectOption::new(&name, &name));
+        }
+        opts
     })
     .await
     .unwrap_or_default();
-    for name in custom {
-        opts.push(SelectOption::new(&name, &name));
-    }
 
     opts.sort_by(|a, b| a.value.cmp(&b.value));
     opts.dedup_by(|a, b| a.value == b.value);
@@ -168,28 +173,27 @@ enum CatalogCategory {
     Mode,
 }
 
-/// Like [`catalog_options`], but when the selected agent's catalog has never
-/// been discovered, run a one-shot handshake probe to populate it first, so a
-/// model/mode picker self-fills on first open instead of showing empty until
-/// the agent has run a live session. The probe records into the shared option
-/// catalog, so it is effectively one spawn per agent; the cache then suppresses
-/// repeats.
+/// Like [`catalog_options_from_disk`], but when the selected agent's catalog
+/// has never been discovered, run a one-shot handshake probe to populate it
+/// first, so a model/mode picker self-fills on first open instead of showing
+/// empty until the agent has run a live session. The probe records into the
+/// shared option catalog, so it is effectively one spawn per agent; the cache
+/// then suppresses repeats.
 async fn catalog_options_probing(
     agent: Option<&String>,
     category: CatalogCategory,
 ) -> Vec<SelectOption> {
-    let first = catalog_options(agent, category);
-    if !first.is_empty() {
-        return first;
-    }
     let Some(agent) = agent.filter(|a| !a.is_empty()) else {
-        return first;
+        return Vec::new();
     };
-    // Already discovered (this category is just genuinely empty): don't respawn.
-    if crate::acp::option_catalog::load()
-        .agents
-        .contains_key(agent)
-    {
+    // Load the option catalog once off the async thread to get both the
+    // options for `category` and whether this agent was already discovered.
+    let agent_owned = agent.clone();
+    let (first, already_discovered) =
+        tokio::task::spawn_blocking(move || catalog_options_from_disk(&agent_owned, category))
+            .await
+            .unwrap_or_default();
+    if !first.is_empty() || already_discovered {
         return first;
     }
     // Only registry agents are blind-probed; a custom agent's command can carry
@@ -203,34 +207,35 @@ async fn catalog_options_probing(
     // ponytail: one handshake spawn per undiscovered agent; an agent that
     // advertises no options at all re-probes on each open (rare, cheap).
     match crate::acp::capability_probe::probe_agent(agent).await {
-        Ok(true) => catalog_options(Some(agent), category),
+        Ok(true) => {
+            let agent_owned = agent.clone();
+            tokio::task::spawn_blocking(move || catalog_options_from_disk(&agent_owned, category).0)
+                .await
+                .unwrap_or_default()
+        }
         _ => first,
     }
 }
 
-/// Model or mode choices the given agent last advertised. Empty when no agent
-/// is selected yet or the agent's catalog has not been discovered; the UI then
-/// shows an empty/"run the agent first" state, and sessions.create is the
-/// authoritative validator regardless.
-fn catalog_options(agent: Option<&String>, category: CatalogCategory) -> Vec<SelectOption> {
-    let Some(agent) = agent.filter(|a| !a.is_empty()) else {
-        return Vec::new();
-    };
+/// Model or mode choices the given agent last advertised, plus whether the
+/// agent has any entry in the catalog. Must be called from a blocking thread.
+fn catalog_options_from_disk(agent: &str, category: CatalogCategory) -> (Vec<SelectOption>, bool) {
     let catalog = crate::acp::option_catalog::load();
     let Some(entry) = catalog.agents.get(agent) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let want = match category {
         CatalogCategory::Model => crate::acp::state::ConfigOptionCategory::Model,
         CatalogCategory::Mode => crate::acp::state::ConfigOptionCategory::Mode,
     };
-    entry
+    let options = entry
         .options
         .iter()
         .filter(|opt| opt.category == want)
         .flat_map(|opt| opt.options.iter())
         .map(|choice| SelectOption::new(&choice.value, &choice.name))
-        .collect()
+        .collect();
+    (options, true)
 }
 
 async fn project_options(profile: &str) -> anyhow::Result<Vec<SelectOption>> {

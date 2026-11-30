@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchMcpServers,
   resolveMcpConflict,
@@ -47,14 +47,45 @@ function ConflictModal({
   onResolve: (winner: "aoe" | "native") => void;
   onClose: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      prev?.focus?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!busy) onClose();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [busy, onClose]);
+
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
+      data-local-keyboard-scope
       role="dialog"
       aria-modal="true"
       aria-label={`Resolve MCP conflict for ${conflict.name}`}
-      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in"
+      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in outline-none"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
     >
-      <div className="bg-surface-800 border border-surface-700/50 rounded-lg p-5 w-[min(36rem,90vw)]">
+      <div
+        className="bg-surface-800 border border-surface-700/50 rounded-lg p-5 w-[min(36rem,90vw)]"
+        onClick={(e) => e.stopPropagation()}
+      >
         <h3 className="font-mono text-sm uppercase tracking-widest text-text-muted mb-2">Conflict: {conflict.name}</h3>
         <p className="font-body text-[13px] text-text-secondary mb-3">
           This server's definition in the agent's native config changed since AoE last saw it. Pick which side wins. AoE

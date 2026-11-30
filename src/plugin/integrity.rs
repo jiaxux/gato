@@ -10,7 +10,8 @@
 //! later (for example folding in the executable bit once #2095 launches
 //! workers) without a new value silently colliding with an old pin.
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -20,7 +21,7 @@ const HASH_PREFIX: &[u8] = b"aoe-plugin-tree-hash-v1\0";
 
 /// Reserved directory for a plugin's build output. A `command` runtime's build
 /// steps (a Python `.venv`, `node_modules`, compiled artifacts) must write here,
-/// never into the source tree. It is excluded from the hash at every level, like
+/// never into the source tree. It is excluded from the hash at the root, like
 /// `.git`, so a build that mutates the install tree does not change the source
 /// hash: an author's `aoe plugin hash` of a clean checkout and the live load-path
 /// re-derivation over the built tree produce the same value, keeping a featured
@@ -35,41 +36,76 @@ pub const BUILD_OUTPUT_DIR: &str = ".aoe-build";
 /// Files are sorted by their forward-slash relative path; each contributes
 /// `file\0<path>\0<len><content>` to the digest, where `<len>` is the content
 /// length as 8 little-endian bytes so a path/content boundary is unambiguous.
-/// `.git` and the reserved [`BUILD_OUTPUT_DIR`] are skipped at every level (both
-/// are stripped from, or generated into, an installed tree). A symlink or a
-/// non-UTF-8 path is an error, not a silent skip, so nothing that would be
-/// installed escapes the hash. File mode is deliberately excluded for
-/// cross-platform determinism (Windows has no executable bit).
+/// Top-level `.git` and the reserved [`BUILD_OUTPUT_DIR`] are skipped (both
+/// are stripped from, or generated into, an installed tree). A symlink,
+/// non-regular file (e.g. FIFO), or non-UTF-8 path is an error, not a silent
+/// skip, so nothing that would be installed escapes the hash. File mode is
+/// deliberately excluded for cross-platform determinism (Windows has no
+/// executable bit).
 pub fn tree_hash(dir: &Path) -> Result<String> {
-    let mut files = Vec::new();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
     collect(dir, dir, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
     hasher.update(HASH_PREFIX);
-    for (rel, contents) in &files {
+    let mut buf = [0u8; 64 * 1024];
+    for (rel, path) in &files {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?;
+        if !meta.file_type().is_file() {
+            bail!(
+                "plugin tree contains a non-regular file ({}); only regular files are allowed in a hashed tree",
+                path.display()
+            );
+        }
+        let len = meta.len();
         hasher.update(b"file\0");
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        hasher.update((contents.len() as u64).to_le_bytes());
-        hasher.update(contents);
+        hasher.update(len.to_le_bytes());
+        let mut read_total = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            read_total = read_total.saturating_add(n as u64);
+            hasher.update(&buf[..n]);
+        }
+        if read_total != len {
+            bail!(
+                "plugin file {} changed size during hashing (expected {len} bytes, read {read_total})",
+                path.display()
+            );
+        }
     }
     Ok(format_digest(&hasher.finalize()))
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
-        // Skip git history at every level. Skip the reserved build-output dir
-        // before inspecting the entry's type (a build output like a `.venv`
-        // holds symlinks the check below would reject, and is not hashed
-        // source), but ONLY at the root: it is a single top-level dir, so a
-        // nested `<sub>/.aoe-build` is ordinary source, hashed and
-        // symlink-checked like anything else rather than silently dropped.
-        if entry.file_name() == ".git" {
-            continue;
-        }
-        if dir == root && entry.file_name() == BUILD_OUTPUT_DIR {
+        // Skip root-level `.git` and the reserved build-output dir before
+        // inspecting the entry's type (a build output like a `.venv` holds
+        // symlinks the check below would reject, and is not hashed source).
+        // Restricting BOTH skips to `dir == root` ensures a nested `sub/.git`
+        // or `sub/.aoe-build` cannot hide unhashed payload files inside a
+        // plugin tree.
+        if dir == root && (entry.file_name() == ".git" || entry.file_name() == BUILD_OUTPUT_DIR) {
             continue;
         }
         let file_type = entry.file_type()?;
@@ -82,29 +118,26 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<
         }
         if file_type.is_dir() {
             collect(root, &path, out)?;
-        } else {
+        } else if file_type.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .expect("entry path is under root")
                 .to_str()
                 .ok_or_else(|| anyhow!("non-UTF-8 path in plugin tree: {}", path.display()))?
                 .replace('\\', "/");
-            let contents =
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            out.push((rel, contents));
+            out.push((rel, path));
+        } else {
+            bail!(
+                "plugin tree contains a non-regular file ({}); only regular files are allowed in a hashed tree",
+                path.display()
+            );
         }
     }
     Ok(())
 }
 
 fn format_digest(digest: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(7 + digest.len() * 2);
-    out.push_str("sha256:");
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    format!("sha256:{}", crate::checkpoints::encode_hex(digest))
 }
 
 #[cfg(test)]
@@ -235,5 +268,34 @@ mod tests {
         std::os::unix::fs::symlink("real", dir.path().join("link")).unwrap();
         let err = tree_hash(dir.path()).unwrap_err().to_string();
         assert!(err.contains("symlink"), "got: {err}");
+    }
+
+    #[test]
+    fn nested_git_dir_is_hashed_not_skipped() {
+        let without = tempfile::tempdir().unwrap();
+        write(without.path(), "aoe-plugin.toml", b"x");
+        let with_nested = tempfile::tempdir().unwrap();
+        write(with_nested.path(), "aoe-plugin.toml", b"x");
+        write(with_nested.path(), "sub/.git/payload", b"hidden");
+        assert_ne!(
+            tree_hash(without.path()).unwrap(),
+            tree_hash(with_nested.path()).unwrap(),
+            "nested .git directory must contribute to tree_hash"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_in_plugin_tree_is_rejected_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "aoe-plugin.toml", b"x");
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let err = tree_hash(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("non-regular"), "got: {err}");
     }
 }

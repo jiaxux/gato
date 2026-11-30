@@ -4,14 +4,20 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use ratatui_textarea::TextArea;
+use std::cell::RefCell;
 
 use super::DialogResult;
+use crate::tui::components::set_textarea_cursor_position;
 use crate::tui::responsive;
 use crate::tui::styles::Theme;
 
 pub struct SendMessageDialog {
     session_title: String,
-    text_area: TextArea<'static>,
+    /// `RefCell` so `render(&self)` can apply the theme styles in place
+    /// instead of cloning the whole buffer (lines + undo history) per frame.
+    /// `TextArea` already holds `Cell`/`RefCell` internally, so this adds no
+    /// new `!Sync` constraint.
+    text_area: RefCell<TextArea<'static>>,
     /// True for one keystroke after a kill (Ctrl+U/K/W or Alt+Backspace) that
     /// actually wrote to the textarea's yank buffer. While true, the footer
     /// shows the "Ctrl+P restore deleted text" hint and Ctrl+P pastes the yank
@@ -26,7 +32,7 @@ impl SendMessageDialog {
 
         Self {
             session_title: session_title.to_string(),
-            text_area,
+            text_area: RefCell::new(text_area),
             restore_armed: false,
         }
     }
@@ -36,7 +42,7 @@ impl SendMessageDialog {
         // (iOS speech often emits lone \r as a sentence break). Sending raw \r
         // through to claude-code causes the agent to submit prematurely or
         // receive garbled input — normalize before submit.
-        let joined = self.text_area.lines().join("\n");
+        let joined = self.text_area.borrow().lines().join("\n");
         joined.replace("\r\n", "\n").replace('\r', "\n")
     }
 
@@ -46,9 +52,10 @@ impl SendMessageDialog {
     /// lines without touching yank, so a subsequent Ctrl+P paste would either
     /// do nothing or splat stale content.
     fn arm_if_yank_changed(&mut self, kill: impl FnOnce(&mut TextArea<'static>) -> bool) {
-        let before = self.text_area.yank_text();
-        let killed = kill(&mut self.text_area);
-        self.restore_armed = killed && self.text_area.yank_text() != before;
+        let text_area = self.text_area.get_mut();
+        let before = text_area.yank_text();
+        let killed = kill(text_area);
+        self.restore_armed = killed && text_area.yank_text() != before;
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<String> {
@@ -60,7 +67,7 @@ impl SendMessageDialog {
         // Match both lowercase and uppercase in case the terminal sends 'P'
         // when Shift was also held.
         if ctrl && matches!(key.code, KeyCode::Char('p' | 'P')) && self.restore_armed {
-            self.text_area.paste();
+            self.text_area.get_mut().paste();
             self.restore_armed = false;
             return DialogResult::Continue;
         }
@@ -101,7 +108,7 @@ impl SendMessageDialog {
                     || key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 self.restore_armed = false;
-                self.text_area.insert_newline();
+                self.text_area.get_mut().insert_newline();
                 DialogResult::Continue
             }
             // Ctrl+J is how crossterm decodes a bare line feed (\n, 0x0A) once
@@ -112,7 +119,7 @@ impl SendMessageDialog {
             // and silently wipes the input.
             KeyCode::Char('j') if ctrl => {
                 self.restore_armed = false;
-                self.text_area.insert_newline();
+                self.text_area.get_mut().insert_newline();
                 DialogResult::Continue
             }
             // Plain Enter sends
@@ -126,7 +133,7 @@ impl SendMessageDialog {
             }
             _ => {
                 self.restore_armed = false;
-                self.text_area.input(key);
+                self.text_area.get_mut().input(key);
                 DialogResult::Continue
             }
         }
@@ -134,15 +141,19 @@ impl SendMessageDialog {
 
     pub fn handle_paste(&mut self, text: &str) {
         self.restore_armed = false;
-        self.text_area.insert_str(text);
+        self.text_area.get_mut().insert_str(text);
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         // 2 for borders + 1 per content line, min 3 (single line), max 12,
         // capped to viewport so the popover never paints under the iOS soft
         // keyboard if Event::Resize lands mid-render.
-        let content_lines = self.text_area.lines().len() as u16;
-        let height = (content_lines + 2).clamp(3, 12).min(area.height.max(3));
+        let content_lines =
+            u16::try_from(self.text_area.borrow().lines().len()).unwrap_or(u16::MAX);
+        let height = content_lines
+            .saturating_add(2)
+            .clamp(3, 12)
+            .min(area.height.max(3));
         let dialog_width = responsive::dialog_width(area.width);
         let dialog_area = super::centered_rect(area, dialog_width, height);
 
@@ -177,20 +188,12 @@ impl SendMessageDialog {
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
-        let mut text_area_clone = self.text_area.clone();
-        text_area_clone.set_style(Style::default().fg(theme.text));
-        text_area_clone.set_cursor_style(Style::default().fg(theme.background).bg(theme.accent));
+        let mut text_area = self.text_area.borrow_mut();
+        text_area.set_style(Style::default().fg(theme.text));
+        text_area.set_cursor_style(Style::default().fg(theme.background).bg(theme.accent));
 
-        frame.render_widget(&text_area_clone, inner);
-
-        if inner.width > 0 && inner.height > 0 {
-            let cursor = text_area_clone.screen_cursor();
-            let max_x = inner.x.saturating_add(inner.width.saturating_sub(1));
-            let max_y = inner.y.saturating_add(inner.height.saturating_sub(1));
-            let cursor_x = inner.x.saturating_add(cursor.col as u16).min(max_x);
-            let cursor_y = inner.y.saturating_add(cursor.row as u16).min(max_y);
-            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
-        }
+        frame.render_widget(&*text_area, inner);
+        set_textarea_cursor_position(frame, inner, &text_area);
     }
 }
 
@@ -620,5 +623,20 @@ mod tests {
         assert!(dialog.restore_armed);
         dialog.handle_key(ctrl_key(KeyCode::Char('p')));
         assert_eq!(dialog.get_text(), "a\nbcd");
+    }
+
+    #[test]
+    fn render_tiny_viewports_do_not_panic() {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = load_theme("empire");
+        let dialog = SendMessageDialog::new("Test Session");
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| dialog.render(f, f.area(), &theme))
+                .unwrap();
+        }
     }
 }

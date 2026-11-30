@@ -62,6 +62,15 @@ impl DetachKey {
         }
     }
 
+    /// Short prefix label matching [`crate::tmux::tmux_prefix_display`] (e.g. `"Ctrl+b"`).
+    pub fn prefix_label(self) -> &'static str {
+        match self {
+            Self::CtrlB => "Ctrl+b",
+            Self::CtrlA => "Ctrl+a",
+            Self::CtrlBackslash => "Ctrl+\\",
+        }
+    }
+
     /// Prefix control byte for two-key chords, or `None` for single-chord detach.
     fn prefix_byte(self) -> Option<u8> {
         match self {
@@ -693,6 +702,10 @@ pub fn attach_session(name: &str, detach_key: DetachKey) -> Result<AttachOutcome
 pub fn attach_session_on(sock: &Path, name: &str, detach_key: DetachKey) -> Result<AttachOutcome> {
     ensure_daemon_running(sock)?;
 
+    // Install SIGWINCH self-pipe BEFORE querying initial terminal size so any
+    // resize arriving during the handshake is queued on the pipe and applied on
+    // the first poll iteration (eliminating the SIGWINCH race window).
+    let sigwinch = SigwinchGuard::install()?;
     let (cols, rows) = query_terminal_size();
     let mut stream = UnixStream::connect(sock)
         .with_context(|| format!("connect to mux socket {}", sock.display()))?;
@@ -739,9 +752,8 @@ pub fn attach_session_on(sock: &Path, name: &str, detach_key: DetachKey) -> Resu
         .set_nonblocking(true)
         .context("set mux attach socket non-blocking")?;
 
-    // Enter raw mode with RAII cleanup guard and install SIGWINCH self-pipe.
+    // Enter raw mode with RAII cleanup guard.
     let mut term_guard = TerminalGuard::enter(modes.alternate_screen)?;
-    let sigwinch = SigwinchGuard::install()?;
 
     let mut alt_tracker = AltScreenTracker::new(modes.alternate_screen);
     let mut stdout = io::stdout();
@@ -923,15 +935,26 @@ where
         }
 
         // 3. Drain incoming daemon frames (raw PTY output + control events).
+        // Cap bytes read per poll iteration so high-throughput output floods
+        // (`yes`) never starve `stdout.flush()`, stdin detach chords, or grow
+        // the frame buffer unboundedly.
+        const MAX_SOCK_DRAIN_PER_POLL: usize = 256 * 1024;
         if sock_revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) {
             let mut sock_eof = false;
+            let mut drained = 0usize;
             loop {
                 match stream.read(&mut sock_buf) {
                     Ok(0) => {
                         sock_eof = true;
                         break;
                     }
-                    Ok(n) => reader.push(&sock_buf[..n]),
+                    Ok(n) => {
+                        reader.push(&sock_buf[..n]);
+                        drained = drained.saturating_add(n);
+                        if drained >= MAX_SOCK_DRAIN_PER_POLL {
+                            break;
+                        }
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) => {
@@ -1437,5 +1460,56 @@ mod tests {
         let mut tracker = AltScreenTracker::new(true);
         write_rehydration(&mut out, b"", true, &mut tracker).unwrap();
         assert_eq!(out, b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H");
+    }
+
+    #[test]
+    fn attach_loop_caps_socket_drain_so_detach_is_not_starved_under_flood() {
+        let (mut client_sock, mut server_sock) = UnixStream::pair().expect("socketpair");
+        client_sock.set_nonblocking(true).expect("nonblocking");
+        let (stdin_r, stdin_w) = create_nonblocking_pipe().expect("stdin pipe");
+        let (winch_r, _winch_w) = create_nonblocking_pipe().expect("winch pipe");
+
+        // Flood > 512 KiB of raw frames from the server in a background thread
+        // while immediately queueing a `Ctrl+b d` detach chord on stdin.
+        let stop_flood = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop_flood);
+        let server_thread = std::thread::spawn(move || {
+            let chunk = vec![b'A'; 16 * 1024];
+            for _ in 0..64 {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                if super::super::protocol::write_raw_sync(&mut server_sock, &chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut stdin_file = std::fs::File::from(stdin_w);
+        stdin_file.write_all(&[0x02, b'd']).expect("write detach");
+        stdin_file.flush().expect("flush detach");
+
+        let mut stdout_buf = Vec::new();
+        let mut alt_tracker = AltScreenTracker::new(false);
+        let outcome = run_attach_loop(
+            "flood-test",
+            &mut client_sock,
+            stdin_r.as_raw_fd(),
+            &mut stdout_buf,
+            winch_r.as_fd(),
+            || (80, 24),
+            (80, 24),
+            DetachDetector::new(DetachKey::CtrlB),
+            &mut alt_tracker,
+            None,
+            |_| {},
+        )
+        .expect("attach loop");
+
+        stop_flood.store(true, Ordering::Relaxed);
+        drop(client_sock);
+        let _ = server_thread.join();
+
+        assert_eq!(outcome, AttachOutcome::Detached);
     }
 }

@@ -48,6 +48,13 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
 
   const submit = useCallback(
     async (decision: ApprovalDecision) => {
+      // Cancel any in-flight hold so a hold-to-allow can't fire after a
+      // different decision (e.g. Deny) has already been submitted.
+      if (pressTimer.current) {
+        clearTimeout(pressTimer.current);
+        pressTimer.current = null;
+      }
+      setHolding(false);
       setPhase("submitting");
       try {
         await onResolve(decision);
@@ -59,7 +66,9 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
   );
 
   const startLongPress = useCallback(() => {
-    if (phase !== "pending") return;
+    // "pending" and "rolled-back" both accept input so a failed resolve
+    // can be retried; only an in-flight submit blocks the hold.
+    if (phase === "submitting") return;
     if (pressTimer.current) clearTimeout(pressTimer.current);
     setHolding(true);
     pressTimer.current = setTimeout(() => {
@@ -143,9 +152,9 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
             className={[
               "relative flex flex-1 items-center justify-center gap-1.5 overflow-hidden",
               "rounded-md text-white text-xs font-medium py-2 px-3",
-              phase === "pending" ? "bg-rose-600 hover:bg-rose-500" : "bg-rose-700 opacity-70 cursor-wait",
+              phase !== "submitting" ? "bg-rose-600 hover:bg-rose-500" : "bg-rose-700 opacity-70 cursor-wait",
             ].join(" ")}
-            disabled={offline || (phase !== "pending" && phase !== "rolled-back")}
+            disabled={offline || phase === "submitting"}
             onMouseDown={startLongPress}
             onMouseUp={cancelLongPress}
             onMouseLeave={cancelLongPress}
@@ -171,9 +180,9 @@ export const ApprovalCard = memo(function ApprovalCard({ approval, onResolve }: 
               className={[
                 "flex flex-1 items-center justify-center gap-1.5",
                 "rounded-md text-white text-xs font-medium py-2 px-3",
-                phase === "pending" ? "bg-brand-600 hover:bg-brand-500" : "bg-brand-700 opacity-70 cursor-wait",
+                phase !== "submitting" ? "bg-brand-600 hover:bg-brand-500" : "bg-brand-700 opacity-70 cursor-wait",
               ].join(" ")}
-              disabled={offline || phase !== "pending"}
+              disabled={offline || phase === "submitting"}
               onClick={() => void submit("Allow")}
             >
               <Check className="h-3.5 w-3.5" />

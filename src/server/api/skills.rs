@@ -7,13 +7,9 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::AppState;
-use crate::server::auth::{handler_elevated, AuthenticatedSession, LoopbackTrusted};
+use super::{error_response, mutation_gate, AppState};
+use crate::server::auth::{AuthenticatedSession, LoopbackTrusted};
 use crate::session::skills_model::{self, SkillError, SkillProvenance};
-
-fn error_response(status: StatusCode, code: &str, message: String) -> Response {
-    (status, Json(json!({ "error": code, "message": message }))).into_response()
-}
 
 fn skill_error(error: SkillError) -> Response {
     match error {
@@ -43,27 +39,6 @@ fn task_error(error: tokio::task::JoinError) -> Response {
         "internal",
         error.to_string(),
     )
-}
-
-async fn mutation_gate(
-    state: &AppState,
-    session: Option<&AuthenticatedSession>,
-    loopback_trusted: bool,
-) -> Result<(), Response> {
-    if state.read_only {
-        return Err(super::read_only_response());
-    }
-    if let Some(response) = super::cityhall_block(state) {
-        return Err(response);
-    }
-    if !handler_elevated(state, session, loopback_trusted).await {
-        return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "elevation_required",
-            "Re-enter the passphrase to continue".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// Parts-only extractor that rejects forbidden mutations before Axum reads or
@@ -348,6 +323,51 @@ mod tests {
         ];
         for (error, expected) in cases {
             assert_eq!(skill_error(error).status(), expected);
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn skill_mutations_return_403_read_only_on_malformed_json() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::routing::{post, put};
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let mut raw = std::sync::Arc::try_unwrap(
+            crate::server::test_support::build_test_app_state(Vec::new()),
+        )
+        .ok()
+        .expect("unique test AppState");
+        raw.read_only = true;
+        let state = std::sync::Arc::new(raw);
+
+        let app = Router::new()
+            .route("/api/skills", post(create_skill))
+            .route("/api/skills/{directory}", put(edit_skill))
+            .route("/api/skills/{source}/{directory}/adopt", post(adopt_skill))
+            .route("/api/skills/sync", post(sync_skills))
+            .with_state(state);
+
+        for (method, uri) in [
+            ("POST", "/api/skills"),
+            ("PUT", "/api/skills/my-skill"),
+            ("POST", "/api/skills/claude-user/my-skill/adopt"),
+            ("POST", "/api/skills/sync"),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from("{malformed-json"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must return 403 read_only before JSON parsing"
+            );
         }
     }
 }

@@ -398,3 +398,320 @@ fn antigravity_config_has_aoe_marker(path: &Path) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hooks::{hook_command, HookInstallTarget};
+    use tempfile::TempDir;
+
+    fn sidecar_for(agent_name: &str) -> &'static crate::agents::SidecarHooks {
+        crate::agents::AGENTS
+            .iter()
+            .find(|a| a.name == agent_name)
+            .and_then(|a| a.sidecar_hooks.as_ref())
+            .expect("agent should have sidecar_hooks")
+    }
+
+    fn make_target(kind: HookTargetKind, path: PathBuf) -> HookTarget {
+        HookTarget {
+            agent_name: "test",
+            kind,
+            path,
+            events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn has_aoe_marker_missing_or_malformed_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::JsonSettings,
+            missing
+        )));
+
+        let bad_json = dir.path().join("bad.json");
+        std::fs::write(&bad_json, "{ not valid json").unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::JsonSettings,
+            bad_json
+        )));
+
+        let bad_toml = dir.path().join("bad.toml");
+        std::fs::write(&bad_toml, "[[[broken").unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::CodexToml,
+            bad_toml.clone()
+        )));
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("settl")),
+            bad_toml
+        )));
+
+        let bad_yaml = dir.path().join("bad.yaml");
+        std::fs::write(&bad_yaml, ":\n  - : [unclosed").unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("hermes")),
+            bad_yaml
+        )));
+    }
+
+    #[test]
+    fn has_aoe_marker_json_settings_and_codex_json() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("settings.json");
+        let aoe_cmd = hook_command("running", HookInstallTarget::Host);
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "echo user" }] }] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::JsonSettings,
+            path.clone()
+        )));
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::CodexJson,
+            path.clone()
+        )));
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": aoe_cmd }] }] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::JsonSettings,
+            path.clone()
+        )));
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::CodexJson,
+            path
+        )));
+    }
+
+    #[test]
+    fn has_aoe_marker_codex_toml_array_of_tables_and_inline() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let aoe_cmd = hook_command("idle", HookInstallTarget::Host);
+
+        std::fs::write(
+            &path,
+            "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"echo hi\"\n",
+        )
+        .unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::CodexToml,
+            path.clone()
+        )));
+
+        std::fs::write(
+            &path,
+            format!(
+                "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = {:?}\n",
+                aoe_cmd
+            ),
+        )
+        .unwrap();
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::CodexToml,
+            path.clone()
+        )));
+
+        std::fs::write(
+            &path,
+            format!(
+                "[hooks]\nStop = [{{ hooks = [{{ type = \"command\", command = {:?} }}] }}]\n",
+                aoe_cmd
+            ),
+        )
+        .unwrap();
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::CodexToml,
+            path
+        )));
+    }
+
+    #[test]
+    fn has_aoe_marker_settl_and_kimi_toml() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let aoe_cmd = hook_command("running", HookInstallTarget::Host);
+
+        std::fs::write(
+            &path,
+            "[[hooks]]\nevent = \"Stop\"\ncommand = \"echo hi\"\n",
+        )
+        .unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("settl")),
+            path.clone()
+        )));
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("kimi")),
+            path.clone()
+        )));
+
+        std::fs::write(
+            &path,
+            format!(
+                "hooks = [{{ event = \"Stop\", command = {:?} }}]\n",
+                aoe_cmd
+            ),
+        )
+        .unwrap();
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("settl")),
+            path.clone()
+        )));
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("kimi")),
+            path
+        )));
+    }
+
+    #[test]
+    fn has_aoe_marker_hermes_yaml() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        let aoe_cmd = hook_command("waiting", HookInstallTarget::Host);
+
+        std::fs::write(&path, "").unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("hermes")),
+            path.clone()
+        )));
+
+        std::fs::write(&path, "hooks:\n  turn_end:\n    - command: echo user\n").unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("hermes")),
+            path.clone()
+        )));
+
+        let yaml = serde_yaml::to_string(&serde_json::json!({
+            "hooks": { "turn_end": [{ "command": aoe_cmd }] }
+        }))
+        .unwrap();
+        std::fs::write(&path, yaml).unwrap();
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("hermes")),
+            path
+        )));
+    }
+
+    #[test]
+    fn has_aoe_marker_kiro_json() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("aoe-hooks.json");
+        let aoe_cmd = hook_command("idle", HookInstallTarget::Host);
+
+        std::fs::write(
+            &path,
+            serde_json::json!({ "hooks": { "stop": [{ "command": "echo user" }] } }).to_string(),
+        )
+        .unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("kiro")),
+            path.clone()
+        )));
+
+        std::fs::write(
+            &path,
+            serde_json::json!({ "hooks": { "stop": [{ "command": aoe_cmd }] } }).to_string(),
+        )
+        .unwrap();
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("kiro")),
+            path
+        )));
+    }
+
+    #[test]
+    fn has_aoe_marker_antigravity_json_flat_and_grouped() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let aoe_cmd = hook_command("running", HookInstallTarget::Host);
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "user": { "Stop": [{ "command": "echo bye" }] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("antigravity")),
+            path.clone()
+        )));
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "aoe-status": { "Stop": [{ "command": aoe_cmd }] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("antigravity")),
+            path.clone()
+        )));
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "custom": {
+                    "PostToolUse": [{ "matcher": "*", "hooks": [{ "command": aoe_cmd }] }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(has_aoe_marker(&make_target(
+            HookTargetKind::Sidecar(sidecar_for("antigravity")),
+            path
+        )));
+    }
+
+    #[test]
+    fn iter_hook_targets_in_deduplicates_and_excludes_codex_toml() {
+        let dir = TempDir::new().unwrap();
+        let custom_claude = dir.path().join("custom-claude");
+        let env_lists = vec![
+            vec![format!("CLAUDE_CONFIG_DIR={}", custom_claude.display())],
+            vec![format!("CLAUDE_CONFIG_DIR={}", custom_claude.display())],
+        ];
+        let targets = iter_hook_targets_in(dir.path(), &env_lists);
+
+        assert!(
+            targets
+                .iter()
+                .all(|t| !matches!(t.kind, HookTargetKind::CodexToml)),
+            "live enumerator must never emit CodexToml"
+        );
+        let custom_matches = targets
+            .iter()
+            .filter(|t| t.path == custom_claude.join("settings.json"))
+            .count();
+        assert_eq!(
+            custom_matches, 1,
+            "duplicate env paths must be deduplicated"
+        );
+        assert!(targets.iter().any(
+            |t| t.agent_name == "claude" && t.path == dir.path().join(".claude/settings.json")
+        ));
+        assert!(targets
+            .iter()
+            .any(|t| t.agent_name == "codex" && matches!(t.kind, HookTargetKind::CodexJson)));
+    }
+}

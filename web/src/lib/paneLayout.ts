@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getWebSettingsSnapshot, useWebSettings } from "../hooks/useWebSettings";
 import { safeGetItem, safeSetItem } from "./safeStorage";
@@ -466,11 +466,28 @@ export function seedLayout(template: DockLayout, prefs: AutoOpenPanePrefs): Dock
   return l;
 }
 
+const MAX_STORED_SESSION_LAYOUTS = 100;
+
+function trimStoredSessions(sessions: Record<string, DockLayout>): Record<string, DockLayout> {
+  const keys = Object.keys(sessions);
+  if (keys.length <= MAX_STORED_SESSION_LAYOUTS) return sessions;
+  const trimmed: Record<string, DockLayout> = {};
+  for (const k of keys.slice(keys.length - MAX_STORED_SESSION_LAYOUTS)) {
+    trimmed[k] = sessions[k]!;
+  }
+  return trimmed;
+}
+
 export function usePaneLayout(sessionId: string | null): PaneLayoutApi {
   const [store, setStore] = useState(loadStore);
   const { settings } = useWebSettings();
   const { autoOpenDiffPane, autoOpenTerminalPane } = settings;
+  const didMountRef = useRef(false);
   useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
     safeSetItem(LAYOUT_KEY, JSON.stringify(store));
   }, [store]);
 
@@ -499,7 +516,11 @@ export function usePaneLayout(sessionId: string | null): PaneLayoutApi {
           seedLayout(s.template, { diff: prefs.autoOpenDiffPane, terminal: prefs.autoOpenTerminalPane });
         const updated = fn(current);
         if (updated === current && sessionId in s.sessions) return s;
-        return { ...s, sessions: { ...s.sessions, [sessionId]: updated } };
+        // Re-insert `sessionId` at the back so LRU eviction keeps recently used sessions.
+        const nextSessions = { ...s.sessions };
+        delete nextSessions[sessionId];
+        nextSessions[sessionId] = updated;
+        return { ...s, sessions: trimStoredSessions(nextSessions) };
       });
     },
     [sessionId],

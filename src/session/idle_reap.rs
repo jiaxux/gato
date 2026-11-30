@@ -150,7 +150,7 @@ pub fn claim_idle_stop(
         // Defense in depth: never stop a structured view row through the plain-session
         // path, even if a caller reached here without going through
         // `idle_reap_candidates` (which already excludes structured view sessions).
-        if inst.is_structured() {
+        if inst.is_structured() || inst.has_fresh_lifecycle_reservation(now) {
             return Ok(None);
         }
         let eligible = should_auto_stop_session(
@@ -165,6 +165,7 @@ pub fn claim_idle_stop(
             return Ok(None);
         }
         inst.status = Status::Stopped;
+        inst.idle_entered_at = None;
         Ok(Some(inst.clone()))
     })
 }
@@ -399,5 +400,37 @@ mod tests {
 
         let stored = storage.load().unwrap();
         assert_eq!(stored[0].status, Status::Stopped);
+        assert_eq!(stored[0].idle_entered_at, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn claim_skips_session_with_fresh_lifecycle_reservation() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::isolate_home(temp.path());
+
+        let now = Utc::now();
+        let mut inst = idle_instance("reserved");
+        inst.lifecycle_generation = 1;
+        inst.lifecycle_reservation = Some(crate::session::LifecycleReservation {
+            op: crate::session::LifecycleOperation::Launch,
+            generation: 1,
+            at: now,
+        });
+        let id = inst.id.clone();
+        let storage = Storage::new_unwatched("test-profile").unwrap();
+        storage
+            .update(|instances, _groups| {
+                instances.push(inst);
+                Ok(())
+            })
+            .unwrap();
+
+        let claimed =
+            claim_idle_stop("test-profile", FileWatchService::noop(), &id, now, 60).unwrap();
+        assert!(
+            claimed.is_none(),
+            "idle reap must not stop a session holding a fresh lifecycle reservation"
+        );
     }
 }

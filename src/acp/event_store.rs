@@ -293,18 +293,16 @@ impl EventStore {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let count = if let Some(c) = counts.get_mut(session_id) {
+        if let Some(c) = counts.get_mut(session_id) {
             *c += 1;
             if *c >= PRUNE_STRIDE {
                 *c = 0;
                 return true;
             }
             return false;
-        } else {
-            counts.insert(session_id.to_string(), 1);
-            1
-        };
-        count >= PRUNE_STRIDE
+        }
+        counts.insert(session_id.to_string(), 1);
+        false
     }
 
     /// Append one event. Idempotent on duplicate (session_id, seq) thanks
@@ -842,7 +840,7 @@ impl EventStore {
                     "SELECT 1 FROM acp_events
                      WHERE session_id = ?1
                        AND seq > ?2
-                       AND discriminant = 'UserPromptSent'
+                       AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
                      LIMIT 1",
                 )
                 .ok()
@@ -1136,6 +1134,7 @@ impl EventStore {
                  WHERE session_id = ?1
                    AND discriminant IN (
                      'UserPromptSent',
+                     'UserDiffCommentsPrompt',
                      'ApprovalRequested',
                      'ApprovalResolved',
                      'ElicitationRequested',
@@ -1187,6 +1186,7 @@ impl EventStore {
                  WHERE session_id = ?1
                    AND discriminant IN (
                      'UserPromptSent',
+                     'UserDiffCommentsPrompt',
                      'ApprovalRequested',
                      'ApprovalResolved',
                      'ElicitationRequested',
@@ -1229,7 +1229,7 @@ impl EventStore {
             conn.prepare_cached(
                 "SELECT event_json FROM acp_events
                  WHERE session_id = ?1
-                   AND discriminant = 'UserPromptSent'
+                   AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
                  ORDER BY seq ASC
                  LIMIT 1",
             )
@@ -1247,6 +1247,9 @@ impl EventStore {
         };
         match json.and_then(|s| serde_json::from_str::<Event>(&s).ok()) {
             Some(Event::UserPromptSent { text, .. }) => Some(text),
+            Some(Event::UserDiffCommentsPrompt {
+                assembled_markdown, ..
+            }) => Some(assembled_markdown),
             _ => None,
         }
     }
@@ -1270,7 +1273,7 @@ impl EventStore {
                 .prepare_cached(
                     "SELECT seq, event_json FROM acp_events
                      WHERE session_id = ?1
-                       AND discriminant = 'UserPromptSent'
+                       AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
                      ORDER BY seq DESC
                      LIMIT 1",
                 )
@@ -1314,6 +1317,9 @@ impl EventStore {
             Event::UserPromptSent {
                 text, attachments, ..
             } => Some((text, attachments)),
+            Event::UserDiffCommentsPrompt {
+                assembled_markdown, ..
+            } => Some((assembled_markdown, Vec::new())),
             _ => None,
         }
     }
@@ -1338,7 +1344,7 @@ impl EventStore {
                 .prepare_cached(
                     "SELECT seq, event_json FROM acp_events
                      WHERE session_id = ?1
-                       AND discriminant = 'UserPromptSent'
+                       AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
                      ORDER BY seq ASC
                      LIMIT 1",
                 )
@@ -1431,6 +1437,9 @@ impl EventStore {
 
         let first_prompt = match serde_json::from_str::<Event>(&prompt_json).ok()? {
             Event::UserPromptSent { text, .. } => text,
+            Event::UserDiffCommentsPrompt {
+                assembled_markdown, ..
+            } => assembled_markdown,
             _ => return None,
         };
         let mut agent = String::new();
@@ -1466,6 +1475,12 @@ impl EventStore {
              FROM acp_events
              WHERE session_id = ?1
                AND discriminant = 'ApprovalRequested'
+               AND seq > COALESCE(
+                   (SELECT MAX(seq) FROM acp_events
+                    WHERE session_id = ?1
+                      AND discriminant IN ('SessionCleared', 'AgentSwitched')),
+                   0
+               )
                AND json_extract(event_json, '$.ApprovalRequested.approval.nonce') NOT IN (
                    SELECT json_extract(event_json, '$.ApprovalResolved.nonce')
                    FROM acp_events
@@ -1505,6 +1520,12 @@ impl EventStore {
              FROM acp_events
              WHERE session_id = ?1
                AND discriminant = 'ElicitationRequested'
+               AND seq > COALESCE(
+                   (SELECT MAX(seq) FROM acp_events
+                    WHERE session_id = ?1
+                      AND discriminant IN ('SessionCleared', 'AgentSwitched')),
+                   0
+               )
                AND json_extract(event_json, '$.ElicitationRequested.elicitation.nonce') NOT IN (
                    SELECT json_extract(event_json, '$.ElicitationResolved.nonce')
                    FROM acp_events
@@ -1543,7 +1564,7 @@ impl EventStore {
                 .prepare_cached(
                     "SELECT MAX(seq) FROM acp_events
                      WHERE session_id = ?1
-                       AND discriminant = 'UserPromptSent'",
+                       AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')",
                 )
                 .and_then(|mut stmt| {
                     stmt.query_row(params![session_id], |row| row.get::<_, Option<i64>>(0))
@@ -1556,31 +1577,30 @@ impl EventStore {
                     return false;
                 }
             };
-            let Some(prompt_seq) = prompt_seq else {
-                return false;
-            };
-            let terminator: Option<i64> = match conn
-                .prepare_cached(
-                    "SELECT MIN(seq) FROM acp_events
-                     WHERE session_id = ?1
-                       AND seq > ?2
-                       AND discriminant IN ('Stopped', 'AgentStartupError')",
-                )
-                .and_then(|mut stmt| {
-                    stmt.query_row(params![session_id, prompt_seq], |row| {
-                        row.get::<_, Option<i64>>(0)
-                    })
-                    .optional()
-                }) {
-                Ok(Some(v)) => v,
-                Ok(None) => None,
-                Err(e) => {
-                    warn!(target: "acp.event_store", "has_in_flight_turn terminator query {session_id}: {e}");
-                    return false;
+            if let Some(prompt_seq) = prompt_seq {
+                let terminator: Option<i64> = match conn
+                    .prepare_cached(
+                        "SELECT MIN(seq) FROM acp_events
+                         WHERE session_id = ?1
+                           AND seq > ?2
+                           AND discriminant IN ('Stopped', 'AgentStartupError')",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.query_row(params![session_id, prompt_seq], |row| {
+                            row.get::<_, Option<i64>>(0)
+                        })
+                        .optional()
+                    }) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => None,
+                    Err(e) => {
+                        warn!(target: "acp.event_store", "has_in_flight_turn terminator query {session_id}: {e}");
+                        return false;
+                    }
+                };
+                if terminator.is_none() {
+                    return true;
                 }
-            };
-            if terminator.is_none() {
-                return true;
             }
             // An async background agent (claude `Agent` tool with `isAsync`) runs
             // off-protocol and outlives the turn's terminal Stopped: its work is
@@ -1909,11 +1929,28 @@ impl EventStore {
         events::pending_attachment_bytes_for_session(&conn, &self.schema, session_id)
     }
 
+    /// Total bytes of pending (queued) attachments buffered for a specific
+    /// queued prompt ref within a session. Zero on error.
+    pub fn pending_attachment_bytes_for_ref(&self, session_id: &str, ref_id: &str) -> u64 {
+        let conn = self.lock_read();
+        conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM {} WHERE session_id = ?1 AND ref_id = ?2",
+                self.schema.pending_attachments_table()
+            ),
+            params![session_id, ref_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|n| n.max(0) as u64)
+        .unwrap_or(0)
+    }
+
     /// Prune queued-attachment blobs older than `max_age`, so a prompt queued
     /// against a session that never becomes idle again cannot buffer bytes
     /// forever. Returns rows deleted.
     pub fn prune_pending_attachments_older_than(&self, max_age: std::time::Duration) -> usize {
-        let cutoff_ms = chrono::Utc::now().timestamp_millis() - (max_age.as_millis() as i64).max(0);
+        let age_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
+        let cutoff_ms = chrono::Utc::now().timestamp_millis().saturating_sub(age_ms);
         let conn = self.lock_write();
         events::prune_pending_attachments_older_than(&conn, &self.schema, cutoff_ms)
     }
@@ -2060,13 +2097,42 @@ fn make_snippet(text: &str, needle: &str) -> String {
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = collapsed.chars().collect();
     let lower = collapsed.to_lowercase();
-    // Map the byte index of the match to a char index over `chars`.
-    let match_char = lower
-        .find(needle)
-        .map(|byte_idx| lower[..byte_idx].chars().count())
-        .unwrap_or(0);
-    let start = match_char.saturating_sub(SNIPPET_RADIUS_CHARS);
-    let end = (match_char + needle.chars().count() + SNIPPET_RADIUS_CHARS).min(chars.len());
+    // Map the matched byte range in `lower` back to original `chars` indices.
+    // Lowercasing can expand a single char into multiple chars (e.g. 'İ' ->
+    // "i\u{0307}"), so char offsets in `lower` cannot index `chars` directly.
+    let (match_start_char, match_end_char) = if !needle.is_empty() {
+        if let Some(byte_idx) = lower.find(needle) {
+            let match_byte_end = byte_idx + needle.len();
+            let mut lower_bytes = 0usize;
+            let mut start_char = None;
+            let mut end_char = chars.len();
+            for (ci, &c) in chars.iter().enumerate() {
+                let mut next_bytes = lower_bytes;
+                for lc in c.to_lowercase() {
+                    next_bytes += lc.len_utf8();
+                }
+                if start_char.is_none() && next_bytes > byte_idx {
+                    start_char = Some(ci);
+                }
+                if next_bytes >= match_byte_end {
+                    end_char = ci + 1;
+                    break;
+                }
+                lower_bytes = next_bytes;
+            }
+            let s = start_char.unwrap_or(0).min(chars.len());
+            let e = end_char.clamp(s, chars.len());
+            (s, e)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+    let end = (match_end_char + SNIPPET_RADIUS_CHARS).min(chars.len());
+    let start = match_start_char
+        .saturating_sub(SNIPPET_RADIUS_CHARS)
+        .min(end);
     let mut snippet = String::new();
     if start > 0 {
         snippet.push('…');
@@ -4503,5 +4569,237 @@ mod tests {
         assert_eq!(store.highest_seq("s-1"), 1);
         assert_eq!(store.first_user_prompt("s-1").as_deref(), Some("hello"));
         assert!(store.has_in_flight_turn("s-1"));
+    }
+
+    #[test]
+    fn make_snippet_handles_expanding_unicode_lowercase_without_panicking() {
+        let text = format!("{}needle", "İ".repeat(65));
+        let snippet = make_snippet(&text, "needle");
+        assert!(
+            snippet.contains("needle"),
+            "expected snippet to include needle, got: {snippet}"
+        );
+    }
+
+    #[test]
+    fn pending_attachment_bytes_for_ref_sums_only_matching_ref() {
+        use crate::acp::state::PromptAttachmentKind;
+        let (_tmp, store) = open_store(100);
+        assert!(store.record_pending_attachment(
+            "s-1",
+            "ref-a",
+            &AttachmentBlob {
+                id: "a1".into(),
+                kind: PromptAttachmentKind::Image,
+                mime_type: "image/png".into(),
+                name: None,
+                data: vec![1u8; 120],
+            },
+        ));
+        assert!(store.record_pending_attachment(
+            "s-1",
+            "ref-a",
+            &AttachmentBlob {
+                id: "a2".into(),
+                kind: PromptAttachmentKind::Image,
+                mime_type: "image/png".into(),
+                name: None,
+                data: vec![2u8; 80],
+            },
+        ));
+        assert!(store.record_pending_attachment(
+            "s-1",
+            "ref-b",
+            &AttachmentBlob {
+                id: "b1".into(),
+                kind: PromptAttachmentKind::Image,
+                mime_type: "image/png".into(),
+                name: None,
+                data: vec![3u8; 50],
+            },
+        ));
+        assert_eq!(store.pending_attachment_bytes_for_ref("s-1", "ref-a"), 200);
+        assert_eq!(store.pending_attachment_bytes_for_ref("s-1", "ref-b"), 50);
+        assert_eq!(store.pending_attachment_bytes_for_ref("s-1", "missing"), 0);
+        assert_eq!(store.pending_attachment_bytes_for_ref("s-2", "ref-a"), 0);
+
+        // Huge max_age must not overflow i64 and wipe fresh pending attachments.
+        assert_eq!(
+            store.prune_pending_attachments_older_than(std::time::Duration::MAX),
+            0
+        );
+        assert_eq!(store.pending_attachment_bytes_for_ref("s-1", "ref-a"), 200);
+    }
+
+    #[test]
+    fn user_diff_comments_prompt_participates_in_turn_status_and_monitor_queries() {
+        let (_tmp, store) = open_store(100);
+        let diff_prompt = Event::UserDiffCommentsPrompt {
+            intro: String::new(),
+            outro: String::new(),
+            is_multi_repo: false,
+            comments: Vec::new(),
+            assembled_markdown: "Please fix line 42".into(),
+        };
+
+        // 1. In-flight turn, latest_status_event, latest_seed_status_event,
+        //    first_user_prompt, first_turn_context all see UserDiffCommentsPrompt.
+        store.record("s-1", 1, &diff_prompt).unwrap();
+        store
+            .record(
+                "s-1",
+                2,
+                &Event::AgentMessageChunk {
+                    text: "Fixing now".into(),
+                },
+            )
+            .unwrap();
+        assert!(store.has_in_flight_turn("s-1"));
+        assert!(matches!(
+            store.latest_status_event("s-1"),
+            Some(Event::UserDiffCommentsPrompt { .. })
+        ));
+        assert_eq!(
+            store.first_user_prompt("s-1").as_deref(),
+            Some("Please fix line 42")
+        );
+        assert_eq!(
+            store.first_turn_context("s-1", 1024),
+            Some(("Please fix line 42".into(), "Fixing now".into()))
+        );
+
+        // 2. Rate-limited turn prompt sees UserDiffCommentsPrompt.
+        store
+            .record(
+                "s-1",
+                3,
+                &Event::Stopped {
+                    reason: "rate_limited".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.rate_limited_turn_prompt("s-1"),
+            Some(("Please fix line 42".into(), Vec::new()))
+        );
+
+        // 3. UserDiffCommentsPrompt clears an active monitor badge just like UserPromptSent.
+        store
+            .record(
+                "s-1",
+                4,
+                &Event::MonitorArmed {
+                    description: Some("waiting on CI".into()),
+                },
+            )
+            .unwrap();
+        assert!(store.latest_active_monitor("s-1").is_some());
+        store.record("s-1", 5, &diff_prompt).unwrap();
+        assert!(store.latest_active_monitor("s-1").is_none());
+
+        // 4. has_in_flight_turn still detects active background agents when no prompt exists.
+        store
+            .record(
+                "s-bg",
+                1,
+                &Event::BackgroundAgentLaunched {
+                    agent_id: "bg-1".into(),
+                    tool_call_id: "tc-1".into(),
+                    description: "sub".into(),
+                    prompt: "run".into(),
+                    model: String::new(),
+                    output_file: "/tmp/bg.jsonl".into(),
+                    started_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        assert!(store.has_in_flight_turn("s-bg"));
+    }
+
+    #[test]
+    fn unresolved_nonces_are_scoped_after_session_cleared_and_agent_switched() {
+        use crate::acp::approvals::Approval;
+        use crate::acp::elicitations::Elicitation;
+        use crate::acp::state::ToolCall;
+
+        let (_tmp, store) = open_store(100);
+        let mk_approval = |nonce: &str| Event::ApprovalRequested {
+            approval: Approval {
+                nonce: Nonce(nonce.into()),
+                tool_call: ToolCall {
+                    id: format!("tc-{nonce}"),
+                    name: "Bash".into(),
+                    kind: "execute".into(),
+                    args_preview: "{}".into(),
+                    started_at: Utc::now(),
+                    parent_tool_call_id: None,
+                    memory_recall: None,
+                    diffs: Vec::new(),
+                },
+                destructive: false,
+                requested_at: Utc::now(),
+                resolved: None,
+            },
+        };
+        let mk_elicit = |nonce: &str| Event::ElicitationRequested {
+            elicitation: Elicitation {
+                nonce: Nonce(nonce.into()),
+                message: "pick".into(),
+                title: None,
+                description: None,
+                tool_call_id: None,
+                questions: Vec::new(),
+                requested_at: Utc::now(),
+                resolved: None,
+            },
+        };
+
+        store.record("s-1", 1, &mk_approval("old-a")).unwrap();
+        store.record("s-1", 2, &mk_elicit("old-e")).unwrap();
+        assert_eq!(
+            store.unresolved_approval_nonces("s-1"),
+            vec![Nonce("old-a".into())]
+        );
+        assert_eq!(
+            store.unresolved_elicitation_nonces("s-1"),
+            vec![Nonce("old-e".into())]
+        );
+
+        // SessionCleared drops older unresolved nonces.
+        store.record("s-1", 3, &Event::SessionCleared).unwrap();
+        assert!(store.unresolved_approval_nonces("s-1").is_empty());
+        assert!(store.unresolved_elicitation_nonces("s-1").is_empty());
+
+        // New requests after SessionCleared are tracked until AgentSwitched.
+        store.record("s-1", 4, &mk_approval("mid-a")).unwrap();
+        store.record("s-1", 5, &mk_elicit("mid-e")).unwrap();
+        assert_eq!(
+            store.unresolved_approval_nonces("s-1"),
+            vec![Nonce("mid-a".into())]
+        );
+        assert_eq!(
+            store.unresolved_elicitation_nonces("s-1"),
+            vec![Nonce("mid-e".into())]
+        );
+
+        store
+            .record(
+                "s-1",
+                6,
+                &Event::AgentSwitched {
+                    from: "claude".into(),
+                    to: "codex".into(),
+                    reason: "manual".into(),
+                },
+            )
+            .unwrap();
+        assert!(store.unresolved_approval_nonces("s-1").is_empty());
+        assert!(store.unresolved_elicitation_nonces("s-1").is_empty());
+
+        store.record("s-1", 7, &mk_approval("new-a")).unwrap();
+        assert_eq!(
+            store.unresolved_approval_nonces("s-1"),
+            vec![Nonce("new-a".into())]
+        );
     }
 }

@@ -145,6 +145,10 @@ pub struct LoginManager {
     /// `auth.persist_sessions = false`, or no resolvable app dir). See
     /// #1235.
     sessions_path: Option<PathBuf>,
+    /// Serializes snapshot + disk write in [`Self::persist`] so a slower
+    /// sliding-window refresh cannot overwrite a newer `revoke_session` or
+    /// `logout_all` and resurrect revoked sessions after restart.
+    persist_lock: tokio::sync::Mutex<()>,
 }
 
 /// Argon2 hash of a passphrase with a fresh random salt. The PHC string
@@ -187,6 +191,7 @@ impl LoginManager {
             passphrase_hash: passphrase.map(hash_passphrase),
             sessions: RwLock::new(HashMap::new()),
             sessions_path: None,
+            persist_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -225,6 +230,7 @@ impl LoginManager {
             passphrase_hash,
             sessions: RwLock::new(sessions),
             sessions_path: Some(sessions_path),
+            persist_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -233,17 +239,9 @@ impl LoginManager {
         self.passphrase_hash.is_some()
     }
 
-    /// Verify a passphrase against the stored hash.
-    pub fn verify_passphrase(&self, input: &str) -> bool {
-        match self.passphrase_hash {
-            Some(ref hash) => argon2_verify(input, hash),
-            None => false,
-        }
-    }
-
-    /// Async counterpart to [`Self::verify_passphrase`] that runs CPU-heavy
-    /// Argon2id verification on tokio's blocking pool so concurrent WebSocket
-    /// streams and API requests are not stalled.
+    /// Verify a passphrase against the stored Argon2id hash on tokio's
+    /// blocking pool so concurrent WebSocket streams and API requests are
+    /// not stalled.
     pub async fn verify_passphrase_async(&self, input: String) -> bool {
         let Some(hash) = self.passphrase_hash.clone() else {
             return false;
@@ -579,6 +577,7 @@ impl LoginManager {
         let Some(path) = self.sessions_path.clone() else {
             return true;
         };
+        let _persist_guard = self.persist_lock.lock().await;
         let snapshot = {
             let sessions = self.sessions.read().await;
             build_persisted(&self.passphrase_hash, &sessions)
@@ -1393,7 +1392,7 @@ pub fn extract_login_session(request: &axum::extract::Request) -> Option<String>
 /// session id, auth token, or passphrase; only the user-agent string
 /// truncated for display. See #1131.
 async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
-    let Some(push) = state.push.as_ref() else {
+    let Some(push) = state.push.as_ref().cloned() else {
         return;
     };
     if !state.push_enabled {
@@ -1406,13 +1405,14 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
     let truncated_ua = user_agent.chars().take(80).collect::<String>();
     let title = "New aoe dashboard login".to_string();
     let body = format!("New device signed in. UA: {truncated_ua}");
-    let client = match super::push_send::build_client() {
+    let client = match super::push_send::shared_client() {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!(target: "auth.passphrase", "build_client: {e}");
+            tracing::warn!(target: "auth.passphrase", "shared_client: {e}");
             return;
         }
     };
+    let mut sends = Vec::with_capacity(subs.len());
     for sub in subs {
         let Some(url) = super::push::build_push_url(&sub, "/") else {
             continue;
@@ -1426,37 +1426,24 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             tool: None,
             icon: None,
         };
-        let body_bytes = match serde_json::to_vec(&payload) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "serialise payload: {e}");
-                continue;
+        let client = client.clone();
+        let push = push.clone();
+        let sem = push.send_semaphore.clone();
+        sends.push(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            let outcome =
+                super::push_send::send_json_with_ttl(&client, push.as_ref(), &sub, &payload, 60)
+                    .await;
+            if outcome == super::push_send::SendOutcome::Gone {
+                if let Err(e) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
+                    tracing::warn!(target: "auth.passphrase", "Failed to GC stale push subscription: {e}");
+                }
             }
-        };
-        let auth_header = match super::push_send::vapid_auth_header(push, &sub.endpoint) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "vapid header: {e}");
-                continue;
-            }
-        };
-        let cipher = match super::push_send::encrypt_aes128gcm(&sub, &body_bytes) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "encrypt: {e}");
-                continue;
-            }
-        };
-        let _ = client
-            .post(&sub.endpoint)
-            .header("Authorization", &auth_header)
-            .header("Content-Encoding", "aes128gcm")
-            .header("Content-Type", "application/octet-stream")
-            .header("TTL", "60")
-            .body(cipher)
-            .send()
-            .await;
+        });
     }
+    futures_util::future::join_all(sends).await;
 }
 
 /// Build a Set-Cookie header for the login session.
@@ -1487,28 +1474,28 @@ mod tests {
         assert!(mgr.is_enabled());
     }
 
-    #[test]
-    fn verify_correct_passphrase() {
+    #[tokio::test]
+    async fn verify_correct_passphrase() {
         let mgr = LoginManager::new(Some("my_secret"));
-        assert!(mgr.verify_passphrase("my_secret"));
+        assert!(mgr.verify_passphrase_async("my_secret".to_string()).await);
     }
 
-    #[test]
-    fn verify_incorrect_passphrase() {
+    #[tokio::test]
+    async fn verify_incorrect_passphrase() {
         let mgr = LoginManager::new(Some("my_secret"));
-        assert!(!mgr.verify_passphrase("wrong"));
+        assert!(!mgr.verify_passphrase_async("wrong".to_string()).await);
     }
 
-    #[test]
-    fn verify_empty_passphrase() {
+    #[tokio::test]
+    async fn verify_empty_passphrase() {
         let mgr = LoginManager::new(Some("my_secret"));
-        assert!(!mgr.verify_passphrase(""));
+        assert!(!mgr.verify_passphrase_async(String::new()).await);
     }
 
-    #[test]
-    fn verify_fails_when_disabled() {
+    #[tokio::test]
+    async fn verify_fails_when_disabled() {
         let mgr = LoginManager::new(None);
-        assert!(!mgr.verify_passphrase("anything"));
+        assert!(!mgr.verify_passphrase_async("anything".to_string()).await);
     }
 
     fn binding(byte: u8) -> Vec<u8> {
@@ -2054,5 +2041,58 @@ mod tests {
                 .verify_passphrase_async("anything".to_string())
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_validate_and_revoke_persistence_never_resurrects_revoked_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = std::sync::Arc::new(LoginManager::with_persistence(Some("pass"), dir.path()));
+        let secret = binding(0x42);
+
+        let mut sids = Vec::new();
+        for _ in 0..8 {
+            sids.push(mgr.create_session(&secret, "127.0.0.1", "ua").await);
+        }
+
+        // Concurrently hammer `validate_session` (which persists refreshes)
+        // alongside `revoke_session` on half the sessions. Because `persist()`
+        // serializes snapshot + write under `persist_lock`, once all revokes
+        // complete, the on-disk snapshot cannot reflect a stale pre-revoke state.
+        let mut handles = Vec::new();
+        for sid in sids.iter().take(4).cloned() {
+            let m = mgr.clone();
+            let s = secret.clone();
+            handles.push(tokio::spawn(async move {
+                let _ = m.validate_session(&sid, &s).await;
+                m.revoke_session(&sid).await;
+            }));
+        }
+        for sid in sids.iter().skip(4).cloned() {
+            let m = mgr.clone();
+            let s = secret.clone();
+            handles.push(tokio::spawn(async move {
+                for _ in 0..4 {
+                    assert!(m.validate_session(&sid, &s).await);
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        // Reload from disk: revoked sessions must stay revoked, active must survive.
+        let reloaded = LoginManager::with_persistence(Some("pass"), dir.path());
+        for sid in sids.iter().take(4) {
+            assert!(
+                !reloaded.validate_session(sid, &secret).await,
+                "revoked session {sid} must not be resurrected after reload"
+            );
+        }
+        for sid in sids.iter().skip(4) {
+            assert!(
+                reloaded.validate_session(sid, &secret).await,
+                "active session {sid} must survive concurrent persistence"
+            );
+        }
     }
 }

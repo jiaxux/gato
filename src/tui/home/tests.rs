@@ -699,64 +699,6 @@ fn ctrl_c_in_live_mode_forwards_to_agent_and_flashes() {
     );
 }
 
-/// The live-send footer renders the "Ctrl+C sent to agent" reminder only
-/// while the flash window is open (#2894).
-#[test]
-#[serial]
-fn ctrl_c_flash_renders_in_live_footer() {
-    use super::live_send::{parse_chord_list, LiveSendState, LiveSendTarget};
-    use crate::tui::styles::load_theme;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut env = create_test_env_with_sessions(1);
-    let id = env.view.instance_at(0).id.clone();
-    env.view.select_session_by_id(&id);
-    env.view.view_mode = ViewMode::Structured;
-    let theme = load_theme("empire");
-
-    let render_to_string = |view: &mut HomeView| -> String {
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                view.render(f, area, &theme, None, None, None);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer().clone();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    };
-
-    env.view.live_send = Some(LiveSendState {
-        session_id: id.clone(),
-        title: "session0".to_string(),
-        tmux_name: "aoe_test_live".to_string(),
-        target: LiveSendTarget::Agent,
-        exit_chords: parse_chord_list("C-q"),
-        leader: None,
-    });
-
-    let without = render_to_string(&mut env.view);
-    assert!(
-        !without.contains("Ctrl+C sent to agent"),
-        "the reminder must be absent before any Ctrl+C\n{without}"
-    );
-
-    env.view.flash_ctrl_c_hint();
-    let with = render_to_string(&mut env.view);
-    assert!(
-        with.contains("Ctrl+C sent to agent"),
-        "the reminder must render while the flash window is open\n{with}"
-    );
-}
-
 #[test]
 #[serial]
 fn preview_visible_rows_equal_output_area_with_info_shown() {
@@ -2511,175 +2453,6 @@ fn persist_tips_outcome_merges_seen_sets_disabled_and_updates_badge() {
     assert!(!config.session.show_tips);
     // Disabling tips zeroes the cached badge count.
     assert_eq!(env.view.tips_unseen, 0);
-}
-
-#[test]
-#[serial]
-fn tips_badge_renders_with_count_and_hides_when_zero() {
-    use crate::tui::styles::load_theme;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut env = create_test_env_with_sessions(1);
-    let theme = load_theme("empire");
-
-    let render = |env: &mut TestEnv| -> String {
-        let backend = TestBackend::new(200, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                env.view.render(f, area, &theme, None, None, None);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    };
-
-    // Earn the tip so the badge shows a count.
-    earn_tip(&mut env);
-    let n = env.view.tips_unseen;
-    assert!(n > 0);
-    let shown = render(&mut env);
-    assert!(
-        shown.contains(&format!("{n} tips")),
-        "badge should show the unseen count\n{shown}"
-    );
-
-    // Zero unseen (or disabled) hides the badge entirely.
-    env.view.tips_unseen = 0;
-    let hidden = render(&mut env);
-    assert!(
-        !hidden.contains("tips"),
-        "no badge when nothing is unseen\n{hidden}"
-    );
-}
-
-#[test]
-#[serial]
-fn footer_hints_yield_to_tips_badge_when_thin() {
-    use crate::tui::styles::load_theme;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut env = create_test_env_with_sessions(1);
-    let theme = load_theme("empire");
-    earn_tip(&mut env);
-    let n = env.view.tips_unseen;
-    assert!(n > 0);
-    let badge = format!("{n} tips");
-
-    let render_at = |env: &mut TestEnv, w: u16| -> String {
-        let backend = TestBackend::new(w, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                env.view.render(f, area, &theme, None, None, None);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    };
-
-    // Wide: the badge and even a low-priority hint (Diff) both fit.
-    let wide = render_at(&mut env, 200);
-    assert!(wide.contains(&badge), "badge shows when wide\n{wide}");
-    assert!(
-        wide.contains("Diff"),
-        "low-priority hint present when wide\n{wide}"
-    );
-
-    // Thin: the badge still shows (it takes priority); the hints yield.
-    let thin = render_at(&mut env, 30);
-    assert!(
-        thin.contains(&badge),
-        "badge survives on a thin footer\n{thin}"
-    );
-    assert!(
-        !thin.contains("Diff"),
-        "low-priority hints drop to make room for the badge\n{thin}"
-    );
-}
-
-#[test]
-#[serial]
-fn clicking_footer_tips_badge_opens_overlay() {
-    use crate::tui::styles::load_theme;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut env = create_test_env_with_sessions(1);
-    let theme = load_theme("empire");
-    earn_tip(&mut env);
-    assert!(env.view.tips_unseen > 0);
-
-    // Render once so the footer captures the badge's clickable rect.
-    let backend = TestBackend::new(200, 40);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|f| {
-            let area = f.area();
-            env.view.render(f, area, &theme, None, None, None);
-        })
-        .unwrap();
-    let rect = env
-        .view
-        .tips_badge_rect
-        .expect("badge rect should be captured when shown");
-
-    assert!(env.view.tips_dialog.is_none());
-    let handled = env.view.handle_tips_badge_click(rect.x, rect.y);
-    assert!(handled, "click on the badge is handled");
-    assert!(
-        env.view.tips_dialog.is_some(),
-        "clicking the badge opens the tips overlay"
-    );
-}
-
-#[test]
-#[serial]
-fn hovering_footer_tips_badge_sets_hover_state() {
-    use crate::tui::styles::load_theme;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut env = create_test_env_with_sessions(1);
-    let theme = load_theme("empire");
-    earn_tip(&mut env);
-
-    // Render once so the badge's rect is captured.
-    let backend = TestBackend::new(200, 40);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|f| {
-            let area = f.area();
-            env.view.render(f, area, &theme, None, None, None);
-        })
-        .unwrap();
-    let rect = env.view.tips_badge_rect.expect("badge rect captured");
-
-    assert!(!env.view.tips_badge_hovered);
-    // Hovering the badge sets the highlight and reports a change.
-    assert!(env.view.handle_hover(rect.x, rect.y));
-    assert!(env.view.tips_badge_hovered);
-    // Moving off clears it.
-    assert!(env.view.handle_hover(0, 0));
-    assert!(!env.view.tips_badge_hovered);
 }
 
 #[test]
@@ -9297,82 +9070,6 @@ fn system_health_tip_requires_three_six_agent_samples() {
 
 /// Footer discoverability hints track where each key actually does something.
 /// Archive/Snooze are Attention-only. Fav follows its keybind's own gate
-/// (`Context::FavoritesUsable`): usable in Attention, or in any sort order
-/// while `favorites_first` is on. The underlying keybinds are unchanged; only
-/// the footer adapts so it doesn't waste width on a shortcut that would not
-/// visibly do anything.
-#[test]
-#[serial]
-fn footer_hides_attention_workflow_hints_outside_attention_sort() {
-    use crate::session::config::SortOrder;
-    use crate::tui::styles::load_theme;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut env = create_test_env_with_sessions(1);
-    let original = crate::session::favorites_first();
-    let theme = load_theme("empire");
-
-    let render_footer = |env: &mut TestEnv| -> String {
-        let backend = TestBackend::new(200, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                env.view.render(f, area, &theme, None, None, None);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    };
-
-    // Newest sort with favorites-first OFF: no attention-workflow shortcuts,
-    // Fav excluded, because `f` is inert here.
-    crate::session::set_favorites_first(false);
-    env.view.sort_order = SortOrder::Newest;
-    let newest_off = render_footer(&mut env);
-    for hint in ["Snooze", "Fav", "Archive"] {
-        assert!(
-            !newest_off.contains(hint),
-            "{hint} hint should be hidden in Newest sort with favorites-first off.\n{newest_off}"
-        );
-    }
-
-    // Newest sort with favorites-first ON: Fav is advertised because `f` pins
-    // here, but Archive/Snooze stay Attention-only.
-    crate::session::set_favorites_first(true);
-    let newest_on = render_footer(&mut env);
-    assert!(
-        newest_on.contains("Fav"),
-        "Fav hint should appear in Newest sort with favorites-first on.\n{newest_on}"
-    );
-    for hint in ["Snooze", "Archive"] {
-        assert!(
-            !newest_on.contains(hint),
-            "{hint} hint should stay hidden outside Attention sort.\n{newest_on}"
-        );
-    }
-
-    // Attention sort: footer advertises all three regardless of the flag.
-    env.view.sort_order = SortOrder::Attention;
-    let attention_out = render_footer(&mut env);
-    for hint in ["Snooze", "Fav", "Archive"] {
-        assert!(
-            attention_out.contains(hint),
-            "{hint} hint should appear in Attention sort.\n{attention_out}"
-        );
-    }
-
-    crate::session::set_favorites_first(original);
-}
-
 /// `toggle_favorite_at_cursor` flips the cursor's instance favorited state
 /// and persists the change. No toast: the row's visual treatment (bold +
 /// leading `* ` glyph) is the feedback.
@@ -9900,97 +9597,6 @@ fn render_home_to_string(view: &mut HomeView, width: u16, height: u16) -> String
         screen.push('\n');
     }
     screen
-}
-
-#[test]
-#[serial]
-fn footer_renders_selected_agent_state_and_branch_context() {
-    let mut env = create_test_env_with_sessions(1);
-    let id = env.view.instance_at(0).id.clone();
-    env.view.mutate_instance(&id, |inst| {
-        inst.tool = "codex".to_string();
-        inst.status = crate::session::Status::Waiting;
-        inst.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "feature/footer".to_string(),
-            main_repo_path: "/tmp/main".to_string(),
-            managed_by_aoe: true,
-            created_at: chrono::Utc::now(),
-            base_branch: Some("main".to_string()),
-        });
-    });
-    env.view.select_session_by_id(&id);
-
-    let screen = render_home_to_string(&mut env.view, 160, 40);
-    assert!(
-        screen.contains("◆ Codex · Waiting · footer"),
-        "footer must surface selected session context:\n{screen}"
-    );
-}
-
-#[test]
-#[serial]
-fn footer_context_and_live_action_share_one_palette() {
-    use crate::tui::styles::load_theme;
-
-    let mut env = create_test_env_with_sessions(1);
-    let id = env.view.instance_at(0).id.clone();
-    env.view.mutate_instance(&id, |inst| {
-        inst.tool = "codex".to_string();
-        inst.status = crate::session::Status::Idle;
-        inst.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "main".to_string(),
-            main_repo_path: "/tmp/main".to_string(),
-            managed_by_aoe: true,
-            created_at: chrono::Utc::now(),
-            base_branch: None,
-        });
-    });
-    env.view.select_session_by_id(&id);
-
-    let theme = load_theme("empire");
-    let buf = render_home_to_buffer(&mut env.view, 160, 40);
-    let y = buf.area.height - 1;
-    let find_word = |word: &str| -> u16 {
-        let chars: Vec<String> = word.chars().map(|c| c.to_string()).collect();
-        (0..=buf.area.width - chars.len() as u16)
-            .find(|&start| {
-                chars
-                    .iter()
-                    .enumerate()
-                    .all(|(i, ch)| buf[(start + i as u16, y)].symbol() == ch)
-            })
-            .unwrap_or_else(|| panic!("{word:?} not found on footer row"))
-    };
-    let codex_x = find_word("Codex");
-    let idle_x = find_word("Idle");
-    let branch_x = find_word("main");
-    let live_x = find_word("Live");
-
-    for x in 0..buf.area.width {
-        assert_ne!(
-            buf[(x, y)].bg,
-            theme.selection,
-            "footer cell {x} should not retain the blue selection strip"
-        );
-    }
-
-    for (x, label) in [
-        (codex_x, "Codex"),
-        (idle_x, "Idle"),
-        (branch_x, "main"),
-        (live_x, "Live"),
-    ] {
-        assert_eq!(
-            buf[(x, y)].bg,
-            theme.background,
-            "{label} should use the same calm background as the live footer"
-        );
-        assert_eq!(
-            buf[(x, y)].fg,
-            theme.dimmed,
-            "{label} should use the shared footer text color"
-        );
-    }
 }
 
 /// A trashed row whose permanent delete failed carries `Status::Error` +
@@ -14580,10 +14186,9 @@ mod scroll_pane_isolation {
                 .unwrap();
         };
 
-        // Home view populates the collapse button + footer rects.
+        // Home view populates the collapse button rect.
         render(&mut env);
         assert!(env.view.collapse_button_area.width > 0);
-        assert!(!env.view.footer_buttons.is_empty());
 
         // Opening settings is a full-screen takeover; the next render must
         // clear the stale rects so a click can't toggle the hidden sidebar.
@@ -14592,205 +14197,36 @@ mod scroll_pane_isolation {
         render(&mut env);
         assert_eq!(env.view.collapse_button_area, Rect::default());
         assert_eq!(env.view.expand_strip_area, Rect::default());
-        assert!(env.view.footer_buttons.is_empty());
         assert!(
             !env.view.handle_sidebar_collapse_click(0, 0),
             "no sidebar rect can be hit while a takeover view owns the screen"
         );
     }
-}
 
-mod footer_toolbar {
-    //! The footer hint bar is a clickable toolbar: each shortcut renders a
-    //! hit rect paired with the key it synthesizes, a click dispatches that
-    //! key through the normal handler, and hover highlights the button.
-    use super::*;
-    use crossterm::event::{KeyCode, KeyModifiers};
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
+    #[test]
+    #[serial]
+    fn overlay_blocks_sidebar_collapse_clicks() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
 
-    fn render_at(env: &mut TestEnv, w: u16, h: u16) {
+        let mut env = create_test_env_with_sessions(3);
         let theme = crate::tui::styles::load_theme("empire");
-        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         terminal
             .draw(|f| {
                 let area = f.area();
                 env.view.render(f, area, &theme, None, None, None);
             })
             .unwrap();
-    }
-
-    fn button_key(env: &TestEnv, code: KeyCode) -> Option<KeyEvent> {
-        env.view
-            .footer_buttons
-            .iter()
-            .find(|(_, k)| k.code == code)
-            .map(|(_, k)| *k)
-    }
-
-    /// Each rendered shortcut produces a hit rect carrying the equivalent
-    /// key, and `footer_button_at` resolves a click inside one to that key.
-    #[test]
-    #[serial]
-    fn buttons_map_clicks_to_shortcuts() {
-        let mut env = create_test_env_with_sessions(3);
-        render_at(&mut env, 120, 12);
-
-        assert!(
-            !env.view.footer_buttons.is_empty(),
-            "footer should expose clickable buttons"
-        );
-        // New / View / Group / Cmds are always present in the home view.
-        assert_eq!(
-            button_key(&env, KeyCode::Char('n')).map(|k| k.modifiers),
-            Some(KeyModifiers::NONE),
-            "New maps to a plain 'n'"
-        );
-        let cmds = button_key(&env, KeyCode::Char('k')).expect("Cmds button present");
-        assert_eq!(cmds.modifiers, KeyModifiers::CONTROL, "Cmds maps to Ctrl+K");
-
-        // A click inside the New button's rect resolves to its key; a click
-        // outside every button resolves to nothing.
-        let (new_rect, _) = env
-            .view
-            .footer_buttons
-            .iter()
-            .find(|(_, k)| k.code == KeyCode::Char('n'))
-            .cloned()
-            .expect("New button rect");
-        assert_eq!(
-            env.view
-                .footer_button_at(new_rect.x, new_rect.y)
-                .map(|k| k.code),
-            Some(KeyCode::Char('n'))
-        );
-        assert!(
-            env.view
-                .footer_button_at(new_rect.x, new_rect.y + 5)
-                .is_none(),
-            "a click off the footer row hits no button"
-        );
-    }
-
-    /// Dispatching a footer button's key runs the same action as the
-    /// keypress: the New button opens the new-session dialog.
-    #[test]
-    #[serial]
-    fn clicking_new_opens_dialog() {
-        let mut env = create_test_env_with_sessions(3);
-        render_at(&mut env, 120, 12);
-        let key = button_key(&env, KeyCode::Char('n')).expect("New button");
-        assert!(env.view.new_dialog.is_none());
-        env.view.handle_key(key, None);
-        assert!(
-            env.view.new_dialog.is_some(),
-            "clicking New opens the new-session dialog"
-        );
-    }
-
-    /// While a non-live overlay (here the help screen) is open, the footer
-    /// is drawn underneath but the overlay owns clicks: `footer_button_at`
-    /// and `handle_sidebar_collapse_click` must report no hit so a click
-    /// can't fire a shortcut or toggle the sidebar behind the modal.
-    #[test]
-    #[serial]
-    fn overlay_blocks_footer_and_sidebar_clicks() {
-        let mut env = create_test_env_with_sessions(3);
-        render_at(&mut env, 120, 12);
-        let (rect, _) = env.view.footer_buttons[0];
-        // No overlay: the button resolves.
-        assert!(env.view.footer_button_at(rect.x, rect.y).is_some());
+        let rect = env.view.collapse_button_area;
+        assert!(rect.width > 0);
 
         env.view.show_help = true;
+        assert!(env.view.has_non_live_send_overlay());
         assert!(
-            env.view.has_non_live_send_overlay(),
-            "help screen is a non-live overlay"
-        );
-        assert!(
-            env.view.footer_button_at(rect.x, rect.y).is_none(),
-            "footer click is blocked while an overlay owns the screen"
-        );
-        assert!(
-            !env.view.handle_sidebar_collapse_click(0, 0),
+            !env.view.handle_sidebar_collapse_click(rect.x, rect.y),
             "sidebar toggle is blocked while an overlay owns the screen"
         );
-    }
-
-    /// Strict-hotkey mode shifts the chords: Diff becomes Ctrl+D and Delete
-    /// becomes an uppercase 'D', and the buttons synthesize those exactly.
-    #[test]
-    #[serial]
-    fn strict_mode_buttons_carry_shifted_chords() {
-        let mut env = create_test_env_with_sessions(3);
-        env.view.strict_hotkeys = true;
-        render_at(&mut env, 120, 12);
-
-        let diff = button_key(&env, KeyCode::Char('d')).expect("Diff button (strict ^D)");
-        assert_eq!(
-            diff.modifiers,
-            KeyModifiers::CONTROL,
-            "strict Diff is Ctrl+D"
-        );
-        assert!(
-            button_key(&env, KeyCode::Char('D')).is_some(),
-            "strict Delete is an uppercase D"
-        );
-    }
-
-    /// Hover sets `footer_hover` to the button under the pointer, reports the
-    /// change, and clears when the pointer leaves the footer.
-    #[test]
-    #[serial]
-    fn hover_tracks_button_under_pointer() {
-        let mut env = create_test_env_with_sessions(3);
-        render_at(&mut env, 120, 12);
-        let (rect, key) = env.view.footer_buttons[1];
-
-        assert!(env.view.footer_hover.is_none());
-        let changed = env.view.handle_hover(rect.x + 1, rect.y);
-        assert!(changed, "moving onto a button is a hover change");
-        assert_eq!(env.view.footer_hover, Some(key));
-
-        // Same button, no change reported.
-        assert!(!env.view.handle_hover(rect.x, rect.y));
-
-        // Off the footer row clears the hover.
-        let changed = env.view.handle_hover(rect.x, rect.y.saturating_sub(5));
-        assert!(changed);
-        assert!(env.view.footer_hover.is_none());
-    }
-
-    /// The footer is replaced by the live-send banner, so it exposes no
-    /// clickable buttons while live mode owns the status bar.
-    #[test]
-    #[serial]
-    fn no_buttons_during_live_send() {
-        let mut env = create_test_env_with_sessions(3);
-        render_at(&mut env, 120, 12);
-        assert!(!env.view.footer_buttons.is_empty());
-
-        env.view.cursor = 1;
-        env.view.update_selected();
-        let id = match env.view.flat_items.get(1) {
-            Some(Item::Session { id, .. }) => id.clone(),
-            _ => panic!("expected a session at flat_items[1]"),
-        };
-        env.view.live_send = Some(crate::tui::home::live_send::LiveSendState {
-            session_id: id,
-            title: "s".to_string(),
-            tmux_name: "fake".to_string(),
-            target: crate::tui::home::live_send::LiveSendTarget::Agent,
-            exit_chords: crate::tui::home::live_send::parse_chord_list(
-                crate::tui::home::live_send::DEFAULT_EXIT_CHORD,
-            ),
-            leader: None,
-        });
-        render_at(&mut env, 120, 12);
-        assert!(
-            env.view.footer_buttons.is_empty(),
-            "live-send banner replaces the footer toolbar"
-        );
-        assert_eq!(env.view.footer_button_at(0, 11), None);
     }
 }
 
@@ -18338,103 +17774,6 @@ mod default_attach_mode {
         assert!(
             screen.contains("[structured]"),
             "badge missing in Terminal view mode:\n{screen}"
-        );
-    }
-
-    fn render_footer(env: &mut TestEnv) -> String {
-        use crate::tui::styles::load_theme;
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let theme = load_theme("empire");
-        let backend = TestBackend::new(200, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                env.view.render(f, area, &theme, None, None, None);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    /// Tab is Enter's complement on a session row: whichever of
-    /// live-send / tmux-attach `default_attach_mode` doesn't route Enter
-    /// to. The footer must surface that complement so it isn't only
-    /// discoverable by reading the source or the `?` help overlay.
-    #[test]
-    #[serial]
-    fn footer_advertises_tab_as_live_when_default_is_tmux() {
-        let mut env = create_test_env_empty();
-        let _id = add_session(&mut env.view, "session-one");
-        env.view.flat_items = env.view.build_flat_items();
-        env.view.cursor = 0;
-        env.view.update_selected();
-        let out = render_footer(&mut env);
-        assert!(
-            out.contains("↵  Attach"),
-            "Enter hint should stay tmux attach under the default mode.\n{out}"
-        );
-        assert!(
-            out.contains("⇥  Live"),
-            "Tab hint should advertise Live mode when Enter is pinned to tmux attach.\n{out}"
-        );
-    }
-
-    /// Inverse of the above: once `default_attach_mode = LiveSend` takes
-    /// over Enter, the two hints swap rather than both claiming "Attach".
-    /// Enter owns live-send and Tab becomes the tmux escape hatch, the
-    /// same swap the `?` overlay does for this pairing.
-    #[test]
-    #[serial]
-    fn footer_advertises_tab_as_attach_when_default_is_live_send() {
-        let mut env = create_test_env_empty();
-        write_global_default_attach_mode(AttachMode::LiveSend);
-        let _id = add_session(&mut env.view, "session-one");
-        env.view.flat_items = env.view.build_flat_items();
-        env.view.cursor = 0;
-        env.view.update_selected();
-        let out = render_footer(&mut env);
-        assert!(
-            out.contains("↵  Live"),
-            "Enter hint should say Live once it owns live-send.\n{out}"
-        );
-        assert!(
-            out.contains("⇥  Attach"),
-            "Tab hint should offer the tmux escape hatch once Enter owns live-send.\n{out}"
-        );
-    }
-
-    /// Acp/structured rows ignore `default_attach_mode` entirely (Tab
-    /// either mirrors Enter or no-ops), so the footer must not advertise
-    /// a Tab complement that doesn't actually do anything different.
-    #[test]
-    #[serial]
-    fn footer_hides_tab_hint_for_structured_sessions() {
-        let mut env = create_test_env_empty();
-        let id = add_session(&mut env.view, "acp-one");
-        env.view.mutate_instance(&id, |inst| {
-            inst.view = crate::session::View::Structured;
-        });
-        env.view.flat_items = env.view.build_flat_items();
-        env.view.cursor = 0;
-        env.view.update_selected();
-        let out = render_footer(&mut env);
-        assert!(
-            !out.contains("⇥"),
-            "structured view rows must not show a Tab hint at all.\n{out}"
-        );
-        assert!(
-            out.contains("↵  Attach"),
-            "structured rows keep the plain Enter attach label.\n{out}"
         );
     }
 }
@@ -22190,5 +21529,275 @@ mod cards_and_animation_tests {
             env.view.agent_icon_slots().is_empty(),
             "full modal dialogs must still clear all Kitty icon slots"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn tiny_and_stacked_render_sweep_never_panics() {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut env = create_test_env_with_sessions(3);
+        let id0 = env.view.instance_at(0).id.clone();
+        env.view.trash_session_by_id(&id0);
+        let theme = load_theme("empire");
+
+        // Cover normal, search-active, and ViewMode::Tool (reading cached tool_pane_dead).
+        for &(w, h) in &[(0u16, 0u16), (1, 1), (40, 0), (40, 5), (20, 2), (60, 1)] {
+            env.view.search_active = false;
+            env.view.view_mode = ViewMode::Structured;
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    env.view.render(f, area, &theme, None, None, None);
+                })
+                .unwrap();
+
+            env.view.search_active = true;
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    env.view.render(f, area, &theme, None, None, None);
+                })
+                .unwrap();
+
+            env.view.search_active = false;
+            env.view.view_mode = ViewMode::Tool("lazygit".to_string());
+            let inst1 = env.view.instance_at(1).clone();
+            let tool_name =
+                crate::tmux::ToolSession::generate_name(&inst1.id, &inst1.title, "lazygit");
+            env.view.tool_pane_dead.insert(tool_name, false);
+            assert!(env.view.is_tool_session_running(&inst1, "lazygit"));
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    env.view.render(f, area, &theme, None, None, None);
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn group_and_sort_pickers_over_live_send_override_capture_and_paste_burst() {
+        use crate::session::config::{GroupByMode, SortOrder};
+        use crate::tui::dialogs::{GroupPickerDialog, SortPickerDialog};
+        use crate::tui::home::live_send::{parse_chord_list, LiveSendState, LiveSendTarget};
+
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.live_send = Some(LiveSendState {
+            session_id: id,
+            title: "s0".to_string(),
+            tmux_name: "aoe_live_test".to_string(),
+            target: LiveSendTarget::Agent,
+            exit_chords: parse_chord_list("C-q"),
+            leader: None,
+        });
+        assert!(env.view.is_live_send_capturing());
+        assert!(env.view.wants_paste_burst());
+
+        env.view.group_picker_dialog = Some(GroupPickerDialog::new(GroupByMode::Manual));
+        assert!(env.view.has_non_live_send_overlay());
+        assert!(env.view.has_dialog());
+        assert!(!env.view.is_live_send_capturing());
+        assert!(!env.view.wants_paste_burst());
+        env.view.group_picker_dialog = None;
+
+        env.view.sort_picker_dialog = Some(SortPickerDialog::new(SortOrder::Newest));
+        assert!(env.view.has_non_live_send_overlay());
+        assert!(env.view.has_dialog());
+        assert!(!env.view.is_live_send_capturing());
+        assert!(!env.view.wants_paste_burst());
+    }
+
+    #[test]
+    #[serial]
+    fn handle_paste_does_not_open_send_dialog_over_search_or_non_paste_modals() {
+        use crate::session::config::SortOrder;
+        use crate::tui::dialogs::{ConfirmDialog, InfoDialog, SortPickerDialog};
+
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.select_session_by_id(&id);
+        env.view.mutate_instance(&id, |inst| {
+            inst.status = crate::session::Status::Idle;
+        });
+
+        env.view.search_active = true;
+        env.view.handle_paste("pasted during search");
+        assert!(env.view.send_message_dialog.is_none());
+        assert!(env.view.pending_paste.is_none());
+        env.view.search_active = false;
+
+        env.view.info_dialog = Some(InfoDialog::new("Notice", "body"));
+        env.view.handle_paste("pasted over info");
+        assert!(env.view.send_message_dialog.is_none());
+        assert!(env.view.pending_paste.is_none());
+        env.view.info_dialog = None;
+
+        env.view.confirm_dialog = Some(ConfirmDialog::new("Confirm", "really?", "delete"));
+        env.view.handle_paste("pasted over confirm");
+        assert!(env.view.send_message_dialog.is_none());
+        env.view.confirm_dialog = None;
+
+        env.view.sort_picker_dialog = Some(SortPickerDialog::new(SortOrder::Newest));
+        env.view.handle_paste("pasted over sort picker");
+        assert!(env.view.send_message_dialog.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn drop_peer_deleted_rows_reselects_valid_session_after_clamping_cursor() {
+        let mut env = create_test_env_with_sessions(2);
+        let id0 = env.view.instance_at(0).id.clone();
+        let id1 = env.view.instance_at(1).id.clone();
+        env.view.select_session_by_id(&id1);
+        assert_eq!(env.view.selected_session.as_deref(), Some(id1.as_str()));
+
+        env.view.drop_peer_deleted_rows(&[id1]);
+        assert_eq!(
+            env.view.selected_session.as_deref(),
+            Some(id0.as_str()),
+            "dropping the selected peer-deleted row must re-resolve selected_session"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn open_system_health_tears_down_live_send_cleanly() {
+        use crate::tui::home::live_send::{parse_chord_list, LiveSendState, LiveSendTarget};
+
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.live_send = Some(LiveSendState {
+            session_id: id,
+            title: "s0".to_string(),
+            tmux_name: "aoe_live_health".to_string(),
+            target: LiveSendTarget::Agent,
+            exit_chords: parse_chord_list("C-q"),
+            leader: None,
+        });
+        env.view.live_send_last_resize = Some((100, 30));
+
+        env.view.open_system_health();
+        assert!(env.view.system_health_open);
+        assert!(env.view.live_send.is_none());
+        assert!(env.view.live_send_worker.is_none());
+        assert!(env.view.live_send_last_resize.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn mouse_click_dismissing_info_dialog_drains_pending_attach_after_warning() {
+        use crate::tui::dialogs::InfoDialog;
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        let mut dialog = InfoDialog::new("Warning", "Proceed to attach?");
+        let theme = load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|f| dialog.render(f, f.area(), &theme))
+            .unwrap();
+        env.view.info_dialog = Some(dialog);
+        env.view.pending_attach_after_warning = Some(id.clone());
+
+        // Clicking inside the centered dialog (50, 15 on 100x30) cancels InfoDialog via handle_click -> Cancel.
+        assert!(env.view.handle_dialog_click(50, 15));
+        assert!(env.view.info_dialog.is_none());
+        assert!(env.view.pending_attach_after_warning.is_none());
+        assert!(matches!(
+            env.view.pending_dialog_click_action,
+            Some(Action::AttachSession(ref sid)) if sid == &id
+        ));
+    }
+
+    #[test]
+    #[serial]
+    fn handle_scroll_up_with_hidden_preview_info_has_no_phantom_one_row_scroll() {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.select_session_by_id(&id);
+        env.view.show_preview_info = false;
+        env.view.preview_area = ratatui::layout::Rect::new(40, 0, 80, 24);
+        env.view.preview_pane_area = ratatui::layout::Rect::new(41, 1, 78, 22);
+        // Full-height alt-screen pane: captured_lines == preview_visible_rows == dimensions.1.
+        env.view.preview_visible_rows = 22;
+        env.view.preview_cache.dimensions = (78, 22);
+        env.view.preview_cache.captured_lines = 22;
+        env.view.preview_scroll_offset = 0;
+
+        assert!(
+            !env.view.handle_scroll_up(50, 5),
+            "full-height pane with no scrollback must not allow phantom 1-row scroll"
+        );
+        assert_eq!(env.view.preview_scroll_offset, 0);
+    }
+
+    #[test]
+    #[serial]
+    fn disconnected_home_pollers_respawn_after_worker_exit() {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+
+        // DeletionPoller disconnect: respawns and marks Deleting rows Error.
+        env.view.mutate_instance(&id, |inst| {
+            inst.status = crate::session::Status::Deleting;
+        });
+        env.view.deletion_poller =
+            crate::tui::deletion_poller::DeletionPoller::disconnected_for_test();
+        assert!(env.view.apply_deletion_results());
+        assert_eq!(
+            env.view.get_instance(&id).unwrap().status,
+            crate::session::Status::Error
+        );
+        assert!(matches!(
+            env.view.deletion_poller.try_recv_result(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        // StopPoller disconnect: respawns cleanly.
+        env.view.stop_poller = crate::tui::stop_poller::StopPoller::disconnected_for_test();
+        let _ = env.view.apply_stop_results();
+        assert!(matches!(
+            env.view.stop_poller.try_recv_result(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        // TrashPoller disconnect: respawns cleanly.
+        env.view.trash_poller = crate::tui::trash_poller::TrashPoller::disconnected_for_test();
+        let _ = env.view.apply_trash_results();
+        assert!(matches!(
+            env.view.trash_poller.try_recv_result(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        // RestartPoller disconnect: clears in-flight and respawns cleanly.
+        env.view.restart_in_flight.insert(id.clone());
+        env.view.restart_poller =
+            crate::tui::restart_poller::RestartPoller::disconnected_for_test();
+        assert!(env.view.apply_restart_results());
+        assert!(env.view.restart_in_flight.is_empty());
+        assert!(matches!(
+            env.view.restart_poller.try_recv_result(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        // AttachProjectPoller disconnect: clears in-flight and respawns cleanly.
+        env.view.attach_project_in_flight.insert(id);
+        env.view.attach_project_poller =
+            crate::tui::attach_project_poller::AttachProjectPoller::disconnected_for_test();
+        assert!(env.view.apply_attach_project_results());
+        assert!(env.view.attach_project_in_flight.is_empty());
+        assert!(matches!(
+            env.view.attach_project_poller.try_recv_result(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
     }
 }

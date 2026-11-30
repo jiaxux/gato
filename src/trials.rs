@@ -5,15 +5,15 @@
 //! contender identities, launch state, and comparable terminal facts. All disk
 //! access is owned by the lazy TUI trial worker.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+
+use crate::util::{exclusive_lock, validate_uuid_id as validate_id};
 
 pub const TRIAL_SCHEMA_VERSION: u32 = 1;
 pub const MAX_TRIAL_PROMPT_BYTES: usize = 16 * 1024;
@@ -549,14 +549,7 @@ impl TrialStore {
     }
 
     fn exclusive_lock(&self) -> Result<fs::File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.root.join(STORE_LOCK_FILE))?;
-        file.lock_exclusive()?;
-        Ok(file)
+        exclusive_lock(&self.root.join(STORE_LOCK_FILE))
     }
 }
 
@@ -902,14 +895,6 @@ fn validate_manifest(manifest: &TrialManifest) -> Result<()> {
     Ok(())
 }
 
-fn validate_id(id: &str, kind: &str) -> Result<()> {
-    let parsed = uuid::Uuid::parse_str(id).with_context(|| format!("invalid {kind} id {id}"))?;
-    if parsed.to_string() != id.to_ascii_lowercase() {
-        bail!("{kind} id is not canonical");
-    }
-    Ok(())
-}
-
 /// Execute an explicitly confirmed verification recipe in one contender's
 /// worktree. The caller must run this on a background worker. Output is never
 /// persisted because it may contain secrets; the durable fact is the bounded
@@ -992,11 +977,7 @@ fn diff_stats(worktree: &Path) -> Result<(u32, u32, u32)> {
 }
 
 pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+    crate::util::now_ms()
 }
 
 #[cfg(test)]

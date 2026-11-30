@@ -110,7 +110,6 @@ struct Turn {
     tool_order: Vec<String>,
     tools: std::collections::HashMap<String, ToolSummary>,
     plan_lines: Vec<String>,
-    event_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +165,6 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
                 }
                 current = Some(Turn {
                     user_text: text.clone(),
-                    event_count: 1,
                     ..Turn::default()
                 });
                 included_event_count += 1;
@@ -186,7 +184,6 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
                 }
                 current = Some(Turn {
                     user_text: assembled_markdown.clone(),
-                    event_count: 1,
                     ..Turn::default()
                 });
                 included_event_count += 1;
@@ -195,13 +192,11 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
             Event::AgentMessageChunk { text } => {
                 let turn = current.get_or_insert_with(Turn::default);
                 turn.assistant_text.push_str(text);
-                turn.event_count += 1;
                 included_event_count += 1;
             }
             Event::ToolCallStarted { tool_call } => {
                 let turn = current.get_or_insert_with(Turn::default);
                 push_tool_start(turn, tool_call);
-                turn.event_count += 1;
                 included_event_count += 1;
             }
             Event::ToolCallUpdated {
@@ -223,7 +218,6 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
                             }
                         }
                     }
-                    turn.event_count += 1;
                 }
                 included_event_count += 1;
             }
@@ -240,7 +234,6 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
                             ToolStatus::Completed
                         };
                     }
-                    turn.event_count += 1;
                 }
                 included_event_count += 1;
             }
@@ -278,7 +271,6 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
                     let title = clip_chars(step.title.trim(), 120);
                     turn.plan_lines.push(format!("  {} {}", marker, title));
                 }
-                turn.event_count += 1;
                 included_event_count += 1;
             }
             Event::TodoListUpdated { todos } => {
@@ -286,7 +278,6 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
                 let done = todos.iter().filter(|t| t.completed).count();
                 turn.plan_lines
                     .push(format!("Todos: {}/{} completed", done, todos.len()));
-                turn.event_count += 1;
                 included_event_count += 1;
             }
             Event::Stopped { reason } => {
@@ -366,23 +357,23 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
     // headroom turns into slack). The exact `### Turn N\n\n` header
     // length depends on the digit count, so it's accounted for
     // per-iteration below.
-    let fixed_overhead =
-        header.len() + transcript_heading.len() + truncation_notice.len() + footer.len();
+    let fixed_overhead = header.chars().count()
+        + transcript_heading.chars().count()
+        + truncation_notice.chars().count()
+        + footer.chars().count();
 
     if fixed_overhead >= opts.max_chars {
         // Budget too small to fit even the chrome. Emit a stub that
         // still ends with the "Current request" footer (we never want
         // to drop the user-visible "send me a prompt" cue), then
-        // hard-cap. The pre-allocation below is bounded by max_chars,
-        // so the result always satisfies len <= max_chars.
-        let mut text = String::with_capacity(opts.max_chars);
-        text.push_str(&header);
-        if text.chars().count() < opts.max_chars {
-            text.push_str(&footer);
-        }
-        if text.chars().count() > opts.max_chars {
-            text = clip_chars(&text, opts.max_chars);
-        }
+        // hard-cap.
+        let footer_chars = footer.chars().count();
+        let text = if opts.max_chars > footer_chars {
+            let prefix = clip_chars(&header, opts.max_chars - footer_chars);
+            format!("{prefix}{footer}")
+        } else {
+            clip_chars(&footer, opts.max_chars)
+        };
         return ContextPrimer {
             text,
             included_event_count,
@@ -404,8 +395,8 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
 
     // Walk newest first, accumulate complete turns until adding the
     // next-oldest would exceed budget. Each turn carries its own
-    // `### Turn N\n\n` header; we conservatively reserve 20 chars for
-    // that (covers any plausible 1-3 digit turn count).
+    // `### Turn N\n\n` header plus trailing `\n`; we conservatively reserve
+    // 20 chars for that (covers any plausible 1-3 digit turn count).
     let mut accepted_rev: Vec<String> = Vec::with_capacity(max_take);
     let mut accepted_chars: usize = 0;
     let turn_header_reserve = 20usize;
@@ -414,12 +405,13 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
 
     for (i, turn) in turns.iter().skip(start_index).enumerate().rev() {
         let body = render_turn_body(turn);
-        let estimated = body.len() + turn_header_reserve;
+        let body_chars = body.chars().count();
+        let estimated = body_chars + turn_header_reserve;
         if accepted_rev.is_empty() && estimated > body_budget {
             // Newest turn alone overflows. Truncate within the turn.
             let inner_budget = body_budget.saturating_sub(turn_header_reserve);
             let truncated_body = truncate_turn_body(&body, inner_budget);
-            accepted_chars += truncated_body.len() + turn_header_reserve;
+            accepted_chars += truncated_body.chars().count() + turn_header_reserve;
             accepted_rev.push(truncated_body);
             newest_truncated = true;
             if i > 0 {
@@ -453,12 +445,17 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
     }
     text.push_str(&footer);
 
-    // Final hard cap: the per-turn estimate is conservative but a
-    // pathological combination of long titles + many tool lines can
-    // still push us a few chars over. Clip safely on a char boundary
-    // so callers can rely on `len(primer) <= max_chars`.
+    // Final hard cap: preserve the trailing `## Current request` footer
+    // whenever the budget is large enough to hold it, clipping only the body.
     if text.chars().count() > opts.max_chars {
-        text = clip_chars(&text, opts.max_chars);
+        let footer_chars = footer.chars().count();
+        if opts.max_chars > footer_chars {
+            let prefix = text.strip_suffix(&footer).unwrap_or(&text);
+            let clipped_prefix = clip_chars(prefix, opts.max_chars - footer_chars);
+            text = format!("{clipped_prefix}{footer}");
+        } else {
+            text = clip_chars(&text, opts.max_chars);
+        }
     }
 
     ContextPrimer {
@@ -472,16 +469,35 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
 }
 
 fn push_tool_start(turn: &mut Turn, tool: &ToolCall) {
-    let summary = ToolSummary {
-        name: tool.name.clone(),
-        kind: tool.kind.clone(),
-        args_preview: tool.args_preview.clone(),
-        status: ToolStatus::Running,
-    };
-    if !turn.tools.contains_key(&tool.id) {
-        turn.tool_order.push(tool.id.clone());
+    if let Some(existing) = turn.tools.get_mut(&tool.id) {
+        if !tool.name.is_empty()
+            && (existing.name.is_empty()
+                || existing.name == "Tool"
+                || tool.name.len() > existing.name.len())
+        {
+            existing.name = tool.name.clone();
+        }
+        if !tool.kind.is_empty() && (existing.kind.is_empty() || existing.kind == "other") {
+            existing.kind = tool.kind.clone();
+        }
+        if !tool.args_preview.is_empty()
+            && (existing.args_preview.is_empty()
+                || tool.args_preview.len() > existing.args_preview.len())
+        {
+            existing.args_preview = tool.args_preview.clone();
+        }
+        return;
     }
-    turn.tools.insert(tool.id.clone(), summary);
+    turn.tool_order.push(tool.id.clone());
+    turn.tools.insert(
+        tool.id.clone(),
+        ToolSummary {
+            name: tool.name.clone(),
+            kind: tool.kind.clone(),
+            args_preview: tool.args_preview.clone(),
+            status: ToolStatus::Running,
+        },
+    );
 }
 
 fn render_primer_header() -> String {
@@ -559,7 +575,7 @@ fn render_tool_line(tool: &ToolSummary) -> String {
     let descriptor = describe_tool(&tool.name, &tool.kind, &tool.args_preview);
     let combined = format!("{}{}", descriptor, status_suffix);
     if combined.chars().count() > MAX_TOOL_SUMMARY_CHARS {
-        clip_chars(&combined, MAX_TOOL_SUMMARY_CHARS - 3)
+        clip_chars(&combined, MAX_TOOL_SUMMARY_CHARS)
     } else {
         combined
     }
@@ -687,25 +703,36 @@ fn clip_chars(s: &str, max: usize) -> String {
 }
 
 fn truncate_turn_body(body: &str, budget: usize) -> String {
-    if body.len() <= budget {
+    let total_chars = body.chars().count();
+    if total_chars <= budget {
         return body.to_string();
     }
     // Preserve a head slice plus the very end of the assistant text so
     // the model sees the user prompt and the latest assistant chunk.
-    let head_chunk = budget.min(2_000);
-    let tail_chunk = budget.saturating_sub(head_chunk).saturating_sub(80);
-    let mut head_end = head_chunk.min(body.len());
-    while head_end < body.len() && !body.is_char_boundary(head_end) {
-        head_end += 1;
+    let marker = "\n[...turn body truncated]\n";
+    let marker_chars = marker.chars().count();
+    if budget <= marker_chars {
+        return clip_chars(body, budget);
     }
-    let head = &body[..head_end];
-    let tail_start = body.len().saturating_sub(tail_chunk);
-    let mut idx = tail_start;
-    while idx < body.len() && !body.is_char_boundary(idx) {
-        idx += 1;
-    }
-    let tail = &body[idx..];
-    format!("{}\n[...turn body truncated]\n{}", head, tail)
+    let available = budget - marker_chars;
+    let (head_chars, tail_chars) = if available > 2_000 {
+        (2_000, available - 2_000)
+    } else {
+        let h = available / 2;
+        (h, available - h)
+    };
+    let head_end = body
+        .char_indices()
+        .nth(head_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(body.len());
+    let tail_skip = total_chars.saturating_sub(tail_chars);
+    let tail_start = body
+        .char_indices()
+        .nth(tail_skip)
+        .map(|(i, _)| i)
+        .unwrap_or(body.len());
+    format!("{}{}{}", &body[..head_end], marker, &body[tail_start..])
 }
 
 #[cfg(test)]

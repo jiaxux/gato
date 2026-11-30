@@ -59,11 +59,13 @@ fn format_labeled(u: &ServeUrl) -> String {
     format!("{}\t{}", label, u.url)
 }
 
-/// Extract the `token` query parameter from a URL. Returns `None` if the
-/// URL has no query string or no `token=` key. Avoids pulling in a full
-/// URL parser for one parameter; the auth token has no special characters.
-fn extract_token(url: &str) -> Option<&str> {
-    let query = url.split_once('?').map(|(_, q)| q)?;
+/// Extract the `token` query parameter from a URL, stripping any `#fragment`.
+/// Returns `None` if the URL has no query string or no non-empty `token=` key.
+/// Avoids pulling in a full URL parser for one parameter; the auth token has
+/// no special characters.
+pub(crate) fn extract_token(url: &str) -> Option<&str> {
+    let before_fragment = url.split('#').next().unwrap_or(url);
+    let query = before_fragment.split_once('?').map(|(_, q)| q)?;
     for pair in query.split('&') {
         if let Some(rest) = pair.strip_prefix("token=") {
             if rest.is_empty() {
@@ -104,6 +106,29 @@ mod tests {
             extract_token("http://localhost:8080/?foo=bar&token=zzz"),
             Some("zzz")
         );
+    }
+
+    #[test]
+    fn extract_token_strips_url_fragment() {
+        assert_eq!(
+            extract_token("http://localhost:8080/?token=abc123#dashboard"),
+            Some("abc123")
+        );
+        assert_eq!(
+            extract_token("http://localhost:8080/?foo=bar&token=zzz#top"),
+            Some("zzz")
+        );
+        assert_eq!(extract_token("http://localhost:8080/#?token=fake"), None);
+        assert_eq!(extract_token("http://localhost:8080/?token=#frag"), None);
+    }
+
+    #[test]
+    fn url_args_token_only_conflicts_with_all() {
+        use crate::cli::Cli;
+        use clap::Parser;
+        assert!(Cli::try_parse_from(["gato", "url", "--all", "--token-only"]).is_err());
+        assert!(Cli::try_parse_from(["gato", "url", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["gato", "url", "--token-only"]).is_ok());
     }
 
     #[test]

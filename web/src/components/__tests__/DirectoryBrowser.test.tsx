@@ -145,4 +145,25 @@ describe("DirectoryBrowser", () => {
     });
     await expect(screen.findByRole("option", { name: /\.hidden-proj/ })).resolves.toBeTruthy();
   });
+
+  it("navigates to getHomePath() rather than /Users when clicking the ~ home breadcrumb", async () => {
+    getHomePath.mockResolvedValue("/Users/alice");
+    browseFilesystem.mockImplementation(async (path: string) => {
+      if (path === "/Users/alice/Code/gato") return response([dir("web", "/Users/alice/Code/gato/web")]);
+      if (path === "/Users/alice") return response([dir("Code", "/Users/alice/Code")]);
+      return { entries: [], has_more: false, ok: false };
+    });
+
+    // initialPath bypasses the mount-time getHomePath() call, so ~ must fetch
+    // and cache getHomePath() lazily instead of slicing to "/Users".
+    render(<DirectoryBrowser initialPath="/Users/alice/Code/gato" onSelect={vi.fn()} />);
+    await screen.findByRole("option", { name: "web" });
+
+    fireEvent.click(screen.getByTitle("Go to home"));
+    await waitFor(() => {
+      expect(browseFilesystem).toHaveBeenLastCalledWith("/Users/alice", 100, undefined, false);
+    });
+    expect(browseFilesystem).not.toHaveBeenCalledWith("/Users", expect.anything(), expect.anything(), expect.anything());
+    await expect(screen.findByRole("option", { name: "Code" })).resolves.toBeTruthy();
+  });
 });

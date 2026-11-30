@@ -40,10 +40,14 @@ import type {
   ActivityRow,
   ApprovalDecision,
   AcpState,
+  DiffPreview,
   ElicitationResolution,
   PromptAttachmentInput,
+  PromptCapabilities,
   ToolCall,
+  ToolOutputBlock,
 } from "../../lib/acpTypes";
+import { parseJsonObject } from "../../lib/acpArgs";
 import {
   findLastClearedIndex,
   getCachedLastClearedIndex,
@@ -64,6 +68,23 @@ const IDENTITY_CONVERT = (m: ThreadMessageLike) => m;
 // Re-exported for existing tests that import it from this module; the
 // implementation now lives alongside the escalation hook. See #2237.
 export { nextCancelAction } from "./useCancelEscalation";
+
+/** Attachments the agent will actually accept. Mirrors the Composer's
+ *  visible-attachment filter: before the `initialize` handshake reports
+ *  capabilities (`caps === null`) everything staged is shown and sent;
+ *  afterwards, kinds the agent does not advertise are hidden in the
+ *  composer and therefore must not be sent either. */
+export function filterSupportedAttachments(
+  attachments: readonly PromptAttachmentInput[],
+  caps: PromptCapabilities | null,
+): PromptAttachmentInput[] {
+  if (!caps) return [...attachments];
+  return attachments.filter((att) => {
+    if (att.kind === "image") return caps.image;
+    if (att.kind === "audio") return caps.audio;
+    return caps.embeddedContext;
+  });
+}
 
 interface Props {
   sessionId: string;
@@ -221,9 +242,17 @@ export function AcpRuntime({
   const displayActivity = useMemo(() => {
     const optimistic = acp.state.optimisticRows;
     if (optimistic.length === 0) return windowedActivity;
-    const serverIds = new Set(acp.state.activity.map((r) => r.id));
-    const pending = optimistic.filter((o) => !serverIds.has(o.id));
-    if (pending.length === 0) return windowedActivity;
+    // Scan server activity from the tail (where newly confirmed rows land)
+    // against the tiny optimistic-id set instead of allocating an O(N) Set
+    // over the entire transcript on every streaming chunk.
+    const remainingIds = new Set<string>();
+    for (const o of optimistic) remainingIds.add(o.id);
+    const activity = acp.state.activity;
+    for (let i = activity.length - 1; i >= 0 && remainingIds.size > 0; i--) {
+      remainingIds.delete(activity[i]!.id);
+    }
+    if (remainingIds.size === 0) return windowedActivity;
+    const pending = optimistic.filter((o) => remainingIds.has(o.id));
     const combined = windowedActivity.concat(pending);
     const cachedClear = getCachedLastClearedIndex(windowedActivity);
     if (cachedClear !== undefined) {
@@ -249,6 +278,7 @@ export function AcpRuntime({
   );
 
   const sendPrompt = acp.sendPrompt;
+  const promptCapabilities = acp.state.promptCapabilities;
   const onNew = useCallback(
     async (msg: AppendMessage) => {
       // assistant-ui hands us an AppendMessage with mixed parts. Flatten
@@ -259,7 +289,11 @@ export function AcpRuntime({
         .map((c) => (c.type === "text" ? c.text : ""))
         .join("")
         .trim();
-      const attachments = [...pendingAttachmentsRef.current];
+      // Mirror the Composer's visible-attachment filter: once the agent has
+      // advertised its prompt capabilities, staged attachments of a kind it
+      // does not accept are hidden in the composer and must not ride along
+      // on this (idle desktop Enter) send path either.
+      const attachments = filterSupportedAttachments(pendingAttachmentsRef.current, promptCapabilities);
       if (!text && attachments.length === 0) return;
       // Drop the persisted text draft before awaiting the send. This is the
       // idle desktop Enter path (`decideEnterAction` returns "default", so
@@ -283,7 +317,7 @@ export function AcpRuntime({
       setPendingAttachments([]);
       await sendPrompt(text, attachments);
     },
-    [sessionId, sendPrompt],
+    [sessionId, sendPrompt, promptCapabilities],
   );
 
   const runtimeAdapter = useMemo(
@@ -527,10 +561,8 @@ function buildAssistantTurnMessage(
         row.text,
         row.at,
         row.asyncSubagent ?? false,
+        row.output,
       );
-    } else if (row.kind === "thinking") {
-      // Thinking is rendered by the global rattle spinner, not the
-      // message stream.
     } else if (row.kind === "empty_output") {
       // Synthesised when the agent finished a turn without emitting any
       // text or tool calls (e.g. interactive-only slash commands like
@@ -635,16 +667,49 @@ function parseDate(iso: string): Date | undefined {
 
 // assistant-ui's `tool-call` content part has its own (readonly,
 // JSON-only) shape. We model our parts loosely here and cast at build
-// time; the runtime only inspects fields it knows about and our
-// per-tool renderer (ToolCards.tsx) reads the rest off `argsText`.
+// time; assistant-ui spreads every field of the part through to the
+// tool-call renderer, and our per-tool renderer (ToolCards.tsx) reads the
+// rest off `argsText` / `result` / `artifact`.
 type ToolCallDraftPart = {
   type: "tool-call";
   toolCallId: string;
   toolName: string;
   argsText: string;
-  result?: { content: string; endedAt?: string; stopped?: boolean; async?: boolean };
+  result?: ToolPartResult;
   isError?: boolean;
+  /** Bulky structured payloads that must NOT be serialized into
+   *  `argsText` (which is re-parsed by assistant-ui and the cards). See
+   *  {@link ToolPartArtifact}. */
+  artifact?: ToolPartArtifact;
 };
+
+/** The `result` payload a tool-call part carries once its completion row
+ *  lands. `output` is the structured #1818 completion media/resources. */
+export interface ToolPartResult {
+  content: string;
+  endedAt?: string;
+  stopped?: boolean;
+  async?: boolean;
+  output?: ToolOutputBlock[];
+}
+
+/** Per-tool structured extras that ride outside `argsText`. */
+export interface ToolPartExtras {
+  /** #1721 structured per-file diffs (Codex apply_patch). */
+  diffs?: DiffPreview[];
+  /** #1818 structured completion output (media / resources). */
+  output?: ToolOutputBlock[];
+}
+
+/** Side payload on a tool-call part. A plain tool part carries its own
+ *  `diffs`; a synthetic group / subagent part carries `children`, keyed by
+ *  child toolCallId, because its child payload is JSON-serialized into
+ *  `argsText` and bulky diffs / base64 media must stay out of that
+ *  string. */
+export interface ToolPartArtifact {
+  diffs?: DiffPreview[];
+  children?: Record<string, ToolPartExtras>;
+}
 
 type DraftPart = { type: "text"; text: string } | ToolCallDraftPart;
 
@@ -654,6 +719,72 @@ interface ToolPartMeta {
   parentToolCallId: string | null;
   rawToolName: string | null;
   isTodoWrite: boolean;
+}
+
+interface ToolPartBase {
+  argsText: string;
+  meta: ToolPartMeta;
+}
+
+/** Per-ToolCall memo of the serialized `argsText` + extracted metadata.
+ *  ToolCall objects are immutable (a ToolCallUpdated produces a new
+ *  object), so keying by reference is safe; while a turn streams, the
+ *  active assistant message is rebuilt every frame, and this avoids a
+ *  JSON.parse + JSON.stringify per tool call per frame. */
+const toolPartBaseCache = new WeakMap<ToolCall, ToolPartBase>();
+
+function toolPartBase(tool: ToolCall): ToolPartBase {
+  const cached = toolPartBaseCache.get(tool);
+  if (cached) return cached;
+  // Forward the ACP tool title alongside the args so per-kind
+  // renderers can show a descriptive label when raw_input is
+  // empty (Claude's bash tool, for example, often emits an empty
+  // raw_input on the initial tool_call frame). The `_aoe_title`
+  // key is namespaced so it can't collide with real tool args.
+  //
+  // Also smuggle `_aoe_started_at` (the real ToolCall.started_at)
+  // through assistant-ui's tool-call part shape; its primitive
+  // doesn't carry timestamps and StructuredView's fallback would
+  // otherwise mint one fresh per render, breaking the duration
+  // label (#1060).
+  //
+  // `parseJsonObject` (not the shared cached variant): we mutate the
+  // object below, so it must be a fresh copy.
+  const argsObj: Record<string, unknown> = parseJsonObject(tool.args_preview) ?? {};
+  if (tool.name) argsObj._aoe_title = tool.name;
+  if (tool.started_at) argsObj._aoe_started_at = tool.started_at;
+  if (tool.parent_tool_call_id) {
+    argsObj._aoe_parent_tool_call_id = tool.parent_tool_call_id;
+  }
+  // Smuggle the immutable wire tool name (raw_name) so the collapse
+  // pipeline and card renderer can classify a subagent launch by
+  // identity after ToolCallUpdated has replaced `name` with the title.
+  // See #3070.
+  if (tool.raw_name) {
+    argsObj._aoe_raw_tool_name = tool.raw_name;
+  }
+  // Smuggle the structured memory-recall payload so StructuredView can
+  // rebuild it onto the reconstructed ToolCall; without this the
+  // synthesize/recall card is unreachable through the assistant-ui
+  // part shape and falls back to a generic read card. See #2142.
+  if (tool.memory_recall) {
+    argsObj._aoe_memory_recall = tool.memory_recall;
+  }
+
+  const parentRaw = argsObj._aoe_parent_tool_call_id;
+  const rawNameVal = argsObj._aoe_raw_tool_name;
+  const titleVal = argsObj._aoe_title;
+  const base: ToolPartBase = {
+    argsText: JSON.stringify(argsObj),
+    meta: {
+      parentToolCallId: typeof parentRaw === "string" && parentRaw !== "" ? parentRaw : null,
+      rawToolName: typeof rawNameVal === "string" && rawNameVal !== "" ? rawNameVal : null,
+      isTodoWrite:
+        (typeof titleVal === "string" && titleVal.startsWith("Update TODOs")) || Array.isArray(argsObj.todos),
+    },
+  };
+  toolPartBaseCache.set(tool, base);
+  return base;
 }
 
 /** Mutable builder for an assistant message under construction. */
@@ -680,62 +811,18 @@ class AssistantBuilder {
   }
 
   appendToolCall(tool: ToolCall) {
-    // Forward the ACP tool title alongside the args so per-kind
-    // renderers can show a descriptive label when raw_input is
-    // empty (Claude's bash tool, for example, often emits an empty
-    // raw_input on the initial tool_call frame). The `_aoe_title`
-    // key is namespaced so it can't collide with real tool args.
-    //
-    // Also smuggle `_aoe_started_at` (the real ToolCall.started_at)
-    // through assistant-ui's tool-call part shape; its primitive
-    // doesn't carry timestamps and StructuredView's fallback would
-    // otherwise mint one fresh per render, breaking the duration
-    // label (#1060).
-    let argsObj: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(tool.args_preview);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        argsObj = parsed as Record<string, unknown>;
-      }
-    } catch {
-      // args_preview wasn't a JSON object; keep argsObj empty.
-    }
-    if (tool.name) argsObj._aoe_title = tool.name;
-    if (tool.started_at) argsObj._aoe_started_at = tool.started_at;
-    if (tool.parent_tool_call_id) {
-      argsObj._aoe_parent_tool_call_id = tool.parent_tool_call_id;
-    }
-    // Smuggle the immutable wire tool name (raw_name) so the collapse
-    // pipeline and card renderer can classify a subagent launch by
-    // identity after ToolCallUpdated has replaced `name` with the title.
-    // See #3070.
-    if (tool.raw_name) {
-      argsObj._aoe_raw_tool_name = tool.raw_name;
-    }
-    // Smuggle the structured memory-recall payload so StructuredView can
-    // rebuild it onto the reconstructed ToolCall; without this the
-    // synthesize/recall card is unreachable through the assistant-ui
-    // part shape and falls back to a generic read card. See #2142.
-    if (tool.memory_recall) {
-      argsObj._aoe_memory_recall = tool.memory_recall;
-    }
-
-    const parentRaw = argsObj._aoe_parent_tool_call_id;
-    const rawNameVal = argsObj._aoe_raw_tool_name;
-    const titleVal = argsObj._aoe_title;
-    const meta: ToolPartMeta = {
-      parentToolCallId: typeof parentRaw === "string" && parentRaw !== "" ? parentRaw : null,
-      rawToolName: typeof rawNameVal === "string" && rawNameVal !== "" ? rawNameVal : null,
-      isTodoWrite:
-        (typeof titleVal === "string" && titleVal.startsWith("Update TODOs")) || Array.isArray(argsObj.todos),
-    };
-
+    const { argsText, meta } = toolPartBase(tool);
     const part: ToolCallDraftPart = {
       type: "tool-call",
       toolCallId: tool.id,
       toolName: tool.kind || "other",
-      argsText: JSON.stringify(argsObj),
+      argsText,
     };
+    // #1721: structured per-file diffs ride on the part's artifact (never
+    // in argsText) so EditToolCard can render them live.
+    if (tool.diffs && tool.diffs.length > 0) {
+      part.artifact = { diffs: tool.diffs };
+    }
     this.parts.push(part);
     this.metaByPart.set(part, meta);
     if (!this.toolPartsById.has(tool.id)) {
@@ -750,6 +837,7 @@ class AssistantBuilder {
     resultText: string,
     endedAt: string,
     async: boolean,
+    output?: ToolOutputBlock[],
   ) {
     const part = this.toolPartsById.get(toolCallId);
     if (!part) return;
@@ -758,6 +846,8 @@ class AssistantBuilder {
       endedAt,
       stopped: stopped || undefined,
       async: async || undefined,
+      // #1818: structured completion media/resources for ToolOutputMedia.
+      output: output && output.length > 0 ? output : undefined,
     };
     part.isError = isError || undefined;
   }
@@ -781,6 +871,37 @@ class AssistantBuilder {
 /** Synthetic toolName for a Claude sub-agent (Task) and its child tool
  *  calls collapsed into one renderable part. See #1041 layer B. */
 export const SUBAGENT_TASK_NAME = "_aoe_subagent_task";
+
+/** Strip bulky `output` media blocks before JSON-serializing a child's
+ *  result into a synthetic group/subagent part's `argsText`; `output`
+ *  rides on `part.artifact.children[toolCallId]` instead. */
+function stripOutputFromResult(r: ToolPartResult | undefined): Omit<ToolPartResult, "output"> | undefined {
+  if (!r || !r.output) return r;
+  return {
+    content: r.content,
+    ...(r.endedAt !== undefined ? { endedAt: r.endedAt } : {}),
+    ...(r.stopped !== undefined ? { stopped: r.stopped } : {}),
+    ...(r.async !== undefined ? { async: r.async } : {}),
+  };
+}
+
+/** Collect per-tool structured extras (`diffs` / `output`) from one or more
+ *  draft parts into a synthetic part's `artifact`, returning undefined when
+ *  no part carries any extras. */
+function collectChildArtifact(parts: readonly ToolCallDraftPart[]): ToolPartArtifact | undefined {
+  let children: Record<string, ToolPartExtras> | undefined;
+  for (const p of parts) {
+    const diffs = p.artifact?.diffs;
+    const output = p.result?.output;
+    if ((!diffs || diffs.length === 0) && (!output || output.length === 0)) continue;
+    if (!children) children = {};
+    children[p.toolCallId] = {
+      ...(diffs && diffs.length > 0 ? { diffs } : {}),
+      ...(output && output.length > 0 ? { output } : {}),
+    };
+  }
+  return children ? { children } : undefined;
+}
 
 /** Walk an assistant message's parts and collapse each parent-Task
  *  tool call plus its children (matched via `_aoe_parent_tool_call_id`)
@@ -851,6 +972,7 @@ function collapseSubagents(
     // renders a neutral "runs in background" card. Checked before the
     // children branch since an async launch never has inline children.
     if (p.type === "tool-call" && asyncParents.has(i)) {
+      const artifact = collectChildArtifact([p]);
       out.push({
         type: "tool-call",
         toolCallId: `subagent-${p.toolCallId}`,
@@ -860,28 +982,30 @@ function collapseSubagents(
             toolCallId: p.toolCallId,
             toolName: p.toolName,
             argsText: p.argsText,
-            result: p.result,
+            result: stripOutputFromResult(p.result),
             isError: p.isError,
           },
           children: [],
           async: true,
         }),
+        ...(artifact ? { artifact } : {}),
       });
     } else if (p.type === "tool-call" && parentIndex.has(p.toolCallId)) {
       const childParts = childrenByParent.get(p.toolCallId) ?? [];
-      const children = childParts
-        .map((c) =>
-          c.type === "tool-call"
-            ? {
-                toolCallId: c.toolCallId,
-                toolName: c.toolName,
-                argsText: c.argsText,
-                result: c.result,
-                isError: c.isError,
-              }
-            : null,
-        )
-        .filter((c): c is NonNullable<typeof c> => c !== null);
+      const toolChildParts: ToolCallDraftPart[] = [];
+      const children: GroupChildPayload[] = [];
+      for (const c of childParts) {
+        if (c.type !== "tool-call") continue;
+        toolChildParts.push(c);
+        children.push({
+          toolCallId: c.toolCallId,
+          toolName: c.toolName,
+          argsText: c.argsText,
+          result: stripOutputFromResult(c.result),
+          isError: c.isError,
+        });
+      }
+      const artifact = collectChildArtifact([p, ...toolChildParts]);
       out.push({
         type: "tool-call",
         toolCallId: `subagent-${p.toolCallId}`,
@@ -891,17 +1015,19 @@ function collapseSubagents(
             toolCallId: p.toolCallId,
             toolName: p.toolName,
             argsText: p.argsText,
-            result: p.result,
+            result: stripOutputFromResult(p.result),
             isError: p.isError,
           },
           children,
         }),
+        ...(artifact ? { artifact } : {}),
       });
     } else if (p.type === "tool-call" && namedSubagentParents.has(i)) {
       // Off-protocol subagent (opencode `task`): no streamed children,
       // not async. Emit a childless synthetic part (no async flag) so
       // AssistantSubagentTask routes it to SubagentCard, which surfaces
       // the description/prompt/result. See #3070.
+      const artifact = collectChildArtifact([p]);
       out.push({
         type: "tool-call",
         toolCallId: `subagent-${p.toolCallId}`,
@@ -911,11 +1037,12 @@ function collapseSubagents(
             toolCallId: p.toolCallId,
             toolName: p.toolName,
             argsText: p.argsText,
-            result: p.result,
+            result: stripOutputFromResult(p.result),
             isError: p.isError,
           },
           children: [],
         }),
+        ...(artifact ? { artifact } : {}),
       });
     } else {
       out.push(p);
@@ -959,21 +1086,25 @@ type GroupChildPayload = {
 function buildGroupChildren(run: DraftPart[]): {
   childIds: string[];
   children: GroupChildPayload[];
+  artifact?: ToolPartArtifact;
 } {
   const childIds: string[] = [];
   const children: GroupChildPayload[] = [];
+  const toolParts: ToolCallDraftPart[] = [];
   for (const p of run) {
     if (p.type !== "tool-call") continue;
+    toolParts.push(p);
     childIds.push(p.toolCallId);
     children.push({
       toolCallId: p.toolCallId,
       toolName: p.toolName,
       argsText: p.argsText,
-      result: p.result,
+      result: stripOutputFromResult(p.result),
       isError: p.isError,
     });
   }
-  return { childIds, children };
+  const artifact = collectChildArtifact(toolParts);
+  return { childIds, children, ...(artifact ? { artifact } : {}) };
 }
 
 /** Walk an assistant message's parts and collapse runs of consecutive
@@ -1003,7 +1134,7 @@ function collapseToolRuns(
       // `appendToolCall` (no redundant JSON.parse calls).
       const isTodo = (p: DraftPart) => todosEnabled && p.type === "tool-call" && metaByPart.get(p)?.isTodoWrite === true;
       if (run.every(isTodo)) {
-        const { childIds, children } = buildGroupChildren(run);
+        const { childIds, children, artifact } = buildGroupChildren(run);
         out.push({
           type: "tool-call",
           // Anchor the group's React identity to the first child, not the
@@ -1016,6 +1147,7 @@ function collapseToolRuns(
           toolCallId: `todogroup-${childIds[0]}`,
           toolName: TODO_GROUP_NAME,
           argsText: JSON.stringify({ children }),
+          ...(artifact ? { artifact } : {}),
         });
         run = [];
         return;
@@ -1038,7 +1170,7 @@ function collapseToolRuns(
         run = [];
         return;
       }
-      const { childIds, children } = buildGroupChildren(run);
+      const { childIds, children, artifact } = buildGroupChildren(run);
       out.push({
         type: "tool-call",
         // Anchor the group's React identity to the first child (see the
@@ -1047,6 +1179,7 @@ function collapseToolRuns(
         toolCallId: `group-${childIds[0]}`,
         toolName: TOOL_GROUP_NAME,
         argsText: JSON.stringify({ children }),
+        ...(artifact ? { artifact } : {}),
       });
     }
     run = [];

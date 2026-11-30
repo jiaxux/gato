@@ -5,6 +5,7 @@ import { buildDiffTree, type DiffTreeNode } from "../../lib/diffTree";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { fetchBranches, setSessionDiffBase } from "../../lib/api";
 import { CopyPathContextMenu, type PathMenuState } from "./CopyPathContextMenu";
+import { STATUS_COLORS } from "./statusStyles";
 
 interface Props {
   files: RichDiffFile[];
@@ -32,16 +33,6 @@ interface Props {
   onBaseBranchChanged?: () => void;
 }
 
-const STATUS_COLORS: Record<string, string> = {
-  added: "text-status-running",
-  modified: "text-status-waiting",
-  deleted: "text-status-error",
-  renamed: "text-accent-600",
-  copied: "text-accent-600",
-  untracked: "text-text-muted",
-  conflicted: "text-status-waiting",
-};
-
 const STATUS_LETTERS: Record<string, string> = {
   added: "A",
   modified: "M",
@@ -64,6 +55,9 @@ function FlatList({
   onSelectFile,
   focusedIndex,
   onFocusIndex,
+  indexOffset = 0,
+  paddingClass = "px-3",
+  repoNameForSelect,
 }: {
   files: RichDiffFile[];
   selectedPath: string | null;
@@ -71,24 +65,29 @@ function FlatList({
   onSelectFile: (path: string, repoName?: string) => void;
   focusedIndex: number;
   onFocusIndex: (i: number) => void;
+  indexOffset?: number;
+  paddingClass?: string;
+  repoNameForSelect?: string;
 }) {
   return (
     <>
       {files.map((file, i) => {
+        const idx = indexOffset + i;
         const parts = file.path.split("/");
         const fileName = parts.pop() || file.path;
         const dirPath = parts.length > 0 ? parts.join("/") + "/" : "";
         const isSelected = file.path === selectedPath && file.repo_name === selectedRepoName;
-        const isFocused = i === focusedIndex;
+        const isFocused = idx === focusedIndex;
 
         return (
           <button
             key={`${file.repo_name ?? ""}::${file.path}`}
-            data-index={i}
+            type="button"
+            data-index={idx}
             data-path={file.path}
-            onClick={() => onSelectFile(file.path, file.repo_name)}
-            onMouseEnter={() => onFocusIndex(i)}
-            className={`w-full text-left px-3 py-1.5 cursor-pointer transition-colors flex items-center gap-2 ${
+            onClick={() => onSelectFile(file.path, repoNameForSelect ?? file.repo_name)}
+            onMouseEnter={() => onFocusIndex(idx)}
+            className={`w-full text-left ${paddingClass} py-1.5 cursor-pointer transition-colors flex items-center gap-2 ${
               isSelected ? "bg-surface-850 text-text-primary" : "text-text-secondary hover:bg-surface-800/50"
             } ${isFocused ? "outline outline-1 outline-brand-600/60 -outline-offset-1" : ""}`}
           >
@@ -120,6 +119,7 @@ function TreeView({
   onToggleDir,
   focusedIndex,
   onFocusIndex,
+  indexOffset = 0,
   indentOffset = 0,
   repoNameForSelect,
 }: {
@@ -130,6 +130,7 @@ function TreeView({
   onToggleDir: (dirPath: string) => void;
   focusedIndex: number;
   onFocusIndex: (i: number) => void;
+  indexOffset?: number;
   /** Extra left padding in px applied to every row. Multi-repo passes
    *  a non-zero value so tree rows nest visually under the repo
    *  header. */
@@ -142,17 +143,19 @@ function TreeView({
   return (
     <>
       {nodes.map((node, i) => {
-        const isFocused = i === focusedIndex;
+        const idx = indexOffset + i;
+        const isFocused = idx === focusedIndex;
         const focusRing = isFocused ? "outline outline-1 outline-brand-600/60 -outline-offset-1" : "";
 
         if (node.kind === "dir") {
           return (
             <button
               key={nodeKey(node)}
-              data-index={i}
+              type="button"
+              data-index={idx}
               data-path={node.path}
               onClick={() => onToggleDir(node.path)}
-              onMouseEnter={() => onFocusIndex(i)}
+              onMouseEnter={() => onFocusIndex(idx)}
               aria-expanded={!node.collapsed}
               className={`w-full text-left py-1.5 cursor-pointer transition-colors flex items-center gap-1.5 text-text-muted hover:bg-surface-800/50 ${focusRing}`}
               style={{
@@ -186,10 +189,11 @@ function TreeView({
         return (
           <button
             key={`${file.repo_name ?? ""}::${file.path}`}
-            data-index={i}
+            type="button"
+            data-index={idx}
             data-path={file.path}
             onClick={() => onSelectFile(file.path, repoNameForSelect ?? file.repo_name)}
-            onMouseEnter={() => onFocusIndex(i)}
+            onMouseEnter={() => onFocusIndex(idx)}
             className={`w-full text-left py-1.5 cursor-pointer transition-colors flex items-center gap-2 ${
               isSelected ? "bg-surface-850 text-text-primary" : "text-text-secondary hover:bg-surface-800/50"
             } ${focusRing}`}
@@ -258,31 +262,70 @@ export function DiffFileList({
   }, [files]);
   const { settings, update } = useWebSettings();
   const viewMode = settings.diffViewMode;
-  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set(settings.collapsedDiffDirs));
+  const collapsedDirs = useMemo(() => new Set(settings.collapsedDiffDirs), [settings.collapsedDiffDirs]);
   const [focusedIndex, setFocusedIndex] = useState(-1);
   const listRef = useRef<HTMLDivElement>(null);
 
   const totalAdditions = files.reduce((sum, f) => sum + f.additions, 0);
   const totalDeletions = files.reduce((sum, f) => sum + f.deletions, 0);
 
-  const treeNodes = useMemo(() => buildDiffTree(files, collapsedDirs), [files, collapsedDirs]);
+  const treeNodes = useMemo(
+    () => (isMultiRepo ? [] : buildDiffTree(files, collapsedDirs)),
+    [isMultiRepo, files, collapsedDirs],
+  );
 
-  // Persist collapsed dirs to settings whenever they change
-  useEffect(() => {
-    update({ collapsedDiffDirs: [...collapsedDirs] });
-  }, [collapsedDirs, update]);
+  const multiRepoLayout = useMemo(() => {
+    if (!isMultiRepo) return null;
+    const groups: MultiRepoGroupLayout[] = [];
+    const navItems: MultiRepoNavItem[] = [];
+    for (const repo of perRepoBases) {
+      const name = repo.repo_name ?? "";
+      const repoFiles = filesByRepo.get(name) ?? [];
+      const collapsed = collapsedRepos.has(name);
+      const adds = repoFiles.reduce((s, f) => s + f.additions, 0);
+      const dels = repoFiles.reduce((s, f) => s + f.deletions, 0);
+      const ns = `${name}${REPO_NS_SEP}`;
+      const headerIndex = navItems.length;
+      navItems.push({ kind: "repo", name, collapsed });
+      const bodyOffset = navItems.length;
+      let repoTreeNodes: DiffTreeNode[] = [];
+      if (!collapsed && repoFiles.length > 0) {
+        if (viewMode === "tree") {
+          const localCollapsed = new Set<string>();
+          for (const k of collapsedDirs) {
+            if (k.startsWith(ns)) localCollapsed.add(k.slice(ns.length));
+          }
+          repoTreeNodes = buildDiffTree(repoFiles, localCollapsed);
+          for (const node of repoTreeNodes) {
+            if (node.kind === "dir") {
+              navItems.push({ kind: "dir", dirKey: `${ns}${node.path}`, collapsed: node.collapsed });
+            } else {
+              navItems.push({ kind: "file", path: node.file.path, repoName: name || node.file.repo_name });
+            }
+          }
+        } else {
+          for (const f of repoFiles) {
+            navItems.push({ kind: "file", path: f.path, repoName: f.repo_name ?? (name || undefined) });
+          }
+        }
+      }
+      groups.push({ repo, name, repoFiles, collapsed, adds, dels, ns, headerIndex, bodyOffset, treeNodes: repoTreeNodes });
+    }
+    return { groups, navItems };
+  }, [isMultiRepo, perRepoBases, filesByRepo, collapsedRepos, viewMode, collapsedDirs]);
 
-  const toggleDir = useCallback((dirPath: string) => {
-    setCollapsedDirs((prev) => {
-      const next = new Set(prev);
+  const toggleDir = useCallback(
+    (dirPath: string) => {
+      const next = new Set(settings.collapsedDiffDirs);
       if (next.has(dirPath)) {
         next.delete(dirPath);
       } else {
         next.add(dirPath);
       }
-      return next;
-    });
-  }, []);
+      update({ collapsedDiffDirs: [...next] });
+    },
+    [settings.collapsedDiffDirs, update],
+  );
 
   const toggleViewMode = useCallback(() => {
     const next = viewMode === "flat" ? "tree" : "flat";
@@ -291,7 +334,11 @@ export function DiffFileList({
   }, [viewMode, update]);
 
   // Total number of visible items for keyboard nav
-  const itemCount = viewMode === "tree" ? treeNodes.length : files.length;
+  const itemCount = multiRepoLayout
+    ? multiRepoLayout.navItems.length
+    : viewMode === "tree"
+      ? treeNodes.length
+      : files.length;
 
   // Clamp focused index when item count shrinks
   const clampedFocusedIndex = focusedIndex >= itemCount ? -1 : focusedIndex;
@@ -304,35 +351,53 @@ export function DiffFileList({
       switch (e.key) {
         case "ArrowDown": {
           e.preventDefault();
-          setFocusedIndex((prev) => {
-            const next = prev < itemCount - 1 ? prev + 1 : prev;
-            scrollToIndex(listRef.current, next);
-            return next;
-          });
+          const next = clampedFocusedIndex < itemCount - 1 ? clampedFocusedIndex + 1 : clampedFocusedIndex;
+          setFocusedIndex(next);
+          scrollToIndex(listRef.current, next);
           break;
         }
         case "ArrowUp": {
           e.preventDefault();
-          setFocusedIndex((prev) => {
-            const next = prev > 0 ? prev - 1 : 0;
-            scrollToIndex(listRef.current, next);
-            return next;
-          });
+          const next = clampedFocusedIndex > 0 ? clampedFocusedIndex - 1 : 0;
+          setFocusedIndex(next);
+          scrollToIndex(listRef.current, next);
           break;
         }
         case "ArrowRight": {
-          const rNode = viewMode === "tree" ? treeNodes[clampedFocusedIndex] : undefined;
-          if (rNode?.kind === "dir" && rNode.collapsed) {
-            e.preventDefault();
-            toggleDir(rNode.path);
+          if (multiRepoLayout) {
+            const item = multiRepoLayout.navItems[clampedFocusedIndex];
+            if (item?.kind === "repo" && item.collapsed) {
+              e.preventDefault();
+              toggleRepo(item.name);
+            } else if (item?.kind === "dir" && item.collapsed) {
+              e.preventDefault();
+              toggleDir(item.dirKey);
+            }
+          } else {
+            const rNode = viewMode === "tree" ? treeNodes[clampedFocusedIndex] : undefined;
+            if (rNode?.kind === "dir" && rNode.collapsed) {
+              e.preventDefault();
+              toggleDir(rNode.path);
+            }
           }
           break;
         }
         case "ArrowLeft": {
-          const lNode = viewMode === "tree" ? treeNodes[clampedFocusedIndex] : undefined;
-          if (lNode?.kind === "dir" && !lNode.collapsed) {
-            e.preventDefault();
-            toggleDir(lNode.path);
+          if (multiRepoLayout) {
+            const item = multiRepoLayout.navItems[clampedFocusedIndex];
+            if (item?.kind === "repo" && !item.collapsed) {
+              e.preventDefault();
+              toggleRepo(item.name);
+            } else if (item?.kind === "dir" && !item.collapsed) {
+              e.preventDefault();
+              toggleDir(item.dirKey);
+            }
+          } else {
+            const lNode = viewMode === "tree" ? treeNodes[clampedFocusedIndex] : undefined;
+            if (lNode?.kind === "dir" && !lNode.collapsed) {
+              e.preventDefault();
+              toggleDir(lNode.path);
+            }
           }
           break;
         }
@@ -340,22 +405,31 @@ export function DiffFileList({
         case " ": {
           e.preventDefault();
           if (clampedFocusedIndex < 0) break;
-          if (viewMode === "tree") {
+          if (multiRepoLayout) {
+            const item = multiRepoLayout.navItems[clampedFocusedIndex];
+            if (item?.kind === "repo") {
+              toggleRepo(item.name);
+            } else if (item?.kind === "dir") {
+              toggleDir(item.dirKey);
+            } else if (item?.kind === "file") {
+              onSelectFile(item.path, item.repoName);
+            }
+          } else if (viewMode === "tree") {
             const eNode = treeNodes[clampedFocusedIndex];
             if (eNode?.kind === "dir") {
               toggleDir(eNode.path);
             } else if (eNode?.kind === "file") {
-              onSelectFile(eNode.file.path);
+              onSelectFile(eNode.file.path, eNode.file.repo_name);
             }
           } else {
             const eFile = files[clampedFocusedIndex];
-            if (eFile) onSelectFile(eFile.path);
+            if (eFile) onSelectFile(eFile.path, eFile.repo_name);
           }
           break;
         }
       }
     },
-    [itemCount, clampedFocusedIndex, viewMode, treeNodes, files, toggleDir, onSelectFile],
+    [itemCount, clampedFocusedIndex, multiRepoLayout, viewMode, treeNodes, files, toggleRepo, toggleDir, onSelectFile],
   );
 
   const [pathMenu, setPathMenu] = useState<PathMenuState | null>(null);
@@ -443,18 +517,17 @@ export function DiffFileList({
           <div className="flex items-center justify-center h-full text-text-dim text-xs">
             No changes vs <span className="font-mono ml-1">{singleBaseBranch}</span>
           </div>
-        ) : isMultiRepo ? (
+        ) : multiRepoLayout ? (
           <MultiRepoGroups
-            perRepoBases={perRepoBases}
-            filesByRepo={filesByRepo}
+            groups={multiRepoLayout.groups}
             selectedPath={selectedPath}
             selectedRepoName={selectedRepoName}
-            collapsedRepos={collapsedRepos}
             onToggleRepo={toggleRepo}
             onSelectFile={onSelectFile}
             viewMode={viewMode}
-            collapsedDirs={collapsedDirs}
             onToggleDir={toggleDir}
+            focusedIndex={clampedFocusedIndex}
+            onFocusIndex={setFocusedIndex}
             sessionId={sessionId}
             onBaseBranchChanged={onBaseBranchChanged}
           />
@@ -488,50 +561,68 @@ export function DiffFileList({
 // and avoids collisions with directory names that contain `::`.
 const REPO_NS_SEP = "\u0000";
 
+type MultiRepoNavItem =
+  | { kind: "repo"; name: string; collapsed: boolean }
+  | { kind: "dir"; dirKey: string; collapsed: boolean }
+  | { kind: "file"; path: string; repoName?: string };
+
+interface MultiRepoGroupLayout {
+  repo: RepoBase;
+  name: string;
+  repoFiles: RichDiffFile[];
+  collapsed: boolean;
+  adds: number;
+  dels: number;
+  ns: string;
+  headerIndex: number;
+  bodyOffset: number;
+  treeNodes: DiffTreeNode[];
+}
+
 function MultiRepoGroups({
-  perRepoBases,
-  filesByRepo,
+  groups,
   selectedPath,
   selectedRepoName,
-  collapsedRepos,
   onToggleRepo,
   onSelectFile,
   viewMode,
-  collapsedDirs,
   onToggleDir,
+  focusedIndex,
+  onFocusIndex,
   sessionId,
   onBaseBranchChanged,
 }: {
-  perRepoBases: RepoBase[];
-  filesByRepo: Map<string, RichDiffFile[]>;
+  groups: MultiRepoGroupLayout[];
   selectedPath: string | null;
   selectedRepoName: string | undefined;
-  collapsedRepos: Set<string>;
   onToggleRepo: (name: string) => void;
   onSelectFile: (path: string, repoName?: string) => void;
   viewMode: "flat" | "tree";
-  collapsedDirs: Set<string>;
   onToggleDir: (dirPath: string) => void;
+  focusedIndex: number;
+  onFocusIndex: (i: number) => void;
   sessionId?: string | null;
   onBaseBranchChanged?: () => void;
 }) {
   return (
     <>
-      {perRepoBases.map((repo) => {
-        const name = repo.repo_name ?? "";
-        const repoFiles = filesByRepo.get(name) ?? [];
-        const collapsed = collapsedRepos.has(name);
-        const adds = repoFiles.reduce((s, f) => s + f.additions, 0);
-        const dels = repoFiles.reduce((s, f) => s + f.deletions, 0);
+      {groups.map(({ repo, name, repoFiles, collapsed, adds, dels, ns, headerIndex, bodyOffset, treeNodes }) => {
+        const isHeaderFocused = headerIndex === focusedIndex;
         return (
           <div key={name || "_default"} className="border-b border-surface-700/20 last:border-b-0">
             {/* The row is a container rather than one big button so each repo's
                 base picker gets its own click target; nesting a button inside a
                 button is invalid. See #3329. */}
-            <div className="w-full px-3 py-1.5 transition-colors flex items-center gap-1.5 bg-surface-850 hover:bg-surface-800 text-text-secondary">
+            <div
+              className={`w-full px-3 py-1.5 transition-colors flex items-center gap-1.5 bg-surface-850 hover:bg-surface-800 text-text-secondary ${
+                isHeaderFocused ? "outline outline-1 outline-brand-600/60 -outline-offset-1" : ""
+              }`}
+            >
               <button
                 type="button"
+                data-index={headerIndex}
                 onClick={() => onToggleRepo(name)}
+                onMouseEnter={() => onFocusIndex(headerIndex)}
                 aria-expanded={!collapsed}
                 className="min-w-0 flex-1 text-left cursor-pointer flex items-center gap-1.5"
               >
@@ -570,13 +661,17 @@ function MultiRepoGroups({
             {!collapsed && repoFiles.length > 0 && (
               <RepoBody
                 repoName={name}
+                ns={ns}
                 files={repoFiles}
+                treeNodes={treeNodes}
                 viewMode={viewMode}
                 selectedPath={selectedPath}
                 selectedRepoName={selectedRepoName}
-                collapsedDirs={collapsedDirs}
                 onToggleDir={onToggleDir}
                 onSelectFile={onSelectFile}
+                indexOffset={bodyOffset}
+                focusedIndex={focusedIndex}
+                onFocusIndex={onFocusIndex}
               />
             )}
           </div>
@@ -588,39 +683,32 @@ function MultiRepoGroups({
 
 function RepoBody({
   repoName,
+  ns,
   files,
+  treeNodes,
   viewMode,
   selectedPath,
   selectedRepoName,
-  collapsedDirs,
   onToggleDir,
   onSelectFile,
+  indexOffset,
+  focusedIndex,
+  onFocusIndex,
 }: {
   repoName: string;
+  ns: string;
   files: RichDiffFile[];
+  treeNodes: DiffTreeNode[];
   viewMode: "flat" | "tree";
   selectedPath: string | null;
   selectedRepoName: string | undefined;
-  collapsedDirs: Set<string>;
   onToggleDir: (dirPath: string) => void;
   onSelectFile: (path: string, repoName?: string) => void;
+  indexOffset: number;
+  focusedIndex: number;
+  onFocusIndex: (i: number) => void;
 }) {
-  const ns = `${repoName}${REPO_NS_SEP}`;
-  // Per-repo collapsed set: strip the namespace prefix so the tree
-  // builder sees bare dir paths. The toggle path round-trips through
-  // the shared set so persistence keeps working unchanged.
-  const localCollapsed = useMemo(() => {
-    const out = new Set<string>();
-    for (const k of collapsedDirs) {
-      if (k.startsWith(ns)) out.add(k.slice(ns.length));
-    }
-    return out;
-  }, [collapsedDirs, ns]);
   const localToggle = useCallback((p: string) => onToggleDir(`${ns}${p}`), [onToggleDir, ns]);
-  const treeNodes = useMemo(
-    () => (viewMode === "tree" ? buildDiffTree(files, localCollapsed) : []),
-    [viewMode, files, localCollapsed],
-  );
 
   if (viewMode === "tree") {
     return (
@@ -630,47 +718,26 @@ function RepoBody({
         selectedRepoName={selectedRepoName}
         onSelectFile={onSelectFile}
         onToggleDir={localToggle}
-        focusedIndex={-1}
-        onFocusIndex={() => {}}
+        focusedIndex={focusedIndex}
+        onFocusIndex={onFocusIndex}
+        indexOffset={indexOffset}
         indentOffset={12}
         repoNameForSelect={repoName || undefined}
       />
     );
   }
   return (
-    <>
-      {files.map((file) => {
-        const parts = file.path.split("/");
-        const fileName = parts.pop() || file.path;
-        const dirPath = parts.length > 0 ? parts.join("/") + "/" : "";
-        const isSelected = file.path === selectedPath && file.repo_name === selectedRepoName;
-        return (
-          <button
-            key={`${file.repo_name ?? ""}::${file.path}`}
-            type="button"
-            data-path={file.path}
-            onClick={() => onSelectFile(file.path, file.repo_name)}
-            className={`w-full text-left px-6 py-1.5 cursor-pointer transition-colors flex items-center gap-2 ${
-              isSelected ? "bg-surface-850 text-text-primary" : "text-text-secondary hover:bg-surface-800/50"
-            }`}
-          >
-            <span
-              className={`shrink-0 font-mono text-[12px] w-3 text-center ${STATUS_COLORS[file.status] ?? "text-text-muted"}`}
-            >
-              {STATUS_LETTERS[file.status] ?? "?"}
-            </span>
-            <span className="truncate min-w-0 flex-1">
-              {dirPath && <span className="font-mono text-[11px] text-text-dim">{dirPath}</span>}
-              <span className="font-mono text-[12px]">{fileName}</span>
-            </span>
-            <span className="shrink-0 font-mono text-[11px] flex items-center gap-1">
-              {file.additions > 0 && <span className="text-status-running">+{file.additions}</span>}
-              {file.deletions > 0 && <span className="text-status-error">-{file.deletions}</span>}
-            </span>
-          </button>
-        );
-      })}
-    </>
+    <FlatList
+      files={files}
+      selectedPath={selectedPath}
+      selectedRepoName={selectedRepoName}
+      onSelectFile={onSelectFile}
+      focusedIndex={focusedIndex}
+      onFocusIndex={onFocusIndex}
+      indexOffset={indexOffset}
+      paddingClass="px-6"
+      repoNameForSelect={repoName || undefined}
+    />
   );
 }
 
@@ -695,6 +762,26 @@ function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repoName, o
   const [busy, setBusy] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
+  const pickerKey = `${sessionId}:${repoPath}:${repoName ?? ""}`;
+  const [handledPickerKey, setHandledPickerKey] = useState(pickerKey);
+  if (pickerKey !== handledPickerKey) {
+    setHandledPickerKey(pickerKey);
+    setOpen(false);
+    setQuery("");
+    setBranches(null);
+    setBusy(false);
+    setHighlightIdx(0);
+  }
+
+  const applyGenRef = useRef(0);
+  useEffect(() => {
+    const gen = ++applyGenRef.current;
+    return () => {
+      if (applyGenRef.current === gen) {
+        applyGenRef.current += 1;
+      }
+    };
+  }, [sessionId, repoPath, repoName]);
 
   useEffect(() => {
     if (!open) return;
@@ -723,8 +810,10 @@ function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repoName, o
   const suggestions = (branches ?? []).filter((b) => !q || b.name.toLowerCase().includes(q)).slice(0, 8);
 
   const apply = async (value: string | null) => {
+    const gen = applyGenRef.current;
     setBusy(true);
     const ok = await setSessionDiffBase(sessionId, value, repoName);
+    if (applyGenRef.current !== gen) return;
     setBusy(false);
     if (ok) {
       setOpen(false);
@@ -763,7 +852,9 @@ function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repoName, o
             onKeyDown={(e) => {
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setHighlightIdx((i) => Math.min(i + 1, suggestions.length - 1));
+                if (suggestions.length > 0) {
+                  setHighlightIdx((i) => Math.min(i + 1, suggestions.length - 1));
+                }
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setHighlightIdx((i) => Math.max(i - 1, 0));

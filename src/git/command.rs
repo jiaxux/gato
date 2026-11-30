@@ -201,17 +201,72 @@ where
     Ok(result)
 }
 
-fn redact(arg: &OsStr) -> String {
-    let s = arg.to_string_lossy();
-    if let Some(scheme_end) = s.find("://") {
-        let after = &s[scheme_end + 3..];
-        if let Some(at_off) = after.find('@') {
-            let prefix = &s[..scheme_end + 3];
-            let rest = &after[at_off + 1..];
-            return format!("{prefix}***@{rest}");
+/// Redact embedded credentials (`user[:password]@`) inside `<scheme>://<authority>`
+/// URLs appearing in `text`, replacing userinfo with `placeholder`.
+///
+/// Only scans the authority segment (between `://` and the first `/`, `?`, `#`,
+/// whitespace, or quote/angle delimiter) and splits on the LAST `@`
+/// (`rsplit_once('@')`), so passwords containing `@` are fully redacted while
+/// `@` in URL paths/queries (e.g. `https://example.com/@org/repo`) is preserved.
+pub(crate) fn redact_url_credentials_with(text: &str, placeholder: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(rel) = text[search_from..].find("://") {
+        let sep = search_from + rel;
+        let mut scheme_start = sep;
+        while scheme_start > cursor {
+            let b = bytes[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
         }
+        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
+        let after_start = sep + 3;
+        if !valid_scheme {
+            search_from = after_start;
+            continue;
+        }
+        let after = &text[after_start..];
+        let auth_end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>')
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..auth_end];
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if !userinfo.is_empty() && !host.is_empty() {
+                out.push_str(&text[cursor..after_start]);
+                out.push_str(placeholder);
+                out.push('@');
+                out.push_str(host);
+                cursor = after_start + auth_end;
+                search_from = cursor;
+                continue;
+            }
+        }
+        search_from = after_start + auth_end;
     }
-    s.into_owned()
+
+    if cursor == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Redact embedded credentials (`user[:password]@`) inside `<scheme>://<authority>`
+/// URLs using `"***"` as the placeholder.
+pub(crate) fn redact_url_credentials(text: &str) -> String {
+    redact_url_credentials_with(text, "***")
+}
+
+fn redact(arg: &OsStr) -> String {
+    redact_url_credentials(&arg.to_string_lossy())
 }
 
 #[cfg(test)]
@@ -293,5 +348,23 @@ mod tests {
     fn redact_passes_non_url_args_through() {
         assert_eq!(redact(&OsString::from("--prune")), "--prune");
         assert_eq!(redact(&OsString::from("main")), "main");
+    }
+
+    #[test]
+    fn redact_handles_at_in_password_and_preserves_at_in_path() {
+        assert_eq!(
+            redact_url_credentials("https://user:p@ss@word@github.com/org/repo.git"),
+            "https://***@github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_credentials("https://github.com/@org/repo.git"),
+            "https://github.com/@org/repo.git"
+        );
+        assert_eq!(
+            redact_url_credentials(
+                "fatal: 'https://u:p@ss@host.example/@team/proj.git/' not found"
+            ),
+            "fatal: 'https://***@host.example/@team/proj.git/' not found"
+        );
     }
 }

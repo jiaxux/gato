@@ -10,9 +10,29 @@ use super::{NewSessionDialog, FIELD_HELP, HELP_DIALOG_WIDTH};
 use crate::tui::components::{
     focused_input_spans, input_scroll, profile_cycler_spans, render_text_field,
     render_text_field_with_ghost, render_tool_config_overlay, set_prefixed_input_cursor_position,
-    tool_config_suffix_spans, tool_cycler_spans, visible_slice,
+    tool_config_suffix_spans, tool_cycler_spans, truncate_to_width, visible_slice,
 };
 use crate::tui::styles::Theme;
+
+/// Compute the `[start..end)` slice of body rows that fits in `visible_rows`
+/// while keeping `focused_row` inside the viewport.
+fn list_viewport(total_rows: usize, focused_row: usize, visible_rows: usize) -> (usize, usize) {
+    if visible_rows == 0 || total_rows == 0 {
+        return (0, 0);
+    }
+    if total_rows <= visible_rows {
+        return (0, total_rows);
+    }
+    let clamped_focus = focused_row.min(total_rows - 1);
+    let start = if clamped_focus < visible_rows {
+        0
+    } else {
+        (clamped_focus + 1)
+            .saturating_sub(visible_rows)
+            .min(total_rows - visible_rows)
+    };
+    (start, start + visible_rows)
+}
 
 impl NewSessionDialog {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -1136,6 +1156,7 @@ impl NewSessionDialog {
             // Expanded view with list
             let mut lines: Vec<Line> = Vec::new();
             let mut cursor_row: Option<(usize, &'static str, &Input)> = None;
+            let visible_rows = (area.height as usize).saturating_sub(1);
 
             // Header with controls hint
             let header = Line::from(vec![
@@ -1149,9 +1170,30 @@ impl NewSessionDialog {
 
             // Check if we're in editing/adding mode
             if let Some(ref input) = self.env_editing_input {
+                let prefix_width = 4usize; // "  + " or "  > "
+                let available_width = area.width.saturating_sub(prefix_width as u16) as usize;
+                let make_input_line = |prefix: &'static str, inp: &Input| -> Line<'static> {
+                    let scroll = input_scroll(inp, available_width);
+                    let (visible_value, _) = visible_slice(inp.value(), scroll, available_width);
+                    Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(theme.accent)),
+                        Span::styled(visible_value, Style::default().fg(theme.accent).bold()),
+                        Span::styled("_", Style::default().fg(theme.accent)),
+                    ])
+                };
+
                 if self.env_adding_new {
-                    // Show existing items
-                    for (i, entry) in self.extra_env.iter().enumerate() {
+                    let total_rows = self.extra_env.len() + 1;
+                    let (start, end) =
+                        list_viewport(total_rows, self.extra_env.len(), visible_rows);
+                    // Show visible slice of existing items
+                    for (i, entry) in self
+                        .extra_env
+                        .iter()
+                        .enumerate()
+                        .take(end.min(self.extra_env.len()))
+                        .skip(start)
+                    {
                         let prefix = if i == self.env_selected_index {
                             "  > "
                         } else {
@@ -1162,33 +1204,22 @@ impl NewSessionDialog {
                             Style::default().fg(theme.text),
                         )));
                     }
-                    // Show input for new item
-                    let input_line = Line::from(vec![
-                        Span::styled("  + ", Style::default().fg(theme.accent)),
-                        Span::styled(input.value(), Style::default().fg(theme.accent).bold()),
-                        Span::styled("_", Style::default().fg(theme.accent)),
-                    ]);
-                    lines.push(input_line);
-                    cursor_row = Some((lines.len() - 1, "  + ", input));
+                    // Show input for new item when in viewport
+                    if self.extra_env.len() >= start && self.extra_env.len() < end {
+                        lines.push(make_input_line("  + ", input));
+                        cursor_row = Some((lines.len() - 1, "  + ", input));
+                    }
                 } else {
                     // Editing existing item
-                    for (i, entry) in self.extra_env.iter().enumerate() {
+                    let (start, end) =
+                        list_viewport(self.extra_env.len(), self.env_selected_index, visible_rows);
+                    for (i, entry) in self.extra_env.iter().enumerate().take(end).skip(start) {
                         if i == self.env_selected_index {
-                            // Show editable input
-                            let input_line = Line::from(vec![
-                                Span::styled("  > ", Style::default().fg(theme.accent)),
-                                Span::styled(
-                                    input.value(),
-                                    Style::default().fg(theme.accent).bold(),
-                                ),
-                                Span::styled("_", Style::default().fg(theme.accent)),
-                            ]);
-                            lines.push(input_line);
+                            lines.push(make_input_line("  > ", input));
                             cursor_row = Some((lines.len() - 1, "  > ", input));
                         } else {
-                            let prefix = "    ";
                             lines.push(Line::from(Span::styled(
-                                format!("{}{}", prefix, entry),
+                                format!("    {}", entry),
                                 Style::default().fg(theme.text),
                             )));
                         }
@@ -1197,12 +1228,16 @@ impl NewSessionDialog {
             } else {
                 // Normal list display
                 if self.extra_env.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "    (press 'a' to add KEY or KEY=VALUE)",
-                        Style::default().fg(theme.dimmed),
-                    )));
+                    if visible_rows > 0 {
+                        lines.push(Line::from(Span::styled(
+                            "    (press 'a' to add KEY or KEY=VALUE)",
+                            Style::default().fg(theme.dimmed),
+                        )));
+                    }
                 } else {
-                    for (i, entry) in self.extra_env.iter().enumerate() {
+                    let (start, end) =
+                        list_viewport(self.extra_env.len(), self.env_selected_index, visible_rows);
+                    for (i, entry) in self.extra_env.iter().enumerate().take(end).skip(start) {
                         let is_selected = i == self.env_selected_index;
                         let prefix = if is_selected { "  > " } else { "    " };
                         let style = if is_selected {
@@ -1262,6 +1297,7 @@ impl NewSessionDialog {
             // Expanded view with list
             let mut lines: Vec<Line> = Vec::new();
             let mut cursor_row: Option<(usize, &'static str, &Input)> = None;
+            let visible_rows = (area.height as usize).saturating_sub(1);
 
             let header = Line::from(vec![
                 Span::styled("Extra Repos:", label_style),
@@ -1304,7 +1340,16 @@ impl NewSessionDialog {
                 };
 
                 if self.workspace_repo_adding_new {
-                    for (i, entry) in self.workspace_repos.iter().enumerate() {
+                    let total_rows = self.workspace_repos.len() + 1;
+                    let (start, end) =
+                        list_viewport(total_rows, self.workspace_repos.len(), visible_rows);
+                    for (i, entry) in self
+                        .workspace_repos
+                        .iter()
+                        .enumerate()
+                        .take(end.min(self.workspace_repos.len()))
+                        .skip(start)
+                    {
                         let prefix = if i == self.workspace_repo_selected_index {
                             "  > "
                         } else {
@@ -1315,16 +1360,29 @@ impl NewSessionDialog {
                             Style::default().fg(theme.text),
                         )));
                     }
-                    lines.push(make_input_line(
-                        "  + ",
-                        input.value(),
-                        &ghost_text,
-                        theme,
-                        input,
-                    ));
-                    cursor_row = Some((lines.len() - 1, "  + ", input));
+                    if self.workspace_repos.len() >= start && self.workspace_repos.len() < end {
+                        lines.push(make_input_line(
+                            "  + ",
+                            input.value(),
+                            &ghost_text,
+                            theme,
+                            input,
+                        ));
+                        cursor_row = Some((lines.len() - 1, "  + ", input));
+                    }
                 } else {
-                    for (i, entry) in self.workspace_repos.iter().enumerate() {
+                    let (start, end) = list_viewport(
+                        self.workspace_repos.len(),
+                        self.workspace_repo_selected_index,
+                        visible_rows,
+                    );
+                    for (i, entry) in self
+                        .workspace_repos
+                        .iter()
+                        .enumerate()
+                        .take(end)
+                        .skip(start)
+                    {
                         if i == self.workspace_repo_selected_index {
                             lines.push(make_input_line(
                                 "  > ",
@@ -1335,9 +1393,8 @@ impl NewSessionDialog {
                             ));
                             cursor_row = Some((lines.len() - 1, "  > ", input));
                         } else {
-                            let prefix = "    ";
                             lines.push(Line::from(Span::styled(
-                                format!("{}{}", prefix, entry),
+                                format!("    {}", entry),
                                 Style::default().fg(theme.text),
                             )));
                         }
@@ -1346,12 +1403,25 @@ impl NewSessionDialog {
             } else {
                 // Normal list display
                 if self.workspace_repos.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "    (press 'a' to add repo path)",
-                        Style::default().fg(theme.dimmed),
-                    )));
+                    if visible_rows > 0 {
+                        lines.push(Line::from(Span::styled(
+                            "    (press 'a' to add repo path)",
+                            Style::default().fg(theme.dimmed),
+                        )));
+                    }
                 } else {
-                    for (i, entry) in self.workspace_repos.iter().enumerate() {
+                    let (start, end) = list_viewport(
+                        self.workspace_repos.len(),
+                        self.workspace_repo_selected_index,
+                        visible_rows,
+                    );
+                    for (i, entry) in self
+                        .workspace_repos
+                        .iter()
+                        .enumerate()
+                        .take(end)
+                        .skip(start)
+                    {
                         let is_selected = i == self.workspace_repo_selected_index;
                         let prefix = if is_selected { "  > " } else { "    " };
                         let style = if is_selected {
@@ -1514,13 +1584,7 @@ impl NewSessionDialog {
 
             let status_text = if let Some(ref cmd) = self.current_hook {
                 let max_cmd_len = (dialog_width as usize).saturating_sub(12);
-                if cmd.len() > max_cmd_len {
-                    let truncated: String =
-                        cmd.chars().take(max_cmd_len.saturating_sub(3)).collect();
-                    format!("{}...", truncated)
-                } else {
-                    cmd.clone()
-                }
+                truncate_to_width(cmd, max_cmd_len)
             } else {
                 "Preparing...".to_string()
             };
@@ -1538,12 +1602,7 @@ impl NewSessionDialog {
             let inner_width = (dialog_width as usize).saturating_sub(6);
 
             for line in visible_lines {
-                let truncated = if line.len() > inner_width {
-                    let t: String = line.chars().take(inner_width.saturating_sub(3)).collect();
-                    format!("{}...", t)
-                } else {
-                    line.clone()
-                };
+                let truncated = truncate_to_width(line, inner_width);
                 lines.push(Line::from(Span::styled(
                     format!("  {}", truncated),
                     Style::default().fg(theme.dimmed),

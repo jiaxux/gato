@@ -8,7 +8,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::session::capture::{
     canonicalize_or_raw, claude_home_for_host_environment, encode_claude_project_path,
@@ -180,22 +180,11 @@ fn sync_codex_title_at(codex_home: &Path, session_id: &str, title: &str) -> anyh
     Ok(true)
 }
 
-/// Resolve Antigravity CLI's data root (`ANTIGRAVITY_GEMINI_DIR` or
-/// `~/.gemini/antigravity-cli`).
-fn antigravity_cli_home() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("ANTIGRAVITY_GEMINI_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
-    }
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity-cli"))
-}
-
 /// Update `<agy_home>/annotations/<session_id>.pbtxt` with `title:"<escaped>"`
 /// when `<agy_home>/conversations/<session_id>.db` exists, preserving any other
 /// annotation fields (`archived`, `pinned`, `starred`, `tags`, etc.).
 fn sync_antigravity_title(session_id: &str, title: &str) -> anyhow::Result<bool> {
-    let Some(home) = antigravity_cli_home() else {
+    let Some(home) = super::antigravity_swarm::antigravity_cli_home() else {
         return Ok(false);
     };
     sync_antigravity_title_at(&home, session_id, title)
@@ -219,9 +208,7 @@ fn sync_antigravity_title_at(
     let existing = fs::read_to_string(&path).unwrap_or_default();
     let updated = upsert_pbtxt_title(&existing, title);
 
-    let tmp_path = annotations_dir.join(format!(".{session_id}.pbtxt.tmp"));
-    fs::write(&tmp_path, updated)?;
-    fs::rename(&tmp_path, &path)?;
+    super::atomic_write(&path, updated.as_bytes())?;
     Ok(true)
 }
 
@@ -354,5 +341,28 @@ mod tests {
             content,
             "title:\"Fork \\\"Alpha\\\" \\\\ 1\"\npinned:true\nstarred:true"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sync_antigravity_title_honors_antigravity_app_data_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sid = "7d4ebf2d-f322-4081-980e-81da3778e096";
+        fs::create_dir_all(tmp.path().join("conversations")).unwrap();
+        fs::write(
+            tmp.path().join("conversations").join(format!("{sid}.db")),
+            b"",
+        )
+        .unwrap();
+
+        let _env = crate::session::test_support::EnvGuard::set(&[(
+            "ANTIGRAVITY_APP_DATA_DIR",
+            tmp.path(),
+        )]);
+        assert!(sync_antigravity_title(sid, "Renamed via App Data Dir").unwrap());
+        let content =
+            fs::read_to_string(tmp.path().join("annotations").join(format!("{sid}.pbtxt")))
+                .unwrap();
+        assert_eq!(content, "title:\"Renamed via App Data Dir\"");
     }
 }

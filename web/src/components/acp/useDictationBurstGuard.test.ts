@@ -189,4 +189,30 @@ describe("useDictationBurstGuard (#1431)", () => {
     expect(setText).toHaveBeenCalledExactlyOnceWith("hello world");
     expect(calls).toBe(1);
   });
+
+  // P2 #20: guard identity is memoized across renders, and a pending burst
+  // timer always flushes into the latest setText callback rather than the one
+  // captured when the timer was armed.
+  it("returns a stable guard object and flushes an armed timer into the latest setText", () => {
+    const firstSetText = vi.fn<(s: string) => void>();
+    const secondSetText = vi.fn<(s: string) => void>();
+    const { result, rerender } = renderHook(({ cb }: { cb: (s: string) => void }) => useDictationBurstGuard(cb), {
+      initialProps: { cb: firstSetText },
+    });
+    const initialGuard = result.current;
+
+    act(() => {
+      result.current.observeInputType("insertReplacementText", 1000);
+    });
+    result.current.shouldSuppressUpstream("updated sink text");
+
+    rerender({ cb: secondSetText });
+    expect(result.current).toBe(initialGuard);
+
+    act(() => {
+      vi.advanceTimersByTime(DICTATION_BURST_TIMEOUT_MS + 5);
+    });
+    expect(firstSetText).not.toHaveBeenCalled();
+    expect(secondSetText).toHaveBeenCalledExactlyOnceWith("updated sink text");
+  });
 });

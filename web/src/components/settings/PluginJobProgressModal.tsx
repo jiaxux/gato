@@ -24,6 +24,15 @@ export function PluginJobProgressModal({ jobId, title, onClose }: PluginJobProgr
   // polling and let the user close, rather than spinning forever.
   const [gone, setGone] = useState(false);
   const logRef = useRef<HTMLPreElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      prev?.focus?.();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -66,7 +75,10 @@ export function PluginJobProgressModal({ jobId, title, onClose }: PluginJobProgr
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      data-local-keyboard-scope
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 outline-none"
       role="dialog"
       aria-modal="true"
       aria-label={title}

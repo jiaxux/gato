@@ -36,48 +36,72 @@ fn config_to_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
 /// lower in the popup.
 const TITLE_MATCH_BONUS: u32 = 100_000;
 
-/// Fuzzy-score a field against a settings-search query. The query is
-/// split on whitespace and every token must fuzzy-match somewhere in
-/// `title` (category label + field label) or `full` (title +
-/// description); AND semantics, so "max workers" still matches "Max
-/// Concurrent Workers". Per-token scores are summed so closer matches
-/// rank higher, and a title match earns [`TITLE_MATCH_BONUS`] so
-/// "sandbox" surfaces the Sandbox tab's own settings before fields
-/// that only mention it in prose. An empty query scores every field 0,
-/// which keeps the popup listing all fields in their natural order.
-/// The fuzzy match also covers acronyms, so "mcw" finds "Max
-/// Concurrent Workers". Reuses the same nucleo pattern as the command
-/// palette.
-fn fuzzy_settings_score(query: &str, title: &str, full: &str) -> Option<u32> {
+/// Compile a settings-search query into whitespace-separated fuzzy atoms.
+/// Compiled once per query update rather than once per candidate field.
+fn compile_search_atoms(query: &str) -> Vec<nucleo_matcher::pattern::Atom> {
     use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
-    use nucleo_matcher::{Config, Matcher, Utf32Str};
 
-    let tokens: Vec<&str> = query.split_whitespace().collect();
-    if tokens.is_empty() {
+    query
+        .split_whitespace()
+        .map(|token| {
+            Atom::new(
+                token,
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+                false,
+            )
+        })
+        .collect()
+}
+
+/// Fuzzy-score a field against pre-compiled settings-search atoms, reusing a
+/// shared `Matcher` and UTF-32 scratch buffer across all candidates.
+///
+/// Every token must fuzzy-match somewhere in `title` (category label + field
+/// label) or `full` (title + description); AND semantics, so "max workers"
+/// still matches "Max Concurrent Workers". Per-token scores are summed so
+/// closer matches rank higher, and a title match earns [`TITLE_MATCH_BONUS`]
+/// so "sandbox" surfaces the Sandbox tab's own settings before fields that
+/// only mention it in prose. An empty query scores every field 0, which keeps
+/// the popup listing all fields in their natural order.
+fn score_search_candidate(
+    atoms: &[nucleo_matcher::pattern::Atom],
+    title: &str,
+    full: &str,
+    matcher: &mut nucleo_matcher::Matcher,
+    buf: &mut Vec<char>,
+) -> Option<u32> {
+    use nucleo_matcher::Utf32Str;
+
+    if atoms.is_empty() {
         return Some(0);
     }
 
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut buf = Vec::new();
     let mut total: u32 = 0;
-    for token in tokens {
-        let atom = Atom::new(
-            token,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Fuzzy,
-            false,
-        );
-        let title_hay = Utf32Str::new(title, &mut buf);
-        if let Some(score) = atom.score(title_hay, &mut matcher) {
-            total += score as u32 + TITLE_MATCH_BONUS;
+    for atom in atoms {
+        buf.clear();
+        let title_hay = Utf32Str::new(title, buf);
+        if let Some(score) = atom.score(title_hay, matcher) {
+            total = total
+                .saturating_add(score as u32)
+                .saturating_add(TITLE_MATCH_BONUS);
             continue;
         }
-        let full_hay = Utf32Str::new(full, &mut buf);
-        let score = atom.score(full_hay, &mut matcher)?;
-        total += score as u32;
+        buf.clear();
+        let full_hay = Utf32Str::new(full, buf);
+        let score = atom.score(full_hay, matcher)?;
+        total = total.saturating_add(score as u32);
     }
     Some(total)
+}
+
+#[cfg(test)]
+fn fuzzy_settings_score(query: &str, title: &str, full: &str) -> Option<u32> {
+    let atoms = compile_search_atoms(query);
+    let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
+    let mut buf = Vec::new();
+    score_search_candidate(&atoms, title, full, &mut matcher, &mut buf)
 }
 
 /// Which scope of settings is being edited
@@ -120,6 +144,16 @@ pub(super) struct SearchHit {
     /// way to review settings without jumping to each one (issue #2932).
     /// Safe to snapshot: editing is frozen while the popup is open.
     pub value_display: String,
+}
+
+/// Pre-built searchable field snapshot entry, captured when search opens so
+/// subsequent keystrokes only run fuzzy scoring instead of rebuilding every
+/// category from config + schema.
+#[derive(Debug, Clone)]
+pub(super) struct SearchCandidate {
+    pub hit: SearchHit,
+    pub title: String,
+    pub full: String,
 }
 
 /// One row in the left-hand categories panel. Sections are
@@ -250,6 +284,17 @@ pub struct SettingsView {
     /// then by field order.
     pub(super) search_hits: Vec<SearchHit>,
 
+    /// Snapshot of all interactive fields across visible categories, built on
+    /// `open_search()` and invalidated on `close_search()` or config/scope
+    /// mutations so typing in the search bar does not re-serialize configs or
+    /// re-read schemas on every keystroke.
+    pub(super) search_snapshot: Option<Vec<SearchCandidate>>,
+
+    /// Reusable `nucleo_matcher::Matcher` (~200KB) and UTF-32 scratch buffer
+    /// for settings search, lazily initialized on first search.
+    search_matcher: Option<nucleo_matcher::Matcher>,
+    search_matcher_buf: Vec<char>,
+
     /// Cursor inside `search_hits`, bounded by `search_hits.len()`
     /// so it stays valid as the query narrows.
     pub(super) search_selected: usize,
@@ -373,6 +418,9 @@ impl SettingsView {
             success_message_expires_at: None,
             search_input: None,
             search_hits: Vec::new(),
+            search_snapshot: None,
+            search_matcher: None,
+            search_matcher_buf: Vec::new(),
             search_selected: 0,
             search_hit_rows: Vec::new(),
             search_popup_area: ratatui::layout::Rect::default(),
@@ -514,6 +562,7 @@ impl SettingsView {
                     .position(|r| *r == CategoryRow::Tab(category))
             })
             .unwrap_or_else(|| self.first_tab_index());
+        self.invalidate_search_snapshot();
     }
 
     /// First selectable row in `self.categories`. Section dividers are
@@ -640,6 +689,7 @@ impl SettingsView {
             obj.insert("plugins".to_string(), plugins_val);
         }
         self.recompute_dirty();
+        self.invalidate_search_snapshot();
         // An install/uninstall/re-approve changes the active plugin set, and
         // with it the virtual `plugin:<id>` settings sections; rebuild so the
         // fields pane under the manager tracks it.
@@ -662,14 +712,22 @@ impl SettingsView {
 
     /// Switch to a different profile, reloading its config from disk
     pub(super) fn switch_profile(&mut self, new_profile: &str) -> anyhow::Result<()> {
+        // Load before mutating `self.profile` so a disk/parse error leaves the
+        // view pointing at the previously active profile rather than a half-
+        // switched name with stale config.
+        let loaded_profile = load_profile_config(new_profile)?;
         self.profile = new_profile.to_string();
-        self.profile_config = load_profile_config(new_profile)?;
+        self.profile_config = loaded_profile;
         self.resolved_base = merge_configs(self.global_config.clone(), &self.profile_config);
         self.repo_as_profile = self
             .repo_config
             .as_ref()
             .map(repo_config_to_profile)
             .unwrap_or_default();
+        self.baseline_profile = config_to_json(&self.profile_config);
+        self.baseline_repo = config_to_json(&self.repo_config);
+        self.recompute_dirty();
+        self.invalidate_search_snapshot();
         self.rebuild_fields();
         Ok(())
     }
@@ -837,6 +895,7 @@ impl SettingsView {
             }
         }
         self.recompute_dirty();
+        self.invalidate_search_snapshot();
     }
 
     /// Recompute `has_changes` by diffing the live configs against the
@@ -963,6 +1022,10 @@ impl SettingsView {
 
         // The just-written state is the new clean baseline.
         self.snapshot_baseline();
+        self.invalidate_search_snapshot();
+        if self.search_input.is_some() {
+            self.recompute_search_hits();
+        }
         self.success_message = Some("Settings saved".to_string());
         self.success_message_expires_at = Some(std::time::Instant::now() + SUCCESS_MESSAGE_TTL);
         self.error_message = None;
@@ -994,6 +1057,50 @@ impl SettingsView {
         plugin_changed || toast_changed
     }
 
+    /// Drop any cached search candidate snapshot so the next search rebuilds
+    /// from the current configs and scope.
+    pub(super) fn invalidate_search_snapshot(&mut self) {
+        self.search_snapshot = None;
+    }
+
+    /// Snapshot every interactive field across the current scope's visible
+    /// categories in one pass (serializing configs and loading the runtime
+    /// schema once).
+    fn build_search_snapshot(&self) -> Vec<SearchCandidate> {
+        let (scope_for_fields, global_ref, profile_ref) = self.field_build_inputs();
+        let categories: Vec<SettingsCategory> =
+            self.categories.iter().filter_map(|r| r.as_tab()).collect();
+        let grouped = fields::build_fields_for_categories(
+            &categories,
+            scope_for_fields,
+            global_ref,
+            profile_ref,
+        );
+
+        let mut candidates = Vec::new();
+        for (category, cat_fields) in grouped {
+            let category_label = category.label();
+            for field in cat_fields {
+                if field.is_section_header() {
+                    continue;
+                }
+                // The category label is part of the title so "sandbox"
+                // matches (and ranks) every field on the Sandbox tab.
+                let title = format!("{} {}", category_label, field.label);
+                let full = format!("{} {}", title, field.description);
+                let hit = SearchHit {
+                    category,
+                    field_ident: field.ident(),
+                    field_label: field.label.clone(),
+                    category_label,
+                    value_display: field.display_value(),
+                };
+                candidates.push(SearchCandidate { hit, title, full });
+            }
+        }
+        candidates
+    }
+
     /// Open the settings search: the permanent bar becomes the query
     /// input and the jump popup lists the hits beneath it. Builds the
     /// initial hit list (empty query lists every interactive field
@@ -1003,6 +1110,7 @@ impl SettingsView {
     pub(super) fn open_search(&mut self) {
         self.search_input = Some(Input::default());
         self.search_selected = 0;
+        self.search_snapshot = Some(self.build_search_snapshot());
         self.recompute_search_hits();
     }
 
@@ -1012,14 +1120,14 @@ impl SettingsView {
     pub(super) fn close_search(&mut self) {
         self.search_input = None;
         self.search_hits.clear();
+        self.search_snapshot = None;
         self.search_selected = 0;
     }
 
     /// Rebuild `search_hits` from the current `search_input` query.
-    /// Iterates every visible category for the current scope, calls
-    /// the same `build_fields_for_category` the main panel uses, and
-    /// keeps fields where every whitespace-separated query token
-    /// fuzzy-matches the category label + field label + description.
+    /// Scores the pre-built `search_snapshot` (populated on `open_search()`
+    /// and invalidated when configs change) using a single reused
+    /// `nucleo_matcher::Matcher` and scratch buffer.
     /// Hits are ranked best-match-first (title matches above
     /// description-only mentions); empty query keeps every interactive
     /// field in natural order. Section-header rows are always skipped
@@ -1031,44 +1139,34 @@ impl SettingsView {
             .map(|i| i.value().to_string())
             .unwrap_or_default();
 
-        let (scope_for_fields, global_ref, profile_ref) = self.field_build_inputs();
+        if self.search_snapshot.is_none() {
+            self.search_snapshot = Some(self.build_search_snapshot());
+        }
 
-        let mut scored: Vec<(SearchHit, u32)> = Vec::new();
-        for category in self.categories.iter().filter_map(|r| r.as_tab()) {
-            let fields = fields::build_fields_for_category(
-                category,
-                scope_for_fields,
-                global_ref,
-                profile_ref,
-            );
-            for field in fields {
-                if field.is_section_header() {
-                    continue;
-                }
-                // The category label is part of the title so "sandbox"
-                // matches (and ranks) every field on the Sandbox tab.
-                let title = format!("{} {}", category.label(), field.label);
-                let full = format!("{} {}", title, field.description);
-                let Some(score) = fuzzy_settings_score(&query, &title, &full) else {
-                    continue;
-                };
-                scored.push((
-                    SearchHit {
-                        category,
-                        field_ident: field.ident(),
-                        field_label: field.label.clone(),
-                        category_label: category.label(),
-                        value_display: field.display_value(),
-                    },
-                    score,
-                ));
-            }
+        let atoms = compile_search_atoms(&query);
+        let matcher = self
+            .search_matcher
+            .get_or_insert_with(|| nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT));
+        let buf = &mut self.search_matcher_buf;
+        let snapshot = self.search_snapshot.as_deref().unwrap_or(&[]);
+
+        let mut scored: Vec<(usize, u32)> = Vec::with_capacity(snapshot.len());
+        for (idx, candidate) in snapshot.iter().enumerate() {
+            let Some(score) =
+                score_search_candidate(&atoms, &candidate.title, &candidate.full, matcher, buf)
+            else {
+                continue;
+            };
+            scored.push((idx, score));
         }
 
         // Stable sort by score descending: ties (and the empty-query case where
         // every field scores 0) keep their natural (category, field) order.
         scored.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
-        self.search_hits = scored.into_iter().map(|(hit, _)| hit).collect();
+        self.search_hits = scored
+            .into_iter()
+            .map(|(idx, _)| snapshot[idx].hit.clone())
+            .collect();
         if self.search_selected >= self.search_hits.len() {
             self.search_selected = self.search_hits.len().saturating_sub(1);
         }
@@ -1498,6 +1596,90 @@ mod dirty_tracking_tests {
                 .enabled,
             "a purely user-staged entry must survive the resync"
         );
+    }
+
+    /// Switching profiles must update `baseline_profile` (and `baseline_repo`)
+    /// so the newly loaded profile does not immediately trigger a false
+    /// unsaved-changes dirty flag when its saved values differ from the prior
+    /// profile. A failed load must leave `self.profile` unchanged.
+    #[test]
+    #[serial]
+    fn switch_profile_keeps_dirty_clean_and_preserves_profile_on_error() {
+        let (_home, _temp, mut view) = fresh_view();
+        assert_eq!(view.profile, "test");
+        assert!(!view.has_changes);
+
+        // Persist a second profile with distinct config from "test".
+        let _ = Storage::new_unwatched("work").unwrap();
+        let mut work_cfg = ProfileConfig::default();
+        work_cfg.description = Some("Work profile".to_string());
+        save_profile_config("work", &work_cfg).unwrap();
+
+        view.switch_profile("work").unwrap();
+        assert_eq!(view.profile, "work");
+        assert_eq!(
+            view.profile_config.description.as_deref(),
+            Some("Work profile")
+        );
+        assert!(
+            !view.has_changes,
+            "switching to a freshly loaded profile must not mark the view dirty"
+        );
+        // Recomputing dirty later must still report clean (baseline updated).
+        view.recompute_dirty();
+        assert!(
+            !view.has_changes,
+            "baseline_profile must match the newly loaded profile"
+        );
+
+        // Corrupt a third profile's config.toml so load_profile_config fails.
+        let broken_dir = crate::session::get_profile_dir_path("broken").unwrap();
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::write(broken_dir.join("config.toml"), "[[[invalid toml").unwrap();
+
+        assert!(
+            view.switch_profile("broken").is_err(),
+            "corrupt profile config must fail to load"
+        );
+        assert_eq!(
+            view.profile, "work",
+            "failed switch_profile must not mutate self.profile"
+        );
+        assert_eq!(
+            view.profile_config.description.as_deref(),
+            Some("Work profile"),
+            "failed switch_profile must keep the previous profile_config"
+        );
+        assert!(!view.has_changes);
+    }
+
+    /// Search snapshots are populated when search opens, reused across queries,
+    /// cleared when search closes, and invalidated when config changes.
+    #[test]
+    #[serial]
+    fn search_snapshot_lifecycle() {
+        let (_home, _temp, mut view) = fresh_view();
+        assert!(view.search_snapshot.is_none());
+
+        view.open_search();
+        assert!(
+            view.search_snapshot.is_some(),
+            "open_search must snapshot searchable fields"
+        );
+        assert!(view.search_matcher.is_some());
+
+        // Invalidating on config mutation clears the snapshot.
+        view.invalidate_search_snapshot();
+        assert!(view.search_snapshot.is_none());
+
+        // Recomputing rebuilds lazily and keeps matching.
+        view.recompute_search_hits();
+        assert!(view.search_snapshot.is_some());
+        assert!(!view.search_hits.is_empty());
+
+        // Closing search drops the snapshot.
+        view.close_search();
+        assert!(view.search_snapshot.is_none());
     }
 }
 

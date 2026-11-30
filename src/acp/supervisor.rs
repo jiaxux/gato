@@ -301,6 +301,52 @@ struct WorkerHandle {
     /// boot doesn't consume the budget.
     restart_history: Vec<Instant>,
     kind: WorkerKind,
+    /// Active ACP mode id to re-apply on auto-respawn. Initialized from
+    /// `SpawnRequest.acp_mode_id` and updated whenever `Supervisor::set_mode`
+    /// succeeds.
+    acp_mode_id: Option<String>,
+    /// Whether yolo/auto-approve mode was enabled at spawn (used as fallback
+    /// on auto-respawn when `acp_mode_id` is `None`).
+    yolo_mode: bool,
+}
+
+/// Resolve the mode id to apply immediately after a worker spawns or
+/// auto-respawns. An explicit persisted/active `acp_mode_id` wins over the
+/// boolean `yolo_mode` fallback.
+fn effective_post_spawn_mode(
+    acp_mode_id: Option<&str>,
+    yolo_mode: bool,
+    agent_key: &str,
+) -> Option<String> {
+    if let Some(id) = acp_mode_id {
+        return Some(id.to_string());
+    }
+    if yolo_mode {
+        return super::agent_profiles::resolve(agent_key)
+            .yolo_mode_id
+            .map(str::to_string);
+    }
+    None
+}
+
+/// Handle a spawn/attach cancelled by a concurrent `shutdown`: drop the
+/// freshly-created client and terminate any detached runner that registered
+/// for `session_id` after `shutdown` ran.
+async fn abort_cancelled_resume(session_id: String, client: Arc<AcpClient>) -> SupervisorError {
+    drop(client);
+    let id_for_term = session_id.clone();
+    let _ = tokio::task::spawn_blocking(move || terminate_runner_for_session(&id_for_term)).await;
+    SupervisorError::SpawnCancelled(session_id)
+}
+
+/// Run a synchronous SQLite/blocking operation inside `block_in_place` when on
+/// a multi-threaded Tokio runtime, falling back to a direct call on
+/// `current_thread` runtimes (unit tests) or outside Tokio.
+fn run_blocking_in_place<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
 }
 
 /// Per-session monotonically-increasing seq counter. Lives at the
@@ -1023,22 +1069,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return tool.to_string();
             }
         }
-        // Step 3: custom agent with a configured ACP command resolves to
-        // its own name; spawn builds the spec from config (no registry
-        // mutation).
-        if self
-            .custom_agent_has_acp_cmd(tool, profile, project_path)
-            .await
-        {
+        // Steps 3 & 4: custom agent with a configured ACP command or
+        // inheriting a registry-backed base, loaded in a single blocking
+        // config resolution instead of two sequential disk reads.
+        let (has_acp_cmd, inherited_base) = self
+            .resolve_custom_agent_info(tool, profile, project_path)
+            .await;
+        if has_acp_cmd {
             return tool.to_string();
         }
-        // Step 4: custom agent inheriting a registry-backed base. Resolve to
-        // the base key so the built-in adapter path serves it; the wrapper's
-        // identity stays on the session's `tool`.
-        if let Some(base) = self
-            .custom_agent_inherited_base(tool, profile, project_path)
-            .await
-        {
+        if let Some(base) = inherited_base {
             return base;
         }
         // Step 5: legacy fallbacks.
@@ -1047,6 +1087,38 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             "aoe-agent".into()
         }
+    }
+
+    /// Resolve custom-agent metadata (`has_valid_acp_cmd`, `inherited_acp_base`)
+    /// in one `spawn_blocking` config load so callers don't read TOML/Lua twice.
+    async fn resolve_custom_agent_info(
+        &self,
+        tool: &str,
+        profile: &str,
+        project_path: &std::path::Path,
+    ) -> (bool, Option<String>) {
+        let tool = tool.to_string();
+        let profile = profile.to_string();
+        let project_path = project_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let session = crate::session::repo_config::resolve_config_with_repo_or_warn(
+                &profile,
+                &project_path,
+            )
+            .session;
+            let has_cmd = session
+                .agent_acp_cmd
+                .get(&tool)
+                .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(&tool, cmd).is_ok());
+            let inherited = if has_cmd {
+                None
+            } else {
+                crate::acp::inherited_acp_base(&tool, &session.agent_detect_as)
+            };
+            (has_cmd, inherited)
+        })
+        .await
+        .unwrap_or((false, None))
     }
 
     /// The registry-backed base key `tool` inherits via `agent_detect_as` in
@@ -1125,12 +1197,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         if self.registry_has_agent(name).await {
             return true;
         }
-        self.custom_agent_has_acp_cmd(name, profile, project_path)
-            .await
-            || self
-                .custom_agent_inherited_base(name, profile, project_path)
-                .await
-                .is_some()
+        let (has_acp_cmd, inherited_base) = self
+            .resolve_custom_agent_info(name, profile, project_path)
+            .await;
+        has_acp_cmd || inherited_base.is_some()
     }
 
     /// Allocate the session's next seq and publish `event` on the sink in
@@ -1205,7 +1275,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// in-process event_tx on the failed AcpClient never delivers) and
     /// socket-mode workers don't survive a compatibility rejection. On
     /// non-compat errors this is a no-op.
-    fn publish_compat_rejection(&self, session_id: &str, err: &AcpError) {
+    async fn publish_compat_rejection(&self, session_id: &str, err: &AcpError) {
         let AcpError::IncompatibleAgent(payload) = err else {
             return;
         };
@@ -1226,7 +1296,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         // also deletes the registry entry so a retry via the API doesn't
         // hit AlreadyRunning. Idempotent: it's a no-op if the registry
         // entry is missing or the PID is dead. No-op on non-unix.
-        terminate_runner_for_session(session_id);
+        let id_for_term = session_id.to_string();
+        let _ =
+            tokio::task::spawn_blocking(move || terminate_runner_for_session(&id_for_term)).await;
     }
 
     /// Publish a synthetic `AgentSwitched` event after a successful
@@ -1255,10 +1327,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         text: String,
         summarized_until_seq: u64,
     ) {
-        let seq = next_seq(&self.next_seqs, session_id);
-        self.sink.publish(
+        self.publish_next(
             session_id,
-            seq,
             &Event::ConversationSummary {
                 text,
                 summarized_until_seq,
@@ -1304,7 +1374,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         // falls back to `SO_PEERCRED` on the socket when the record is
         // unreadable at the I/O layer, so an unreadable record no longer
         // collapses into a silent-skip. See #2102.
-        let pid_before = crate::process::worker_registry::pid_source_for(session_id);
+        let id_for_pid = session_id.to_string();
+        let pid_before = tokio::task::spawn_blocking(move || {
+            crate::process::worker_registry::pid_source_for(&id_for_pid)
+        })
+        .await
+        .unwrap_or(None);
         match self.shutdown(session_id).await {
             Ok(()) => {}
             Err(SupervisorError::UnknownSession(_)) => {
@@ -1330,11 +1405,17 @@ impl<S: BroadcastSink> Supervisor<S> {
             // the old runner would collide. terminate_runner_for_session
             // already removed the registry entry; this cleans up the
             // socket. Failures (already gone, no perms) are non-fatal.
-            if let Ok(socket_path) = crate::process::worker_registry::socket_path_for(session_id) {
-                if socket_path.exists() {
-                    let _ = std::fs::remove_file(&socket_path);
+            let id_for_sock = session_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(socket_path) =
+                    crate::process::worker_registry::socket_path_for(&id_for_sock)
+                {
+                    if socket_path.exists() {
+                        let _ = std::fs::remove_file(&socket_path);
+                    }
                 }
-            }
+            })
+            .await;
         }
         // Acp currently runs over Unix sockets only; reaching this
         // function on a non-Unix host means somebody added a non-Unix
@@ -1634,7 +1715,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 // is already counted in `registry_count`. See #1088.
                 let registry_count = live_registry_ids
                     .iter()
-                    .filter(|id| !workers.contains_key(id.as_str()))
+                    .filter(|id| {
+                        !workers.contains_key(id.as_str())
+                            && !matches!(pending.get(id.as_str()), Some(ResumeKind::Spawn))
+                    })
                     .count();
                 let pending_spawn_count = pending
                     .values()
@@ -1785,11 +1869,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         // Apply ${aoe_data_dir} placeholder substitution against the
         // appropriate path; if the placeholder is not consumed it stays
         // as-is and the spawn will fail with a clear error.
-        if spec.command.contains("${aoe_data_dir}") {
+        if spec.command.contains(crate::acp::AOE_DATA_DIR_PLACEHOLDER) {
             if let Ok(data_dir) = crate::session::get_app_dir() {
-                spec.command = spec
-                    .command
-                    .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
+                spec.command = crate::acp::substitute_data_dir(&spec.command, &data_dir);
             }
         }
 
@@ -1981,7 +2063,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 if matches!(err, AcpError::IncompatibleAgent(_)) {
                     self.mark_incompatible_binary(&session_id, &config.spec.command);
                 }
-                self.publish_compat_rejection(&session_id, &err);
+                self.publish_compat_rejection(&session_id, &err).await;
                 return Err(SupervisorError::Acp(err));
             }
         };
@@ -2021,7 +2103,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::AlreadyRunning(session_id));
         }
         // Cancellation: a concurrent shutdown observed this session
-        // mid-handshake and asked us to bail. Drop the client cleanly
+        // mid-handshake and asked us to bail. Drop the client cleanly,
+        // terminate any detached runner that registered after shutdown ran,
         // and skip the workers insert so the user's "disable" actually
         // takes effect instead of being silently overwritten by the
         // 2-3s-late spawn completion.
@@ -2029,14 +2112,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             debug!(
                 target: "acp.supervisor",
                 session = %session_id,
-                "spawn cancelled by concurrent shutdown; dropping freshly-spawned client"
+                "spawn cancelled by concurrent shutdown; dropping freshly-spawned client and terminating runner"
             );
             drop(workers);
-            drop(client);
-            return Err(SupervisorError::SpawnCancelled(session_id));
+            return Err(abort_cancelled_resume(session_id, client).await);
         }
         let drain_task = self.start_drain_task(session_id.clone(), inbound);
-        let client_for_mode = (acp_mode_id.is_some() || yolo_mode).then(|| Arc::clone(&client));
+        let initial_mode = effective_post_spawn_mode(acp_mode_id.as_deref(), yolo_mode, &agent);
+        let client_for_mode = initial_mode.as_ref().map(|_| Arc::clone(&client));
         workers.insert(
             session_id.clone(),
             WorkerHandle {
@@ -2050,6 +2133,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind: WorkerKind::Runner {
                     spawn_config: Box::new(config),
                 },
+                acp_mode_id: acp_mode_id.clone(),
+                yolo_mode,
             },
         );
         drop(workers);
@@ -2070,21 +2155,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         // fire-and-forget through cmd_tx, the connection loop warns on
         // failure, and adapters with no known bypass mode (`yolo_mode_id:
         // None`) stay in default. See #1142.
-        if let Some(client) = client_for_mode {
-            // An explicit persisted mode (#2897) wins over the yolo bool;
-            // both re-assert on every (re)spawn so the session's approval
-            // posture survives worker restarts.
-            let mode_id = acp_mode_id
-                .as_deref()
-                .or_else(|| super::agent_profiles::resolve(&agent).yolo_mode_id);
-            if let Some(mode_id) = mode_id {
-                if let Err(e) = client.set_mode(mode_id).await {
-                    warn!(
-                        target: "acp.supervisor",
-                        session = %session_id,
-                        "set_mode({mode_id}) after spawn failed: {e}"
-                    );
-                }
+        if let (Some(client), Some(mode_id)) = (client_for_mode, initial_mode) {
+            if let Err(e) = client.set_mode(&mode_id).await {
+                warn!(
+                    target: "acp.supervisor",
+                    session = %session_id,
+                    "set_mode({mode_id}) after spawn failed: {e}"
+                );
             }
         }
         Ok(())
@@ -2277,10 +2354,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                         {
                             use nix::sys::signal::{killpg, Signal};
                             use nix::unistd::Pid;
-                            let old_pid = crate::process::worker_registry::load(&session_id)
-                                .ok()
-                                .flatten()
-                                .map(|r| r.pid);
+                            let id_for_load = session_id.clone();
+                            let old_pid = tokio::task::spawn_blocking(move || {
+                                crate::process::worker_registry::load(&id_for_load)
+                                    .ok()
+                                    .flatten()
+                                    .map(|r| r.pid)
+                            })
+                            .await
+                            .unwrap_or(None);
                             if let Some(pid) = old_pid {
                                 // The runner is spawned via `setsid`, so it
                                 // leads its own process group (PGID == PID).
@@ -2326,13 +2408,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                                     tokio::time::sleep(Duration::from_millis(200)).await;
                                 }
                             }
-                            if let Ok(socket_path) =
-                                crate::process::worker_registry::socket_path_for(&session_id)
-                            {
-                                if socket_path.exists() {
-                                    let _ = std::fs::remove_file(&socket_path);
+                            let id_for_sock = session_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(socket_path) =
+                                    crate::process::worker_registry::socket_path_for(&id_for_sock)
+                                {
+                                    if socket_path.exists() {
+                                        let _ = std::fs::remove_file(&socket_path);
+                                    }
                                 }
-                            }
+                            })
+                            .await;
                         }
                         // Acp's runner transport is UNIX-socket-only today
                         // (see `worker_registry::socket_path_for`), so a
@@ -2615,7 +2701,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                                             message: payload.message.clone(),
                                         },
                                     );
-                                    terminate_runner_for_session(&session_id);
+                                    let id_for_term = session_id.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        terminate_runner_for_session(&id_for_term)
+                                    })
+                                    .await;
                                 } else {
                                     let seq = next_seq(&next_seqs, &session_id);
                                     sink.publish(
@@ -2665,12 +2755,40 @@ impl<S: BroadcastSink> Supervisor<S> {
                         }
                     };
 
-                    {
+                    let (client_for_mode, mode_to_apply) = {
                         let mut guard = workers.lock().await;
                         let Some(handle) = guard.get_mut(&session_id) else {
+                            // A concurrent shutdown removed this worker while
+                            // respawn was in flight. Drop the client and
+                            // terminate any detached runner spawned for this
+                            // session so it is never leaked.
+                            drop(guard);
+                            drop(new_client);
+                            let id_for_term = session_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                terminate_runner_for_session(&id_for_term)
+                            })
+                            .await;
                             return;
                         };
-                        handle.client = Arc::new(new_client);
+                        let client_arc = Arc::new(new_client);
+                        handle.client = Arc::clone(&client_arc);
+                        let mode_id = effective_post_spawn_mode(
+                            handle.acp_mode_id.as_deref(),
+                            handle.yolo_mode,
+                            &respawn_config.agent_key,
+                        );
+                        (client_arc, mode_id)
+                    };
+
+                    if let Some(mode_id) = mode_to_apply {
+                        if let Err(e) = client_for_mode.set_mode(&mode_id).await {
+                            warn!(
+                                target: "acp.supervisor",
+                                session = %session_id,
+                                "set_mode({mode_id}) after respawn failed: {e}"
+                            );
+                        }
                     }
 
                     info!(
@@ -2900,6 +3018,9 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub async fn set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), SupervisorError> {
         let client = self.ready_client(session_id).await?;
         client.set_mode(mode_id).await?;
+        if let Some(handle) = self.workers.lock().await.get_mut(session_id) {
+            handle.acp_mode_id = Some(mode_id.to_string());
+        }
         Ok(())
     }
 
@@ -3103,11 +3224,15 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// subprocess dies. For the everyday `aoe serve --stop` flow, use
     /// `detach_all` instead so workers outlive the daemon.
     pub async fn shutdown_all(&self) {
-        let registry_pids: Vec<(String, u32)> = crate::process::worker_registry::list()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| (r.session_id, r.pid))
-            .collect();
+        let registry_pids: Vec<(String, u32)> = tokio::task::spawn_blocking(|| {
+            crate::process::worker_registry::list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.session_id, r.pid))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
 
         let drained: Vec<(String, WorkerHandle)> = {
             let mut workers = self.workers.lock().await;
@@ -3123,12 +3248,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         // outlived a previous daemon (and their node/SDK grandchildren) are
         // also taken down by an explicit "kill them all" request, not left
         // orphaned under PID 1. See #1689.
-        for (session_id, pid) in registry_pids {
-            crate::process::worker::terminate_process_group(pid);
-            crate::process::worker_registry::delete(&session_id).ok();
-        }
-        #[cfg(not(unix))]
-        let _ = registry_pids;
+        let _ = tokio::task::spawn_blocking(move || {
+            for (session_id, pid) in registry_pids {
+                crate::process::worker::terminate_process_group(pid);
+                crate::process::worker_registry::delete(&session_id).ok();
+            }
+        })
+        .await;
     }
 
     /// Drop the daemon-side handle to every worker without killing the
@@ -3152,12 +3278,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             );
             drained
         };
+        let mut detached_ids = Vec::with_capacity(drained.len());
         for (id, handle) in drained {
             debug!(target: "acp.supervisor", session = %id, "detaching");
             let _ = handle.client.shutdown().await;
             handle.drain_task.abort();
-            crate::process::worker_registry::mark_detached(&id);
+            detached_ids.push(id);
         }
+        let _ = tokio::task::spawn_blocking(move || {
+            for id in detached_ids {
+                crate::process::worker_registry::mark_detached(&id);
+            }
+        })
+        .await;
     }
 
     /// Reattach to an already-running worker by dialing its existing
@@ -3355,8 +3488,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 "attach cancelled by concurrent shutdown; dropping freshly-attached client"
             );
             drop(workers);
-            drop(client);
-            return Err(SupervisorError::SpawnCancelled(session_id));
+            return Err(abort_cancelled_resume(session_id, client).await);
         }
         let drain_task = self.start_drain_task(session_id.clone(), inbound);
         workers.insert(
@@ -3371,6 +3503,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 // this in-memory state. Registry-backed, so user-stop
                 // detection still applies.
                 kind: WorkerKind::Attached,
+                acp_mode_id: None,
+                yolo_mode: false,
             },
         );
         info!(
@@ -3513,6 +3647,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 drain_task: tokio::spawn(async {}),
                 restart_history: vec![],
                 kind: WorkerKind::Stdio,
+                acp_mode_id: None,
+                yolo_mode: false,
             },
         );
     }
@@ -3853,7 +3989,7 @@ impl BroadcastSink for ChannelSink {
     }
 
     fn clear_session_events(&self, session_id: &str) {
-        self.event_store.delete_session(session_id);
+        run_blocking_in_place(|| self.event_store.delete_session(session_id));
         // The cached fold is a projection of the log we just deleted.
         self.control_cache.forget(session_id);
     }
@@ -3870,8 +4006,7 @@ impl BroadcastSink for ChannelSink {
         let event = match event {
             Event::RateLimit { info } if info.resets_at.is_none() => {
                 match inheritable_rate_limit_reset(
-                    self.event_store
-                        .latest_rate_limit_event(session_id)
+                    run_blocking_in_place(|| self.event_store.latest_rate_limit_event(session_id))
                         .map(|(previous, _)| previous),
                     chrono::Utc::now(),
                 ) {
@@ -3908,13 +4043,8 @@ impl BroadcastSink for ChannelSink {
         // call. The daemon runs on `#[tokio::main]` default which is
         // `multi_thread` and gets the runtime aware variant.
         let event_to_publish: Event;
-        let record_result = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor())
-        {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
-                tokio::task::block_in_place(|| self.event_store.record(session_id, seq, event))
-            }
-            _ => self.event_store.record(session_id, seq, event),
-        };
+        let record_result =
+            run_blocking_in_place(|| self.event_store.record(session_id, seq, event));
         let persisted = record_result.is_ok();
         let event_ref: &Event = match record_result {
             Ok(()) => event,
@@ -4794,6 +4924,8 @@ cursor-acp-bridge = "agent acp"
                 drain_task: drain,
                 restart_history: vec![Instant::now()],
                 kind: WorkerKind::Stdio,
+                acp_mode_id: None,
+                yolo_mode: false,
             },
         );
         drop(workers);
@@ -5069,6 +5201,8 @@ cursor-acp-bridge = "agent acp"
                     kind: WorkerKind::Runner {
                         spawn_config: Box::new(dummy_config),
                     },
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5152,6 +5286,8 @@ cursor-acp-bridge = "agent acp"
                     kind: WorkerKind::Runner {
                         spawn_config: Box::new(dummy_config),
                     },
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5184,6 +5320,8 @@ cursor-acp-bridge = "agent acp"
                     drain_task: tokio::spawn(async {}),
                     restart_history: vec![],
                     kind: WorkerKind::Stdio,
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5271,6 +5409,8 @@ cursor-acp-bridge = "agent acp"
                     kind: WorkerKind::Runner {
                         spawn_config: Box::new(dummy_config),
                     },
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5353,6 +5493,8 @@ cursor-acp-bridge = "agent acp"
                     kind: WorkerKind::Runner {
                         spawn_config: Box::new(dummy_config),
                     },
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5420,6 +5562,8 @@ cursor-acp-bridge = "agent acp"
                     drain_task: drain,
                     restart_history: vec![],
                     kind: WorkerKind::Stdio,
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5489,6 +5633,8 @@ cursor-acp-bridge = "agent acp"
                     kind: WorkerKind::Runner {
                         spawn_config: Box::new(dummy_config),
                     },
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5537,6 +5683,8 @@ cursor-acp-bridge = "agent acp"
                     drain_task: tokio::spawn(async {}),
                     restart_history: vec![],
                     kind: WorkerKind::Stdio,
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5595,6 +5743,8 @@ cursor-acp-bridge = "agent acp"
                     drain_task: drain,
                     restart_history: vec![],
                     kind: WorkerKind::Stdio,
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
         }
@@ -5620,6 +5770,8 @@ cursor-acp-bridge = "agent acp"
                 drain_task: drain,
                 restart_history: vec![],
                 kind: WorkerKind::Stdio,
+                acp_mode_id: None,
+                yolo_mode: false,
             },
         );
     }
@@ -5769,6 +5921,8 @@ cursor-acp-bridge = "agent acp"
                     drain_task: tokio::spawn(async {}),
                     restart_history: vec![],
                     kind: WorkerKind::Stdio,
+                    acp_mode_id: None,
+                    yolo_mode: false,
                 },
             );
             saw_delete
@@ -6087,6 +6241,8 @@ cursor-acp-bridge = "agent acp"
                 drain_task: tokio::spawn(async {}),
                 restart_history: vec![],
                 kind: WorkerKind::Stdio,
+                acp_mode_id: None,
+                yolo_mode: false,
             },
         );
 
@@ -6139,6 +6295,8 @@ cursor-acp-bridge = "agent acp"
                 drain_task: tokio::spawn(async {}),
                 restart_history: vec![],
                 kind: WorkerKind::Stdio,
+                acp_mode_id: None,
+                yolo_mode: false,
             },
         );
 
@@ -6845,6 +7003,8 @@ cursor-acp-bridge = "agent acp"
                 drain_task: drain,
                 restart_history: vec![],
                 kind: WorkerKind::Stdio,
+                acp_mode_id: None,
+                yolo_mode: false,
             },
         );
         drop(workers);
@@ -7411,5 +7571,405 @@ cursor-acp-bridge = "agent acp"
             .contains_key("s-clean"));
         assert!(!sup.force_respawn.lock().unwrap().contains("s-clean"));
         assert!(!sup.cancelled_resumes.lock().unwrap().contains("s-clean"));
+    }
+
+    struct TempHomeGuard {
+        _tmp: tempfile::TempDir,
+        home: Option<std::ffi::OsString>,
+        xdg: Option<std::ffi::OsString>,
+    }
+
+    impl TempHomeGuard {
+        fn new() -> Self {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let home = std::env::var_os("HOME");
+            let xdg = std::env::var_os("XDG_CONFIG_HOME");
+            std::env::set_var("HOME", tmp.path());
+            std::env::set_var("XDG_CONFIG_HOME", tmp.path().join(".config"));
+            Self {
+                _tmp: tmp,
+                home,
+                xdg,
+            }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self._tmp.path()
+        }
+    }
+
+    impl Drop for TempHomeGuard {
+        fn drop(&mut self) {
+            match self.home.take() {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match self.xdg.take() {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    /// P1 #6 regression: an in-flight `ResumeKind::Spawn` that has already
+    /// written its live registry record must NOT be counted in both
+    /// `registry_count` and `pending_spawn_count`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn begin_resume_does_not_double_count_in_flight_spawn_already_in_registry() {
+        let guard = TempHomeGuard::new();
+        let sup = Supervisor::with_capacity(VecSink::new(), 2);
+
+        // Session "s-a" is mid-spawn: reserved in `pending_resumes` as Spawn
+        // AND its detached runner has already written a live registry record.
+        sup.pending_resumes
+            .lock()
+            .unwrap()
+            .insert("s-a".into(), ResumeKind::Spawn);
+        let rec = crate::process::worker_registry::WorkerRecord::new(
+            "s-a".into(),
+            std::process::id(),
+            guard.path().join("s-a.sock"),
+            "claude".into(),
+            "claude".into(),
+            guard.path().to_path_buf(),
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        );
+        crate::process::worker_registry::save(&rec).unwrap();
+
+        // With limit=2 and only "s-a" occupying 1 slot, "s-b" must succeed.
+        let res_b = sup
+            .begin_resume("s-b", ResumeKind::Spawn)
+            .await
+            .expect("second spawn must fit within limit=2 without double-counting s-a");
+        let _hold_b = match res_b {
+            ResumeReservationOutcome::Reserved(r) => r,
+            ResumeReservationOutcome::AlreadyPresent => panic!("expected Reserved for s-b"),
+        };
+
+        // Now 2 slots are genuinely occupied (s-a + s-b); a 3rd must hit CapacityFull.
+        let res_c = sup.begin_resume("s-c", ResumeKind::Spawn).await;
+        match res_c {
+            Err(SupervisorError::CapacityFull {
+                current: 2,
+                limit: 2,
+            }) => {}
+            Err(other) => panic!("expected CapacityFull(2/2), got Err({other:?})"),
+            Ok(_) => panic!("expected CapacityFull(2/2), got Ok(_)"),
+        }
+    }
+
+    /// P1 #5 regression: both `SpawnCancelled` (`abort_cancelled_resume`) and
+    /// concurrent-shutdown respawn in `start_drain_task` must terminate any
+    /// detached runner registered for the session instead of leaking it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn spawn_cancelled_and_concurrent_shutdown_respawn_terminate_detached_runner() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let guard = TempHomeGuard::new();
+
+        // Helper: spawn a detached `sleep 60` in its own process group (just
+        // like `setsid` runners) and register a live WorkerRecord for `sid`.
+        let spawn_detached_dummy = |sid: &str| -> (std::process::Child, u32) {
+            let mut cmd = std::process::Command::new("/bin/sleep");
+            cmd.arg("60")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().expect("spawn dummy sleep runner");
+            let pid = child.id();
+            let rec = crate::process::worker_registry::WorkerRecord::new(
+                sid.into(),
+                pid,
+                guard.path().join(format!("{sid}.sock")),
+                "claude".into(),
+                "claude".into(),
+                guard.path().to_path_buf(),
+                None,
+                vec![],
+                vec![],
+                None,
+                None,
+            );
+            crate::process::worker_registry::save(&rec).unwrap();
+            (child, pid)
+        };
+
+        // Part 1: SpawnCancelled path (`abort_cancelled_resume`).
+        let (mut child1, _pid1) = spawn_detached_dummy("s-cancel-runner");
+        let (fake_client, _tx) = AcpClient::fake_for_test(AcpSessionId("s-cancel-runner".into()));
+        let err = abort_cancelled_resume("s-cancel-runner".into(), Arc::new(fake_client)).await;
+        assert!(matches!(err, SupervisorError::SpawnCancelled(ref s) if s == "s-cancel-runner"));
+        assert!(
+            crate::process::worker_registry::load("s-cancel-runner")
+                .unwrap()
+                .is_none(),
+            "registry record must be deleted on SpawnCancelled"
+        );
+        let status1 = tokio::task::spawn_blocking(move || child1.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!status1.success(), "detached runner must be terminated");
+
+        // Part 2: Concurrent-shutdown during `start_drain_task` respawn.
+        let (mut child2, _pid2) = spawn_detached_dummy("s-respawn-shutdown");
+        let script_path = guard.path().join("slow-respawn-agent.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  case $line in
+    *'"method":"initialize"'*)
+      sleep 0.5
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-r2"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sup = Supervisor::new(VecSink::new());
+        let respawn_cfg = SpawnConfig {
+            wrapper_substitution: None,
+            agent_key: "other".into(),
+            tool: "other".into(),
+            spec: AgentSpec {
+                command: script_path.to_string_lossy().into_owned(),
+                args: vec![],
+                description: "test".into(),
+                env_allowlist: None,
+            },
+            cwd: guard.path().to_path_buf(),
+            additional_dirs: vec![],
+            provider_env: vec![],
+            host_environment: vec![],
+            default_effort: None,
+            default_effort_explicit: false,
+            default_mode: None,
+            socket_path: None,
+            stored_acp_session_id: None,
+            fork_from: None,
+            seed_history_replay: false,
+            artifact_dir: None,
+            sandbox_info: None,
+            source_profile: None,
+            mcp_servers: Vec::new(),
+        };
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(8);
+        let drain = sup.start_drain_task("s-respawn-shutdown".into(), inbound_rx);
+        {
+            let (client, _tx) = AcpClient::fake_for_test(AcpSessionId("s-respawn-shutdown".into()));
+            sup.workers.lock().await.insert(
+                "s-respawn-shutdown".into(),
+                WorkerHandle {
+                    client: Arc::new(client),
+                    drain_task: tokio::spawn(async {}),
+                    restart_history: vec![],
+                    kind: WorkerKind::Runner {
+                        spawn_config: Box::new(respawn_cfg),
+                    },
+                    acp_mode_id: None,
+                    yolo_mode: false,
+                },
+            );
+        }
+        // Close inbound to trigger respawn (after RESPAWN_BACKOFF + slow init).
+        drop(inbound_tx);
+        // Wait past RESPAWN_BACKOFF (1s) so `restart_decision` has already
+        // returned `Respawn` and `AcpClient::spawn` is mid-handshake, then
+        // simulate concurrent `shutdown` removing the WorkerHandle.
+        tokio::time::sleep(RESPAWN_BACKOFF + Duration::from_millis(150)).await;
+        sup.workers.lock().await.remove("s-respawn-shutdown");
+
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain task must exit after concurrent shutdown")
+            .unwrap();
+
+        assert!(
+            crate::process::worker_registry::load("s-respawn-shutdown")
+                .unwrap()
+                .is_none(),
+            "registry record must be deleted when respawn loses concurrent shutdown"
+        );
+        let status2 = tokio::task::spawn_blocking(move || child2.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !status2.success(),
+            "detached runner must be terminated on concurrent-shutdown respawn"
+        );
+    }
+
+    /// P1 #7 regression: `start_drain_task` auto-respawn must re-apply the
+    /// worker's active `acp_mode_id` (updated via `set_mode`) or `yolo_mode`
+    /// fallback after respawning.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn auto_respawn_preserves_acp_mode_id_and_yolo_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Unit check on mode precedence helper (explicit acp_mode_id > yolo_mode).
+        assert_eq!(
+            effective_post_spawn_mode(Some("plan"), true, "claude").as_deref(),
+            Some("plan")
+        );
+        assert_eq!(
+            effective_post_spawn_mode(None, true, "claude").as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(effective_post_spawn_mode(None, false, "claude"), None);
+
+        // End-to-end check: `set_mode` updates `WorkerHandle.acp_mode_id` and
+        // `start_drain_task` re-applies it on the respawned client.
+        let guard = TempHomeGuard::new();
+        let capture = guard.path().join("mode-capture.ndjson");
+        let script_path = guard.path().join("mode-respawn-agent.sh");
+        let script = r#"#!/bin/sh
+CAPTURE=__CAPTURE__
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$CAPTURE"
+  id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  case $line in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-mode-respawn","modes":{"availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}],"currentModeId":"default"}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace("__CAPTURE__", capture.to_str().unwrap());
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sid = "s-mode-preserve";
+        let rec = crate::process::worker_registry::WorkerRecord::new(
+            sid.into(),
+            std::process::id(),
+            guard.path().join("mode.sock"),
+            "other".into(),
+            "other".into(),
+            guard.path().to_path_buf(),
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        );
+        crate::process::worker_registry::save(&rec).unwrap();
+
+        let sup = Supervisor::new(VecSink::new());
+        let respawn_cfg = SpawnConfig {
+            wrapper_substitution: None,
+            agent_key: "other".into(),
+            tool: "other".into(),
+            spec: AgentSpec {
+                command: script_path.to_string_lossy().into_owned(),
+                args: vec![],
+                description: "mode respawn test".into(),
+                env_allowlist: None,
+            },
+            cwd: guard.path().to_path_buf(),
+            additional_dirs: vec![],
+            provider_env: vec![],
+            host_environment: vec![],
+            default_effort: None,
+            default_effort_explicit: false,
+            default_mode: None,
+            socket_path: None,
+            stored_acp_session_id: None,
+            fork_from: None,
+            seed_history_replay: false,
+            artifact_dir: None,
+            sandbox_info: None,
+            source_profile: None,
+            mcp_servers: Vec::new(),
+        };
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(8);
+        let drain = sup.start_drain_task(sid.into(), inbound_rx);
+        let initial_client = AcpClient::spawn(respawn_cfg.clone(), AcpSessionId(sid.into()))
+            .await
+            .expect("initial fake agent spawns");
+        let initial_client = Arc::new(initial_client);
+        {
+            sup.workers.lock().await.insert(
+                sid.into(),
+                WorkerHandle {
+                    client: Arc::clone(&initial_client),
+                    drain_task: tokio::spawn(async {}),
+                    restart_history: vec![],
+                    kind: WorkerKind::Runner {
+                        spawn_config: Box::new(respawn_cfg),
+                    },
+                    acp_mode_id: None,
+                    yolo_mode: false,
+                },
+            );
+        }
+
+        // Switch mode while worker is live; Supervisor::set_mode must record it
+        // on WorkerHandle so auto-respawn re-applies it.
+        sup.set_mode(sid, "plan").await.expect("set_mode succeeds");
+        assert_eq!(
+            sup.workers
+                .lock()
+                .await
+                .get(sid)
+                .and_then(|h| h.acp_mode_id.as_deref()),
+            Some("plan")
+        );
+
+        // Clear capture before triggering auto-respawn so the assertion below
+        // observes the post-respawn `session/set_mode` specifically.
+        let _ = std::fs::write(&capture, "");
+        let _ = initial_client.shutdown().await;
+        // Trigger auto-respawn by closing the old inbound channel.
+        drop(inbound_tx);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(wire) = std::fs::read_to_string(&capture) {
+                if wire.contains("\"method\":\"session/set_mode\"") && wire.contains("\"plan\"") {
+                    break;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for respawned worker to re-apply mode 'plan'; wire={:?}",
+                std::fs::read_to_string(&capture).ok()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Clean up the spawned fake agent + drain task.
+        if let Some(handle) = sup.workers.lock().await.remove(sid) {
+            let _ = handle.client.shutdown().await;
+            handle.drain_task.abort();
+        }
+        drain.abort();
     }
 }

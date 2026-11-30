@@ -13,6 +13,15 @@ function isForeground(): boolean {
  */
 export function useDashboardPresence(): void {
   useEffect(() => {
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const stopHeartbeat = () => {
+      if (interval !== null) {
+        window.clearInterval(interval);
+        interval = null;
+      }
+    };
+
     const report = (active: boolean, keepalive = false) => {
       void fetch("/api/presence", {
         method: "POST",
@@ -23,14 +32,33 @@ export function useDashboardPresence(): void {
         // Presence is best effort. A failed heartbeat naturally expires.
       });
     };
+
+    const startHeartbeat = () => {
+      if (interval !== null) return;
+      interval = window.setInterval(() => {
+        if (!isForeground()) {
+          stopHeartbeat();
+          return;
+        }
+        report(true, false);
+      }, PRESENCE_INTERVAL_MS);
+    };
+
     const update = () => {
       const active = isForeground();
       report(active, !active);
+      if (active) {
+        startHeartbeat();
+      } else {
+        stopHeartbeat();
+      }
     };
-    const clear = () => report(false, true);
+    const clear = () => {
+      stopHeartbeat();
+      report(false, true);
+    };
 
     update();
-    const interval = window.setInterval(update, PRESENCE_INTERVAL_MS);
     document.addEventListener("visibilitychange", update);
     window.addEventListener("focus", update);
     window.addEventListener("blur", clear);
@@ -38,13 +66,13 @@ export function useDashboardPresence(): void {
     window.addEventListener("pagehide", clear);
 
     return () => {
-      window.clearInterval(interval);
+      stopHeartbeat();
       document.removeEventListener("visibilitychange", update);
       window.removeEventListener("focus", update);
       window.removeEventListener("blur", clear);
       window.removeEventListener("pageshow", update);
       window.removeEventListener("pagehide", clear);
-      clear();
+      report(false, true);
     };
   }, []);
 }

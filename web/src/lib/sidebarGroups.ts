@@ -251,7 +251,7 @@ export function archivableWorkspaces(group: SidebarGroup): Workspace[] {
     .map((v) => v.workspace)
     .filter((ws) => {
       const primary = ws.sessions[0];
-      return primary != null && primary.archived_at == null;
+      return primary != null && primary.archived_at == null && primary.trashed_at == null;
     });
 }
 
@@ -302,13 +302,6 @@ export function buildNestedSidebarGroups(
       subgroups,
     };
   });
-}
-
-// Nested-axis equivalent of `sidebarGroupHasLiveWorkspace`: true while any
-// subgroup still has a live row, so an all-sunk repository block is not
-// rendered as an empty header.
-export function nestedSidebarGroupHasLiveWorkspace(group: NestedSidebarGroup): boolean {
-  return group.subgroups.some(sidebarGroupHasLiveWorkspace);
 }
 
 // Nested-axis equivalent of `sidebarGroupShouldRender`: a pinned-but-empty

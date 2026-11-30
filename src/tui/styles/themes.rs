@@ -238,10 +238,19 @@ impl Default for Theme {
         // Parse the Empire builtin through a raw no-default shape instead:
         // empire.toml stays the single source for fallback colors, while
         // optional renderer metadata still defaults to None / empty here.
-        let raw: RawThemeDefaults =
-            toml::from_str(include_str!("../../../themes/builtin/empire.toml"))
-                .expect("embedded empire theme defaults must parse");
-        raw.into()
+        //
+        // Cached: serde seeds every partial custom TOML (and dozens of
+        // `..Theme::default()` call sites) from this, so parse once. The
+        // initializer never calls `Theme::default()` itself, so no reentrancy.
+        static DEFAULT: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+        DEFAULT
+            .get_or_init(|| {
+                let raw: RawThemeDefaults =
+                    toml::from_str(include_str!("../../../themes/builtin/empire.toml"))
+                        .expect("embedded empire theme defaults must parse");
+                raw.into()
+            })
+            .clone()
     }
 }
 

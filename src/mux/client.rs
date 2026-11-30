@@ -1334,7 +1334,7 @@ impl MuxPreviewStream {
     /// logic, matching `VtChannel::chunk_timing`. Returns `None` before any
     /// incremental raw chunk has arrived.
     pub fn chunk_timing(&self) -> Option<(u64, u64)> {
-        if self.shared.chunk_seq.load(Ordering::Relaxed) == 0 {
+        if self.shared.chunk_seq.load(Ordering::Acquire) == 0 {
             return None;
         }
         let since_last =
@@ -1471,6 +1471,7 @@ impl MuxPreviewStream {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.alive.store(false, Ordering::Release);
         if let Ok(mut writer) = self.shared.writer.lock() {
+            let _ = writer.set_write_timeout(Some(Duration::from_millis(50)));
             let _ = write_control_sync(&mut *writer, &ClientReq::Detach);
             let _ = writer.flush();
             let _ = writer.shutdown(Shutdown::Both);
@@ -1503,13 +1504,17 @@ fn run_preview_reader(
         match read_frame_sync(&mut stream) {
             Ok(Some((FRAME_RAW, data))) => {
                 let now = chunk_now_ms();
-                let seq = shared.chunk_seq.fetch_add(1, Ordering::Relaxed);
+                let prev_seq = shared.chunk_seq.load(Ordering::Relaxed);
                 let prev_ms = shared.last_chunk_ms.swap(now, Ordering::Relaxed);
-                if seq > 0 {
+                if prev_seq > 0 {
                     shared
                         .prev_gap_ms
                         .store(now.saturating_sub(prev_ms), Ordering::Relaxed);
                 }
+                // Release-store `chunk_seq` AFTER publishing `last_chunk_ms` and
+                // `prev_gap_ms` so readers observing `chunk_seq > 0` with Acquire
+                // never see an uninitialized `last_chunk_ms == 0`.
+                shared.chunk_seq.store(prev_seq + 1, Ordering::Release);
 
                 // Feed local VT grid when present; skip VT parsing entirely for
                 // grid-free clipboard-only streams. Do NOT re-publish OSC 52
@@ -2102,5 +2107,79 @@ mod tests {
         // After kill + wait, the PID must no longer exist (ESRCH).
         let rc = unsafe { libc::kill(pid, 0) };
         assert_ne!(rc, 0, "failed child pid {pid} should be killed and reaped");
+    }
+
+    #[test]
+    fn chunk_timing_publishes_timestamp_before_sequence() {
+        let (a, b) = UnixStream::pair().expect("socketpair");
+        let shared = Arc::new(PreviewShared {
+            vt: Mutex::new(None),
+            writer: Mutex::new(a),
+            alive: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            app_cursor: AtomicBool::new(false),
+            sync_update_active: AtomicBool::new(false),
+            grid_gen: AtomicU64::new(0),
+            cols: AtomicU16::new(80),
+            rows: AtomicU16::new(24),
+            clipboard: Mutex::new(None),
+            clipboard_seq: AtomicU64::new(0),
+            chunk_seq: AtomicU64::new(0),
+            last_chunk_ms: AtomicU64::new(0),
+            prev_gap_ms: AtomicU64::new(u64::MAX),
+            wakeup: Mutex::new(None),
+            event_sink: Mutex::new(None),
+            dead: AtomicBool::new(false),
+            exit_code: Mutex::new(None),
+        });
+
+        let preview = MuxPreviewStream {
+            name: "timing-test".to_string(),
+            initial_snapshot: PreviewSnapshot {
+                vt_bytes: Vec::new(),
+                ansi_rows: String::new(),
+                total_lines: 0,
+                cursor: VtCursor::default(),
+                modes: VtModes::default(),
+                cols: 80,
+                rows: 24,
+                history_size: 0,
+                dead: false,
+                exit_code: None,
+            },
+            shared: Arc::clone(&shared),
+            reader: Mutex::new(None),
+        };
+        assert!(preview.chunk_timing().is_none());
+
+        // Publish one raw chunk through the real reader loop and confirm the
+        // first chunk's timing has a valid recent timestamp (not `now - 0`).
+        let reader_shared = Arc::clone(&shared);
+        let reader_handle = std::thread::spawn(move || {
+            run_preview_reader(b, reader_shared, 0, VtEngineMode::Vt100, "timing-test");
+        });
+
+        {
+            let mut w = shared.writer.lock().unwrap();
+            write_raw_sync(&mut *w, b"hello").expect("write raw");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let timing = loop {
+            if let Some(t) = preview.chunk_timing() {
+                break t;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for chunk");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(
+            timing.0 < 5_000,
+            "first-chunk since_last_ms should be tiny, got {}",
+            timing.0
+        );
+        assert_eq!(timing.1, u64::MAX, "first chunk has no prior gap");
+
+        shared.stop.store(true, Ordering::Release);
+        let _ = shared.writer.lock().unwrap().shutdown(Shutdown::Both);
+        let _ = reader_handle.join();
     }
 }

@@ -33,6 +33,13 @@ export function ContentSplit({ left, right, collapsed, onToggleCollapse }: Props
   }, [diffWidth]);
   const containerRef = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
+  const widthRef = useRef(diffWidth);
+  const pendingWidthRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    widthRef.current = diffWidth;
+  }, [diffWidth]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -42,6 +49,13 @@ export function ContentSplit({ left, right, collapsed, onToggleCollapse }: Props
   }, []);
 
   useEffect(() => {
+    const cancelRaf = () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+
     const handleMouseMove = (e: MouseEvent) => {
       if (!dragging.current || !containerRef.current) return;
       const rect = containerRef.current.getBoundingClientRect();
@@ -49,20 +63,34 @@ export function ContentSplit({ left, right, collapsed, onToggleCollapse }: Props
       const terminalWidth = rect.width - newDiffWidth;
 
       if (newDiffWidth >= MIN_DIFF_WIDTH && terminalWidth >= MIN_TERMINAL_WIDTH) {
-        setDiffWidth(newDiffWidth);
+        pendingWidthRef.current = newDiffWidth;
+        if (rafRef.current === null) {
+          rafRef.current = requestAnimationFrame(() => {
+            rafRef.current = null;
+            const next = pendingWidthRef.current;
+            if (next !== null) {
+              pendingWidthRef.current = null;
+              widthRef.current = next;
+              setDiffWidth(next);
+            }
+          });
+        }
       }
     };
 
     const handleMouseUp = () => {
       if (!dragging.current) return;
       dragging.current = false;
+      cancelRaf();
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
-      // Persist
-      setDiffWidth((w) => {
-        safeSetItem(SPLIT_STORAGE_KEY, String(w));
-        return w;
-      });
+      if (pendingWidthRef.current !== null) {
+        const next = pendingWidthRef.current;
+        pendingWidthRef.current = null;
+        widthRef.current = next;
+        setDiffWidth(next);
+      }
+      safeSetItem(SPLIT_STORAGE_KEY, String(widthRef.current));
       // Trigger resize for terminal fit
       window.dispatchEvent(new Event("resize"));
     };
@@ -70,6 +98,12 @@ export function ContentSplit({ left, right, collapsed, onToggleCollapse }: Props
     document.addEventListener("mousemove", handleMouseMove);
     document.addEventListener("mouseup", handleMouseUp);
     return () => {
+      cancelRaf();
+      if (dragging.current) {
+        dragging.current = false;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
       document.removeEventListener("mousemove", handleMouseMove);
       document.removeEventListener("mouseup", handleMouseUp);
     };

@@ -15,7 +15,7 @@ use tui_input::Input;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::session::chat::{ChatKind, ChatMessage, PeerSummary, HUMAN_SENDER_ID};
-use crate::tui::components::render_text_field_with_ghost;
+use crate::tui::components::{render_text_field_with_ghost, truncate_to_width};
 use crate::tui::styles::Theme;
 
 /// Compose destination selectable via `Tab` / `Shift+Tab`.
@@ -194,10 +194,6 @@ impl AgentChatDialog {
         &self.profile
     }
 
-    pub fn focused_session_id(&self) -> Option<&str> {
-        self.focused_session.as_ref().map(|(id, _)| id.as_str())
-    }
-
     pub fn is_composing(&self) -> bool {
         self.compose_focused
     }
@@ -226,10 +222,6 @@ impl AgentChatDialog {
 
     pub fn set_loading(&mut self, loading: bool) {
         self.loading = loading;
-    }
-
-    pub fn set_info_status(&mut self, message: impl Into<String>) {
-        self.status = Some((StatusTone::Info, message.into()));
     }
 
     pub fn apply_loaded(&mut self, peers: Vec<PeerSummary>, messages: Vec<ChatMessage>) {
@@ -945,11 +937,15 @@ impl AgentChatDialog {
         );
 
         // 3. Scrollable color-coded message feed (cached per `(revision, wrap_width)` — zero per-frame tokenizing!)
+        let prev_visible_rows = self.visible_rows;
         self.visible_rows = feed_area.height.max(1) as usize;
         let wrap_width = feed_area.width.max(1) as usize;
-        if self.cached_revision != self.revision || self.wrap_width != wrap_width {
+        let needs_rebuild = self.cached_revision != self.revision || self.wrap_width != wrap_width;
+        if needs_rebuild || self.visible_rows != prev_visible_rows {
             let followed = self.follow_tail;
-            self.rebuild_feed(wrap_width);
+            if needs_rebuild {
+                self.rebuild_feed(wrap_width);
+            }
             if followed {
                 self.scroll = self.max_scroll();
             } else {
@@ -1048,17 +1044,19 @@ impl AgentChatDialog {
             let sender_budget = avail_chip
                 .saturating_sub(chip_lead.width() + chip_tail.width())
                 .max(4);
-            let sender_display = truncate_cols(&reply_ctx.sender_title, sender_budget);
+            let sender_display = truncate_to_width(&reply_ctx.sender_title, sender_budget);
             let chip_main = format!("{chip_lead}{sender_display})");
             let chip_hint = " · Esc clear ";
             let chip_w = (chip_main.width() + chip_hint.width()).min(avail_chip) as u16;
-            if chip_w > 0 {
+            if chip_w > 0 && target_area.height > 0 {
                 self.reply_chip_area = Rect::new(
                     target_area.x.saturating_add(used_cols as u16),
                     target_area.y,
                     chip_w,
                     1,
                 );
+            } else {
+                self.reply_chip_area = Rect::default();
             }
             target_spans.push(Span::styled("  ", Style::default().bg(card_bg)));
             target_spans.push(Span::styled(
@@ -1862,31 +1860,6 @@ fn wrap_styled_segments(segments: Vec<StyledSegment>, width: usize) -> Vec<Vec<S
     rows
 }
 
-fn truncate_cols(text: &str, max_cols: usize) -> String {
-    if max_cols == 0 {
-        return String::new();
-    }
-    if text.width() <= max_cols {
-        return text.to_string();
-    }
-    if max_cols == 1 {
-        return "…".to_string();
-    }
-    let budget = max_cols - 1;
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
-}
-
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut rows = Vec::new();
@@ -2661,5 +2634,90 @@ mod tests {
             }
         );
         assert_eq!(dialog.reply_to_seq(), None);
+    }
+
+    #[test]
+    fn height_only_resize_updates_follow_tail_and_clamps_scroll() {
+        let mut dialog = AgentChatDialog::new("default".to_string(), None, false, Vec::new());
+        let msgs: Vec<ChatMessage> = (1..=25)
+            .map(|i| {
+                msg(
+                    i,
+                    "a",
+                    "backend",
+                    Some("b"),
+                    "frontend",
+                    ChatKind::Message,
+                    None,
+                    &format!("message line number {i}"),
+                )
+            })
+            .collect();
+        dialog.apply_loaded(
+            vec![
+                peer("a", "backend", "claude"),
+                peer("b", "frontend", "codex"),
+            ],
+            msgs,
+        );
+
+        // Initial render at 80x16 follows tail.
+        let _ = render_buffer(&mut dialog, 80, 16);
+        assert!(dialog.follow_tail);
+        let tail_at_16 = dialog.max_scroll();
+        assert_eq!(dialog.scroll, tail_at_16);
+        assert!(tail_at_16 > 0);
+
+        // Height-only resize taller (same width 80): follow_tail keeps scroll at new tail.
+        let _ = render_buffer(&mut dialog, 80, 28);
+        assert_eq!(dialog.scroll, dialog.max_scroll());
+        assert!(dialog.scroll < tail_at_16);
+
+        // Height-only resize shorter (same width 80): follow_tail tracks deeper tail.
+        let _ = render_buffer(&mut dialog, 80, 14);
+        assert_eq!(dialog.scroll, dialog.max_scroll());
+
+        // Scroll slightly up so follow_tail = false, then resize much taller so
+        // max_scroll drops below previous scroll; scroll must clamp without width change.
+        dialog.scroll_by(-1);
+        assert!(!dialog.follow_tail);
+        let before_grow = dialog.scroll;
+        let _ = render_buffer(&mut dialog, 80, 50);
+        assert!(dialog.scroll <= dialog.max_scroll());
+        assert!(dialog.scroll < before_grow);
+    }
+
+    #[test]
+    fn reply_chip_area_is_empty_when_target_area_has_zero_height_and_tiny_viewports_do_not_panic() {
+        let mut dialog = AgentChatDialog::new("default".to_string(), None, false, Vec::new());
+        dialog.apply_loaded(
+            vec![peer("a", "backend", "claude")],
+            vec![msg(
+                1,
+                "a",
+                "backend",
+                None,
+                "all",
+                ChatKind::Broadcast,
+                None,
+                "hello",
+            )],
+        );
+        // Set active reply context to exercise the reply chip layout path.
+        dialog.reply_to = Some(ReplyContext {
+            seq: 1,
+            sender_title: "backend".to_string(),
+        });
+
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let _ = render_buffer(&mut dialog, w, h);
+            if h <= 1 {
+                assert_eq!(
+                    dialog.reply_chip_area,
+                    Rect::default(),
+                    "reply_chip_area must be empty on {w}x{h}"
+                );
+            }
+        }
     }
 }

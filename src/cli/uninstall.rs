@@ -32,7 +32,7 @@ struct FoundItem {
 }
 
 #[tracing::instrument(target = "cli.session", skip_all)]
-pub async fn run(args: UninstallArgs) -> Result<()> {
+pub fn run(args: UninstallArgs) -> Result<()> {
     println!("╔════════════════════════════════════════╗");
     println!("║            Gato Uninstaller            ║");
     println!("╚════════════════════════════════════════╝");
@@ -144,7 +144,6 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
 
     for item in &found_items {
         match item.item_type.as_str() {
-            "homebrew" => println!("  • Homebrew package: aoe"),
             "binary" => println!("  • Binary: {}", item.path.display()),
             "data" => {
                 if args.keep_data {
@@ -194,53 +193,94 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     crate::hooks::uninstall_all_hooks();
 
     // Perform uninstall
+    let mut had_errors = false;
     for item in &found_items {
         match item.item_type.as_str() {
-            "homebrew" => {
-                println!("Removing Homebrew package...");
-                let _ = Command::new("brew").args(["uninstall", "aoe"]).status();
-                println!("✓ Homebrew package removed");
-            }
             "binary" => {
                 println!("Removing binary at {}...", item.path.display());
-                if fs::remove_file(&item.path).is_ok() {
-                    println!("✓ Binary removed: {}", item.path.display());
-                } else {
-                    // Try with sudo
-                    let _ = Command::new("sudo")
-                        .args(["rm", "-f", &item.path.to_string_lossy()])
-                        .status();
+                match fs::remove_file(&item.path) {
+                    Ok(()) => println!("✓ Binary removed: {}", item.path.display()),
+                    Err(err) => {
+                        // Try with sudo
+                        match Command::new("sudo")
+                            .args(["rm", "-f", &item.path.to_string_lossy()])
+                            .status()
+                        {
+                            Ok(status) if status.success() => {
+                                println!("✓ Binary removed: {}", item.path.display());
+                            }
+                            Ok(status) => {
+                                had_errors = true;
+                                eprintln!(
+                                    "Warning: failed to remove binary {} ({err}; sudo rm exited with {status})",
+                                    item.path.display()
+                                );
+                            }
+                            Err(sudo_err) => {
+                                had_errors = true;
+                                eprintln!(
+                                    "Warning: failed to remove binary {} ({err}; sudo failed: {sudo_err})",
+                                    item.path.display()
+                                );
+                            }
+                        }
+                    }
                 }
             }
             "data" if !args.keep_data => {
                 println!("Removing data directory...");
-                if fs::remove_dir_all(&item.path).is_ok() {
-                    println!("✓ Data directory removed: {}", item.path.display());
+                match fs::remove_dir_all(&item.path) {
+                    Ok(()) => println!("✓ Data directory removed: {}", item.path.display()),
+                    Err(err) => {
+                        had_errors = true;
+                        eprintln!(
+                            "Warning: failed to remove data directory {}: {err}",
+                            item.path.display()
+                        );
+                    }
                 }
             }
             "tmux" if !args.keep_tmux_config => {
                 println!("Removing tmux configuration...");
-                if let Ok(content) = fs::read_to_string(&item.path) {
-                    // Backup
-                    let backup_path = format!("{}.bak.aoe-uninstall", item.path.display());
-                    let _ = fs::write(&backup_path, &content);
-
-                    // Remove agent-of-empires config block
-                    let start_marker = "# agent-of-empires configuration";
-                    let end_marker = "# End agent-of-empires configuration";
-
-                    if let (Some(start), Some(end)) =
-                        (content.find(start_marker), content.find(end_marker))
-                    {
-                        let end = end + end_marker.len();
-                        let mut new_content = format!("{}{}", &content[..start], &content[end..]);
-                        while new_content.contains("\n\n\n") {
-                            new_content = new_content.replace("\n\n\n", "\n\n");
+                match fs::read_to_string(&item.path) {
+                    Ok(content) => {
+                        let backup_path = format!("{}.bak.aoe-uninstall", item.path.display());
+                        if let Err(err) = fs::write(&backup_path, &content) {
+                            had_errors = true;
+                            eprintln!(
+                                "Warning: failed to write tmux config backup {backup_path}: {err}"
+                            );
+                            continue;
                         }
-                        new_content = new_content.trim_end().to_string() + "\n";
-                        if fs::write(&item.path, new_content).is_ok() {
-                            println!("✓ tmux configuration removed (backup: {})", backup_path);
+
+                        match strip_tmux_config_block(&content) {
+                            Some(new_content) => match fs::write(&item.path, new_content) {
+                                Ok(()) => println!(
+                                    "✓ tmux configuration removed (backup: {})",
+                                    backup_path
+                                ),
+                                Err(err) => {
+                                    had_errors = true;
+                                    eprintln!(
+                                        "Warning: failed to update {}: {err}",
+                                        item.path.display()
+                                    );
+                                }
+                            },
+                            None => {
+                                had_errors = true;
+                                eprintln!(
+                                    "Warning: could not locate a well-formed agent-of-empires \
+                                     config block in {}; leaving it untouched (backup: {})",
+                                    item.path.display(),
+                                    backup_path
+                                );
+                            }
                         }
+                    }
+                    Err(err) => {
+                        had_errors = true;
+                        eprintln!("Warning: failed to read {}: {err}", item.path.display());
                     }
                 }
             }
@@ -249,9 +289,13 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     }
 
     println!();
-    println!("╔════════════════════════════════════════╗");
-    println!("║     Uninstall complete!                ║");
-    println!("╚════════════════════════════════════════╝");
+    if had_errors {
+        println!("Uninstall finished with warnings; see messages above.");
+    } else {
+        println!("╔════════════════════════════════════════╗");
+        println!("║     Uninstall complete!                ║");
+        println!("╚════════════════════════════════════════╝");
+    }
     println!();
 
     if args.keep_data {
@@ -273,4 +317,90 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     println!("Feedback: https://github.com/jiaxux/gato/issues");
 
     Ok(())
+}
+
+/// Remove the Gato/agent-of-empires configuration block from `~/.tmux.conf`.
+/// Searches for the end marker strictly *after* the start marker so inverted
+/// or malformed markers never slice backwards and duplicate user config.
+fn strip_tmux_config_block(content: &str) -> Option<String> {
+    const START_MARKER: &str = "# agent-of-empires configuration";
+    const END_MARKER: &str = "# End agent-of-empires configuration";
+
+    let start = content.find(START_MARKER)?;
+    let after_start = start + START_MARKER.len();
+    let rel_end = content[after_start..].find(END_MARKER)?;
+    let end = after_start + rel_end + END_MARKER.len();
+
+    let mut new_content = format!("{}{}", &content[..start], &content[end..]);
+    while new_content.contains("\n\n\n") {
+        new_content = new_content.replace("\n\n\n", "\n\n");
+    }
+    Some(new_content.trim_end().to_string() + "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_tmux_config_block_removes_well_formed_block() {
+        let input = "\
+set -g mouse on
+
+# agent-of-empires configuration
+set -g status on
+# End agent-of-empires configuration
+
+set -g history-limit 10000
+";
+        let out = strip_tmux_config_block(input).expect("block should be stripped");
+        assert!(!out.contains("agent-of-empires"));
+        assert!(out.contains("set -g mouse on"));
+        assert!(out.contains("set -g history-limit 10000"));
+        assert!(!out.contains("\n\n\n"));
+    }
+
+    #[test]
+    fn strip_tmux_config_block_rejects_inverted_markers() {
+        let input = "\
+# End agent-of-empires configuration
+set -g mouse on
+# agent-of-empires configuration
+set -g status on
+";
+        assert_eq!(
+            strip_tmux_config_block(input),
+            None,
+            "inverted markers must return None instead of duplicating content"
+        );
+    }
+
+    #[test]
+    fn strip_tmux_config_block_rejects_missing_start_or_end() {
+        assert_eq!(strip_tmux_config_block("set -g mouse on\n"), None);
+        assert_eq!(
+            strip_tmux_config_block("# agent-of-empires configuration\nset -g status on\n"),
+            None
+        );
+        assert_eq!(
+            strip_tmux_config_block("# End agent-of-empires configuration\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn strip_tmux_config_block_ignores_stray_end_before_start() {
+        let input = "\
+# End agent-of-empires configuration
+keep-before
+# agent-of-empires configuration
+drop-me
+# End agent-of-empires configuration
+keep-after
+";
+        let out = strip_tmux_config_block(input).expect("valid block after stray end");
+        assert!(out.contains("keep-before"));
+        assert!(out.contains("keep-after"));
+        assert!(!out.contains("drop-me"));
+    }
 }

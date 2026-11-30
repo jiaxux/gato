@@ -3341,19 +3341,28 @@ impl Config {
     /// own cache in O(1) whenever the global config changes.
     pub(crate) fn load_with_generation() -> Result<(Self, u64)> {
         let app_dir = get_app_dir()?;
-        let config_stamp = super::lua_config::FileStamp::for_path(&app_dir.join("config.toml"));
-        let state_stamp = super::lua_config::FileStamp::for_path(&app_dir.join("state.toml"));
+        let config_path = app_dir.join("config.toml");
+        let state_path = app_dir.join("state.toml");
+        let config_stamp = super::lua_config::FileStamp::for_path(&config_path);
+        let state_stamp = super::lua_config::FileStamp::for_path(&state_path);
         let lua_files = super::lua_config::lua_fingerprint(&app_dir);
 
         {
-            let guard = GLOBAL_CONFIG_CACHE
+            let mut guard = GLOBAL_CONFIG_CACHE
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = guard.as_ref() {
+            if let Some(cached) = guard.as_mut() {
                 if cached.app_dir == app_dir
-                    && cached.config_stamp == config_stamp
-                    && cached.state_stamp == state_stamp
-                    && cached.lua_files == lua_files
+                    && cached
+                        .config_stamp
+                        .matches_and_upgrade(&config_stamp, &config_path)
+                    && cached
+                        .state_stamp
+                        .matches_and_upgrade(&state_stamp, &state_path)
+                    && super::lua_config::lua_fingerprint_matches_and_upgrade(
+                        &mut cached.lua_files,
+                        &lua_files,
+                    )
                     && super::lua_config::env_snapshot_matches(&cached.lua_observed_env)
                 {
                     return Ok((cached.config.clone(), cached.generation));
@@ -3364,7 +3373,7 @@ impl Config {
         let table = Self::load_raw_table()?;
         let mut config: Config = table.try_into()?;
         let (merged, _warning, lua_observed_env) =
-            super::lua_config::apply_init_lua_with_env(config, &app_dir);
+            super::lua_config::apply_init_lua_with_fingerprint(config, &app_dir, lua_files.clone());
         config = merged;
         config.app_state = AppStateConfig::load()?;
 
@@ -3452,6 +3461,42 @@ pub fn load_config() -> Result<Option<Config>> {
     Ok(Some(Config::load()?))
 }
 
+/// Outcome returned by the closure passed to [`update_config`].
+///
+/// Ordinary return values (`()`, `String`, `Option<T>`, etc.) always persist
+/// the updated config. Returning a [`std::result::Result::Err`] skips writing
+/// `config.toml` and leaves the cache untouched, even if the closure partially
+/// mutated `config` before failing.
+pub trait ConfigUpdateOutcome {
+    fn should_persist(&self) -> bool {
+        true
+    }
+}
+
+impl ConfigUpdateOutcome for () {}
+impl ConfigUpdateOutcome for bool {}
+impl ConfigUpdateOutcome for String {}
+impl ConfigUpdateOutcome for usize {}
+impl ConfigUpdateOutcome for isize {}
+impl ConfigUpdateOutcome for u8 {}
+impl ConfigUpdateOutcome for u16 {}
+impl ConfigUpdateOutcome for u32 {}
+impl ConfigUpdateOutcome for u64 {}
+impl ConfigUpdateOutcome for u128 {}
+impl ConfigUpdateOutcome for i8 {}
+impl ConfigUpdateOutcome for i16 {}
+impl ConfigUpdateOutcome for i32 {}
+impl ConfigUpdateOutcome for i64 {}
+impl ConfigUpdateOutcome for i128 {}
+impl<T> ConfigUpdateOutcome for Option<T> {}
+impl<T> ConfigUpdateOutcome for Vec<T> {}
+impl<A, B> ConfigUpdateOutcome for (A, B) {}
+impl<T, E> ConfigUpdateOutcome for std::result::Result<T, E> {
+    fn should_persist(&self) -> bool {
+        self.is_ok()
+    }
+}
+
 /// Atomically read-modify-write the global `config.toml`.
 ///
 /// Loads a *fresh* [`Config`] from disk inside a process-wide mutex plus a
@@ -3465,11 +3510,9 @@ pub fn load_config() -> Result<Option<Config>> {
 /// separately in `state.toml` (see [`update_app_state`]). Mutating
 /// `config.app_state` inside `f` has no durable effect here.
 ///
-/// Whatever `f` leaves `config` in gets written to disk, even if `f` mutates
-/// `config` and then returns an error (e.g. via `?` partway through). There is
-/// no rollback: a caller that wants "no error, no mutation" must check its
-/// error condition and return before touching `config`, not after.
-pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
+/// If `f` returns a [`std::result::Result::Err`], `config.toml` is NOT
+/// rewritten and the cache is left intact.
+pub fn update_config<R: ConfigUpdateOutcome>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     let _mu = config_save_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3479,11 +3522,13 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     let mut config = Config::load_toml_only()?;
     let result = f(&mut config);
 
-    let mut table = toml::Table::try_from(&config)?;
-    table.remove("app_state");
-    let content = toml::to_string_pretty(&table)?;
-    super::atomic_write(&config_path()?, content.as_bytes())?;
-    invalidate_config_cache();
+    if result.should_persist() {
+        let mut table = toml::Table::try_from(&config)?;
+        table.remove("app_state");
+        let content = toml::to_string_pretty(&table)?;
+        super::atomic_write(&config_path()?, content.as_bytes())?;
+        invalidate_config_cache();
+    }
 
     Ok(result)
 }
@@ -3507,7 +3552,10 @@ static GLOBAL_CONFIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// `update_app_state`).
 pub(crate) fn invalidate_config_cache() {
     GLOBAL_CONFIG_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    if let Ok(mut guard) = GLOBAL_CONFIG_CACHE.lock() {
+    {
+        let mut guard = GLOBAL_CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         *guard = None;
     }
     super::profile_config::invalidate_profile_config_cache();
@@ -3646,6 +3694,69 @@ pub fn get_telemetry_settings() -> TelemetryConfig {
     Config::load_or_warn().telemetry
 }
 
+/// True when `value` is a single properly closed shell-quoted word (`'...'`
+/// with no inner `'`, or `"..."` with no unescaped inner `"` and no trailing
+/// backslash escaping the closing quote). Rejects broken/injection forms like
+/// `'a';id;'b'` or `"a";id;"b"`.
+fn is_properly_quoted(value: &str) -> bool {
+    if value.len() < 2 {
+        return false;
+    }
+    if let Some(inner) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return !inner.contains('\'');
+    }
+    if let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return false;
+            }
+        }
+        return !escaped;
+    }
+    false
+}
+
+/// Byte length of the next shell token in `s`, respecting `'...'`, `"..."`,
+/// and backslash escapes so whitespace inside quotes does not split a token.
+fn next_shell_token_len(s: &str) -> usize {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            c if c.is_whitespace() => return idx,
+            _ => {}
+        }
+    }
+    s.len()
+}
+
 /// Wrap a value so the launching shell passes it through literally.
 ///
 /// Only quotes when the value contains something a shell would interpret, so
@@ -3662,11 +3773,8 @@ fn shell_quote_value(value: &str) -> String {
     // Already quoted by whoever wrote it: re-quoting would nest, and the agent
     // would receive a model id with literal quote characters in it. Both
     // quote styles are shell-valid ways to protect a value, so either wrapper
-    // is left alone.
-    let already_quoted = value.len() >= 2
-        && ((value.starts_with('\'') && value.ends_with('\''))
-            || (value.starts_with('"') && value.ends_with('"')));
-    if already_quoted {
+    // is left alone when properly closed without unescaped inner quotes.
+    if is_properly_quoted(value) {
         return value.to_string();
     }
     format!("'{}'", value.replace('\'', r"'\''"))
@@ -3697,7 +3805,7 @@ pub fn quote_model_value_in_args(args: &str) -> String {
         if rest.is_empty() {
             break;
         }
-        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok_len = next_shell_token_len(rest);
         let tok = &rest[..tok_len];
         let assigned_model_value = tok.split_once('=').and_then(|(lhs, value)| {
             if (lhs == "--model" || lhs == "-m") && !value.is_empty() {
@@ -3782,6 +3890,32 @@ mod model_value_quoting_tests {
     fn a_dangling_flag_is_harmless() {
         assert_eq!(quote_model_value_in_args("--model"), "--model");
         assert_eq!(quote_model_value_in_args(""), "");
+    }
+
+    #[test]
+    fn quoted_spaces_and_embedded_flags_and_broken_quotes_are_handled_safely() {
+        assert_eq!(
+            quote_model_value_in_args("--model \"gpt 5\""),
+            "--model \"gpt 5\""
+        );
+        assert_eq!(
+            quote_model_value_in_args("--model=\"gpt 5\""),
+            "--model=\"gpt 5\""
+        );
+        assert_eq!(
+            quote_model_value_in_args("--prompt \"--model foo[1m]\""),
+            "--prompt \"--model foo[1m]\""
+        );
+        // Embedded closing quote inside `'a';id;'b'` must NOT be treated as
+        // safely already quoted.
+        assert_eq!(
+            quote_model_value_in_args("--model 'a';id;'b'"),
+            "--model ''\\''a'\\'';id;'\\''b'\\'''"
+        );
+        assert_eq!(
+            quote_model_value_in_args("--model \"a\";id;\"b\""),
+            "--model '\"a\";id;\"b\"'"
+        );
     }
 }
 
@@ -5682,6 +5816,45 @@ volume_ignores_strategy = "named"
             1 + n_threads,
             "every concurrent update_config increment must be observed, none lost"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn update_config_skips_write_when_closure_returns_err() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = config_path().unwrap();
+        assert!(!path.exists());
+
+        // Returning Err without mutating or even after partial mutation must
+        // not create or rewrite config.toml.
+        let res = update_config(|c| -> anyhow::Result<()> {
+            c.default_profile = "should-not-persist".to_string();
+            anyhow::bail!("simulated failure")
+        })
+        .unwrap();
+        assert!(res.is_err());
+        assert!(
+            !path.exists(),
+            "update_config must not create config.toml when closure returns Err"
+        );
+
+        // Seed an existing config, then fail an update and confirm on-disk bytes
+        // stay untouched.
+        update_config(|c| {
+            c.default_profile = "original".to_string();
+        })
+        .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        let res = update_config(|c| -> anyhow::Result<()> {
+            c.default_profile = "corrupted".to_string();
+            anyhow::bail!("boom")
+        })
+        .unwrap();
+        assert!(res.is_err());
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(Config::load().unwrap().default_profile, "original");
     }
 
     #[test]

@@ -89,8 +89,13 @@ fn wait_with_timeout_inner(
     let mut termination_requested = false;
     let mut poll_interval = WAIT_POLL_INITIAL_INTERVAL;
     loop {
-        if let Some(status) = child.try_wait()? {
-            if !termination_requested {
+        // Once SIGTERM has been sent to the process group, do NOT reap `child`
+        // before sending SIGKILL: reaping releases the leader's PID/PGID back
+        // to the OS, turning the subsequent `killpg(SIGKILL)` into a PID-reuse
+        // race against an unrelated process group. Leaving the leader unreaped
+        // pins its PGID until after `killpg(SIGKILL)` completes.
+        if !termination_requested {
+            if let Some(status) = child.try_wait()? {
                 return Ok(Some(status));
             }
         }
@@ -98,6 +103,10 @@ fn wait_with_timeout_inner(
         if kill_process_group && !termination_requested && now >= terminate_at {
             platform::terminate_process_group(child);
             termination_requested = true;
+            let remaining = deadline.saturating_duration_since(now);
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
             continue;
         }
         if now >= deadline {
@@ -110,6 +119,25 @@ fn wait_with_timeout_inner(
         }
         std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(now)));
         poll_interval = (poll_interval * 2).min(WAIT_POLL_MAX_INTERVAL);
+    }
+}
+
+/// Ensures a spawned child is killed and reaped if waiting fails early or unwinds.
+struct ChildCleanupGuard {
+    child: Child,
+    kill_process_group: bool,
+    reaped: bool,
+}
+
+impl Drop for ChildCleanupGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            if self.kill_process_group {
+                platform::kill_process_group(&self.child);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -150,9 +178,15 @@ fn run_with_timeout_inner(
     let mut stderr_file = tempfile::NamedTempFile::new()?;
     cmd.stdout(Stdio::from(stdout_file.reopen()?));
     cmd.stderr(Stdio::from(stderr_file.reopen()?));
-    let mut child = cmd.spawn()?;
+    let mut guard = ChildCleanupGuard {
+        child: cmd.spawn()?,
+        kill_process_group,
+        reaped: false,
+    };
 
-    let Some(status) = wait_with_timeout_inner(&mut child, timeout, kill_process_group)? else {
+    let status = wait_with_timeout_inner(&mut guard.child, timeout, kill_process_group)?;
+    guard.reaped = true;
+    let Some(status) = status else {
         return Ok(None);
     };
     // Regular files, rather than pipes drained by background threads, keep
@@ -666,6 +700,17 @@ fn collect_safe_pid_tree(
     )
 }
 
+/// Convert a u32 PID to a valid positive `Pid` (> 1) for signaling.
+/// Rejects 0 (own process group), 1 (init), and values > i32::MAX (which would
+/// wrap negative and signal process groups or all processes via `kill(-1, ...)`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn valid_signal_pid(pid: u32) -> Option<Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 1)
+        .map(Pid::from_raw)
+}
+
 /// SIGTERM every pid in reverse order (children first), wait briefly for
 /// graceful shutdown, then SIGKILL anything still alive.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -682,19 +727,25 @@ fn kill_with_fallback(pids: &[u32]) {
     );
 
     for &p in pids.iter().rev() {
-        if p <= 1 || p == self_pid {
+        if p == self_pid {
             continue;
         }
+        let Some(raw) = valid_signal_pid(p) else {
+            continue;
+        };
         tracing::debug!(target: "process.signal", pid = p, signal = "SIGTERM", "sending signal");
-        let _ = kill(Pid::from_raw(p as i32), Signal::SIGTERM);
+        let _ = kill(raw, Signal::SIGTERM);
     }
 
     std::thread::sleep(Duration::from_millis(100));
 
     for &p in pids.iter().rev() {
-        if p <= 1 || p == self_pid {
+        if p == self_pid {
             continue;
         }
+        let Some(raw) = valid_signal_pid(p) else {
+            continue;
+        };
         if process_exists(p) {
             tracing::warn!(
                 target: "process.reap",
@@ -702,7 +753,7 @@ fn kill_with_fallback(pids: &[u32]) {
                 "pid survived SIGTERM after 100ms; sending SIGKILL"
             );
             tracing::info!(target: "process.signal", pid = p, signal = "SIGKILL", "sending signal");
-            let _ = kill(Pid::from_raw(p as i32), Signal::SIGKILL);
+            let _ = kill(raw, Signal::SIGKILL);
         }
     }
 }
@@ -711,73 +762,17 @@ fn kill_with_fallback(pids: &[u32]) {
 /// EPERM means the process exists but we lack permission (still exists).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_exists(pid: u32) -> bool {
-    match kill(Pid::from_raw(pid as i32), None) {
+    let Some(raw) = i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .map(Pid::from_raw)
+    else {
+        return false;
+    };
+    match kill(raw, None) {
         Ok(()) => true,
         Err(Errno::EPERM) => true,
         Err(_) => false,
-    }
-}
-
-/// Send SIGSTOP to a process and all its descendants. Used to pause
-/// the agent (claude) while a mobile client is reading tmux scrollback
-/// — without this, claude's continued output keeps pushing lines into
-/// scrollback under the reader and shifts what they're trying to read.
-///
-/// Paired with [`continue_process_tree`] which sends SIGCONT. The web
-/// server guarantees a SIGCONT on client disconnect so a dropped
-/// connection cannot leave the pane's process permanently suspended.
-pub fn stop_process_tree(pid: u32) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    signal_process_tree(pid, Signal::SIGSTOP);
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-    }
-}
-
-/// Send SIGCONT to a process and all its descendants. Inverse of
-/// [`stop_process_tree`]; SIGCONT to a non-stopped process is a no-op,
-/// so this is safe to invoke unconditionally as cleanup.
-pub fn continue_process_tree(pid: u32) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    signal_process_tree(pid, Signal::SIGCONT);
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn signal_process_tree(pid: u32, signal: Signal) {
-    let pids = collect_safe_pid_tree(pid, None, &[]);
-    if pids.is_empty() {
-        return;
-    }
-
-    let self_pid = std::process::id();
-    tracing::debug!(
-        target: "process.tree",
-        descendants = ?pids,
-        ?signal,
-        "signaling process tree"
-    );
-    for &p in pids.iter().rev() {
-        if p <= 1 || p == self_pid {
-            continue;
-        }
-        if let Err(e) = kill(Pid::from_raw(p as i32), signal) {
-            if e != Errno::ESRCH {
-                tracing::debug!(
-                    target: "process.signal",
-                    pid = p,
-                    ?signal,
-                    error = %e,
-                    "kill failed"
-                );
-            }
-        }
     }
 }
 
@@ -1323,5 +1318,37 @@ mod tests {
             "output capture must not wait on a descendant that still holds the handle"
         );
         assert!(output.status.success());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn process_exists_and_valid_signal_pid_reject_zero_and_overflow() {
+        assert!(!process_exists(0));
+        assert!(!process_exists(u32::MAX));
+        assert!(!process_exists((i32::MAX as u32) + 1));
+        assert!(valid_signal_pid(0).is_none());
+        assert!(valid_signal_pid(1).is_none());
+        assert!(valid_signal_pid(u32::MAX).is_none());
+        assert!(valid_signal_pid((i32::MAX as u32) + 1).is_none());
+        assert_eq!(valid_signal_pid(42), Some(Pid::from_raw(42)));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_with_timeout_process_group_reaps_after_sigkill_even_when_child_exits_on_sigterm() {
+        // Spawn a process-group leader that exits immediately upon SIGTERM
+        // (default disposition). Once SIGTERM fires, wait_with_timeout_inner
+        // must not reap before SIGKILL (keeping PID/PGID pinned) and must
+        // cleanly reap and return Ok(None) at deadline.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        platform::configure_process_group(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pid = child.id();
+
+        let result = wait_with_timeout_inner(&mut child, Duration::from_millis(200), true).unwrap();
+        assert!(result.is_none());
+        // Child has been reaped; a follow-up try_wait must return Ok(Some(_)) or Err(ECHILD), never alive.
+        assert!(!process_exists(pid));
     }
 }

@@ -18,5 +18,8 @@ fn signal_process_group(child: &Child, signal: nix::sys::signal::Signal) {
     let Ok(pid) = i32::try_from(child.id()) else {
         return;
     };
+    if pid <= 1 {
+        return;
+    }
     let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
 }

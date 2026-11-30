@@ -262,6 +262,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
           <QuestionField
             key={q.field_key}
             question={q}
+            nonce={elicitation.nonce}
             single={entryFor(answers, q.field_key).single}
             multi={entryFor(answers, q.field_key).multi}
             disabled={disabled}
@@ -314,6 +315,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
 
 function QuestionField({
   question,
+  nonce,
   single,
   multi,
   disabled,
@@ -321,6 +323,7 @@ function QuestionField({
   onToggleMulti,
 }: {
   question: ElicitationQuestion;
+  nonce: string;
   single: string;
   multi: Set<string>;
   disabled: boolean;
@@ -328,8 +331,9 @@ function QuestionField({
   onToggleMulti: (value: string) => void;
 }) {
   // A radio group needs a stable per-question name so selections don't
-  // bleed across questions in a multi-question form.
-  const groupName = useMemo(() => `elicit-${question.field_key}`, [question.field_key]);
+  // bleed across questions in a multi-question form, nor across two
+  // concurrent elicitation cards that reuse the same field_key.
+  const groupName = useMemo(() => `elicit-${nonce}-${question.field_key}`, [nonce, question.field_key]);
   const inputClass =
     "w-full rounded-md border border-surface-700 bg-surface-900 px-2 py-1.5 text-xs text-text-primary outline-none focus:border-brand-600 disabled:opacity-60";
 

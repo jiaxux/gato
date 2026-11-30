@@ -5,12 +5,13 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
+use unicode_width::UnicodeWidthStr;
 
 use super::{DialogResult, InfoDialog};
 use crate::session::config::update_app_state;
 use crate::session::projects;
 use crate::session::{Project, ProjectScope};
-use crate::tui::components::set_prefixed_input_cursor_position;
+use crate::tui::components::{input_scroll, set_prefixed_input_cursor_position, visible_slice};
 use crate::tui::styles::Theme;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -42,6 +43,38 @@ pub struct ProjectsDialog {
     non_git_notice: Option<InfoDialog>,
     /// Close the dialog when Esc cancels the add form opened from a direct flow.
     close_on_add_cancel: bool,
+    /// Index of the first project painted in the list viewport. Persisted so
+    /// the viewport only moves when the selection would leave it.
+    scroll_offset: usize,
+}
+
+/// Smallest adjustment of `offset` that keeps `selected` inside a viewport of
+/// `height` rows over `len` items (and never scrolls past the last page).
+fn keep_visible(offset: usize, selected: usize, len: usize, height: usize) -> usize {
+    if height == 0 || len == 0 {
+        return 0;
+    }
+    let mut offset = offset.min(len.saturating_sub(height));
+    if selected < offset {
+        offset = selected;
+    } else if selected >= offset + height {
+        offset = selected + 1 - height;
+    }
+    offset
+}
+
+/// Value text for a single-line input rendered after `prefix` in a row of
+/// `row_width` columns. When focused, the text is horizontally scrolled with
+/// the same offset `set_prefixed_input_cursor_position` uses, so the drawn
+/// text and the hardware cursor stay in lockstep on long inputs. Returns the
+/// text and whether the end of the value is visible (room for the `█`).
+fn input_view(input: &Input, prefix: &str, row_width: u16, focused: bool) -> (String, bool) {
+    if !focused {
+        return (input.value().to_string(), true);
+    }
+    let available = (row_width as usize).saturating_sub(prefix.width());
+    let scroll = input_scroll(input, available);
+    visible_slice(input.value(), scroll, available)
 }
 
 impl ProjectsDialog {
@@ -60,6 +93,7 @@ impl ProjectsDialog {
             info: None,
             non_git_notice: None,
             close_on_add_cancel: false,
+            scroll_offset: 0,
         };
         dialog.reload();
         dialog
@@ -282,7 +316,7 @@ impl ProjectsDialog {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let dialog_width: u16 = 76;
-        let list_height: u16 = (self.items.len() as u16).clamp(3, 12);
+        let list_height: u16 = self.items.len().clamp(3, 12) as u16;
         let adding_extra: u16 = if matches!(self.mode, Mode::Adding) {
             3
         } else {
@@ -323,10 +357,15 @@ impl ProjectsDialog {
                 .style(Style::default().fg(theme.dimmed));
             frame.render_widget(p, chunks[0]);
         } else {
+            let visible = chunks[0].height as usize;
+            self.scroll_offset =
+                keep_visible(self.scroll_offset, self.selected, self.items.len(), visible);
             let lines: Vec<Line> = self
                 .items
                 .iter()
                 .enumerate()
+                .skip(self.scroll_offset)
+                .take(visible)
                 .map(|(idx, project)| {
                     let style = if idx == self.selected {
                         Style::default().fg(theme.accent).bold()
@@ -385,13 +424,16 @@ impl ProjectsDialog {
                 } else {
                     Style::default().fg(theme.text)
                 };
+                let (path_text, path_end_visible) = input_view(
+                    &self.add_input,
+                    "Path: ",
+                    chunks[2].width,
+                    self.add_focused == 0,
+                );
                 let path_line = Line::from(vec![
                     Span::styled("Path: ", path_label_style),
-                    Span::styled(
-                        self.add_input.value().to_string(),
-                        Style::default().fg(theme.text),
-                    ),
-                    if self.add_focused == 0 {
+                    Span::styled(path_text, Style::default().fg(theme.text)),
+                    if self.add_focused == 0 && path_end_visible {
                         Span::styled("█", Style::default().fg(theme.accent))
                     } else {
                         Span::raw("")
@@ -402,14 +444,21 @@ impl ProjectsDialog {
                 } else {
                     Style::default().fg(theme.text)
                 };
+                let (base_text, base_end_visible) = input_view(
+                    &self.add_base_branch,
+                    "Base branch: ",
+                    chunks[2].width,
+                    self.add_focused == 1,
+                );
                 let base_line = Line::from(vec![
                     Span::styled("Base branch: ", base_label_style),
-                    Span::styled(
-                        self.add_base_branch.value().to_string(),
-                        Style::default().fg(theme.text),
-                    ),
+                    Span::styled(base_text, Style::default().fg(theme.text)),
                     if self.add_focused == 1 {
-                        Span::styled("█", Style::default().fg(theme.accent))
+                        if base_end_visible {
+                            Span::styled("█", Style::default().fg(theme.accent))
+                        } else {
+                            Span::raw("")
+                        }
                     } else if self.add_base_branch.value().is_empty() {
                         Span::styled("(auto-detect)", Style::default().fg(theme.dimmed))
                     } else {
@@ -459,10 +508,11 @@ impl ProjectsDialog {
                 frame.render_widget(Paragraph::new(lines), chunks[2]);
                 // The real terminal cursor follows the focused text field. Each
                 // field renders on its own row within chunks[2], so offset the
-                // 1-row cursor rect by the field's line index.
+                // 1-row cursor rect by the field's line index. A row clipped off
+                // a short terminal yields an empty rect, which places no cursor.
                 let row = |offset: u16| Rect {
                     y: chunks[2].y.saturating_add(offset),
-                    height: 1,
+                    height: u16::from(offset < chunks[2].height),
                     ..chunks[2]
                 };
                 if self.add_focused == 0 {
@@ -611,6 +661,130 @@ mod tests {
             dialog.non_git_notice.is_some(),
             "notice should show when the latch can't be read"
         );
+    }
+
+    fn render(d: &mut ProjectsDialog, w: u16, h: u16) -> (Vec<String>, Position) {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::{Backend, TestBackend};
+        use ratatui::Terminal;
+        let theme = load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| d.render(f, f.area(), &theme)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+        let lines = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect();
+        (lines, cursor)
+    }
+
+    fn with_items(d: &mut ProjectsDialog, n: usize) {
+        d.items = (0..n)
+            .map(|i| {
+                Project::new(
+                    format!("proj{i:02}"),
+                    format!("/p/{i}"),
+                    ProjectScope::Global,
+                )
+            })
+            .collect();
+    }
+
+    #[test]
+    #[serial]
+    fn selected_row_past_cap_is_rendered() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let mut dialog = ProjectsDialog::new("test");
+        with_items(&mut dialog, 20);
+
+        let (screen, _) = render(&mut dialog, 80, 40);
+        assert!(screen.iter().any(|l| l.contains("› proj00")));
+        assert!(
+            !screen.iter().any(|l| l.contains("proj19")),
+            "list is capped"
+        );
+
+        for _ in 0..19 {
+            dialog.handle_key(key(KeyCode::Down));
+        }
+        let (screen, _) = render(&mut dialog, 80, 40);
+        assert!(
+            screen.iter().any(|l| l.contains("› proj19")),
+            "selection past the 12-row cap must scroll into view"
+        );
+        assert!(!screen.iter().any(|l| l.contains("proj00")));
+        assert_eq!(dialog.scroll_offset, 8);
+
+        for _ in 0..19 {
+            dialog.handle_key(key(KeyCode::Up));
+        }
+        let (screen, _) = render(&mut dialog, 80, 40);
+        assert!(screen.iter().any(|l| l.contains("› proj00")));
+        assert_eq!(dialog.scroll_offset, 0);
+    }
+
+    #[test]
+    #[serial]
+    fn long_path_input_scrolls_with_hardware_cursor() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let mut dialog = ProjectsDialog::new_adding("test");
+        let long = format!("/very/long/{}END", "x".repeat(200));
+        dialog.add_input = Input::new(long);
+
+        let (screen, cursor) = render(&mut dialog, 100, 40);
+        let row = screen
+            .iter()
+            .position(|l| l.contains("Path: "))
+            .expect("path row drawn");
+        let line = &screen[row];
+        assert!(
+            line.contains("END"),
+            "tail of a long input is visible: {line}"
+        );
+        assert!(!line.contains("/very/long"), "head scrolled off");
+        assert_eq!(cursor.y as usize, row);
+        // The hardware cursor sits on the block drawn right after the text.
+        let block_col = line
+            .chars()
+            .position(|c| c == '█')
+            .expect("block cursor drawn");
+        assert_eq!(cursor.x as usize, block_col);
+    }
+
+    #[test]
+    #[serial]
+    fn tiny_areas_do_not_panic() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        for adding in [false, true] {
+            for n in [0, 30] {
+                for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+                    let mut dialog = if adding {
+                        ProjectsDialog::new_adding("test")
+                    } else {
+                        ProjectsDialog::new("test")
+                    };
+                    with_items(&mut dialog, n);
+                    dialog.selected = n.saturating_sub(1);
+                    dialog.add_input = Input::new("x".repeat(50));
+                    render(&mut dialog, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keep_visible_math() {
+        assert_eq!(keep_visible(0, 0, 0, 5), 0);
+        assert_eq!(keep_visible(0, 5, 10, 5), 1);
+        assert_eq!(keep_visible(4, 2, 10, 5), 2);
+        assert_eq!(keep_visible(9, 9, 10, 5), 5);
     }
 
     #[test]

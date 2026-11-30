@@ -1,6 +1,6 @@
 import { ProfileSelector } from "./ProfileSelector";
 import { SettingsSearch } from "./SettingsSearch";
-import type { SettingsFieldDescriptor } from "../../lib/types";
+import type { ProfileInfo, SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
 
 interface Props {
@@ -15,6 +15,11 @@ interface Props {
   /** CityHall client mode hides the profile switcher (profile management is
    *  not exposed to end users). See #7. */
   hideProfileSelector?: boolean;
+  /** CityHall client mode also filters terminal-only search hits. */
+  cityhall?: boolean;
+  /** Shared profile list owned by SettingsView to keep header & Profiles tab in sync. */
+  profiles?: ProfileInfo[];
+  onProfilesChanged?: () => Promise<void> | void;
 }
 
 // Settings header. The search box takes the flexible middle (full-width row on
@@ -31,6 +36,9 @@ export function SettingsHeader({
   schemaLoading,
   onSearchJump,
   hideProfileSelector = false,
+  cityhall = false,
+  profiles,
+  onProfilesChanged,
 }: Props) {
   return (
     <div
@@ -51,11 +59,16 @@ export function SettingsHeader({
         </span>
       )}
       <div className="basis-full md:basis-auto md:flex-1 md:min-w-0 md:max-w-sm md:ml-auto">
-        <SettingsSearch schema={schema} loading={schemaLoading} onJump={onSearchJump} />
+        <SettingsSearch schema={schema} loading={schemaLoading} onJump={onSearchJump} cityhall={cityhall} />
       </div>
       {!hideProfileSelector && (
         <div className="basis-full flex justify-center overflow-x-auto md:basis-auto md:overflow-visible md:justify-end shrink-0">
-          <ProfileSelector selectedProfile={selectedProfile} onSelect={onSelectProfile} />
+          <ProfileSelector
+            selectedProfile={selectedProfile}
+            onSelect={onSelectProfile}
+            profiles={profiles}
+            onProfilesChanged={onProfilesChanged}
+          />
         </div>
       )}
     </div>

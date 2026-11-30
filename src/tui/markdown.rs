@@ -131,7 +131,11 @@ impl MarkdownBuilder {
                 if let Some(dest) = self.link_dest.take() {
                     let text = std::mem::take(&mut self.link_text);
                     if dest != text && !dest.is_empty() {
-                        self.push_span(&format!(" ({dest})"), Modifier::DIM);
+                        if let Some(cell) = self.table_row.as_mut().and_then(|row| row.last_mut()) {
+                            cell.push_str(&format!(" ({dest})"));
+                        } else {
+                            self.push_span(&format!(" ({dest})"), Modifier::DIM);
+                        }
                     }
                 }
             }
@@ -173,6 +177,9 @@ impl MarkdownBuilder {
             }
             Event::End(TagEnd::Item) => self.flush(),
             Event::Text(text) => {
+                if self.link_dest.is_some() && !self.in_code_block {
+                    self.link_text.push_str(&text);
+                }
                 if let Some(row) = self.table_row.as_mut() {
                     if let Some(cell) = row.last_mut() {
                         cell.push_str(&text);
@@ -180,21 +187,18 @@ impl MarkdownBuilder {
                 } else if self.in_code_block {
                     self.push_code_text(&text);
                 } else {
-                    if self.link_dest.is_some() {
-                        self.link_text.push_str(&text);
-                    }
                     self.push_span(&text, Modifier::empty());
                 }
             }
             Event::Code(text) => {
+                if self.link_dest.is_some() {
+                    self.link_text.push_str(&text);
+                }
                 if let Some(row) = self.table_row.as_mut() {
                     if let Some(cell) = row.last_mut() {
                         cell.push_str(&text);
                     }
                 } else {
-                    if self.link_dest.is_some() {
-                        self.link_text.push_str(&text);
-                    }
                     self.push_span(&text, Modifier::DIM);
                 }
             }
@@ -393,5 +397,47 @@ mod tests {
             wrap_line_into(case.input, case.width, &mut actual);
             assert_eq!(actual, case.expected, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn render_table_cell_links_stay_inside_cell_and_do_not_leak() {
+        let md = "| Name | Link |\n| --- | --- |\n| Docs | [Guide](https://example.com/guide) |\n| Same | [https://a.test](https://a.test) |\n\nAfter table.";
+        let rendered = render(md);
+        let plain: Vec<String> = rendered
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            plain
+                .iter()
+                .any(|l| l == "Docs │ Guide (https://example.com/guide)"),
+            "table link destination must stay inside its table cell: {plain:?}"
+        );
+        assert!(
+            plain.iter().any(|l| l == "Same │ https://a.test"),
+            "matching autolink in table cell should not repeat URL: {plain:?}"
+        );
+        assert_eq!(
+            plain.last().map(String::as_str),
+            Some("After table."),
+            "paragraph after table must not receive leaked URL suffix: {plain:?}"
+        );
+    }
+
+    #[test]
+    fn render_wrapped_handles_zero_width_without_panicking() {
+        let lines = render_wrapped("Hello **world**", 0);
+        assert!(!lines.is_empty());
+        let joined: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(joined.contains("Hello"));
+        assert!(joined.contains("world"));
     }
 }

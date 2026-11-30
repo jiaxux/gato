@@ -54,28 +54,28 @@ pub enum ProfileCommands {
 }
 
 #[tracing::instrument(target = "cli.session", skip_all)]
-pub async fn run(profile: &str, command: Option<ProfileCommands>) -> Result<()> {
+pub fn run(profile: &str, command: Option<ProfileCommands>) -> Result<()> {
     match command {
-        Some(ProfileCommands::List) | None => list_profiles().await,
-        Some(ProfileCommands::Create { name }) => create_profile(&name).await,
-        Some(ProfileCommands::Delete { name }) => delete_profile(&name).await,
+        Some(ProfileCommands::List) | None => list_profiles(),
+        Some(ProfileCommands::Create { name }) => create_profile(&name),
+        Some(ProfileCommands::Delete { name }) => delete_profile(&name),
         Some(ProfileCommands::Rename { old_name, new_name }) => {
-            rename_profile(&old_name, &new_name).await
+            rename_profile(&old_name, &new_name)
         }
         Some(ProfileCommands::Default { name }) => {
             if let Some(n) = name {
-                set_default_profile(&n).await
+                set_default_profile(&n)
             } else {
-                show_default_profile().await
+                show_default_profile()
             }
         }
         Some(ProfileCommands::Show { status_map, json }) => {
-            show_profile_value(profile, status_map.as_deref(), json).await
+            show_profile_value(profile, status_map.as_deref(), json)
         }
     }
 }
 
-async fn list_profiles() -> Result<()> {
+fn list_profiles() -> Result<()> {
     let profiles = session::list_profiles()?;
 
     if profiles.is_empty() {
@@ -99,20 +99,20 @@ async fn list_profiles() -> Result<()> {
     Ok(())
 }
 
-async fn create_profile(name: &str) -> Result<()> {
+fn create_profile(name: &str) -> Result<()> {
     session::create_profile(name)?;
     println!("✓ Created profile: {}", name);
     println!("  Use with: gato -p {}", name);
     Ok(())
 }
 
-async fn rename_profile(old_name: &str, new_name: &str) -> Result<()> {
+fn rename_profile(old_name: &str, new_name: &str) -> Result<()> {
     session::rename_profile(old_name, new_name)?;
     println!("✓ Renamed profile: {} -> {}", old_name, new_name);
     Ok(())
 }
 
-async fn delete_profile(name: &str) -> Result<()> {
+fn delete_profile(name: &str) -> Result<()> {
     print!(
         "Are you sure you want to delete profile '{}'? This will remove all sessions in this profile. [y/N] ",
         name
@@ -132,7 +132,7 @@ async fn delete_profile(name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn show_default_profile() -> Result<()> {
+fn show_default_profile() -> Result<()> {
     println!(
         "Default profile: {}",
         session::config::resolve_default_profile()
@@ -140,7 +140,7 @@ async fn show_default_profile() -> Result<()> {
     Ok(())
 }
 
-async fn set_default_profile(name: &str) -> Result<()> {
+fn set_default_profile(name: &str) -> Result<()> {
     // Verify profile exists
     let profiles = session::list_profiles()?;
     if !profiles.contains(&name.to_string()) {
@@ -152,7 +152,7 @@ async fn set_default_profile(name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn show_profile_value(profile: &str, status_map: Option<&str>, json: bool) -> Result<()> {
+fn show_profile_value(profile: &str, status_map: Option<&str>, json: bool) -> Result<()> {
     let Some(agent) = status_map else {
         bail!("nothing to show; pass --status-map <agent>");
     };
@@ -161,7 +161,7 @@ async fn show_profile_value(profile: &str, status_map: Option<&str>, json: bool)
     let map = crate::agents::effective_status_map(&config, agent)?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&map)?);
+        super::output::print_json(&map)?;
     } else {
         for (event, status) in map {
             println!("{} = {}", event, status.as_str());

@@ -269,7 +269,14 @@ impl SettingField {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        match (&self.kind, &self.value) {
+        self.validate_candidate(&self.value)
+    }
+
+    /// Validate a candidate value against this field's rules without mutating
+    /// `self.value`, so cancelling an edit after a validation failure rolls
+    /// back cleanly.
+    pub(super) fn validate_candidate(&self, candidate: &FieldValue) -> Result<(), String> {
+        match (&self.kind, candidate) {
             // Snooze has a domain-specific message; defer to its validator.
             (FieldKind::Schema { section, field, .. }, FieldValue::Number(n))
                 if section == "session" && field == "snooze_duration_minutes" =>
@@ -295,6 +302,30 @@ impl SettingField {
                     Ok(_) => Err("Must be a JSON object (agent -> value)".to_string()),
                     Err(e) => Err(format!("Invalid JSON: {e}")),
                 }
+            }
+            // ObjectList is edited as raw compact JSON in a single-line Text
+            // input; parse as a JSON array before running schema validation so
+            // `ValidationKind::ObjectList` sees an array rather than a string.
+            (
+                FieldKind::Schema {
+                    widget: WidgetKind::ObjectList { .. },
+                    validation,
+                    ..
+                },
+                FieldValue::Text(s),
+            ) => {
+                let trimmed = s.trim();
+                let parsed = if trimmed.is_empty() {
+                    json!([])
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(v) if v.is_array() => v,
+                        Ok(_) => return Err("Must be a JSON array".to_string()),
+                        Err(e) => return Err(format!("Invalid JSON: {e}")),
+                    }
+                };
+                crate::session::settings_schema::validate_value(validation, &parsed)
+                    .map_err(|e| e.reason)
             }
             // Sound files must exist on disk if named.
             (FieldKind::Schema { section, .. }, FieldValue::OptionalText(Some(name)))
@@ -442,10 +473,12 @@ fn value_from_json(widget: &WidgetKind, current: Option<&Value>) -> FieldValue {
             FieldValue::Text(current.as_str().unwrap_or("").to_string())
         }
         WidgetKind::ObjectList { .. } => {
+            // Compact single-line JSON so it fits in the single-line Text input
+            // without embedded newlines (matching acp-defaults / smart-rename-model).
             let text = if current.is_null() {
                 "[]".to_string()
             } else {
-                serde_json::to_string_pretty(current).unwrap_or_else(|_| "[]".to_string())
+                serde_json::to_string(current).unwrap_or_else(|_| "[]".to_string())
             };
             FieldValue::Text(text)
         }
@@ -620,7 +653,15 @@ fn schema_value_to_json(
         // and surfaces as a validation error rather than corrupting the row).
         (WidgetKind::DynamicSelect { .. } | WidgetKind::Cron, FieldValue::Text(s)) => json!(s),
         (WidgetKind::ObjectList { .. }, FieldValue::Text(s)) => {
-            serde_json::from_str::<Value>(s).unwrap_or(Value::Null)
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                json!([])
+            } else {
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) if v.is_array() => v,
+                    _ => Value::Null,
+                }
+            }
         }
         (WidgetKind::Custom { id }, value) => custom_value_to_json(id, value),
         _ => Value::Null,
@@ -717,9 +758,62 @@ pub fn build_fields_for_category(
         effective_json: &effective_json,
     };
 
+    let schema = if category == SettingsCategory::Hooks {
+        Vec::new()
+    } else {
+        crate::session::settings_schema::runtime_schema()
+    };
+    build_fields_for_category_with_ctx(category, &ctx, overrides, &schema)
+}
+
+/// Build fields for multiple categories in one pass, serializing `base` and
+/// `overrides` and loading `runtime_schema()` once instead of once per
+/// category. Used when snapshotting searchable fields on `open_search()`.
+pub(super) fn build_fields_for_categories(
+    categories: &[SettingsCategory],
+    scope: SettingsScope,
+    base: &Config,
+    overrides: &ProfileConfig,
+) -> Vec<(SettingsCategory, Vec<SettingField>)> {
+    let base_json = serde_json::to_value(base).unwrap_or_else(|_| json!({}));
+    let over_json = serde_json::to_value(overrides).unwrap_or_else(|_| json!({}));
+    let effective_json = match scope {
+        SettingsScope::Global => base_json.clone(),
+        SettingsScope::Profile | SettingsScope::Repo => {
+            let mut merged = base_json.clone();
+            merge_json(&mut merged, &over_json);
+            merged
+        }
+    };
+
+    let ctx = BuildCtx {
+        scope,
+        base_json: &base_json,
+        over_json: &over_json,
+        effective_json: &effective_json,
+    };
+
+    let schema = crate::session::settings_schema::runtime_schema();
+    categories
+        .iter()
+        .map(|&category| {
+            let rows = build_fields_for_category_with_ctx(category, &ctx, overrides, &schema);
+            (category, rows)
+        })
+        .collect()
+}
+
+fn build_fields_for_category_with_ctx(
+    category: SettingsCategory,
+    ctx: &BuildCtx,
+    overrides: &ProfileConfig,
+    schema: &[FieldDescriptor],
+) -> Vec<SettingField> {
+    let scope = ctx.scope;
+
     // Lifecycle hooks are the entire Hooks tab (not schema-backed).
     if category == SettingsCategory::Hooks {
-        return build_hook_rows(&ctx);
+        return build_hook_rows(ctx);
     }
 
     let mut primary: Vec<SettingField> = Vec::new();
@@ -741,8 +835,8 @@ pub fn build_fields_for_category(
         });
     }
 
-    for desc in crate::session::settings_schema::runtime_schema()
-        .into_iter()
+    for desc in schema
+        .iter()
         .filter(|d| d.category == category.schema_name())
         // Global-only fields (e.g. the theme) are not profile-overridable, so
         // only surface them under Global scope. Otherwise a Profile/Repo edit
@@ -760,10 +854,10 @@ pub fn build_fields_for_category(
     {
         // The per-target logging matrix expands one descriptor into N rows.
         if matches!(&desc.widget, WidgetKind::Custom { id } if id == "logging-targets") {
-            primary.extend(build_logging_target_rows(category, &ctx));
+            primary.extend(build_logging_target_rows(category, ctx));
             continue;
         }
-        let row = build_schema_row(category, &desc, &ctx);
+        let row = build_schema_row(category, desc, ctx);
         if desc.advanced {
             advanced.push(row);
         } else {
@@ -773,7 +867,7 @@ pub fn build_fields_for_category(
 
     // Host environment list lives in the Session tab (root-level Config field).
     if category == SettingsCategory::Session {
-        primary.push(build_host_environment_row(&ctx));
+        primary.push(build_host_environment_row(ctx));
     }
 
     if advanced.is_empty() {
@@ -1715,5 +1809,91 @@ mod tests {
             repo_fields.is_empty(),
             "Repo scope must not expose mux or tmux fields"
         );
+    }
+
+    #[test]
+    fn object_list_serializes_single_line_and_validates_as_json_array() {
+        use crate::session::settings_schema::{ObjectFieldDescriptor, ObjectFieldWidget};
+
+        let item_fields = vec![ObjectFieldDescriptor {
+            field: "name".to_string(),
+            label: "Name".to_string(),
+            description: String::new(),
+            widget: ObjectFieldWidget::Text {
+                multiline: false,
+                mono: false,
+            },
+            required: true,
+            validation: ValidationKind::NonEmptyString,
+            default: None,
+        }];
+        let widget = WidgetKind::ObjectList {
+            id_field: "id".to_string(),
+            fields: item_fields.clone(),
+            min_items: None,
+            max_items: None,
+        };
+        let validation = ValidationKind::ObjectList {
+            id_field: "id".to_string(),
+            fields: item_fields,
+            min_items: None,
+            max_items: None,
+        };
+
+        // Compact single-line JSON (no embedded newlines in single-line Text).
+        let current = json!([{"id": "a", "name": "Alpha"}]);
+        let fv = value_from_json(&widget, Some(&current));
+        let FieldValue::Text(serialized) = &fv else {
+            panic!("ObjectList must build a Text field");
+        };
+        assert!(
+            !serialized.contains('\n'),
+            "ObjectList text must be single-line JSON, got {serialized:?}"
+        );
+        assert_eq!(
+            schema_value_to_json(&widget, "plugin:test", "items", &fv),
+            current
+        );
+
+        let mut field = SettingField {
+            kind: FieldKind::Schema {
+                section: "plugin:test".to_string(),
+                field: "items".to_string(),
+                widget: widget.clone(),
+                validation,
+                profile_overridable: false,
+            },
+            label: "Items".to_string(),
+            description: String::new(),
+            value: fv,
+            category: SettingsCategory::Plugins,
+            has_override: false,
+            inherited_display: None,
+        };
+        assert!(
+            field.validate().is_ok(),
+            "valid JSON array should pass ObjectList validation: {:?}",
+            field.validate()
+        );
+
+        // Empty array and empty text validate cleanly when min_items is None.
+        field.value = FieldValue::Text("[]".to_string());
+        assert!(field.validate().is_ok());
+        field.value = FieldValue::Text("  ".to_string());
+        assert!(field.validate().is_ok());
+        assert_eq!(
+            schema_value_to_json(&widget, "plugin:test", "items", &field.value),
+            json!([])
+        );
+
+        // Non-array JSON and invalid JSON are rejected.
+        field.value = FieldValue::Text("{\"id\":\"a\"}".to_string());
+        assert!(field.validate().unwrap_err().contains("JSON array"));
+        field.value = FieldValue::Text("[not-json".to_string());
+        assert!(field.validate().unwrap_err().contains("Invalid JSON"));
+
+        // Schema item validation runs against the parsed array.
+        field.value = FieldValue::Text(r#"[{"id":"a"}]"#.to_string());
+        assert!(field.validate().unwrap_err().contains("missing required"));
     }
 }

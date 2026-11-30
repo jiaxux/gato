@@ -112,17 +112,22 @@ fn not_in_discriminants_clause(discriminants: &[&str]) -> (String, Vec<String>) 
     (fragment, values)
 }
 
-/// Open or create the database at `db_path` and ensure `schema`'s tables
-/// and indexes exist. WAL mode is enabled so a writer (append path) and a
-/// reader (replay) don't block each other.
-pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
+fn ensure_db_parent_dir(db_path: &Path) -> Result<()> {
     if let Some(parent) = db_path.parent() {
-        if !parent.exists() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("create parent dir for event log at {}", parent.display())
             })?;
         }
     }
+    Ok(())
+}
+
+/// Open or create the database at `db_path` and ensure `schema`'s tables
+/// and indexes exist. WAL mode is enabled so a writer (append path) and a
+/// reader (replay) don't block each other.
+pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
+    ensure_db_parent_dir(db_path)?;
     let conn = Connection::open(db_path)
         .with_context(|| format!("open event log at {}", db_path.display()))?;
     conn.pragma_update(None, "journal_mode", "WAL")
@@ -192,31 +197,55 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
 /// derives each row's discriminant the same way [`discriminant_of`] does (the
 /// text between the first two double quotes of the externally-tagged JSON),
 /// so historical and freshly-inserted rows agree.
-fn ensure_discriminant_column(conn: &Connection, events: &str) -> Result<()> {
-    let has_column: bool = conn
+fn table_has_discriminant_column(conn: &Connection, events: &str) -> Result<bool> {
+    let count: i64 = conn
         .query_row(
             &format!(
                 "SELECT COUNT(*) FROM pragma_table_info('{events}') WHERE name = 'discriminant'"
             ),
             [],
-            |row| row.get::<_, i64>(0),
+            |row| row.get(0),
         )
-        .map(|count| count > 0)
-        .unwrap_or(false);
-    if !has_column {
-        conn.execute_batch(&format!(
-            "BEGIN;
-             ALTER TABLE {events} ADD COLUMN discriminant TEXT;
-             UPDATE {events}
-                SET discriminant = substr(
-                    event_json,
-                    instr(event_json, '\"') + 1,
-                    instr(substr(event_json, instr(event_json, '\"') + 1), '\"') - 1
-                )
-              WHERE discriminant IS NULL AND instr(event_json, '\"') > 0;
-             COMMIT;"
-        ))
-        .context("backfill discriminant column")?;
+        .with_context(|| format!("inspect columns for {events}"))?;
+    Ok(count > 0)
+}
+
+fn ensure_discriminant_column(conn: &Connection, events: &str) -> Result<()> {
+    if !table_has_discriminant_column(conn, events)? {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .context("begin discriminant column migration")?;
+        let migrate_result = (|| -> Result<()> {
+            // Re-check inside the write transaction in case a concurrent
+            // `open()` just added and backfilled the column.
+            if !table_has_discriminant_column(conn, events)? {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {events} ADD COLUMN discriminant TEXT;
+                     UPDATE {events}
+                        SET discriminant = CASE
+                            WHEN instr(event_json, '\"') > 0
+                                 AND instr(substr(event_json, instr(event_json, '\"') + 1), '\"') > 0
+                            THEN substr(
+                                event_json,
+                                instr(event_json, '\"') + 1,
+                                instr(substr(event_json, instr(event_json, '\"') + 1), '\"') - 1
+                            )
+                            ELSE ''
+                        END
+                      WHERE discriminant IS NULL;"
+                ))
+                .context("backfill discriminant column")?;
+            }
+            Ok(())
+        })();
+        match migrate_result {
+            Ok(()) => conn
+                .execute_batch("COMMIT;")
+                .context("commit discriminant column migration")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
     }
     conn.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS idx_{events}_session_discriminant_seq
@@ -393,7 +422,11 @@ pub fn prune_retention(
         "DELETE FROM {attachments}
          WHERE session_id = ?1
            AND seq <= ?2
-           AND seq NOT IN (SELECT seq FROM {events} WHERE session_id = ?1)"
+           AND NOT EXISTS (
+               SELECT 1 FROM {events} e
+                WHERE e.session_id = {attachments}.session_id
+                  AND e.seq = {attachments}.seq
+           )"
     );
     if let Err(e) = conn
         .prepare_cached(&prune_att_sql)
@@ -516,7 +549,7 @@ pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> 
         "SELECT session_id, MAX(seq) FROM {} GROUP BY session_id",
         schema.events_table()
     );
-    let mut stmt = match conn.prepare(&sql) {
+    let mut stmt = match conn.prepare_cached(&sql) {
         Ok(s) => s,
         Err(e) => {
             warn!(target: "events", "prepare all_topic_seqs: {e}");
@@ -534,8 +567,19 @@ pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> 
             return Vec::new();
         }
     };
-    rows.filter_map(|r| r.ok()).collect()
+    let mut out = Vec::new();
+    for r in rows {
+        match r {
+            Ok(pair) => out.push(pair),
+            Err(e) => warn!(target: "events", "all_topic_seqs row: {e}"),
+        }
+    }
+    out
 }
+
+/// Conservative parameter cap per SQL query to stay well below SQLite's
+/// `SQLITE_MAX_VARIABLE_NUMBER` (999 on older builds, 32766 on modern builds).
+const MAX_SQL_TOPIC_CHUNK: usize = 500;
 
 /// Most recent `created_at` per topic among `topics`, excluding events
 /// whose payload matches one of `excluded_prefixes`. Topics with no
@@ -550,42 +594,47 @@ pub fn last_event_at_for_topics(
     if topics.is_empty() {
         return out;
     }
-    let placeholders = std::iter::repeat_n("?", topics.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let (clauses, values) = not_in_discriminants_clause(excluded_prefixes);
-    let sql = format!(
-        "SELECT session_id, MAX(created_at) FROM {events}
-         WHERE session_id IN ({placeholders})
-           {clauses}
-         GROUP BY session_id",
-        events = schema.events_table(),
-    );
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(target: "events", "last_event_at_for_topics prepare: {e}");
-            return out;
-        }
-    };
-    // Positional params: the IN(...) topics first, then the excluded discriminants.
-    let mut bind: Vec<Value> = topics.iter().map(|t| Value::Text(t.clone())).collect();
-    bind.extend(values.into_iter().map(Value::Text));
-    let rows = stmt.query_map(params_from_iter(bind), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    });
-    match rows {
-        Ok(iter) => {
-            for r in iter {
-                match r {
-                    Ok((topic, created_at)) => {
-                        out.insert(topic, created_at);
+    let (clauses, excluded_values) = not_in_discriminants_clause(excluded_prefixes);
+    let chunk_size = MAX_SQL_TOPIC_CHUNK
+        .min(900usize.saturating_sub(excluded_values.len()))
+        .max(1);
+    for chunk in topics.chunks(chunk_size) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT session_id, MAX(created_at) FROM {events}
+             WHERE session_id IN ({placeholders})
+               {clauses}
+             GROUP BY session_id",
+            events = schema.events_table(),
+        );
+        let mut stmt = match conn.prepare_cached(&sql) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(target: "events", "last_event_at_for_topics prepare: {e}");
+                return out;
+            }
+        };
+        // Positional params: the IN(...) topics first, then the excluded discriminants.
+        let mut bind: Vec<Value> = chunk.iter().map(|t| Value::Text(t.clone())).collect();
+        bind.extend(excluded_values.iter().cloned().map(Value::Text));
+        let rows = stmt.query_map(params_from_iter(bind), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        });
+        match rows {
+            Ok(iter) => {
+                for r in iter {
+                    match r {
+                        Ok((topic, created_at)) => {
+                            out.insert(topic, created_at);
+                        }
+                        Err(e) => warn!(target: "events", "last_event_at_for_topics row: {e}"),
                     }
-                    Err(e) => warn!(target: "events", "last_event_at_for_topics row: {e}"),
                 }
             }
+            Err(e) => warn!(target: "events", "last_event_at_for_topics query: {e}"),
         }
-        Err(e) => warn!(target: "events", "last_event_at_for_topics query: {e}"),
     }
     out
 }
@@ -612,9 +661,8 @@ pub fn insert_attachment(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         schema.attachments_table()
     );
-    if let Err(e) = conn.execute(
-        &sql,
-        params![
+    let res = conn.prepare_cached(&sql).and_then(|mut stmt| {
+        stmt.execute(params![
             topic,
             seq as i64,
             attachment_id,
@@ -623,8 +671,9 @@ pub fn insert_attachment(
             name,
             data,
             created_at
-        ],
-    ) {
+        ])
+    });
+    if let Err(e) = res {
         warn!(
             target: "events",
             topic = %topic,
@@ -639,13 +688,14 @@ pub fn insert_attachment(
 /// Drop all attachment blobs owned by one event seq (a rollback when the
 /// owning event could not be durably persisted).
 pub fn delete_attachments_for_seq(conn: &Connection, schema: &Schema, topic: &str, seq: u64) {
-    if let Err(e) = conn.execute(
-        &format!(
-            "DELETE FROM {} WHERE session_id = ?1 AND seq = ?2",
-            schema.attachments_table()
-        ),
-        params![topic, seq as i64],
-    ) {
+    let sql = format!(
+        "DELETE FROM {} WHERE session_id = ?1 AND seq = ?2",
+        schema.attachments_table()
+    );
+    if let Err(e) = conn
+        .prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.execute(params![topic, seq as i64]))
+    {
         warn!(
             target: "events",
             topic = %topic,
@@ -709,9 +759,8 @@ pub fn insert_pending_attachment(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         schema.pending_attachments_table()
     );
-    if let Err(e) = conn.execute(
-        &sql,
-        params![
+    let res = conn.prepare_cached(&sql).and_then(|mut stmt| {
+        stmt.execute(params![
             topic,
             ref_id,
             attachment_id,
@@ -720,8 +769,9 @@ pub fn insert_pending_attachment(
             name,
             data,
             created_at
-        ],
-    ) {
+        ])
+    });
+    if let Err(e) = res {
         warn!(
             target: "events",
             topic = %topic,
@@ -750,7 +800,7 @@ pub fn load_pending_attachments_for_ref(
          ORDER BY rowid",
         schema.pending_attachments_table()
     );
-    let mut stmt = match conn.prepare(&sql) {
+    let mut stmt = match conn.prepare_cached(&sql) {
         Ok(s) => s,
         Err(e) => {
             warn!(target: "events", topic = %topic, "prepare load pending attachments: {e}");
@@ -767,7 +817,18 @@ pub fn load_pending_attachments_for_ref(
         ))
     });
     match rows {
-        Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
+        Ok(iter) => {
+            let mut out = Vec::new();
+            for r in iter {
+                match r {
+                    Ok(item) => out.push(item),
+                    Err(e) => {
+                        warn!(target: "events", topic = %topic, "load pending attachments row: {e}")
+                    }
+                }
+            }
+            out
+        }
         Err(e) => {
             warn!(target: "events", topic = %topic, "load pending attachments: {e}");
             Vec::new()
@@ -783,13 +844,14 @@ pub fn delete_pending_attachments_for_ref(
     topic: &str,
     ref_id: &str,
 ) {
-    if let Err(e) = conn.execute(
-        &format!(
-            "DELETE FROM {} WHERE session_id = ?1 AND ref_id = ?2",
-            schema.pending_attachments_table()
-        ),
-        params![topic, ref_id],
-    ) {
+    let sql = format!(
+        "DELETE FROM {} WHERE session_id = ?1 AND ref_id = ?2",
+        schema.pending_attachments_table()
+    );
+    if let Err(e) = conn
+        .prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.execute(params![topic, ref_id]))
+    {
         warn!(
             target: "events",
             topic = %topic,
@@ -807,16 +869,14 @@ pub fn pending_attachment_bytes_for_session(
     schema: &Schema,
     topic: &str,
 ) -> u64 {
-    conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM {} WHERE session_id = ?1",
-            schema.pending_attachments_table()
-        ),
-        params![topic],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|n| n.max(0) as u64)
-    .unwrap_or(0)
+    let sql = format!(
+        "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM {} WHERE session_id = ?1",
+        schema.pending_attachments_table()
+    );
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.query_row(params![topic], |row| row.get::<_, i64>(0)))
+        .map(|n| n.max(0) as u64)
+        .unwrap_or(0)
 }
 
 /// Prune pending attachments whose `created_at` is at or before `cutoff_ms`,
@@ -827,13 +887,14 @@ pub fn prune_pending_attachments_older_than(
     schema: &Schema,
     cutoff_ms: i64,
 ) -> usize {
-    match conn.execute(
-        &format!(
-            "DELETE FROM {} WHERE created_at <= ?1",
-            schema.pending_attachments_table()
-        ),
-        params![cutoff_ms],
-    ) {
+    let sql = format!(
+        "DELETE FROM {} WHERE created_at <= ?1",
+        schema.pending_attachments_table()
+    );
+    match conn
+        .prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.execute(params![cutoff_ms]))
+    {
         Ok(n) => n,
         Err(e) => {
             warn!(target: "events", "prune pending attachments: {e}");
@@ -842,41 +903,50 @@ pub fn prune_pending_attachments_older_than(
     }
 }
 
-/// Drop every event and attachment for `topic`. Returns the number of event
-/// rows deleted.
+/// Drop every event and attachment for `topic` atomically within a savepoint.
+/// Returns the number of event rows deleted.
 pub fn delete_topic(conn: &Connection, schema: &Schema, topic: &str) -> usize {
-    let deleted = match conn.execute(
-        &format!(
+    if let Err(e) = conn.execute_batch("SAVEPOINT delete_topic_sp;") {
+        warn!(target: "events", "begin delete_topic {topic}: {e}");
+        return 0;
+    }
+    let res = (|| -> rusqlite::Result<usize> {
+        let ev_sql = format!(
             "DELETE FROM {} WHERE session_id = ?1",
             schema.events_table()
-        ),
-        params![topic],
-    ) {
-        Ok(n) => n,
-        Err(e) => {
-            warn!(target: "events", "delete {topic}: {e}");
-            0
-        }
-    };
-    if let Err(e) = conn.execute(
-        &format!(
+        );
+        let deleted = conn.prepare_cached(&ev_sql)?.execute(params![topic])?;
+        let att_sql = format!(
             "DELETE FROM {} WHERE session_id = ?1",
             schema.attachments_table()
-        ),
-        params![topic],
-    ) {
-        warn!(target: "events", "delete attachments {topic}: {e}");
-    }
-    if let Err(e) = conn.execute(
-        &format!(
+        );
+        conn.prepare_cached(&att_sql)?.execute(params![topic])?;
+        let pend_sql = format!(
             "DELETE FROM {} WHERE session_id = ?1",
             schema.pending_attachments_table()
-        ),
-        params![topic],
-    ) {
-        warn!(target: "events", "delete pending attachments {topic}: {e}");
+        );
+        conn.prepare_cached(&pend_sql)?.execute(params![topic])?;
+        Ok(deleted)
+    })();
+    match res {
+        Ok(deleted) => {
+            if let Err(e) = conn.execute_batch("RELEASE SAVEPOINT delete_topic_sp;") {
+                warn!(target: "events", "release delete_topic {topic}: {e}");
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT delete_topic_sp; RELEASE SAVEPOINT delete_topic_sp;",
+                );
+                return 0;
+            }
+            deleted
+        }
+        Err(e) => {
+            warn!(target: "events", "delete_topic {topic}: {e}");
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT delete_topic_sp; RELEASE SAVEPOINT delete_topic_sp;",
+            );
+            0
+        }
     }
-    deleted
 }
 
 #[cfg(test)]
@@ -1310,5 +1380,85 @@ mod tests {
                 .any(|n| n == "idx_demo_events_session_discriminant_seq"),
             "discriminant index should exist, got: {index_names:?}"
         );
+    }
+
+    #[test]
+    fn ensure_db_parent_dir_handles_relative_filename() {
+        ensure_db_parent_dir(Path::new("rel.db"))
+            .expect("relative filename with empty parent must not fail ENOENT");
+    }
+
+    #[test]
+    fn concurrent_open_on_legacy_db_backfills_discriminant_including_malformed_json() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy.db");
+        let schema = Schema::new("demo").unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE demo_events (
+                     session_id TEXT NOT NULL,
+                     seq INTEGER NOT NULL,
+                     event_json TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (session_id, seq)
+                 );
+                 INSERT INTO demo_events VALUES ('s1', 1, '{\"TurnDone\":{}}', 100);
+                 INSERT INTO demo_events VALUES ('s1', 2, '\"Unterminated', 101);
+                 INSERT INTO demo_events VALUES ('s1', 3, '12345', 102);",
+            )
+            .unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = barrier.clone();
+            let p = db_path.clone();
+            let s = schema.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                open(&p, &s).expect("concurrent legacy open must succeed");
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let conn = open(&db_path, &schema).unwrap();
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT seq, discriminant FROM demo_events ORDER BY seq")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (1, "TurnDone".to_string()),
+                (2, "".to_string()),
+                (3, "".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn last_event_at_for_topics_chunks_large_topic_lists() {
+        let schema = Schema::new("demo").unwrap();
+        let conn = mem(&schema);
+        let topics: Vec<String> = (0..1100).map(|i| format!("topic-{i}")).collect();
+        insert_event(&conn, &schema, "topic-0", 1, r#"{"Msg":1}"#, 100).unwrap();
+        insert_event(&conn, &schema, "topic-600", 1, r#"{"Msg":2}"#, 200).unwrap();
+        insert_event(&conn, &schema, "topic-1099", 1, r#"{"Msg":3}"#, 300).unwrap();
+
+        let result = last_event_at_for_topics(&conn, &schema, &topics, &["Ping"]);
+        assert_eq!(result.get("topic-0"), Some(&100));
+        assert_eq!(result.get("topic-600"), Some(&200));
+        assert_eq!(result.get("topic-1099"), Some(&300));
+        assert_eq!(result.len(), 3);
     }
 }

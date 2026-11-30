@@ -6,7 +6,7 @@
 // error body so users still see where the message came from. See
 // issue #1090.
 
-export interface ParsedToolError {
+interface ParsedToolError {
   /** The unwrapped error message (whitespace-trimmed). Empty when the
    *  adapter sent `is_error: true` with no body. */
   body: string;

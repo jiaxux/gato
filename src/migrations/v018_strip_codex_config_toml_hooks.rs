@@ -69,7 +69,6 @@
 
 use anyhow::Result;
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -91,7 +90,7 @@ pub fn run() -> Result<()> {
 pub(crate) fn run_in(home: &Path, app_dir: &Path) -> Result<()> {
     // Default env (no overrides) seeds the scan with `<home>/.codex/config.toml`.
     let mut env_lists: Vec<Vec<String>> = vec![Vec::new()];
-    env_lists.extend(collect_env_lists(app_dir));
+    env_lists.extend(super::helpers::collect_env_lists(app_dir));
 
     debug!(
         target: "migrations.v018",
@@ -156,43 +155,6 @@ pub(crate) fn run_in(home: &Path, app_dir: &Path) -> Result<()> {
 
     info!(target: "migrations.v018", count = stripped, "v018: done");
     Ok(())
-}
-
-/// Read `environment` arrays from raw TOML (global config + each profile).
-/// Mirrors `v015::collect_env_lists`: migrations run before the live
-/// process commits to the current `Config` schema, so we deliberately
-/// avoid `Config::load()` here. If the `environment` schema key is renamed,
-/// both this and `crate::hooks::targets::collect_env_lists_from_session` must update.
-fn collect_env_lists(app_dir: &Path) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    if let Some(env) = read_environment_from_toml(&app_dir.join("config.toml")) {
-        out.push(env);
-    }
-    let profiles_dir = app_dir.join("profiles");
-    let Ok(entries) = fs::read_dir(&profiles_dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if let Some(env) = read_environment_from_toml(&entry.path().join("config.toml")) {
-                out.push(env);
-            }
-        }
-    }
-    out
-}
-
-/// Best-effort `environment = [...]` extractor. Returns `None` on any
-/// I/O or parse failure (warn-and-continue convention).
-fn read_environment_from_toml(path: &Path) -> Option<Vec<String>> {
-    let content = fs::read_to_string(path).ok()?;
-    let table: toml::Value = toml::from_str(&content).ok()?;
-    let env = table.get("environment")?.as_array()?;
-    Some(
-        env.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-    )
 }
 
 #[cfg(test)]

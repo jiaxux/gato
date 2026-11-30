@@ -309,6 +309,9 @@ impl TranscriptModel {
                 tool_call_id,
                 content,
             } => {
+                if self.elicitation_tool_ids.contains(tool_call_id) {
+                    return Vec::new();
+                }
                 // Latest snapshot wins (per ACP, content is a replacement).
                 // Buffered until completion / sweep; no row of its own.
                 self.tool_outputs
@@ -626,6 +629,11 @@ impl TranscriptModel {
         started_at: Option<DateTime<Utc>>,
         diffs: Option<&[super::state::DiffPreview]>,
     ) -> Vec<TranscriptDelta> {
+        // An AskUserQuestion tool call is owned by its elicitation card; a late
+        // update must not resurrect a phantom tool row.
+        if self.elicitation_tool_ids.contains(tool_call_id) {
+            return Vec::new();
+        }
         // An update with no preceding start would be dropped; synthesize one so
         // the update lands and a card renders (#1713). The synth carries the
         // update's fields directly, so no follow-up patch is needed.
@@ -720,6 +728,7 @@ impl TranscriptModel {
             }
         });
         self.open_tools.remove(tool_call_id);
+        self.tool_outputs.remove(tool_call_id);
         if !removed.is_empty() {
             self.row_ids.clear();
             self.tool_start_index.clear();
@@ -899,7 +908,7 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
 /// `?view=rows` page cannot clobber a richer start already buffered
 /// (#1713/#2711). Idempotent, so it absorbs the WS/replay overlap without a
 /// seq gate.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: TranscriptRow) {
     let Some(idx) = rows.iter().position(|r| r.id == incoming.id) else {
         rows.push(incoming);
@@ -919,18 +928,6 @@ pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: Tra
         }
     }
     rows[idx] = incoming;
-}
-
-/// Replace the row with `row.id` by the server's authoritative new row (a
-/// `Patch` delta carries the full row), appending when the id is absent
-/// (e.g. a Patch that lands before its Append after a reconnect). The Rust
-/// twin of the web's `patchServerRow`.
-#[allow(dead_code)]
-pub(crate) fn patch_transcript_row(rows: &mut Vec<TranscriptRow>, row: TranscriptRow) {
-    match rows.iter().position(|r| r.id == row.id) {
-        Some(idx) => rows[idx] = row,
-        None => rows.push(row),
-    }
 }
 
 /// O(1) indexed counterpart to `upsert_transcript_row`, maintaining a
@@ -2182,5 +2179,69 @@ mod tests {
         patch_transcript_row_indexed(&mut rows, &mut index, msg2);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].text, "v2");
+    }
+
+    #[test]
+    fn late_tool_call_updated_after_elicitation_stays_suppressed() {
+        use super::super::approvals::Nonce;
+        use super::super::elicitations::Elicitation;
+
+        let mut f = TranscriptModel::new();
+        f.apply_event(
+            1,
+            &Event::ToolCallStarted {
+                tool_call: tool("tc-ask", "AskUserQuestion"),
+            },
+        );
+        f.apply_event(
+            2,
+            &Event::ToolCallContent {
+                tool_call_id: "tc-ask".into(),
+                content: "buffered output".into(),
+            },
+        );
+        let removed = f.apply_event(
+            3,
+            &Event::ElicitationRequested {
+                elicitation: Elicitation {
+                    nonce: Nonce("n1".into()),
+                    message: "Choose one".into(),
+                    title: None,
+                    description: None,
+                    tool_call_id: Some("tc-ask".into()),
+                    questions: Vec::new(),
+                    requested_at: at(10),
+                    resolved: None,
+                },
+            },
+        );
+        assert_eq!(removed.len(), 1);
+        assert!(f.rows().is_empty());
+        assert!(!f.tool_outputs.contains_key("tc-ask"));
+
+        // A late ToolCallUpdated must not resurrect a ToolStart row or re-open the tool.
+        let late = f.apply_event(
+            4,
+            &Event::ToolCallUpdated {
+                tool_call_id: "tc-ask".into(),
+                title: Some("AskUserQuestion updated".into()),
+                args_preview: Some("{}".into()),
+                started_at: Some(at(11)),
+                diffs: None,
+            },
+        );
+        assert!(late.is_empty());
+        assert!(f.rows().is_empty());
+        assert!(f.open_tools.is_empty());
+
+        // Turn end must not sweep a phantom ToolStopped row either.
+        let end = f.apply_event(
+            5,
+            &Event::Stopped {
+                reason: "end_turn".into(),
+            },
+        );
+        assert!(end.is_empty());
+        assert!(f.rows().is_empty());
     }
 }

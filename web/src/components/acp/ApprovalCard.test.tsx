@@ -240,6 +240,42 @@ describe("ApprovalCard (benign)", () => {
     });
     expect(screen.getByText(/Could not reach the server/i)).toBeTruthy();
   });
+
+  it("re-enables Allow after a rejected onResolve so the user can retry", async () => {
+    const onResolve = vi.fn().mockRejectedValueOnce(new Error("network")).mockResolvedValueOnce(undefined);
+    render(<ApprovalCard approval={makeApproval()} onResolve={onResolve} />);
+    await act(async () => {
+      fireEvent.click(screen.getByText("Allow"));
+    });
+    expect(screen.getByText(/Could not reach the server/i)).toBeTruthy();
+    const allow = screen.getByRole("button", { name: "Allow" }) as HTMLButtonElement;
+    expect(allow.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(allow);
+    });
+    expect(onResolve).toHaveBeenCalledTimes(2);
+    expect(onResolve).toHaveBeenLastCalledWith("Allow");
+  });
+
+  it("disables every action while a resolve is in flight", async () => {
+    let settle: () => void = () => {};
+    const onResolve = vi.fn(
+      () =>
+        new Promise<void>((r) => {
+          settle = r;
+        }),
+    );
+    render(<ApprovalCard approval={makeApproval()} onResolve={onResolve} />);
+    await act(async () => {
+      fireEvent.click(screen.getByText("Allow"));
+    });
+    for (const name of ["Allow", "Always", "Deny"]) {
+      expect((screen.getByRole("button", { name }) as HTMLButtonElement).disabled).toBe(true);
+    }
+    await act(async () => {
+      settle();
+    });
+  });
 });
 
 describe("ApprovalCard (destructive)", () => {
@@ -293,6 +329,43 @@ describe("ApprovalCard (destructive)", () => {
     const onResolve = vi.fn().mockResolvedValue(undefined);
     render(<ApprovalCard approval={makeApproval({ destructive: true })} onResolve={onResolve} />);
     fireEvent.click(screen.getByText("Deny"));
+    expect(onResolve).toHaveBeenCalledWith("Deny");
+  });
+
+  it("allows an 800ms hold retry after a rejected onResolve", async () => {
+    const onResolve = vi.fn().mockRejectedValueOnce(new Error("network")).mockResolvedValueOnce(undefined);
+    render(<ApprovalCard approval={makeApproval({ destructive: true })} onResolve={onResolve} />);
+    fireEvent.mouseDown(screen.getByText("Hold to allow"));
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Could not reach the server/i)).toBeTruthy();
+
+    const btn = screen.getByText("Hold to allow");
+    expect((btn.closest("button") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.mouseDown(btn);
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(onResolve).toHaveBeenCalledTimes(2);
+    expect(onResolve).toHaveBeenLastCalledWith("Allow");
+  });
+
+  it("cancels a pending hold when Deny is submitted mid-hold", async () => {
+    const onResolve = vi.fn().mockResolvedValue(undefined);
+    render(<ApprovalCard approval={makeApproval({ destructive: true })} onResolve={onResolve} />);
+    fireEvent.mouseDown(screen.getByText("Hold to allow"));
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("Deny"));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(onResolve).toHaveBeenCalledTimes(1);
     expect(onResolve).toHaveBeenCalledWith("Deny");
   });
 });

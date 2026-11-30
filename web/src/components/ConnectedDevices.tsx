@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchDevices, revokeDevice, signOutAllDevices, type DeviceSession } from "../lib/api";
+import { formatRelativeTime } from "../lib/relativeTime";
 
 /** Parse a raw user-agent string into a short "Browser + OS" label. */
 function parseUserAgent(ua: string): string {
@@ -23,26 +24,19 @@ function parseUserAgent(ua: string): string {
 
 /** Format a timestamp as a relative "last seen" string. */
 function relativeTime(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
-  const secs = Math.floor(diff / 1000);
-  if (secs < 10) return "just now";
-  if (secs < 60) return `${secs}s ago`;
-  const mins = Math.floor(secs / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
+  return formatRelativeTime(iso, { showSeconds: true, fallback: "unknown" });
 }
 
 /** Whether a device was active in the last 60 seconds. */
 function isActive(iso: string): boolean {
-  return Date.now() - new Date(iso).getTime() < 60_000;
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) && Date.now() - ms < 60_000;
 }
 
 /** Whether a device has been inactive for more than 1 hour. */
 function isInactive(iso: string): boolean {
-  return Date.now() - new Date(iso).getTime() > 3_600_000;
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) && Date.now() - ms > 3_600_000;
 }
 
 const Heading = () => (
@@ -53,41 +47,79 @@ export function ConnectedDevices() {
   const [devices, setDevices] = useState<DeviceSession[] | null>(null);
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-
-  const load = async () => {
-    const result = await fetchDevices();
-    if (result === null) {
-      setError(true);
-    } else {
-      setError(false);
-      setDevices(result);
-    }
-  };
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
 
   useEffect(() => {
-    const interval = setInterval(load, 10_000);
-
-    const onFocus = () => {
-      if (document.visibilityState === "visible") load();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
     };
-    document.addEventListener("visibilitychange", onFocus);
+  }, []);
+
+  const load = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    try {
+      const result = await fetchDevices();
+      if (!mountedRef.current) return;
+      if (result === null) {
+        setError(true);
+      } else {
+        setError(false);
+        setDevices(result);
+      }
+    } finally {
+      inFlightRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    let interval: ReturnType<typeof setInterval> | null = null;
+    const stopPolling = () => {
+      if (interval !== null) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+    const startPolling = () => {
+      if (interval === null && document.visibilityState !== "hidden") {
+        interval = setInterval(() => {
+          void load();
+        }, 10_000);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        stopPolling();
+      } else {
+        void load();
+        startPolling();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
     // Defer the first load so it's not called synchronously in the effect
     // body, satisfying set-state-in-effect.
-    const first = setTimeout(load, 0);
+    const first = setTimeout(() => {
+      void load();
+    }, 0);
+    startPolling();
 
     return () => {
-      clearInterval(interval);
+      stopPolling();
       clearTimeout(first);
-      document.removeEventListener("visibilitychange", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, []);
+  }, [load]);
 
   const onRevoke = async (sessionId: string) => {
     setBusy(sessionId);
     // A 403 here pops the global passphrase prompt (fetch interceptor);
     // revokeDevice resolves false and the user retries after confirming.
     const ok = await revokeDevice(sessionId);
+    if (!mountedRef.current) return;
     setBusy(null);
     if (ok) await load();
   };
@@ -98,6 +130,7 @@ export function ConnectedDevices() {
     }
     setBusy("__all__");
     const ok = await signOutAllDevices();
+    if (!mountedRef.current) return;
     setBusy(null);
     if (ok) await load();
   };

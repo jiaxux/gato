@@ -502,28 +502,9 @@ impl Drop for PurgeTransaction {
         if !self.active {
             return;
         }
-        let profile = self.storage.profile().to_string();
-        let id = self.request.session_id.clone();
-        let generation = self.generation;
-        let _ = std::thread::Builder::new()
-            .name("aoe-purge-reservation-release".to_string())
-            .spawn(move || {
-                let Ok(storage) = Storage::open_unwatched(&profile) else {
-                    return;
-                };
-                let Ok(_lifecycle_lock) = storage.acquire_instance_lifecycle_lock(&id) else {
-                    return;
-                };
-                let _ = storage.update(|instances, _groups| {
-                    if let Some(stored) = instances.iter_mut().find(|instance| instance.id == id) {
-                        stored.release_lifecycle_reservation_if_owned(
-                            LifecycleOperation::Purge,
-                            generation,
-                        );
-                    }
-                    Ok(())
-                });
-            });
+        if self.ensure_lifecycle_lock().is_ok() {
+            let _ = self.release_reservation();
+        }
     }
 }
 
@@ -736,9 +717,13 @@ fn perform_deletion_core(
 
     stage_cleanup_scratch(request, &mut errors, &mut messages);
 
-    // Stage 6: hook status cleanup
+    // Stage 6: hook status & per-session auxiliary state cleanup (best-effort)
     tracing::debug!(target: "session.delete", session_id = %request.session_id, stage = "hook_status_cleanup", "perform_deletion: stage");
     crate::hooks::cleanup_hook_status_dir(&request.instance.id);
+    super::artifacts::delete_session_artifacts(&request.instance.id);
+    let _ = super::snapshots::delete_session_snapshot(&request.instance.id);
+    super::smart_rename::delete_session_lock(&request.instance.id);
+    super::approval_autopilot::delete_marker_for_session(&request.instance.id);
 
     if !errors.is_empty() {
         tracing::debug!(target: "session.delete",
@@ -1096,11 +1081,16 @@ fn stage_remove_worktrees_and_branches(
                 continue;
             }
             let main_repo = PathBuf::from(&repo.main_repo_path);
-            if let Ok(git_wt) = GitWorktree::new(main_repo) {
-                if let Err(e) = git_wt.delete_branch(&repo.branch) {
+            match GitWorktree::new(main_repo) {
+                Ok(git_wt) => {
+                    if let Err(e) = git_wt.delete_branch(&repo.branch) {
+                        errors.push(format!("Branch ({}): {}", repo.name, e));
+                    } else {
+                        messages.push(format!("Branch '{}' ({}) deleted", repo.branch, repo.name));
+                    }
+                }
+                Err(e) => {
                     errors.push(format!("Branch ({}): {}", repo.name, e));
-                } else {
-                    messages.push(format!("Branch '{}' ({}) deleted", repo.branch, repo.name));
                 }
             }
         }
@@ -3062,6 +3052,73 @@ mod tests {
                 "non-scratch session must never trip the scratch cleanup branch"
             );
             let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        #[serial]
+        fn deletion_cleans_up_artifacts_snapshots_smart_rename_and_approval_autopilot() {
+            let _tmp = isolate_app_dir();
+            let app_dir = crate::session::get_app_dir().unwrap();
+            let instance = Instance::new("Cleanup Check", "/tmp/nonexistent-project");
+            let id = instance.id.clone();
+
+            // Seed all four per-session auxiliary artifacts on disk.
+            let artifact_dir = crate::session::artifacts::session_artifact_dir(&id).unwrap();
+            fs::write(artifact_dir.join("shot.png"), b"png").unwrap();
+
+            assert!(crate::session::snapshots::save_session_snapshot(&id, "last frame\n").unwrap());
+            let snapshot_file = crate::session::snapshots::snapshots_dir()
+                .unwrap()
+                .join(format!("{id}.ansi"));
+
+            let lock_dir = app_dir.join("smart-rename");
+            fs::create_dir_all(&lock_dir).unwrap();
+            let lock_file = lock_dir.join(format!("{id}.lock"));
+            fs::write(&lock_file, b"").unwrap();
+
+            let autopilot_dir = app_dir.join("approval-autopilot");
+            fs::create_dir_all(&autopilot_dir).unwrap();
+            let digest = {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(id.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            };
+            let autopilot_file = autopilot_dir.join(format!("{digest}.json"));
+            fs::write(&autopilot_file, b"{}").unwrap();
+
+            assert!(artifact_dir.exists());
+            assert!(snapshot_file.exists());
+            assert!(lock_file.exists());
+            assert!(autopilot_file.exists());
+
+            let request = DeletionRequest {
+                session_id: id,
+                instance,
+                delete_worktree: false,
+                delete_branch: false,
+                delete_sandbox: false,
+                force_delete: false,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+            let result = perform_deletion(&request);
+            assert!(result.success, "unexpected errors: {:?}", result.errors);
+
+            assert!(!artifact_dir.exists(), "artifacts/<id> must be removed");
+            assert!(
+                !snapshot_file.exists(),
+                "snapshots/<id>.ansi must be removed"
+            );
+            assert!(
+                !lock_file.exists(),
+                "smart-rename/<id>.lock must be removed"
+            );
+            assert!(
+                !autopilot_file.exists(),
+                "approval-autopilot/<hash>.json must be removed"
+            );
         }
     }
 }

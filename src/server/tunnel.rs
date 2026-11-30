@@ -60,44 +60,68 @@ impl TunnelHandle {
     }
 }
 
+/// Validate and normalize the user-supplied domain for a named Cloudflare
+/// tunnel (e.g. `aoe.example.com` or `https://aoe.example.com`).
+fn normalize_named_tunnel_url(tunnel_url: &str) -> anyhow::Result<String> {
+    let domain = tunnel_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    if domain.is_empty() || domain.contains(' ') || domain.contains('/') || !domain.contains('.') {
+        anyhow::bail!(
+            "Invalid tunnel URL '{}'. Expected a domain like 'aoe.example.com'.",
+            tunnel_url
+        );
+    }
+    Ok(format!("https://{}", domain))
+}
+
+/// Spawn `cloudflared tunnel --url http://localhost:<port>`, parse the
+/// ephemeral `https://*.trycloudflare.com` URL from stderr (up to 30s), and
+/// spawn a background drain task so stderr never deadlocks on a full pipe.
+async fn spawn_quick_process(local_port: u16) -> anyhow::Result<(Child, String)> {
+    let mut child = Command::new("cloudflared")
+        .args([
+            "tunnel",
+            "--url",
+            &format!("http://localhost:{}", local_port),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to start cloudflared: {}.\n\
+                 Install it: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/",
+                e
+            )
+        })?;
+
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let mut reader = BufReader::new(stderr).lines();
+
+    let url = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some(line) = reader.next_line().await? {
+            if let Some(url) = extract_tunnel_url(&line) {
+                return Ok::<String, anyhow::Error>(url);
+            }
+        }
+        anyhow::bail!("cloudflared exited without providing a tunnel URL")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out waiting for cloudflared tunnel URL (30s)"))??;
+
+    // Drain remaining stderr to prevent pipe buffer deadlock
+    tokio::spawn(async move { while let Ok(Some(_)) = reader.next_line().await {} });
+
+    Ok((child, url))
+}
+
 impl TunnelHandle {
     /// Spawn a quick tunnel (zero-config, random subdomain, no account needed).
     pub async fn spawn_quick(local_port: u16) -> anyhow::Result<Self> {
-        let mut child = Command::new("cloudflared")
-            .args([
-                "tunnel",
-                "--url",
-                &format!("http://localhost:{}", local_port),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to start cloudflared: {}.\n\
-                     Install it: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/",
-                    e
-                )
-            })?;
-
-        let stderr = child.stderr.take().expect("stderr was piped");
-        let mut reader = BufReader::new(stderr).lines();
-
-        let url = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while let Some(line) = reader.next_line().await? {
-                if let Some(url) = extract_tunnel_url(&line) {
-                    return Ok::<String, anyhow::Error>(url);
-                }
-            }
-            anyhow::bail!("cloudflared exited without providing a tunnel URL")
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("Timed out waiting for cloudflared tunnel URL (30s)"))??;
-
-        // Drain remaining stderr to prevent pipe buffer deadlock
-        tokio::spawn(async move { while let Ok(Some(_)) = reader.next_line().await {} });
+        let (child, url) = spawn_quick_process(local_port).await?;
 
         info!(url = %url, "Cloudflare tunnel established");
 
@@ -116,7 +140,10 @@ impl TunnelHandle {
         tunnel_url: &str,
         local_port: u16,
     ) -> anyhow::Result<Self> {
-        let child = Command::new("cloudflared")
+        // Validate URL BEFORE spawning cloudflared or sleeping 3s.
+        let url = normalize_named_tunnel_url(tunnel_url)?;
+
+        let mut child = Command::new("cloudflared")
             .args([
                 "tunnel",
                 "run",
@@ -139,24 +166,17 @@ impl TunnelHandle {
                 )
             })?;
 
-        // Give cloudflared a moment to connect
+        // Give cloudflared a moment to connect, then confirm it did not exit
+        // immediately (e.g. unknown tunnel name or missing credentials).
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-        let domain = tunnel_url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        if domain.is_empty()
-            || domain.contains(' ')
-            || domain.contains('/')
-            || !domain.contains('.')
-        {
-            return Err(anyhow::anyhow!(
-                "Invalid tunnel URL '{}'. Expected a domain like 'aoe.example.com'.",
-                tunnel_url
-            ));
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!(
+                "Named Cloudflare tunnel '{}' exited immediately ({}). \
+                 Check `cloudflared tunnel list` and tunnel credentials.",
+                tunnel_name,
+                status
+            );
         }
-
-        let url = format!("https://{}", domain);
 
         info!(url = %url, tunnel = %tunnel_name, "Named Cloudflare tunnel started");
 
@@ -417,6 +437,16 @@ impl TunnelHandle {
     /// No-op for Tailscale funnels (no child process to supervise; the
     /// Tailscale daemon handles its own health).
     pub fn spawn_health_monitor(&self) {
+        self.spawn_health_monitor_with_callback(None);
+    }
+
+    /// Like [`Self::spawn_health_monitor`], but invokes `on_url_change` when a
+    /// restarted Quick Tunnel receives a new `*.trycloudflare.com` URL so the
+    /// server can refresh its allowlist, `serve.url`, and `serve-qr.png`.
+    pub fn spawn_health_monitor_with_callback(
+        &self,
+        on_url_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) {
         let Some(child_arc) = self.child.as_ref() else {
             return; // Tailscale: no child to monitor
         };
@@ -475,7 +505,7 @@ impl TunnelHandle {
                 };
 
                 match restart_result {
-                    Ok(new_child) => {
+                    Ok((new_child, new_url)) => {
                         // Re-acquire the lock just long enough to install
                         // the replacement child. The previous iteration's
                         // try_wait branch is the only other holder; it
@@ -483,7 +513,14 @@ impl TunnelHandle {
                         // is bounded.
                         *child.lock().await = new_child;
                         has_restarted = true;
-                        info!("Cloudflare tunnel restarted successfully");
+                        if let Some(url) = new_url {
+                            info!(url = %url, "Cloudflare quick tunnel restarted with new URL");
+                            if let Some(cb) = &on_url_change {
+                                cb(url);
+                            }
+                        } else {
+                            info!("Cloudflare tunnel restarted successfully");
+                        }
                     }
                     Err(e) => {
                         error!(
@@ -499,17 +536,11 @@ impl TunnelHandle {
     }
 }
 
-async fn restart_tunnel(kind: &TunnelKind, port: u16) -> anyhow::Result<Child> {
+async fn restart_tunnel(kind: &TunnelKind, port: u16) -> anyhow::Result<(Child, Option<String>)> {
     match kind {
         TunnelKind::Quick => {
-            let child = Command::new("cloudflared")
-                .args(["tunnel", "--url", &format!("http://localhost:{}", port)])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            Ok(child)
+            let (child, url) = spawn_quick_process(port).await?;
+            Ok((child, Some(url)))
         }
         TunnelKind::Named { tunnel_name } => {
             let child = Command::new("cloudflared")
@@ -525,7 +556,7 @@ async fn restart_tunnel(kind: &TunnelKind, port: u16) -> anyhow::Result<Child> {
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .spawn()?;
-            Ok(child)
+            Ok((child, None))
         }
         TunnelKind::Tailscale => {
             // Unreachable in practice: the health monitor doesn't run
@@ -639,7 +670,10 @@ async fn inspect_existing_funnel(local_port: u16) -> Option<String> {
             return None;
         }
     };
+    inspect_funnel_status_value(&parsed, local_port)
+}
 
+fn inspect_funnel_status_value(parsed: &serde_json::Value, local_port: u16) -> Option<String> {
     // Walk the Web map looking for a port-443 handler whose target
     // isn't something we can safely replace. Shape (from Tailscale's
     // ServeConfig):
@@ -665,7 +699,9 @@ async fn inspect_existing_funnel(local_port: u16) -> Option<String> {
         if !vhost.ends_with(":443") {
             continue;
         }
-        let handlers = cfg.get("Handlers").and_then(|h| h.as_object())?;
+        let Some(handlers) = cfg.get("Handlers").and_then(|h| h.as_object()) else {
+            continue;
+        };
         for (path, handler) in handlers.iter() {
             if let Some(proxy) = handler.get("Proxy").and_then(|v| v.as_str()) {
                 if proxy.contains(&expected_proxy_substring) {
@@ -734,11 +770,25 @@ async fn inspect_existing_funnel(local_port: u16) -> Option<String> {
 /// Returns Err with a short reason on any missing/malformed field so
 /// the caller can surface an actionable message pointing at the ACL
 /// editor.
-async fn check_funnel_capability() -> anyhow::Result<()> {
+/// Parse `tailscale status --json` output and check whether `Self.CapMap`
+/// contains the Funnel ports node-capability key. Returns `Ok((has_cap, cap_count))`.
+fn parse_funnel_cap_from_status_json(stdout: &[u8]) -> anyhow::Result<(bool, usize)> {
     // Tailscale emits the cap key with the allowed-port list appended as
     // a query string, e.g. `?ports=443,8443,10000`. Match by prefix so
     // future port-list changes don't break the check.
     const FUNNEL_CAP_PREFIX: &str = "https://tailscale.com/cap/funnel-ports";
+    let parsed: serde_json::Value = serde_json::from_slice(stdout)
+        .map_err(|e| anyhow::anyhow!("could not parse tailscale status JSON: {e}"))?;
+    let cap_map = parsed
+        .get("Self")
+        .and_then(|s| s.get("CapMap"))
+        .and_then(|m| m.as_object());
+    let has_cap = cap_map.is_some_and(|m| m.keys().any(|k| k.starts_with(FUNNEL_CAP_PREFIX)));
+    let cap_count = cap_map.map(|m| m.len()).unwrap_or(0);
+    Ok((has_cap, cap_count))
+}
+
+async fn check_funnel_capability() -> anyhow::Result<()> {
     let out = run_tailscale_probe(&["status", "--json"])
         .await
         .map_err(|e| anyhow::anyhow!("could not run `tailscale status --json`: {e}"))?
@@ -754,17 +804,10 @@ async fn check_funnel_capability() -> anyhow::Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| anyhow::anyhow!("could not parse tailscale status JSON: {e}"))?;
-    let cap_map = parsed
-        .get("Self")
-        .and_then(|s| s.get("CapMap"))
-        .and_then(|m| m.as_object());
-    let has_cap = cap_map.is_some_and(|m| m.keys().any(|k| k.starts_with(FUNNEL_CAP_PREFIX)));
+    let (has_cap, cap_count) = parse_funnel_cap_from_status_json(&out.stdout)?;
     debug!(
         has_funnel_cap = has_cap,
-        cap_count = cap_map.map(|m| m.len()).unwrap_or(0),
-        "check_funnel_capability: inspected Self.CapMap"
+        cap_count, "check_funnel_capability: inspected Self.CapMap"
     );
     if !has_cap {
         anyhow::bail!("this node is missing the `funnel` nodeAttr in the tailnet ACL");
@@ -1132,10 +1175,6 @@ pub fn tailscale_available_sync() -> bool {
 /// most often the node is tagged and the ACL rule targets autogroup:member
 /// (which excludes tagged devices).
 pub fn tailscale_funnel_cap_ready_sync() -> bool {
-    // Tailscale emits the cap key with the allowed-port list appended as
-    // a query string, e.g. `?ports=443,8443,10000`. Match by prefix so
-    // future port-list changes don't break the check.
-    const FUNNEL_CAP_PREFIX: &str = "https://tailscale.com/cap/funnel-ports";
     let mut cmd = std::process::Command::new("tailscale");
     cmd.args(["status", "--json"])
         .stdin(std::process::Stdio::null());
@@ -1151,19 +1190,13 @@ pub fn tailscale_funnel_cap_ready_sync() -> bool {
         );
         return false;
     }
-    let Ok(parsed): Result<serde_json::Value, _> = serde_json::from_slice(&out.stdout) else {
+    let Ok((has_cap, cap_count)) = parse_funnel_cap_from_status_json(&out.stdout) else {
         debug!("tailscale_funnel_cap_ready_sync: JSON parse failed");
         return false;
     };
-    let self_obj = parsed.get("Self");
-    let cap_map = self_obj
-        .and_then(|s| s.get("CapMap"))
-        .and_then(|m| m.as_object());
-    let has_cap = cap_map.is_some_and(|m| m.keys().any(|k| k.starts_with(FUNNEL_CAP_PREFIX)));
     debug!(
         has_funnel_cap = has_cap,
-        cap_count = cap_map.map(|m| m.len()).unwrap_or(0),
-        "tailscale_funnel_cap_ready_sync: inspected Self.CapMap"
+        cap_count, "tailscale_funnel_cap_ready_sync: inspected Self.CapMap"
     );
     has_cap
 }
@@ -1336,5 +1369,44 @@ mod tests {
         let plain = render_terminal_qr("http://100.64.1.2:8080/", false).expect("plain qr");
         assert!(!plain.contains("\x1b["));
         assert!(plain.lines().count() >= 14);
+    }
+
+    #[test]
+    fn inspect_existing_funnel_continues_past_vhost_without_handlers() {
+        // Multi-vhost `:443` config where the first vhost has no `Handlers`
+        // key and the second holds a conflicting non-loopback proxy. Using `?`
+        // inside the loop used to bail with `None` instead of continuing.
+        let json = serde_json::json!({
+            "Web": {
+                "a-empty.ts.net:443": {},
+                "b-busy.ts.net:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://100.64.9.9:9000" }
+                    }
+                }
+            }
+        });
+        let conflict = inspect_funnel_status_value(&json, 8080);
+        assert!(
+            conflict
+                .as_deref()
+                .is_some_and(|c| c.contains("100.64.9.9:9000")),
+            "expected conflict on second vhost, got {conflict:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_named_tunnel_url_validates_before_spawn() {
+        assert_eq!(
+            normalize_named_tunnel_url("aoe.example.com").unwrap(),
+            "https://aoe.example.com"
+        );
+        assert_eq!(
+            normalize_named_tunnel_url("https://aoe.example.com").unwrap(),
+            "https://aoe.example.com"
+        );
+        assert!(normalize_named_tunnel_url("not-a-domain").is_err());
+        assert!(normalize_named_tunnel_url("https://aoe.example.com/path").is_err());
+        assert!(normalize_named_tunnel_url("").is_err());
     }
 }

@@ -11,7 +11,8 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { emptyAcpState } from "../lib/acpTypes";
+import { emptyAcpState, type AcpState } from "../lib/acpTypes";
+import { STORAGE_KEY_PREFIX } from "../lib/acpStateStorage";
 import { reportAcpInteraction, type ServerQueuedPrompt } from "../lib/api";
 import { acpHookReducer, clearAcpCache, useAcpSession } from "./useAcpSession";
 
@@ -436,5 +437,245 @@ describe("useAcpSession server-queue integration", () => {
     });
     await flushAsync();
     expect(calls.filter((c) => c.url.includes("/acp/prompt"))).toHaveLength(0);
+  });
+});
+
+describe("sendPrompt 503 worker_not_ready vs 500/capacity/network matrix (#97 P0 #3)", () => {
+  beforeEach(() => {
+    sockets.length = 0;
+    clearAcpCache();
+    window.localStorage.clear();
+    originalWebSocket = global.WebSocket;
+    global.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+  });
+
+  afterEach(() => {
+    global.WebSocket = originalWebSocket;
+    vi.unstubAllGlobals();
+    clearAcpCache();
+    window.localStorage.clear();
+  });
+
+  async function mountWithPromptHandler(
+    sid: string,
+    onPrompt: () => Promise<Response> | never,
+    idleStopped: boolean,
+  ) {
+    const queuePosts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.includes("/acp/replay")) {
+          return new Response(JSON.stringify({ frames: [], lost: false, highest_seq: 0 }), { status: 200 });
+        }
+        if (url.includes("/queue")) {
+          if (method === "GET") return new Response("[]", { status: 200 });
+          if (method === "POST") {
+            const body = typeof init?.body === "string" ? init.body : "{}";
+            queuePosts.push(body);
+            const parsed = JSON.parse(body) as { id: string; text: string };
+            return new Response(
+              JSON.stringify({ id: parsed.id, seq: 0, text: parsed.text, created_at: "2026-01-01T00:00:00Z" }),
+              { status: 200 },
+            );
+          }
+          return new Response(null, { status: 204 });
+        }
+        if (url.includes("/acp/prompt")) return onPrompt();
+        return new Response("{}", { status: 200 });
+      }),
+    );
+
+    const hook = renderHook(() => useAcpSession(sid));
+    await flushAsync();
+    const ws = sockets[sockets.length - 1]!;
+    act(() => {
+      ws.readyState = FakeWebSocket.OPEN;
+      ws.onopen?.({} as Event);
+    });
+    await flushAsync();
+    if (idleStopped) {
+      act(() => {
+        ws.onmessage?.({
+          data: JSON.stringify({
+            session_id: sid,
+            seq: 1,
+            event: { Stopped: { reason: "idle_auto_stop" } },
+          }),
+        } as MessageEvent);
+      });
+      await flushAsync();
+      expect(hook.result.current.state.workerIdleStopped).toBe(true);
+    } else {
+      expect(hook.result.current.state.workerIdleStopped).toBe(false);
+    }
+    return { ...hook, queuePosts };
+  }
+
+  it("enqueues on 503 worker_not_ready even when workerIdleStopped is false (no silent loss)", async () => {
+    const { result, queuePosts } = await mountWithPromptHandler(
+      "sess-wnr-false",
+      async () => new Response("worker_not_ready: still starting", { status: 503 }),
+      false,
+    );
+    await act(async () => {
+      await result.current.sendPrompt("don't lose me");
+    });
+    await flushAsync();
+    expect(queuePosts).toHaveLength(1);
+    expect(result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["don't lose me"]);
+    expect(result.current.state.optimisticRows).toEqual([]);
+    expect(result.current.state.lastError).toBeNull();
+  });
+
+  it("does NOT enqueue a duplicate on 500 when workerIdleStopped is true", async () => {
+    const { result, queuePosts } = await mountWithPromptHandler(
+      "sess-500-idle",
+      async () => new Response("internal error", { status: 500 }),
+      true,
+    );
+    await act(async () => {
+      await result.current.sendPrompt("boom");
+    });
+    await flushAsync();
+    expect(queuePosts).toHaveLength(0);
+    expect(result.current.state.queuedPrompts).toEqual([]);
+    expect(result.current.state.optimisticRows.map((r) => r.text)).toEqual(["boom"]);
+    expect(result.current.state.lastError).toContain("500");
+  });
+
+  it("does NOT enqueue a duplicate on 503 worker_capacity_full when workerIdleStopped is true", async () => {
+    const { result, queuePosts } = await mountWithPromptHandler(
+      "sess-cap-idle",
+      async () => new Response("worker_capacity_full: too many workers", { status: 503 }),
+      true,
+    );
+    await act(async () => {
+      await result.current.sendPrompt("at cap");
+    });
+    await flushAsync();
+    expect(queuePosts).toHaveLength(0);
+    expect(result.current.state.queuedPrompts).toEqual([]);
+    expect(result.current.state.lastError).toContain("worker_capacity_full");
+  });
+
+  it("does NOT enqueue a duplicate on network error when workerIdleStopped is true", async () => {
+    const { result, queuePosts } = await mountWithPromptHandler(
+      "sess-net-idle",
+      () => {
+        throw new TypeError("Failed to fetch");
+      },
+      true,
+    );
+    await act(async () => {
+      await result.current.sendPrompt("offline");
+    });
+    await flushAsync();
+    expect(queuePosts).toHaveLength(0);
+    expect(result.current.state.queuedPrompts).toEqual([]);
+    expect(result.current.state.lastError).toContain("Network error");
+  });
+});
+
+describe("queue migration cancellation recovery (#97 P1 #11)", () => {
+  beforeEach(() => {
+    sockets.length = 0;
+    clearAcpCache();
+    window.localStorage.clear();
+    originalWebSocket = global.WebSocket;
+    global.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+  });
+
+  afterEach(() => {
+    global.WebSocket = originalWebSocket;
+    vi.unstubAllGlobals();
+    clearAcpCache();
+    window.localStorage.clear();
+  });
+
+  it("retries migrating remaining localStorage rows if the first effect run cancels mid-loop", async () => {
+    // Pre-seed two legacy localStorage queued rows (not marked `pending`).
+    const seeded: AcpState = {
+      ...emptyAcpState(),
+      queuedPrompts: [
+        { id: "mig-1", text: "first", queuedAt: "2026-01-01T00:00:00Z" },
+        { id: "mig-2", text: "second", queuedAt: "2026-01-01T00:00:01Z" },
+      ],
+    };
+    window.localStorage.setItem(
+      STORAGE_KEY_PREFIX + "sess-mig-cancel",
+      JSON.stringify({ savedAt: Date.now(), state: seeded }),
+    );
+
+    const serverMap = new Map<string, ServerQueuedPrompt>();
+    let releaseFirstPost: (() => void) | null = null;
+    let firstPostDeferred = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.includes("/acp/replay")) {
+          return new Response(JSON.stringify({ frames: [], lost: false, highest_seq: 0 }), { status: 200 });
+        }
+        if (url.includes("/queue")) {
+          if (method === "GET") {
+            return new Response(JSON.stringify([...serverMap.values()]), { status: 200 });
+          }
+          if (method === "POST") {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { id: string; text: string };
+            if (firstPostDeferred && parsed.id === "mig-1") {
+              firstPostDeferred = false;
+              await new Promise<void>((resolve) => {
+                releaseFirstPost = resolve;
+              });
+            }
+            const row: ServerQueuedPrompt = {
+              id: parsed.id,
+              seq: serverMap.size,
+              text: parsed.text,
+              created_at: "2026-01-01T00:00:00Z",
+            };
+            serverMap.set(parsed.id, row);
+            return new Response(JSON.stringify(row), { status: 200 });
+          }
+        }
+        return new Response("{}", { status: 200 });
+      }),
+    );
+
+    const { result } = renderHook(() => useAcpSession("sess-mig-cancel"));
+    await flushAsync();
+    const ws = sockets[sockets.length - 1]!;
+    act(() => {
+      ws.readyState = FakeWebSocket.OPEN;
+      ws.onopen?.({} as Event);
+    });
+    await flushAsync();
+    // First migration loop is now paused mid-await on `mig-1`.
+    expect(releaseFirstPost).not.toBeNull();
+
+    // Flip `state.turnActive` before `mig-1` resolves: this cancels the first
+    // migration effect run (just like React StrictMode or a turn-start race)
+    // and starts a fresh run.
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          session_id: "sess-mig-cancel",
+          seq: 1,
+          event: { UserPromptSent: { text: "turn start" } },
+        }),
+      } as MessageEvent);
+    });
+    await flushAsync();
+    releaseFirstPost!();
+    await flushAsync();
+    await flushAsync();
+
+    // Both legacy rows were migrated and survived `hydrate_server_queue`.
+    expect([...serverMap.keys()].sort()).toEqual(["mig-1", "mig-2"]);
+    expect(result.current.state.queuedPrompts.map((q) => q.id).sort()).toEqual(["mig-1", "mig-2"]);
   });
 });

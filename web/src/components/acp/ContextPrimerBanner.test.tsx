@@ -162,4 +162,17 @@ describe("ContextPrimerBanner", () => {
     );
     expect(queryByRole("alert")).toBeNull();
   });
+
+  it("clears prior error state when sessionId changes even with the same resetSeq", async () => {
+    mockFetch.mockResolvedValueOnce(null);
+    const { getByText, findByRole, rerender, queryByRole } = render(
+      <ContextPrimerBanner sessionId="s-1" available={AVAILABLE} onInsertPrimer={vi.fn()} onDismiss={vi.fn()} />,
+    );
+    fireEvent.click(getByText(/Resume with prior context/i));
+    await findByRole("alert");
+    rerender(
+      <ContextPrimerBanner sessionId="s-2" available={AVAILABLE} onInsertPrimer={vi.fn()} onDismiss={vi.fn()} />,
+    );
+    expect(queryByRole("alert")).toBeNull();
+  });
 });

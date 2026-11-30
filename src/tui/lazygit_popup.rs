@@ -99,10 +99,21 @@ impl LazygitPopup {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("Failed to launch lazygit: {e}"))?;
+        struct ChildCleanupGuard(Option<Box<dyn Child + Send + Sync>>);
+        impl Drop for ChildCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let mut child_guard = ChildCleanupGuard(Some(
+            pair.slave
+                .spawn_command(cmd)
+                .map_err(|e| format!("Failed to launch lazygit: {e}"))?,
+        ));
         // Drop the slave handle in the parent so the master reader gets an
         // immediate EOF as soon as `lazygit` exits.
         drop(pair.slave);
@@ -181,6 +192,10 @@ impl LazygitPopup {
             })
             .map_err(|e| format!("Failed to spawn lazygit reader thread: {e}"))?;
 
+        let child = child_guard
+            .0
+            .take()
+            .expect("child cleanup guard still holds spawned child");
         Ok(Self {
             title: display_title,
             branch: branch.filter(|b| !b.trim().is_empty()),

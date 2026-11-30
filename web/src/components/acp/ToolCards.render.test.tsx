@@ -13,7 +13,7 @@
 // a plain <pre> and the test doesn't depend on async theme loading.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 
 vi.mock("../../lib/highlighter", () => ({
@@ -30,7 +30,7 @@ vi.mock("../../hooks/useShikiTheme", () => ({
   useShikiTheme: () => ({ theme: "dark-plus", appearance: "dark" }),
 }));
 
-import { ToolCard, TodoGroupCard } from "./ToolCards";
+import { SubagentCard, TodoGroupCard, ToolCard } from "./ToolCards";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import type { FileRefSession } from "../../lib/fileRef";
@@ -575,7 +575,7 @@ describe("ToolCards memory_recall (claude-agent-acp v0.37.0)", () => {
     expect(list.textContent).toContain("feedback_no_em_dashes.md");
   });
 
-  it("renders synthesize mode as markdown with the system-reminder envelope and line numbers stripped", () => {
+  it("renders synthesize mode as markdown with the system-reminder envelope and line numbers stripped", async () => {
     const { container, getByRole, getByTestId } = render(
       <Wrap toolKey="claude">
         <ToolCard tool={fixtures.memoryRecallSynthesize} result={undefined} />
@@ -585,18 +585,20 @@ describe("ToolCards memory_recall (claude-agent-acp v0.37.0)", () => {
     expect(container.textContent).toContain("Synthesised memory");
     fireEvent.click(getByRole("button"));
     const body = getByTestId("memory-recall-synthesized");
-    // Body content survives.
+    // Body content survives immediately (plain-text fallback while lazy chunks load).
     expect(body.textContent).toContain("User is a senior engineer working on agent-of-empires.");
     expect(body.textContent).toContain("prefers terse output");
     // Transport noise is gone: no envelope tag text, no cat -n line numbers.
     expect(body.textContent).not.toContain("system-reminder");
     expect(body.textContent).not.toMatch(/^\s*\d+\t/m);
-    // Markdown rendered to elements, not raw source.
-    expect(body.querySelector("h1")?.textContent).toBe("User profile");
-    expect(body.querySelectorAll("li").length).toBe(2);
+    // Markdown rendered to elements once lazy marked + dompurify resolve.
+    await waitFor(() => {
+      expect(getByTestId("memory-recall-synthesized").querySelector("h1")?.textContent).toBe("User profile");
+      expect(getByTestId("memory-recall-synthesized").querySelectorAll("li").length).toBe(2);
+    });
   });
 
-  it("sanitizes dangerous HTML in synthesized memory before rendering", () => {
+  it("sanitizes dangerous HTML and hardens links in synthesized memory before rendering", async () => {
     const tool = makeToolCall({
       id: "mem-xss",
       name: "Recalled synthesized memory",
@@ -604,7 +606,8 @@ describe("ToolCards memory_recall (claude-agent-acp v0.37.0)", () => {
       args_preview: "{}",
       memory_recall: {
         mode: "synthesize",
-        synthesized_text: 'Hi <img src=x onerror="alert(1)"> <a href="javascript:alert(2)">link</a>',
+        synthesized_text:
+          'Hi <img src=x onerror="alert(1)"> <a href="javascript:alert(2)">bad</a> [docs](https://example.com/docs)',
       },
     });
     const { getByRole, getByTestId } = render(
@@ -613,11 +616,18 @@ describe("ToolCards memory_recall (claude-agent-acp v0.37.0)", () => {
       </Wrap>,
     );
     fireEvent.click(getByRole("button"));
+    await waitFor(() => {
+      const body = getByTestId("memory-recall-synthesized");
+      expect(body.querySelector("a[href='https://example.com/docs']")).not.toBeNull();
+    });
     const body = getByTestId("memory-recall-synthesized");
     // DOMPurify strips the event handler and the javascript: URL.
     expect(body.querySelector("img")?.getAttribute("onerror")).toBeNull();
     expect(body.innerHTML).not.toContain("onerror");
     expect(body.innerHTML).not.toContain("javascript:");
+    const safeLink = body.querySelector("a[href='https://example.com/docs']");
+    expect(safeLink?.getAttribute("target")).toBe("_blank");
+    expect(safeLink?.getAttribute("rel")).toBe("noopener noreferrer");
   });
 });
 
@@ -1057,5 +1067,151 @@ describe("clickable file path (#3088)", () => {
     );
     expect(container.querySelector('button[title="/tmp/main.rs"]')).toBeNull();
     expect(container.querySelector('[title="/tmp/main.rs"]')).not.toBeNull();
+  });
+
+  it("never nests a button inside a button in expandable Read and Edit card headers (P1 #14)", () => {
+    const onOpenFileRef = vi.fn();
+    const readView = render(
+      <AcpFileRefContext.Provider value={{ fileRefSession: session, onOpenFileRef }}>
+        <AgentProfileProvider toolKey={null}>
+          <ToolCard tool={fixtures.read} result={makeCompletion({ text: "fn main() {}\n" })} />
+        </AgentProfileProvider>
+      </AcpFileRefContext.Provider>,
+    );
+    expect(readView.container.querySelector("button button")).toBeNull();
+    const readPathBtn = readView.container.querySelector('button[title="/tmp/main.rs"]');
+    expect(readPathBtn).not.toBeNull();
+    fireEvent.click(readPathBtn!);
+    expect(onOpenFileRef).toHaveBeenCalledWith({ path: "/tmp/main.rs" });
+    // Clicking the file path did not expand the body; the sibling toggle button does.
+    expect(readView.container.textContent).not.toContain("fn main()");
+    fireEvent.click(readView.getByRole("button", { name: /Expand read/i }));
+    expect(readView.container.textContent).toContain("fn main()");
+    readView.unmount();
+
+    const editView = render(
+      <AcpFileRefContext.Provider value={{ fileRefSession: session, onOpenFileRef }}>
+        <AgentProfileProvider toolKey={null}>
+          <ToolCard tool={fixtures.edit} result={makeCompletion({ text: "ok" })} />
+        </AgentProfileProvider>
+      </AcpFileRefContext.Provider>,
+    );
+    expect(editView.container.querySelector("button button")).toBeNull();
+    const editPathBtn = editView.container.querySelector('button[title="/tmp/main.rs"]');
+    expect(editPathBtn).not.toBeNull();
+    fireEvent.click(editPathBtn!);
+    expect(onOpenFileRef).toHaveBeenCalledTimes(2);
+    fireEvent.click(editView.getByRole("button", { name: /Expand edit/i }));
+    expect(editView.getByRole("button", { name: /Collapse edit/i })).toBeTruthy();
+  });
+});
+
+describe("ToolCards audit coverage (diffs, media, stopped subagent, bookkeeping keys)", () => {
+  it("renders SubagentCard with tool_stopped result as stopped", () => {
+    const taskTool = makeToolCall({
+      id: "sub-stopped",
+      name: "Task",
+      kind: "other",
+      args_preview: JSON.stringify({ description: "Explore codebase" }),
+    });
+    const { container } = render(
+      <Wrap toolKey="claude">
+        <SubagentCard tool={taskTool} result={makeStopped({ toolCallId: "sub-stopped" })} children={[]} />
+      </Wrap>,
+    );
+    expect(container.textContent).toContain("Explore codebase");
+    expect(container.textContent).toContain("stopped");
+    expect(container.textContent).not.toContain("done");
+  });
+
+  it("renders EditToolCard structured tool.diffs across multiple files", () => {
+    const tool = makeToolCall({
+      id: "diff-1",
+      name: "apply_patch",
+      kind: "edit",
+      args_preview: "{}",
+      diffs: [
+        { path: "/tmp/a.ts", old_text: "const x = 1;\n", new_text: "const x = 2;\nconst y = 3;\n" },
+        { path: "/tmp/b.ts", old_text: null, new_text: "export const fresh = true;\n" },
+      ],
+    });
+    const { container, getByRole } = render(
+      <Wrap>
+        <ToolCard tool={tool} result={makeCompletion({ toolCallId: "diff-1", text: "" })} />
+      </Wrap>,
+    );
+    expect(container.textContent).toContain("edit");
+    expect(container.textContent).toContain("/tmp/a.ts +1 more");
+    expect(container.textContent).toContain("+3");
+    expect(container.textContent).toContain("−1");
+
+    fireEvent.click(getByRole("button"));
+    expect(container.textContent).toContain("/tmp/b.ts");
+    expect(container.textContent).toContain("const y = 3;");
+    expect(container.textContent).toContain("export const fresh = true;");
+  });
+
+  it("renders ToolOutputMedia blocks from result.output and sanitizes dataUri mime_type", () => {
+    const result = makeCompletion({
+      text: "done",
+      output: [
+        { kind: "text", text: "plain block text" },
+        { kind: "image", mime_type: "image/png", data: "QUJD" },
+        { kind: "image", mime_type: "text/html;charset=utf-8", data: "PHNjcmlwdD4=" },
+        { kind: "audio", mime_type: "bad mime/type!", data: "UklGRg==" },
+        { kind: "resource_link", uri: "https://example.com/report", name: "Report" },
+        { kind: "resource_link", uri: "javascript:alert(1)", name: "Evil" },
+        { kind: "resource", uri: "file:///tmp/data.bin", mime_type: "invalid;mime", data: "AQID" },
+      ],
+    });
+    const { container } = render(
+      <Wrap>
+        <ToolCard tool={fixtures.bash} result={result} />
+      </Wrap>,
+    );
+    expect(container.textContent).toContain("plain block text");
+
+    const imgs = container.querySelectorAll("img");
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]?.getAttribute("src")).toBe("data:image/png;base64,QUJD");
+    expect(imgs[1]?.getAttribute("src")).toBe("data:application/octet-stream;base64,PHNjcmlwdD4=");
+
+    const audio = container.querySelector("audio");
+    expect(audio?.getAttribute("src")).toBe("data:application/octet-stream;base64,UklGRg==");
+
+    const links = Array.from(container.querySelectorAll("a"));
+    expect(links.some((a) => a.getAttribute("href") === "https://example.com/report")).toBe(true);
+    expect(links.some((a) => (a.getAttribute("href") ?? "").includes("javascript:"))).toBe(false);
+    const download = links.find((a) => a.getAttribute("download") === "data.bin");
+    expect(download?.getAttribute("href")).toBe("data:application/octet-stream;base64,AQID");
+  });
+
+  it("keeps SkillToolCard and McpToolCard non-expandable when args only contain _aoe_* bookkeeping keys", () => {
+    const skillOnlyBookkeeping = makeToolCall({
+      id: "skill-bk",
+      name: "Skill",
+      kind: "other",
+      args_preview: JSON.stringify({ _aoe_title: "Skill", _aoe_custom: "internal" }),
+    });
+    const skillView = render(
+      <Wrap toolKey="claude">
+        <ToolCard tool={skillOnlyBookkeeping} result={makeCompletion({ toolCallId: "skill-bk", text: "" })} />
+      </Wrap>,
+    );
+    expect(skillView.container.querySelector("button")).toBeNull();
+    skillView.unmount();
+
+    const mcpOnlyBookkeeping = makeToolCall({
+      id: "mcp-bk",
+      name: "mcp__slack__list_channels",
+      kind: "other",
+      args_preview: JSON.stringify({ _aoe_title: "mcp__slack__list_channels", _aoe_extra: 1 }),
+    });
+    const mcpView = render(
+      <Wrap toolKey="claude">
+        <ToolCard tool={mcpOnlyBookkeeping} result={makeCompletion({ toolCallId: "mcp-bk", text: "" })} />
+      </Wrap>,
+    );
+    expect(mcpView.container.querySelector("button")).toBeNull();
   });
 });

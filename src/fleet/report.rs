@@ -143,10 +143,16 @@ impl FleetReport {
             Ok(report) => state.apply_campaign_load(report),
             Err(error) => state.fail_campaign_load(error.to_string()),
         }
-        if let Ok(item_ids) = crate::fleet_acknowledgements::AttentionAcknowledgementStore::open()
+        match crate::fleet_acknowledgements::AttentionAcknowledgementStore::open()
             .and_then(|store| store.load())
         {
-            state.apply_attention_acknowledgements(item_ids);
+            Ok(item_ids) => state.apply_attention_acknowledgements(item_ids),
+            Err(error) => {
+                tracing::warn!(
+                    target: "fleet.report",
+                    "failed to load fleet attention acknowledgements: {error}"
+                );
+            }
         }
         Self::from_snapshot(&state.snapshot())
     }
@@ -154,7 +160,7 @@ impl FleetReport {
     fn from_snapshot(snapshot: &FleetSnapshot) -> Self {
         Self {
             schema_version: FLEET_REPORT_SCHEMA_VERSION,
-            generated_at_ms: crate::trials::now_ms(),
+            generated_at_ms: crate::util::now_ms(),
             sessions: snapshot.sessions,
             attention: snapshot
                 .attention

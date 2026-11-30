@@ -52,9 +52,14 @@ pub async fn list_projects(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ListQuery>,
 ) -> impl IntoResponse {
-    let result: anyhow::Result<Vec<Project>> = match q.scope.as_deref() {
-        Some("global") => projects::load_global(),
-        Some("profile") => projects::load_profile(&state.profile),
+    enum ListScope {
+        Global,
+        Profile,
+        Merged,
+    }
+    let scope = match q.scope.as_deref() {
+        Some("global") => ListScope::Global,
+        Some("profile") => ListScope::Profile,
         Some(other) => {
             tracing::warn!(target: "http.api.projects", scope = other, "rejected bad scope");
             return (
@@ -66,11 +71,19 @@ pub async fn list_projects(
             )
                 .into_response();
         }
-        None => projects::load_merged(&state.profile),
+        None => ListScope::Merged,
     };
 
+    let profile = state.profile.clone();
+    let result = tokio::task::spawn_blocking(move || match scope {
+        ListScope::Global => projects::load_global(),
+        ListScope::Profile => projects::load_profile(&profile),
+        ListScope::Merged => projects::load_merged(&profile),
+    })
+    .await;
+
     match result {
-        Ok(list) => {
+        Ok(Ok(list)) => {
             tracing::debug!(target: "http.api.projects", count = list.len(), "listed projects");
             Json(
                 list.into_iter()
@@ -79,8 +92,16 @@ pub async fn list_projects(
             )
             .into_response()
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::error!(target: "http.api.projects", error = %e, "load_failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "load_failed", "message": e.to_string()})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.projects", error = %e, "load task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "load_failed", "message": e.to_string()})),
@@ -134,13 +155,7 @@ pub async fn create_project(
     }
     if state.read_only {
         tracing::warn!(target: "http.api.projects", reason = "read_only", "rejected create");
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(body) = match body {
         Ok(b) => b,
@@ -167,40 +182,58 @@ pub async fn create_project(
         }
     };
 
-    let path_buf = std::path::PathBuf::from(&body.path);
-    let canonical = path_buf.canonicalize().unwrap_or_else(|_| path_buf.clone());
-
-    let name = body.name.unwrap_or_else(|| {
-        canonical
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "project".to_string())
-    });
-
-    // Non-git directories are allowed: their sessions run in place, with no
-    // worktrees or branches. We still reject paths that don't resolve to a
-    // directory, which the previous git-repo gate rejected implicitly.
-    if !canonical.is_dir() {
-        tracing::warn!(target: "http.api.projects", path = %canonical.display(), "rejected non-directory path");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "not_a_directory",
-                "message": format!("Path does not exist or is not a directory: {}", canonical.display()),
-            })),
-        )
-            .into_response();
+    enum CreateOutcome {
+        NotADir(String),
+        Saved(Project),
+        Registry(RegistryError),
     }
 
-    let project = Project::new(name, canonical.to_string_lossy(), scope)
-        .with_base_branch(body.default_base_branch)
-        .with_pinned(body.pinned);
-    match projects::add(&state.profile, scope, project, body.allow_override) {
-        Ok(saved) => {
+    let profile = state.profile.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let path_buf = std::path::PathBuf::from(&body.path);
+        let canonical = path_buf.canonicalize().unwrap_or_else(|_| path_buf.clone());
+
+        let name = body.name.unwrap_or_else(|| {
+            canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "project".to_string())
+        });
+
+        // Non-git directories are allowed: their sessions run in place, with no
+        // worktrees or branches. We still reject paths that don't resolve to a
+        // directory, which the previous git-repo gate rejected implicitly.
+        if !canonical.is_dir() {
+            return CreateOutcome::NotADir(canonical.display().to_string());
+        }
+
+        let project = Project::new(name, canonical.to_string_lossy(), scope)
+            .with_base_branch(body.default_base_branch)
+            .with_pinned(body.pinned);
+        match projects::add(&profile, scope, project, body.allow_override) {
+            Ok(saved) => CreateOutcome::Saved(saved),
+            Err(e) => CreateOutcome::Registry(e),
+        }
+    })
+    .await;
+
+    match result {
+        Ok(CreateOutcome::NotADir(path)) => {
+            tracing::warn!(target: "http.api.projects", path = %path, "rejected non-directory path");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "not_a_directory",
+                    "message": format!("Path does not exist or is not a directory: {}", path),
+                })),
+            )
+                .into_response()
+        }
+        Ok(CreateOutcome::Saved(saved)) => {
             tracing::info!(target: "http.api.projects", name = %saved.name, path = %saved.path, scope = saved.scope.as_str(), "created project");
             (StatusCode::CREATED, Json(ProjectResponse::from(saved))).into_response()
         }
-        Err(RegistryError::Conflict(msg)) => {
+        Ok(CreateOutcome::Registry(RegistryError::Conflict(msg))) => {
             tracing::warn!(target: "http.api.projects", reason = "conflict", message = %msg, "rejected create");
             (
                 StatusCode::CONFLICT,
@@ -208,7 +241,7 @@ pub async fn create_project(
             )
                 .into_response()
         }
-        Err(RegistryError::NotFound(msg)) => {
+        Ok(CreateOutcome::Registry(RegistryError::NotFound(msg))) => {
             tracing::warn!(target: "http.api.projects", reason = "not_found", message = %msg, "rejected create");
             (
                 StatusCode::NOT_FOUND,
@@ -216,8 +249,16 @@ pub async fn create_project(
             )
                 .into_response()
         }
-        Err(RegistryError::Other(e)) => {
+        Ok(CreateOutcome::Registry(RegistryError::Other(e))) => {
             tracing::error!(target: "http.api.projects", error = %e, "add_failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "add_failed", "message": e.to_string()})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.projects", error = %e, "add task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "add_failed", "message": e.to_string()})),
@@ -246,13 +287,7 @@ pub async fn delete_project(
     }
     if state.read_only {
         tracing::warn!(target: "http.api.projects", reason = "read_only", "rejected delete");
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
 
     let scope = match q.scope.as_deref() {
@@ -271,12 +306,15 @@ pub async fn delete_project(
         }
     };
 
-    match projects::remove(&state.profile, scope, &name) {
-        Ok(removed) => {
+    let profile = state.profile.clone();
+    let result =
+        tokio::task::spawn_blocking(move || projects::remove(&profile, scope, &name)).await;
+    match result {
+        Ok(Ok(removed)) => {
             tracing::info!(target: "http.api.projects", name = %removed.name, path = %removed.path, scope = removed.scope.as_str(), "deleted project");
             (StatusCode::OK, Json(ProjectResponse::from(removed))).into_response()
         }
-        Err(RegistryError::NotFound(msg)) => {
+        Ok(Err(RegistryError::NotFound(msg))) => {
             tracing::warn!(target: "http.api.projects", reason = "not_found", message = %msg, "rejected delete");
             (
                 StatusCode::NOT_FOUND,
@@ -284,7 +322,7 @@ pub async fn delete_project(
             )
                 .into_response()
         }
-        Err(RegistryError::Conflict(msg)) => {
+        Ok(Err(RegistryError::Conflict(msg))) => {
             tracing::warn!(target: "http.api.projects", reason = "conflict", message = %msg, "rejected delete");
             (
                 StatusCode::CONFLICT,
@@ -292,8 +330,16 @@ pub async fn delete_project(
             )
                 .into_response()
         }
-        Err(RegistryError::Other(e)) => {
+        Ok(Err(RegistryError::Other(e))) => {
             tracing::error!(target: "http.api.projects", error = %e, "remove_failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "remove_failed", "message": e.to_string()})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.projects", error = %e, "remove task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "remove_failed", "message": e.to_string()})),
@@ -344,6 +390,43 @@ fn parse_project_patch(
     })
 }
 
+fn apply_project_patch(
+    profile: &str,
+    scope: ProjectScope,
+    name_or_path: &str,
+    patch: ProjectPatch,
+) -> std::result::Result<Project, RegistryError> {
+    let mut existing = match scope {
+        ProjectScope::Global => projects::load_global().map_err(RegistryError::Other)?,
+        ProjectScope::Profile => projects::load_profile(profile).map_err(RegistryError::Other)?,
+    };
+
+    let canonical_target = projects::canonical_key(name_or_path);
+    let idx = existing
+        .iter()
+        .position(|p| {
+            p.name.eq_ignore_ascii_case(name_or_path)
+                || projects::canonical_key(&p.path) == canonical_target
+        })
+        .ok_or_else(|| {
+            RegistryError::NotFound(format!(
+                "No project '{}' in {} scope",
+                name_or_path,
+                scope.as_str()
+            ))
+        })?;
+
+    if let Some(base) = patch.base_branch {
+        existing[idx] = existing[idx].clone().with_base_branch(base);
+    }
+    if let Some(pinned) = patch.pinned {
+        existing[idx].pinned = pinned;
+    }
+    let updated = existing[idx].clone();
+    projects::save_scope(profile, scope, &existing).map_err(RegistryError::Other)?;
+    Ok(updated)
+}
+
 #[tracing::instrument(target = "http.api.projects", skip_all, fields(name = %name, scope = q.scope.as_deref().unwrap_or("global")))]
 pub async fn update_project(
     State(state): State<Arc<AppState>>,
@@ -357,13 +440,7 @@ pub async fn update_project(
     }
     if state.read_only {
         tracing::warn!(target: "http.api.projects", reason = "read_only", "rejected update");
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
 
     let Json(body) = match body {
@@ -399,32 +476,19 @@ pub async fn update_project(
         }
     };
 
-    // Apply each present field in turn. Both are read-modify-write over the
-    // same registry file, so the last call's returned project reflects every
-    // applied change. `parse_project_patch` guarantees at least one field.
-    let mut result: Option<std::result::Result<Project, RegistryError>> = None;
-    if let Some(base) = patch.base_branch {
-        result = Some(projects::update_base_branch(
-            &state.profile,
-            scope,
-            &name,
-            base,
-        ));
-    }
-    if let Some(pinned) = patch.pinned {
-        // Don't run the pinned write if a prior base-branch write already
-        // failed (e.g. NotFound), so its error is surfaced rather than masked.
-        if !matches!(&result, Some(Err(_))) {
-            result = Some(projects::set_pinned(&state.profile, scope, &name, pinned));
-        }
-    }
+    // Apply all patched fields in a single atomic read-modify-write off the
+    // async executor.
+    let profile = state.profile.clone();
+    let result =
+        tokio::task::spawn_blocking(move || apply_project_patch(&profile, scope, &name, patch))
+            .await;
 
-    match result.expect("parse_project_patch guarantees at least one field") {
-        Ok(updated) => {
+    match result {
+        Ok(Ok(updated)) => {
             tracing::info!(target: "http.api.projects", name = %updated.name, path = %updated.path, scope = updated.scope.as_str(), "updated project");
             (StatusCode::OK, Json(ProjectResponse::from(updated))).into_response()
         }
-        Err(RegistryError::NotFound(msg)) => {
+        Ok(Err(RegistryError::NotFound(msg))) => {
             tracing::warn!(target: "http.api.projects", reason = "not_found", message = %msg, "rejected update");
             (
                 StatusCode::NOT_FOUND,
@@ -432,7 +496,7 @@ pub async fn update_project(
             )
                 .into_response()
         }
-        Err(RegistryError::Conflict(msg)) => {
+        Ok(Err(RegistryError::Conflict(msg))) => {
             tracing::warn!(target: "http.api.projects", reason = "conflict", message = %msg, "rejected update");
             (
                 StatusCode::CONFLICT,
@@ -440,8 +504,16 @@ pub async fn update_project(
             )
                 .into_response()
         }
-        Err(RegistryError::Other(e)) => {
+        Ok(Err(RegistryError::Other(e))) => {
             tracing::error!(target: "http.api.projects", error = %e, "update_failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "update_failed", "message": e.to_string()})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.projects", error = %e, "update task failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "update_failed", "message": e.to_string()})),

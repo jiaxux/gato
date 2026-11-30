@@ -96,14 +96,33 @@ export function todoItemsFromArgs(args: Record<string, unknown> | null): TodoPay
   return todos;
 }
 
-export function hasTodoItemsArgsText(argsText: string): boolean {
-  return todoItemsFromArgs(parseJsonObject(argsText)).length > 0;
+// Bounded memo for `parseJsonObject` keyed by the raw payload string. The
+// same `args_preview` / `argsText` is parsed by the runtime bridge, the
+// structured view item builder, and several card classifiers on every
+// streaming frame; caching collapses those to one parse per distinct
+// payload. Insertion-order LRU (a hit re-inserts the key).
+//
+// The returned object is SHARED between callers: treat it as read-only.
+const PARSE_CACHE_CAP = 512;
+const parseCache = new Map<string, Record<string, unknown> | null>();
+
+export function parseJsonObjectCached(s: string): Record<string, unknown> | null {
+  const hit = parseCache.get(s);
+  if (hit !== undefined) {
+    parseCache.delete(s);
+    parseCache.set(s, hit);
+    return hit;
+  }
+  const parsed = parseJsonObject(s);
+  if (parseCache.size >= PARSE_CACHE_CAP) {
+    const oldest = parseCache.keys().next().value;
+    if (oldest !== undefined) parseCache.delete(oldest);
+  }
+  parseCache.set(s, parsed);
+  return parsed;
 }
 
-/** Whether `args.todos` is present as an array, even an empty one. An
- *  empty `todos: []` is a real clear-list snapshot, not a non-todo tool;
- *  array-presence (not item count) is the discriminator both grouping and
- *  rendering key on so a clear still groups and renders. See #2003. */
-export function hasTodoArrayArgsText(argsText: string): boolean {
-  return Array.isArray(parseJsonObject(argsText)?.todos);
+/** Drop every memoized parse (wired to `clearAcpCache` by callers). */
+export function clearParseCache(): void {
+  parseCache.clear();
 }

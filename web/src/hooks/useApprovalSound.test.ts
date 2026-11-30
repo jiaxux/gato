@@ -18,10 +18,16 @@ const fetchSettings = vi.fn();
 const fetchSounds = vi.fn();
 const fetchSoundBlob = vi.fn();
 
+const logoutHooks = vi.hoisted(() => ({ registered: [] as Array<() => void> }));
+
 vi.mock("../lib/api", () => ({
   fetchSettings: (...args: unknown[]) => fetchSettings(...args),
   fetchSounds: (...args: unknown[]) => fetchSounds(...args),
   fetchSoundBlob: (...args: unknown[]) => fetchSoundBlob(...args),
+  registerLogoutCleanup: (cb: () => void) => {
+    logoutHooks.registered.push(cb);
+    return () => {};
+  },
 }));
 
 import { useApprovalSound, clearApprovalSoundCache } from "./useApprovalSound";
@@ -32,6 +38,7 @@ interface AudioInstance {
   src: string;
   volume: number;
   play: ReturnType<typeof vi.fn>;
+  emit: (type: string) => void;
 }
 
 let audioInstances: AudioInstance[] = [];
@@ -41,10 +48,21 @@ class FakeAudio {
   src: string;
   volume = 1;
   play: ReturnType<typeof vi.fn>;
+  private listeners = new Map<string, Array<() => void>>();
   constructor(src: string) {
     this.src = src;
     this.play = vi.fn(() => playImpl());
     audioInstances.push(this as unknown as AudioInstance);
+  }
+  addEventListener(type: string, cb: () => void) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(cb);
+    this.listeners.set(type, list);
+  }
+  emit(type: string) {
+    const list = this.listeners.get(type) ?? [];
+    this.listeners.delete(type);
+    for (const cb of list) cb();
   }
 }
 
@@ -82,6 +100,9 @@ describe("useApprovalSound", () => {
   });
 
   afterEach(() => {
+    // Finish any still-"playing" chimes so the module-level playback
+    // tracking doesn't leak deferred revokes into the next test.
+    for (const a of audioInstances) a.emit("ended");
     vi.runOnlyPendingTimers();
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -271,6 +292,8 @@ describe("useApprovalSound", () => {
     rerender(1);
     await flushPlayback();
     expect(fetchSettings).toHaveBeenCalledTimes(1);
+    // Playback finished -> the URL is free to revoke immediately.
+    audioInstances[0].emit("ended");
 
     act(() => {
       clearApprovalSoundCache();
@@ -289,5 +312,90 @@ describe("useApprovalSound", () => {
   it("clearApprovalSoundCache is a no-op when no sound is cached", () => {
     expect(() => clearApprovalSoundCache()).not.toThrow();
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("registers clearApprovalSoundCache as a logout cleanup at module init", () => {
+    expect(logoutHooks.registered).toContain(clearApprovalSoundCache);
+  });
+
+  it("defers revoking a cleared URL until its playback ends", async () => {
+    const { rerender } = await mountPastQuietPeriod(0);
+    rerender(1);
+    await flushPlayback();
+    expect(audioInstances).toHaveLength(1);
+
+    // Logout mid-chime: the element is still playing, so no revoke yet.
+    act(() => {
+      clearApprovalSoundCache();
+    });
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+
+    audioInstances[0].emit("ended");
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:fake-url");
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+  });
+
+  it("revokes immediately when playback was rejected (nothing playing)", async () => {
+    playImpl = () => Promise.reject(new Error("autoplay blocked"));
+    const { rerender } = await mountPastQuietPeriod(0);
+    rerender(1);
+    await flushPlayback();
+    act(() => {
+      clearApprovalSoundCache();
+    });
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:fake-url");
+  });
+
+  it("dedupes concurrent settings + blob fetches across simultaneous chimes", async () => {
+    let resolveBlob: (b: Blob) => void = () => {};
+    fetchSoundBlob.mockImplementation(
+      () =>
+        new Promise<Blob>((r) => {
+          resolveBlob = r;
+        }),
+    );
+    const a = renderHook((p: number) => useApprovalSound(p), { initialProps: 0 });
+    const b = renderHook((p: number) => useApprovalSound(p), { initialProps: 0 });
+    await act(async () => {
+      vi.advanceTimersByTime(REPLAY_QUIET_MS);
+    });
+    a.rerender(1);
+    b.rerender(1);
+    await flushPlayback();
+    // Both chimes are waiting on the same in-flight fetches.
+    expect(fetchSettings).toHaveBeenCalledTimes(1);
+    expect(fetchSoundBlob).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveBlob(new Blob(["audio"], { type: "audio/wav" }));
+    });
+    await flushPlayback();
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+    expect(audioInstances).toHaveLength(2);
+    expect(audioInstances.every((x) => x.src === "blob:fake-url")).toBe(true);
+  });
+
+  it("swallows a settings fetch failure and recovers on the next edge", async () => {
+    fetchSettings.mockRejectedValueOnce(new Error("network down"));
+    const { rerender } = await mountPastQuietPeriod(0);
+    rerender(1);
+    // Must not surface an unhandled rejection.
+    await flushPlayback();
+    expect(audioInstances).toHaveLength(0);
+
+    rerender(0);
+    await flushPlayback();
+    rerender(1);
+    await flushPlayback();
+    expect(fetchSettings).toHaveBeenCalledTimes(2);
+    expect(audioInstances).toHaveLength(1);
+  });
+
+  it("swallows a blob fetch failure", async () => {
+    fetchSoundBlob.mockRejectedValueOnce(new Error("boom"));
+    const { rerender } = await mountPastQuietPeriod(0);
+    rerender(1);
+    await flushPlayback();
+    expect(audioInstances).toHaveLength(0);
   });
 });

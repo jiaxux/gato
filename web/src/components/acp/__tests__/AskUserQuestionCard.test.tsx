@@ -439,3 +439,25 @@ describe("AskUserQuestionCard rollback / offline", () => {
     expect(onResolve).not.toHaveBeenCalled();
   });
 });
+
+describe("radio groupName includes the elicitation nonce", () => {
+  it("scopes radio names per card so same field_key cards don't share a group", () => {
+    const q = makeQuestion({
+      field_key: "pick",
+      kind: "single_select",
+      options: [
+        { value: "x", label: "X" },
+        { value: "y", label: "Y" },
+      ],
+    });
+    const onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue(undefined);
+    render(
+      <>
+        <AskUserQuestionCard elicitation={makeElicitation([q], { nonce: "n-a" })} onResolve={onResolve} />
+        <AskUserQuestionCard elicitation={makeElicitation([q], { nonce: "n-b" })} onResolve={onResolve} />
+      </>,
+    );
+    const radios = screen.getAllByRole("radio") as HTMLInputElement[];
+    expect(radios.map((r) => r.name)).toEqual(["elicit-n-a-pick", "elicit-n-a-pick", "elicit-n-b-pick", "elicit-n-b-pick"]);
+  });
+});

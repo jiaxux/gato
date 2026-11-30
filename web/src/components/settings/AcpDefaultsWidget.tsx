@@ -215,12 +215,13 @@ function AgentDefaultsCard({
                 ))}
               </select>
             ) : (
-              <input
-                type="text"
-                aria-label={`Thinking for ${model}`}
+              <TextField
+                label=""
+                ariaLabel={`Thinking for ${model}`}
                 value={effort}
-                onChange={(e) => setPerModel(model, e.target.value)}
-                className="w-24 bg-surface-900 border border-surface-700 rounded-md px-2 py-1 font-mono text-xs text-text-primary focus:border-brand-600 focus:outline-none"
+                onChange={(v) => setPerModel(model, v)}
+                mono
+                inputClassName="w-24 bg-surface-900 border border-surface-700 rounded-md px-2 py-1 font-mono text-xs text-text-primary focus:border-brand-600 focus:outline-none"
               />
             )}
             <button

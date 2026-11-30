@@ -160,9 +160,11 @@ fn render_list(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHomeS
                     style
                 }
             };
+            let title = truncate_to_width(&s.title, 24);
+            let title_pad = 24usize.saturating_sub(UnicodeWidthStr::width(title.as_str()));
             let mut spans = vec![
                 Span::styled(
-                    format!(" {:<24}  ", truncate(&s.title, 24)),
+                    format!(" {title}{:title_pad$}  ", "", title_pad = title_pad),
                     readable(title_style),
                 ),
                 Span::styled(format!("{:<10}  ", s.status), readable(status_style)),
@@ -220,16 +222,6 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHom
     let block = Block::default().borders(Borders::TOP);
     let para = Paragraph::new(Line::from(spans)).block(block);
     frame.render_widget(para, area);
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let take = max.saturating_sub(1);
-        let truncated: String = s.chars().take(take).collect();
-        format!("{truncated}…")
-    }
 }
 
 #[cfg(test)]
@@ -444,5 +436,26 @@ mod tests {
         let style = Style::default().fg(theme.dimmed);
 
         assert_eq!(selected_row_style(style, &theme).fg, Some(theme.text));
+    }
+
+    #[test]
+    fn render_handles_tiny_and_zero_areas_without_panicking() {
+        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+        let mut states = vec![
+            state_with(&["s1", "s2"], json!([row_column("s1", "ok")])),
+            state_with(&[], json!([])),
+        ];
+        let mut err_state = state_with(&[], json!([]));
+        err_state.last_error = Some("connection refused".to_string());
+        states.push(err_state);
+
+        for state in &states {
+            for (w, h) in [(0, 0), (1, 1), (40, 0), (0, 10), (10, 2)] {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+                terminal
+                    .draw(|f| render(f, f.area(), &theme, state))
+                    .expect("draw");
+            }
+        }
     }
 }

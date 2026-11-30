@@ -115,37 +115,40 @@ const BG: Record<number, string> = {
   107: "#ffffff",
 };
 
+const PALETTE_16: readonly string[] = [
+  FG[30]!,
+  FG[31]!,
+  FG[32]!,
+  FG[33]!,
+  FG[34]!,
+  FG[35]!,
+  FG[36]!,
+  FG[37]!,
+  FG[90]!,
+  FG[91]!,
+  FG[92]!,
+  FG[93]!,
+  FG[94]!,
+  FG[95]!,
+  FG[96]!,
+  FG[97]!,
+];
+
 /** xterm 256-color palette → CSS color. */
 function palette256(n: number): string {
-  if (n < 16) {
-    const ordered = [
-      FG[30],
-      FG[31],
-      FG[32],
-      FG[33],
-      FG[34],
-      FG[35],
-      FG[36],
-      FG[37],
-      FG[90],
-      FG[91],
-      FG[92],
-      FG[93],
-      FG[94],
-      FG[95],
-      FG[96],
-      FG[97],
-    ];
-    return ordered[n] ?? "#888888";
+  if (!Number.isFinite(n) || n < 0) return "#888888";
+  const clamped = Math.min(255, Math.floor(n));
+  if (clamped < 16) {
+    return PALETTE_16[clamped] ?? "#888888";
   }
-  if (n < 232) {
-    const i = n - 16;
+  if (clamped < 232) {
+    const i = clamped - 16;
     const r = Math.floor(i / 36) * 51;
     const g = Math.floor((i % 36) / 6) * 51;
     const b = (i % 6) * 51;
     return `rgb(${r}, ${g}, ${b})`;
   }
-  const v = (n - 232) * 10 + 8;
+  const v = (clamped - 232) * 10 + 8;
   return `rgb(${v}, ${v}, ${v})`;
 }
 

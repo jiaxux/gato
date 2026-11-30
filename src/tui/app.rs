@@ -278,6 +278,18 @@ pub struct App {
     /// differs. Single-process scope; on restart the new binary's
     /// `CARGO_PKG_VERSION` makes the underlying check return "no update".
     last_installed_version_in_session: Option<String>,
+    /// In-flight background active-TUI presence count (avoids sync dir scan on UI loop).
+    presence_rx: Option<tokio::sync::oneshot::Receiver<usize>>,
+    /// Guard preventing overlapping background heartbeat writes.
+    heartbeat_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// In-flight background idle-session reap sweep (tmux query + config resolve + claim).
+    idle_reap_rx: Option<tokio::sync::oneshot::Receiver<Vec<(String, crate::session::Instance)>>>,
+    /// In-flight background `get_update_settings()` evaluation for periodic re-check.
+    update_eval_rx: Option<tokio::sync::oneshot::Receiver<bool>>,
+    /// In-flight background install-method + writability probe for auto-update.
+    auto_install_probe_rx: Option<
+        tokio::sync::oneshot::Receiver<Option<(crate::update::install::InstallMethod, String)>>,
+    >,
 }
 
 /// Check if the app version changed and return the previous version if changelog should be shown.
@@ -823,6 +835,11 @@ impl App {
             pending_smart_rename: None,
             pending_install_version: None,
             last_installed_version_in_session: None,
+            presence_rx: None,
+            heartbeat_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            idle_reap_rx: None,
+            update_eval_rx: None,
+            auto_install_probe_rx: None,
         })
     }
 
@@ -1474,11 +1491,11 @@ impl App {
                             {
                                 let first_char = Self::burst_char_for(&key)
                                     .expect("is_burst_candidate guarantees burst_char_for returns Some");
+                                const MAX_PASTE_BURST_LEN: usize = 64 * 1024;
                                 let mut burst_str = String::new();
                                 burst_str.push(first_char);
                                 let mut burst_keys: Vec<KeyEvent> = vec![key];
-                                let mut deferred: Option<Event> = None;
-                                loop {
+                                while burst_str.len() < MAX_PASTE_BURST_LEN {
                                     let next = tokio::time::timeout(
                                         Duration::from_millis(PASTE_BURST_INTER_KEY_MS),
                                         self.event_stream.as_mut().expect("event_stream missing").next(),
@@ -1499,11 +1516,15 @@ impl App {
                                                 burst_keys.push(k);
                                             }
                                         }
-                                        Ok(Some(Ok(other))) => {
-                                            deferred = Some(other);
+                                        // Defer any non-burst event, stream error, or EOF into
+                                        // `pending_event` so the main event loop dispatches it
+                                        // identically (icon invalidation on Resize, embedded
+                                        // structured paste, full mouse/dialog/drag handling, EOF).
+                                        Ok(other) => {
+                                            pending_event = Some(other);
                                             break;
                                         }
-                                        _ => break,
+                                        Err(_) => break,
                                     }
                                 }
                                 if burst_keys.len() >= PASTE_BURST_MIN_LEN
@@ -1558,75 +1579,6 @@ impl App {
                                     for k in burst_keys {
                                         self.handle_key(k, terminal).await?;
                                         if self.should_quit { break; }
-                                    }
-                                }
-                                if !self.should_quit {
-                                    if let Some(evt) = deferred {
-                                        match evt {
-                                            Event::Key(k) => { self.handle_key(k, terminal).await?; }
-                                            Event::Paste(text) => { self.home.handle_paste(&text); }
-                                            Event::Resize(_, _) => { terminal.autoresize()?; self.needs_redraw = true; }
-                                            // Mirror the non-burst Mouse arm: scroll wheel
-                                            // events can land between burst chars on touch
-                                            // devices (scroll-while-dictating). Forward
-                                            // ScrollUp/Down to the home view's scroll hit
-                                            // targets so they don't get silently dropped.
-                                            Event::Mouse(mouse) => {
-                                                let hit_list = self.home.hit_list(mouse.column, mouse.row);
-                                                let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
-                                                let hit_diff = self.home.is_diff_open()
-                                                    && self.home.hit_diff(mouse.column, mouse.row);
-                                                // See the non-burst arm: settings takeover
-                                                // makes the whole screen a scroll target.
-                                                let hit_scroll_target = hit_diff
-                                                    || hit_list
-                                                    || hit_preview
-                                                    || self.home.is_settings_open();
-                                                match mouse.kind {
-                                                    MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
-                                                    MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
-                                                    // Burst-deferred clicks update selection but can't
-                                                    // execute an activation action mid-burst (it'd tear
-                                                    // down and reattach the terminal while we're still
-                                                    // draining keystrokes). A user double-clicking
-                                                    // during dictation can click again after the burst
-                                                    // ends.
-                                                    MouseEventKind::Down(MouseButton::Left) => {
-                                                        if self.home.handle_context_menu_click(mouse.column, mouse.row) {
-                                                            // Click consumed by the context menu
-                                                            // (item dispatched, kept open, or
-                                                            // dismissed on outside-click).
-                                                        } else if self.home.handle_dialog_click(mouse.column, mouse.row) {
-                                                            // A modal (e.g. the telemetry consent
-                                                            // popup) swallowed the click. Mirrors the
-                                                            // non-burst path so dialog buttons are
-                                                            // clickable even when a mouse event lands
-                                                            // right after a paste/dictation burst.
-                                                        } else if self.home.handle_sidebar_collapse_click(mouse.column, mouse.row) {
-                                                            // Sidebar collapse/expand toggle; must
-                                                            // precede hit_list (button is on the
-                                                            // list's top border).
-                                                        } else if self.home.handle_diagnostics_click(mouse.column, mouse.row) {
-                                                            // Compact system-health strip opened the read-only detail view.
-                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row) {
-                                                            // Footer tips badge opened the overlay;
-                                                            // drop any stale preview highlight, like
-                                                            // the non-burst click path does.
-                                                            let _ = self.home.clear_preview_selection();
-                                                        } else if hit_list {
-                                                            let action = self.home.handle_click(mouse.column, mouse.row);
-                                                            if action.is_none() {
-                                                                let _ = self.home.handle_empty_list_click(mouse.column, mouse.row);
-                                                            }
-                                                        }
-                                                    }
-                                                    MouseEventKind::Down(MouseButton::Right) if hit_list => { self.home.handle_right_click(mouse.column, mouse.row); }
-                                                    MouseEventKind::Moved => { self.home.handle_hover(mouse.column, mouse.row); }
-                                                    _ => {}
-                                                }
-                                            }
-                                            _ => {}
-                                        }
                                     }
                                 }
                                 // Mouse-capture state may have changed if the
@@ -1843,24 +1795,6 @@ impl App {
                                             mouse.row,
                                         )),
                                     );
-                                if in_pane
-                                    && matches!(
-                                        mouse.kind,
-                                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                                    )
-                                {
-                                    let mut redraw_needed = false;
-                                    if let Some(view) = self.home.structured_preview.as_mut() {
-                                        redraw_needed = matches!(
-                                            view.handle_event(Event::Mouse(mouse)).await,
-                                            Ok(crate::tui::structured_view::EventOutcome::Redraw)
-                                        );
-                                    }
-                                    if redraw_needed && !self.needs_redraw {
-                                        self.draw(terminal)?;
-                                    }
-                                    continue;
-                                }
                                 let active = structured_visible
                                     && self
                                         .home
@@ -1896,34 +1830,6 @@ impl App {
                                     }
                                     if redraw_needed && !self.needs_redraw {
                                         self.draw(terminal)?;
-                                    }
-                                    continue;
-                                }
-                            }
-                            // Footer toolbar: a left-click on a button
-                            // synthesizes its shortcut and routes it through
-                            // the full key handler, so clicking behaves
-                            // exactly like pressing the key (global handling,
-                            // action dispatch, structured-view drain). The
-                            // footer is a disjoint area from the list/preview/
-                            // diff, so nothing else in this arm needs to run.
-                            // This runs ahead of the dialog/context-menu click
-                            // handlers, but that is not a hazard: when an
-                            // overlay is open `footer_button_at` returns `None`
-                            // (its `has_non_live_send_overlay()` guard), so a
-                            // click can never fire a shortcut behind a modal.
-                            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                                if let Some(key) =
-                                    self.home.footer_button_at(mouse.column, mouse.row)
-                                {
-                                    let _ = self.home.clear_preview_selection();
-                                    self.handle_key(key, terminal).await?;
-                                    self.sync_mouse_capture(terminal)?;
-                                    if !self.needs_redraw {
-                                        self.draw(terminal)?;
-                                    }
-                                    if self.should_quit {
-                                        break;
                                     }
                                     continue;
                                 }
@@ -2056,14 +1962,6 @@ impl App {
                                     None
                                 } else if self
                                     .home
-                                    .handle_tips_badge_click(mouse.column, mouse.row)
-                                {
-                                    // Footer tips badge opened the overlay.
-                                    let _ = self.home.clear_preview_selection();
-                                    self.draw(terminal)?;
-                                    None
-                                } else if self
-                                    .home
                                     .handle_drag_start(mouse.column, mouse.row)
                                 {
                                     // handle_drag_start already overwrote the
@@ -2177,7 +2075,9 @@ impl App {
                             if let Some(text) = self.home.take_preview_copy_text() {
                                 crate::tui::clipboard::copy_to_clipboard(&text);
                             }
+                            let mut action_ran = false;
                             if let Some(action) = click_action {
+                                action_ran = true;
                                 self.execute_action(action, terminal)?;
                                 // Mirror the handle_key path: Action::OpenStructuredView
                                 // only stashes the id in `pending_structured_view_open`
@@ -2197,6 +2097,7 @@ impl App {
                             // these through handle_key; the click path
                             // can't, so it stashes them here.
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
+                                action_ran = true;
                                 self.execute_action(action, terminal)?;
                                 // A [Yes] click on the switch-view confirm
                                 // stashes the switch; run it now, since this
@@ -2215,6 +2116,15 @@ impl App {
                                 #[cfg(feature = "serve")]
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id).await;
+                                }
+                            }
+                            if action_ran {
+                                self.sync_mouse_capture(terminal)?;
+                                if self.should_quit {
+                                    break;
+                                }
+                                if !self.needs_redraw {
+                                    self.draw(terminal)?;
                                 }
                             }
                             continue;
@@ -2636,12 +2546,18 @@ impl App {
                 needs_full_refresh = true;
             }
 
-            if last_session_idle_reap.elapsed() >= SESSION_IDLE_REAP_INTERVAL {
+            if last_session_idle_reap.elapsed() >= SESSION_IDLE_REAP_INTERVAL
+                && self.idle_reap_rx.is_none()
+            {
                 last_session_idle_reap = std::time::Instant::now();
-                if self.reap_idle_sessions() {
-                    refresh_needed = true;
-                    needs_full_refresh = true;
-                }
+                self.spawn_idle_reap();
+            }
+            if self.poll_idle_reap() {
+                refresh_needed = true;
+                needs_full_refresh = true;
+            }
+            if self.poll_auto_install_probe() {
+                refresh_needed = true;
             }
 
             if self.home.apply_session_id_updates() {
@@ -2770,13 +2686,12 @@ impl App {
                     let reload_ok = reload_result.is_ok();
                     handle_tick_reload_storage(reload_result, &mut self.home.reload_failure_state);
                     if reload_ok {
-                        let profile = self.home.active_profile.as_deref().unwrap_or("default");
-                        let mouse_capture_allowed = crate::session::resolve_config(profile)
-                            .map(|c| crate::tui::mouse_capture_requested(&c.session))
-                            .unwrap_or(self.mouse_capture_allowed);
-                        if mouse_capture_allowed != self.mouse_capture_allowed {
-                            self.mouse_capture_allowed = mouse_capture_allowed;
-                            self.sync_mouse_capture(terminal)?;
+                        if let Some(mouse_capture_allowed) = self.home.last_resolved_mouse_capture()
+                        {
+                            if mouse_capture_allowed != self.mouse_capture_allowed {
+                                self.mouse_capture_allowed = mouse_capture_allowed;
+                                self.sync_mouse_capture(terminal)?;
+                            }
                         }
                     }
                     last_disk_refresh = std::time::Instant::now();
@@ -2814,8 +2729,17 @@ impl App {
             self.home.flush_continuity_if_due();
 
             if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-                crate::session::write_tui_heartbeat();
                 last_heartbeat = std::time::Instant::now();
+                if !self
+                    .heartbeat_in_flight
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    let flag = std::sync::Arc::clone(&self.heartbeat_in_flight);
+                    tokio::task::spawn_blocking(move || {
+                        crate::session::write_tui_heartbeat();
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    });
+                }
             }
 
             if last_telemetry_snapshot.elapsed() >= telemetry_snapshot_interval {
@@ -2823,31 +2747,70 @@ impl App {
                 self.emit_telemetry_snapshot();
             }
 
-            if last_presence_refresh.elapsed() >= PRESENCE_REFRESH_INTERVAL {
-                last_presence_refresh = std::time::Instant::now();
-                let count = crate::session::count_active_tuis(PRESENCE_FRESH_WINDOW);
-                if count != self.home.active_tui_count {
-                    self.home.active_tui_count = count;
-                    refresh_needed = true;
+            if let Some(mut rx) = self.presence_rx.take() {
+                match rx.try_recv() {
+                    Ok(count) => {
+                        if count != self.home.active_tui_count {
+                            self.home.active_tui_count = count;
+                            refresh_needed = true;
+                        }
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        self.presence_rx = Some(rx);
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
                 }
             }
+            if last_presence_refresh.elapsed() >= PRESENCE_REFRESH_INTERVAL
+                && self.presence_rx.is_none()
+            {
+                last_presence_refresh = std::time::Instant::now();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.presence_rx = Some(rx);
+                tokio::task::spawn_blocking(move || {
+                    let count = crate::session::count_active_tuis(PRESENCE_FRESH_WINDOW);
+                    let _ = tx.send(count);
+                });
+            }
 
-            // Periodic update re-check (#1471). The startup spawn only fires
-            // once per process; long-running TUI sessions would otherwise
-            // silently miss releases that ship after the user attached. The
-            // throttle gap keeps the per-iteration `get_update_settings()`
-            // config-file read off the 20Hz hot path.
-            if last_update_eval.elapsed() >= UPDATE_CHECK_THROTTLE_GAP {
+            // Periodic update re-check (#1471). Check the cheap in-memory timer
+            // and in-flight guards first, and only read `get_update_settings()`
+            // off-thread via `spawn_blocking` when a re-check is actually due.
+            if let Some(mut rx) = self.update_eval_rx.take() {
+                match rx.try_recv() {
+                    Ok(enabled) => {
+                        if should_spawn_periodic_update_check(
+                            last_update_check.map(|t| t.elapsed()),
+                            PERIODIC_RECHECK_INTERVAL,
+                            self.update_rx.is_some(),
+                            enabled,
+                        ) {
+                            self.spawn_update_check();
+                            last_update_check = Some(std::time::Instant::now());
+                        }
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        self.update_eval_rx = Some(rx);
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+                }
+            }
+            if last_update_eval.elapsed() >= UPDATE_CHECK_THROTTLE_GAP
+                && self.update_eval_rx.is_none()
+            {
                 last_update_eval = std::time::Instant::now();
-                let settings = get_update_settings();
                 if should_spawn_periodic_update_check(
                     last_update_check.map(|t| t.elapsed()),
                     PERIODIC_RECHECK_INTERVAL,
                     self.update_rx.is_some(),
-                    settings.update_check_mode.is_enabled(),
+                    true,
                 ) {
-                    self.spawn_update_check();
-                    last_update_check = Some(std::time::Instant::now());
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.update_eval_rx = Some(rx);
+                    tokio::task::spawn_blocking(move || {
+                        let enabled = get_update_settings().update_check_mode.is_enabled();
+                        let _ = tx.send(enabled);
+                    });
                 }
             }
 
@@ -3334,12 +3297,12 @@ impl App {
     /// other case we silently no-op so the user can still run `aoe update`
     /// manually.
     fn maybe_kick_off_auto_install(&mut self, version: String) {
-        use crate::update::install::{detect_install_method, perform_update, InstallMethod};
+        use crate::update::install::{detect_install_method, InstallMethod};
 
-        // Defensive: if a prior auto- or manual update is still running,
-        // do not start a second installer or overwrite `update_status_rx`.
+        // Defensive: if a prior auto- or manual update or probe is already
+        // running, do not start a second installer or overwrite `update_status_rx`.
         // Mirrors the guard in `Action::SpawnUpdate`.
-        if self.update_status_rx.is_some() {
+        if self.update_status_rx.is_some() || self.auto_install_probe_rx.is_some() {
             tracing::info!(
                 target: "update.auto",
                 "auto mode skipped: update already in progress"
@@ -3347,47 +3310,73 @@ impl App {
             return;
         }
 
-        let method = match detect_install_method() {
-            Ok(m) => m,
-            Err(e) => {
+        // Probe install method and directory writability off-thread so
+        // filesystem/subprocess checks never block the UI event loop.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.auto_install_probe_rx = Some(rx);
+        tokio::task::spawn_blocking(move || {
+            let method = match detect_install_method() {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::info!(
+                        target: "update.auto",
+                        error = %e,
+                        "auto mode skipped: install method detection failed"
+                    );
+                    let _ = tx.send(None);
+                    return;
+                }
+            };
+            let writable = match &method {
+                InstallMethod::Tarball { binary_path } => {
+                    crate::update::install::parent_is_writable(binary_path)
+                }
+                _ => false,
+            };
+            if !writable {
                 tracing::info!(
                     target: "update.auto",
-                    error = %e,
-                    "auto mode skipped: install method detection failed"
+                    ?method,
+                    "auto mode skipped: install method needs an interactive update"
                 );
+                let _ = tx.send(None);
                 return;
             }
-        };
-        let writable = match &method {
-            InstallMethod::Tarball { binary_path } => {
-                crate::update::install::parent_is_writable(binary_path)
-            }
-            _ => false,
-        };
-        if !writable {
-            tracing::info!(
-                target: "update.auto",
-                ?method,
-                "auto mode skipped: install method needs an interactive update"
-            );
-            return;
-        }
-
-        self.update_status = Some(UpdateStatus::transient(format!(
-            "auto-updating to v{version} in background…"
-        )));
-        // Stash for `poll_update_status` to promote into
-        // `last_installed_version_in_session` on confirmed success. Tracking
-        // only on success preserves the user's ability to retry after a
-        // failed install (transient network issue, disk full, etc.).
-        self.pending_install_version = Some(version.clone());
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.update_status_rx = Some(rx);
-        let handle = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
-            let result = handle.block_on(perform_update(&method, &version, None));
-            let _ = tx.send(result);
+            let _ = tx.send(Some((method, version)));
         });
+    }
+
+    fn poll_auto_install_probe(&mut self) -> bool {
+        use crate::update::install::perform_update;
+
+        let Some(mut rx) = self.auto_install_probe_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Some((method, version))) => {
+                if self.update_status_rx.is_some() {
+                    return false;
+                }
+                self.update_status = Some(UpdateStatus::persistent(format!(
+                    "auto-updating to v{version} in background…"
+                )));
+                self.pending_install_version = Some(version.clone());
+                let (tx, status_rx) = tokio::sync::oneshot::channel();
+                self.update_status_rx = Some(status_rx);
+                let handle = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let result = handle.block_on(perform_update(&method, &version, None));
+                    let _ = tx.send(result);
+                });
+                true
+            }
+            Ok(None) => false,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                self.auto_install_probe_rx = Some(rx);
+                false
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
+        }
     }
 
     /// Poll the in-progress update task for completion.
@@ -3444,7 +3433,7 @@ impl App {
 
         if matches!(method, InstallMethod::Homebrew) || needs_sudo {
             // Suspend the TUI so sudo's password prompt can use the terminal.
-            self.update_status = Some(UpdateStatus::transient(format!("updating to v{version}…")));
+            self.update_status = Some(UpdateStatus::persistent(format!("updating to v{version}…")));
             let method_clone = method.clone();
             let version_clone = version.clone();
             let result = self.with_raw_mode_disabled(terminal, move || {
@@ -3476,7 +3465,7 @@ impl App {
             // `tokio::spawn` won't accept it. A std::thread + Handle::block_on lets the
             // async I/O still use the existing tokio runtime while sidestepping the
             // Send constraint.
-            self.update_status = Some(UpdateStatus::transient(format!("updating to v{version}…")));
+            self.update_status = Some(UpdateStatus::persistent(format!("updating to v{version}…")));
             // Stash for `poll_update_status` to promote on confirmed success
             // (#1471). Mirrors the auto-install path.
             self.pending_install_version = Some(version.clone());
@@ -4347,75 +4336,108 @@ impl App {
     /// (#1690). Runs on a 60s gate from the main loop. Each candidate is
     /// claimed under the per-profile storage lock (so a co-running `aoe serve`
     /// cannot double-stop it), marked `Stopped` in memory, then handed to the
-    /// background `StopPoller`; the result is reconciled by `apply_stop_results`
-    /// like a manual stop. Returns true if any session was reaped.
-    fn reap_idle_sessions(&mut self) -> bool {
-        // Live attach state; on a tmux query failure skip this pass rather
-        // than risk reaping a session the user is attached to.
-        let Ok(attached) = crate::tmux::attached_session_names() else {
+    /// Offload the periodic idle-session reap sweep (tmux attach query,
+    /// per-profile config resolution cached per profile, and lifecycle claim
+    /// flock) so it never blocks the UI thread.
+    fn spawn_idle_reap(&mut self) {
+        let instances: Vec<crate::session::Instance> = self.home.instances().cloned().collect();
+        if instances.is_empty() {
+            return;
+        }
+        let file_watch = self.home.file_watch.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.idle_reap_rx = Some(rx);
+        tokio::task::spawn_blocking(move || {
+            let Ok(attached) = crate::tmux::attached_session_names() else {
+                let _ = tx.send(Vec::new());
+                return;
+            };
+            let now = chrono::Utc::now();
+            let threshold_by_profile: std::cell::RefCell<std::collections::HashMap<String, u32>> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
+            let candidates = crate::session::idle_reap::idle_reap_candidates(
+                &instances,
+                now,
+                &attached,
+                |profile| {
+                    let mut cache = threshold_by_profile.borrow_mut();
+                    if let Some(&secs) = cache.get(profile) {
+                        return secs;
+                    }
+                    let secs = crate::session::profile_config::resolve_config_or_warn(profile)
+                        .session
+                        .auto_stop_idle_secs;
+                    cache.insert(profile.to_string(), secs);
+                    secs
+                },
+            );
+            let mut claimed = Vec::new();
+            for cand in candidates {
+                match crate::session::idle_reap::claim_idle_stop(
+                    &cand.profile,
+                    file_watch.clone(),
+                    &cand.session_id,
+                    now,
+                    cand.threshold_secs,
+                ) {
+                    Ok(Some(instance)) => {
+                        tracing::info!(
+                            target: "tui.idle_reap",
+                            session = %cand.session_id,
+                            profile = %cand.profile,
+                            threshold_secs = cand.threshold_secs,
+                            "auto-stopped idle tmux session",
+                        );
+                        claimed.push((cand.session_id, instance));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "tui.idle_reap",
+                            session = %cand.session_id,
+                            error = %e,
+                            "idle auto-stop claim failed",
+                        );
+                    }
+                }
+            }
+            let _ = tx.send(claimed);
+        });
+    }
+
+    fn poll_idle_reap(&mut self) -> bool {
+        let Some(mut rx) = self.idle_reap_rx.take() else {
             return false;
         };
-        let now = chrono::Utc::now();
-        // Boundary snapshot: `idle_reap_candidates` takes `&[Instance]`
-        // (shared API with the daemon caller in `src/server/mod.rs`).
-        let instances: Vec<crate::session::Instance> = self.home.instances().cloned().collect();
-        let candidates = crate::session::idle_reap::idle_reap_candidates(
-            &instances,
-            now,
-            &attached,
-            |profile| {
-                crate::session::profile_config::resolve_config_or_warn(profile)
-                    .session
-                    .auto_stop_idle_secs
-            },
-        );
-        let mut reaped = false;
-        for cand in candidates {
-            match crate::session::idle_reap::claim_idle_stop(
-                &cand.profile,
-                self.home.file_watch.clone(),
-                &cand.session_id,
-                now,
-                cand.threshold_secs,
-            ) {
-                Ok(Some(instance)) => {
+        match rx.try_recv() {
+            Ok(claimed) => {
+                if claimed.is_empty() {
+                    return false;
+                }
+                for (session_id, instance) in claimed {
                     // Mirror Action::StopSession: the claim already persisted
                     // `Stopped`; reassert it in memory and run the kill off the
                     // UI thread so a sandbox `docker stop` cannot freeze the TUI.
                     self.home
-                        .set_instance_status(&cand.session_id, crate::session::Status::Stopped);
+                        .set_instance_status(&session_id, crate::session::Status::Stopped);
                     self.home
                         .stop_poller
                         .request_stop(crate::tui::stop_poller::StopRequest {
-                            session_id: cand.session_id.clone(),
+                            session_id,
                             instance,
                         });
-                    tracing::info!(
-                        target: "tui.idle_reap",
-                        session = %cand.session_id,
-                        profile = %cand.profile,
-                        threshold_secs = cand.threshold_secs,
-                        "auto-stopped idle tmux session",
-                    );
-                    reaped = true;
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        target: "tui.idle_reap",
-                        session = %cand.session_id,
-                        error = %e,
-                        "idle auto-stop claim failed",
-                    );
+                if let Err(e) = self.home.save() {
+                    tracing::error!(target: "tui.idle_reap", "failed to save after idle reap: {e}");
                 }
+                true
             }
-        }
-        if reaped {
-            if let Err(e) = self.home.save() {
-                tracing::error!(target: "tui.idle_reap", "failed to save after idle reap: {e}");
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                self.idle_reap_rx = Some(rx);
+                false
             }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
         }
-        reaped
     }
 
     fn execute_action(
@@ -4493,16 +4515,20 @@ impl App {
                 // lifetime, and a warm send is too fast for the toast to
                 // inform anyone.
                 let warm = self.home.send_entry_is_warm(&id);
-                if !warm {
+                let prev_status = if !warm {
                     self.home
                         .set_instance_status(&id, crate::session::Status::Starting);
+                    let prev = self.update_status.take();
                     self.update_status =
                         Some(UpdateStatus::transient("Reviving session...".into()));
                     self.draw(terminal)?;
-                }
+                    prev
+                } else {
+                    None
+                };
                 self.home.execute_send_message(&id, &message);
                 if !warm {
-                    self.update_status = None;
+                    self.update_status = prev_status.filter(|s| !s.is_expired());
                 }
             }
             Action::EnterLiveSend(id) => {
@@ -4526,19 +4552,18 @@ impl App {
                     self.home
                         .set_instance_status(&id, crate::session::Status::Starting);
                 }
-                if show_revive_toast {
+                let prev_status = if show_revive_toast {
+                    let prev = self.update_status.take();
                     self.update_status =
                         Some(UpdateStatus::transient("Reviving session...".into()));
                     self.draw(terminal)?;
-                }
+                    prev
+                } else {
+                    None
+                };
                 let outcome = self.home.prepare_live_send(&id, pre_toast_boot_size);
                 if show_revive_toast {
-                    self.update_status = match &outcome {
-                        // On clean ready, drop the toast entirely. On Err the
-                        // info_dialog already carries the failure detail, so the
-                        // transient toast just gets in the way.
-                        Ok(()) | Err(()) => None,
-                    };
+                    self.update_status = prev_status.filter(|s| !s.is_expired());
                 }
                 if outcome.is_ok() {
                     self.draw(terminal)?;
@@ -4781,38 +4806,49 @@ impl App {
         let (attach_result, attached_status_updates) =
             self.with_attached_status_hooks(terminal, || tmux_session.attach())?;
 
-        self.needs_redraw = true;
-        crate::tmux::refresh_session_cache();
-        self.home.reload()?;
-        self.home
-            .apply_status_updates_without_hooks(attached_status_updates);
-        // The user just viewed this session (and any turn that finished
-        // during the attach was applied above without the live-send
-        // exemption). Clear its unread marker on return so the round-trip
-        // nets to read.
-        self.home.clear_unread_on_view(session_id);
-        self.home.stamp_last_accessed(session_id);
-        // Persist so the attach-return bump survives aoe restart. Same
-        // reasoning as the send-message path in home/input.rs: without a
-        // save() here the aging signal collapses back to startup timestamps
-        // on next launch.
-        if let Err(e) = self.home.save() {
-            tracing::error!("Failed to save after attach-return: {}", e);
-        }
-        // In Attention sort, jump cursor to the top-attention row instead of
-        // pinning it to the session we just came from; that session has
-        // typically been bumped down a tier (Waiting → Running) and the next
-        // item needing attention is now at row 0.
-        if self.home.sort_order() == crate::session::config::SortOrder::Attention {
-            self.home.select_top_attention(Some(session_id));
-        } else {
-            self.home.select_session_by_id(session_id);
-        }
+        self.finish_tmux_attach(session_id, attached_status_updates, true, true)?;
 
         if let Err(e) = attach_result {
             tracing::warn!(target: "tui.input", "tmux attach returned error: {}", e);
         }
 
+        Ok(())
+    }
+
+    /// Shared post-attach cleanup for agent, terminal, and tool tmux attaches:
+    /// refreshes tmux cache, reloads storage, applies background status updates,
+    /// optionally marks the session viewed/accessed, and restores cursor focus.
+    fn finish_tmux_attach(
+        &mut self,
+        session_id: &str,
+        attached_status_updates: Vec<StatusUpdate>,
+        mark_viewed: bool,
+        use_attention_jump: bool,
+    ) -> Result<()> {
+        self.needs_redraw = true;
+        crate::tmux::refresh_session_cache();
+        self.home.reload()?;
+        self.home
+            .apply_status_updates_without_hooks(attached_status_updates);
+        if mark_viewed {
+            // The user just viewed this session (and any turn that finished
+            // during the attach was applied above without the live-send
+            // exemption). Clear its unread marker on return so the round-trip
+            // nets to read.
+            self.home.clear_unread_on_view(session_id);
+            self.home.stamp_last_accessed(session_id);
+            // Persist so the attach-return bump survives aoe restart.
+            if let Err(e) = self.home.save() {
+                tracing::error!("Failed to save after attach-return: {}", e);
+            }
+        }
+        if use_attention_jump
+            && self.home.sort_order() == crate::session::config::SortOrder::Attention
+        {
+            self.home.select_top_attention(Some(session_id));
+        } else {
+            self.home.select_session_by_id(session_id);
+        }
         Ok(())
     }
 
@@ -4871,16 +4907,7 @@ impl App {
         let (attach_result, attached_status_updates) =
             self.with_attached_status_hooks(terminal, attach_fn)?;
 
-        self.needs_redraw = true;
-        crate::tmux::refresh_session_cache();
-        self.home.reload()?;
-        self.home
-            .apply_status_updates_without_hooks(attached_status_updates);
-        if self.home.sort_order() == crate::session::config::SortOrder::Attention {
-            self.home.select_top_attention(Some(session_id));
-        } else {
-            self.home.select_session_by_id(session_id);
-        }
+        self.finish_tmux_attach(session_id, attached_status_updates, false, true)?;
 
         if let Err(e) = attach_result {
             tracing::warn!(target: "tui.input", "tmux terminal attach returned error: {}", e);
@@ -4959,12 +4986,7 @@ impl App {
         let (attach_result, attached_status_updates) =
             self.with_attached_status_hooks(terminal, attach_fn)?;
 
-        self.needs_redraw = true;
-        crate::tmux::refresh_session_cache();
-        self.home.reload()?;
-        self.home
-            .apply_status_updates_without_hooks(attached_status_updates);
-        self.home.select_session_by_id(session_id);
+        self.finish_tmux_attach(session_id, attached_status_updates, false, false)?;
 
         if let Err(e) = attach_result {
             tracing::warn!(

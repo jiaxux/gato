@@ -142,4 +142,15 @@ describe("TerminalSessionStack", () => {
     expect(normalizePersistentTerminalLimit(99)).toBe(50);
     expect(normalizePersistentTerminalLimit("10")).toBe(5);
   });
+
+  it("threads parent active={false} down to all mounted terminals", () => {
+    const sessions = [makeSession("s1"), makeSession("s2")];
+    const { rerender } = render(
+      <TerminalSessionStack activeSessionId="s1" sessions={sessions} persistent={true} active={false} />,
+    );
+    expect(screen.getByTestId("terminal-s1").dataset.active).toBe("false");
+
+    rerender(<TerminalSessionStack activeSessionId="s1" sessions={sessions} persistent={true} active={true} />);
+    expect(screen.getByTestId("terminal-s1").dataset.active).toBe("true");
+  });
 });

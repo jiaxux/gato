@@ -130,6 +130,19 @@ pub(crate) fn combine_alt_screen_modes(
     m1049.unwrap_or(false) || m1047.unwrap_or(false) || m47.unwrap_or(false)
 }
 
+/// Select which `ghostty_terminal_new` C ABI signature to bind based on the
+/// library's reported `GHOSTTY_BUILD_INFO_VERSION_MAJOR`:
+/// - `Some(major)` with `major >= 1`: 1.0+ 4-arg `(alloc, out, cols, rows)` ABI.
+/// - `Some(0)` or `None` (no `ghostty_build_info` symbol): pre-1.0 3-arg
+///   `(alloc, out, GhosttyTerminalOptions)` ABI.
+///
+/// Selecting the ABI from version metadata BEFORE calling `ghostty_terminal_new`
+/// prevents invoking a mismatched C calling convention (UB/crash).
+#[inline]
+pub(crate) const fn select_terminal_new_abi_is_v1(build_info_major: Option<usize>) -> bool {
+    matches!(build_info_major, Some(major) if major >= 1)
+}
+
 #[cfg(unix)]
 mod unix_ffi {
     use super::*;
@@ -145,6 +158,9 @@ mod unix_ffi {
     pub(super) type GhosttyMode = u16;
 
     const GHOSTTY_SUCCESS: GhosttyResult = 0;
+
+    // GhosttyBuildInfo (<ghostty/vt/build_info.h>)
+    const GHOSTTY_BUILD_INFO_VERSION_MAJOR: c_int = 6;
 
     // GhosttyTerminalData (<ghostty/vt/terminal.h>)
     const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
@@ -190,6 +206,9 @@ mod unix_ffi {
         data: *const u8,
         len: usize,
     );
+
+    /// `ghostty_build_info(data, out)` (<ghostty/vt/build_info.h>).
+    type FnBuildInfo = unsafe extern "C" fn(data: c_int, out: *mut c_void) -> GhosttyResult;
 
     /// `libghostty-vt` 1.0+ signature: `ghostty_terminal_new(alloc, out, cols, rows)`.
     pub(super) type FnTerminalNewV1 = unsafe extern "C" fn(
@@ -422,11 +441,27 @@ mod unix_ffi {
             }
 
             // SAFETY: Resolve required and optional `libghostty-vt` C ABI symbols.
+            // Determine the `ghostty_terminal_new` ABI via `ghostty_build_info`
+            // BEFORE calling `ghostty_terminal_new` so we never invoke a mismatched
+            // C calling convention (4-arg vs 3-arg struct-by-value).
             let resolved = unsafe {
-                let terminal_new_v1: Option<FnTerminalNewV1> =
-                    load_sym(handle, b"ghostty_terminal_new");
-                let terminal_new_legacy: Option<FnTerminalNewLegacy> =
-                    load_sym(handle, b"ghostty_terminal_new");
+                let build_info: Option<FnBuildInfo> = load_sym(handle, b"ghostty_build_info");
+                let major_version = build_info.and_then(|f| {
+                    let mut major: usize = 0;
+                    let rc = f(
+                        GHOSTTY_BUILD_INFO_VERSION_MAJOR,
+                        (&mut major as *mut usize).cast::<c_void>(),
+                    );
+                    (rc == GHOSTTY_SUCCESS).then_some(major)
+                });
+                let use_v1_abi = select_terminal_new_abi_is_v1(major_version);
+                let terminal_new: Option<TerminalNewAbi> = if use_v1_abi {
+                    load_sym::<FnTerminalNewV1>(handle, b"ghostty_terminal_new")
+                        .map(TerminalNewAbi::V1)
+                } else {
+                    load_sym::<FnTerminalNewLegacy>(handle, b"ghostty_terminal_new")
+                        .map(TerminalNewAbi::Legacy)
+                };
                 let terminal_free: Option<FnTerminalFree> =
                     load_sym(handle, b"ghostty_terminal_free");
                 let terminal_vt_write: Option<FnTerminalVtWrite> =
@@ -448,8 +483,7 @@ mod unix_ffi {
                 let ghostty_free: Option<FnFree> = load_sym(handle, b"ghostty_free");
 
                 match (
-                    terminal_new_v1,
-                    terminal_new_legacy,
+                    terminal_new,
                     terminal_free,
                     terminal_vt_write,
                     terminal_resize,
@@ -461,8 +495,7 @@ mod unix_ffi {
                     ghostty_free,
                 ) {
                     (
-                        Some(terminal_new_v1),
-                        Some(terminal_new_legacy),
+                        Some(terminal_new),
                         Some(terminal_free),
                         Some(terminal_vt_write),
                         Some(terminal_resize),
@@ -472,53 +505,42 @@ mod unix_ffi {
                         Some(formatter_format_alloc),
                         Some(formatter_free),
                         Some(ghostty_free),
-                    ) => {
-                        let mk = |terminal_new: TerminalNewAbi| GhosttyVtApi {
-                            library_path: path_str.clone(),
-                            _handle: handle,
-                            terminal_new,
-                            terminal_free,
-                            terminal_vt_write,
-                            terminal_resize,
-                            terminal_get,
-                            terminal_set,
-                            terminal_mode_get,
-                            formatter_terminal_new,
-                            formatter_set,
-                            formatter_format_alloc,
-                            formatter_free,
-                            ghostty_free,
-                        };
-                        Some((
-                            mk(TerminalNewAbi::V1(terminal_new_v1)),
-                            mk(TerminalNewAbi::Legacy(terminal_new_legacy)),
-                        ))
-                    }
+                    ) => Some(GhosttyVtApi {
+                        library_path: path_str.clone(),
+                        _handle: handle,
+                        terminal_new,
+                        terminal_free,
+                        terminal_vt_write,
+                        terminal_resize,
+                        terminal_get,
+                        terminal_set,
+                        terminal_mode_get,
+                        formatter_terminal_new,
+                        formatter_set,
+                        formatter_format_alloc,
+                        formatter_free,
+                        ghostty_free,
+                    }),
                     _ => None,
                 }
             };
 
-            if let Some((api_v1, api_legacy)) = resolved {
-                // Probe 1.0 4-arg `ghostty_terminal_new` first; fall back to
-                // pre-1.0 3-arg `GhosttyTerminalOptions` ABI if needed.
-                if abi_smoke_check(&api_v1) {
+            if let Some(api) = resolved {
+                let abi_label = match api.terminal_new {
+                    TerminalNewAbi::V1(_) => "v1",
+                    TerminalNewAbi::Legacy(_) => "legacy-opts",
+                };
+                if abi_smoke_check(&api) {
                     tracing::info!(
-                        path = %api_v1.library_path,
-                        abi = "v1",
+                        path = %api.library_path,
+                        abi = abi_label,
                         "loaded libghostty-vt dynamically"
                     );
-                    return Some(api_v1);
-                }
-                if abi_smoke_check(&api_legacy) {
-                    tracing::info!(
-                        path = %api_legacy.library_path,
-                        abi = "legacy-opts",
-                        "loaded libghostty-vt dynamically"
-                    );
-                    return Some(api_legacy);
+                    return Some(api);
                 }
                 tracing::warn!(
                     path = %path_str,
+                    abi = abi_label,
                     "loaded libghostty-vt failed ABI smoke check; skipping"
                 );
             }
@@ -1018,5 +1040,13 @@ mod tests {
             std::mem::size_of::<unix_ffi::FnTerminalNewLegacy>(),
             std::mem::size_of::<*mut std::ffi::c_void>()
         );
+    }
+
+    #[test]
+    fn select_terminal_new_abi_detects_v1_vs_legacy_from_major_version() {
+        assert!(!select_terminal_new_abi_is_v1(None));
+        assert!(!select_terminal_new_abi_is_v1(Some(0)));
+        assert!(select_terminal_new_abi_is_v1(Some(1)));
+        assert!(select_terminal_new_abi_is_v1(Some(2)));
     }
 }

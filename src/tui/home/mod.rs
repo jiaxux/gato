@@ -842,13 +842,6 @@ pub struct HomeView {
     /// next keystroke into a small one-tip overlay so it never interrupts an
     /// in-flight action.
     pub(super) pending_tip_pop: Option<&'static crate::tips::Tip>,
-    /// Screen rect of the tips badge in the footer, captured each frame so a
-    /// click can target it. `None` when the badge isn't drawn (nothing unseen,
-    /// tips disabled, live-send banner up, or no room for it).
-    pub(super) tips_badge_rect: Option<ratatui::layout::Rect>,
-    /// Whether the mouse is currently over the tips badge, so it can paint a
-    /// hover highlight like a session row does. Updated by `handle_hover`.
-    pub(super) tips_badge_hovered: bool,
     pub(super) send_message_dialog: Option<super::dialogs::SendMessageDialog>,
     pub(super) permission_response_dialog: Option<super::dialogs::PermissionResponseDialog>,
     /// Session to receive the permission-response keystrokes once the
@@ -1277,18 +1270,6 @@ pub struct HomeView {
     /// collapsed. Clicking anywhere in it re-expands the sidebar. Zeroed
     /// while the full list is drawn.
     pub(super) expand_strip_area: Rect,
-    /// Clickable footer-toolbar buttons captured during `render_status_bar`,
-    /// each paired with the `KeyEvent` a click synthesizes (so a click is
-    /// dispatched through the exact same path as pressing the shortcut).
-    /// Rebuilt every frame; empty in live mode and the takeover views.
-    pub(super) footer_buttons: Vec<(Rect, crossterm::event::KeyEvent)>,
-    /// The `KeyEvent` of the footer button the pointer is currently over, used
-    /// to draw a hover highlight. Recomputed on every `Moved` event. Keyed by
-    /// the button's shortcut rather than its index into `footer_buttons` so the
-    /// highlight follows the right button when a sort/group/view-mode change
-    /// reorders the toolbar between the move and the next render, and can never
-    /// index a button that no longer exists.
-    pub(super) footer_hover: Option<crossterm::event::KeyEvent>,
     /// Last reported mouse position when it was over `list_inner_area`,
     /// `None` when the cursor is outside the list. Stored as a position
     /// rather than a resolved item index so wheel scrolls implicitly
@@ -1338,6 +1319,10 @@ pub struct HomeView {
     pub(super) sound_config: crate::sound::SoundConfig,
     pub(super) status_hook_config: crate::status_hooks::StatusHookConfig,
     pub(super) status_hook_configs: HashMap<String, crate::status_hooks::StatusHookConfig>,
+    /// Mouse-capture policy derived from the active profile's resolved config
+    /// during `reload()`, avoiding a redundant `resolve_config()` disk read in
+    /// the app loop's 5s heartbeat right after `home.reload()`.
+    pub(super) last_resolved_mouse_capture: Option<bool>,
 
     /// Resolved decay window from `Config.theme.idle_decay_minutes`. Read
     /// at startup and re-resolved on settings reload. Used by render to
@@ -1495,6 +1480,10 @@ pub struct HomeView {
 
     // Tool sessions config (lazygit, yazi, etc.)
     pub(super) tool_configs: HashMap<String, crate::session::config::ToolSessionConfig>,
+    /// Cached `aoe_tool_*` tmux session name -> `pane_dead` map populated
+    /// off-thread by `StatusPoller` from `tmux::batch_pane_metadata()` so
+    /// `ViewMode::Tool` rendering never spawns per-row sync tmux probes.
+    pub(super) tool_pane_dead: HashMap<String, bool>,
     /// Pre-parsed and sorted view of valid tool hotkeys: (name, KeyCode, KeyModifiers).
     /// Built once at construction and on settings reload, then iterated on every
     /// keystroke to look up matching tools. Sorted by name so the alphabetically-first
@@ -2709,8 +2698,6 @@ impl HomeView {
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
-            tips_badge_rect: None,
-            tips_badge_hovered: false,
             send_message_dialog: None,
             permission_response_dialog: None,
             pending_permission_response_session: None,
@@ -2736,8 +2723,6 @@ impl HomeView {
             agent_icon_slots: Vec::new(),
             collapse_button_area: Rect::default(),
             expand_strip_area: Rect::default(),
-            footer_buttons: Vec::new(),
-            footer_hover: None,
             preview_pane_synced: None,
             anim_prefired_resize: None,
             passive_resize_worker: None,
@@ -2875,6 +2860,9 @@ impl HomeView {
             sound_config,
             status_hook_config,
             status_hook_configs,
+            last_resolved_mouse_capture: Some(crate::tui::mouse_capture_requested(
+                &resolved.session,
+            )),
             strict_hotkeys,
             confirm_before_quit,
             host_tab_title,
@@ -2918,6 +2906,7 @@ impl HomeView {
             recovery_in_flight: std::collections::HashSet::new(),
             restart_cooldown_at: std::collections::HashMap::new(),
             tool_configs,
+            tool_pane_dead: HashMap::new(),
             tool_hotkey_cache: Vec::new(),
             tool_picker_dialog: None,
             file_watch,
@@ -3397,12 +3386,45 @@ impl HomeView {
             .collect()
     }
 
+    /// Look up whether `inst`'s tool tmux session is running and alive using
+    /// the cached `StatusPoller` batch snapshot (zero sync tmux subprocesses
+    /// on the UI render thread).
+    pub(super) fn is_tool_session_running(&self, inst: &Instance, tool_name: &str) -> bool {
+        let derived = crate::tmux::ToolSession::generate_name(&inst.id, &inst.title, tool_name);
+        if let Some(&pane_dead) = self.tool_pane_dead.get(&derived) {
+            return !pane_dead;
+        }
+        // Fallback for retitled sessions whose live tool session still carries
+        // the old title (mirrors `ToolSession::new`'s prefix/suffix + ambiguity
+        // guard purely in memory).
+        let prefix = format!(
+            "{}{}_",
+            crate::tmux::TOOL_PREFIX,
+            crate::tmux::utils::sanitize_session_name(tool_name)
+        );
+        let suffix = format!("_{}", crate::cli::truncate_id(&inst.id, 8));
+        let mut matched: Option<bool> = None;
+        for (name, &pane_dead) in &self.tool_pane_dead {
+            if name.starts_with(&prefix) && name.ends_with(&suffix) {
+                if matched.is_some() {
+                    return false;
+                }
+                matched = Some(!pane_dead);
+            }
+        }
+        matched.unwrap_or(false)
+    }
+
     /// Request a status refresh in the background (non-blocking).
     /// Call `apply_status_updates` to check for and apply results.
     pub fn request_status_refresh(&mut self) {
         if !self.pending_status_refresh {
-            self.status_poller
-                .request_refresh(self.pollable_instances(), self.approval_autopilot);
+            let include_tools = matches!(self.view_mode, ViewMode::Tool(_));
+            self.status_poller.request_refresh_with_tools(
+                self.pollable_instances(),
+                self.approval_autopilot,
+                include_tools,
+            );
             self.pending_status_refresh = true;
         }
     }
@@ -3412,9 +3434,12 @@ impl HomeView {
     pub fn apply_status_updates(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
 
-        match self.status_poller.try_recv_updates() {
-            Ok(updates) => {
-                for update in updates {
+        match self.status_poller.try_recv_batch() {
+            Ok(batch) => {
+                if let Some(tool_map) = batch.tool_pane_dead {
+                    self.tool_pane_dead = tool_map;
+                }
+                for update in batch.updates {
                     self.apply_one_status_update(update);
                 }
                 self.pending_status_refresh = false;
@@ -3513,7 +3538,7 @@ impl HomeView {
         self.system_health_open = true;
         self.system_health_scroll = 0;
         self.diff_view = None;
-        self.live_send = None;
+        self.exit_live_send_before_attach();
         self.request_metrics_refresh();
     }
 
@@ -3966,20 +3991,21 @@ impl HomeView {
             }
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
+                self.deletion_poller = DeletionPoller::new();
                 let stuck: Vec<String> = self
                     .instances
                     .values()
                     .filter(|instance| instance.status == Status::Deleting)
                     .map(|instance| instance.id.clone())
                     .collect();
-                if stuck.is_empty() {
-                    return false;
-                }
                 tracing::error!(
                     target: "tui.home",
                     rows = stuck.len(),
-                    "deletion poller worker gone; marking stuck Deleting rows Error",
+                    "deletion poller worker gone; respawning and marking stuck Deleting rows Error",
                 );
+                if stuck.is_empty() {
+                    return false;
+                }
                 for id in &stuck {
                     self.mutate_instance(id, |inst| {
                         inst.status = Status::Error;
@@ -4038,14 +4064,15 @@ impl HomeView {
                 // poller's in-flight set knows which rows those are. Mirrors
                 // the Disconnected handling in `apply_restart_results`.
                 let stuck = self.stop_poller.take_pending();
-                if stuck.is_empty() {
-                    return false;
-                }
+                self.stop_poller = StopPoller::new();
                 tracing::error!(
                     target: "tui.home",
                     rows = stuck.len(),
-                    "stop poller worker gone; marking in-flight stops Error",
+                    "stop poller worker gone; respawning and marking in-flight stops Error",
                 );
+                if stuck.is_empty() {
+                    return false;
+                }
                 for id in &stuck {
                     self.set_instance_error(
                         id,
@@ -4107,13 +4134,11 @@ impl HomeView {
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
                 let stuck = self.trash_poller.take_pending();
-                if stuck.is_empty() {
-                    return false;
-                }
+                self.trash_poller = crate::tui::trash_poller::TrashPoller::new();
                 tracing::error!(
                     target: "tui.home",
                     rows = stuck.len(),
-                    "trash poller worker gone; transitions recover after reservation expiry",
+                    "trash poller worker gone; respawning (transitions recover after reservation expiry)",
                 );
                 false
             }
@@ -4128,12 +4153,19 @@ impl HomeView {
         // Drain before repair: a poller can have one final queued observation
         // after its worker exits, and replacing it first would discard that
         // durable update.
+        //
+        // Pre-check each sticky mailbox on `&self.instances` before cloning all
+        // instances: `latest_observation()` is sticky and idempotent (only
+        // `acknowledge_observation` clears it), so ticks with 0 queued updates
+        // avoid cloning the entire `Instance` map.
         let mut changed = false;
-        if self
-            .instances
-            .values()
-            .any(|i| i.session_id_poller.is_some())
-        {
+        let has_pending_observation = self.instances.values().any(|i| {
+            i.session_id_poller.as_ref().is_some_and(|arc| {
+                let mut guard = arc.lock().unwrap_or_else(|p| p.into_inner());
+                guard.latest_observation().is_some()
+            })
+        });
+        if has_pending_observation {
             // `drain_and_persist_session_ids` takes `&mut [Instance]` and is
             // shared with `src/server/mod.rs`. Snapshot into a `Vec` at the
             // boundary, then re-`insert` touched ids back into the map;
@@ -4434,16 +4466,17 @@ impl HomeView {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     // The single worker thread is gone (a panic in
-                    // perform_restart dropped result_tx). Clear the in-flight set
-                    // defensively so the stuck rows fall back to the StatusPoller
-                    // (which marks them Error) instead of being filtered out of
-                    // polling forever by `pollable_instances`. Mirrors the
-                    // Disconnected handling in `apply_recovery_updates`.
+                    // perform_restart dropped result_tx). Respawn the poller
+                    // and clear the in-flight set defensively so stuck rows
+                    // fall back to the StatusPoller instead of being filtered
+                    // out forever by `pollable_instances`.
+                    self.restart_poller = RestartPoller::new();
+                    tracing::error!(
+                        target: "session.restart",
+                        pending = self.restart_in_flight.len(),
+                        "restart poller worker gone; respawning and clearing in-flight set",
+                    );
                     if !self.restart_in_flight.is_empty() {
-                        tracing::error!(
-                            target: "session.restart",
-                            "restart poller worker gone; clearing in-flight set",
-                        );
                         self.restart_in_flight.clear();
                         touched = true;
                     }
@@ -5648,14 +5681,13 @@ impl HomeView {
         super::media_preview::extract_media_path_at_col(&plain, col_off, root)
     }
 
-    pub(in crate::tui) fn has_non_live_send_overlay(&self) -> bool {
+    pub(super) fn has_non_live_send_overlay_ignoring_search(&self) -> bool {
         #[cfg(feature = "serve")]
         let serve_open = self.serve_view.is_some();
         #[cfg(not(feature = "serve"))]
         let serve_open = false;
 
         self.show_help
-            || self.search_active
             || self.new_dialog.is_some()
             || self.confirm_dialog.is_some()
             || self.unified_delete_dialog.is_some()
@@ -5673,6 +5705,8 @@ impl HomeView {
             || self.info_dialog.is_some()
             || self.snooze_duration_dialog.is_some()
             || self.profile_picker_dialog.is_some()
+            || self.group_picker_dialog.is_some()
+            || self.sort_picker_dialog.is_some()
             || self.project_session_picker_dialog.is_some()
             || self.projects_dialog.is_some()
             || self.attach_project_dialog.is_some()
@@ -5695,6 +5729,10 @@ impl HomeView {
             || self.diff_view.is_some()
             || self.media_preview.as_ref().is_some_and(|m| m.is_full())
             || self.lazygit_popup.is_some()
+    }
+
+    pub(in crate::tui) fn has_non_live_send_overlay(&self) -> bool {
+        self.search_active || self.has_non_live_send_overlay_ignoring_search()
     }
 
     /// True when live-send owns the keyboard: live mode is active and no
@@ -5716,59 +5754,14 @@ impl HomeView {
 
     /// Whether the "Ctrl+C sent to agent" footer flash is currently within
     /// its display window.
+    #[cfg(test)]
     pub(super) fn live_send_ctrl_c_flash_active(&self) -> bool {
         self.live_send_ctrl_c_flash_until
             .is_some_and(|deadline| std::time::Instant::now() < deadline)
     }
 
     pub fn has_dialog(&self) -> bool {
-        #[cfg(feature = "serve")]
-        let serve_open = self.serve_view.is_some();
-        #[cfg(not(feature = "serve"))]
-        let serve_open = false;
-
-        self.live_send.is_some()
-            || self.show_help
-            || self.search_active
-            || self.new_dialog.is_some()
-            || self.confirm_dialog.is_some()
-            || self.unified_delete_dialog.is_some()
-            || self.group_delete_options_dialog.is_some()
-            || self.rename_dialog.is_some()
-            || self.worktree_name_dialog.is_some()
-            || self.restart_dialog.is_some()
-            || self.context_menu.is_some()
-            || self.repo_trust_dialog.is_some()
-            || self.hooks_install_dialog.is_some()
-            || self.volume_ignores_glob_dialog.is_some()
-            || self.intro_dialog.is_some()
-            || self.no_agents_dialog.is_some()
-            || self.changelog_dialog.is_some()
-            || self.info_dialog.is_some()
-            || self.snooze_duration_dialog.is_some()
-            || self.profile_picker_dialog.is_some()
-            || self.project_session_picker_dialog.is_some()
-            || self.projects_dialog.is_some()
-            || self.attach_project_dialog.is_some()
-            || self.plugin_manager_dialog.is_some()
-            || self.skills_manager_dialog.is_some()
-            || self.command_palette.is_some()
-            || self.session_memory_dialog.is_some()
-            || self.fleet_dialog.is_some()
-            || self.memory_target_dialog.is_some()
-            || self.agent_chat_dialog.is_some()
-            || self.ask_agent_dialog.is_some()
-            || self.tool_picker_dialog.is_some()
-            || self.send_message_dialog.is_some()
-            || self.permission_response_dialog.is_some()
-            || self.update_confirm_dialog.is_some()
-            || self.telemetry_consent_dialog.is_some()
-            || self.tips_dialog.is_some()
-            || serve_open
-            || self.settings_view.is_some()
-            || self.diff_view.is_some()
-            || self.media_preview.as_ref().is_some_and(|m| m.is_full())
-            || self.lazygit_popup.is_some()
+        self.live_send.is_some() || self.has_non_live_send_overlay()
     }
 
     /// Whether the paste-burst detector should fire for incoming key events.
@@ -5783,20 +5776,19 @@ impl HomeView {
     /// the dialog's input empty.
     ///
     /// So: burst is safe when no dialog is open (home shortcuts at risk) or
-    /// when one of the four paste-routed dialogs is open (rename / send_message
-    /// / new / settings — each forwards to `handle_paste`). For every other
-    /// dialog (command palette, profile picker, projects, info, etc.) keys
-    /// must dispatch individually so the dialog input receives them.
+    /// when one of the paste-routed dialogs is open (rename / send_message /
+    /// new / settings / agent_chat / ask_agent) or when live-send actively
+    /// captures input (no non-live-send overlay on top). For every other
+    /// dialog (command palette, profile/group/sort picker, projects, info,
+    /// etc.) keys must dispatch individually so the dialog input receives them.
     pub fn wants_paste_burst(&self) -> bool {
         if !self.has_dialog() {
             return true;
         }
-        // Live-send mode is also paste-aware: handle_paste forwards
-        // the chunk straight to the pane via the control-mode worker,
-        // which is strictly faster and safer than letting the chars
-        // fan out as individual KeyEvents and stream per-char tmux
-        // commands.
-        self.live_send.is_some()
+        // Live-send mode is also paste-aware when it actively owns input (no
+        // overlay on top): handle_paste forwards the chunk straight to the pane
+        // via the control-mode worker.
+        self.is_live_send_capturing()
             || self.rename_dialog.is_some()
             || self.send_message_dialog.is_some()
             || self
@@ -6557,10 +6549,17 @@ impl HomeView {
         let mut entries: Vec<ProfileEntry> = profiles
             .iter()
             .map(|name| {
-                let session_count = Storage::new(name, self.file_watch.clone())
-                    .and_then(|s| s.load())
-                    .map(|instances| instances.len())
-                    .unwrap_or(0);
+                let session_count = if self.storages.contains_key(name) {
+                    self.instances
+                        .values()
+                        .filter(|inst| inst.source_profile == *name)
+                        .count()
+                } else {
+                    Storage::new_unwatched(name)
+                        .and_then(|s| s.load())
+                        .map(|instances| instances.len())
+                        .unwrap_or(0)
+                };
                 ProfileEntry {
                     name: name.clone(),
                     session_count,
@@ -6789,15 +6788,17 @@ impl HomeView {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    // The worker thread is gone (a panic in the attach). Clearing
-                    // the markers matters more than the lost result: otherwise
-                    // every session it held stays permanently unattachable.
+                    // The worker thread is gone (a panic in the attach). Respawn
+                    // the poller and clear the markers so affected sessions don't
+                    // stay permanently unattachable.
+                    self.attach_project_poller =
+                        crate::tui::attach_project_poller::AttachProjectPoller::new();
+                    tracing::error!(
+                        target: "session.attach",
+                        pending = self.attach_project_in_flight.len(),
+                        "attach poller thread is gone; respawning and clearing in-flight markers"
+                    );
                     if !self.attach_project_in_flight.is_empty() {
-                        tracing::error!(
-                            target: "session.attach",
-                            pending = self.attach_project_in_flight.len(),
-                            "attach poller thread is gone; clearing in-flight markers"
-                        );
                         self.attach_project_in_flight.clear();
                         touched = true;
                     }
@@ -9406,7 +9407,6 @@ impl HomeView {
         }
         if self.sort_order == crate::session::config::SortOrder::Attention {
             self.select_top_attention(None);
-            self.selected_session = None;
         }
     }
 
@@ -10247,6 +10247,7 @@ impl HomeView {
         if self.cursor >= self.flat_items.len() {
             self.cursor = self.flat_items.len().saturating_sub(1);
         }
+        self.update_selected();
     }
 
     /// Rebuild all per-profile GroupTrees from the current instances,
@@ -10960,6 +10961,8 @@ impl HomeView {
                 &inst.effective_profile(),
             )?;
         }
+        self.tool_pane_dead
+            .insert(tool.session_name().to_string(), false);
         Ok(())
     }
 
@@ -11563,13 +11566,29 @@ impl HomeView {
             .collect()
     }
 
+    pub(in crate::tui) fn last_resolved_mouse_capture(&self) -> Option<bool> {
+        self.last_resolved_mouse_capture
+    }
+
     fn refresh_status_hook_config_cache(&mut self) {
         let profile_names =
             Self::status_hook_profile_names(self.active_profile.as_deref(), &self.storages);
-        self.status_hook_configs = Self::load_status_hook_configs(profile_names);
-        let profile = self.config_profile();
-        if let Some(status_hooks) = self.status_hook_configs.get(&profile) {
+        let active_profile = self.config_profile();
+        let mut status_hook_configs = HashMap::with_capacity(profile_names.len());
+        let mut active_mouse_capture = None;
+        for profile in profile_names {
+            let resolved = resolve_config_or_warn(&profile);
+            if profile == active_profile {
+                active_mouse_capture = Some(crate::tui::mouse_capture_requested(&resolved.session));
+            }
+            status_hook_configs.insert(profile, resolved.status_hooks);
+        }
+        self.status_hook_configs = status_hook_configs;
+        if let Some(status_hooks) = self.status_hook_configs.get(&active_profile) {
             self.status_hook_config = status_hooks.clone();
+        }
+        if active_mouse_capture.is_some() {
+            self.last_resolved_mouse_capture = active_mouse_capture;
         }
     }
 

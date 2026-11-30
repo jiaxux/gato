@@ -14,6 +14,7 @@ use tui_input::Input;
 
 use super::DialogResult;
 use crate::session::profile_config::resolve_config_or_warn;
+use crate::session::Config;
 use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::{
     handle_tool_config_key, profile_cycler_spans, render_tool_config_overlay,
@@ -129,7 +130,7 @@ impl RestartDialog {
                 self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
                 // Mirror keyboard cycling: when the profile changes,
                 // re-resolve the tool default so the picker updates too.
-                self.sync_tool_from_profile();
+                self.reload_tool_from_profile();
             }
             return Some(DialogResult::Continue);
         }
@@ -162,22 +163,6 @@ impl RestartDialog {
         )
     }
 
-    /// Re-resolve the default tool for the currently selected profile
-    /// and snap `tool_index` accordingly, matching the keyboard's
-    /// "cycle profile -> auto-pick its default_tool" behavior.
-    fn sync_tool_from_profile(&mut self) {
-        let Some(profile) = self.selected_profile().map(String::from) else {
-            return;
-        };
-        let cfg = resolve_config_or_warn(&profile);
-        if let Some(default_tool) = cfg.session.default_tool.as_ref() {
-            if let Some(idx) = self.available_tools.iter().position(|t| t == default_tool) {
-                self.tool_index = idx;
-            }
-        }
-        self.reload_tool_config();
-    }
-
     /// Returns the selected profile, or `None` if no profiles are
     /// available. The dialog refuses to submit in the `None` case; the
     /// no-profile state is only reachable via a bad config, but the
@@ -198,7 +183,9 @@ impl RestartDialog {
     /// exists in `available_tools`; otherwise leaves tool_index where it was.
     /// Mirrors NewSessionDialog::reload_config_defaults so the behavior of
     /// "picking a profile pre-populates the AI engine" matches across the
-    /// New / Rename / Restart modals.
+    /// New / Rename / Restart modals. Shared by keyboard cycling and click
+    /// cycling; resolves the profile config once and reuses it for the
+    /// command/args re-seed.
     fn reload_tool_from_profile(&mut self) {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
             return;
@@ -209,7 +196,7 @@ impl RestartDialog {
                 self.tool_index = idx;
             }
         }
-        self.reload_tool_config();
+        self.apply_tool_config(&profile, Some(&config));
     }
 
     /// Re-seed the command override and extra args inputs from the selected
@@ -220,6 +207,13 @@ impl RestartDialog {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
             return;
         };
+        self.apply_tool_config(&profile, None);
+    }
+
+    /// Core of [`Self::reload_tool_config`]. `config` is the already-resolved
+    /// config for `profile` when the caller has one; otherwise it is resolved
+    /// lazily (and only if the round-trip guard doesn't short-circuit).
+    fn apply_tool_config(&mut self, profile: &str, config: Option<&Config>) {
         let tool = self
             .selected_tool()
             .or_else(|| self.available_tools.first().map(String::as_str))
@@ -237,7 +231,14 @@ impl RestartDialog {
             return;
         }
 
-        let config = resolve_config_or_warn(&profile);
+        let resolved;
+        let config = match config {
+            Some(config) => config,
+            None => {
+                resolved = resolve_config_or_warn(profile);
+                &resolved
+            }
+        };
         self.extra_args = Input::new(
             config
                 .session
@@ -323,8 +324,8 @@ impl RestartDialog {
                     command_override,
                 })
             }
-            KeyCode::Tab => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
+            KeyCode::Tab | KeyCode::BackTab => {
+                if key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.prev_field();
                 } else {
                     self.next_field();
@@ -964,5 +965,26 @@ mod tests {
             }
             _ => panic!("Expected Submit"),
         }
+    }
+    #[test]
+    fn test_backtab_switches_fields_backwards() {
+        let mut d = dialog("default", "claude");
+        assert_eq!(d.focused_field, 0);
+        d.handle_key(key(KeyCode::BackTab));
+        assert_eq!(d.focused_field, 1);
+        d.handle_key(shift_key(KeyCode::BackTab));
+        assert_eq!(d.focused_field, 0);
+        // Legacy Tab+SHIFT encoding still works.
+        d.handle_key(shift_key(KeyCode::Tab));
+        assert_eq!(d.focused_field, 1);
+    }
+
+    #[test]
+    fn test_empty_profiles_no_panic() {
+        let mut d = RestartDialog::new("S", "default", "claude", "", "", Vec::new(), tools());
+        d.handle_key(key(KeyCode::Right));
+        d.handle_key(key(KeyCode::Left));
+        let result = d.handle_key(key(KeyCode::Enter));
+        assert!(matches!(result, DialogResult::Continue));
     }
 }

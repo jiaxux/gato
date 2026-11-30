@@ -340,7 +340,9 @@ impl StructuredInteractionCounts {
     /// Total user-resolved approvals (the three real decisions; `Cancelled`
     /// is never accumulated here).
     pub fn approvals_resolved(&self) -> u32 {
-        self.approvals_allow + self.approvals_allow_always + self.approvals_deny
+        self.approvals_allow
+            .saturating_add(self.approvals_allow_always)
+            .saturating_add(self.approvals_deny)
     }
 
     /// Decision mix as an allowlisted-key map, omitting zero counts to match
@@ -396,5 +398,16 @@ mod tests {
         let counts = StructuredInteractionCounts::default();
         assert_eq!(counts.approvals_resolved(), 0);
         assert!(counts.approvals_by_decision().is_empty());
+    }
+
+    #[test]
+    fn approvals_resolved_saturates_on_overflow() {
+        let counts = StructuredInteractionCounts {
+            approvals_allow: u32::MAX,
+            approvals_allow_always: 5,
+            approvals_deny: 1,
+            ..Default::default()
+        };
+        assert_eq!(counts.approvals_resolved(), u32::MAX);
     }
 }

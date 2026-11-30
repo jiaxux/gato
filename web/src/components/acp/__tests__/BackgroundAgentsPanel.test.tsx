@@ -4,10 +4,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { BackgroundAgent } from "../../../lib/acpTypes";
 
-// The panel reads the live list from the useAcpSession store; mock it so
+// The panel reads the live list from the acpStateCache store; mock it so
 // the test drives the rendering purely from a fixed agent list.
 const agentsMock = vi.fn<() => BackgroundAgent[]>(() => []);
-vi.mock("../../../hooks/useAcpSession", () => ({
+vi.mock("../../../lib/acpStateCache", () => ({
   useBackgroundAgents: () => agentsMock(),
 }));
 

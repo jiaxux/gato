@@ -425,11 +425,39 @@ done
     )
 }
 
-/// Capture Claude Code session ID inside a Docker container.
+/// Build a non-interactive container exec command for the configured runtime
+/// (Docker, Podman, or Apple Container) via [`ContainerRuntime::build_exec_argv`].
+pub(super) fn container_exec_command(
+    container_name: &str,
+    runtime_name: Option<crate::session::config::ContainerRuntimeName>,
+    workdir: &str,
+    argv: &[&str],
+) -> std::process::Command {
+    use crate::session::config::ContainerRuntimeName;
+
+    let runtime = match runtime_name {
+        Some(ContainerRuntimeName::AppleContainer) => {
+            crate::containers::ContainerRuntime::apple_container()
+        }
+        Some(ContainerRuntimeName::Docker) => crate::containers::ContainerRuntime::docker(),
+        Some(ContainerRuntimeName::Podman) => crate::containers::ContainerRuntime::podman(),
+        None => crate::containers::get_container_runtime(),
+    };
+    let command_argv = argv
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect::<Vec<_>>();
+    let exec_argv = runtime.build_exec_argv(container_name, workdir, &command_argv);
+    let mut command = std::process::Command::new(&exec_argv[0]);
+    command.args(&exec_argv[1..]);
+    command
+}
+
+/// Capture Claude Code session ID inside a container.
 ///
 /// Lists every fresh (≤ 5 min mtime) UUID-named jsonl in
 /// `$CLAUDE_CONFIG_DIR/projects/<encoded-cwd>/` newest-first via
-/// `docker exec`, wrapped in [`run_with_timeout`] (5 s) so a hung exec
+/// container exec, wrapped in [`run_with_timeout`] (5 s) so a hung exec
 /// cannot block the poller thread, then delegates per-pane attribution to
 /// [`select_claude_session_in_container`].
 pub(crate) fn capture_claude_session_id_in_container(
@@ -440,13 +468,12 @@ pub(crate) fn capture_claude_session_id_in_container(
 ) -> Result<String> {
     let snippet = claude_container_list_snippet(&encode_claude_project_path(container_cwd));
 
-    let mut cmd = std::process::Command::new("docker");
-    cmd.args(["exec", container_name, "sh", "-c", &snippet]);
+    let cmd = container_exec_command(container_name, None, "", &["sh", "-c", &snippet]);
 
     let stdout_bytes = run_with_timeout(
         cmd,
         Duration::from_secs(5),
-        "docker exec sh (claude jsonl scan)",
+        "container exec sh (claude jsonl scan)",
     )
     .map_err(|e| anyhow::anyhow!("{} (container {})", e, container_name))?;
 
@@ -675,34 +702,35 @@ fn capture_pi_family_session_id(
     let project_dir = sessions_dir.join(&encoded_name);
 
     if project_dir.is_dir() {
-        let mut candidates: Vec<(String, std::time::SystemTime)> = Vec::new();
+        let mut file_entries: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
 
         for entry in resilient_read_dir(&project_dir)? {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            let session_id = match extract_pi_session_id_from_header(&path) {
-                Some(id) if !id.is_empty() && !exclusion.contains(&id) => id,
-                _ => continue,
-            };
             let modified = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            candidates.push((session_id, modified));
+            file_entries.push((path, modified));
         }
 
-        candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
+        file_entries.sort_by_key(|c| std::cmp::Reverse(c.1));
 
-        if let Some((id, _)) = candidates.first() {
-            return Ok(id.clone());
+        for (path, _) in file_entries {
+            if let Some(id) = extract_pi_session_id_from_header(&path) {
+                if !id.is_empty() && !exclusion.contains(&id) {
+                    return Ok(id);
+                }
+            }
         }
     }
 
-    // Fallback: scan all subdirectories and match via CWD header
+    // Fallback: scan all subdirectories and match via CWD header.
+    // Sort by mtime before reading headers so we short-circuit on the newest match.
     let canonical_project = canonicalize_or_raw(project_path);
-    let mut fallback_candidates: Vec<(String, std::time::SystemTime)> = Vec::new();
+    let mut fallback_files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     // Whether any file recorded a cwd equal to the project, tracked before the
     // exclusion filter. If a project session exists but every cwd match is
     // excluded, we must not fall through to the project-agnostic newest-dir
@@ -719,35 +747,34 @@ fn capture_pi_family_session_id(
             if file_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            let fields = match extract_pi_header_fields(&file_path) {
-                Some(f) => f,
-                None => continue,
-            };
-            let cwd = match fields.1 {
-                Some(c) if !c.is_empty() => c,
-                _ => continue,
-            };
-            let canonical_cwd = canonicalize_or_raw(&cwd);
-            if canonical_cwd != canonical_project {
-                continue;
-            }
-            saw_cwd_match = true;
-            let session_id = match fields.0 {
-                Some(id) if !id.is_empty() && !exclusion.contains(&id) => id,
-                _ => continue,
-            };
             let modified = file_entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            fallback_candidates.push((session_id, modified));
+            fallback_files.push((file_path, modified));
         }
     }
 
-    fallback_candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
+    fallback_files.sort_by_key(|c| std::cmp::Reverse(c.1));
 
-    if let Some((id, _)) = fallback_candidates.first() {
-        return Ok(id.clone());
+    for (file_path, _) in fallback_files {
+        let Some(fields) = extract_pi_header_fields(&file_path) else {
+            continue;
+        };
+        let Some(cwd) = fields.1.filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        let canonical_cwd = canonicalize_or_raw(&cwd);
+        if canonical_cwd != canonical_project {
+            continue;
+        }
+        saw_cwd_match = true;
+        if let Some(id) = fields
+            .0
+            .filter(|id| !id.is_empty() && !exclusion.contains(id))
+        {
+            return Ok(id);
+        }
     }
 
     // A session for this project exists on disk but every cwd match was
@@ -872,13 +899,17 @@ pub(crate) fn try_capture_pi_session_id_in_container(
     container_cwd: &str,
     exclusion: &HashSet<String>,
 ) -> Result<String> {
-    let mut cmd = std::process::Command::new("docker");
-    cmd.args(["exec", container_name, "sh", "-c", PI_CONTAINER_LIST_SCRIPT]);
+    let cmd = container_exec_command(
+        container_name,
+        None,
+        "",
+        &["sh", "-c", PI_CONTAINER_LIST_SCRIPT],
+    );
 
     let stdout_bytes = run_with_timeout(
         cmd,
         Duration::from_secs(PI_COMMAND_TIMEOUT_SECS),
-        "docker exec sh (pi session scan)",
+        "container exec sh (pi session scan)",
     )?;
     select_pi_session_in_container(&stdout_bytes, container_cwd, exclusion)
 }
@@ -1011,6 +1042,9 @@ pub(crate) fn compose_exclusion_with_persisted_peers(
     // silently drops them from this exclusion even though they share the
     // directory — re-opening the #2355 steal for exactly those peers (#2858).
     let canonical_current = canonicalize_or_raw(current_project_path);
+    // Lazily snapshot live tmux session names once across all peers instead of
+    // invoking `tmux list-sessions` per instance inside the loop.
+    let mut live_tmux_names: Option<Option<Vec<String>>> = None;
     for inst in instances {
         if inst.id == current_instance_id {
             continue;
@@ -1033,15 +1067,24 @@ pub(crate) fn compose_exclusion_with_persisted_peers(
         if !include_inactive_same_tool || inst.tool != current_tool {
             continue;
         }
-        let should_exclude = matches!(inst.status, crate::session::Status::Stopped)
-            || inst.is_archived()
-            || !inst.has_live_tmux_pane();
+        let Some(sid) = inst.agent_session_id.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let should_exclude =
+            matches!(inst.status, crate::session::Status::Stopped) || inst.is_archived() || {
+                let names = live_tmux_names
+                    .get_or_insert_with(crate::session::instance::snapshot_live_tmux_names);
+                names.as_deref().is_none_or(|live| {
+                    crate::session::instance::tmux_env_session_name_for_instance_id_in(
+                        &inst.id, live,
+                    )
+                    .is_none()
+                })
+            };
         if !should_exclude {
             continue;
         }
-        if let Some(sid) = inst.agent_session_id.as_deref().filter(|s| !s.is_empty()) {
-            set.insert(sid.to_string());
-        }
+        set.insert(sid.to_string());
     }
     set
 }
@@ -1138,7 +1181,7 @@ pub(crate) fn capture_vibe_session_id(
         );
     }
 
-    let mut candidates: Vec<(String, Option<String>, std::time::SystemTime)> = Vec::new();
+    let mut meta_files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
 
     for entry in resilient_read_dir(&sessions_dir)? {
         let path = entry.path();
@@ -1146,41 +1189,49 @@ pub(crate) fn capture_vibe_session_id(
             continue;
         }
         let meta_path = path.join("meta.json");
-        if !meta_path.exists() {
+        let Ok(metadata) = std::fs::metadata(&meta_path) else {
+            continue;
+        };
+        if !metadata.is_file() {
             continue;
         }
-        let (session_id, cwd) = match extract_vibe_meta(&meta_path) {
-            Some(pair) if !pair.0.is_empty() && !exclusion.contains(&pair.0) => pair,
-            _ => continue,
-        };
-        let modified = std::fs::metadata(&meta_path)
-            .and_then(|m| m.modified())
+        let modified = metadata
+            .modified()
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        candidates.push((session_id, cwd, modified));
+        meta_files.push((meta_path, modified));
     }
 
-    if candidates.is_empty() {
+    if meta_files.is_empty() {
         anyhow::bail!(
             "No Vibe session directories found in {}",
             sessions_dir.display()
         );
     }
 
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.2));
+    meta_files.sort_by_key(|c| std::cmp::Reverse(c.1));
 
     let canonical_project = canonicalize_or_raw(project_path);
 
-    let project_match = candidates.iter().find(|(_, cwd, _)| {
-        cwd.as_ref()
+    for (meta_path, _) in meta_files {
+        let Some((session_id, cwd)) = extract_vibe_meta(&meta_path) else {
+            continue;
+        };
+        if session_id.is_empty() || exclusion.contains(&session_id) {
+            continue;
+        }
+        let matches_project = cwd
+            .as_deref()
             .and_then(|cwd| std::fs::canonicalize(cwd).ok())
-            .map(|cwd| cwd == canonical_project)
-            .unwrap_or(false)
-    });
+            .is_some_and(|cwd| cwd == canonical_project);
+        if matches_project {
+            return Ok(session_id);
+        }
+    }
 
-    project_match
-        .map(|(id, _, _)| id.clone())
-        .ok_or_else(|| anyhow::anyhow!("No Vibe session found matching project path"))
+    anyhow::bail!("No Vibe session found matching project path")
 }
+
+const VIBE_META_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Parse a Vibe `meta.json`, returning `(session_id, working_directory)`.
 ///
@@ -1188,7 +1239,15 @@ pub(crate) fn capture_vibe_session_id(
 /// a `session_id` string. The working directory comes from
 /// `environment.working_directory`.
 fn extract_vibe_meta(path: &Path) -> Option<(String, Option<String>)> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut content = String::new();
+    let bytes = file
+        .take(VIBE_META_MAX_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    if bytes as u64 > VIBE_META_MAX_BYTES {
+        return None;
+    }
     parse_vibe_meta_json(&content)
 }
 
@@ -1256,19 +1315,17 @@ pub(crate) fn try_capture_vibe_session_id_in_container(
     container_cwd: &str,
     exclusion: &HashSet<String>,
 ) -> Result<String> {
-    let mut cmd = std::process::Command::new("docker");
-    cmd.args([
-        "exec",
+    let cmd = container_exec_command(
         container_name,
-        "sh",
-        "-c",
-        VIBE_CONTAINER_LIST_SCRIPT,
-    ]);
+        None,
+        "",
+        &["sh", "-c", VIBE_CONTAINER_LIST_SCRIPT],
+    );
 
     let stdout_bytes = run_with_timeout(
         cmd,
         Duration::from_secs(VIBE_COMMAND_TIMEOUT_SECS),
-        "docker exec sh (vibe meta scan)",
+        "container exec sh (vibe meta scan)",
     )?;
     select_vibe_session_in_container(&stdout_bytes, container_cwd, exclusion)
 }
@@ -1896,18 +1953,12 @@ pub(crate) fn try_capture_opencode_session_id_in_container(
     exclusion: &HashSet<String>,
     launch_time_ms: Option<f64>,
 ) -> Result<String> {
-    let mut cmd = std::process::Command::new("docker");
-    cmd.args([
-        "exec",
-        "-w",
-        container_cwd,
+    let cmd = container_exec_command(
         container_name,
-        "opencode",
-        "session",
-        "list",
-        "--format",
-        "json",
-    ]);
+        None,
+        container_cwd,
+        &["opencode", "session", "list", "--format", "json"],
+    );
 
     let stdout_bytes = run_with_timeout(
         cmd,
@@ -2009,15 +2060,21 @@ pub(crate) fn capture_codex_session_id(
 
     let canonical_project = canonicalize_or_raw(project_path);
 
+    const CODEX_HEADER_MAX_BYTES: u64 = 1024 * 1024;
     let chosen = session_entries.iter().find_map(|(path, _)| {
         let uuid = extract_codex_uuid_from_filename(path)?;
         if exclusion.contains(&uuid) {
             return None;
         }
         let reader = open_codex_rollout(path).ok()?;
-        let reader = std::io::BufReader::new(reader);
-        let first_line = std::io::BufRead::lines(reader).next()?.ok()?;
-        let cwd = parse_codex_cwd_from_json(&first_line, &uuid)?;
+        let mut reader = std::io::BufReader::new(reader);
+        let mut first_line = String::new();
+        let mut limited = (&mut reader).take(CODEX_HEADER_MAX_BYTES + 1);
+        let read = std::io::BufRead::read_line(&mut limited, &mut first_line).ok()?;
+        if read == 0 || read as u64 > CODEX_HEADER_MAX_BYTES {
+            return None;
+        }
+        let cwd = parse_codex_cwd_from_json(first_line.trim_end_matches(['\r', '\n']), &uuid)?;
         let cwd_matches = std::fs::canonicalize(&cwd)
             .map(|c| c == canonical_project)
             .unwrap_or(false);
@@ -2068,11 +2125,10 @@ fn parse_codex_cwd_from_json(line: &str, filename_uuid: &str) -> Option<String> 
 fn extract_codex_uuid_from_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let stem = stem.strip_suffix(".jsonl").unwrap_or(stem);
-    if stem.len() >= 36 {
-        let candidate = &stem[stem.len() - 36..];
-        if Uuid::parse_str(candidate).is_ok() {
-            return Some(candidate.to_string());
-        }
+    let start = stem.len().checked_sub(36)?;
+    let candidate = stem.get(start..)?;
+    if Uuid::parse_str(candidate).is_ok() {
+        return Some(candidate.to_string());
     }
     None
 }
@@ -2096,24 +2152,41 @@ fn open_codex_rollout(path: &Path) -> Result<Box<dyn Read>> {
     }
 }
 
+const MAX_CODEX_DIR_DEPTH: usize = 8;
+
 /// Recursively collect Codex rollout files, descending into date-partitioned dirs.
 ///
 /// Directories whose names are all ASCII digits (e.g. `2025`, `03`, `06`) are treated as
 /// date components and recursed into. Files ending in `.jsonl` or `.jsonl.zst`
-/// are collected as session entries.
+/// are collected as session entries. Symlink directories are not followed so a
+/// cycle cannot exhaust the poller thread's stack.
 pub(crate) fn collect_codex_sessions(
     dir: &Path,
     entries: &mut Vec<(PathBuf, std::time::SystemTime)>,
 ) -> Result<()> {
+    collect_codex_sessions_inner(dir, entries, 0)
+}
+
+fn collect_codex_sessions_inner(
+    dir: &Path,
+    entries: &mut Vec<(PathBuf, std::time::SystemTime)>,
+    depth: usize,
+) -> Result<()> {
+    if depth >= MAX_CODEX_DIR_DEPTH {
+        return Ok(());
+    }
     for entry in resilient_read_dir(dir)? {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str.chars().all(|c| c.is_ascii_digit()) {
-                collect_codex_sessions(&path, entries)?;
+            if !name_str.is_empty() && name_str.chars().all(|c| c.is_ascii_digit()) {
+                collect_codex_sessions_inner(&path, entries, depth + 1)?;
             }
-        } else if is_codex_rollout(&path) {
+        } else if !file_type.is_symlink() && is_codex_rollout(&path) {
             let modified = entry
                 .metadata()
                 .and_then(|m| m.modified())
@@ -2124,10 +2197,10 @@ pub(crate) fn collect_codex_sessions(
     Ok(())
 }
 
-/// Capture a Codex session ID from inside a Docker container.
+/// Capture a Codex session ID from inside a container.
 ///
 /// Mirrors `capture_codex_session_id` but reads `.jsonl` headers via
-/// `docker exec sh` since codex-in-container writes to the container's
+/// container exec since codex-in-container writes to the container's
 /// `~/.codex/sessions/`. Matches against `container_cwd` (the path
 /// codex-in-container records), not the host project path.
 pub(crate) fn try_capture_codex_session_id_in_container(
@@ -2135,19 +2208,17 @@ pub(crate) fn try_capture_codex_session_id_in_container(
     container_cwd: &str,
     exclusion: &HashSet<String>,
 ) -> Result<String> {
-    let mut cmd = std::process::Command::new("docker");
-    cmd.args([
-        "exec",
+    let cmd = container_exec_command(
         container_name,
-        "sh",
-        "-c",
-        CODEX_CONTAINER_LIST_SCRIPT,
-    ]);
+        None,
+        "",
+        &["sh", "-c", CODEX_CONTAINER_LIST_SCRIPT],
+    );
 
     let stdout_bytes = run_with_timeout(
         cmd,
         Duration::from_secs(CODEX_COMMAND_TIMEOUT_SECS),
-        "docker exec sh (codex session scan)",
+        "container exec sh (codex session scan)",
     )?;
     select_codex_session_in_container(&stdout_bytes, container_cwd, exclusion)
 }
@@ -2290,19 +2361,17 @@ pub(crate) fn try_capture_gemini_session_id_in_container(
         .map(|b| format!("{:02x}", b))
         .collect::<String>();
 
-    let mut cmd = std::process::Command::new("docker");
-    cmd.args([
-        "exec",
+    let cmd = container_exec_command(
         container_name,
-        "sh",
-        "-c",
-        GEMINI_CONTAINER_LIST_SCRIPT,
-    ]);
+        None,
+        "",
+        &["sh", "-c", GEMINI_CONTAINER_LIST_SCRIPT],
+    );
 
     let stdout_bytes = run_with_timeout(
         cmd,
         Duration::from_secs(GEMINI_COMMAND_TIMEOUT_SECS),
-        "docker exec sh (gemini session scan)",
+        "container exec sh (gemini session scan)",
     )?;
     select_gemini_session_in_container(&stdout_bytes, &expected_hash, exclusion)
 }
@@ -2398,8 +2467,7 @@ pub(crate) fn capture_gemini_session_id(
         }
     };
 
-    let mut candidates: Vec<(std::path::PathBuf, std::time::SystemTime, Option<String>)> =
-        Vec::new();
+    let mut candidates: Vec<(std::path::PathBuf, std::time::SystemTime, bool)> = Vec::new();
 
     for project_dir in &project_dirs {
         let chats_dir = project_dir.join("chats");
@@ -2424,25 +2492,11 @@ pub(crate) fn capture_gemini_session_id(
                 continue;
             }
 
-            let fields = extract_gemini_fields(&path);
-
-            if !is_exact_match {
-                let file_hash = fields
-                    .as_ref()
-                    .and_then(|(_, h)| h.as_deref())
-                    .unwrap_or_default();
-                if file_hash != expected_hash {
-                    continue;
-                }
-            }
-
-            let session_id = fields.and_then(|(sid, _)| sid);
-
             let modified = chat_entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            candidates.push((path, modified, session_id));
+            candidates.push((path, modified, is_exact_match));
         }
     }
 
@@ -2450,18 +2504,25 @@ pub(crate) fn capture_gemini_session_id(
         anyhow::bail!("No Gemini session files found in {}", tmp_dir.display());
     }
 
+    // Sort newest-first before reading file contents so we short-circuit on
+    // the first unexcluded match instead of parsing every historical session.
     candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
 
-    candidates.retain(|(_, _, sid)| {
-        sid.as_deref()
-            .map(|id| !id.is_empty() && !exclusion.contains(id))
-            .unwrap_or(false)
-    });
+    for (path, _, is_exact_match) in candidates {
+        let Some((session_id, file_hash)) = extract_gemini_fields(&path) else {
+            continue;
+        };
 
-    candidates
-        .first()
-        .and_then(|(_, _, sid)| sid.clone())
-        .ok_or_else(|| anyhow::anyhow!("No Gemini session found matching project path"))
+        if !is_exact_match && file_hash.as_deref().unwrap_or_default() != expected_hash {
+            continue;
+        }
+
+        if let Some(id) = session_id.filter(|id| !id.is_empty() && !exclusion.contains(id)) {
+            return Ok(id);
+        }
+    }
+
+    anyhow::bail!("No Gemini session found matching project path")
 }
 
 /// Extract session ID from a Gemini session JSON file, falling back to filename stem.
@@ -2506,10 +2567,36 @@ fn parse_gemini_session_json(content: &str) -> Option<(Option<String>, Option<St
     Some(extract(&parsed))
 }
 
+const GEMINI_JSONL_HEADER_MAX_BYTES: u64 = 1024 * 1024;
+const GEMINI_JSON_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Read a Gemini session file once and return both sessionId and projectHash.
 /// Falls back to filename stem for sessionId if the JSON field is absent.
+///
+/// For `.jsonl` files, reads only the bounded first metadata line rather than
+/// loading the entire multi-MB conversation transcript into memory.
 fn extract_gemini_fields(path: &std::path::Path) -> Option<(Option<String>, Option<String>)> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let content = if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+        let mut reader = std::io::BufReader::new(file);
+        let mut first_line = String::new();
+        let mut limited = (&mut reader).take(GEMINI_JSONL_HEADER_MAX_BYTES + 1);
+        let read = std::io::BufRead::read_line(&mut limited, &mut first_line).ok()?;
+        if read == 0 || read as u64 > GEMINI_JSONL_HEADER_MAX_BYTES {
+            return None;
+        }
+        first_line
+    } else {
+        let mut buf = String::new();
+        let read = file
+            .take(GEMINI_JSON_MAX_BYTES + 1)
+            .read_to_string(&mut buf)
+            .ok()?;
+        if read as u64 > GEMINI_JSON_MAX_BYTES {
+            return None;
+        }
+        buf
+    };
     let (session_id, project_hash) = parse_gemini_session_json(&content)?;
     let session_id =
         session_id.or_else(|| path.file_stem().and_then(|s| s.to_str()).map(String::from));
@@ -3103,19 +3190,17 @@ pub(crate) fn try_capture_hermes_session_id_in_container(
     container_cwd: &str,
     exclusion: &HashSet<String>,
 ) -> Result<String> {
-    let mut cmd = std::process::Command::new("docker");
-    cmd.args([
-        "exec",
+    let cmd = container_exec_command(
         container_name,
-        "python3",
-        "-c",
-        HERMES_CONTAINER_CAPTURE_SCRIPT,
-    ]);
+        None,
+        "",
+        &["python3", "-c", HERMES_CONTAINER_CAPTURE_SCRIPT],
+    );
 
     let stdout_bytes = run_with_timeout(
         cmd,
         Duration::from_secs(HERMES_COMMAND_TIMEOUT_SECS),
-        "docker exec python3 (hermes session scan)",
+        "container exec python3 (hermes session scan)",
     )?;
 
     select_hermes_session_in_container(&stdout_bytes, container_cwd, exclusion)
@@ -6902,5 +6987,76 @@ mod tests {
         excluded.insert(cid.to_string());
         let poll_excluded = antigravity_poll_fn(inst_id.to_string(), excluded);
         assert_eq!(poll_excluded(), None, "excluded conversationId is skipped");
+    }
+
+    #[test]
+    fn test_extract_codex_uuid_from_filename_multibyte_utf8_does_not_panic() {
+        // Stem length > 36 bytes, with a 3-byte UTF-8 char straddling `len - 36`.
+        let path = Path::new("rollout-日本語テスト文字列長いファイル名aaaaaaaaaaaaaaaaaa.jsonl");
+        assert_eq!(extract_codex_uuid_from_filename(path), None);
+
+        // Multibyte prefix followed by a valid 36-byte ASCII UUID succeeds.
+        let valid = Path::new("rollout-日本語-019342ab-1234-7def-8901-abcdef012345.jsonl.zst");
+        assert_eq!(
+            extract_codex_uuid_from_filename(valid).as_deref(),
+            Some("019342ab-1234-7def-8901-abcdef012345")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_collect_codex_sessions_ignores_symlink_cycles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let year = tmp.path().join("2026");
+        std::fs::create_dir_all(&year).unwrap();
+        // Self-referential symlink named with ASCII digits.
+        std::os::unix::fs::symlink(&year, year.join("01")).unwrap();
+        let rollout = year.join("rollout-2026-019342ab-1234-7def-8901-abcdef012345.jsonl");
+        std::fs::write(&rollout, "{}\n").unwrap();
+
+        let mut entries = Vec::new();
+        collect_codex_sessions(tmp.path(), &mut entries).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, rollout);
+    }
+
+    #[test]
+    fn test_container_exec_command_builds_podman_and_workdir_argv() {
+        let cmd = container_exec_command(
+            "aoe-box",
+            Some(crate::session::config::ContainerRuntimeName::Podman),
+            "/workspace",
+            &["opencode", "session", "list"],
+        );
+        assert_eq!(cmd.get_program(), "podman");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                "exec",
+                "-w",
+                "/workspace",
+                "aoe-box",
+                "opencode",
+                "session",
+                "list"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_gemini_fields_reads_jsonl_first_line_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("session-1.jsonl");
+        // Line 1 is valid metadata; line 2 contains invalid UTF-8/garbage that
+        // would break a whole-file `read_to_string`.
+        let mut bytes = br#"{"sessionId":"gem-first-line","projectHash":"hash123"}"#.to_vec();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe, 0xfd]);
+        std::fs::write(&file, bytes).unwrap();
+
+        let (sid, hash) = extract_gemini_fields(&file).expect("first line should parse");
+        assert_eq!(sid.as_deref(), Some("gem-first-line"));
+        assert_eq!(hash.as_deref(), Some("hash123"));
     }
 }

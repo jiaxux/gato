@@ -223,6 +223,13 @@ impl AgentRegistry {
         entries.sort_by_key(|(n, _)| n.as_str());
         entries
     }
+
+    /// Cached read-only reference to [`Self::with_defaults`] so hot lookup
+    /// paths do not repeatedly allocate the built-in registry map and strings.
+    pub fn defaults() -> &'static AgentRegistry {
+        static DEFAULTS: std::sync::OnceLock<AgentRegistry> = std::sync::OnceLock::new();
+        DEFAULTS.get_or_init(AgentRegistry::with_defaults)
+    }
 }
 
 /// If `tool` is a custom agent that inherits a built-in agent through
@@ -246,9 +253,7 @@ impl AgentRegistry {
 /// (e.g. `cursor`, `copilot`), which cannot back a structured session.
 pub fn inherited_acp_base(tool: &str, agent_detect_as: &HashMap<String, String>) -> Option<String> {
     let base = agent_detect_as.get(tool)?;
-    AgentRegistry::with_defaults()
-        .get(base)
-        .map(|_| base.clone())
+    AgentRegistry::defaults().get(base).map(|_| base.clone())
 }
 
 /// The agent a structured-view session of `tool` spawns as. Sync mirror of
@@ -308,7 +313,7 @@ pub fn pinned_model_for_tool(
     explicit_override: Option<&str>,
 ) -> Option<String> {
     let agent = pick_acp_agent_name(
-        &AgentRegistry::with_defaults(),
+        AgentRegistry::defaults(),
         &config.session,
         &config.acp,
         tool,

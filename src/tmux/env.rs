@@ -23,6 +23,17 @@ struct EnvCacheEntry {
     fetched_at: Instant,
 }
 
+impl EnvCacheEntry {
+    fn is_fresh(&self) -> bool {
+        let ttl = if self.value.is_some() {
+            ENV_CACHE_TTL
+        } else {
+            ENV_NEGATIVE_CACHE_TTL
+        };
+        self.fetched_at.elapsed() < ttl
+    }
+}
+
 struct EnvCache {
     entries: Option<HashMap<(String, String), EnvCacheEntry>>,
 }
@@ -44,8 +55,11 @@ pub fn set_hidden_env(session_name: &str, key: &str, value: &str) -> anyhow::Res
         return Ok(());
     }
 
+    let Some(target) = crate::tmux::utils::exact_session_target(session_name) else {
+        bail!("invalid empty tmux session name");
+    };
     let output = crate::tmux::tmux_command()
-        .args(["set-environment", "-h", "-t", session_name, key, value])
+        .args(["set-environment", "-h", "-t", &target, key, value])
         .output()?;
 
     if !output.status.success() {
@@ -74,12 +88,7 @@ pub fn get_hidden_env(session_name: &str, key: &str) -> Option<String> {
     if let Ok(cache) = ENV_CACHE.read() {
         if let Some(entries) = &cache.entries {
             if let Some(entry) = entries.get(&cache_key) {
-                let ttl = if entry.value.is_some() {
-                    ENV_CACHE_TTL
-                } else {
-                    ENV_NEGATIVE_CACHE_TTL
-                };
-                if entry.fetched_at.elapsed() < ttl {
+                if entry.is_fresh() {
                     return entry.value.clone();
                 }
             }
@@ -96,6 +105,8 @@ pub fn get_hidden_env(session_name: &str, key: &str) -> Option<String> {
 
     if let Ok(mut cache) = ENV_CACHE.write() {
         let entries = cache.entries.get_or_insert_with(HashMap::new);
+        // Evict expired entries from deleted/idle sessions so the cache stays bounded.
+        entries.retain(|_, entry| entry.is_fresh());
         entries.insert(
             cache_key,
             EnvCacheEntry {
@@ -123,12 +134,13 @@ fn fetch_env_uncached(session_name: &str, key: &str, hidden: bool) -> Option<Str
             .flatten();
     }
 
+    let target = crate::tmux::utils::exact_session_target(session_name)?;
     let mut command = crate::tmux::tmux_command();
     command.arg("show-environment");
     if hidden {
         command.arg("-h");
     }
-    let output = command.args(["-t", session_name, key]).output().ok()?;
+    let output = command.args(["-t", &target, key]).output().ok()?;
 
     if !output.status.success() {
         return None;
@@ -154,8 +166,11 @@ pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let Some(target) = crate::tmux::utils::exact_session_target(session_name) else {
+        bail!("invalid empty tmux session name");
+    };
     let output = crate::tmux::tmux_command()
-        .args(["set-environment", "-h", "-u", "-t", session_name, key])
+        .args(["set-environment", "-h", "-u", "-t", &target, key])
         .output()?;
 
     if !output.status.success() {
@@ -199,15 +214,21 @@ pub fn remove_hidden_env_batch(entries: &[(&str, &str)]) -> anyhow::Result<()> {
 
     let mut args: Vec<String> = Vec::new();
     for (i, (session_name, key)) in entries.iter().enumerate() {
-        if i > 0 {
+        let Some(target) = crate::tmux::utils::exact_session_target(session_name) else {
+            continue;
+        };
+        if !args.is_empty() && i > 0 {
             args.push(";".to_string());
         }
         args.push("set-environment".to_string());
         args.push("-h".to_string());
         args.push("-u".to_string());
         args.push("-t".to_string());
-        args.push(session_name.to_string());
+        args.push(target);
         args.push(key.to_string());
+    }
+    if args.is_empty() {
+        return Ok(());
     }
 
     let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -284,15 +305,21 @@ pub fn set_hidden_env_batch(entries: &[(&str, &str, &str)]) -> anyhow::Result<()
 
     let mut args: Vec<String> = Vec::new();
     for (i, (session_name, key, value)) in entries.iter().enumerate() {
-        if i > 0 {
+        let Some(target) = crate::tmux::utils::exact_session_target(session_name) else {
+            continue;
+        };
+        if !args.is_empty() && i > 0 {
             args.push(";".to_string());
         }
         args.push("set-environment".to_string());
         args.push("-h".to_string());
         args.push("-t".to_string());
-        args.push(session_name.to_string());
+        args.push(target);
         args.push(key.to_string());
         args.push(value.to_string());
+    }
+    if args.is_empty() {
+        return Ok(());
     }
 
     let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -375,6 +402,7 @@ pub fn get_hidden_env_batch(session_names: &[&str], key: &str) -> Vec<(String, O
             };
         if let Ok(mut cache) = ENV_CACHE.write() {
             let entries = cache.entries.get_or_insert_with(HashMap::new);
+            entries.retain(|_, entry| entry.is_fresh());
             let now = Instant::now();
             for (session_name, value) in &results {
                 entries.insert(
@@ -396,10 +424,12 @@ pub fn get_hidden_env_batch(session_names: &[&str], key: &str) -> Vec<(String, O
         if i > 0 {
             args.push(";".to_string());
         }
+        let target = crate::tmux::utils::exact_session_target(session_name)
+            .unwrap_or_else(|| session_name.to_string());
         args.push("show-environment".to_string());
         args.push("-h".to_string());
         args.push("-t".to_string());
-        args.push(session_name.to_string());
+        args.push(target);
         args.push(key.to_string());
     }
 
@@ -442,6 +472,7 @@ pub fn get_hidden_env_batch(session_names: &[&str], key: &str) -> Vec<(String, O
 
     if let Ok(mut cache) = ENV_CACHE.write() {
         let entries = cache.entries.get_or_insert_with(HashMap::new);
+        entries.retain(|_, entry| entry.is_fresh());
         let now = Instant::now();
         for (session_name, value) in &results {
             entries.insert(
@@ -644,5 +675,60 @@ mod tests {
     fn test_get_hidden_env_batch_empty_input() {
         let result = get_hidden_env_batch(&[], "KEY");
         assert_eq!(result.len(), 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_env_cache_evicts_expired_entries_on_write() {
+        let stale_key = (
+            format!("aoe_stale_deleted_{}", std::process::id()),
+            "AOE_INSTANCE_ID".to_string(),
+        );
+        let fresh_key = (
+            format!("aoe_fresh_live_{}", std::process::id()),
+            "AOE_INSTANCE_ID".to_string(),
+        );
+        let expired_at = Instant::now()
+            .checked_sub(ENV_CACHE_TTL + Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+
+        {
+            let mut cache = ENV_CACHE.write().unwrap();
+            let entries = cache.entries.get_or_insert_with(HashMap::new);
+            entries.insert(
+                stale_key.clone(),
+                EnvCacheEntry {
+                    value: Some("old".to_string()),
+                    fetched_at: expired_at,
+                },
+            );
+            entries.insert(
+                fresh_key.clone(),
+                EnvCacheEntry {
+                    value: Some("live".to_string()),
+                    fetched_at: Instant::now(),
+                },
+            );
+        }
+
+        // Trigger a cache write via `get_hidden_env` on a nonexistent session;
+        // only proceed with assertion if the host clock could represent `expired_at`.
+        if expired_at.elapsed() >= ENV_CACHE_TTL {
+            let _ = get_hidden_env("aoe_nonexistent_evict_probe_999999", "AOE_INSTANCE_ID");
+            let cache = ENV_CACHE.read().unwrap();
+            let entries = cache.entries.as_ref().expect("cache populated");
+            assert!(
+                !entries.contains_key(&stale_key),
+                "expired deleted-session entry must be evicted"
+            );
+            assert!(
+                entries.contains_key(&fresh_key),
+                "fresh entry must survive eviction"
+            );
+        }
+
+        invalidate_cache_entry(&stale_key.0, &stale_key.1);
+        invalidate_cache_entry(&fresh_key.0, &fresh_key.1);
+        invalidate_cache_entry("aoe_nonexistent_evict_probe_999999", "AOE_INSTANCE_ID");
     }
 }

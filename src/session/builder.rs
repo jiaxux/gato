@@ -306,7 +306,13 @@ pub fn create_workspace(
             );
         }
 
-        let main_repo_path_raw = GitWorktree::find_main_repo(repo_path)?;
+        let main_repo_path_raw = match GitWorktree::find_main_repo(repo_path) {
+            Ok(p) => p,
+            Err(e) => {
+                cleanup(&[], &workspace_path);
+                return Err(e.into());
+            }
+        };
         let main_repo_path = main_repo_path_raw
             .canonicalize()
             .unwrap_or(main_repo_path_raw);
@@ -557,6 +563,32 @@ pub fn build_instance_with_ssh(
     };
 
     let mut worktree_info = None;
+    // Resolve and validate the tool launch command BEFORE creating any
+    // worktrees, workspaces, or scratch directories so an unknown custom agent
+    // never leaks filesystem state on bail.
+    let mut resolved_command = crate::agents::get_agent(&params.tool)
+        .filter(|a| a.set_default_command)
+        .map(|a| a.binary.to_string())
+        .unwrap_or_default();
+    if !params.command_override.is_empty() {
+        resolved_command = params.command_override;
+    } else if !is_ssh || params.tool != SSH_SHELL_TOOL {
+        let resolved = config.session.resolve_tool_command(&params.tool);
+        if !resolved.is_empty() {
+            resolved_command = resolved;
+        }
+    }
+    let is_remote_shell = is_ssh && params.tool == SSH_SHELL_TOOL;
+    if resolved_command.trim().is_empty()
+        && !is_remote_shell
+        && crate::agents::get_agent(&params.tool).is_none()
+    {
+        bail!(
+            "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
+            params.tool
+        );
+    }
+
     let mut created_worktree = None;
     let mut workspace_info = None;
     let mut created_workspace_worktrees: Vec<CreatedWorktree> = Vec::new();
@@ -796,34 +828,10 @@ pub fn build_instance_with_ssh(
         .get(&params.tool)
         .cloned()
         .unwrap_or_default();
-    instance.command = crate::agents::get_agent(&params.tool)
-        .filter(|a| a.set_default_command)
-        .map(|a| a.binary.to_string())
-        .unwrap_or_default();
+    instance.command = resolved_command;
     instance.worktree_info = worktree_info;
     instance.workspace_info = workspace_info;
     instance.yolo_mode = params.yolo_mode;
-
-    // Apply command overrides and custom agent commands from resolved config.
-    // Priority: per-session params > agent_command_override > custom_agents > AgentDef default.
-    if !params.command_override.is_empty() {
-        instance.command = params.command_override;
-    } else if !is_ssh || params.tool != SSH_SHELL_TOOL {
-        let resolved = config.session.resolve_tool_command(&params.tool);
-        if !resolved.is_empty() {
-            instance.command = resolved;
-        }
-    }
-    let is_remote_shell = is_ssh && params.tool == SSH_SHELL_TOOL;
-    if instance.command.trim().is_empty()
-        && !is_remote_shell
-        && crate::agents::get_agent(&params.tool).is_none()
-    {
-        bail!(
-            "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
-            params.tool
-        );
-    }
     if !params.extra_args.is_empty() {
         instance.extra_args = params.extra_args;
     } else if let Some(extra) = config.session.agent_extra_args.get(&params.tool) {
@@ -1333,26 +1341,26 @@ pub(crate) fn git_sanitize_branch_name(s: &str) -> String {
     }
     // Disallowed multi-char sequences: ".." and "@{".
     let mut out = out.replace("..", "-").replace("@{", "-");
-    // Strip the ".lock" suffix from every slash-separated component, not
-    // just the last one; git-check-ref-format(1) rejects any component
-    // ending in ".lock" (e.g. `foo.lock/bar` is just as invalid as
-    // `foo.lock`).
+    // Sanitize each slash-separated component per git-check-ref-format(1):
+    // no empty segments (`//`), no leading/trailing `.` or `-` (e.g.
+    // `foo/.hidden` or `foo./bar`), and no `.lock` suffix on any component.
     out = out
         .split('/')
-        .map(|mut seg| {
-            while let Some(stripped) = seg.strip_suffix(".lock") {
-                seg = stripped;
+        .filter_map(|mut seg| {
+            loop {
+                let before = seg;
+                if let Some(stripped) = seg.strip_suffix(".lock") {
+                    seg = stripped;
+                }
+                seg = seg.trim_matches(|c| c == '.' || c == '-');
+                if seg == before {
+                    break;
+                }
             }
-            seg
+            (!seg.is_empty()).then_some(seg)
         })
         .collect::<Vec<_>>()
         .join("/");
-    while matches!(out.chars().last(), Some('-' | '.' | '/')) {
-        out.pop();
-    }
-    while matches!(out.chars().next(), Some('-' | '.' | '/')) {
-        out.remove(0);
-    }
     // A lone '@' and the symbolic ref HEAD are also rejected by git as
     // complete ref names.
     if out.is_empty() || out == "@" || out == "HEAD" {
@@ -2650,5 +2658,38 @@ mod tests {
         let mut sc_params = custom_agent_params(std::path::Path::new("~"), "claude");
         sc_params.scratch = true;
         assert!(build_instance_with_ssh(sc_params, Some(ssh), &[], &[], "default").is_err());
+    }
+
+    #[test]
+    fn git_sanitize_branch_name_eliminates_empty_hidden_and_trailing_dot_segments() {
+        assert_eq!(git_sanitize_branch_name("foo/.lock/bar"), "foo/bar");
+        assert_eq!(git_sanitize_branch_name("foo/.hidden"), "foo/hidden");
+        assert_eq!(git_sanitize_branch_name("foo./bar"), "foo/bar");
+        assert_eq!(git_sanitize_branch_name("foo.lock.lock/bar."), "foo/bar");
+        assert_eq!(git_sanitize_branch_name(".lock"), "session");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn build_instance_rejects_unknown_custom_agent_before_creating_scratch_dir() {
+        let _app_dir_guard = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("config.toml"), "").unwrap();
+
+        let mut params = custom_agent_params(std::path::Path::new(""), "nonexistent-custom-agent");
+        params.scratch = true;
+        let err = build_instance(params, &[], &[], "default")
+            .err()
+            .expect("unknown custom agent must fail");
+        assert!(
+            err.to_string().contains("nonexistent-custom-agent"),
+            "unexpected err: {err}"
+        );
+        let scratch_dir = app_dir.join("scratch");
+        assert!(
+            !scratch_dir.exists() || std::fs::read_dir(&scratch_dir).unwrap().next().is_none(),
+            "failed custom-agent validation must not leak a scratch directory"
+        );
     }
 }

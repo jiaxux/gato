@@ -5,9 +5,6 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
-use regex::Regex;
 
 use super::error::{GitError, Result};
 use super::open_repo_at;
@@ -19,16 +16,11 @@ use super::template::{resolve_template, TemplateVars};
 /// would otherwise leak the token into `debug.log` and into the wizard
 /// toast.
 ///
-/// Matches `<scheme>://<userinfo>@<host>` patterns and replaces the
-/// userinfo (everything between `://` and `@`) with `<redacted>`.
-/// Schemes other than the common `http(s)`/`ssh`/`git+ssh` still match
-/// because git accepts arbitrary URL schemes.
+/// Delegates to the unified authority-bounded `rsplit_once('@')` redactor
+/// so passwords containing `@` are fully stripped and `@` inside URL paths
+/// is preserved.
 fn sanitize_remote_credentials(s: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"([a-zA-Z][a-zA-Z0-9+\-.]*://)[^/\s@]+@").expect("static regex always compiles")
-    });
-    re.replace_all(s, "${1}<redacted>@").into_owned()
+    super::command::redact_url_credentials_with(s, "<redacted>")
 }
 
 /// Classify a failed `git worktree add` into a typed error.
@@ -382,17 +374,17 @@ impl GitWorktree {
     /// hanging. Times out after 10 seconds.
     pub fn fetch_branch(&self, remote: &str, branch: &str) -> FetchOutcome {
         let mut cmd = std::process::Command::new("git");
-        cmd.args(["fetch", remote, branch])
+        cmd.args(["fetch", "--", remote, branch])
             .current_dir(&self.repo_path)
             .stdin(std::process::Stdio::null());
 
         let timeout = std::time::Duration::from_secs(10);
         let start = std::time::Instant::now();
 
-        // run_with_timeout captures stderr in a temporary regular file, so a
-        // grandchild that inherits the handle cannot block this
-        // past the timeout.
-        match crate::process::run_with_timeout(&mut cmd, timeout) {
+        // run_with_timeout_process_group captures stderr in a temporary regular
+        // file and kills the whole process group (including ssh/https remote
+        // helpers) on timeout.
+        match crate::process::run_with_timeout_process_group(&mut cmd, timeout) {
             Ok(Some(output)) => {
                 let elapsed = start.elapsed();
                 if !output.status.success() {
@@ -754,6 +746,7 @@ impl GitWorktree {
 
         let t = std::time::Instant::now();
         let repo = open_repo_at(&self.repo_path)?;
+        let mut created_local_branch = false;
 
         if let Some((base, base_remote, explicit)) = resolved_base {
             // Branch from the picked remote's tip when the auto-detected
@@ -823,6 +816,7 @@ impl GitWorktree {
 
             let commit = repo.find_commit(commit_oid)?;
             repo.branch(branch, &commit, false)?;
+            created_local_branch = true;
         } else {
             let has_local = repo.find_branch(branch, git2::BranchType::Local).is_ok();
             if !has_local {
@@ -835,7 +829,8 @@ impl GitWorktree {
                                 .ok()
                                 .flatten()
                                 .map(|name| {
-                                    name.ends_with(&format!("/{}", branch)) || name == branch
+                                    name.split_once('/').is_some_and(|(_, r)| r == branch)
+                                        || name == branch
                                 })
                                 .unwrap_or(false)
                         })
@@ -849,13 +844,34 @@ impl GitWorktree {
 
         tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
 
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid path"))?;
+        let rollback_branch = |created: bool| {
+            if created {
+                let _ = self.delete_branch(branch);
+            }
+        };
+
+        let path_str = match path.to_str() {
+            Some(s) => s,
+            None => {
+                rollback_branch(created_local_branch);
+                return Err(GitError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid path",
+                )));
+            }
+        };
 
         let t = std::time::Instant::now();
-        let output =
-            super::command::run_git(&self.repo_path, ["worktree", "add", path_str, branch])?;
+        let output = match super::command::run_git(
+            &self.repo_path,
+            ["worktree", "add", "--", path_str, branch],
+        ) {
+            Ok(out) => out,
+            Err(e) => {
+                rollback_branch(created_local_branch);
+                return Err(e.into());
+            }
+        };
         let add_elapsed = t.elapsed();
 
         if !output.status.success() {
@@ -887,10 +903,12 @@ impl GitWorktree {
                 tracing::warn!(target: "git.worktree", "worktree create: {}", warning);
                 warnings.push(warning);
             } else if self.worktree_path_for_branch(branch)?.is_some() {
+                rollback_branch(created_local_branch);
                 // Determine ownership from locale-independent porcelain output;
                 // Git localizes the "already used by worktree" diagnostic.
                 return Err(GitError::BranchAlreadyCheckedOut(branch.to_string()));
             } else {
+                rollback_branch(created_local_branch);
                 return Err(classify_worktree_add_failure(&combined, branch));
             }
         }
@@ -992,6 +1010,7 @@ impl GitWorktree {
                 "lock",
                 "--reason",
                 WORKTREE_LOCK_REASON,
+                "--",
                 path_str,
             ],
             WORKTREE_MUTATION_TIMEOUT,
@@ -1031,7 +1050,7 @@ impl GitWorktree {
         };
         let _ = super::command::run_git_quiet_with_timeout(
             &self.repo_path,
-            ["worktree", "unlock", path_str],
+            ["worktree", "unlock", "--", path_str],
             WORKTREE_MUTATION_TIMEOUT,
         );
     }
@@ -1105,7 +1124,15 @@ impl GitWorktree {
                 .map(String::from),
         );
 
-        let output = super::command::run_git(worktree_path, &args)?;
+        const SUBMODULE_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+        let Some(output) =
+            super::command::run_git_with_timeout(worktree_path, &args, SUBMODULE_INIT_TIMEOUT)?
+        else {
+            return Err(GitError::WorktreeCommandFailed(format!(
+                "git submodule update --init --recursive timed out after {}s",
+                SUBMODULE_INIT_TIMEOUT.as_secs()
+            )));
+        };
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1188,10 +1215,13 @@ impl GitWorktree {
         for name_str in worktrees.iter().filter_map(|r| r.ok().flatten()) {
             if let Ok(wt) = repo.find_worktree(name_str) {
                 if let Ok(path) = wt.path().canonicalize() {
+                    let is_detached = open_repo_at(&path)
+                        .and_then(|wt_repo| wt_repo.head_detached())
+                        .unwrap_or(false);
                     entries.push(WorktreeEntry {
                         path: path.clone(),
                         branch: Self::get_current_branch(&path).ok(),
-                        is_detached: false,
+                        is_detached,
                     });
                 }
             }
@@ -1219,6 +1249,7 @@ impl GitWorktree {
         if force {
             args.push("--force");
         }
+        args.push("--");
         args.push(path_str);
 
         let output = super::command::run_git(&self.repo_path, &args)?;
@@ -1268,7 +1299,7 @@ impl GitWorktree {
         // rather than looping.
         let mut used_by_worktree_retried = false;
         loop {
-            let output = super::command::run_git(&self.repo_path, ["branch", "-d", branch])?;
+            let output = super::command::run_git(&self.repo_path, ["branch", "-d", "--", branch])?;
             if output.status.success() {
                 return Ok(());
             }
@@ -1320,7 +1351,8 @@ impl GitWorktree {
             // unmerged branch. Retry with the force-delete operation selected
             // by AoE's branch cleanup contract. This avoids matching Git's
             // localized "not fully merged" diagnostic.
-            let force_output = super::command::run_git(&self.repo_path, ["branch", "-D", branch])?;
+            let force_output =
+                super::command::run_git(&self.repo_path, ["branch", "-D", "--", branch])?;
             if !force_output.status.success() {
                 let force_stderr = String::from_utf8_lossy(&force_output.stderr);
                 tracing::debug!(target: "git.worktree",
@@ -1503,12 +1535,19 @@ impl GitWorktree {
         self.unlock_worktree(from);
         let Some(output) = super::command::run_git_with_timeout(
             &self.repo_path,
-            ["worktree", "move", from_str, to_str],
+            ["worktree", "move", "--", from_str, to_str],
             WORKTREE_MUTATION_TIMEOUT,
         )?
         else {
             match observe_worktree_move(&self.repo_path, &observation_from, &observation_to) {
                 TimedMutationOutcome::Applied => {
+                    if let Err(e) = Self::convert_git_file_to_relative(to) {
+                        tracing::warn!(target: "git.worktree",
+                            to = %to.display(),
+                            error = %e,
+                            "move_worktree: could not convert relocated .git file to relative path"
+                        );
+                    }
                     if let Err(e) = self.lock_worktree(to) {
                         tracing::warn!(target: "git.worktree",
                             to = %to.display(),
@@ -1546,6 +1585,13 @@ impl GitWorktree {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(GitError::WorktreeCommandFailed(stderr));
         }
+        if let Err(e) = Self::convert_git_file_to_relative(to) {
+            tracing::warn!(target: "git.worktree",
+                to = %to.display(),
+                error = %e,
+                "move_worktree: could not convert relocated .git file to relative path"
+            );
+        }
         if let Err(e) = self.lock_worktree(to) {
             tracing::warn!(target: "git.worktree",
                 to = %to.display(),
@@ -1567,7 +1613,7 @@ impl GitWorktree {
         );
         let Some(output) = super::command::run_git_with_timeout(
             &self.repo_path,
-            ["branch", "-m", old, new],
+            ["branch", "-m", "--", old, new],
             WORKTREE_MUTATION_TIMEOUT,
         )?
         else {
@@ -4529,6 +4575,149 @@ mod tests {
         assert!(
             !GitWorktree::checkout_confirmed_absent(Err(Error::from(ErrorKind::Other))),
             "any stat error must fail closed"
+        );
+    }
+
+    #[test]
+    fn sanitize_remote_credentials_handles_at_in_password_and_path() {
+        let with_at_pass = "fatal: 'https://user:p@ss@word@github.com/org/repo.git/' not found";
+        let sanitized = sanitize_remote_credentials(with_at_pass);
+        assert!(
+            !sanitized.contains("p@ss") && !sanitized.contains("word"),
+            "password suffix after @ must not leak: {sanitized}"
+        );
+        assert!(
+            sanitized.contains("https://<redacted>@github.com/org/repo.git/"),
+            "unexpected redaction output: {sanitized}"
+        );
+
+        let with_at_path = "fatal: 'https://github.com/@team/repo.git/' not found";
+        assert_eq!(sanitize_remote_credentials(with_at_path), with_at_path);
+    }
+
+    #[test]
+    fn create_worktree_rolls_back_created_branch_on_add_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let main = dir.path().join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        let repo = git2::Repository::init(&main).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        let git = GitWorktree::new(main.clone()).unwrap();
+        // Pre-occupy the destination with a regular file so `git worktree add` fails.
+        let blocker = dir.path().join("blocked-wt");
+        std::fs::write(&blocker, "not a dir").unwrap();
+
+        let res = git.create_worktree("rollback-branch", &blocker, true, None);
+        assert!(res.is_err(), "worktree add must fail when target is a file");
+        assert!(
+            !git.branch_exists("rollback-branch").unwrap(),
+            "newly created branch must be deleted when worktree add fails"
+        );
+    }
+
+    #[test]
+    fn create_worktree_existing_branch_does_not_suffix_match_nested_remote_branch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let main = dir.path().join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        let repo = git2::Repository::init(&main).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        // Remote branch is `origin/feat/fix`, NOT `origin/fix`.
+        repo.reference("refs/remotes/origin/feat/fix", oid, true, "remote")
+            .unwrap();
+
+        let git = GitWorktree::new(main).unwrap();
+        let wt_path = dir.path().join("wt-fix");
+        let err = git
+            .create_worktree("fix", &wt_path, false, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, GitError::BranchNotFound(ref b) if b == "fix"),
+            "expected BranchNotFound(\"fix\"), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn move_worktree_preserves_relative_git_pointer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let main = dir.path().join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        let repo = git2::Repository::init(&main).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        let git = GitWorktree::new(main).unwrap();
+        let from = dir.path().join("wt-from");
+        let to = dir.path().join("wt-to");
+        git.create_worktree("move-rel", &from, true, None).unwrap();
+        git.move_worktree(&from, &to).unwrap();
+
+        let gitfile = std::fs::read_to_string(to.join(".git")).unwrap();
+        let gitdir_val = gitfile
+            .lines()
+            .find_map(|l| l.strip_prefix("gitdir:").map(str::trim))
+            .expect("gitdir line");
+        assert!(
+            Path::new(gitdir_val).is_relative(),
+            "relocated worktree .git must remain relative, got: {gitdir_val}"
+        );
+    }
+
+    #[test]
+    fn list_worktrees_detects_detached_linked_worktree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let main = dir.path().join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        let repo = git2::Repository::init(&main).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        let wt_path = dir.path().join("wt-detached");
+        let out = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                "--",
+                wt_path.to_str().unwrap(),
+                &oid.to_string(),
+            ])
+            .current_dir(&main)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let git = GitWorktree::new(main).unwrap();
+        let canonical_wt = wt_path.canonicalize().unwrap();
+        let list = git.list_worktrees().unwrap();
+        let entry = list
+            .iter()
+            .find(|e| e.path == canonical_wt)
+            .expect("detached linked worktree must be listed");
+        assert!(
+            entry.is_detached,
+            "detached linked worktree must report is_detached = true"
         );
     }
 }

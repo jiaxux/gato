@@ -427,4 +427,58 @@ describe("DiffFileList BasePicker", () => {
     fireEvent.keyDown(input, { key: "Escape" });
     expect(screen.queryByPlaceholderText("Search branches...")).toBeNull();
   });
+
+  it("does not write localStorage on initial mount", () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    renderList({ files: [file({ path: "src/a.ts" })] });
+    expect(setItemSpy).not.toHaveBeenCalled();
+  });
+
+  it("supports keyboard navigation in multi-repo mode and passes repo_name on Enter", () => {
+    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ diffViewMode: "flat" }));
+    const perRepoBases: RepoBase[] = [
+      { repo_name: "api", base_branch: "main", repo_path: "/ws/api" },
+      { repo_name: "web", base_branch: "develop", repo_path: "/ws/web" },
+    ];
+    const multiFiles = [
+      file({ path: "src/handler.rs", repo_name: "api" }),
+      file({ path: "index.ts", repo_name: "web" }),
+    ];
+    const { onSelectFile } = renderList({ files: multiFiles, perRepoBases });
+    const el = document.querySelector('[tabindex="0"]') as HTMLElement;
+
+    // index 0 = api header, index 1 = api/src/handler.rs, index 2 = web header, index 3 = web/index.ts
+    fireEvent.keyDown(el, { key: "ArrowDown" }); // 0
+    fireEvent.keyDown(el, { key: "ArrowDown" }); // 1
+    fireEvent.keyDown(el, { key: "Enter" });
+    expect(onSelectFile).toHaveBeenCalledWith("src/handler.rs", "api");
+
+    fireEvent.keyDown(el, { key: "ArrowDown" }); // 2
+    fireEvent.keyDown(el, { key: "ArrowDown" }); // 3
+    fireEvent.keyDown(el, { key: "Enter" });
+    expect(onSelectFile).toHaveBeenCalledWith("index.ts", "web");
+  });
+
+  it("keeps highlightIdx valid on empty ArrowDown and skips onChanged if unmounted mid-apply", async () => {
+    let resolveApply: (v: unknown) => void = () => {};
+    mock.fetchBranches.mockResolvedValue([]);
+    mock.setSessionDiffBase.mockImplementationOnce(() => new Promise((r) => (resolveApply = r)));
+    const onBaseBranchChanged = vi.fn();
+
+    const { unmount } = renderList({ ...baseProps, onBaseBranchChanged });
+    fireEvent.click(screen.getByRole("button", { name: /Change diff base/ }));
+    const input = await screen.findByPlaceholderText("Search branches...");
+
+    // ArrowDown with zero suggestions must not set highlightIdx to -1 or break Enter.
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.change(input, { target: { value: "feat/x" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(mock.setSessionDiffBase).toHaveBeenCalledWith("s1", "feat/x", undefined);
+
+    // Unmount before setSessionDiffBase resolves: stale callback must not fire.
+    unmount();
+    resolveApply({});
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onBaseBranchChanged).not.toHaveBeenCalled();
+  });
 });

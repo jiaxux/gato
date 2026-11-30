@@ -88,11 +88,14 @@ pub fn serve_start_blocked(cli: &Cli, web_disabled: bool) -> bool {
 }
 
 /// Graft `commands` onto `cmd`, skipping any whose name collides with an
-/// existing subcommand (core wins) or with an earlier grafted command.
+/// existing subcommand or any of its aliases (core wins) or with an earlier
+/// grafted command.
 fn graft_onto(mut cmd: Command, commands: Vec<PluginCommand>) -> Command {
     let core: HashSet<String> = cmd
         .get_subcommands()
-        .map(|s| s.get_name().to_string())
+        .flat_map(|s| {
+            std::iter::once(s.get_name().to_string()).chain(s.get_all_aliases().map(str::to_string))
+        })
         .collect();
     let mut grafted: HashSet<String> = HashSet::new();
     for pc in commands {
@@ -162,6 +165,9 @@ mod tests {
         let commands = vec![
             // Collides with the core `add` command: core wins, not grafted.
             pc("acme.kit", "add"),
+            // Collides with core subcommand aliases (`list` -> `ls`, `remove` -> `rm`).
+            pc("acme.kit", "ls"),
+            pc("acme.kit", "rm"),
             pc("acme.kit", "do-thing"),
             // Duplicate of an already-grafted plugin command: skipped.
             pc("acme.other", "do-thing"),
@@ -169,6 +175,14 @@ mod tests {
         let cmd = graft_onto(Cli::command(), commands);
         let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
         assert_eq!(names.iter().filter(|n| **n == "add").count(), 1);
+        assert!(
+            !names.contains(&"ls"),
+            "plugin command colliding with core alias `ls` must not be grafted"
+        );
+        assert!(
+            !names.contains(&"rm"),
+            "plugin command colliding with core alias `rm` must not be grafted"
+        );
         assert_eq!(names.iter().filter(|n| **n == "do-thing").count(), 1);
     }
 

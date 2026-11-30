@@ -80,3 +80,49 @@ pub fn stop_trap() -> Result<()> {
          gato killall             force-stop everything"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn stop_trap_returns_error_with_guidance() {
+        let err = stop_trap().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("gato session stop"), "got: {msg}");
+        assert!(msg.contains("gato acp stop"), "got: {msg}");
+        assert!(msg.contains("gato serve --stop"), "got: {msg}");
+        assert!(msg.contains("gato killall"), "got: {msg}");
+    }
+
+    #[test]
+    fn stop_subcommand_swallows_arbitrary_args_for_trap() {
+        let parsed = Cli::try_parse_from(["gato", "stop", "--force", "my-session"]).unwrap();
+        let Some(Commands::Stop { args }) = parsed.command else {
+            panic!("expected Stop");
+        };
+        assert_eq!(args, vec!["--force", "my-session"]);
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn killall_clap_parses_timeout_and_keep_daemon() {
+        let default_parsed = Cli::try_parse_from(["gato", "killall"]).unwrap();
+        let Some(Commands::Killall(args)) = default_parsed.command else {
+            panic!("expected Killall");
+        };
+        assert_eq!(args.timeout_secs, 5);
+        assert!(!args.keep_daemon);
+
+        let custom =
+            Cli::try_parse_from(["gato", "killall", "--timeout-secs", "12", "--keep-daemon"])
+                .unwrap();
+        let Some(Commands::Killall(args)) = custom.command else {
+            panic!("expected Killall");
+        };
+        assert_eq!(args.timeout_secs, 12);
+        assert!(args.keep_daemon);
+    }
+}

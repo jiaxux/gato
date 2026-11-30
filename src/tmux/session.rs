@@ -362,7 +362,7 @@ impl Session {
     /// reference to what is live. Callers that want the session's CURRENT name
     /// want [`Self::resolve_name`].
     pub fn generate_name(id: &str, title: &str) -> String {
-        let safe_title = sanitize_session_name(title);
+        let safe_title = super::utils::sanitize_session_name(title);
         format!("{}{}_{}", SESSION_PREFIX, safe_title, truncate_id(id, 8))
     }
 
@@ -509,7 +509,6 @@ impl Session {
             }
             let mut unset_env = Vec::new();
             let mut omp_launch_id: Option<String> = None;
-            let mut protected_env = Vec::new();
             for mutation in extra_env {
                 let key = mutation.key();
                 if !crate::session::environment::is_valid_env_key(key) {
@@ -526,14 +525,15 @@ impl Session {
                     PaneEnvMutation::Unset { key } => {
                         unset_env.push(key.clone());
                         env_map.remove(key);
-                        protected_env.push(mutation.clone());
                     }
                 }
             }
 
+            // Native mux applies `unset_env` directly via `CommandBuilder::env_remove`;
+            // only container env delivery needs an ephemeral wrapper script.
             let mut env_file_opt = None;
-            let effective_command = if !container_env.is_empty() || !unset_env.is_empty() {
-                let ef = EphemeralEnvFile::create(&protected_env, container_env)?;
+            let effective_command = if !container_env.is_empty() {
+                let ef = EphemeralEnvFile::create(&[], container_env)?;
                 let wrapped = ef.wrap_command(command)?;
                 env_file_opt = Some(ef);
                 Some(wrapped)
@@ -697,7 +697,9 @@ impl Session {
         // that on every session via `append_pane_base_index_args`
         // (see #488, #2231). The `-k` flag forces respawn past the
         // remembered exit status; without it tmux refuses to respawn.
-        let target = format!("{}:^.0", self.name);
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            bail!("Invalid empty tmux session name");
+        };
         let mut args: Vec<String> = vec![
             "respawn-pane".to_string(),
             "-k".to_string(),
@@ -749,8 +751,11 @@ impl Session {
             return Ok(());
         }
 
+        let Some(target) = super::utils::exact_session_target(&self.name) else {
+            bail!("Invalid empty tmux session name");
+        };
         let mut command = crate::tmux::tmux_command();
-        command.args(["rename-session", "-t", &self.name, new_name]);
+        command.args(["rename-session", "-t", &target, new_name]);
         let output = crate::tmux::run_tmux_command_with_timeout(&mut command)?;
 
         if !output.status.success() {
@@ -771,44 +776,15 @@ impl Session {
             return Ok(());
         }
 
-        if std::env::var("TMUX").is_ok() {
-            let status = crate::tmux::tmux_command()
-                .args(["switch-client", "-t", &self.name])
-                .status()?;
-
-            if !status.success() {
-                // Fall back to attach-session if switch-client fails.
-                // This handles cases where TMUX env var is inherited but we're
-                // not actually inside a tmux client (e.g., terminal spawned
-                // from within tmux via `open -a Terminal`).
-                let status = crate::tmux::tmux_command()
-                    .args(["attach-session", "-t", &self.name])
-                    .status()?;
-
-                if !status.success() {
-                    let diag = self.diagnose_attach_failure();
-                    bail!(
-                        "Failed to attach to tmux session '{}' (exit {}): {}",
-                        self.name,
-                        status.code().unwrap_or(-1),
-                        diag
-                    );
-                }
-            }
-        } else {
-            let status = crate::tmux::tmux_command()
-                .args(["attach-session", "-t", &self.name])
-                .status()?;
-
-            if !status.success() {
-                let diag = self.diagnose_attach_failure();
-                bail!(
-                    "Failed to attach to tmux session '{}' (exit {}): {}",
-                    self.name,
-                    status.code().unwrap_or(-1),
-                    diag
-                );
-            }
+        let status = super::utils::attach_tmux_session(&self.name)?;
+        if !status.success() {
+            let diag = self.diagnose_attach_failure();
+            bail!(
+                "Failed to attach to tmux session '{}' (exit {}): {}",
+                self.name,
+                status.code().unwrap_or(-1),
+                diag
+            );
         }
 
         Ok(())
@@ -820,18 +796,20 @@ impl Session {
         info.push(format!("exists={}", self.exists()));
         info.push(format!("pane_dead={}", self.is_pane_dead()));
 
-        if let Ok(output) = crate::tmux::tmux_command()
-            .args([
-                "display-message",
-                "-t",
-                &self.name,
-                "-p",
-                "#{session_attached} #{pane_pid} #{pane_dead}",
-            ])
-            .output()
-        {
-            let msg = String::from_utf8_lossy(&output.stdout);
-            info.push(format!("tmux_info={}", msg.trim()));
+        if let Some(target) = super::utils::exact_session_target(&self.name) {
+            if let Ok(output) = crate::tmux::tmux_command()
+                .args([
+                    "display-message",
+                    "-t",
+                    &target,
+                    "-p",
+                    "#{session_attached} #{pane_pid} #{pane_dead}",
+                ])
+                .output()
+            {
+                let msg = String::from_utf8_lossy(&output.stdout);
+                info.push(format!("tmux_info={}", msg.trim()));
+            }
         }
 
         if let Ok(pane) = self.capture_pane(5) {
@@ -867,14 +845,11 @@ impl Session {
             return Ok(meta.created_at_ms.max(0) as u64);
         }
 
+        let Some(target) = super::utils::exact_session_target(&self.name) else {
+            bail!("Invalid empty tmux session name");
+        };
         let output = crate::tmux::tmux_command()
-            .args([
-                "display-message",
-                "-t",
-                &self.name,
-                "-p",
-                "#{session_created}",
-            ])
+            .args(["display-message", "-t", &target, "-p", "#{session_created}"])
             .output()?;
         if !output.status.success() {
             bail!(
@@ -917,7 +892,9 @@ impl Session {
             return Ok(tty);
         }
 
-        let target = format!("{}:^.0", self.name);
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            bail!("Invalid empty tmux session name");
+        };
         let output = crate::tmux::tmux_command()
             .args(["display-message", "-t", &target, "-p", "#{pane_tty}"])
             .output()?;
@@ -950,9 +927,11 @@ impl Session {
             return Ok(String::new());
         }
 
-        // Use `^.0` to target the first window's first pane regardless of
-        // base-index or which pane is active.  See #435, #488.
-        let target = format!("{}:^.0", self.name);
+        // Use `=<session>:^.0` to target the exact session's first window's
+        // first pane regardless of base-index or prefix siblings. See #435, #488.
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            return Ok(String::new());
+        };
         let output = crate::tmux::tmux_command()
             .args([
                 "capture-pane",
@@ -1096,8 +1075,12 @@ impl Session {
             return Ok((String::new(), None));
         }
 
-        let window = format!("{}:^", self.name);
-        let pane0 = format!("{}:^.0", self.name);
+        let Some(window) = super::utils::exact_window_target(&self.name) else {
+            return Ok((String::new(), None));
+        };
+        let Some(pane0) = super::utils::exact_pane_target(&self.name) else {
+            return Ok((String::new(), None));
+        };
         let output = crate::tmux::tmux_command()
             .args([
                 "display-message",
@@ -1268,16 +1251,18 @@ impl Session {
         /// layout is self-contained and needs no separate probe.
         const WINDOW_SENTINEL: &str = "@@aoe-win@@";
 
+        let window_target = super::utils::exact_window_target(&self.name)?;
+        let exact_session = super::utils::exact_session_target(&self.name)?;
         let mut args: Vec<String> = vec![
             "display-message".to_string(),
             "-p".to_string(),
             "-t".to_string(),
-            format!("{}:^", self.name),
+            window_target,
             "-F".to_string(),
             format!("{WINDOW_SENTINEL} #{{window_width}} #{{window_height}}"),
         ];
         for i in 0..count {
-            let target = format!("{}:^.{}", self.name, i);
+            let target = format!("{exact_session}:^.{i}");
             args.push(";".to_string());
             args.extend([
                 "display-message".to_string(),
@@ -1360,7 +1345,9 @@ impl Session {
         if !self.exists() {
             return Ok(String::new());
         }
-        let target = format!("{}:^.0", self.name);
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            return Ok(String::new());
+        };
         let output = crate::tmux::tmux_command()
             .args(["capture-pane", "-t", &target, "-p", "-J", "-S", "-"])
             .output()?;
@@ -1417,7 +1404,9 @@ impl Session {
             return Ok((String::new(), None));
         }
 
-        let target = format!("{}:^.0", self.name);
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            return Ok((String::new(), None));
+        };
         let start = format!("-{}", lines);
         const HEADER_FMT: &str = CURSOR_FMT;
         let output = crate::tmux::tmux_command()
@@ -1500,10 +1489,10 @@ impl Session {
             return Ok(());
         }
 
-        // `^.0` pins the first window's first pane, matching capture_pane:
-        // a bare session name follows the ACTIVE pane, which would let
-        // input land in a different pane than the one being captured.
-        let target = format!("{}:^.0", self.name);
+        // `=<session>:^.0` pins the exact session's first window's first pane.
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            bail!("Invalid empty tmux session name");
+        };
         for batch in raw_byte_batches(bytes) {
             let output = crate::tmux::tmux_command()
                 .args(["send-keys", "-t", &target, "-H"])
@@ -1538,7 +1527,9 @@ impl Session {
             };
             return Ok(());
         }
-        let target = format!("{}:^.0", self.name);
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            bail!("Invalid empty tmux session name");
+        };
         Self::send_via_paste_buffer(&target, text)
     }
 
@@ -1575,8 +1566,6 @@ impl Session {
     /// suppression window expire before Enter is sent.
     pub fn send_keys_with_delay(&self, text: &str, enter_delay_ms: u64) -> Result<()> {
         let byte_len = text.len();
-        let line_count = text.lines().count();
-        let max_line = text.lines().map(str::len).max().unwrap_or(0);
 
         // Non-trivial or multi-line messages go through the tmux paste-buffer
         // path (load-buffer over stdin, then paste-buffer with bracketed-paste
@@ -1601,15 +1590,22 @@ impl Session {
         const PASTE_BYTE_THRESHOLD: usize = 16;
         let use_paste_buffer = byte_len >= PASTE_BYTE_THRESHOLD || text.contains('\n');
 
-        let target = format!("{}:^.0", self.name);
-        tracing::debug!(target: "tmux.command",
-            "send_keys_with_delay: bytes={} lines={} max_line={} use_paste_buffer={} target={}",
-            byte_len,
-            line_count,
-            max_line,
-            use_paste_buffer,
-            target
-        );
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            bail!("Invalid empty tmux session name");
+        };
+        if tracing::enabled!(target: "tmux.command", tracing::Level::DEBUG) {
+            let line_count = text.lines().count();
+            let max_line = text.lines().map(str::len).max().unwrap_or(0);
+            tracing::debug!(
+                target: "tmux.command",
+                "send_keys_with_delay: bytes={} lines={} max_line={} use_paste_buffer={} target={}",
+                byte_len,
+                line_count,
+                max_line,
+                use_paste_buffer,
+                target
+            );
+        }
 
         if crate::mux::is_native() {
             match super::with_native_existing(|client| {
@@ -1701,7 +1697,9 @@ impl Session {
             bail!("Session does not exist: {}", self.name);
         }
 
-        let target = format!("{}:^.0", self.name);
+        let Some(target) = super::utils::exact_pane_target(&self.name) else {
+            bail!("Invalid empty tmux session name");
+        };
         for token in tokens {
             match token {
                 crate::agents::KeyToken::Literal(text) => {
@@ -1732,8 +1730,11 @@ impl Session {
         if !self.exists() {
             return;
         }
+        let Some(target) = super::utils::exact_session_target(&self.name) else {
+            return;
+        };
         let _ = crate::tmux::tmux_command()
-            .args(["set-option", "-t", &self.name, "window-size", "latest"])
+            .args(["set-option", "-t", &target, "window-size", "latest"])
             .output();
     }
 
@@ -1787,21 +1788,23 @@ impl Session {
                     effective_owner.clone(),
                 )
             });
-            #[cfg(unix)]
-            crate::tmux::vt::notify_resized(&self.name, cols, rows);
             return;
         }
         if !self.exists() {
             return;
         }
-        // Query the same window/pane the capture streams (`:^.0`), so the
-        // measured chrome matches the pane whose height the owner loop checks.
-        let pane_target = format!("{}:^.0", self.name);
+        // Query the same window/pane the capture streams (`=<session>:^.0`), so
+        // the measured chrome matches the pane whose height the owner loop checks.
+        let Some(pane_target) = super::utils::exact_pane_target(&self.name) else {
+            return;
+        };
+        let Some(window_target) = super::utils::exact_window_target(&self.name) else {
+            return;
+        };
         let window_rows = self
             .pane_chrome_rows(&pane_target)
             .map(|chrome| rows.saturating_add(chrome))
             .unwrap_or(rows);
-        let window_target = format!("{}:^", self.name);
         let _ = crate::tmux::tmux_command()
             .args([
                 "resize-window",
@@ -1935,9 +1938,10 @@ impl Session {
 
         // Read both user options in one `display-message` fork instead of two
         // `show-options` forks (cuts contention & heartbeat fork cost in half).
+        let target = super::utils::exact_session_target(&self.name)?;
         let fmt = format!("#{{{opt}}}|#{{{hb_opt}}}");
         let out = crate::tmux::tmux_command()
-            .args(["display-message", "-p", "-t", &self.name, "-F", &fmt])
+            .args(["display-message", "-p", "-t", &target, "-F", &fmt])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -2015,8 +2019,6 @@ impl Session {
                         crate::mux::protocol::ClientRole::Web,
                         Some(owner_id.to_string()),
                     );
-                    #[cfg(unix)]
-                    crate::tmux::vt::notify_resized(&self.name, cols, rows);
                 }
                 Ok(true)
             })
@@ -2057,11 +2059,14 @@ impl Session {
             .is_some_and(|m| m.attached_clients > 0);
         }
 
+        let Some(target) = super::utils::exact_session_target(&self.name) else {
+            return false;
+        };
         let out = crate::tmux::tmux_command()
             .args([
                 "display-message",
                 "-t",
-                &self.name,
+                &target,
                 "-p",
                 "#{session_attached}",
             ])
@@ -2113,29 +2118,31 @@ impl Session {
             return;
         }
         if self.show_user_option(SIZE_OWNER_OPT).as_deref() == Some(owner_id) {
-            let _ = crate::tmux::tmux_command()
-                .args([
-                    "set-option",
-                    "-q",
-                    "-u",
-                    "-t",
-                    &self.name,
-                    SIZE_OWNER_OPT,
-                    ";",
-                    "set-option",
-                    "-q",
-                    "-u",
-                    "-t",
-                    &self.name,
-                    SIZE_OWNER_HB_OPT,
-                    ";",
-                    "set-option",
-                    "-t",
-                    &self.name,
-                    "window-size",
-                    "latest",
-                ])
-                .output();
+            if let Some(target) = super::utils::exact_session_target(&self.name) {
+                let _ = crate::tmux::tmux_command()
+                    .args([
+                        "set-option",
+                        "-q",
+                        "-u",
+                        "-t",
+                        &target,
+                        SIZE_OWNER_OPT,
+                        ";",
+                        "set-option",
+                        "-q",
+                        "-u",
+                        "-t",
+                        &target,
+                        SIZE_OWNER_HB_OPT,
+                        ";",
+                        "set-option",
+                        "-t",
+                        &target,
+                        "window-size",
+                        "latest",
+                    ])
+                    .output();
+            }
         }
     }
 
@@ -2149,8 +2156,9 @@ impl Session {
                 .filter(|v| !v.is_empty());
         }
 
+        let target = super::utils::exact_session_target(&self.name)?;
         let out = crate::tmux::tmux_command()
-            .args(["show-options", "-v", "-t", &self.name, opt])
+            .args(["show-options", "-v", "-t", &target, opt])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -2171,9 +2179,11 @@ impl Session {
             });
             return;
         }
-        let _ = crate::tmux::tmux_command()
-            .args(["set-option", "-t", &self.name, opt, value])
-            .output();
+        if let Some(target) = super::utils::exact_session_target(&self.name) {
+            let _ = crate::tmux::tmux_command()
+                .args(["set-option", "-t", &target, opt, value])
+                .output();
+        }
     }
 
     fn set_user_option_pair(&self, opt1: &str, val1: &str, opt2: &str, val2: &str) {
@@ -2185,21 +2195,23 @@ impl Session {
             });
             return;
         }
-        let _ = crate::tmux::tmux_command()
-            .args([
-                "set-option",
-                "-t",
-                &self.name,
-                opt1,
-                val1,
-                ";",
-                "set-option",
-                "-t",
-                &self.name,
-                opt2,
-                val2,
-            ])
-            .output();
+        if let Some(target) = super::utils::exact_session_target(&self.name) {
+            let _ = crate::tmux::tmux_command()
+                .args([
+                    "set-option",
+                    "-t",
+                    &target,
+                    opt1,
+                    val1,
+                    ";",
+                    "set-option",
+                    "-t",
+                    &target,
+                    opt2,
+                    val2,
+                ])
+                .output();
+        }
     }
 
     fn unset_user_option_pair(&self, opt1: &str, opt2: &str) {
@@ -2211,23 +2223,25 @@ impl Session {
             });
             return;
         }
-        let _ = crate::tmux::tmux_command()
-            .args([
-                "set-option",
-                "-q",
-                "-u",
-                "-t",
-                &self.name,
-                opt1,
-                ";",
-                "set-option",
-                "-q",
-                "-u",
-                "-t",
-                &self.name,
-                opt2,
-            ])
-            .output();
+        if let Some(target) = super::utils::exact_session_target(&self.name) {
+            let _ = crate::tmux::tmux_command()
+                .args([
+                    "set-option",
+                    "-q",
+                    "-u",
+                    "-t",
+                    &target,
+                    opt1,
+                    ";",
+                    "set-option",
+                    "-q",
+                    "-u",
+                    "-t",
+                    &target,
+                    opt2,
+                ])
+                .output();
+        }
     }
 
     /// Deliver `text` to `target` via tmux's load-buffer + paste-buffer.
@@ -2258,12 +2272,29 @@ impl Session {
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
+        let write_res = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())
+        } else {
+            Ok(())
+        };
+        // Always reap `child` (and drain piped stderr) even if `write_all` failed
+        // so we never leak a zombie `tmux` process or lose its stderr diagnostic.
+        let output = child.wait_with_output()?;
+        if let Err(err) = write_res {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            if stderr.is_empty() {
+                return Err(err.into());
+            }
+            bail!("tmux load-buffer write failed ({err}): {stderr}");
         }
-        let status = child.wait()?;
-        if !status.success() {
-            bail!("tmux load-buffer failed (status={:?})", status.code());
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "tmux load-buffer failed (status={:?}): {}",
+                output.status.code(),
+                stderr.trim()
+            );
         }
 
         // Exit tmux copy-mode (or any other pane mode) and paste with
@@ -2376,19 +2407,6 @@ fn parse_owner_pair(raw: &str) -> Option<(String, u64)> {
     }
     let hb = hb_raw.trim().parse::<u64>().unwrap_or(0);
     Some((id.to_string(), hb))
-}
-
-fn sanitize_session_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(20)
-        .collect()
 }
 
 /// Max bytes per `send-keys -H` fork. Each byte becomes one two-char
@@ -2633,17 +2651,9 @@ pub(crate) fn build_create_args(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::TmuxTestSession;
+    use super::super::test_helpers::{tmux_available, TmuxTestSession};
+    use super::super::utils::sanitize_session_name;
     use super::*;
-
-    /// Helper: check if tmux is available for tests that need it
-    fn tmux_available() -> bool {
-        crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
 
     /// The tmux id (`%N`) of `session_name`'s only pane. Call right after
     /// `new-session`, before any split or extra window, so `-t <session>`

@@ -23,15 +23,12 @@ const MEDIA_IMAGE_ID: u32 = 0x00A0_E100;
 pub(crate) const KITTY_ICON_COLS: usize = 2;
 
 /// Cell dimensions (`c=28, r=6`) for the high-res Kanagawa × Gato hero banner.
-#[allow(dead_code)]
 pub(crate) const KITTY_BRAND_HERO_COLS: u16 = 44;
-#[allow(dead_code)]
 pub(crate) const KITTY_BRAND_HERO_ROWS: u16 = 10;
 
 /// Dedicated Kitty image ID for the 48x48 Gato crest (`c=2, r=1` header).
 pub(crate) const ICON_GATO_ID: u32 = 0x00A0_E00A;
 /// Dedicated Kitty image ID for the 384x168 Kanagawa Great-Wave × Wizard Rico hero banner (`c=44, r=10`).
-#[allow(dead_code)]
 pub(crate) const ICON_GATO_HERO_ID: u32 = 0x00A0_E00B;
 /// Dedicated Kitty image ID for the 48x48 Kanagawa Archive box section icon (`c=2, r=1`).
 pub(crate) const ICON_ARCHIVE_ID: u32 = 0x00A0_E00C;
@@ -100,19 +97,7 @@ pub(crate) struct AgentIconSlot {
 }
 
 impl AgentIconSlot {
-    /// Build a `2x1` (`c=2, r=1`) Gato cat crest slot for the sidebar header.
-    #[allow(dead_code)]
-    pub(crate) fn brand_header(x: u16, y: u16, focused: bool) -> Self {
-        Self {
-            x,
-            y,
-            icon_id: ICON_GATO_ID,
-            highlight: u8::from(focused),
-        }
-    }
-
     /// Build a `28x6` (`c=28, r=6`) Kanagawa Great-Wave × Wizard Rico hero banner slot for empty-state panes.
-    #[allow(dead_code)]
     pub(crate) fn brand_hero(x: u16, y: u16) -> Self {
         Self {
             x,
@@ -900,18 +885,6 @@ jw4Odn13prXfzyHfO6aTrY2Lt6PMZyIT3heE/rwoiqbgwFVdmdbRVEBJhaWcUUtZh4Q03+nrS/wCTvsz
 aK0yNWI/R2MA2hDrcKY2wQZgqwyJMSOYI0h6X0j/f09Ixda+r5f7HUexxyz3TH33py/7sc+0+7lpiRgs01gKP538yD\
 /7j+UNf/AIGrAncOIcwPAAAAAElFTkSuQmCC";
 
-/// Return the Kitty image ID for the compact Gato brand crest (`c=2, r=1`).
-#[allow(dead_code)]
-pub(crate) fn icon_id_for_brand() -> u32 {
-    ICON_GATO_ID
-}
-
-/// Return the Kitty image ID for the Kanagawa Great-Wave × Wizard Rico hero banner (`c=28, r=6`).
-#[allow(dead_code)]
-pub(crate) fn icon_id_for_brand_hero() -> u32 {
-    ICON_GATO_HERO_ID
-}
-
 /// Canonicalize a tool name (including common aliases and versioned prefixes)
 /// to the bundled icon stem if we ship an embedded PNG logo for it.
 pub(crate) fn canonical_tool_icon_name(tool: &str) -> Option<&'static str> {
@@ -1017,7 +990,6 @@ pub(crate) fn icon_id_for_tool(tool: &str) -> Option<u32> {
 
 /// Return the Kitty image ID for a synthetic sidebar section header
 /// (`Archived`, `Trash`, or `Inactive`) if we ship an embedded PNG icon for it.
-#[allow(dead_code)]
 pub(crate) fn icon_id_for_section_path(path: &str) -> Option<u32> {
     if crate::session::is_archived_section_path(path) {
         Some(ICON_ARCHIVE_ID)
@@ -1850,10 +1822,8 @@ mod tests {
         }
         assert_eq!(icon_id_for_tool("unknown-custom"), None);
 
-        for (brand_id, expected_dims) in [
-            (icon_id_for_brand(), (48, 48)),
-            (icon_id_for_brand_hero(), (384, 168)),
-        ] {
+        for (brand_id, expected_dims) in [(ICON_GATO_ID, (48, 48)), (ICON_GATO_HERO_ID, (384, 168))]
+        {
             let b64 = png_b64_for_id(brand_id).expect("Gato crest id should have PNG data");
             assert!(
                 b64.starts_with("iVBORw0KGgo"),
@@ -1914,7 +1884,12 @@ mod tests {
     fn gato_crest_placements_upload_once_and_skip_unchanged_frames() {
         let mut renderer = test_renderer();
         let slots = vec![
-            AgentIconSlot::brand_header(2, 0, true),
+            AgentIconSlot {
+                x: 2,
+                y: 0,
+                icon_id: ICON_GATO_ID,
+                highlight: 1,
+            },
             AgentIconSlot::brand_hero(48, 8),
         ];
 
@@ -1934,7 +1909,12 @@ mod tests {
         // Focus transition re-places ONLY the changed header crest without
         // re-uploading PNG data or touching the unaffected hero banner.
         let unfocused = vec![
-            AgentIconSlot::brand_header(2, 0, false),
+            AgentIconSlot {
+                x: 2,
+                y: 0,
+                icon_id: ICON_GATO_ID,
+                highlight: 0,
+            },
             AgentIconSlot::brand_hero(48, 8),
         ];
         let mut next = Vec::new();

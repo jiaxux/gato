@@ -10,10 +10,19 @@
 // pool does, since the real one only builds workers once a renderer triggers
 // initialization, which does not happen under jsdom.
 
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { useEffect, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffWorkerPoolProvider } from "../DiffWorkerPoolProvider";
+
+const mocks = vi.hoisted(() => ({
+  theme: "github-dark",
+  setRenderOptions: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("../../../../hooks/useShikiTheme", () => ({
+  useShikiTheme: () => ({ theme: mocks.theme, appearance: "dark" }),
+}));
 
 class FakeWorker {
   static instances: FakeWorker[] = [];
@@ -35,6 +44,10 @@ class FakeWorker {
   }
 }
 
+const fakePool = {
+  setRenderOptions: (opts: { theme: string }) => mocks.setRenderOptions(opts),
+};
+
 vi.mock("@pierre/diffs/react", () => ({
   WorkerPoolContextProvider: ({
     children,
@@ -51,10 +64,14 @@ vi.mock("@pierre/diffs/react", () => ({
     }, [poolOptions]);
     return <div data-testid="worker-pool">{children}</div>;
   },
+  useWorkerPool: () => fakePool,
 }));
 
 afterEach(() => {
+  cleanup();
   FakeWorker.instances = [];
+  mocks.theme = "github-dark";
+  mocks.setRenderOptions.mockClear();
   vi.unstubAllGlobals();
 });
 
@@ -78,5 +95,36 @@ describe("DiffWorkerPoolProvider", () => {
     expect(screen.queryByTestId("worker-pool")).toBeNull();
     expect(screen.getByText("diff body")).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain("main thread");
+  });
+
+  it("updates worker pool theme via setRenderOptions without remounting children", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const onChildMount = vi.fn();
+    function Child() {
+      useEffect(() => {
+        onChildMount();
+      }, []);
+      return <span data-testid="child">persistent</span>;
+    }
+
+    const { rerender } = render(
+      <DiffWorkerPoolProvider>
+        <Child />
+      </DiffWorkerPoolProvider>,
+    );
+    expect(onChildMount).toHaveBeenCalledTimes(1);
+    expect(mocks.setRenderOptions).toHaveBeenCalledWith({ theme: "github-dark" });
+
+    mocks.theme = "github-light";
+    rerender(
+      <DiffWorkerPoolProvider>
+        <Child />
+      </DiffWorkerPoolProvider>,
+    );
+
+    // Theme updated in place on the worker pool without remounting children.
+    expect(mocks.setRenderOptions).toHaveBeenLastCalledWith({ theme: "github-light" });
+    expect(onChildMount).toHaveBeenCalledTimes(1);
+    expect(FakeWorker.instances).toHaveLength(1);
   });
 });

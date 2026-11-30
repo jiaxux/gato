@@ -11,6 +11,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearAcpCache, useAcpSession } from "./useAcpSession";
+import { peekAcpState } from "../lib/acpStateCache";
 
 interface FakeSocket {
   url: string;
@@ -232,5 +233,129 @@ describe("useAcpSession recent-first cold open + loadOlder (#2236)", () => {
     await flush();
     // The fresh session re-derives its own watermark from its tail.
     expect(result.current.hasMoreOlder).toBe(true);
+  });
+});
+
+describe("loadOlder empty-page advance & session-switch isolation (#97 P1 #6)", () => {
+  it("advances oldestSeq on a 0-row older page (e.g. only notice/control frames) instead of looping", async () => {
+    const requestedBefores: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/acp/replay")) {
+          const q = new URL(url, "http://x").searchParams;
+          const before = q.get("before");
+          if (before && Number(before) < 100) {
+            requestedBefores.push(before);
+            if (before === "6") {
+              // Empty visible page (only filtered `notice` row), cursor moves to 3.
+              return new Response(
+                JSON.stringify({
+                  frames: [],
+                  rows: [{ id: "n1", group_id: "g", kind: "notice", at: "t", text: "ignored" }],
+                  lost: false,
+                  highest_seq: 10,
+                  next_cursor: 3,
+                  has_more: true,
+                }),
+                { status: 200 },
+              );
+            }
+            return new Response(replayBody([prompt(2, "p2")], 2, false), { status: 200 });
+          }
+          if (before) {
+            return new Response(replayBody([prompt(6, "p6"), prompt(10, "p10")], 6, true), { status: 200 });
+          }
+          return new Response(replayBody([caps(1)], 1, true), { status: 200 });
+        }
+        return new Response(JSON.stringify({ frames: [], lost: false, highest_seq: 0 }), { status: 200 });
+      }),
+    );
+
+    const { result } = renderHook(() => useAcpSession("sess-empty-page"));
+    await flush();
+    expect(result.current.state.oldestSeq).toBe(6);
+
+    await act(async () => {
+      await result.current.loadOlder();
+    });
+    await flush();
+    expect(result.current.state.oldestSeq).toBe(3);
+    expect(result.current.hasMoreOlder).toBe(true);
+
+    // Next loadOlder must request before=3, NOT loop on before=6.
+    await act(async () => {
+      await result.current.loadOlder();
+    });
+    await flush();
+    expect(requestedBefores).toEqual(["6", "3"]);
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["user-seq-2", "user-seq-6", "user-seq-10"]);
+    expect(result.current.hasMoreOlder).toBe(false);
+  });
+
+  it("ignores a late loadOlder response after switching sessions and never writes A's state under B", async () => {
+    let releaseOlderA: (() => void) | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/sess-A/acp/replay")) {
+          const q = new URL(url, "http://x").searchParams;
+          const before = q.get("before");
+          if (before && Number(before) < 100) {
+            await new Promise<void>((resolve) => {
+              releaseOlderA = resolve;
+            });
+            return new Response(replayBody([prompt(2, "from-A-older")], 2, false), { status: 200 });
+          }
+          if (before) {
+            return new Response(replayBody([prompt(6, "from-A-tail")], 6, true), { status: 200 });
+          }
+          return new Response(replayBody([caps(1)], 1, true), { status: 200 });
+        }
+        if (url.includes("/sess-B/acp/replay")) {
+          return new Response(
+            JSON.stringify({
+              frames: [{ session_id: "sess-B", seq: 1, event: { UserPromptSent: { text: "from-B" } } }],
+              rows: [{ id: "b-row-1", group_id: "gb1", kind: "user_prompt", at: "t", text: "from-B" }],
+              lost: false,
+              highest_seq: 1,
+              next_cursor: 1,
+              has_more: false,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ frames: [], lost: false, highest_seq: 0 }), { status: 200 });
+      }),
+    );
+
+    const { result, rerender } = renderHook(({ id }: { id: string }) => useAcpSession(id), {
+      initialProps: { id: "sess-A" },
+    });
+    await flush();
+    expect(result.current.state.activity.map((r) => r.text)).toEqual(["from-A-tail"]);
+
+    // Kick off loadOlder for A, then immediately switch to B before A resolves.
+    let olderPromise!: Promise<void>;
+    act(() => {
+      olderPromise = result.current.loadOlder();
+    });
+    await flush();
+    rerender({ id: "sess-B" });
+    await flush();
+
+    expect(result.current.state.activity.map((r) => r.text)).toEqual(["from-B"]);
+    // Resolve A's in-flight loadOlder: B's transcript and cache must stay untouched.
+    releaseOlderA?.();
+    await act(async () => {
+      await olderPromise;
+    });
+    await flush();
+
+    expect(result.current.state.activity.map((r) => r.text)).toEqual(["from-B"]);
+    expect(peekAcpState("sess-B")?.activity.map((r) => r.text)).toEqual(["from-B"]);
+    expect(peekAcpState("sess-A")?.activity.map((r) => r.text)).toEqual(["from-A-tail"]);
   });
 });

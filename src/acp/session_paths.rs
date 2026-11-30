@@ -77,25 +77,17 @@ fn resolve_to_repo_relative(path: &str, roots: &SessionPathRoots) -> Option<Reso
     }
 
     for repo in &roots.workspace_repos {
-        let root = normalize_root(&repo.source_path);
-        if let Some(rel) = target.strip_prefix(&root) {
-            return Some(ResolvedPath {
-                relative_path: rel.to_string(),
-                repo_name: Some(repo.name.clone()),
-            });
+        if let Some(root) = normalize_root(&repo.source_path) {
+            if let Some(rel) = target.strip_prefix(&root) {
+                return Some(ResolvedPath {
+                    relative_path: rel.to_string(),
+                    repo_name: Some(repo.name.clone()),
+                });
+            }
         }
     }
 
-    let root = normalize_root(&roots.project_path);
-    if let Some(rel) = target.strip_prefix(&root) {
-        return Some(ResolvedPath {
-            relative_path: rel.to_string(),
-            repo_name: None,
-        });
-    }
-
-    if let Some(main_repo_path) = &roots.main_repo_path {
-        let root = normalize_root(main_repo_path);
+    if let Some(root) = normalize_root(&roots.project_path) {
         if let Some(rel) = target.strip_prefix(&root) {
             return Some(ResolvedPath {
                 relative_path: rel.to_string(),
@@ -104,25 +96,38 @@ fn resolve_to_repo_relative(path: &str, roots: &SessionPathRoots) -> Option<Reso
         }
     }
 
+    if let Some(main_repo_path) = &roots.main_repo_path {
+        if let Some(root) = normalize_root(main_repo_path) {
+            if let Some(rel) = target.strip_prefix(&root) {
+                return Some(ResolvedPath {
+                    relative_path: rel.to_string(),
+                    repo_name: None,
+                });
+            }
+        }
+    }
+
     None
 }
 
 fn normalize_path_for_match(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+    if is_windows_absolute(&normalized) {
         let drive = normalized[0..1].to_ascii_lowercase();
         normalized.replace_range(0..1, &drive);
     }
     normalized
 }
 
-fn normalize_root(root: &str) -> String {
+fn normalize_root(root: &str) -> Option<String> {
+    if root.trim().is_empty() {
+        return None;
+    }
     let mut normalized = normalize_path_for_match(root);
     if !normalized.ends_with('/') {
         normalized.push('/');
     }
-    normalized
+    Some(normalized)
 }
 
 fn is_windows_absolute(path: &str) -> bool {
@@ -224,5 +229,22 @@ mod tests {
     #[test]
     fn returns_raw_path_without_roots() {
         assert_eq!(relative_display_path("/tmp/a.rs", None), "/tmp/a.rs");
+    }
+
+    #[test]
+    fn empty_roots_do_not_strip_leading_slash() {
+        let roots = SessionPathRoots {
+            id: "s-1".into(),
+            project_path: String::new(),
+            main_repo_path: Some(String::new()),
+            workspace_repos: vec![WorkspaceRepoRoot {
+                name: "empty".into(),
+                source_path: String::new(),
+            }],
+        };
+        assert_eq!(
+            relative_display_path("/etc/hosts", Some(&roots)),
+            "/etc/hosts"
+        );
     }
 }

@@ -164,6 +164,8 @@ impl GitHubClient {
         repo: &str,
         per_page: u8,
     ) -> Result<Vec<GitHubRelease>> {
+        let owner = utf8_percent_encode(owner, TAG_SEGMENT);
+        let repo = utf8_percent_encode(repo, TAG_SEGMENT);
         let url = format!(
             "{}/repos/{}/{}/releases?per_page={}",
             self.api_base, owner, repo, per_page
@@ -185,6 +187,8 @@ impl GitHubClient {
         base: &str,
         head: &str,
     ) -> Result<GitHubCompare> {
+        let owner = utf8_percent_encode(owner, TAG_SEGMENT);
+        let repo = utf8_percent_encode(repo, TAG_SEGMENT);
         let base = utf8_percent_encode(base, TAG_SEGMENT);
         let head = utf8_percent_encode(head, TAG_SEGMENT);
         let url = format!(
@@ -196,6 +200,8 @@ impl GitHubClient {
 
     /// `GET /repos/{owner}/{repo}/releases/latest`
     pub async fn latest_release(&self, owner: &str, repo: &str) -> Result<GitHubRelease> {
+        let owner = utf8_percent_encode(owner, TAG_SEGMENT);
+        let repo = utf8_percent_encode(repo, TAG_SEGMENT);
         let url = format!("{}/repos/{}/{}/releases/latest", self.api_base, owner, repo);
         self.send_json(self.http.get(url)).await
     }
@@ -209,6 +215,8 @@ impl GitHubClient {
     ) -> Result<GitHubRelease> {
         // A tag like `release/1.2.3` is valid and must not split into extra path
         // segments, or the API 404s on a real tag.
+        let owner = utf8_percent_encode(owner, TAG_SEGMENT);
+        let repo = utf8_percent_encode(repo, TAG_SEGMENT);
         let tag = utf8_percent_encode(tag, TAG_SEGMENT);
         let url = format!(
             "{}/repos/{}/{}/releases/tags/{}",
@@ -243,10 +251,15 @@ impl GitHubClient {
         path: &str,
         reference: Option<&str>,
     ) -> Result<String> {
-        let path = utf8_percent_encode(path, TAG_SEGMENT);
+        let owner = utf8_percent_encode(owner, TAG_SEGMENT);
+        let repo = utf8_percent_encode(repo, TAG_SEGMENT);
+        // Encode each path segment separately so nested paths like
+        // `dir/sub/aoe-plugin.toml` preserve `/` separators rather than
+        // becoming `%2F` (which GitHub's Contents API 404s on).
+        let encoded_path = encode_repo_path(path);
         let mut url = format!(
             "{}/repos/{}/{}/contents/{}",
-            self.api_base, owner, repo, path
+            self.api_base, owner, repo, encoded_path
         );
         if let Some(reference) = reference {
             url.push_str("?ref=");
@@ -280,6 +293,13 @@ impl GitHubClient {
         let body = response.text().await.unwrap_or_default();
         Err(classify_status(status, &headers, &body))
     }
+}
+
+fn encode_repo_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| utf8_percent_encode(seg, TAG_SEGMENT).to_string())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn classify_transport_error(error: reqwest::Error) -> GitHubError {
@@ -514,5 +534,18 @@ mod tests {
             utf8_percent_encode("v1.2.3", TAG_SEGMENT).to_string(),
             "v1.2.3"
         );
+    }
+
+    #[test]
+    fn encode_repo_path_preserves_slashes_and_encodes_segments() {
+        assert_eq!(
+            encode_repo_path("plugins/my plugin/aoe-plugin.toml"),
+            "plugins/my%20plugin/aoe-plugin.toml"
+        );
+        assert_eq!(
+            encode_repo_path("dir/file?x=1#frag.toml"),
+            "dir/file%3Fx=1%23frag.toml"
+        );
+        assert_eq!(encode_repo_path("aoe-plugin.toml"), "aoe-plugin.toml");
     }
 }

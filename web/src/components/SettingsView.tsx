@@ -1,9 +1,8 @@
 /* eslint-disable react-refresh/only-export-components */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useServerDown, OFFLINE_TITLE } from "../lib/connectionState";
 import { ConnectedDevices } from "./ConnectedDevices";
 import { McpServers } from "./McpServers";
-import { SkillsManager } from "./SkillsManager";
 import { NotificationSettings } from "./NotificationSettings";
 import { SecuritySettings } from "./SecuritySettings";
 import { TerminalSettings } from "./TerminalSettings";
@@ -32,6 +31,9 @@ import { StructuredViewDisplaySettings } from "./settings/StructuredViewDisplayS
 import { TypographySettings } from "./settings/TypographySettings";
 import { ProfilesSection } from "./profiles/ProfilesSection";
 import { SECTION_TO_TAB, type SettingsSearchHit } from "./settings/settingsSearchIndex";
+
+// Lazy-load SkillsManager so @assistant-ui/react + Markdown stay out of the Settings chunk.
+const SkillsManager = lazy(() => import("./SkillsManager").then((m) => ({ default: m.SkillsManager })));
 
 export type TabId =
   | "profiles"
@@ -333,7 +335,31 @@ export function SettingsView({
   // tmux-* flakes).
   // Seed from the `?profile=` query (deep-link from the Profiles page) when
   // present, else empty (see the note above on why not "default").
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const [selectedProfile, setSelectedProfile] = useState(profile ?? "");
+  const [prevProfileProp, setPrevProfileProp] = useState(profile);
+  // Follow `?profile=` only when the prop itself changes after mount (e.g. a
+  // second deep-link from the Profiles page while Settings stays mounted).
+  // Comparing against `prevProfileProp` instead of `selectedProfile` prevents
+  // a `?profile=missing` fallback from snapping back to `"missing"` on re-render.
+  if (profile !== prevProfileProp) {
+    setPrevProfileProp(profile);
+    if (profile) {
+      setSelectedProfile(profile);
+    }
+  }
+  const selectedProfileRef = useRef(selectedProfile);
+  useEffect(() => {
+    selectedProfileRef.current = selectedProfile;
+  }, [selectedProfile]);
+
   // Bumped only on a user-initiated profile switch (the header picker), never
   // on the mount-time fetchProfiles resolution that flips selectedProfile from
   // its "" seed to the default. The content fieldset keys its remount on this
@@ -344,6 +370,7 @@ export function SettingsView({
   const [profileEpoch, setProfileEpoch] = useState(0);
   const handleSelectProfile = useCallback(
     (next: string) => {
+      selectedProfileRef.current = next;
       setSelectedProfile(next);
       setProfileEpoch((e) => e + 1);
       // Keep ?profile= in sync so the URL stays shareable/refreshable.
@@ -360,20 +387,20 @@ export function SettingsView({
   // know the list is loaded; before that it may just be a not-yet-fetched valid
   // page, so we hold a loading state rather than rejecting it.
   const [pluginsLoaded, setPluginsLoaded] = useState(false);
-  const refreshPluginPages = useCallback(
-    () =>
-      fetchPlugins().then((res) => {
-        if (res) setPluginPages(pluginSettingsPages(res.plugins));
-        setPluginsLoaded(true);
-      }),
-    [],
-  );
+  const refreshPluginPages = useCallback(() => {
+    if (cityhall) return Promise.resolve();
+    return fetchPlugins().then((res) => {
+      if (!mountedRef.current) return;
+      if (res) setPluginPages(pluginSettingsPages(res.plugins));
+      setPluginsLoaded(true);
+    });
+  }, [cityhall]);
   useEffect(() => {
     void refreshPluginPages();
   }, [refreshPluginPages]);
   const sidebar: SidebarItem[] = cityhall ? CITYHALL_SIDEBAR : buildSidebar(pluginPages);
   const tabs = sidebar.filter((s): s is { kind: "tab"; id: string; label: string } => s.kind === "tab");
-  const pluginPageDest = parsePluginPageTab(tab);
+  const pluginPageDest = cityhall ? null : parsePluginPageTab(tab);
   // The declared nav entry a plugin-page route resolves to, or undefined when
   // the route matches no enabled contribution (typo, removed, or disabled).
   const pluginPageNav = pluginPageDest ? pluginPages.find((p) => p.tabId === tab) : undefined;
@@ -412,27 +439,33 @@ export function SettingsView({
     [onSelectTab],
   );
 
-  useEffect(() => {
-    fetchProfiles().then((p) => {
-      setProfiles(p);
-      setSelectedProfile((current) => resolveSelectedProfile(current, p));
-    });
+  const refreshProfiles = useCallback(async () => {
+    const p = await fetchProfiles();
+    if (!mountedRef.current) return;
+    setProfiles(p);
+    setSelectedProfile((current) => resolveSelectedProfile(current, p));
   }, []);
+
+  useEffect(() => {
+    void refreshProfiles();
+  }, [refreshProfiles]);
 
   const loadSchema = useCallback(async () => {
     setSchemaLoading(true);
     setSchemaError(null);
     try {
       const s = await getSettingsSchema();
+      if (!mountedRef.current) return;
       if (!s) {
         setSchemaError("Failed to load settings schema.");
         return;
       }
       setSchema(s);
     } catch {
+      if (!mountedRef.current) return;
       setSchemaError("Failed to load settings schema.");
     } finally {
-      setSchemaLoading(false);
+      if (mountedRef.current) setSchemaLoading(false);
     }
   }, []);
 
@@ -443,17 +476,11 @@ export function SettingsView({
     return () => clearTimeout(timer);
   }, [loadSchema]);
 
-  // Follow `?profile=` when it changes after mount (e.g. a second deep-link
-  // from the Profiles page while Settings stays mounted).
-  if (profile && profile !== selectedProfile) {
-    setSelectedProfile(profile);
-  }
-
   const defaultProfile = profiles.find((p) => p.is_default)?.name ?? "default";
 
   const handleSetDefault = async (name: string) => {
     const ok = await setDefaultProfile(name);
-    if (ok) fetchProfiles().then(setProfiles);
+    if (ok) void refreshProfiles();
   };
 
   // Guard against a slow fetch for a previously-selected profile landing
@@ -465,63 +492,74 @@ export function SettingsView({
     const seq = ++loadSeq.current;
     fetchSettings(selectedProfile)
       .then((s) => {
-        if (seq !== loadSeq.current) return;
+        if (!mountedRef.current || seq !== loadSeq.current) return;
         if (s) setSettings(s);
       })
       .catch(() => {
-        if (seq !== loadSeq.current) return;
+        if (!mountedRef.current || seq !== loadSeq.current) return;
         setSettings(null);
       });
   }, [selectedProfile]);
+  const loadSettingsRef = useRef(loadSettings);
+  useEffect(() => {
+    loadSettingsRef.current = loadSettings;
+  }, [loadSettings]);
 
   useEffect(() => {
     loadSettings();
   }, [loadSettings]);
 
+  const inFlightSaves = useRef(0);
+  const beginSave = useCallback(() => {
+    inFlightSaves.current += 1;
+    setSaving(true);
+    setSaveError(null);
+  }, []);
+  const endSave = useCallback(() => {
+    inFlightSaves.current = Math.max(0, inFlightSaves.current - 1);
+    if (mountedRef.current && inFlightSaves.current === 0) {
+      setSaving(false);
+    }
+  }, []);
+
   const sendSave = useCallback(
     async (section: string, data: Record<string, unknown>): Promise<boolean> => {
-      if (!selectedProfile) return false;
-      setSaving(true);
-      setSaveError(null);
-      const ok = await updateProfileSettings(selectedProfile, {
+      const capturedProfile = selectedProfile;
+      if (!capturedProfile) return false;
+      beginSave();
+      const ok = await updateProfileSettings(capturedProfile, {
         [section]: data,
       });
-      setSaving(false);
-      if (!ok) {
+      endSave();
+      if (!mountedRef.current) return ok;
+      if (!ok && selectedProfileRef.current === capturedProfile) {
         setSaveError("Failed to save, please try again");
-        loadSettings();
+        loadSettingsRef.current();
       }
       return ok;
     },
-    [selectedProfile, loadSettings],
+    [selectedProfile, beginSave, endSave],
   );
 
-  const updateLocal = useCallback(
-    (patch: Record<string, unknown>) => {
-      if (settings) setSettings({ ...settings, ...patch });
-    },
-    [settings],
-  );
+  const updateLocalSection = useCallback((section: string, field: string, value: unknown) => {
+    setSettings((prev) => {
+      if (!prev) return prev;
+      const prevSection = (prev[section] ?? {}) as Record<string, unknown>;
+      return { ...prev, [section]: { ...prevSection, [field]: value } };
+    });
+  }, []);
 
   const session = (settings?.session ?? {}) as Record<string, unknown>;
   const sandbox = (settings?.sandbox ?? {}) as Record<string, unknown>;
   const worktree = (settings?.worktree ?? {}) as Record<string, unknown>;
   const web = (settings?.web ?? {}) as Record<string, unknown>;
 
-  const saveField = useCallback(
-    (section: string, sectionData: Record<string, unknown>, field: string, value: unknown): Promise<boolean> => {
-      updateLocal({ [section]: { ...sectionData, [field]: value } });
-      return sendSave(section, { [field]: value });
-    },
-    [updateLocal, sendSave],
-  );
-
   const saveSubField = useCallback(
     (section: string, field: string, value: unknown): Promise<boolean> => {
-      const sectionData = (settings?.[section] ?? {}) as Record<string, unknown>;
-      return saveField(section, sectionData, field, value);
+      updateLocalSection(section, field, value);
+      return sendSave(section, { [field]: value });
     },
-    [settings, saveField],
+    [updateLocalSection, sendSave],
   );
 
   // The theme name and color mode are global preferences, not
@@ -534,19 +572,21 @@ export function SettingsView({
     async (section: string, field: string, value: unknown): Promise<boolean> => {
       const overridable = schema.some((d) => d.section === section && d.field === field && d.profile_overridable);
       if (overridable) return saveSubField(section, field, value);
-      const sectionData = (settings?.theme ?? {}) as Record<string, unknown>;
-      updateLocal({ theme: { ...sectionData, [field]: value } });
-      setSaving(true);
-      setSaveError(null);
+      const capturedProfile = selectedProfileRef.current;
+      updateLocalSection("theme", field, value);
+      beginSave();
       const ok = await updateTheme({ [field]: value });
-      setSaving(false);
+      endSave();
+      if (!mountedRef.current) return ok;
       if (!ok) {
         setSaveError("Failed to save, please try again");
-        loadSettings();
+        if (selectedProfileRef.current === capturedProfile) {
+          loadSettingsRef.current();
+        }
       }
       return ok;
     },
-    [schema, settings, updateLocal, loadSettings, saveSubField],
+    [schema, updateLocalSection, beginSave, endSave, saveSubField],
   );
 
   const renderTabContent = () => {
@@ -623,7 +663,7 @@ export function SettingsView({
 
     switch (activeTab) {
       case "profiles":
-        return <ProfilesSection readOnly={readOnly} />;
+        return <ProfilesSection readOnly={readOnly} profiles={profiles} onProfilesChanged={refreshProfiles} />;
 
       case "session":
         // CityHall mode reduces this tab to the trash-related options and
@@ -809,12 +849,13 @@ export function SettingsView({
       case "mcp":
         return <McpServers readOnly={cityhall} />;
       case "skills":
-        return <SkillsManager readOnly={readOnly || cityhall} />;
+        return (
+          <Suspense fallback={<div className="text-sm text-text-dim">Loading skills...</div>}>
+            <SkillsManager readOnly={readOnly || cityhall} />
+          </Suspense>
+        );
       case "structured-view": {
-        if (!settings) {
-          return <div className="text-sm text-text-dim">Loading settings...</div>;
-        }
-        const acp = (settings.acp ?? {}) as Record<string, unknown>;
+        const acp = (settings?.acp ?? {}) as Record<string, unknown>;
         return (
           <div className="space-y-4">
             {/* Tour anchor for the per-agent defaults step (#2631). Anchored on
@@ -860,6 +901,9 @@ export function SettingsView({
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         hideProfileSelector={cityhall}
+        cityhall={cityhall}
+        profiles={profiles}
+        onProfilesChanged={refreshProfiles}
       />
 
       {/* Mobile tabs (horizontal scroll) */}

@@ -147,12 +147,7 @@ export function PluginStatusBarSegments() {
   );
 }
 
-/** row-badge: per-session badges on a session row. An entry is either a single
- *  badge (`{ text, tone, icon, href, tooltip }`) or a list (`items: BadgeItem[]`)
- *  so one entry can show several icon badges. An empty `items: []` clears the
- *  row (renders nothing). */
-export function PluginRowBadges({ sessionId }: { sessionId: string }) {
-  const entries = sessionEntries(usePluginUiEntries(), "row-badge", sessionId);
+function PluginRowBadgesContent({ entries }: { entries: PluginUiEntry[] }) {
   if (entries.length === 0) return null;
   return (
     <>
@@ -178,13 +173,17 @@ export function PluginRowBadges({ sessionId }: { sessionId: string }) {
   );
 }
 
-/** row-column: per-session text column, anchored to the right of the plugin
- *  row line (#2514) so it gives up no width to the badges beside it. The
- *  payload may also carry `sort_value` / `filter_values` scalars, which the
- *  sidebar's sort-key and filter-facet controls consume (#2401); this renders
- *  only the visible text. */
-export function PluginRowColumn({ sessionId }: { sessionId: string }) {
-  const entries = sessionEntries(usePluginUiEntries(), "row-column", sessionId);
+/** row-badge: per-session badges on a session row. An entry is either a single
+ *  badge (`{ text, tone, icon, href, tooltip }`) or a list (`items: BadgeItem[]`)
+ *  so one entry can show several icon badges. An empty `items: []` clears the
+ *  row (renders nothing). */
+export function PluginRowBadges({ sessionId, entries }: { sessionId: string; entries?: PluginUiEntry[] }) {
+  const ctxEntries = usePluginUiEntries();
+  const resolved = entries ?? sessionEntries(ctxEntries, "row-badge", sessionId);
+  return <PluginRowBadgesContent entries={resolved} />;
+}
+
+function PluginRowColumnContent({ entries }: { entries: PluginUiEntry[] }) {
   if (entries.length === 0) return null;
   return (
     <span className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -194,11 +193,7 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
         return (
           <span
             key={`${e.plugin_id}:${e.id}`}
-            className={`max-w-32 truncate font-mono text-[11px] ${
-              toneClasses(entryTone(e))
-                .split(" ")
-                .find((c) => c.startsWith("text-")) ?? "text-text-dim"
-            }`}
+            className={`max-w-32 truncate font-mono text-[11px] ${toneTextClass(entryTone(e))}`}
             title={payloadStr(e, "tooltip") || text}
             data-plugin-slot="row-column"
             data-plugin-id={e.plugin_id}
@@ -211,6 +206,17 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
   );
 }
 
+/** row-column: per-session text column, anchored to the right of the plugin
+ *  row line (#2514) so it gives up no width to the badges beside it. The
+ *  payload may also carry `sort_value` / `filter_values` scalars, which the
+ *  sidebar's sort-key and filter-facet controls consume (#2401); this renders
+ *  only the visible text. */
+export function PluginRowColumn({ sessionId, entries }: { sessionId: string; entries?: PluginUiEntry[] }) {
+  const ctxEntries = usePluginUiEntries();
+  const resolved = entries ?? sessionEntries(ctxEntries, "row-column", sessionId);
+  return <PluginRowColumnContent entries={resolved} />;
+}
+
 /** The plugin row line: badges (wrapping, left) plus the right-anchored
  *  status column, on their own line under the session name (#2514). Keeping
  *  these off the name line stops the narrow mobile sidebar from squeezing the
@@ -219,15 +225,15 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
  *  original height. */
 export function PluginRowLine({ sessionId }: { sessionId: string }) {
   const entries = usePluginUiEntries();
-  const hasBadges = sessionEntries(entries, "row-badge", sessionId).length > 0;
-  const hasColumn = sessionEntries(entries, "row-column", sessionId).length > 0;
-  if (!hasBadges && !hasColumn) return null;
+  const badges = sessionEntries(entries, "row-badge", sessionId);
+  const columns = sessionEntries(entries, "row-column", sessionId);
+  if (badges.length === 0 && columns.length === 0) return null;
   return (
     <span className="mt-0.5 flex items-center gap-1.5">
       <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <PluginRowBadges sessionId={sessionId} />
+        <PluginRowBadgesContent entries={badges} />
       </span>
-      <PluginRowColumn sessionId={sessionId} />
+      <PluginRowColumnContent entries={columns} />
     </span>
   );
 }
@@ -378,7 +384,14 @@ function PluginComposerActionButton({
   const disabled = entry.payload.disabled === true || !method || !label;
   const [posting, setPosting] = useState(false);
   const postingRef = useRef(false);
+  const mountedRef = useRef(true);
   const poke = usePluginUiPoke();
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   if (!label || !method) return null;
   const onClick = async () => {
     if (postingRef.current || disabled) return;
@@ -393,10 +406,11 @@ function PluginComposerActionButton({
           selection_end: snapshot.selectionEnd,
         },
       });
+      if (!mountedRef.current) return;
       if (accepted) poke();
     } finally {
       postingRef.current = false;
-      setPosting(false);
+      if (mountedRef.current) setPosting(false);
     }
   };
   return (
@@ -646,6 +660,7 @@ function usePaneActionRunner(pluginId: string, sessionId?: string) {
   // `disabled` takes effect; the wait phase is guarded by `busy`/`disabled`.
   const postingRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   // Derived in render, so nothing has to chase the revision in an effect: still
   // waiting only while the polled revision has not moved off the baseline. `!==`
@@ -653,14 +668,18 @@ function usePaneActionRunner(pluginId: string, sessionId?: string) {
   const waiting = waitBaseline !== null && revision === waitBaseline;
   const busy = posting || waiting;
 
-  // Only an unmount guard: stop the fallback timer so it cannot fire setState on
-  // an unmounted block. No state writes here, so no effect-chases-event lint.
-  useEffect(
-    () => () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    [],
-  );
+  // Only an unmount guard: stop the fallback timer and ignore post-unmount
+  // resolves so nothing schedules a leaked timer or fires setState/poke after unmount.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
 
   const run = async (method: string, params: Record<string, unknown> = {}) => {
     if (postingRef.current || busy) return;
@@ -668,6 +687,7 @@ function usePaneActionRunner(pluginId: string, sessionId?: string) {
     setPosting(true);
     try {
       const accepted = await invokePluginAction(pluginId, method, sessionId, params);
+      if (!mountedRef.current) return;
       if (!accepted) return; // 403/404/network: nothing re-pushes, stop spinning
       poke();
       // No baseline (older daemon): can't track completion, so degrade to
@@ -677,12 +697,12 @@ function usePaneActionRunner(pluginId: string, sessionId?: string) {
       setWaitBaseline(accepted.baselineRevision);
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => {
-        setWaitBaseline(null);
+        if (mountedRef.current) setWaitBaseline(null);
         timerRef.current = null;
       }, ACTION_TIMEOUT_MS);
     } finally {
       postingRef.current = false;
-      setPosting(false);
+      if (mountedRef.current) setPosting(false);
     }
   };
 

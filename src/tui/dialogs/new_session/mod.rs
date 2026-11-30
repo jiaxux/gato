@@ -114,7 +114,7 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
 
 /// Single source of truth for main-form focusable field indices across Local
 /// and Remote (SSH) modes. Shared by `handle_key`, `activate_focused_field`,
-/// `current_input_mut`, `render`, and unit tests so indices never drift.
+/// `focused_text_input_mut`, `render`, and unit tests so indices never drift.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FormFields {
     pub mode: usize,
@@ -323,6 +323,9 @@ pub struct NewSessionDialog {
     pub(super) path_invalid_flash_until: Option<Instant>,
     /// Ghost text completion for the path field (fish-shell style).
     path_ghost: Option<PathGhostCompletion>,
+    /// Single-entry cache of parent-directory subdirectories for path ghost
+    /// completion so keystrokes in the same directory avoid re-reading disk.
+    path_dir_cache: path_input::PathDirCache,
     /// Ghost text completion for the group field (fish-shell style).
     group_ghost: Option<GroupGhostCompletion>,
     /// Inline confirmation for creating a non-existent directory.
@@ -670,6 +673,7 @@ impl NewSessionDialog {
             hook_output: Vec::new(),
             path_invalid_flash_until: None,
             path_ghost: None,
+            path_dir_cache: path_input::PathDirCache::default(),
             group_ghost: None,
             confirm_create_dir: None,
             scratch: false,
@@ -865,16 +869,6 @@ impl NewSessionDialog {
         self.focused_field = self.title_field();
     }
 
-    /// Move focus directly to the SSH Host field (Remote SSH mode).
-    #[allow(dead_code)]
-    pub fn focus_ssh_host(&mut self) {
-        let fields = self.form_fields();
-        if fields.ssh_host != usize::MAX {
-            self.focused_field = fields.ssh_host;
-            self.recompute_ssh_host_ghost();
-        }
-    }
-
     #[cfg(test)]
     pub fn path_value(&self) -> &str {
         self.path.value()
@@ -1013,8 +1007,14 @@ impl NewSessionDialog {
         changed
     }
 
+    /// Currently selected profile. Falls back to the dialog's seeded
+    /// `profile` when `available_profiles` is empty (or the index is
+    /// stale), so an empty profile list never panics.
     pub(super) fn selected_profile(&self) -> &str {
-        &self.available_profiles[self.profile_index]
+        self.available_profiles
+            .get(self.profile_index)
+            .map(String::as_str)
+            .unwrap_or(&self.profile)
     }
 
     /// Description for the currently selected profile, if one was configured.
@@ -1343,6 +1343,7 @@ impl NewSessionDialog {
             hook_output: Vec::new(),
             path_invalid_flash_until: None,
             path_ghost: None,
+            path_dir_cache: path_input::PathDirCache::default(),
             group_ghost: None,
             confirm_create_dir: None,
             scratch: false,
@@ -1427,6 +1428,7 @@ impl NewSessionDialog {
             hook_output: Vec::new(),
             path_invalid_flash_until: None,
             path_ghost: None,
+            path_dir_cache: path_input::PathDirCache::default(),
             group_ghost: None,
             confirm_create_dir: None,
             scratch: false,
@@ -1476,6 +1478,13 @@ impl NewSessionDialog {
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<NewSessionData>> {
         let pos = ratatui::layout::Position::from((col, row));
 
+        // Full-screen states that own all input (mirrors `handle_key`'s
+        // ordering): the loading overlay and the help overlay. Swallow the
+        // click so it can't land on form / overlay rects painted underneath.
+        if self.loading || self.show_help {
+            return Some(DialogResult::Continue);
+        }
+
         // List pickers (ssh host / group / branch / projects) float over every
         // other surface (main form AND config overlays), so route their
         // clicks first. Otherwise the worktree config overlay below
@@ -1521,23 +1530,23 @@ impl NewSessionDialog {
                     return Some(DialogResult::Continue);
                 }
                 ListPickerResult::Selected(value) => {
-                    // Mirror the Enter-key handler in the worktree-config
-                    // path: resolve the display name back to a project
-                    // path via `available_projects` and append to
-                    // `workspace_repos` if not already present.
-                    if let Some(project) = self
-                        .available_projects
-                        .iter()
-                        .find(|p| project_picker_label(p) == value)
-                    {
-                        let path = project.path.clone();
-                        if !self.workspace_repos.iter().any(|p| p == &path) {
-                            self.workspace_repos.push(path);
-                        }
-                    }
+                    // Same path as the Enter-key handler in the
+                    // worktree-config overlay, so mouse and keyboard
+                    // selection leave identical state.
+                    self.apply_picked_project(&value);
                     return Some(DialogResult::Continue);
                 }
             }
+        }
+        // The directory picker floats over the main form and the worktree
+        // config overlay but is keyboard-only; swallow clicks so they can't
+        // fall through to the rects behind it.
+        if self.dir_picker.is_active() {
+            return Some(DialogResult::Continue);
+        }
+        // The create-directory confirmation is modal over the main form.
+        if self.confirm_create_dir.is_some() {
+            return Some(DialogResult::Continue);
         }
 
         // Config overlays (sandbox / tool / worktree) take precedence
@@ -1600,6 +1609,13 @@ impl NewSessionDialog {
     /// because the mouse cursor drifts across the dialog is jarring.
     /// Click still sets focus.
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
+        if self.loading
+            || self.show_help
+            || self.dir_picker.is_active()
+            || self.confirm_create_dir.is_some()
+        {
+            return false;
+        }
         if self.ssh_host_picker.is_active() {
             return self.ssh_host_picker.handle_hover(col, row);
         }
@@ -1765,27 +1781,7 @@ impl NewSessionDialog {
         }
 
         if self.dir_picker.is_active() {
-            match self.dir_picker.handle_key(key) {
-                DirPickerResult::Selected(path) => {
-                    persist_last_browse_dir(&path);
-                    if self.workspace_repo_dir_picker_active {
-                        self.workspace_repo_editing_input = Some(Input::new(path));
-                        self.workspace_repo_ghost = self
-                            .workspace_repo_editing_input
-                            .as_ref()
-                            .and_then(path_input::compute_path_ghost);
-                        self.workspace_repo_dir_picker_active = false;
-                    } else {
-                        self.path = Input::new(path);
-                        self.recompute_path_ghost();
-                    }
-                }
-                DirPickerResult::Cancelled => {
-                    self.workspace_repo_dir_picker_active = false;
-                }
-                DirPickerResult::Continue => {}
-            }
-            return DialogResult::Continue;
+            return self.handle_dir_picker_key(key);
         }
 
         // Ctrl+R toggles Local <-> Remote (SSH) mode from anywhere on the main
@@ -2049,17 +2045,8 @@ impl NewSessionDialog {
                 DialogResult::Continue
             }
             _ => {
-                if self.focused_field != fields.mode
-                    && self.focused_field != fields.profile
-                    && self.focused_field != fields.tool
-                    && self.focused_field != fields.worktree
-                    && self.focused_field != fields.sandbox
-                    && self.focused_field != fields.yolo
-                    && self.focused_field != fields.structured
-                    && self.focused_field != fields.remote_tmux
-                {
-                    self.current_input_mut()
-                        .handle_event(&crossterm::event::Event::Key(key));
+                if let Some(input) = self.focused_text_input_mut() {
+                    input.handle_event(&crossterm::event::Event::Key(key));
                     self.error_message = None;
                     if self.focused_field == fields.path {
                         self.path_invalid_flash_until = None;
@@ -2158,8 +2145,13 @@ impl NewSessionDialog {
             .iter()
             .find(|p| project_picker_label(p) == value)
         {
-            if !self.workspace_repos.contains(&project.path) {
-                self.workspace_repos.push(project.path.clone());
+            let expanded = path_input::expand_tilde(&project.path);
+            if !self
+                .workspace_repos
+                .iter()
+                .any(|p| path_input::expand_tilde(p) == expanded)
+            {
+                self.workspace_repos.push(expanded);
             }
             self.workspace_repos_expanded = true;
             self.workspace_repo_selected_index = self.workspace_repos.len().saturating_sub(1);
@@ -2231,6 +2223,31 @@ impl NewSessionDialog {
         }
     }
 
+    /// Route a key to the open directory picker. The picker serves both the
+    /// main-form Path field and the worktree overlay's Extra Repos editor
+    /// (`workspace_repo_dir_picker_active`), so the selection lands in
+    /// whichever input opened it.
+    fn handle_dir_picker_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
+        match self.dir_picker.handle_key(key) {
+            DirPickerResult::Selected(path) => {
+                persist_last_browse_dir(&path);
+                if self.workspace_repo_dir_picker_active {
+                    self.workspace_repo_editing_input = Some(Input::new(path));
+                    self.recompute_workspace_repo_ghost();
+                    self.workspace_repo_dir_picker_active = false;
+                } else {
+                    self.path = Input::new(path);
+                    self.recompute_path_ghost();
+                }
+            }
+            DirPickerResult::Cancelled => {
+                self.workspace_repo_dir_picker_active = false;
+            }
+            DirPickerResult::Continue => {}
+        }
+        DialogResult::Continue
+    }
+
     /// Handle key events when in worktree configuration mode.
     fn handle_worktree_config_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
         // Worktree config fields: 0=name, 1=new_branch checkbox,
@@ -2239,6 +2256,13 @@ impl NewSessionDialog {
         const WT_NEW_BRANCH: usize = 1;
         const WT_EXTRA_REPOS: usize = 3;
         const WT_MAX: usize = 4;
+
+        // Ctrl+P on an Extra Repos entry opens the directory picker on top
+        // of this overlay; it must own the keyboard while open or keys leak
+        // into the input hidden behind it.
+        if self.dir_picker.is_active() {
+            return self.handle_dir_picker_key(key);
+        }
 
         if self.branch_picker.is_active() {
             if let ListPickerResult::Selected(value) = self.branch_picker.handle_key(key) {
@@ -2407,8 +2431,10 @@ impl NewSessionDialog {
                                     let mut new_value = value;
                                     new_value.push_str(&ghost.ghost_text);
                                     *input = Input::new(new_value);
-                                    self.workspace_repo_ghost =
-                                        path_input::compute_path_ghost(input);
+                                    self.workspace_repo_ghost = path_input::compute_path_ghost(
+                                        input,
+                                        &mut self.path_dir_cache,
+                                    );
                                     return DialogResult::Continue;
                                 }
                             }
@@ -2434,15 +2460,22 @@ impl NewSessionDialog {
                 .unwrap_or_default();
             self.workspace_repo_editing_input = Some(Input::new(cwd));
             self.workspace_repo_adding_new = true;
-            self.workspace_repo_ghost = self
-                .workspace_repo_editing_input
-                .as_ref()
-                .and_then(path_input::compute_path_ghost);
+            self.recompute_workspace_repo_ghost();
             return DialogResult::Continue;
         }
 
-        let validate =
-            |value: &str, list: &[String]| !value.is_empty() && !list.contains(&value.to_string());
+        // Compare tilde-expanded forms so `~/repo` can't sneak in as a
+        // duplicate of an existing `/home/me/repo` entry (entries are stored
+        // expanded once editing finishes, below).
+        let validate = |value: &str, list: &[String]| {
+            if value.is_empty() {
+                return false;
+            }
+            let expanded = path_input::expand_tilde(value);
+            !list
+                .iter()
+                .any(|entry| path_input::expand_tilde(entry) == expanded)
+        };
 
         // Wrap the generic handler to add tilde expansion and ghost recomputation
         let had_input = self.workspace_repo_editing_input.is_some();
@@ -2473,10 +2506,7 @@ impl NewSessionDialog {
 
         // If still editing, recompute ghost
         if self.workspace_repo_editing_input.is_some() {
-            self.workspace_repo_ghost = self
-                .workspace_repo_editing_input
-                .as_ref()
-                .and_then(path_input::compute_path_ghost);
+            self.recompute_workspace_repo_ghost();
         } else {
             self.workspace_repo_ghost = None;
         }
@@ -2503,52 +2533,94 @@ impl NewSessionDialog {
         }
     }
 
-    fn current_input_mut(&mut self) -> &mut Input {
+    /// Main-form text input under focus, or `None` when focus sits on a
+    /// non-text row (checkbox / cycler). Returning `None` ensures a paste or
+    /// stray key on a toggle row is a no-op instead of silently landing in Title.
+    fn focused_text_input_mut(&mut self) -> Option<&mut Input> {
         let fields = self.form_fields();
         match self.focused_field {
-            n if n == fields.title => &mut self.title,
-            n if n == fields.path => &mut self.path,
-            n if n == fields.ssh_host => &mut self.ssh_host,
-            n if n == fields.remote_path => &mut self.remote_path,
-            n if n == fields.group => &mut self.group,
-            _ => &mut self.title,
+            n if n == fields.title => Some(&mut self.title),
+            n if n == fields.path => Some(&mut self.path),
+            n if n == fields.ssh_host => Some(&mut self.ssh_host),
+            n if n == fields.remote_path => Some(&mut self.remote_path),
+            n if n == fields.group => Some(&mut self.group),
+            _ => None,
         }
     }
 
+    /// Route bracketed paste to the same input the keyboard would target,
+    /// following `handle_key`'s precedence. Overlays that own input but have
+    /// no text field (loading, help, create-dir confirm, list / dir pickers)
+    /// swallow the paste instead of leaking it into the form behind them.
     pub fn handle_paste(&mut self, text: &str) {
-        // Route to the active sub-mode input if one is open
-        let main_form_paste = self.env_editing_input.is_none()
-            && self.workspace_repo_editing_input.is_none()
-            && !self.tool_config_mode
-            && !(self.worktree_config_mode && self.worktree_config_focused_field == 0)
-            && !(self.sandbox_config_mode && self.sandbox_focused_field == 0);
-        let target: &mut Input = if let Some(ref mut input) = self.env_editing_input {
-            input
-        } else if let Some(ref mut input) = self.workspace_repo_editing_input {
-            input
-        } else if self.tool_config_mode {
-            if self.tool_config_focused_field == 0 {
+        if self.loading || self.show_help {
+            return;
+        }
+
+        if self.sandbox_config_mode {
+            // Sandbox overlay: 0 = image, 1 = env list (editable when an
+            // entry is being added / edited).
+            if let Some(ref mut input) = self.env_editing_input {
+                super::paste_into_input(input, text);
+            } else if self.sandbox_focused_field == 0 {
+                super::paste_into_input(&mut self.sandbox_image, text);
+            }
+            return;
+        }
+
+        if self.tool_config_mode {
+            let target = if self.tool_config_focused_field == 0 {
                 &mut self.command_override
             } else {
                 &mut self.extra_args
+            };
+            super::paste_into_input(target, text);
+            return;
+        }
+
+        if self.worktree_config_mode {
+            // Pickers float over the worktree overlay and own input.
+            if self.dir_picker.is_active()
+                || self.branch_picker.is_active()
+                || self.projects_picker.is_active()
+            {
+                return;
             }
-        } else if self.worktree_config_mode && self.worktree_config_focused_field == 0 {
-            &mut self.worktree_branch
-        } else if self.sandbox_config_mode && self.sandbox_focused_field == 0 {
-            &mut self.sandbox_image
-        } else {
-            self.current_input_mut()
+            if let Some(ref mut input) = self.workspace_repo_editing_input {
+                super::paste_into_input(input, text);
+                self.recompute_workspace_repo_ghost();
+                return;
+            }
+            match self.worktree_config_focused_field {
+                0 => super::paste_into_input(&mut self.worktree_branch, text),
+                WT_BASE_BRANCH_FIELD => super::paste_into_input(&mut self.base_branch, text),
+                // New-branch checkbox / collapsed extra-repos list: no text.
+                _ => {}
+            }
+            return;
+        }
+
+        if self.confirm_create_dir.is_some()
+            || self.ssh_host_picker.is_active()
+            || self.group_picker.is_active()
+            || self.branch_picker.is_active()
+            || self.projects_picker.is_active()
+            || self.dir_picker.is_active()
+        {
+            return;
+        }
+
+        let Some(target) = self.focused_text_input_mut() else {
+            return;
         };
         super::paste_into_input(target, text);
-        if main_form_paste {
-            let fields = self.form_fields();
-            if self.focused_field == fields.path {
-                self.recompute_path_ghost();
-            } else if self.focused_field == fields.ssh_host {
-                self.recompute_ssh_host_ghost();
-            } else if self.focused_field == fields.group {
-                self.recompute_group_ghost();
-            }
+        let fields = self.form_fields();
+        if self.focused_field == fields.path {
+            self.recompute_path_ghost();
+        } else if self.focused_field == fields.ssh_host {
+            self.recompute_ssh_host_ghost();
+        } else if self.focused_field == fields.group {
+            self.recompute_group_ghost();
         }
     }
 

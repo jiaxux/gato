@@ -327,6 +327,9 @@ impl SettingsView {
                             self.editing_input = Some(Input::new(value.to_string()));
                         }
                         FieldValue::Select { selected, options } => {
+                            if options.is_empty() {
+                                return SettingsAction::Continue;
+                            }
                             let new_selected = (*selected + 1) % options.len();
                             let new_options = options.clone();
                             self.fields[self.selected_field].value = FieldValue::Select {
@@ -435,6 +438,7 @@ impl SettingsView {
                     .or_default()
                     .enabled = enabled;
                 self.recompute_dirty();
+                self.invalidate_search_snapshot();
                 self.plugin_manager.set_row_enabled(&id, enabled);
             }
             return SettingsAction::Continue;
@@ -509,44 +513,41 @@ impl SettingsView {
             }
             KeyCode::Enter => {
                 if let Some(input) = self.editing_input.take() {
+                    let Some(field) = self.fields.get(self.selected_field) else {
+                        return SettingsAction::Continue;
+                    };
                     let text = input.value().to_string();
-                    let field = &mut self.fields[self.selected_field];
 
-                    // Apply the new value
-                    match &mut field.value {
-                        FieldValue::Text(ref mut v) => {
-                            *v = text;
-                        }
-                        FieldValue::OptionalText(ref mut v) => {
-                            *v = if text.is_empty() { None } else { Some(text) };
-                        }
-                        FieldValue::Number(ref mut v) => {
-                            if let Ok(n) = text.parse() {
-                                *v = n;
+                    let candidate = match &field.value {
+                        FieldValue::Text(_) => FieldValue::Text(text),
+                        FieldValue::OptionalText(_) => {
+                            FieldValue::OptionalText(if text.is_empty() {
+                                None
                             } else {
+                                Some(text)
+                            })
+                        }
+                        FieldValue::Number(_) => match text.parse::<u64>() {
+                            Ok(n) => FieldValue::Number(n),
+                            Err(_) => {
                                 self.error_message = Some("Invalid number".to_string());
-                                self.editing_input = Some(Input::new(text));
+                                self.editing_input = Some(input);
                                 return SettingsAction::Continue;
                             }
-                        }
-                        _ => {}
-                    }
+                        },
+                        _ => return SettingsAction::Continue,
+                    };
 
-                    // Validate
-                    if let Err(e) = field.validate() {
+                    // Validate before mutating `field.value` so pressing Esc
+                    // after a validation failure rolls back cleanly to the
+                    // previous valid value.
+                    if let Err(e) = field.validate_candidate(&candidate) {
                         self.error_message = Some(e);
-                        // Revert to editing
-                        self.editing_input = match &field.value {
-                            FieldValue::Text(v) => Some(Input::new(v.clone())),
-                            FieldValue::OptionalText(v) => {
-                                Some(Input::new(v.clone().unwrap_or_default()))
-                            }
-                            FieldValue::Number(v) => Some(Input::new(v.to_string())),
-                            _ => None,
-                        };
+                        self.editing_input = Some(input);
                         return SettingsAction::Continue;
                     }
 
+                    self.fields[self.selected_field].value = candidate;
                     self.apply_field_to_config(self.selected_field);
                     self.error_message = None;
                 }
@@ -738,6 +739,7 @@ impl SettingsView {
         }
 
         self.recompute_dirty();
+        self.invalidate_search_snapshot();
     }
 
     /// Force close without saving
@@ -796,6 +798,8 @@ impl SettingsView {
             || self.list_edit_state.is_some()
             || self.custom_instruction_dialog.is_some()
             || self.show_help
+            || (self.current_category() == SettingsCategory::Plugins
+                && self.plugin_manager.captures_input())
         {
             return None;
         }
@@ -912,7 +916,9 @@ impl SettingsView {
         let suppress = self.editing_input.is_some()
             || self.list_edit_state.is_some()
             || self.custom_instruction_dialog.is_some()
-            || self.show_help;
+            || self.show_help
+            || (self.current_category() == SettingsCategory::Plugins
+                && self.plugin_manager.captures_input());
         let new_pos = if suppress { None } else { Some((col, row)) };
         if self.mouse_pos == new_pos {
             return false;
@@ -1667,6 +1673,152 @@ mod tests {
             view.editing_input = Some(tui_input::Input::new(String::new()));
             view.handle_hover(25, 5);
             assert_eq!(view.hovered_field(), None);
+        }
+
+        #[test]
+        #[serial]
+        fn click_is_ignored_when_plugin_manager_captures_input() {
+            let (_t, _guard, mut view) = fresh_view();
+            let plugins_idx = view
+                .categories
+                .iter()
+                .position(|r| {
+                    *r == crate::tui::settings::CategoryRow::Tab(SettingsCategory::Plugins)
+                })
+                .expect("Plugins tab exists in Global scope");
+            view.selected_category = plugins_idx;
+            view.rebuild_fields();
+            view.focus = SettingsFocus::Fields;
+            view.plugins_fields_focus = false;
+
+            // Press Enter on the plugin manager to open the details popup.
+            view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(
+                view.plugin_manager.captures_input(),
+                "Enter on a builtin plugin row should open details popup"
+            );
+
+            // Stage clickable rects behind the popup; clicks must be ignored.
+            view.scope_tab_rects
+                .push((SettingsScope::Profile, Rect::new(40, 0, 18, 1)));
+            view.category_rects.push((1, Rect::new(0, 10, 20, 1)));
+            assert!(view.handle_click(45, 0).is_none());
+            assert!(view.handle_click(5, 10).is_none());
+            assert_eq!(view.scope, SettingsScope::Global);
+            assert_eq!(view.selected_category, plugins_idx);
+        }
+    }
+
+    mod edit_validation_tests {
+        use super::*;
+        use crate::session::settings_schema::{ValidationKind, WidgetKind};
+        use crate::tui::settings::fields::FieldKind;
+        use crate::tui::settings::test_util::fresh_view;
+        use crate::tui::settings::SettingField;
+        use serial_test::serial;
+
+        #[test]
+        #[serial]
+        fn validation_fail_then_esc_rolls_back_cleanly() {
+            let (_t, _guard, mut view) = fresh_view();
+            view.focus = SettingsFocus::Fields;
+            view.fields = vec![
+                SettingField {
+                    kind: FieldKind::Schema {
+                        section: "sandbox".to_string(),
+                        field: "memory_limit".to_string(),
+                        widget: WidgetKind::OptionalText { mono: false },
+                        validation: ValidationKind::MemoryLimit,
+                        profile_overridable: true,
+                    },
+                    label: "Memory Limit".to_string(),
+                    description: String::new(),
+                    value: FieldValue::OptionalText(Some("512m".to_string())),
+                    category: SettingsCategory::Sandbox,
+                    has_override: false,
+                    inherited_display: None,
+                },
+                SettingField {
+                    kind: FieldKind::Schema {
+                        section: "acp".to_string(),
+                        field: "max_concurrent_workers".to_string(),
+                        widget: WidgetKind::Number {
+                            min: Some(1),
+                            max: Some(64),
+                        },
+                        validation: ValidationKind::RangeU64 {
+                            min: 1,
+                            max: Some(64),
+                        },
+                        profile_overridable: true,
+                    },
+                    label: "Max Concurrent Workers".to_string(),
+                    description: String::new(),
+                    value: FieldValue::Number(4),
+                    category: SettingsCategory::Acp,
+                    has_override: false,
+                    inherited_display: None,
+                },
+            ];
+
+            // Invalid OptionalText -> Enter shows error, stays in edit mode,
+            // field.value stays untouched; Esc exits edit cleanly.
+            view.selected_field = 0;
+            view.editing_input = Some(Input::new("not-a-memory-limit".to_string()));
+            view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(view.error_message.is_some());
+            assert!(view.editing_input.is_some());
+            assert!(
+                matches!(
+                    &view.fields[0].value,
+                    FieldValue::OptionalText(Some(v)) if v == "512m"
+                ),
+                "invalid submit must not overwrite field.value: {:?}",
+                view.fields[0].value
+            );
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(view.editing_input.is_none());
+            assert!(view.error_message.is_none());
+            assert!(matches!(
+                &view.fields[0].value,
+                FieldValue::OptionalText(Some(v)) if v == "512m"
+            ));
+            assert!(!view.has_changes);
+
+            // Out-of-range Number -> Enter rejects, Esc rolls back cleanly.
+            view.selected_field = 1;
+            view.editing_input = Some(Input::new("999".to_string()));
+            view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(view.error_message.is_some());
+            assert!(view.editing_input.is_some());
+            assert!(matches!(view.fields[1].value, FieldValue::Number(4)));
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(view.editing_input.is_none());
+            assert!(matches!(view.fields[1].value, FieldValue::Number(4)));
+            assert!(!view.has_changes);
+        }
+
+        #[test]
+        #[serial]
+        fn empty_select_options_does_not_panic_on_enter() {
+            let (_t, _guard, mut view) = fresh_view();
+            view.focus = SettingsFocus::Fields;
+            view.fields = vec![SettingField {
+                kind: FieldKind::HostEnvironment,
+                label: "Empty Select".to_string(),
+                description: String::new(),
+                value: FieldValue::Select {
+                    selected: 0,
+                    options: Vec::new(),
+                },
+                category: SettingsCategory::Theme,
+                has_override: false,
+                inherited_display: None,
+            }];
+            view.selected_field = 0;
+
+            let action = view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(action, SettingsAction::Continue));
         }
     }
 }

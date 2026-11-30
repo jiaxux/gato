@@ -20,12 +20,13 @@ use std::time::{Duration, Instant};
 
 use crate::file_watch::FileWatchService;
 use crate::session::capture::validated_session_id;
+use crate::session::instance::{
+    apply_session_id_update_in_instances, snapshot_live_tmux_names,
+    tmux_env_session_name_for_instance_id_in,
+};
 use crate::session::poller::{SessionIdGuard, SessionIdObservation};
 use crate::session::storage::Storage;
-use crate::session::{
-    persist_omp_session_to_storage, persist_session_to_storage, Instance, ResumeIntent, SidWrite,
-    Status,
-};
+use crate::session::{Instance, ResumeIntent, SidWrite, Status};
 
 /// Per-tick result of [`drain_and_persist_session_ids`]. Lists touched
 /// instance IDs grouped by the persistence outcome so a caller holding an
@@ -44,11 +45,20 @@ pub(crate) struct SessionIdSyncOutcome {
     /// persist returned Failed). The tmux env mirror is republished from
     /// the in-memory value for these so the on_change publish is overwritten.
     pub(crate) filtered: Vec<String>,
+    /// Whether at least one sticky poller observation was acknowledged and
+    /// cleared from its mailbox during this pass. Used by the blocking CLI
+    /// drain loop to avoid busy-spinning on persistent `Failed`/`Skipped`
+    /// observations that intentionally stay in the sticky mailbox.
+    acknowledged_any: bool,
 }
 
 impl SessionIdSyncOutcome {
     pub(crate) fn touched(&self) -> bool {
         !self.applied.is_empty() || !self.rolled_back.is_empty() || !self.filtered.is_empty()
+    }
+
+    fn acknowledged_any(&self) -> bool {
+        self.acknowledged_any
     }
 }
 
@@ -93,6 +103,7 @@ fn drain_and_persist_session_ids_inner(
 ) -> SessionIdSyncOutcome {
     let mut updates: Vec<Update> = Vec::with_capacity(instances.len());
     let mut filtered_ids: HashSet<String> = HashSet::with_capacity(instances.len());
+    let mut acknowledged_any = false;
 
     // Frozen pre-update ownership snapshot. Collision checks must read this,
     // never a map mutated mid-loop: with two pollers that transiently cross
@@ -113,7 +124,7 @@ fn drain_and_persist_session_ids_inner(
         };
         let observed_sid = observation.sid.clone();
         let Some(sid) = validated_session_id(observed_sid) else {
-            acknowledge_poller_observation(inst, &observation);
+            acknowledged_any |= acknowledge_poller_observation(inst, &observation);
             filtered_ids.insert(inst.id.clone());
             continue;
         };
@@ -131,7 +142,7 @@ fn drain_and_persist_session_ids_inner(
                 sid = %sid,
                 "Ignoring poller-reported sid for stopped session",
             );
-            acknowledge_poller_observation(inst, &observation);
+            acknowledged_any |= acknowledge_poller_observation(inst, &observation);
             filtered_ids.insert(inst.id.clone());
             continue;
         }
@@ -148,7 +159,7 @@ fn drain_and_persist_session_ids_inner(
                     pinned = %pinned,
                     "Ignoring poller-reported sid: contradicts explicit set-session-id pin",
                 );
-                acknowledge_poller_observation(inst, &observation);
+                acknowledged_any |= acknowledge_poller_observation(inst, &observation);
                 filtered_ids.insert(inst.id.clone());
                 continue;
             }
@@ -164,7 +175,7 @@ fn drain_and_persist_session_ids_inner(
                     owner = %owner,
                     "Ignoring poller-reported sid already owned by another instance",
                 );
-                acknowledge_poller_observation(inst, &observation);
+                acknowledged_any |= acknowledge_poller_observation(inst, &observation);
                 filtered_ids.insert(inst.id.clone());
                 continue;
             }
@@ -176,12 +187,12 @@ fn drain_and_persist_session_ids_inner(
                 sid = %sid,
                 "Ignoring poller-reported sid: in retroactive_capture_excludes",
             );
-            acknowledge_poller_observation(inst, &observation);
+            acknowledged_any |= acknowledge_poller_observation(inst, &observation);
             filtered_ids.insert(inst.id.clone());
             continue;
         }
         if inst.agent_session_id.as_deref() == Some(sid.as_str()) {
-            acknowledge_poller_observation(inst, &observation);
+            acknowledged_any |= acknowledge_poller_observation(inst, &observation);
             continue;
         }
         updates.push(Update {
@@ -211,7 +222,8 @@ fn drain_and_persist_session_ids_inner(
                 sid = %update.sid,
                 "Ignoring poller-reported sid claimed by multiple instances this tick",
             );
-            acknowledge_poller_observation_for(instances, &update.id, &update.observation);
+            acknowledged_any |=
+                acknowledge_poller_observation_for(instances, &update.id, &update.observation);
             filtered_ids.insert(update.id.clone());
             false
         } else {
@@ -220,7 +232,10 @@ fn drain_and_persist_session_ids_inner(
     });
 
     if updates.is_empty() && filtered_ids.is_empty() {
-        return SessionIdSyncOutcome::default();
+        return SessionIdSyncOutcome {
+            acknowledged_any,
+            ..SessionIdSyncOutcome::default()
+        };
     }
 
     let mut to_apply: Vec<(String, String)> = Vec::with_capacity(updates.len());
@@ -228,109 +243,117 @@ fn drain_and_persist_session_ids_inner(
 
     let mut capture_generations: Vec<(String, u64)> = Vec::with_capacity(updates.len());
     for update in &updates {
-        let ownership: anyhow::Result<_> = if lifecycle_already_locked {
-            Ok(None)
-        } else {
-            (|| {
-                let storage = Storage::new(&update.profile, file_watch.clone())?;
-                let lifecycle_lock = storage.acquire_instance_lifecycle_lock(&update.id)?;
-                let generation = storage.update(|instances, _groups| {
-                    let Some(instance) = instances
+        let (guard_generation, expected_generation) = match &update.guard {
+            SessionIdGuard::Unguarded => (false, None),
+            SessionIdGuard::OmpLegacy => (true, None),
+            SessionIdGuard::OmpGeneration(generation) => (true, Some(generation.as_str())),
+        };
+        // Acquire the per-instance lifecycle lock (unless the caller already
+        // holds it) and execute capture reservation acquisition, CAS sid
+        // persistence, and reservation release in a single atomic
+        // `storage.update` instead of three separate read/write/fsync cycles.
+        let persist_result: anyhow::Result<(SidWrite, Option<u64>, Option<Rollback>)> = (|| {
+            let storage = Storage::new(&update.profile, file_watch.clone())?;
+            let _lifecycle_lock = if lifecycle_already_locked {
+                None
+            } else {
+                Some(storage.acquire_instance_lifecycle_lock(&update.id)?)
+            };
+            storage.update(|disk_instances, _groups| {
+                let generation = if lifecycle_already_locked {
+                    None
+                } else {
+                    let Some(instance) = disk_instances
                         .iter_mut()
                         .find(|instance| instance.id == update.id)
                     else {
                         anyhow::bail!("session disappeared before capture");
                     };
-                    instance
+                    let gen = instance
                         .try_acquire_lifecycle_reservation(
                             crate::session::LifecycleOperation::Capture,
                             Instance::LIFECYCLE_RESERVATION_TTL,
                             chrono::Utc::now(),
                         )
-                        .map_err(|error| anyhow::anyhow!("capture blocked: {error}"))
-                })?;
-                Ok(Some((storage, lifecycle_lock, generation)))
-            })()
-        };
-        let mut outcome = match &ownership {
+                        .map_err(|error| anyhow::anyhow!("capture blocked: {error}"))?;
+                    Some(gen)
+                };
+
+                let write_outcome = apply_session_id_update_in_instances(
+                    disk_instances,
+                    &update.id,
+                    &update.sid,
+                    update.expected_prior.as_deref(),
+                    guard_generation,
+                    expected_generation,
+                );
+
+                if let Some(gen) = generation {
+                    if let Some(instance) = disk_instances
+                        .iter_mut()
+                        .find(|instance| instance.id == update.id)
+                    {
+                        instance.release_lifecycle_reservation_if_owned(
+                            crate::session::LifecycleOperation::Capture,
+                            gen,
+                        );
+                    }
+                }
+
+                let rollback = if write_outcome == SidWrite::Skipped {
+                    disk_instances
+                        .iter()
+                        .find(|i| i.id == update.id)
+                        .map(|disk_inst| Rollback {
+                            id: update.id.clone(),
+                            disk_sid: disk_inst.agent_session_id.clone(),
+                            disk_failed_sid: disk_inst.resume_probe_failed_sid.clone(),
+                            disk_omp_capture_generation: disk_inst.omp_capture_generation.clone(),
+                        })
+                } else {
+                    None
+                };
+
+                Ok((write_outcome, generation, rollback))
+            })
+        })(
+        );
+
+        let (outcome, rollback) = match persist_result {
+            Ok((write_outcome, generation, rollback)) => {
+                if let Some(gen) = generation {
+                    capture_generations.push((update.id.clone(), gen));
+                }
+                if write_outcome == SidWrite::Applied {
+                    tracing::debug!(
+                        target: "session.store",
+                        "Session ID persisted for {}",
+                        update.id
+                    );
+                }
+                (write_outcome, rollback)
+            }
             Err(error) => {
                 tracing::warn!(
                     target: "session.sync",
                     instance = %update.id,
-                    "capture ownership failed: {error}",
+                    "capture ownership/persist failed: {error}",
                 );
-                SidWrite::Failed
+                (SidWrite::Failed, None)
             }
-            Ok(_) => match &update.guard {
-                SessionIdGuard::Unguarded => persist_session_to_storage(
-                    &update.profile,
-                    &update.id,
-                    &update.sid,
-                    update.expected_prior.as_deref(),
-                    file_watch,
-                ),
-                SessionIdGuard::OmpLegacy => persist_omp_session_to_storage(
-                    &update.profile,
-                    &update.id,
-                    &update.sid,
-                    update.expected_prior.as_deref(),
-                    None,
-                    file_watch,
-                ),
-                SessionIdGuard::OmpGeneration(generation) => persist_omp_session_to_storage(
-                    &update.profile,
-                    &update.id,
-                    &update.sid,
-                    update.expected_prior.as_deref(),
-                    Some(generation),
-                    file_watch,
-                ),
-            },
         };
-        if let Ok(Some((storage, _lifecycle_lock, generation))) = ownership {
-            let released = storage.update(|instances, _groups| {
-                let Some(instance) = instances
-                    .iter_mut()
-                    .find(|instance| instance.id == update.id)
-                else {
-                    return Ok(false);
-                };
-                Ok(instance.release_lifecycle_reservation_if_owned(
-                    crate::session::LifecycleOperation::Capture,
-                    generation,
-                ))
-            });
-            match released {
-                Ok(true) => capture_generations.push((update.id.clone(), generation)),
-                Ok(false) => {
-                    tracing::warn!(
-                        target: "session.sync",
-                        instance = %update.id,
-                        "capture lost its lifecycle reservation before release",
-                    );
-                    outcome = SidWrite::Failed;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: "session.sync",
-                        instance = %update.id,
-                        "capture reservation release failed: {error}",
-                    );
-                    outcome = SidWrite::Failed;
-                }
-            }
-        }
+
         match outcome {
             SidWrite::Applied => {
-                acknowledge_poller_observation_for(instances, &update.id, &update.observation);
+                acknowledged_any |=
+                    acknowledge_poller_observation_for(instances, &update.id, &update.observation);
                 to_apply.push((update.id.clone(), update.sid.clone()));
             }
             SidWrite::Skipped => {
                 request_poller_retry(instances, &update.id);
-                if let Some(rb) = reload_skipped_from_disk(&update.profile, &update.id, file_watch)
-                {
+                if let Some(rb) = rollback {
                     if rb.disk_sid.as_deref() == Some(update.sid.as_str()) {
-                        acknowledge_poller_observation_for(
+                        acknowledged_any |= acknowledge_poller_observation_for(
                             instances,
                             &update.id,
                             &update.observation,
@@ -381,6 +404,7 @@ fn drain_and_persist_session_ids_inner(
         applied: to_apply.into_iter().map(|(id, _)| id).collect(),
         rolled_back: to_rollback.into_iter().map(|r| r.id).collect(),
         filtered: filtered_ids.into_iter().collect(),
+        acknowledged_any,
     }
 }
 
@@ -435,14 +459,14 @@ pub(crate) fn capture_launched_session_id_blocking(
     let deadline = start + timeout;
     let mut notified = false;
     loop {
-        // Reuse the fleet drain on a one-element slice. Each pass empties the
-        // receiver and keeps its newest observation, so a correction queued
-        // behind an obsolete value wins without an intermediate CAS write.
-        // Intentionally sleepless: a pass only re-loops while it consumed a real
-        // observation, and the producer poller's own poll cadence bounds how
-        // fast the channel refills, so the burst self-terminates on an empty
-        // channel before the outer sleep below.
-        while drain_and_persist_session_ids(std::slice::from_mut(inst), file_watch).touched()
+        // Reuse the fleet drain on a one-element slice. Only re-loop without
+        // sleeping while a pass actually acknowledged/cleared an observation
+        // from the sticky mailbox: persistent `SidWrite::Failed` or
+        // unacknowledged `Skipped` observations intentionally remain in the
+        // mailbox and must fall through to `CLI_CAPTURE_POLL_INTERVAL` rather
+        // than busy-spinning until `deadline`.
+        while drain_and_persist_session_ids(std::slice::from_mut(inst), file_watch)
+            .acknowledged_any()
             && Instant::now() < deadline
         {}
         if inst.agent_session_id.is_some() || Instant::now() >= deadline {
@@ -496,22 +520,20 @@ fn drain_poller(inst: &Instance) -> Option<SessionIdObservation> {
         .map(|(_instance_id, observation)| observation)
 }
 
-fn acknowledge_poller_observation(inst: &Instance, observation: &SessionIdObservation) {
+fn acknowledge_poller_observation(inst: &Instance, observation: &SessionIdObservation) -> bool {
     let Some(poller) = inst.session_id_poller.as_ref() else {
-        return;
+        return false;
     };
     let expected = (inst.id.clone(), observation.clone());
     match poller.lock() {
-        Ok(mut guard) => {
-            guard.acknowledge_observation(&expected);
-        }
+        Ok(mut guard) => guard.acknowledge_observation(&expected),
         Err(poisoned) => {
             tracing::warn!(
                 target: "session.sync",
                 instance = %inst.id,
                 "session_id_poller mutex poisoned while acknowledging observation; recovering inner guard",
             );
-            poisoned.into_inner().acknowledge_observation(&expected);
+            poisoned.into_inner().acknowledge_observation(&expected)
         }
     }
 }
@@ -520,10 +542,11 @@ fn acknowledge_poller_observation_for(
     instances: &[Instance],
     id: &str,
     observation: &SessionIdObservation,
-) {
-    if let Some(inst) = instances.iter().find(|inst| inst.id == id) {
-        acknowledge_poller_observation(inst, observation);
-    }
+) -> bool {
+    instances
+        .iter()
+        .find(|inst| inst.id == id)
+        .is_some_and(|inst| acknowledge_poller_observation(inst, observation))
 }
 
 fn request_poller_retry(instances: &[Instance], id: &str) {
@@ -547,22 +570,6 @@ fn request_poller_retry(instances: &[Instance], id: &str) {
     }
 }
 
-fn reload_skipped_from_disk(
-    profile: &str,
-    id: &str,
-    file_watch: &Arc<FileWatchService>,
-) -> Option<Rollback> {
-    let storage = Storage::new(profile, file_watch.clone()).ok()?;
-    let disk_insts = storage.load().ok()?;
-    let disk_inst = disk_insts.iter().find(|i| i.id == id)?;
-    Some(Rollback {
-        id: id.to_string(),
-        disk_sid: disk_inst.agent_session_id.clone(),
-        disk_failed_sid: disk_inst.resume_probe_failed_sid.clone(),
-        disk_omp_capture_generation: disk_inst.omp_capture_generation.clone(),
-    })
-}
-
 fn publish_tmux_env(
     instances: &[Instance],
     to_apply: &[(String, String)],
@@ -570,6 +577,12 @@ fn publish_tmux_env(
     filtered_ids: &HashSet<String>,
 ) {
     let touched_count = to_apply.len() + to_rollback.len() + filtered_ids.len();
+    if touched_count == 0 {
+        return;
+    }
+    let Some(live_tmux_names) = snapshot_live_tmux_names() else {
+        return;
+    };
     let mut set_batch: Vec<(String, String, String)> = Vec::with_capacity(touched_count);
     let mut unset_batch: Vec<(String, String)> = Vec::with_capacity(touched_count);
 
@@ -583,7 +596,7 @@ fn publish_tmux_env(
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             continue;
         };
-        let tmux_name = match inst.tmux_env_session_name() {
+        let tmux_name = match tmux_env_session_name_for_instance_id_in(&inst.id, &live_tmux_names) {
             Some(name) => name,
             None => continue,
         };
@@ -1240,5 +1253,45 @@ mod tests {
             newer_observation,
             "a late acknowledgement must not erase a newer observation"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn cli_capture_sleeps_instead_of_busy_spinning_on_persistent_failure() {
+        let temp = tempdir().unwrap();
+        let _guard = storage_home_guard(&temp);
+
+        // Instance is NOT seeded on disk so every persist returns SidWrite::Failed
+        // and the sticky mailbox retains the observation. Without the fix, the
+        // inner while loop spun at 100% CPU without sleeping until `deadline`.
+        let profile = "sync-cli-no-spin";
+        let mut inst = Instance::new("cli-no-spin-title", "/tmp/x");
+        inst.source_profile = profile.to_string();
+        inst.agent_session_id = None;
+        let sid = "019342ab-1234-7def-8901-abcdef123456";
+        attach_poller_with_update(&mut inst, sid);
+
+        let file_watch = FileWatchService::noop();
+        let outcome = drain_and_persist_session_ids(std::slice::from_mut(&mut inst), &file_watch);
+        assert!(outcome.touched(), "failed persist still marks filtered");
+        assert!(
+            !outcome.acknowledged_any(),
+            "failed persist must not report an acknowledged observation"
+        );
+
+        // With a short timeout, `capture_launched_session_id_blocking` sleeps
+        // rather than hammering storage continuously and exits cleanly.
+        let start = Instant::now();
+        capture_launched_session_id_blocking(
+            &mut inst,
+            &file_watch,
+            Duration::from_millis(250),
+            false,
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "should sleep via CLI_CAPTURE_POLL_INTERVAL rather than spinning"
+        );
+        assert_eq!(inst.agent_session_id, None);
     }
 }

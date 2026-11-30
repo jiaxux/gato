@@ -32,21 +32,24 @@ export function HooksTrustDialog({ onCreate, onLaunch, onDestroy, needsMcpTrust,
   const [confirming, setConfirming] = useState(false);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const mountedRef = useRef(true);
 
   const handleConfirm = useCallback(async () => {
     setConfirming(true);
     try {
       await onConfirm();
     } catch {
-      setConfirming(false);
+      if (mountedRef.current) setConfirming(false);
     }
   }, [onConfirm]);
 
   // Restore focus to the trigger on unmount, matching the other wizard dialogs.
   useEffect(() => {
+    mountedRef.current = true;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     confirmButtonRef.current?.focus();
     return () => {
+      mountedRef.current = false;
       previousFocusRef.current?.focus?.();
     };
   }, []);
@@ -54,7 +57,9 @@ export function HooksTrustDialog({ onCreate, onLaunch, onDestroy, needsMcpTrust,
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        onCancel();
+        e.preventDefault();
+        e.stopPropagation();
+        if (!confirming) onCancel();
         return;
       }
       if (e.key === "Enter") {
@@ -78,8 +83,12 @@ export function HooksTrustDialog({ onCreate, onLaunch, onDestroy, needsMcpTrust,
       aria-modal="true"
       aria-labelledby="hooks-trust-dialog-title"
       data-testid="hooks-trust-dialog"
-      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in"
-      onClick={onCancel}
+      data-local-keyboard-scope
+      tabIndex={-1}
+      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in outline-none"
+      onClick={() => {
+        if (!confirming) onCancel();
+      }}
     >
       <div
         className="bg-surface-800 border border-surface-700/50 rounded-lg w-[460px] max-w-[90vw] shadow-2xl animate-slide-up"

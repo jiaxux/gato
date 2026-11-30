@@ -13,7 +13,8 @@
 //! and unpacked into the tree. The worker is not launched here; that is #2095.
 //! A local source never fetches a release: its binary must already be present.
 
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -23,6 +24,27 @@ use gato_plugin_api::{PluginManifest, RuntimeSpec};
 use crate::github::{GitHubClient, GitHubClientConfig, GitHubError, DEFAULT_USER_AGENT};
 
 use super::source::PluginSource;
+
+/// Timeout for git subprocesses spawned during plugin fetch / update check.
+const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Maximum compressed bytes accepted when downloading a plugin release asset.
+const MAX_ASSET_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum decompressed bytes accepted when unpacking a `.tar.gz` plugin asset.
+const MAX_ASSET_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum number of entries allowed inside a plugin release asset archive.
+const MAX_ASSET_ARCHIVE_ENTRIES: usize = 4096;
+/// Cap upfront `Vec::with_capacity` per archive entry to prevent OOM on forged headers.
+const MAX_INITIAL_ENTRY_ALLOC: usize = 1024 * 1024;
+
+/// Build an unauthenticated [`GitHubClient`] pointed at `AOE_UPDATE_API_BASE`
+/// (or `https://api.github.com`). Shared by `fetch`, `discover`, and `changelog`.
+pub(super) fn github_client(timeout: Duration) -> std::result::Result<GitHubClient, GitHubError> {
+    GitHubClient::unauthenticated(GitHubClientConfig {
+        api_base: github_api_base(),
+        user_agent: DEFAULT_USER_AGENT.to_string(),
+        timeout,
+    })
+}
 
 /// A plugin fetched into a staging tree, not yet installed.
 pub struct FetchedPlugin {
@@ -158,27 +180,33 @@ fn read_manifest(tree: &Path) -> Result<(PluginManifest, Vec<u8>)> {
     Ok((manifest, bytes))
 }
 
-/// Run `git` with the given args, returning trimmed stdout. Surfaces stderr on
-/// failure and a clear hint when git is not installed.
-// ponytail: no explicit timeout; git fails on its own for unreachable remotes.
+/// Run `git` with the given args under a process-group timeout, returning
+/// trimmed stdout. Redacts any embedded URL credentials before surfacing errors.
 fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args).stdin(Stdio::null());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| anyhow!("failed to run git (is it installed and on PATH?): {e}"))?;
+    let redacted_args = || {
+        args.iter()
+            .map(|a| crate::git::redact_url_credentials(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let output = crate::process::run_with_timeout_process_group(&mut cmd, GIT_TIMEOUT)
+        .map_err(|e| anyhow!("failed to run git (is it installed and on PATH?): {e}"))?
+        .ok_or_else(|| {
+            anyhow!(
+                "git {} timed out after {}s",
+                redacted_args(),
+                GIT_TIMEOUT.as_secs()
+            )
+        })?;
     if !output.status.success() {
-        bail!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let stderr =
+            crate::git::redact_url_credentials(String::from_utf8_lossy(&output.stderr).trim());
+        bail!("git {} failed: {stderr}", redacted_args());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -198,13 +226,16 @@ pub fn ls_remote(url: &str, reference: Option<&str>) -> Result<String> {
         }
     }
     let target = reference.unwrap_or("HEAD");
+    if target.starts_with('-') {
+        bail!("invalid git ref {target:?}");
+    }
     // An annotated tag's peeled `^{}` commit is only emitted when the refspec
     // asks for it; without it ls-remote returns the tag object, which never
     // equals the commit the install checked out (a phantom "update available",
     // #2646). Request both so parse_ls_remote can prefer the peeled commit. A
     // branch or HEAD has no `^{}` to match, so the extra pattern is a no-op.
     let peeled = format!("{target}^{{}}");
-    let out = run_git(&["ls-remote", url, target, &peeled], None)?;
+    let out = run_git(&["ls-remote", "--", url, target, &peeled], None)?;
     parse_ls_remote(&out, target)
 }
 
@@ -214,11 +245,7 @@ pub fn ls_remote(url: &str, reference: Option<&str>) -> Result<String> {
 /// while any other API error propagates. Used by the default install path
 /// (no `@ref`) and the rolling update check.
 pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String>> {
-    let client = GitHubClient::unauthenticated(GitHubClientConfig {
-        api_base: github_api_base(),
-        user_agent: DEFAULT_USER_AGENT.to_string(),
-        timeout: Duration::from_secs(60),
-    })?;
+    let client = github_client(Duration::from_secs(60))?;
     match client.latest_release(owner, repo).await {
         Ok(release) => Ok(Some(release.tag_name)),
         Err(GitHubError::NotFound { .. }) => Ok(None),
@@ -255,6 +282,11 @@ fn path_arg(path: &Path) -> Result<&str> {
 /// return the resolved commit. A shallow clone of the ref is tried first; an
 /// arbitrary commit ref falls back to a full clone plus checkout.
 fn git_clone_checkout(url: &str, reference: Option<&str>, dest: &Path) -> Result<String> {
+    if let Some(reference) = reference {
+        if reference.starts_with('-') {
+            bail!("invalid git ref {reference:?}");
+        }
+    }
     let dest_str = path_arg(dest)?;
 
     // `core.autocrlf=false` keeps the checkout byte-for-byte as committed, so
@@ -301,8 +333,8 @@ fn git_clone_checkout(url: &str, reference: Option<&str>, dest: &Path) -> Result
             None,
         )?;
         if let Some(reference) = reference {
-            // `--` separates the revision from pathspecs so a ref that begins
-            // with a dash is not parsed as a flag.
+            // `reference` was already rejected if leading-`-`; trailing `--`
+            // keeps git from interpreting it as a pathspec.
             run_git(
                 &[
                     "-c",
@@ -322,18 +354,23 @@ fn git_clone_checkout(url: &str, reference: Option<&str>, dest: &Path) -> Result
     Ok(sha)
 }
 
-/// Recursively copy `src` into `dst`, skipping `.git` and rejecting symlinks.
+/// Recursively copy `src` into `dst`, skipping root-level `.git` and rejecting
+/// symlinks and non-regular files.
 ///
 /// A symlink is a hard error rather than a silent skip: `integrity::tree_hash`
 /// also rejects symlinks, so skipping one here would make the install-time hash
 /// disagree with the `aoe plugin hash` an author runs on the same directory
 /// (and following one risks escaping the tree).
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    copy_tree_inner(src, dst, true)
+}
+
+fn copy_tree_inner(src: &Path, dst: &Path, is_root: bool) -> Result<()> {
     std::fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
     for entry in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".git" {
+        if is_root && name == ".git" {
             continue;
         }
         let file_type = entry.file_type()?;
@@ -345,10 +382,15 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
                 from.display()
             );
         } else if file_type.is_dir() {
-            copy_tree(&from, &to)?;
-        } else {
+            copy_tree_inner(&from, &to, false)?;
+        } else if file_type.is_file() {
             std::fs::copy(&from, &to)
                 .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+        } else {
+            bail!(
+                "plugin source contains a non-regular file ({}); only regular files are allowed",
+                from.display()
+            );
         }
     }
     Ok(())
@@ -374,11 +416,7 @@ async fn download_release_binary(
         PluginSource::Local(_) => bail!("a release-binary worker requires a GitHub source"),
     };
 
-    let client = GitHubClient::unauthenticated(GitHubClientConfig {
-        api_base: github_api_base(),
-        user_agent: DEFAULT_USER_AGENT.to_string(),
-        timeout: Duration::from_secs(60),
-    })?;
+    let client = github_client(Duration::from_secs(60))?;
 
     let release = match requested_ref {
         Some(tag) => client
@@ -406,7 +444,7 @@ async fn download_release_binary(
         })?;
 
     let bytes = http_get_bytes(&asset.browser_download_url).await?;
-    let sha = sha256_hex(&bytes);
+    let sha = format!("sha256:{}", crate::checkpoints::sha256_hex(&bytes));
     install_asset_into(tree, &asset.name, bin, &bytes)?;
     Ok((release.tag_name.clone(), asset.name.clone(), sha))
 }
@@ -426,32 +464,80 @@ async fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
         .user_agent(DEFAULT_USER_AGENT)
         .timeout(Duration::from_secs(300))
         .build()?;
-    let response = client.get(url).send().await?;
+    let mut response = client.get(url).send().await?;
     let status = response.status();
     if !status.is_success() {
         bail!("downloading {url} failed: HTTP {status}");
     }
-    Ok(response.bytes().await?.to_vec())
+    if let Some(len) = response.content_length() {
+        if len > MAX_ASSET_DOWNLOAD_BYTES {
+            bail!(
+                "plugin asset {url} exceeds maximum download size ({len} > {MAX_ASSET_DOWNLOAD_BYTES} bytes)"
+            );
+        }
+    }
+    let initial_cap = response
+        .content_length()
+        .map(|len| len.min(MAX_INITIAL_ENTRY_ALLOC as u64) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await? {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > MAX_ASSET_DOWNLOAD_BYTES {
+            bail!(
+                "plugin asset {url} exceeds maximum download size ({MAX_ASSET_DOWNLOAD_BYTES} bytes)"
+            );
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(7 + digest.len() * 2);
-    out.push_str("sha256:");
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
+/// Ensure every existing path component between `tree` and `dest` is a real
+/// directory (not a symlink) so writing or creating parents inside `tree` can
+/// never escape the staging tree.
+fn ensure_no_symlink_components(tree: &Path, dest: &Path) -> Result<()> {
+    let rel = dest
+        .strip_prefix(tree)
+        .map_err(|_| anyhow!("path {} escapes plugin tree", dest.display()))?;
+    let mut cur = tree.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => cur.push(c),
+            Component::CurDir => continue,
+            _ => bail!("unsafe component in plugin path {}", dest.display()),
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to write through symlink {}", cur.display());
+            }
+        }
     }
-    out
+    Ok(())
+}
+
+/// Normalize a relative path inside a plugin tree into forward-slash normal
+/// components, rejecting empty paths, absolute paths, and `..`.
+fn normalized_tree_components(rel: &Path) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => out.push(c),
+            Component::CurDir => {}
+            _ => bail!(
+                "plugin path {:?} must be a relative path inside the plugin (no absolute path or `..`)",
+                rel.display()
+            ),
+        }
+    }
+    Ok(out)
 }
 
 /// Place a downloaded asset into the plugin tree. A `.tar.gz` archive is
-/// unpacked and `bin` (required) names the executable within; any other asset
-/// is treated as a raw binary written as `bin` (or the asset name). The result
-/// is made executable.
+/// unpacked manually (rejecting symlinks, hardlinks, non-regular files, path
+/// escapes, and overwrites of `aoe-plugin.toml` or pre-existing files) and
+/// `bin` (required) names the executable within; any other asset is treated as
+/// a raw binary written as `bin` (or the asset name). The result is made
+/// executable.
 fn install_asset_into(
     tree: &Path,
     asset_name: &str,
@@ -459,17 +545,137 @@ fn install_asset_into(
     bytes: &[u8],
 ) -> Result<()> {
     if asset_name.ends_with(".tar.gz") || asset_name.ends_with(".tgz") {
-        let decoder = flate2::read::GzDecoder::new(bytes);
-        let mut archive = tar::Archive::new(decoder);
-        archive
-            .unpack(tree)
-            .with_context(|| format!("unpacking {asset_name}"))?;
         let bin_rel =
             bin.ok_or_else(|| anyhow!("a release-binary archive asset must set `bin`"))?;
+        let decoder = flate2::read::GzDecoder::new(bytes).take(MAX_ASSET_DECOMPRESSED_BYTES + 1);
+        let mut archive = tar::Archive::new(decoder);
+        let mut entry_count = 0usize;
+        let mut total_extracted = 0u64;
+
+        for entry in archive
+            .entries()
+            .with_context(|| format!("unpacking {asset_name}"))?
+        {
+            entry_count += 1;
+            if entry_count > MAX_ASSET_ARCHIVE_ENTRIES {
+                bail!("plugin asset {asset_name} exceeds {MAX_ASSET_ARCHIVE_ENTRIES} entries");
+            }
+            let entry = entry.with_context(|| format!("reading entry in {asset_name}"))?;
+            let entry_type = entry.header().entry_type();
+            if !entry_type.is_file() && !entry_type.is_dir() {
+                bail!(
+                    "plugin asset {asset_name} contains disallowed non-regular entry ({entry_type:?})"
+                );
+            }
+            let raw_path = entry
+                .path()
+                .with_context(|| format!("invalid entry path in {asset_name}"))?
+                .into_owned();
+            let norm = normalized_tree_components(&raw_path)?;
+            if norm.as_os_str().is_empty() {
+                if entry_type.is_dir() {
+                    continue;
+                }
+                bail!("plugin asset {asset_name} contains empty file path");
+            }
+            if norm == Path::new("aoe-plugin.toml") {
+                bail!("plugin asset {asset_name} may not overwrite aoe-plugin.toml");
+            }
+            let dest = tree.join(&norm);
+            ensure_no_symlink_components(tree, &dest)?;
+
+            if entry_type.is_dir() {
+                std::fs::create_dir_all(&dest)
+                    .with_context(|| format!("creating {}", dest.display()))?;
+                continue;
+            }
+
+            let declared = entry
+                .header()
+                .size()
+                .with_context(|| format!("invalid entry size in {asset_name}"))?;
+            total_extracted = total_extracted.saturating_add(declared);
+            if total_extracted > MAX_ASSET_DECOMPRESSED_BYTES {
+                bail!(
+                    "plugin asset {asset_name} expands beyond {MAX_ASSET_DECOMPRESSED_BYTES} bytes"
+                );
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+                ensure_no_symlink_components(tree, parent)?;
+            }
+            if std::fs::symlink_metadata(&dest).is_ok() {
+                bail!(
+                    "plugin asset {asset_name} refuses to overwrite existing path {}",
+                    norm.display()
+                );
+            }
+            #[cfg(unix)]
+            let mode = entry.header().mode().unwrap_or(0o644);
+            let mut contents =
+                Vec::with_capacity(declared.min(MAX_INITIAL_ENTRY_ALLOC as u64) as usize);
+            entry
+                .take(declared.saturating_add(1))
+                .read_to_end(&mut contents)
+                .with_context(|| format!("reading {} from {asset_name}", norm.display()))?;
+            if contents.len() as u64 != declared {
+                bail!(
+                    "plugin asset {asset_name} entry {} size does not match header",
+                    norm.display()
+                );
+            }
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .with_context(|| format!("creating {}", dest.display()))?;
+            std::io::Write::write_all(&mut out, &contents)
+                .with_context(|| format!("writing {}", dest.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Mask away setuid/setgid/sticky and world-write bits.
+                let safe_mode = (mode & 0o755) | 0o600;
+                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(safe_mode))
+                    .with_context(|| format!("setting mode on {}", dest.display()))?;
+            }
+        }
+
+        let mut limited = archive.into_inner();
+        let mut drain = [0u8; 8192];
+        while limited.limit() > 0 {
+            match limited.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if limited.limit() == 0 {
+            bail!(
+                "plugin asset {asset_name} decompressed stream exceeds {MAX_ASSET_DECOMPRESSED_BYTES} bytes"
+            );
+        }
+
         ensure_executable(&safe_tree_path(tree, bin_rel)?)
     } else {
         let name = bin.unwrap_or(asset_name);
         let path = safe_tree_path(tree, name)?;
+        let norm = normalized_tree_components(Path::new(name))?;
+        if norm == Path::new("aoe-plugin.toml") {
+            bail!("plugin binary path may not overwrite aoe-plugin.toml");
+        }
+        ensure_no_symlink_components(tree, &path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+            ensure_no_symlink_components(tree, parent)?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!("refusing to overwrite non-regular path {}", path.display());
+            }
+        }
         std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
         ensure_executable(&path)
     }
@@ -480,39 +686,41 @@ fn install_asset_into(
 /// absolute path or a `..` component must not turn install into an arbitrary
 /// write or chmod outside the staging dir.
 fn safe_tree_path(tree: &Path, rel: &str) -> Result<PathBuf> {
-    use std::path::Component;
-    let candidate = Path::new(rel);
-    let safe = candidate
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-    if !safe || candidate.as_os_str().is_empty() {
+    let norm = normalized_tree_components(Path::new(rel))?;
+    if norm.as_os_str().is_empty() {
         bail!("plugin path {rel:?} must be a relative path inside the plugin (no absolute path or `..`)");
     }
-    Ok(tree.join(candidate))
+    Ok(tree.join(norm))
 }
 
 #[cfg(unix)]
 fn ensure_executable(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if !path.exists() {
-        bail!(
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        anyhow!(
             "expected binary {} missing after extraction",
             path.display()
-        );
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("expected binary {} is not a regular file", path.display());
     }
-    let mut perms = std::fs::metadata(path)?.permissions();
-    perms.set_mode(perms.mode() | 0o755);
+    let mut perms = meta.permissions();
+    perms.set_mode((perms.mode() & 0o777) | 0o755);
     std::fs::set_permissions(path, perms)
         .with_context(|| format!("making {} executable", path.display()))
 }
 
 #[cfg(not(unix))]
 fn ensure_executable(path: &Path) -> Result<()> {
-    if !path.exists() {
-        bail!(
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        anyhow!(
             "expected binary {} missing after extraction",
             path.display()
-        );
+        )
+    })?;
+    if !meta.is_file() {
+        bail!("expected binary {} is not a regular file", path.display());
     }
     Ok(())
 }
@@ -661,5 +869,68 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("symlink"), "got: {err}");
+    }
+
+    fn build_tar_gz(
+        add_entries: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>),
+    ) -> Vec<u8> {
+        let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        add_entries(&mut builder);
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn install_asset_into_rejects_tar_symlink_and_manifest_overwrite() {
+        // 1. Archive containing a symlink must be rejected.
+        let symlink_tgz = build_tar_gz(|b| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            hdr.set_cksum();
+            b.append_link(&mut hdr, "bin/worker", "/etc/passwd")
+                .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let err = install_asset_into(
+            dir.path(),
+            "worker.tar.gz",
+            Some("bin/worker"),
+            &symlink_tgz,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("non-regular"), "got: {err}");
+
+        // 2. Archive attempting to overwrite aoe-plugin.toml must be rejected.
+        let overwrite_tgz = build_tar_gz(|b| {
+            let data = b"evil manifest";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "aoe-plugin.toml", &data[..])
+                .unwrap();
+        });
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(dir2.path().join("aoe-plugin.toml"), b"original").unwrap();
+        let err = install_asset_into(dir2.path(), "worker.tar.gz", Some("worker"), &overwrite_tgz)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("aoe-plugin.toml"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(dir2.path().join("aoe-plugin.toml")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn install_asset_into_creates_parent_dirs_for_nested_raw_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        install_asset_into(dir.path(), "worker-raw", Some("bin/worker"), b"#!/bin/sh\n").unwrap();
+        assert!(dir.path().join("bin/worker").is_file());
     }
 }

@@ -135,29 +135,21 @@ impl ContainerRuntime {
                 Ok(true)
             }
             RuntimeKind::AppleContainer => {
-                // Apple Container's `inspect` returns success(0) for
-                // non-existent containers, so we use `logs` which properly
-                // fails for missing containers. APPLE_MISSING captures
-                // Apple's absent-container stderr (from `rm/delete`);
-                // not_found_markers / daemon_down_markers /
-                // permission_denied_markers on RuntimeBase::APPLE_CONTAINER
-                // key off Apple's not-found style and are expected to match
-                // `logs` stderr by substring, though `logs` stderr has not
-                // been captured as a fixture. Switching argv here (or
-                // tightening the markers) needs new fixtures. Same
-                // silent-break risk as the Docker/Podman pinning comment
-                // above. See #2596.
-                // TODO: verify Apple `container logs` semantics on
-                //       stopped-but-existing containers (cf. #2730 for
-                //       fixture capture).
+                // Probe via `container inspect <name>` rather than `container logs`
+                // so existence checks never buffer full container logs in RAM.
+                // Newer CLI builds exit non-zero for absent containers (handled by
+                // `classify_probe_failure`); older builds exit 0 with an empty JSON
+                // array `[]`, which `apple_container_inspect_exists` maps to `Ok(false)`.
                 let mut cmd = self.base.command();
-                cmd.args(["logs", name]);
+                cmd.args(["inspect", name]);
                 let output = self.base.probe_output(&mut cmd)?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     return self.base.classify_probe_failure(&stderr);
                 }
-                Ok(true)
+                let payload: Value = serde_json::from_slice(&output.stdout)
+                    .map_err(|e| DockerError::InspectFailed(e.to_string()))?;
+                Self::apple_container_inspect_exists(&payload)
             }
         }
     }
@@ -222,6 +214,15 @@ impl ContainerRuntime {
     /// still Err, never Ok(false): a silently unparsed status would route to
     /// Probe::NotRunning, the exact fail-open swallowing-existence-probe
     /// hole (#2596) that the previous string-only guard existed to close.
+    fn apple_container_inspect_exists(payload: &Value) -> Result<bool> {
+        match payload.as_array() {
+            Some(items) => Ok(!items.is_empty()),
+            None => Err(DockerError::InspectFailed(
+                "apple container inspect: expected JSON array".into(),
+            )),
+        }
+    }
+
     fn apple_container_inspect_state(out_json: &Value) -> Result<&str> {
         let Some(status) = out_json.pointer("/0/status") else {
             return Err(DockerError::InspectFailed(
@@ -808,5 +809,15 @@ mod tests {
             &["claude".to_string()],
         );
         assert_eq!(argv, ["docker", "exec", "aoe-sandbox-test1234", "claude"]);
+    }
+
+    #[test]
+    fn apple_container_inspect_exists_classifies_json_payloads() {
+        assert!(!ContainerRuntime::apple_container_inspect_exists(&serde_json::json!([])).unwrap());
+        assert!(ContainerRuntime::apple_container_inspect_exists(
+            &serde_json::json!([{ "status": "stopped" }])
+        )
+        .unwrap());
+        assert!(ContainerRuntime::apple_container_inspect_exists(&serde_json::json!({})).is_err());
     }
 }

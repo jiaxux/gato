@@ -521,6 +521,26 @@ fn assemble_usage_snapshot(
     }
 }
 
+fn telemetry_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .user_agent(concat!("agent-of-empires/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(SEND_TIMEOUT)
+                .build()
+            {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::debug!(target: "telemetry", "failed to build client: {e}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 /// POST a serialized event to the endpoint. Returns `true` only on a *confirmed*
 /// delivery: a transport-level `Ok` whose HTTP status is a 2xx. A transport error
 /// OR a non-success status (4xx/5xx, e.g. a rejected `X-Telemetry-Key` or a
@@ -530,17 +550,8 @@ fn assemble_usage_snapshot(
 /// and the overall [`SEND_TIMEOUT`] so a down endpoint can never delay the caller.
 async fn post<T: serde::Serialize>(event: &T) -> bool {
     let endpoint = endpoint();
-    let client = match reqwest::Client::builder()
-        .user_agent(concat!("agent-of-empires/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(SEND_TIMEOUT)
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::debug!(target: "telemetry", "failed to build client: {e}");
-            return false;
-        }
+    let Some(client) = telemetry_http_client() else {
+        return false;
     };
     match client
         .post(&endpoint)
@@ -619,30 +630,56 @@ pub fn build_cli_usage() -> Option<CliUsage> {
 /// intact for the next invocation to retry (bounded by `CLI_USAGE_RETRY_GAP`).
 /// Awaited with a hard timeout so a dead endpoint can never hang the CLI's exit.
 pub async fn track_cli_command(name: &str) {
-    // Cheap non-creating gate first: opt-in creates the app dir, so its absence
-    // means the install cannot be opted in, and we must not create it here.
-    if !crate::session::app_dir_exists() || !is_opted_in() {
-        return;
-    }
-    // Always record the command; this is a lock-protected RMW that also opens
-    // the window on the first command since the last flush.
-    state::record_cli_command(name);
-    // Throttle the flush to the daily slot (with a bounded retry while a send
-    // keeps failing); the per-command counts keep accumulating on disk until
-    // a send is confirmed.
-    if !cli_usage_due(CLI_USAGE_MIN_GAP, CLI_USAGE_RETRY_GAP) {
-        return;
-    }
-    let Some(event) = build_cli_usage() else {
+    let cmd_name = name.to_string();
+    // Offload sync config/flock/telemetry.json I/O off the Tokio worker thread,
+    // checking opt-in once and recording + snapshotting under a single flock.
+    let prepared = tokio::task::spawn_blocking(move || {
+        // Cheap non-creating gate first: opt-in creates the app dir, so its absence
+        // means the install cannot be opted in, and we must not create it here.
+        if !crate::session::app_dir_exists() || !is_opted_in() {
+            return None;
+        }
+        state::record_cli_command_and_prepare_flush(
+            &cmd_name,
+            CLI_USAGE_MIN_GAP,
+            CLI_USAGE_RETRY_GAP,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((install_id, command_counts, window_start)) = prepared else {
         return;
     };
+
+    let reported_counts = command_counts.clone();
+    let window_start = window_start
+        .map(|w| w.to_rfc3339())
+        .unwrap_or_else(now_rfc3339);
+    let event = CliUsage {
+        schema: SCHEMA_VERSION,
+        event: "cli_usage",
+        install_id,
+        sent_at: now_rfc3339(),
+        surface: Surface::Cli,
+        aoe_version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        window_start,
+        command_counts,
+    };
+
     let confirmed = matches!(
         tokio::time::timeout(SEND_TIMEOUT, post(&event)).await,
         Ok(true)
     );
     // Stamp the attempt always; on a confirmed 2xx also claim the daily slot and
-    // clear the reported counts/window. A failed send leaves both intact to retry.
-    record_cli_usage_flush(confirmed);
+    // subtract only the reported counts so concurrent commands survive.
+    let _ = tokio::task::spawn_blocking(move || {
+        state::record_cli_usage_flush_reported(confirmed, &reported_counts);
+    })
+    .await;
 }
 
 /// Fingerprint of the last `usage_snapshot` whose send we initiated this

@@ -150,10 +150,36 @@ fn relocate_events_db(app_dir: &Path) -> Result<()> {
         None
     };
     if let Some(t) = src_events {
-        conn.execute_batch(&format!(
-            "INSERT OR IGNORE INTO acp_events (session_id, seq, event_json, created_at)
-             SELECT session_id, seq, event_json, created_at FROM src.{t};"
-        ))?;
+        let dest_has_discriminant = table_has_column(&conn, "main", "acp_events", "discriminant")?;
+        if dest_has_discriminant {
+            let src_has_discriminant = table_has_column(&conn, "src", t, "discriminant")?;
+            let derived = "CASE \
+                WHEN instr(event_json, '\"') > 0 \
+                     AND instr(substr(event_json, instr(event_json, '\"') + 1), '\"') > 0 \
+                THEN substr( \
+                    event_json, \
+                    instr(event_json, '\"') + 1, \
+                    instr(substr(event_json, instr(event_json, '\"') + 1), '\"') - 1 \
+                ) \
+                ELSE '' \
+            END";
+            let disc_expr = if src_has_discriminant {
+                format!("COALESCE(discriminant, {derived})")
+            } else {
+                derived.to_string()
+            };
+            conn.execute_batch(&format!(
+                "INSERT OR IGNORE INTO acp_events
+                    (session_id, seq, event_json, created_at, discriminant)
+                 SELECT session_id, seq, event_json, created_at, {disc_expr}
+                 FROM src.{t};"
+            ))?;
+        } else {
+            conn.execute_batch(&format!(
+                "INSERT OR IGNORE INTO acp_events (session_id, seq, event_json, created_at)
+                 SELECT session_id, seq, event_json, created_at FROM src.{t};"
+            ))?;
+        }
     }
     let src_att = if table_exists(&conn, "src", "cockpit_attachments")? {
         Some("cockpit_attachments")
@@ -192,6 +218,20 @@ fn table_exists(conn: &rusqlite::Connection, schema: &str, table: &str) -> Resul
     let n: i64 = conn.query_row(
         &format!("SELECT COUNT(*) FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?1"),
         [table],
+        |row| row.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn table_has_column(
+    conn: &rusqlite::Connection,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM {schema}.pragma_table_info('{table}') WHERE name = ?1"),
+        [column],
         |row| row.get(0),
     )?;
     Ok(n > 0)
@@ -476,5 +516,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 2, "both orphaned rows must be merged into acp_events");
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn relocates_events_db_merge_backfills_discriminant_when_dest_has_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("cockpit_events.db");
+        let new = dir.path().join("acp_events.db");
+        {
+            let oc = rusqlite::Connection::open(&old).unwrap();
+            oc.execute_batch(
+                "CREATE TABLE cockpit_events (session_id TEXT, seq INTEGER, event_json TEXT, created_at INTEGER, PRIMARY KEY (session_id, seq));
+                 INSERT INTO cockpit_events VALUES ('s1', 1, '{\"TurnComplete\":{}}', 10), ('s1', 2, '\"Ready\"', 20);",
+            )
+            .unwrap();
+            let schema = crate::events::Schema::new("acp").unwrap();
+            let _nc = crate::events::open(&new, &schema).unwrap();
+        }
+
+        relocate_events_db(dir.path()).unwrap();
+
+        let schema = crate::events::Schema::new("acp").unwrap();
+        let conn = crate::events::open(&new, &schema).unwrap();
+        let latest = crate::events::latest_by_discriminant(&conn, &schema, "s1", "TurnComplete");
+        assert_eq!(latest, Some((1, r#"{"TurnComplete":{}}"#.to_string())));
+        let unit = crate::events::latest_by_discriminant(&conn, &schema, "s1", "Ready");
+        assert_eq!(unit, Some((2, r#""Ready""#.to_string())));
     }
 }

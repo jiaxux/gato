@@ -109,10 +109,8 @@ fn acp_command_fields(
     data_dir: Option<&std::path::Path>,
 ) -> (Option<String>, Vec<String>) {
     let substitute = |value: &str| match data_dir {
-        Some(dir) if value.contains("${aoe_data_dir}") => {
-            value.replace("${aoe_data_dir}", &dir.to_string_lossy())
-        }
-        _ => value.to_string(),
+        Some(dir) => crate::acp::substitute_data_dir(value, dir),
+        None => value.to_string(),
     };
     match spec {
         Some(spec) => {
@@ -227,29 +225,40 @@ pub struct SettingsQuery {
 pub async fn get_settings(
     axum::extract::Query(query): axum::extract::Query<SettingsQuery>,
 ) -> impl IntoResponse {
-    let config_result = if let Some(ref profile_name) = query.profile {
-        crate::session::resolve_config(profile_name)
-    } else {
-        crate::session::Config::load()
-    };
+    if let Some(ref profile_name) = query.profile {
+        if let Err(e) = validate_profile_name(profile_name) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "validation_failed", "message": e})),
+            )
+                .into_response();
+        }
+    }
+    let profile = query.profile;
+    let config_result = tokio::task::spawn_blocking(move || {
+        if let Some(ref profile_name) = profile {
+            crate::session::resolve_config(profile_name)
+        } else {
+            crate::session::Config::load()
+        }
+    })
+    .await;
 
     match config_result {
-        Ok(config) => match serde_json::to_value(&config) {
-            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-            Err(e) => {
-                tracing::error!(target: "http.api.system", "Settings serialization failed: {}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "serialize_failed", "message": "Failed to serialize settings"})),
-                )
-                    .into_response()
-            }
-        },
-        Err(e) => {
+        Ok(Ok(config)) => (StatusCode::OK, Json(config)).into_response(),
+        Ok(Err(e)) => {
             tracing::error!(target: "http.api.system", "Settings load failed: {}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "load_failed", "message": "Failed to load settings"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.system", "Settings load panicked: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "internal", "message": "Internal server error"})),
             )
                 .into_response()
         }
@@ -279,13 +288,7 @@ pub async fn update_settings(
         return resp;
     }
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(mut body) = match body {
         Ok(b) => b,
@@ -334,7 +337,18 @@ pub async fn update_settings(
             Ok(())
         })
         .and_then(|inner| inner)?;
-        Ok::<_, anyhow::Error>(crate::session::Config::load_or_warn())
+        let config = crate::session::Config::load_or_warn();
+        // Settings touched [logging]? Apply the new filter live to
+        // the daemon + persist runtime_filter so acp runners pick
+        // it up via the notify watcher.
+        if let Ok(app_dir) = crate::session::get_app_dir() {
+            crate::logging::apply_persisted_config(
+                &config.logging.default_level,
+                &config.logging.targets,
+                &app_dir,
+            );
+        }
+        Ok::<_, anyhow::Error>(config)
     })
     .await;
 
@@ -344,16 +358,6 @@ pub async fn update_settings(
                 config.session.approval_autopilot,
                 std::sync::atomic::Ordering::Release,
             );
-            // Settings touched [logging]? Apply the new filter live to
-            // the daemon + persist runtime_filter so acp runners pick
-            // it up via the notify watcher.
-            if let Ok(app_dir) = crate::session::get_app_dir() {
-                crate::logging::apply_persisted_config(
-                    &config.logging.default_level,
-                    &config.logging.targets,
-                    &app_dir,
-                );
-            }
             // Tell each touched plugin's worker its settings changed (#2897),
             // after the durable write. Best-effort; config.get is the fallback.
             #[cfg(feature = "serve")]
@@ -362,17 +366,7 @@ pub async fn update_settings(
                     host.emit_settings_changed(&plugin_changes).await;
                 }
             }
-            match serde_json::to_value(&config) {
-                Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-                Err(e) => {
-                    tracing::error!(target: "http.api.system", "Settings serialization failed: {}", e);
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({"error": "serialize_failed", "message": "Failed to serialize settings"})),
-                    )
-                        .into_response()
-                }
-            }
+            (StatusCode::OK, Json(config)).into_response()
         }
         Ok(Err(e)) => {
             tracing::warn!(target: "http.api.system", "Settings update failed: {}", e);
@@ -485,13 +479,7 @@ pub async fn update_theme(
     body: Result<Json<ThemePatch>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(mut patch) = match body {
         Ok(b) => b,
@@ -502,25 +490,25 @@ pub async fn update_theme(
     if state.cityhall_mode {
         patch.color_mode = None;
     }
-    // Reject an unknown theme name so a typo can't repaint to the `default`
-    // fallback. Empty is allowed (clears back to the default builtin).
-    if let Some(name) = &patch.name {
-        if !name.is_empty()
-            && !crate::tui::styles::available_themes()
-                .iter()
-                .any(|t| t == name)
-        {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "unknown_theme",
-                    "message": format!("Unknown theme '{name}'"),
-                })),
-            )
-                .into_response();
-        }
+    enum UpdateThemeError {
+        UnknownTheme(String),
+        UpdateFailed(anyhow::Error),
     }
+
     let result = tokio::task::spawn_blocking(move || {
+        // Reject an unknown theme name so a typo can't repaint to the `default`
+        // fallback. Empty is allowed (clears back to the default builtin).
+        // Run inside `spawn_blocking` because `available_themes()` scans the
+        // custom themes directory on disk.
+        if let Some(name) = &patch.name {
+            if !name.is_empty()
+                && !crate::tui::styles::available_themes()
+                    .iter()
+                    .any(|t| t == name)
+            {
+                return Err(UpdateThemeError::UnknownTheme(name.clone()));
+            }
+        }
         // `update_config` re-loads via `Config::load()` (not `load_or_warn`),
         // so a corrupt config.toml surfaces as an error instead of being
         // silently replaced with defaults, wiping every other setting, just
@@ -533,9 +521,10 @@ pub async fn update_theme(
                 config.theme.color_mode = mode;
             }
             config.effective_theme_name()
-        })?;
+        })
+        .map_err(UpdateThemeError::UpdateFailed)?;
         let colors = crate::session::config::resolve_theme_colors();
-        Ok::<_, anyhow::Error>(crate::tui::styles::resolve_theme_with_overrides(
+        Ok(crate::tui::styles::resolve_theme_with_overrides(
             &theme_name,
             &colors,
         ))
@@ -543,18 +532,16 @@ pub async fn update_theme(
     .await;
 
     match result {
-        Ok(Ok(resolved)) => match serde_json::to_value(&resolved) {
-            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-            Err(e) => {
-                tracing::error!(target: "http.api.system", "theme serialization failed: {}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "serialize_failed", "message": "Failed to serialize theme"})),
-                )
-                    .into_response()
-            }
-        },
-        Ok(Err(e)) => {
+        Ok(Ok(resolved)) => (StatusCode::OK, Json(resolved)).into_response(),
+        Ok(Err(UpdateThemeError::UnknownTheme(name))) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "unknown_theme",
+                "message": format!("Unknown theme '{name}'"),
+            })),
+        )
+            .into_response(),
+        Ok(Err(UpdateThemeError::UpdateFailed(e))) => {
             tracing::warn!(target: "http.api.system", "theme update failed: {}", e);
             (
                 StatusCode::BAD_REQUEST,
@@ -584,13 +571,7 @@ pub async fn update_theme(
 /// `config.toml`, so a corrupt global config can never block this flag.
 pub async fn mark_web_tour_seen(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
 
     let result = tokio::task::spawn_blocking(|| {
@@ -707,13 +688,7 @@ pub async fn mark_tip_seen(
     body: Result<Json<MarkTipSeenBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(MarkTipSeenBody { id }) = match body {
         Ok(b) => b,
@@ -774,13 +749,7 @@ pub async fn set_show_tips(
     body: Result<Json<SetShowTipsBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(SetShowTipsBody { enabled }) = match body {
         Ok(b) => b,
@@ -835,13 +804,7 @@ pub async fn dismiss_update(
     body: Result<Json<DismissUpdateBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(body) = match body {
         Ok(b) => b,
@@ -894,7 +857,7 @@ pub async fn get_web_ui_state(State(_state): State<Arc<AppState>>) -> impl IntoR
     })
     .await;
     match result {
-        Ok(Ok(map)) => (StatusCode::OK, Json(serde_json::json!(map))).into_response(),
+        Ok(Ok(map)) => (StatusCode::OK, Json(map)).into_response(),
         // Best-effort: an unreadable config yields an empty blob rather than an
         // error, so the dashboard just falls back to its localStorage cache.
         _ => (StatusCode::OK, Json(serde_json::json!({}))).into_response(),
@@ -915,13 +878,7 @@ pub async fn patch_web_ui_state(
     >,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(patch) = match body {
         Ok(b) => b,
@@ -996,13 +953,7 @@ pub async fn mark_volume_ignores_globs_acknowledged(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
 
     let result = tokio::task::spawn_blocking(|| {
@@ -1040,12 +991,13 @@ pub async fn mark_volume_ignores_globs_acknowledged(
 // --- Themes ---
 
 pub async fn list_themes() -> Json<Vec<String>> {
-    Json(
-        crate::tui::styles::available_themes()
-            .into_iter()
-            .map(|s| s.to_string())
-            .collect(),
-    )
+    let themes = tokio::task::spawn_blocking(crate::tui::styles::available_themes)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(target: "http.api.system", "list_themes task panicked: {e}");
+            Vec::new()
+        });
+    Json(themes)
 }
 
 /// Upper bound on the `:name` path segment for `/api/themes/:name`.
@@ -1231,6 +1183,73 @@ fn skip_git_probe(parent: &std::path::Path, name: &str, home: Option<&std::path:
     }
 }
 
+fn browse_directory(
+    query: BrowseQuery,
+    home: Option<std::path::PathBuf>,
+) -> Result<BrowseResponse, &'static str> {
+    let limit = query.limit.unwrap_or(100);
+    let filter = query.filter.map(|f| f.trim().to_lowercase());
+    let path = std::path::Path::new(&query.path);
+    let canonical = path.canonicalize().map_err(|_| "Path does not exist")?;
+
+    if !canonical.is_dir() {
+        return Err("Path is not a directory");
+    }
+
+    // Security: fail closed if the user's home directory cannot be determined
+    // or resolved, and canonicalize `home` before prefix/equality checks so a
+    // symlinked `$HOME` (e.g. `/var/...` -> `/private/var/...` on macOS) matches
+    // both the containment check and `skip_git_probe`.
+    let home = home.ok_or("Could not determine home directory")?;
+    let canonical_home = home
+        .canonicalize()
+        .map_err(|_| "Could not resolve home directory")?;
+    if !canonical.starts_with(&canonical_home) {
+        return Err("Path is outside the home directory");
+    }
+
+    let mut entries: Vec<DirEntry> = Vec::new();
+    let read_dir = std::fs::read_dir(&canonical).map_err(|_| "Cannot read directory")?;
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !query.show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let entry_path = entry.path();
+        let is_dir = entry_path.is_dir();
+        if !is_dir {
+            continue;
+        }
+        if let Some(filter) = filter.as_deref() {
+            if !filter.is_empty() && !name.to_lowercase().contains(filter) {
+                continue;
+            }
+        }
+        // Probing `.git` inside a directory opens it, which on macOS
+        // triggers a TCC permission prompt. Skip the probe for the
+        // standard system folders directly under $HOME (Downloads,
+        // Desktop, Music, Pictures, etc.); none of them is ever a repo.
+        let is_git_repo = if skip_git_probe(&canonical, &name, Some(&canonical_home)) {
+            false
+        } else {
+            entry_path.join(".git").exists()
+        };
+        entries.push(DirEntry {
+            name,
+            path: entry_path.to_string_lossy().to_string(),
+            is_dir,
+            is_git_repo,
+        });
+    }
+    // Cached: avoids re-allocating the lowercase String on every comparison
+    // (sort_by_key calls the keyfn O(n log n) times, sort_by_cached_key calls it O(n)).
+    entries.sort_by_cached_key(|e| e.name.to_lowercase());
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
+    Ok(BrowseResponse { entries, has_more })
+}
+
 pub async fn browse_filesystem(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<BrowseQuery>,
@@ -1238,69 +1257,11 @@ pub async fn browse_filesystem(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let result = tokio::task::spawn_blocking(move || {
-        let limit = query.limit.unwrap_or(100);
-        let filter = query.filter.map(|f| f.trim().to_lowercase());
-        let path = std::path::Path::new(&query.path);
-        let canonical = path.canonicalize().map_err(|_| "Path does not exist")?;
-
-        if !canonical.is_dir() {
-            return Err("Path is not a directory");
-        }
-
-        let home = dirs::home_dir();
-        // Security: restrict browsing to the user's home directory
-        if let Some(home) = &home {
-            if !canonical.starts_with(home) {
-                return Err("Path is outside the home directory");
-            }
-        }
-
-        let mut entries: Vec<DirEntry> = Vec::new();
-        let read_dir = std::fs::read_dir(&canonical).map_err(|_| "Cannot read directory")?;
-
-        for entry in read_dir.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !query.show_hidden && name.starts_with('.') {
-                continue;
-            }
-            let entry_path = entry.path();
-            let is_dir = entry_path.is_dir();
-            if !is_dir {
-                continue;
-            }
-            if let Some(filter) = filter.as_deref() {
-                if !filter.is_empty() && !name.to_lowercase().contains(filter) {
-                    continue;
-                }
-            }
-            // Probing `.git` inside a directory opens it, which on macOS
-            // triggers a TCC permission prompt. Skip the probe for the
-            // standard system folders directly under $HOME (Downloads,
-            // Desktop, Music, Pictures, etc.); none of them is ever a repo.
-            let is_git_repo = if skip_git_probe(&canonical, &name, home.as_deref()) {
-                false
-            } else {
-                entry_path.join(".git").exists()
-            };
-            entries.push(DirEntry {
-                name,
-                path: entry_path.to_string_lossy().to_string(),
-                is_dir,
-                is_git_repo,
-            });
-        }
-        // Cached: avoids re-allocating the lowercase String on every comparison
-        // (sort_by_key calls the keyfn O(n log n) times, sort_by_cached_key calls it O(n)).
-        entries.sort_by_cached_key(|e| e.name.to_lowercase());
-        let has_more = entries.len() > limit;
-        entries.truncate(limit);
-        Ok(BrowseResponse { entries, has_more })
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || browse_directory(query, dirs::home_dir())).await;
 
     match result {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap())).into_response(),
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(Err(msg)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "browse_failed", "message": msg})),
@@ -1475,7 +1436,15 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
     let passphrase_enabled = state.login_manager.is_enabled();
     let auth_mode =
         crate::server::resolve_auth_mode(&state.token_manager, &state.login_manager).await;
-    let acp_cfg = crate::session::profile_config::resolve_config_or_warn(&state.profile).acp;
+    let profile_for_cfg = state.profile.clone();
+    let acp_cfg = tokio::task::spawn_blocking(move || {
+        crate::session::profile_config::resolve_config_or_warn(&profile_for_cfg).acp
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(target: "http.api.system", "get_about config load panicked: {e}");
+        crate::session::Config::default().acp
+    });
     let acp_show_tool_durations = acp_cfg.show_tool_durations;
     let acp_replay_events = acp_cfg.replay_events;
     let acp_compaction_reminder = acp_cfg.compaction_reminder;
@@ -1537,7 +1506,15 @@ pub struct UpdateStatusResponse {
 }
 
 pub async fn get_update_status(State(state): State<Arc<AppState>>) -> Json<UpdateStatusResponse> {
-    let cfg = crate::session::profile_config::resolve_config_or_warn(&state.profile);
+    let profile_for_cfg = state.profile.clone();
+    let cfg = tokio::task::spawn_blocking(move || {
+        crate::session::profile_config::resolve_config_or_warn(&profile_for_cfg)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(target: "http.api.system", "get_update_status config load panicked: {e}");
+        crate::session::Config::default()
+    });
     let current = env!("CARGO_PKG_VERSION").to_string();
     let mode = cfg.updates.update_check_mode;
 
@@ -1598,13 +1575,7 @@ pub async fn create_profile(
     body: Result<Json<CreateProfileBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     // Profiles are hidden entirely in CityHall (no picker, no CRUD UI).
     if let Some(resp) = super::cityhall_block(&state) {
@@ -1647,13 +1618,7 @@ pub async fn delete_profile(
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     // Profiles are hidden entirely in CityHall (no picker, no CRUD UI).
     if let Some(resp) = super::cityhall_block(&state) {
@@ -1705,13 +1670,7 @@ pub async fn rename_profile(
     body: Result<Json<RenameProfileBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     // Profiles are hidden entirely in CityHall (no picker, no CRUD UI).
     if let Some(resp) = super::cityhall_block(&state) {
@@ -1732,6 +1691,13 @@ pub async fn rename_profile(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "validation_failed", "message": e})),
+        )
+            .into_response();
+    }
+    if name == state.profile {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "active_profile", "message": "Cannot rename the active profile"})),
         )
             .into_response();
     }
@@ -1768,13 +1734,7 @@ pub async fn default_profile(
     body: Result<Json<DefaultProfileBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     // Profiles are hidden entirely in CityHall (no picker, no CRUD UI).
     if let Some(resp) = super::cityhall_block(&state) {
@@ -1901,13 +1861,7 @@ pub async fn update_profile_settings(
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(mut body) = match body {
         Ok(b) => b,
@@ -1956,6 +1910,11 @@ pub async fn update_profile_settings(
     }
 
     let result = tokio::task::spawn_blocking(move || {
+        // Load existing profile overrides BEFORE touching anything, propagating
+        // parse/IO errors instead of defaulting: `load_profile_config` already
+        // returns `Ok(Default)` when `config.toml` is missing, so an `Err` here
+        // means a corrupt/unreadable file we must not silently wipe.
+        let config = crate::session::load_profile_config(&name)?;
         // The `logging` section is process-global (no profile overrides
         // for v1), so peel it off the patch and write it into the
         // global Config. Everything else stays a per-profile override.
@@ -1995,7 +1954,6 @@ pub async fn update_profile_settings(
             }
         }
 
-        let config = crate::session::load_profile_config(&name).unwrap_or_default();
         let mut current = serde_json::to_value(&config)?;
         // Apply each validated leaf onto the sparse override object. A null
         // clears the override (revert to inheriting the global); anything else
@@ -2039,14 +1997,7 @@ pub async fn update_profile_settings(
     .await;
 
     match result {
-        Ok(Ok(config)) => match serde_json::to_value(&config) {
-            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "serialize_failed", "message": e.to_string()})),
-            )
-                .into_response(),
-        },
+        Ok(Ok(config)) => (StatusCode::OK, Json(config)).into_response(),
         Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "update_failed", "message": e.to_string()})),
@@ -2063,7 +2014,13 @@ pub async fn update_profile_settings(
 // --- Sounds ---
 
 pub async fn list_sounds() -> Json<Vec<String>> {
-    Json(crate::sound::list_available_sounds())
+    let sounds = tokio::task::spawn_blocking(crate::sound::list_available_sounds)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(target: "http.api.system", "list_sounds task panicked: {e}");
+            Vec::new()
+        });
+    Json(sounds)
 }
 
 /// Serve a sound file by name so the acp's browser-side approval
@@ -2469,5 +2426,166 @@ mod tests {
         // empty rather than just "not /etc/passwd".
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
         assert!(body.is_empty(), "unexpected body bytes: {body:?}");
+    }
+
+    #[tokio::test]
+    async fn get_settings_rejects_traversal_profile_names() {
+        for bad in ["../etc", "..", "foo/bar", ".hidden", ""] {
+            let resp = get_settings(axum::extract::Query(SettingsQuery {
+                profile: Some(bad.to_string()),
+            }))
+            .await
+            .into_response();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "profile {bad:?} must be rejected with 400"
+            );
+            let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"], "validation_failed", "profile {bad:?}");
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn update_profile_settings_fails_without_wiping_corrupt_profile_config() {
+        use crate::session::test_support::isolate_app_dir;
+
+        let _app_dir = isolate_app_dir();
+        let profile = "corrupt_prof";
+        crate::session::create_profile(profile).unwrap();
+        let cfg_path = crate::session::profile_config::get_profile_config_path(profile).unwrap();
+        let corrupt_contents = "[[not valid toml ===\nkeep_me = true\n";
+        std::fs::write(&cfg_path, corrupt_contents).unwrap();
+
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let resp = update_profile_settings(
+            State(state),
+            axum::extract::Path(profile.to_string()),
+            None,
+            None,
+            Ok(Json(serde_json::json!({
+                "session": { "show_tips": false }
+            }))),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "update_failed");
+
+        // The corrupt config.toml must remain untouched on disk rather than
+        // being silently overwritten with defaults.
+        let on_disk = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(on_disk, corrupt_contents);
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rename_profile_rejects_active_profile() {
+        use crate::session::test_support::isolate_app_dir;
+
+        let _app_dir = isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let active = state.profile.clone();
+        crate::session::create_profile(&active).unwrap();
+
+        let resp = rename_profile(
+            State(state),
+            axum::extract::Path(active.clone()),
+            Ok(Json(RenameProfileBody {
+                new_name: "renamed-active".to_string(),
+            })),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "active_profile");
+
+        let profiles = crate::session::list_profiles().unwrap();
+        assert!(profiles.contains(&active));
+        assert!(!profiles.contains(&"renamed-active".to_string()));
+    }
+
+    #[cfg(all(unix, feature = "serve"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn browse_filesystem_supports_symlinked_home_and_fails_closed_without_home() {
+        use crate::session::test_support::isolate_home;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_home = root.path().join("real-home");
+        let repo_dir = real_home.join("my-repo");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        let sym_home = root.path().join("sym-home");
+        symlink(&real_home, &sym_home).unwrap();
+
+        let _home_guard = isolate_home(&sym_home);
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+
+        // Browsing via the symlinked $HOME path and via the real canonical path
+        // must both succeed now that `home` is canonicalized before comparison.
+        for target in [&sym_home, &real_home] {
+            let resp = browse_filesystem(
+                State(state.clone()),
+                axum::extract::Query(BrowseQuery {
+                    path: target.to_string_lossy().into_owned(),
+                    limit: None,
+                    filter: None,
+                    show_hidden: false,
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "browsing {} with symlinked HOME must succeed",
+                target.display()
+            );
+            let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let entries = json["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["name"], "my-repo");
+            assert_eq!(entries[0]["is_git_repo"], true);
+        }
+
+        // Browsing outside the canonicalized $HOME is still rejected.
+        let outside = browse_filesystem(
+            State(state),
+            axum::extract::Query(BrowseQuery {
+                path: root.path().to_string_lossy().into_owned(),
+                limit: None,
+                filter: None,
+                show_hidden: false,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(outside.status(), StatusCode::BAD_REQUEST);
+
+        // Missing home dir must fail closed rather than allowing arbitrary browsing.
+        let err = browse_directory(
+            BrowseQuery {
+                path: real_home.to_string_lossy().into_owned(),
+                limit: None,
+                filter: None,
+                show_hidden: false,
+            },
+            None,
+        )
+        .err()
+        .expect("None home_dir must fail closed");
+        assert_eq!(err, "Could not determine home directory");
     }
 }

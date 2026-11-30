@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchProjects } from "../lib/api";
 import type { ProjectInfo } from "../lib/types";
 
@@ -14,23 +14,46 @@ export function useProjects(): {
   refresh: () => Promise<void>;
 } {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
 
-  const refresh = useCallback(async () => {
-    setProjects(await fetchProjects());
+  const load = useCallback(async (force: boolean) => {
+    if (!force && inFlightRef.current) return;
+    const seq = ++reqSeqRef.current;
+    inFlightRef.current = true;
+    try {
+      const next = await fetchProjects();
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setProjects(next);
+      }
+    } finally {
+      if (seq === reqSeqRef.current) {
+        inFlightRef.current = false;
+      }
+    }
   }, []);
 
+  const refresh = useCallback(async () => {
+    await load(true);
+  }, [load]);
+
   useEffect(() => {
-    void fetchProjects().then(setProjects);
-    const onFocus = () => {
-      if (document.visibilityState === "visible") void fetchProjects().then(setProjects);
+    mountedRef.current = true;
+    void load(true);
+    const onWake = () => {
+      if (document.visibilityState === "visible") void load(false);
     };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onFocus);
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
     return () => {
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onFocus);
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+      inFlightRef.current = false;
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
     };
-  }, [refresh]);
+  }, [load]);
 
   return { projects, refresh };
 }

@@ -209,10 +209,12 @@ impl RepoTrustDialog {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let body_lines = self.build_lines();
-        let content_height = body_lines.len() as u16 + 4;
+        let content_height = (body_lines.len() as u16).saturating_add(4);
 
         let dialog_width = 64.min(area.width.saturating_sub(4));
-        let dialog_height = (content_height + 6).min(area.height.saturating_sub(4));
+        let dialog_height = content_height
+            .saturating_add(6)
+            .min(area.height.saturating_sub(4));
         let dialog_area = super::centered_rect(area, dialog_width, dialog_height);
 
         frame.render_widget(Clear, dialog_area);
@@ -275,21 +277,17 @@ impl RepoTrustDialog {
         let trust_w = trust_label.chars().count() as u16;
         let skip_w = skip_label.chars().count() as u16;
         let cancel_w = cancel_label.chars().count() as u16;
-        let total = prefix + trust_w + gap + skip_w + gap + cancel_w;
         let button_area = chunks[2];
-        if button_area.width >= total {
-            let left_pad = (button_area.width - total) / 2;
-            let trust_x = button_area.x + left_pad + prefix;
-            let skip_x = trust_x + trust_w + gap;
-            let cancel_x = skip_x + skip_w + gap;
-            self.trust_button_area = Rect::new(trust_x, button_area.y, trust_w, 1);
-            self.skip_button_area = Rect::new(skip_x, button_area.y, skip_w, 1);
-            self.cancel_button_area = Rect::new(cancel_x, button_area.y, cancel_w, 1);
-        } else {
-            self.trust_button_area = Rect::default();
-            self.skip_button_area = Rect::default();
-            self.cancel_button_area = Rect::default();
-        }
+        [
+            self.trust_button_area,
+            self.skip_button_area,
+            self.cancel_button_area,
+        ] = crate::tui::components::buttons::centered_button_rects(
+            button_area,
+            prefix,
+            [trust_w, skip_w, cancel_w],
+            gap,
+        );
 
         let buttons = Line::from(vec![
             Span::raw("  "),
@@ -422,5 +420,46 @@ mod tests {
         assert!(text.contains("Hooks"), "missing hooks header: {text}");
         assert!(text.contains("on_create:"), "missing hook type: {text}");
         assert!(text.contains("npm install"), "missing hook cmd: {text}");
+    }
+
+    #[test]
+    fn button_hit_rects_align_with_rendered_labels_odd_and_even() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("zinc");
+        for width in [68u16, 69, 80, 81] {
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let mut dialog = dialog_with(HooksConfig::default(), Vec::new());
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let read = |r: Rect| -> String {
+                (r.x..r.x + r.width)
+                    .map(|x| buf[(x, r.y)].symbol())
+                    .collect()
+            };
+            assert_eq!(
+                read(dialog.trust_button_area),
+                "[Trust & Use (y)]",
+                "width={width}"
+            );
+            assert_eq!(read(dialog.skip_button_area), "[Skip (n)]", "width={width}");
+            assert_eq!(
+                read(dialog.cancel_button_area),
+                "[Cancel (Esc)]",
+                "width={width}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_tiny_viewports_do_not_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("zinc");
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut dialog = dialog_with(HooksConfig::default(), Vec::new());
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+        }
     }
 }

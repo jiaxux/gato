@@ -108,9 +108,21 @@ pub(crate) struct StatusUpdate {
     pub idle_hook_reconciliation: Option<IdleHookReconciliation>,
 }
 
+/// One polling cycle's results: per-instance status updates plus an optional
+/// snapshot of `aoe_tool_*` pane-dead states piggybacked on the same
+/// `tmux::batch_pane_metadata()` query.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StatusPollBatch {
+    pub updates: Vec<StatusUpdate>,
+    /// Map of live `aoe_tool_*` session names to `pane_dead`, populated
+    /// whenever the batch pane metadata query ran on this cycle. `None` when
+    /// the cycle skipped the batch query so the UI preserves its prior cache.
+    pub tool_pane_dead: Option<HashMap<String, bool>>,
+}
+
 pub(super) struct StatusPollState {
     container_check_interval: Duration,
-    last_container_check: Instant,
+    last_container_check: Option<Instant>,
     container_states: HashMap<String, bool>,
     credential_refresh_interval: Duration,
     last_credential_refresh: Instant,
@@ -124,7 +136,7 @@ impl StatusPollState {
 
         Self {
             container_check_interval,
-            last_container_check: Instant::now() - container_check_interval,
+            last_container_check: None,
             container_states: HashMap::new(),
             credential_refresh_interval,
             last_credential_refresh: Instant::now(),
@@ -138,47 +150,73 @@ pub(super) fn poll_statuses_once(
     state: &mut StatusPollState,
     approval_autopilot: bool,
 ) -> Vec<StatusUpdate> {
+    poll_statuses_batch_once(instances, state, approval_autopilot, false).updates
+}
+
+pub(super) fn poll_statuses_batch_once(
+    instances: Vec<Instance>,
+    state: &mut StatusPollState,
+    approval_autopilot: bool,
+    include_tools: bool,
+) -> StatusPollBatch {
     state.cycle_count = state.cycle_count.wrapping_add(1);
 
-    // Pre-scan: check if any instance would actually be polled this cycle.
-    // If not, skip the batch subprocess calls entirely.
-    let any_pollable = instances.iter().any(|inst| {
-        let tier = polling_tier(inst.status);
-        tier != 0 && state.cycle_count % tier == 0
+    // Pre-scan: check if any non-structured, non-archived/trashed instance
+    // would actually be polled via tmux this cycle. Structured rows have no
+    // tmux pane (daemon owns their status) so structured-only workspaces skip
+    // spawning tmux entirely unless the UI is actively viewing tool panes.
+    let any_tmux_pollable = instances.iter().any(|inst| {
+        !inst.is_archived() && !inst.is_trashed() && !inst.is_structured() && {
+            let tier = polling_tier(inst.status);
+            tier != 0 && state.cycle_count % tier == 0
+        }
     });
 
-    let pane_metadata = if any_pollable {
+    let should_query_tmux = any_tmux_pollable || include_tools;
+    let (pane_metadata, tool_pane_dead) = if should_query_tmux {
         crate::tmux::refresh_session_cache();
         match crate::tmux::batch_pane_metadata() {
-            Ok(metadata) => metadata,
+            Ok(metadata) => {
+                let tools: HashMap<String, bool> = metadata
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(crate::tmux::TOOL_PREFIX))
+                    .map(|(name, meta)| (name.clone(), meta.pane_dead))
+                    .collect();
+                (metadata, Some(tools))
+            }
             Err(error) => {
                 tracing::warn!(
                     target: "session.status",
                     %error,
                     "skipping status refresh because tmux pane metadata is unavailable",
                 );
-                return Vec::new();
+                return StatusPollBatch::default();
             }
         }
     } else {
-        HashMap::new()
+        (HashMap::new(), None)
     };
 
-    // Refresh container health if any sandboxed session exists and interval elapsed
-    let has_sandboxed = if any_pollable {
-        let sandboxed = instances.iter().any(|i| i.is_sandboxed());
-        if sandboxed && state.last_container_check.elapsed() >= state.container_check_interval {
+    // Refresh container health only when at least one non-structured sandboxed
+    // session is being polled this cycle.
+    if any_tmux_pollable {
+        let has_terminal_sandboxed = instances
+            .iter()
+            .any(|i| !i.is_structured() && i.is_sandboxed());
+        let container_check_due = state
+            .last_container_check
+            .is_none_or(|t| t.elapsed() >= state.container_check_interval);
+        if has_terminal_sandboxed && container_check_due {
             state.container_states = crate::containers::batch_container_health();
-            state.last_container_check = Instant::now();
+            state.last_container_check = Some(Instant::now());
         }
-        sandboxed
-    } else {
-        false
-    };
+    }
 
     // Periodically re-sync sandbox credentials from the macOS Keychain
-    // so long-lived sessions don't lose auth mid-run.
-    if has_sandboxed && state.last_credential_refresh.elapsed() >= state.credential_refresh_interval
+    // so long-lived sessions don't lose auth mid-run (gated on any sandboxed
+    // session, including structured sandboxed ones).
+    let any_sandboxed = instances.iter().any(|i| i.is_sandboxed());
+    if any_sandboxed && state.last_credential_refresh.elapsed() >= state.credential_refresh_interval
     {
         state.last_credential_refresh = Instant::now();
         crate::session::container_config::refresh_shared_agent_configs();
@@ -192,130 +230,115 @@ pub(super) fn poll_statuses_once(
         }
     }
 
-    instances
-        .into_iter()
-        .filter_map(|mut inst| {
-            // Adaptive polling: skip instances whose tier interval hasn't elapsed
-            let tier = polling_tier(inst.status);
-            if tier == 0 || state.cycle_count % tier != 0 {
-                return None;
-            }
+    let updates = if any_tmux_pollable {
+        instances
+            .into_iter()
+            .filter_map(|mut inst| {
+                // Adaptive polling: skip instances whose tier interval hasn't elapsed
+                let tier = polling_tier(inst.status);
+                if tier == 0 || state.cycle_count % tier != 0 {
+                    return None;
+                }
 
-            // Structured (ACP) rows have no tmux pane, and their sandbox
-            // container is owned by the worker rather than by a tmux pane, so
-            // neither probe below can say anything true about them. The
-            // `aoe serve` daemon derives their status from ACP events
-            // (`derive_acp_status`) and `DaemonStatusPoller` is the only
-            // producer that carries it into the TUI; emitting anything here
-            // would fight that overlay on alternating cycles.
-            //
-            // This bails before the sandbox-dead branch on purpose. That
-            // branch used to be the one tmux/docker-derived write that landed
-            // on a structured row, pinning sandboxed structured sessions to a
-            // red `Error` with a `"Container is not running"` message that the
-            // heal path (`update_status_with_metadata_inner`) then left behind
-            // as a stale `last_error` while flipping the status back to Idle.
-            // Rows already poisoned by a pre-fix build are cleaned up once by
-            // the v023 migration.
-            //
-            // Returning early also gives up the `Error -> Idle` heal in
-            // `update_status_with_metadata_inner`, deliberately. That heal
-            // existed to undo tmux-derived errors this branch no longer
-            // produces; the only remaining source of `Error` on a structured
-            // row is the daemon reporting `AgentStartupError`, which is a real
-            // failure the user should keep seeing rather than have silently
-            // downgraded to Idle a cycle later. It clears on the next daemon
-            // reading, or on an explicit stop/start.
-            if inst.is_structured() {
-                return None;
-            }
+                // Structured (ACP) rows have no tmux pane, and their sandbox
+                // container is owned by the worker rather than by a tmux pane, so
+                // neither probe below can say anything true about them.
+                if inst.is_structured() {
+                    return None;
+                }
 
-            // For sandboxed sessions, check if the container is dead before
-            // falling through to tmux-based status detection.
-            if inst.is_sandboxed()
-                && !matches!(
-                    inst.status,
-                    Status::Stopped | Status::Deleting | Status::Starting | Status::Creating
-                )
-            {
-                if let Some(sandbox) = &inst.sandbox_info {
-                    if let Some(&running) = state.container_states.get(&sandbox.container_name) {
-                        if !running {
-                            return Some(StatusUpdate {
-                                id: inst.id,
-                                status: Status::Error,
-                                last_error: Some("Container is not running".to_string()),
-                                idle_entered_at: IdleIntent::Clear,
-                                last_accessed_at: inst.last_accessed_at,
-                                // Sandboxed sessions don't have a tmux pane in the
-                                // usual sense; the Error tier itself sinks the row.
-                                pane_dead: false,
-                                live_status_baseline: Some(Status::Error),
-                                idle_hook_reconciliation: inst.idle_hook_reconciliation,
-                            });
+                // For sandboxed sessions, check if the container is dead before
+                // falling through to tmux-based status detection.
+                if inst.is_sandboxed()
+                    && !matches!(
+                        inst.status,
+                        Status::Stopped | Status::Deleting | Status::Starting | Status::Creating
+                    )
+                {
+                    if let Some(sandbox) = &inst.sandbox_info {
+                        if let Some(&running) = state.container_states.get(&sandbox.container_name)
+                        {
+                            if !running {
+                                return Some(StatusUpdate {
+                                    id: inst.id,
+                                    status: Status::Error,
+                                    last_error: Some("Container is not running".to_string()),
+                                    idle_entered_at: IdleIntent::Clear,
+                                    last_accessed_at: inst.last_accessed_at,
+                                    // Sandboxed sessions don't have a tmux pane in the
+                                    // usual sense; the Error tier itself sinks the row.
+                                    pane_dead: false,
+                                    live_status_baseline: Some(Status::Error),
+                                    idle_hook_reconciliation: inst.idle_hook_reconciliation,
+                                });
+                            }
                         }
                     }
                 }
-            }
 
-            // Look up pre-fetched metadata for this instance's tmux session,
-            // resolving the name against this same snapshot so a session whose
-            // title moved without its tmux session being renamed is still
-            // found (and not reported as Error for a live pane).
-            let session_name = crate::tmux::resolve_agent_session_name_in(
-                &pane_metadata,
-                &inst.id,
-                &crate::tmux::Session::generate_name(&inst.id, &inst.title),
-            );
-            let metadata = pane_metadata.get(&session_name);
-            let pane_dead = metadata.map(|m| m.pane_dead).unwrap_or(false);
-
-            let prev_status = inst.status;
-            let observed_pane =
-                inst.update_status_with_metadata_observing_pane(metadata, Some(&session_name));
-            if approval_autopilot {
-                crate::session::approval_autopilot::maybe_approve_and_mark_running(
-                    &mut inst,
-                    &session_name,
-                    observed_pane.as_deref(),
+                // Look up pre-fetched metadata for this instance's tmux session,
+                // resolving the name against this same snapshot so a session whose
+                // title moved without its tmux session being renamed is still
+                // found (and not reported as Error for a live pane).
+                let session_name = crate::tmux::resolve_agent_session_name_in(
+                    &pane_metadata,
+                    &inst.id,
+                    &crate::tmux::Session::generate_name(&inst.id, &inst.title),
                 );
-            }
-            // On the first turn's `Running -> Idle` edge, best-effort auto-name a
-            // still-default-named terminal session from its first turn. Detached
-            // and self-gating, so this is cheap for the common (ineligible) case.
-            if prev_status == Status::Running && inst.status == Status::Idle {
-                crate::session::smart_rename::maybe_spawn_terminal_smart_rename(&inst);
-            }
+                let metadata = pane_metadata.get(&session_name);
+                let pane_dead = metadata.map(|m| m.pane_dead).unwrap_or(false);
 
-            Some(StatusUpdate {
-                id: inst.id,
-                status: inst.status,
-                last_error: inst.last_error,
-                // This producer is authoritative on `idle_entered_at`
-                // for both the sandbox-dead branch above and the tmux
-                // branch reached via `update_status_with_metadata`, and
-                // never emits `IdleIntent::Keep`:
-                // `attached_status_hooks::snapshot` is the sole
-                // `Keep`-emitter (see its docstring). The asymmetry is
-                // load-bearing: a future consolidation that adds `Keep`
-                // to this producer would erase the baseline seed that
-                // `update_status_with_metadata` writes.
-                idle_entered_at: match inst.idle_entered_at {
-                    Some(ts) => IdleIntent::Set(ts),
-                    None => IdleIntent::Clear,
-                },
-                last_accessed_at: inst.last_accessed_at,
-                pane_dead,
-                live_status_baseline: inst.live_status_baseline,
-                idle_hook_reconciliation: inst.idle_hook_reconciliation,
+                let prev_status = inst.status;
+                let observed_pane =
+                    inst.update_status_with_metadata_observing_pane(metadata, Some(&session_name));
+                if approval_autopilot {
+                    crate::session::approval_autopilot::maybe_approve_and_mark_running(
+                        &mut inst,
+                        &session_name,
+                        observed_pane.as_deref(),
+                    );
+                }
+                // On the first turn's `Running -> Idle` edge, best-effort auto-name a
+                // still-default-named terminal session from its first turn. Detached
+                // and self-gating, so this is cheap for the common (ineligible) case.
+                if prev_status == Status::Running && inst.status == Status::Idle {
+                    crate::session::smart_rename::maybe_spawn_terminal_smart_rename(&inst);
+                }
+
+                Some(StatusUpdate {
+                    id: inst.id,
+                    status: inst.status,
+                    last_error: inst.last_error,
+                    // This producer is authoritative on `idle_entered_at`
+                    // for both the sandbox-dead branch above and the tmux
+                    // branch reached via `update_status_with_metadata`, and
+                    // never emits `IdleIntent::Keep`:
+                    // `attached_status_hooks::snapshot` is the sole
+                    // `Keep`-emitter (see its docstring).
+                    idle_entered_at: match inst.idle_entered_at {
+                        Some(ts) => IdleIntent::Set(ts),
+                        None => IdleIntent::Clear,
+                    },
+                    last_accessed_at: inst.last_accessed_at,
+                    pane_dead,
+                    live_status_baseline: inst.live_status_baseline,
+                    idle_hook_reconciliation: inst.idle_hook_reconciliation,
+                })
             })
-        })
-        .collect()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    StatusPollBatch {
+        updates,
+        tool_pane_dead,
+    }
 }
 
 /// Background thread that polls session status without blocking the UI
 pub struct StatusPoller {
-    worker: Worker<(Vec<Instance>, bool), Vec<StatusUpdate>>,
+    worker: Worker<(Vec<Instance>, bool, bool), StatusPollBatch>,
 }
 
 impl StatusPoller {
@@ -326,23 +349,48 @@ impl StatusPoller {
         Self {
             worker: Worker::spawn(
                 "aoe-status-poller",
-                move |(instances, approval_autopilot)| {
-                    poll_statuses_once(instances, &mut state, approval_autopilot)
+                move |(instances, approval_autopilot, include_tools)| {
+                    poll_statuses_batch_once(
+                        instances,
+                        &mut state,
+                        approval_autopilot,
+                        include_tools,
+                    )
                 },
             ),
         }
     }
 
     /// Request a status refresh for all given instances (non-blocking).
+    #[allow(dead_code)]
     pub fn request_refresh(&self, instances: Vec<Instance>, approval_autopilot: bool) {
-        self.worker.request((instances, approval_autopilot));
+        self.request_refresh_with_tools(instances, approval_autopilot, false);
+    }
+
+    /// Request a status refresh, optionally forcing the batched pane metadata
+    /// query so `aoe_tool_*` pane-dead state stays fresh while in `ViewMode::Tool`.
+    pub fn request_refresh_with_tools(
+        &self,
+        instances: Vec<Instance>,
+        approval_autopilot: bool,
+        include_tools: bool,
+    ) {
+        self.worker
+            .request((instances, approval_autopilot, include_tools));
     }
 
     /// Try to receive status updates without blocking. Surfaces
     /// `Disconnected` (see `Worker::try_recv`) so the caller can respawn the
     /// worker: swallowing it would leave `pending_status_refresh` set
     /// forever, silently freezing every session's live status.
+    #[allow(dead_code)]
     pub fn try_recv_updates(&self) -> Result<Vec<StatusUpdate>, std::sync::mpsc::TryRecvError> {
+        self.try_recv_batch().map(|batch| batch.updates)
+    }
+
+    /// Try to receive both status updates and cached `aoe_tool_*` pane-dead
+    /// state from the latest polling cycle.
+    pub fn try_recv_batch(&self) -> Result<StatusPollBatch, std::sync::mpsc::TryRecvError> {
         self.worker.try_recv()
     }
 }
@@ -525,7 +573,7 @@ mod tests {
     /// absent entry skips the sandbox-dead branch for the wrong reason.
     fn state_with_dead_container(name: &str) -> StatusPollState {
         let mut state = StatusPollState::new();
-        state.last_container_check = Instant::now();
+        state.last_container_check = Some(Instant::now());
         state.container_states.insert(name.to_string(), false);
         state
     }

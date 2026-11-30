@@ -8,7 +8,7 @@
  * whether that request succeeds.
  */
 
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 
 let serverDown = false;
 const listeners = new Set<(down: boolean) => void>();
@@ -35,9 +35,7 @@ export function onServerDownChange(fn: (down: boolean) => void): () => void {
  * without prop-drilling an `isOffline` flag from App.tsx.
  */
 export function useServerDown(): boolean {
-  const [down, setDown] = useState<boolean>(serverDown);
-  useEffect(() => onServerDownChange(setDown), []);
-  return down;
+  return useSyncExternalStore(onServerDownChange, isServerDown, isServerDown);
 }
 
 /** Tooltip text to surface on a control disabled because the server is down. */

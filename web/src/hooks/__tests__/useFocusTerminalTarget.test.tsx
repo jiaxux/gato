@@ -107,4 +107,35 @@ describe("useFocusTerminalTarget", () => {
       el.remove();
     }
   });
+
+  it("ignores events and leaves the pending latch untouched while active is false", () => {
+    const el = document.createElement("textarea");
+    document.body.appendChild(el);
+    try {
+      setPendingTerminalFocus("agent");
+      const { rerender } = renderHook(
+        ({ active, ready }: { active: boolean; ready: boolean }) => {
+          const ref = useRef<HTMLElement | null>(el);
+          useFocusTerminalTarget("agent", ref, active, ready);
+        },
+        { initialProps: { active: false, ready: true } },
+      );
+
+      // Inactive hook neither focuses nor consumes the pending latch.
+      expect(document.activeElement).not.toBe(el);
+      dispatchFocusTerminal("agent");
+      expect(document.activeElement).not.toBe(el);
+      expect(consumePendingTerminalFocus("agent")).toBe(true);
+
+      // Re-arm latch and activate while not ready yet: waits until ready flips true.
+      setPendingTerminalFocus("agent");
+      rerender({ active: true, ready: false });
+      expect(document.activeElement).not.toBe(el);
+
+      rerender({ active: true, ready: true });
+      expect(document.activeElement).toBe(el);
+    } finally {
+      el.remove();
+    }
+  });
 });

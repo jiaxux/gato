@@ -15,34 +15,80 @@ export function ElevationPrompt() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const openRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    openRef.current = open;
+  }, [open]);
 
   useEffect(() => {
     const onElevationRequired = () => {
-      setOpen(true);
-      setPassphrase("");
-      setError(null);
-      setLoading(false);
+      // Preserve in-progress passphrase typing if a concurrent 403 arrives
+      // while the modal is already open.
+      if (!openRef.current) {
+        setPassphrase("");
+        setError(null);
+        setLoading(false);
+        openRef.current = true;
+        setOpen(true);
+      }
     };
     window.addEventListener(ELEVATION_REQUIRED_EVENT, onElevationRequired);
     return () => window.removeEventListener(ELEVATION_REQUIRED_EVENT, onElevationRequired);
   }, []);
 
-  const close = () => setOpen(false);
+  const close = () => {
+    if (loading) return;
+    openRef.current = false;
+    setOpen(false);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!loading) {
+          openRef.current = false;
+          setOpen(false);
+        }
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, loading]);
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (loading || !passphrase.trim()) return;
     setLoading(true);
     setError(null);
-    const result = await elevateLogin(passphrase);
-    if (result.ok) {
-      setLoading(false);
-      setOpen(false);
-      return;
+    try {
+      const result = await elevateLogin(passphrase);
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        openRef.current = false;
+        setOpen(false);
+        return;
+      }
+      setError(result.error ?? "Could not confirm passphrase");
+      inputRef.current?.focus();
+    } catch {
+      if (!mountedRef.current) return;
+      setError("Could not confirm passphrase");
+      inputRef.current?.focus();
+    } finally {
+      if (mountedRef.current) setLoading(false);
     }
-    setError(result.error ?? "Could not confirm passphrase");
-    setLoading(false);
-    inputRef.current?.focus();
   };
 
   if (!open) return null;
@@ -51,9 +97,11 @@ export function ElevationPrompt() {
     <div
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 safe-area-inset"
+      data-local-keyboard-scope
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 safe-area-inset outline-none"
       onClick={(e) => {
-        if (e.target === e.currentTarget) close();
+        if (e.target === e.currentTarget && !loading) close();
       }}
     >
       <form

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchBranches } from "../../../lib/api";
 import type { BranchInfo } from "../../../lib/api";
+import { Toggle } from "./Toggle";
 
 interface WizardData {
   path: string;
@@ -29,35 +30,6 @@ interface Props {
    *  disclosure. When false (default) the component keeps its standalone
    *  shape: a heading, the title, and an inner Advanced disclosure. */
   embedded?: boolean;
-}
-
-function Toggle({
-  checked,
-  onChange,
-  disabled,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => !disabled && onChange(!checked)}
-      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600 ${
-        disabled ? "opacity-40 cursor-not-allowed" : "cursor-pointer"
-      } ${checked ? "bg-brand-600" : "bg-surface-700"}`}
-    >
-      <span
-        className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
-          checked ? "translate-x-6" : "translate-x-1"
-        }`}
-      />
-    </button>
-  );
 }
 
 export function SessionStep({ data, onChange, embedded = false }: Props) {
@@ -107,18 +79,6 @@ export function SessionStep({ data, onChange, embedded = false }: Props) {
             className={`flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg mb-3 ${
               worktreeDisabled ? "opacity-40 cursor-not-allowed" : "cursor-pointer"
             }`}
-            onClick={(e) => {
-              if (worktreeDisabled) return;
-              // Clicks that land on the Toggle button already drive
-              // `onChange("useWorktree", v)`. Letting the label's own
-              // handler also fire would flip the value a second time
-              // and land back on the original. Skip the label handler
-              // for clicks originating inside the Toggle.
-              if ((e.target as HTMLElement).closest('button[role="switch"]')) {
-                return;
-              }
-              onChange("useWorktree", !data.useWorktree);
-            }}
           >
             <div className="flex-1">
               <div className="text-sm font-medium text-text-primary">Create a worktree</div>
@@ -131,6 +91,7 @@ export function SessionStep({ data, onChange, embedded = false }: Props) {
               checked={data.useWorktree}
               onChange={(v) => onChange("useWorktree", v)}
               disabled={worktreeDisabled}
+              label="Create a worktree"
             />
           </label>
           {worktreeDisabled && (
@@ -155,22 +116,18 @@ export function SessionStep({ data, onChange, embedded = false }: Props) {
             The branch name is also the worktree directory name. Leave blank to use the session title.
           </p>
 
-          <label
-            className="mt-3 flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer"
-            onClick={(e) => {
-              // Skip the label handler for clicks on the Toggle itself; the
-              // switch already drives onChange, so handling both double-toggles.
-              if ((e.target as HTMLElement).closest('button[role="switch"]')) return;
-              onChange("attachExisting", !data.attachExisting);
-            }}
-          >
+          <label className="mt-3 flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer">
             <div className="flex-1">
               <div className="text-sm font-medium text-text-primary">Attach to existing branch</div>
               <div className="text-xs text-text-dim mt-0.5 leading-snug">
                 Re-use a branch + worktree that already exists. Off = create a new branch.
               </div>
             </div>
-            <Toggle checked={data.attachExisting} onChange={(v) => onChange("attachExisting", v)} />
+            <Toggle
+              checked={data.attachExisting}
+              onChange={(v) => onChange("attachExisting", v)}
+              label="Attach to existing branch"
+            />
           </label>
 
           {!data.attachExisting && <AdvancedWorktreeOptions data={data} onChange={onChange} />}
@@ -243,6 +200,12 @@ function AdvancedWorktreeOptions({
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [hasFocus, setHasFocus] = useState(false);
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (blurTimer.current) clearTimeout(blurTimer.current);
+    },
+    [],
+  );
   const branchLoadKey = open ? data.path : null;
   const [trackedBranchLoadKey, setTrackedBranchLoadKey] = useState(branchLoadKey);
   if (branchLoadKey !== trackedBranchLoadKey) {
@@ -307,7 +270,9 @@ function AdvancedWorktreeOptions({
               onKeyDown={(e) => {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  setHighlightIdx((i) => Math.min(i + 1, suggestions.length - 1));
+                  if (suggestions.length > 0) {
+                    setHighlightIdx((i) => Math.min(i + 1, suggestions.length - 1));
+                  }
                 } else if (e.key === "ArrowUp") {
                   e.preventDefault();
                   setHighlightIdx((i) => Math.max(i - 1, 0));

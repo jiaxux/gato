@@ -12,12 +12,14 @@ export function PairedShellPane({
   session,
   sessionId,
   terminalIndex = 0,
+  active = true,
 }: {
   session: SessionResponse | null;
   sessionId: string | null;
   /** Which paired-terminal instance this tab renders (#2437). 0 is the
    *  primary shell shared with the native TUI. */
   terminalIndex?: number;
+  active?: boolean;
 }) {
   const [shellMode, setShellMode] = useState<ShellMode>("host");
   const isSandboxed = session?.is_sandboxed ?? false;
@@ -26,9 +28,9 @@ export function PairedShellPane({
   // a session that loses its container falls back to host without a stale tab.
   const effectiveMode: ShellMode = isSandboxed ? shellMode : "host";
 
-  const shellTabClass = (active: boolean) =>
+  const shellTabClass = (selected: boolean) =>
     `text-[12px] px-2 py-0.5 rounded cursor-pointer transition-colors ${
-      active ? "text-accent-500 bg-accent-500/10" : "text-text-dim hover:text-text-muted"
+      selected ? "text-accent-500 bg-accent-500/10" : "text-text-dim hover:text-text-muted"
     }`;
 
   return (
@@ -53,6 +55,7 @@ export function PairedShellPane({
         <LiveTerminalView
           key={`${sessionId}-${effectiveMode}-${terminalIndex}`}
           session={session}
+          active={active}
           surface={effectiveMode === "container" ? "paired-container" : "paired-host"}
           terminalIndex={terminalIndex}
         />

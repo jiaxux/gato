@@ -3,7 +3,7 @@
 // structured items). Rendered generically from the schema, so any plugin's
 // object_list of dynamic_selects works without plugin-specific host code.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { resolvePluginOptions } from "../../lib/api";
 import type { SettingsObjectField, SettingsObjectFieldWidget, SettingsOptionSource } from "../../lib/types";
 import { validateCron } from "./cronValidation";
@@ -46,15 +46,15 @@ function PluginOptionSelect({
 }) {
   const [options, setOptions] = useState<{ value: string; label: string }[]>([]);
   const depsKey = depends.join("");
-  // A monotonically-increasing request id so a slow earlier resolve cannot
-  // overwrite a newer one (dependency changed while a fetch was in flight).
-  const reqId = useRef(0);
-
+  // Guard against stale resolves when dependencies change or the field unmounts.
   useEffect(() => {
-    const id = ++reqId.current;
+    let cancelled = false;
     resolvePluginOptions(pluginIdOf(section), source, depends).then((opts) => {
-      if (id === reqId.current) setOptions(opts);
+      if (!cancelled) setOptions(opts);
     });
+    return () => {
+      cancelled = true;
+    };
     // depsKey captures the dependency values; source/section are stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [section, source, depsKey]);
@@ -96,13 +96,15 @@ function PluginOptionMultiSelect({
   // contain spaces, so a naive join would let distinct dep sets collide and
   // skip a needed refetch.
   const depsKey = depends.join("");
-  const reqId = useRef(0);
-
   useEffect(() => {
-    const id = ++reqId.current;
+    let cancelled = false;
     resolvePluginOptions(pluginIdOf(section), source, depends).then((opts) => {
-      if (id === reqId.current) setOptions(opts);
+      if (!cancelled) setOptions(opts);
     });
+    return () => {
+      cancelled = true;
+    };
+    // depsKey captures the dependency values; source/section are stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [section, source, depsKey]);
 
@@ -333,11 +335,22 @@ export function ObjectListField({
   // Adjusting state during render is React's recommended alternative to a
   // syncing effect.
   const [working, setWorking] = useState<Item[]>(items);
-  const itemsKey = JSON.stringify(items);
-  const [syncedKey, setSyncedKey] = useState(itemsKey);
-  if (itemsKey !== syncedKey) {
-    setSyncedKey(itemsKey);
-    setWorking(items);
+  const [prevItems, setPrevItems] = useState<Item[]>(items);
+  const [syncedKey, setSyncedKey] = useState<string | null>(null);
+  // Avoid serializing on every render: fast-path identical references and
+  // empty-to-empty fallback arrays; only stringify when the prop array changed.
+  if (items !== prevItems) {
+    setPrevItems(items);
+    if (!(items.length === 0 && prevItems.length === 0)) {
+      const prevKey = syncedKey ?? JSON.stringify(prevItems);
+      const nextKey = JSON.stringify(items);
+      if (nextKey !== prevKey) {
+        setSyncedKey(nextKey);
+        setWorking(items);
+      } else if (syncedKey === null) {
+        setSyncedKey(nextKey);
+      }
+    }
   }
 
   const itemValid = (it: Item) =>

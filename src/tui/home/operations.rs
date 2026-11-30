@@ -1061,14 +1061,19 @@ impl HomeView {
         }
 
         // Update group_path (and optionally source_profile) for all affected sessions.
-        for (id, new_group_path) in changes {
-            if let Some(tp) = new_profile {
+        if let Some(tp) = new_profile {
+            for (id, new_group_path) in changes {
                 self.move_to_profile(&id, tp, new_group_path)?;
-            } else {
-                self.apply_user_action(&id, |inst| {
-                    inst.group_path = new_group_path.clone();
-                })?;
             }
+        } else if !changes.is_empty() {
+            let ids: Vec<String> = changes.iter().map(|(id, _)| id.clone()).collect();
+            let path_by_id: std::collections::HashMap<String, String> =
+                changes.into_iter().collect();
+            self.bulk_apply_user_action(&ids, |inst| {
+                if let Some(new_group_path) = path_by_id.get(&inst.id) {
+                    inst.group_path = new_group_path.clone();
+                }
+            })?;
         }
 
         let path_changed = new_path != ctx.old_path;
@@ -1491,15 +1496,10 @@ impl HomeView {
                 }
             }
 
-            // Handle profile change (move session to different profile)
+            // Handle profile change (move session to different profile).
+            // Target profile existence was already validated above via `list_profiles()?`.
             if let Some(target_profile) = new_profile {
                 if target_profile != current_profile {
-                    // Validate target profile exists
-                    let profiles = list_profiles()?;
-                    if !profiles.contains(&target_profile.to_string()) {
-                        anyhow::bail!("Profile '{}' does not exist", target_profile);
-                    }
-
                     let moved_path = new_path.clone();
                     let moved_branch = new_branch.clone();
                     self.move_to_profile(&id, target_profile, effective_group.clone())?;
@@ -1834,9 +1834,21 @@ impl HomeView {
             return Ok(());
         }
 
-        // Tear down all tmux before flipping archived. #1868.
-        if let Some(inst) = self.instances.get(&id) {
-            inst.kill_all_tmux_sessions();
+        // Tear down all tmux off-thread before flipping archived so up to 4
+        // shellouts never block the input thread (mirrors `archive_selected_group`). #1868.
+        if let Some(inst) = self.instances.get(&id).cloned() {
+            std::thread::spawn(move || {
+                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    inst.kill_all_tmux_sessions()
+                })) {
+                    tracing::error!(
+                        target: "session.tmux_cleanup",
+                        session_id = %inst.id,
+                        "toggle_archive_at_cursor tmux teardown panicked: {:?}",
+                        panic
+                    );
+                }
+            });
         }
 
         // Decide where the cursor lands BEFORE the row sinks, against the
@@ -1979,8 +1991,19 @@ impl HomeView {
         let Some(id) = self.selected_session.clone() else {
             return;
         };
+        if self.restore_one_from_trash(&id, true) {
+            self.rebuild_flat_items();
+            self.select_session_by_id(&id);
+        }
+    }
+
+    /// Restore a single trashed session by id. When `rebuild_on_gone` is false
+    /// (bulk restore), the caller performs one final `rebuild_flat_items()`
+    /// instead of rebuilding O(N) times inside the loop. Returns `true` when
+    /// the session was restored.
+    fn restore_one_from_trash(&mut self, id: &str, rebuild_on_gone: bool) -> bool {
         let Some((profile, owned_trash_generation)) =
-            self.instances.get(&id).filter(|i| i.is_trashed()).map(|i| {
+            self.instances.get(id).filter(|i| i.is_trashed()).map(|i| {
                 let generation = i
                     .lifecycle_reservation
                     .as_ref()
@@ -1989,7 +2012,7 @@ impl HomeView {
                 (i.source_profile.clone(), generation)
             })
         else {
-            return;
+            return false;
         };
         // Restore bypasses the generic user-action diff because lifecycle
         // ownership, worktree movement, and durable untrash must stay under the
@@ -2002,56 +2025,59 @@ impl HomeView {
                     id = %id,
                     "restore: no storage registered for profile"
                 );
-                return;
+                return false;
             };
-            restore_from_trash_with_storage(storage, &id, owned_trash_generation)
+            restore_from_trash_with_storage(storage, id, owned_trash_generation)
         };
         match outcome {
             RestoreFromTrash::Restored {
                 project_path,
                 pre_trash_project_path,
             } => {
-                if let Some(inst) = self.instances.get_mut(&id) {
+                if let Some(inst) = self.instances.get_mut(id) {
                     inst.project_path = project_path;
                     inst.pre_trash_project_path = pre_trash_project_path;
                     inst.untrash();
                     inst.lifecycle_reservation = None;
                 }
                 self.trashed_section_collapsed = true;
-                self.rebuild_flat_items();
-                self.select_session_by_id(&id);
+                true
             }
             RestoreFromTrash::AlreadyGone => {
-                self.drop_peer_deleted_rows(std::slice::from_ref(&id));
-                self.rebuild_flat_items();
+                self.drop_peer_deleted_rows(&[id.to_string()]);
+                if rebuild_on_gone {
+                    self.rebuild_flat_items();
+                }
+                false
             }
             RestoreFromTrash::Busy(reason) => {
                 self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
                     "Restore Failed",
                     &format!("Session is {reason}, so it was not restored."),
                 ));
+                false
             }
             RestoreFromTrash::WorktreeFailed { reason } => {
                 self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
                     "Restore Failed",
                     &format!("Could not restore the worktree: {reason}"),
                 ));
+                false
             }
             RestoreFromTrash::PersistFailed => {
                 self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
                     "Restore Failed",
                     "Could not persist the restore. Try again.",
                 ));
+                false
             }
         }
     }
 
     /// Restore every trashed session back into its group. The synthetic Trash
     /// section's "Restore All" bulk action: drives each row through the same
-    /// per-row `restore_selected_from_trash` (claim, off-lock worktree move,
-    /// untrash) so the claim/commit races (#2541) are handled identically to a
-    /// single restore. Each row's failure surfaces its own info dialog; the
-    /// last one wins, which is acceptable for a rare bulk recovery.
+    /// per-row claim/worktree-move/untrash helper and performs a single UI
+    /// rebuild once the batch completes instead of O(N²) per-row rebuilds.
     pub(super) fn restore_all_from_trash(&mut self) {
         let ids: Vec<String> = self
             .instances
@@ -2062,12 +2088,20 @@ impl HomeView {
         if ids.is_empty() {
             return;
         }
+        let mut last_restored: Option<String> = None;
         for id in ids {
-            // `restore_selected_from_trash` acts on the selection, so point it
-            // at each row in turn; it re-selects the restored session on
-            // success, and the next iteration overwrites that.
-            self.selected_session = Some(id);
-            self.restore_selected_from_trash();
+            if self.restore_one_from_trash(&id, false) {
+                last_restored = Some(id);
+            }
+        }
+        self.rebuild_flat_items();
+        if let Some(id) = last_restored {
+            self.select_session_by_id(&id);
+        } else {
+            if !self.flat_items.is_empty() && self.cursor >= self.flat_items.len() {
+                self.cursor = self.flat_items.len() - 1;
+            }
+            self.update_selected();
         }
     }
 

@@ -449,6 +449,38 @@ impl SessionService {
         woke_idle_dormant: bool,
         prompt_id: Option<String>,
     ) -> Result<(), SendTurnError> {
+        self.send_turn_inner(
+            caller,
+            id,
+            text,
+            attachments,
+            woke_idle_dormant,
+            prompt_id,
+            true,
+        )
+        .await
+    }
+
+    /// Inner turn delivery shared by [`Self::send_turn`] (`allow_resume = true`)
+    /// and the lock-holding queue/pending-turn drains (`allow_resume = false`).
+    ///
+    /// When `allow_resume` is `false`, the caller holds `instance_lock(id)`:
+    /// spawning a background resume or awaiting `wait_until_ready` while
+    /// holding that lock self-deadlocks for `WORKER_READY_TIMEOUT` because
+    /// `build_spawn_request` acquires `instance_lock(id)` (#3172). Fail fast
+    /// with `WorkerNotReady` unless the worker is already in `Running` state.
+    #[cfg(feature = "serve")]
+    #[allow(clippy::too_many_arguments)]
+    async fn send_turn_inner(
+        self: &Arc<Self>,
+        caller: &SessionCaller,
+        id: &str,
+        text: &str,
+        attachments: &[crate::acp::event_store::AttachmentBlob],
+        woke_idle_dormant: bool,
+        prompt_id: Option<String>,
+        allow_resume: bool,
+    ) -> Result<(), SendTurnError> {
         use crate::server::acp_reconciler::ResumeTrigger;
         // Ownership gate, before ANY side effect (no wake, resume, publish,
         // or forward for a denied caller): a plugin may deliver turns only
@@ -467,50 +499,60 @@ impl SessionService {
             }
             (inst.acp_mode_id.clone(), inst.yolo_mode)
         };
-        // Resume a worker that is not currently live. Two cases:
-        //   - Idle-dormant wake: the worker was auto-stopped for inactivity
-        //     (#1689) and the reconciler will not respawn it until its next
-        //     ~2s tick.
-        //   - Dead worker: the worker exited for another reason (e.g. the
-        //     silent-orphan watchdog escalated a monitor / `/loop` turn) and
-        //     is neither dormant nor mid-respawn, so a send would otherwise
-        //     404 and force a manual `aoe acp restart`.
-        // Either way, reserve the resume slot synchronously and drive a fresh
-        // spawn in a detached task NOW so the `send_prompt` below blocks on
-        // `wait_for_worker` until the worker is live instead of racing ahead
-        // to a 404. The detached task survives the originating request being
-        // cancelled on client disconnect. `is_running` is true for a live or
-        // mid-respawn worker, so a healthy session never double-spawns. See
-        // #1748.
-        let needs_resume = woke_idle_dormant || !self.acp_supervisor.is_running(id).await;
-        if needs_resume {
-            match crate::server::acp_reconciler::trigger_resume_background(self, id).await {
-                Ok(ResumeTrigger::NotFound) => return Err(SendTurnError::SessionNotFound),
-                Ok(_) => {}
-                Err(e) => return Err(SendTurnError::ResumeFailed(e)),
-            }
-        }
-        // Gate the publish below on the worker actually being there. Without
-        // this the prompt lands in the durable event stream and only THEN
-        // does `send_prompt` discover the respawn never finished, leaving a
-        // `UserPromptSent` with no turn behind it and a UI stuck on
-        // "running" until someone stops the session and re-sends (#3172).
-        // Failing here instead returns a 503 the frontend already treats as
-        // transient: it rolls the optimistic row back and re-queues for the
-        // drain to re-fire on the next `AcpSessionAssigned` (#3094).
-        //
-        // Unconditional, not gated on `needs_resume`: `is_running` is also
-        // true for a resume another caller already reserved, so a false
-        // `needs_resume` does not imply a live worker. For one that is live
-        // this is a single worker-map lookup.
-        if let Err(e) = self.acp_supervisor.wait_until_ready(id).await {
-            return match e {
-                crate::acp::supervisor::SupervisorError::UnknownSession(_) => {
-                    Err(SendTurnError::WorkerNotReady)
+        let needs_resume = if allow_resume {
+            // Resume a worker that is not currently live. Two cases:
+            //   - Idle-dormant wake: the worker was auto-stopped for inactivity
+            //     (#1689) and the reconciler will not respawn it until its next
+            //     ~2s tick.
+            //   - Dead worker: the worker exited for another reason (e.g. the
+            //     silent-orphan watchdog escalated a monitor / `/loop` turn) and
+            //     is neither dormant nor mid-respawn, so a send would otherwise
+            //     404 and force a manual `aoe acp restart`.
+            // Either way, reserve the resume slot synchronously and drive a fresh
+            // spawn in a detached task NOW so the `send_prompt` below blocks on
+            // `wait_for_worker` until the worker is live instead of racing ahead
+            // to a 404. The detached task survives the originating request being
+            // cancelled on client disconnect. `is_running` is true for a live or
+            // mid-respawn worker, so a healthy session never double-spawns. See
+            // #1748.
+            let needs_resume = woke_idle_dormant || !self.acp_supervisor.is_running(id).await;
+            if needs_resume {
+                match crate::server::acp_reconciler::trigger_resume_background(self, id).await {
+                    Ok(ResumeTrigger::NotFound) => return Err(SendTurnError::SessionNotFound),
+                    Ok(_) => {}
+                    Err(e) => return Err(SendTurnError::ResumeFailed(e)),
                 }
-                other => Err(SendTurnError::ResumeFailed(other)),
-            };
-        }
+            }
+            // Gate the publish below on the worker actually being there. Without
+            // this the prompt lands in the durable event stream and only THEN
+            // does `send_prompt` discover the respawn never finished, leaving a
+            // `UserPromptSent` with no turn behind it and a UI stuck on
+            // "running" until someone stops the session and re-ends (#3172).
+            //
+            // Unconditional, not gated on `needs_resume`: `is_running` is also
+            // true for a resume another caller already reserved, so a false
+            // `needs_resume` does not imply a live worker. For one that is live
+            // this is a single worker-map lookup.
+            if let Err(e) = self.acp_supervisor.wait_until_ready(id).await {
+                return match e {
+                    crate::acp::supervisor::SupervisorError::UnknownSession(_) => {
+                        Err(SendTurnError::WorkerNotReady)
+                    }
+                    other => Err(SendTurnError::ResumeFailed(other)),
+                };
+            }
+            needs_resume
+        } else {
+            // Caller holds `instance_lock`: never spawn a resume or await a
+            // pending resume here. Fail fast unless a live worker handle is
+            // already registered in the supervisor.
+            if self.acp_supervisor.worker_state(id).await
+                != crate::acp::supervisor::AcpWorkerState::Running
+            {
+                return Err(SendTurnError::WorkerNotReady);
+            }
+            false
+        };
         // A plugin-delivered turn must run under the session's persisted
         // explicit mode: re-assert it before publishing, and withhold the
         // prompt when the assertion fails (#2897). set_mode waits on the
@@ -590,6 +632,15 @@ impl SessionService {
             service: Arc::clone(self),
             id: id.to_string(),
         };
+        // If a resume is already in flight, wait for it BEFORE acquiring
+        // `instance_lock`: `build_spawn_request` acquires that same lock, so
+        // awaiting readiness under the lock would self-deadlock (#3172).
+        if self.acp_supervisor.worker_state(id).await
+            == crate::acp::supervisor::AcpWorkerState::Resuming
+            && self.acp_supervisor.wait_until_ready(id).await.is_err()
+        {
+            return;
+        }
         let inst_lock = self.instance_lock(id).await;
         let _serialized = inst_lock.lock().await;
         let Some((text, attachment_refs, profile, caller)) = ({
@@ -647,7 +698,7 @@ impl SessionService {
             .unwrap_or_default()
         };
         if let Err(e) = self
-            .send_turn(&caller, id, &text, &attachments, false, None)
+            .send_turn_inner(&caller, id, &text, &attachments, false, None, false)
             .await
         {
             tracing::warn!(
@@ -664,34 +715,46 @@ impl SessionService {
                 inst.pending_initial_turn_attachments = Vec::new();
             }
         }
-        match crate::session::Storage::new(&profile, self.file_watch.clone()) {
-            Ok(storage) => {
-                let id_persist = id.to_string();
-                let persisted = tokio::task::spawn_blocking(move || {
-                    storage.update(|instances, _groups| {
-                        if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
-                            inst.pending_initial_turn = None;
-                            inst.pending_initial_turn_attachments = Vec::new();
-                        }
-                        Ok(())
-                    })
-                })
-                .await;
-                if !matches!(persisted, Ok(Ok(()))) {
-                    tracing::warn!(
-                        target: "acp.supervisor",
-                        session = %id,
-                        "failed to persist pending initial turn clear; a daemon restart re-delivers it"
-                    );
+        self.persist_pending_initial_turn(
+            profile,
+            id,
+            None,
+            Vec::new(),
+            "failed to persist pending initial turn clear; a daemon restart re-delivers it",
+        )
+        .await;
+    }
+
+    /// Persist a `pending_initial_turn` (+ attachment refs) update to disk
+    /// completely inside `spawn_blocking` (including `Storage::new`).
+    #[cfg(feature = "serve")]
+    async fn persist_pending_initial_turn(
+        &self,
+        profile: String,
+        id: &str,
+        text: Option<String>,
+        attachments: Vec<crate::acp::state::PromptAttachmentRef>,
+        warn_msg: &'static str,
+    ) {
+        let file_watch = self.file_watch.clone();
+        let id_persist = id.to_string();
+        let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let storage = crate::session::Storage::new(&profile, file_watch)?;
+            storage.update(|instances, _groups| {
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
+                    inst.pending_initial_turn = text;
+                    inst.pending_initial_turn_attachments = attachments;
                 }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "acp.supervisor",
-                    session = %id,
-                    "failed to open storage to clear pending initial turn: {e}"
-                );
-            }
+                Ok(())
+            })
+        })
+        .await;
+        if !matches!(persisted, Ok(Ok(()))) {
+            tracing::warn!(
+                target: "acp.supervisor",
+                session = %id,
+                "{warn_msg}"
+            );
         }
     }
 
@@ -719,35 +782,14 @@ impl SessionService {
                 _ => return,
             }
         };
-        match crate::session::Storage::new(&profile, self.file_watch.clone()) {
-            Ok(storage) => {
-                let id_persist = id.to_string();
-                let persisted = tokio::task::spawn_blocking(move || {
-                    storage.update(|instances, _groups| {
-                        if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
-                            inst.pending_initial_turn = Some(text);
-                            inst.pending_initial_turn_attachments = attachments;
-                        }
-                        Ok(())
-                    })
-                })
-                .await;
-                if !matches!(persisted, Ok(Ok(()))) {
-                    tracing::warn!(
-                        target: "acp.supervisor",
-                        session = %id,
-                        "failed to persist resume continuation turn; it still drains this daemon life"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "acp.supervisor",
-                    session = %id,
-                    "failed to open storage for resume continuation turn: {e}"
-                );
-            }
-        }
+        self.persist_pending_initial_turn(
+            profile,
+            id,
+            Some(text),
+            attachments,
+            "failed to persist resume continuation turn; it still drains this daemon life",
+        )
+        .await;
     }
 
     /// Drop any queued pending initial turn (text + attachment refs) for a
@@ -767,35 +809,14 @@ impl SessionService {
                 _ => return,
             }
         };
-        match crate::session::Storage::new(&profile, self.file_watch.clone()) {
-            Ok(storage) => {
-                let id_persist = id.to_string();
-                let persisted = tokio::task::spawn_blocking(move || {
-                    storage.update(|instances, _groups| {
-                        if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
-                            inst.pending_initial_turn = None;
-                            inst.pending_initial_turn_attachments = Vec::new();
-                        }
-                        Ok(())
-                    })
-                })
-                .await;
-                if !matches!(persisted, Ok(Ok(()))) {
-                    tracing::warn!(
-                        target: "acp.supervisor",
-                        session = %id,
-                        "failed to persist pending-turn clear; the drain re-checks liveness before delivery"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "acp.supervisor",
-                    session = %id,
-                    "failed to open storage to clear pending turn: {e}"
-                );
-            }
-        }
+        self.persist_pending_initial_turn(
+            profile,
+            id,
+            None,
+            Vec::new(),
+            "failed to persist pending-turn clear; the drain re-checks liveness before delivery",
+        )
+        .await;
     }
 
     /// Apply `mutate` to a session's in-memory `Instance`, then mirror the
@@ -848,29 +869,106 @@ impl SessionService {
                 },
             )
         };
-        match crate::session::Storage::new(&profile, self.file_watch.clone()) {
-            Ok(storage) => {
-                let id_persist = id.to_string();
-                let persisted = tokio::task::spawn_blocking(move || {
-                    storage.update(|instances, _groups| {
-                        if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
-                            inst.queued_prompts = mirrored.queued_prompts;
-                            inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
-                            inst.idle_dormant_since = mirrored.idle_dormant_since;
-                        }
-                        Ok(())
-                    })
-                })
-                .await;
-                if !matches!(persisted, Ok(Ok(()))) {
-                    tracing::warn!(target: "acp.queue", session = %id, "failed to persist queue mutation; it holds this daemon life");
+        let file_watch = self.file_watch.clone();
+        let id_persist = id.to_string();
+        let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let storage = crate::session::Storage::new(&profile, file_watch)?;
+            storage.update(|instances, _groups| {
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
+                    inst.queued_prompts = mirrored.queued_prompts;
+                    inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
+                    inst.idle_dormant_since = mirrored.idle_dormant_since;
                 }
-            }
-            Err(e) => {
-                tracing::warn!(target: "acp.queue", session = %id, "failed to open storage for queue mutation: {e}");
-            }
+                Ok(())
+            })
+        })
+        .await;
+        if !matches!(persisted, Ok(Ok(()))) {
+            tracing::warn!(target: "acp.queue", session = %id, "failed to persist queue mutation; it holds this daemon life");
         }
         Some(result)
+    }
+
+    /// Mark a session idle-dormant in memory and on disk under `persist_lock`,
+    /// re-checking under `instances.write()` that no queued prompt or pending
+    /// initial turn arrived concurrently. Returns:
+    /// - `Ok(true)` if marked dormant and persisted cleanly,
+    /// - `Ok(false)` if the session vanished or now has queued work,
+    /// - `Err(())` if disk persistence failed (in-memory mark rolled back).
+    #[cfg(feature = "serve")]
+    pub(crate) async fn mark_idle_dormant_if_no_queue(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<bool, ()> {
+        let persist_lock = self.persist_lock(id).await;
+        let _ordered = persist_lock.lock().await;
+        let (profile, mirrored) = {
+            let mut instances = self.instances.write().await;
+            let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+                return Ok(false);
+            };
+            if !inst.queued_prompts.is_empty() || inst.pending_initial_turn.is_some() {
+                return Ok(false);
+            }
+            inst.mark_idle_dormant();
+            (
+                inst.source_profile.clone(),
+                MirroredFields {
+                    queued_prompts: inst.queued_prompts.clone(),
+                    queued_prompt_next_seq: inst.queued_prompt_next_seq,
+                    idle_dormant_since: inst.idle_dormant_since,
+                },
+            )
+        };
+        let file_watch = self.file_watch.clone();
+        let id_persist = id.to_string();
+        let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let storage = crate::session::Storage::new(&profile, file_watch)?;
+            storage.update(|instances, _groups| {
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
+                    inst.queued_prompts = mirrored.queued_prompts;
+                    inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
+                    inst.idle_dormant_since = mirrored.idle_dormant_since;
+                }
+                Ok(())
+            })
+        })
+        .await;
+        if matches!(persisted, Ok(Ok(()))) {
+            Ok(true)
+        } else {
+            let mut instances = self.instances.write().await;
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                inst.idle_dormant_since = None;
+            }
+            Err(())
+        }
+    }
+
+    /// Clear `idle_dormant_since` in memory and on disk under `persist_lock`.
+    #[cfg(feature = "serve")]
+    pub(crate) async fn clear_idle_dormant(self: &Arc<Self>, id: &str) {
+        self.mutate_instance_persisted(id, |inst| {
+            inst.idle_dormant_since = None;
+        })
+        .await;
+    }
+
+    /// Delete buffered pending-attachment blobs for `prompt_ids` off the Tokio
+    /// async executor.
+    #[cfg(feature = "serve")]
+    async fn delete_pending_attachments_blocking(&self, id: &str, prompt_ids: Vec<String>) {
+        if prompt_ids.is_empty() {
+            return;
+        }
+        let store = Arc::clone(&self.acp_event_store);
+        let session_id = id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            for pid in &prompt_ids {
+                store.delete_pending_attachments_for_ref(&session_id, pid);
+            }
+        })
+        .await;
     }
 
     /// Append a prompt to the session's server-owned queue and return the
@@ -924,6 +1022,8 @@ impl SessionService {
         prompt_id: String,
         text: String,
     ) -> EditQueuedOutcome {
+        let inst_lock = self.instance_lock(id).await;
+        let _serialized = inst_lock.lock().await;
         self.mutate_instance_persisted(id, move |inst| {
             match inst.queued_prompts.iter_mut().find(|q| q.id == prompt_id) {
                 Some(q) if text.trim().is_empty() && q.attachments.is_empty() => {
@@ -969,16 +1069,19 @@ impl SessionService {
             .await
             .unwrap_or(false);
         if removed {
-            self.acp_event_store
-                .delete_pending_attachments_for_ref(id, &prompt_id_cleanup);
+            self.delete_pending_attachments_blocking(id, vec![prompt_id_cleanup])
+                .await;
         }
         removed
     }
 
     /// Drop every queued prompt for a session, plus every attachment blob
-    /// buffered for those prompts.
+    /// buffered for those prompts. Serializes against `drain_queued_prompts_once`
+    /// via `instance_lock` so attachment blobs are never deleted mid-drain.
     #[cfg(feature = "serve")]
     pub(crate) async fn clear_queued_prompts(self: &Arc<Self>, id: &str) {
+        let inst_lock = self.instance_lock(id).await;
+        let _serialized = inst_lock.lock().await;
         let cleared_ids = self
             .mutate_instance_persisted(id, move |inst| {
                 let ids: Vec<String> = inst.queued_prompts.iter().map(|q| q.id.clone()).collect();
@@ -987,10 +1090,8 @@ impl SessionService {
             })
             .await
             .unwrap_or_default();
-        for prompt_id in cleared_ids {
-            self.acp_event_store
-                .delete_pending_attachments_for_ref(id, &prompt_id);
-        }
+        self.delete_pending_attachments_blocking(id, cleared_ids)
+            .await;
     }
 
     /// Snapshot the session's queue, ordered by `seq`.
@@ -1040,6 +1141,15 @@ impl SessionService {
             service: Arc::clone(self),
             id: id.to_string(),
         };
+        // If a resume is already in flight, wait for it BEFORE acquiring
+        // `instance_lock`: `build_spawn_request` acquires that same lock, so
+        // awaiting readiness under the lock would self-deadlock (#3172).
+        if self.acp_supervisor.worker_state(id).await
+            == crate::acp::supervisor::AcpWorkerState::Resuming
+            && self.acp_supervisor.wait_until_ready(id).await.is_err()
+        {
+            return;
+        }
         let inst_lock = self.instance_lock(id).await;
         let _serialized = inst_lock.lock().await;
 
@@ -1119,11 +1229,12 @@ impl SessionService {
             return;
         }
 
-        // Deliver as a fresh turn on the live worker. `send_turn` re-records the
-        // blobs under the real `UserPromptSent` seq. On failure leave the rows
-        // (and their buffered blobs) queued; the next tick retries.
+        // Deliver as a fresh turn on the live worker (without triggering a
+        // re-entrant resume while holding `instance_lock`, #3172). `send_turn_inner`
+        // re-records the blobs under the real `UserPromptSent` seq. On failure
+        // leave the rows (and their buffered blobs) queued; the next tick retries.
         if let Err(e) = self
-            .send_turn(&caller, id, &combined, &attachments, false, None)
+            .send_turn_inner(&caller, id, &combined, &attachments, false, None, false)
             .await
         {
             tracing::warn!(target: "acp.queue", session = %id, "queue drain delivery failed; will retry: {e}");
@@ -1139,10 +1250,8 @@ impl SessionService {
     /// leave the queue and the pending-attachment store consistent.
     #[cfg(feature = "serve")]
     async fn retire_drained_rows(self: &Arc<Self>, id: &str, ids: Vec<String>) {
-        for pid in &ids {
-            self.acp_event_store
-                .delete_pending_attachments_for_ref(id, pid);
-        }
+        self.delete_pending_attachments_blocking(id, ids.clone())
+            .await;
         let retire: std::collections::HashSet<String> = ids.into_iter().collect();
         self.mutate_instance_persisted(id, move |inst| {
             inst.queued_prompts.retain(|q| !retire.contains(&q.id));
@@ -1181,32 +1290,29 @@ impl SessionService {
     /// holding this, so it cannot form a cycle with either.
     #[cfg(feature = "serve")]
     async fn persist_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        {
-            let guard = self.persist_locks.read().await;
-            if let Some(lock) = guard.get(id) {
-                return lock.clone();
-            }
-        }
-        let mut guard = self.persist_locks.write().await;
-        guard
-            .entry(id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        get_or_insert_mutex(&self.persist_locks, id).await
     }
 
     pub async fn instance_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        {
-            let guard = self.instance_locks.read().await;
-            if let Some(lock) = guard.get(id) {
-                return lock.clone();
-            }
-        }
-        let mut guard = self.instance_locks.write().await;
-        guard
-            .entry(id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        get_or_insert_mutex(&self.instance_locks, id).await
     }
+}
+
+async fn get_or_insert_mutex(
+    map: &RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    id: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    {
+        let guard = map.read().await;
+        if let Some(lock) = guard.get(id) {
+            return lock.clone();
+        }
+    }
+    let mut guard = map.write().await;
+    guard
+        .entry(id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 /// Releases a session's `pending_drains` claim on every exit path of
@@ -2035,5 +2141,171 @@ mod tests {
         let (sub, combined) = queue_drain_batch(&q, claude);
         assert_eq!(sub.len(), 3);
         assert_eq!(combined, "one\n\nthree");
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn drain_does_not_deadlock_on_mid_resume_or_dead_worker() {
+        let mut inst = Instance::new("mid-resume", "/tmp/aoe-drain-deadlock");
+        inst.id = "sess-mid-resume".to_string();
+        inst.view = crate::session::View::Structured;
+        inst.status = crate::session::Status::Idle;
+        inst.pending_initial_turn = Some("hello".to_string());
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = state.session_service.clone();
+        service
+            .enqueue_prompt(
+                "sess-mid-resume",
+                "q1".into(),
+                "queued follow-up".into(),
+                vec![],
+                None,
+                "t0".into(),
+            )
+            .await
+            .unwrap();
+
+        // 1. Dead worker (Absent): neither drain triggers a resume under
+        // `instance_lock` or blocks for WORKER_READY_TIMEOUT.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            service.drain_queued_prompts_once("sess-mid-resume"),
+        )
+        .await
+        .expect("queue drain with dead worker must fail fast without deadlocking");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            service.drain_pending_initial_turn("sess-mid-resume"),
+        )
+        .await
+        .expect("initial-turn drain with dead worker must fail fast without deadlocking");
+
+        // 2. Mid-resume worker (Resuming reservation active): simulate a
+        // concurrent `build_spawn_request` acquiring `instance_lock` AFTER the
+        // drain starts. Because the drain awaits readiness BEFORE taking
+        // `instance_lock`, the resume task acquires `instance_lock` immediately
+        // instead of deadlocking for 30s.
+        let reservation = match state
+            .acp_supervisor
+            .begin_resume("sess-mid-resume", crate::acp::supervisor::ResumeKind::Spawn)
+            .await
+            .unwrap()
+        {
+            crate::acp::supervisor::ResumeReservationOutcome::Reserved(r) => r,
+            other => panic!(
+                "expected Reserved, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        };
+
+        let svc_drain = service.clone();
+        let drain_task = tokio::spawn(async move {
+            svc_drain.drain_queued_prompts_once("sess-mid-resume").await;
+        });
+
+        // Give the drain task a chance to start waiting on `wait_until_ready`.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Simulate `build_spawn_request`: acquire `instance_lock`, then drop
+        // the reservation (as if spawn finished/failed).
+        let lock = service.instance_lock("sess-mid-resume").await;
+        let _guard = tokio::time::timeout(std::time::Duration::from_secs(2), lock.lock())
+            .await
+            .expect("resume task must acquire instance_lock while drain waits for readiness");
+        drop(_guard);
+        drop(reservation);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), drain_task)
+            .await
+            .expect("drain task must finish promptly once reservation ends")
+            .unwrap();
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn clear_and_edit_queued_prompts_serialize_against_instance_lock() {
+        let mut inst = Instance::new("queue-lock", "/tmp/aoe-queue-lock");
+        inst.id = "sess-qlock".to_string();
+        inst.view = crate::session::View::Structured;
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = state.session_service.clone();
+        service
+            .enqueue_prompt(
+                "sess-qlock",
+                "p1".into(),
+                "original".into(),
+                vec![],
+                None,
+                "t0".into(),
+            )
+            .await
+            .unwrap();
+
+        let lock = service.instance_lock("sess-qlock").await;
+        let held = lock.lock().await;
+
+        let svc_edit = service.clone();
+        let edit_handle = tokio::spawn(async move {
+            svc_edit
+                .edit_queued_prompt("sess-qlock", "p1".into(), "edited".into())
+                .await
+        });
+        let svc_clear = service.clone();
+        let clear_handle = tokio::spawn(async move {
+            svc_clear.clear_queued_prompts("sess-qlock").await;
+        });
+
+        // While `instance_lock` is held (as during a drain), neither edit nor
+        // clear may mutate the queue or delete buffered attachment blobs.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!edit_handle.is_finished());
+        assert!(!clear_handle.is_finished());
+        assert_eq!(
+            service.queued_prompts_snapshot("sess-qlock").await[0].text,
+            "original"
+        );
+
+        drop(held);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), edit_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), clear_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(service
+            .queued_prompts_snapshot("sess-qlock")
+            .await
+            .is_empty());
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn mark_idle_dormant_if_no_queue_skips_when_prompt_queued() {
+        let mut inst = Instance::new("reap-queue", "/tmp/aoe-reap-queue");
+        inst.id = "sess-reap-q".to_string();
+        inst.view = crate::session::View::Structured;
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = state.session_service.clone();
+        service
+            .enqueue_prompt(
+                "sess-reap-q",
+                "q1".into(),
+                "do not reap me".into(),
+                vec![],
+                None,
+                "t0".into(),
+            )
+            .await
+            .unwrap();
+
+        let marked = service
+            .mark_idle_dormant_if_no_queue("sess-reap-q")
+            .await
+            .expect("should not error");
+        assert!(!marked, "must skip marking dormant when queue is non-empty");
+        let instances = state.instances.read().await;
+        assert!(!instances[0].is_idle_dormant());
     }
 }

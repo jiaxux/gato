@@ -11,6 +11,7 @@ import {
 } from "../lib/liveTermLines";
 import { wheelNotches } from "../lib/liveMouse";
 import { registerMobileKeyboardProxyReceiver, type MobileKeyboardProxyInput } from "../lib/mobileKeyboardProxy";
+import { resolveEffectiveMobileFontSize } from "../lib/mobileFontSize";
 import { writeClipboard } from "../lib/clipboard";
 import { normalizeTerminalLineHeight } from "../lib/fontConfig";
 import type { LiveFrame } from "../hooks/useLiveTerminal";
@@ -61,25 +62,23 @@ import { useSelectionHold } from "../hooks/useSelectionHold";
 
 const MIN_FONT_SIZE = 6;
 const MAX_FONT_SIZE = 28;
-const DEFAULT_MOBILE_FONT_SIZE = 13;
-const LEGACY_MOBILE_FONT_SIZE = 8;
-const WEB_SETTINGS_STORAGE_KEY = "aoe-web-settings";
 const MOBILE_MONO_FONT_STACK =
   '"SF Mono", ui-monospace, "JetBrains Mono", "Geist Mono", "SFMono-Regular", Menlo, monospace';
 const LINE_RATIO = 1.2;
 
-function resolveEffectiveMobileFontSize(configured: number): number {
-  if (configured !== LEGACY_MOBILE_FONT_SIZE) return configured;
-  try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(WEB_SETTINGS_STORAGE_KEY) : null;
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (typeof parsed.mobileFontSize === "number") return configured;
-    }
-  } catch {
-    // Storage unavailable or malformed: fall back to the crisp mobile default.
+const rawLineCountCache = new WeakMap<LiveFrame, number>();
+
+function getRawLineCount(frame: LiveFrame): number {
+  const cached = rawLineCountCache.get(frame);
+  if (cached != null) return cached;
+  const content = frame.content;
+  const end = content.endsWith("\n") ? content.length - 1 : content.length;
+  let count = 1;
+  for (let i = 0; i < end; i++) {
+    if (content.charCodeAt(i) === 10) count++;
   }
-  return DEFAULT_MOBILE_FONT_SIZE;
+  rawLineCountCache.set(frame, count);
+  return count;
 }
 /** Resize debounce: one tmux resize per settled layout. */
 const RESIZE_DEBOUNCE_MS = 150;
@@ -514,9 +513,8 @@ export function MobileLiveTerminal({
   // pane came up tiny and ignored the dashboard's font-size control.
   const coarse = useIsCoarsePointer();
   const fontKey = coarse ? "mobileFontSize" : "desktopFontSize";
-  const configuredFontSize = coarse
-    ? resolveEffectiveMobileFontSize(settings.mobileFontSize)
-    : settings.desktopFontSize;
+  const effectiveMobileFontSize = useMemo(() => resolveEffectiveMobileFontSize(settings.mobileFontSize), [settings]);
+  const configuredFontSize = coarse ? effectiveMobileFontSize : settings.desktopFontSize;
   // A user-chosen terminal font, falling back to the bundled `--font-mono` so a
   // missing/mistyped family degrades gracefully instead of blanking the grid.
   // On touch/iOS devices with no custom override, prefer Apple's native Retina
@@ -544,16 +542,19 @@ export function MobileLiveTerminal({
     setFontSize(configuredFontSize);
   }
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   // Keep selected text stable while updates continue arriving in the background.
   // Only newly exposed history is folded into the held snapshot, once.
   const absorbExposedHistory = useCallback(
     (held: LiveFrame | null, next: LiveFrame | null) => {
       if (!reading || !held || !next) return null;
+      const heldCount = getRawLineCount(held);
+      const nextCount = getRawLineCount(next);
+      const older = held.history - heldCount - (next.history - nextCount);
+      if (older <= 0 || older > nextCount) return null;
       const rawLines = (content: string) => (content.endsWith("\n") ? content.slice(0, -1) : content).split("\n");
       const heldLines = rawLines(held.content);
       const nextLines = rawLines(next.content);
-      const older = held.history - heldLines.length - (next.history - nextLines.length);
-      if (older <= 0 || older > nextLines.length) return null;
       return { ...held, content: nextLines.slice(0, older).concat(heldLines).join("\n") + "\n" };
     },
     [reading],
@@ -843,25 +844,30 @@ export function MobileLiveTerminal({
   // row would otherwise change the rendered height every frame and bounce the
   // whole block (the raw last-non-blank jitter #2087 reverted). State, not a
   // ref, because the render depends on it.
-  const [renderRowCount, setRenderRowCount] = useState(0);
+  const targetRowCount = Math.max(0, lastNonBlankRow + 1);
+  const [renderRowCount, setRenderRowCount] = useState(targetRowCount);
+  if (targetRowCount > renderRowCount) {
+    setRenderRowCount(targetRowCount);
+  }
+  const targetRowCountRef = useRef(targetRowCount);
   const shrinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    const target = Math.max(0, lastNonBlankRow + 1);
-    setRenderRowCount((current) => {
-      if (target >= current) {
-        if (shrinkTimerRef.current) clearTimeout(shrinkTimerRef.current);
+    targetRowCountRef.current = targetRowCount;
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (targetRowCount >= renderRowCount) {
+      if (shrinkTimerRef.current) {
+        clearTimeout(shrinkTimerRef.current);
         shrinkTimerRef.current = null;
-        return target;
       }
-      if (shrinkTimerRef.current == null) {
-        shrinkTimerRef.current = setTimeout(() => {
-          shrinkTimerRef.current = null;
-          setRenderRowCount(Math.max(0, lastNonBlankRow + 1));
-        }, SHRINK_DELAY_MS);
-      }
-      return current;
-    });
-  }, [lastNonBlankRow]);
+      return;
+    }
+    if (shrinkTimerRef.current == null) {
+      shrinkTimerRef.current = setTimeout(() => {
+        shrinkTimerRef.current = null;
+        setRenderRowCount(targetRowCountRef.current);
+      }, SHRINK_DELAY_MS);
+    }
+  }, [targetRowCount, renderRowCount]);
 
   // Clear a pending shrink timer on unmount so it can't fire setRenderRowCount
   // after the component is gone. Separate from the debounce effect above so
@@ -869,7 +875,10 @@ export function MobileLiveTerminal({
   // reset the debounce on every row change).
   useEffect(
     () => () => {
-      if (shrinkTimerRef.current) clearTimeout(shrinkTimerRef.current);
+      if (shrinkTimerRef.current) {
+        clearTimeout(shrinkTimerRef.current);
+        shrinkTimerRef.current = null;
+      }
     },
     [],
   );
@@ -1013,28 +1022,66 @@ export function MobileLiveTerminal({
 
   // Map a viewport point to the app's 1-based pane cell. The grid can be
   // bottom-aligned and its trailing blank rows are trimmed, so its origin is
-  // the rendered content rather than the scroller's box.
+  // the rendered content rather than the scroller's box. Geometry is mirrored
+  // into a ref so pointer/wheel/touch handlers stay stable across frames and
+  // mouse drags cache the bounding rects once on pointerdown instead of
+  // forcing layout reflows on every mousemove pixel.
+  const firstScreenLine = Math.max(0, lines.length - screenRows);
+  const screenTopVisual = visual.lineStartRow[firstScreenLine] ?? 0;
+  const pointerGeomRef = useRef({
+    charW,
+    lineH,
+    cols: 1,
+    rows: 1,
+    pane0Rows: undefined as number | undefined,
+    effectiveSpacerLines,
+    screenTopVisual,
+  });
+  useLayoutEffect(() => {
+    pointerGeomRef.current = {
+      charW,
+      lineH,
+      cols: frame?.pane0?.cols ?? (renderCols > 0 ? renderCols : 1),
+      rows: frame?.pane0?.rows ?? Math.max(1, screenRows || rowsRef.current),
+      pane0Rows: frame?.pane0?.rows,
+      effectiveSpacerLines,
+      screenTopVisual,
+    };
+  }, [charW, lineH, frame?.pane0, renderCols, screenRows, effectiveSpacerLines, screenTopVisual]);
+
+  const dragOriginRef = useRef<{ left: number; gridTop: number } | null>(null);
+  const pointerCol = useCallback((clientX: number, cachedLeft?: number) => {
+    const el = scrollerRef.current;
+    const g = pointerGeomRef.current;
+    if (!el || g.charW <= 0) return 1;
+    const left = cachedLeft ?? el.getBoundingClientRect().left;
+    return Math.min(g.cols, Math.max(1, Math.floor((clientX - left) / g.charW) + 1));
+  }, []);
   const pointerCell = useCallback(
-    (clientX: number, clientY: number) => {
+    (clientX: number, clientY: number, cachedOrigin?: { left: number; gridTop: number } | null) => {
       const el = scrollerRef.current;
-      if (!el || charW <= 0 || lineH <= 0) return { col: 1, row: 1 };
-      const r = el.getBoundingClientRect();
-      const content = el.querySelector<HTMLElement>("[data-live-content]");
-      const gridTop = content?.getBoundingClientRect().top ?? r.top;
-      const cols = frame?.pane0?.cols ?? (renderCols > 0 ? renderCols : 1);
-      const rows = frame?.pane0?.rows ?? Math.max(1, screenRows || rowsRef.current);
-      const col = Math.min(cols, Math.max(1, Math.floor((clientX - r.left) / charW) + 1));
-      const visualRow = Math.floor((clientY - gridTop) / lineH) - effectiveSpacerLines;
-      const firstScreenLine = Math.max(0, lines.length - screenRows);
-      const screenTopVisual = visual.lineStartRow[firstScreenLine] ?? 0;
-      const row = Math.min(rows, Math.max(1, visualRow - screenTopVisual + 1));
+      const g = pointerGeomRef.current;
+      if (!el || g.charW <= 0 || g.lineH <= 0) return { col: 1, row: 1 };
+      let left: number;
+      let gridTop: number;
+      if (cachedOrigin) {
+        left = cachedOrigin.left;
+        gridTop = cachedOrigin.gridTop;
+      } else {
+        const r = el.getBoundingClientRect();
+        left = r.left;
+        gridTop = contentRef.current?.getBoundingClientRect().top ?? r.top;
+      }
+      const col = Math.min(g.cols, Math.max(1, Math.floor((clientX - left) / g.charW) + 1));
+      const visualRow = Math.floor((clientY - gridTop) / g.lineH) - g.effectiveSpacerLines;
+      const row = Math.min(g.rows, Math.max(1, visualRow - g.screenTopVisual + 1));
       return { col, row };
     },
-    [charW, lineH, renderCols, screenRows, effectiveSpacerLines, lines.length, visual, frame?.pane0],
+    [],
   );
   const inputPaneMiddleRow = useCallback(
-    () => Math.max(1, Math.round((frame?.pane0?.rows ?? rowsRef.current) / 2)),
-    [frame?.pane0?.rows],
+    () => Math.max(1, Math.round((pointerGeomRef.current.pane0Rows ?? rowsRef.current) / 2)),
+    [],
   );
 
   // Translate an accumulated pixel delta (positive = toward newer/down)
@@ -1087,7 +1134,7 @@ export function MobileLiveTerminal({
         const state = touchWheelQueueRef.current;
         state.raf = 0;
         if (!forwardModeRef.current || state.notches === 0) return;
-        const { col } = pointerCell(state.x, state.y);
+        const col = pointerCol(state.x);
         const row = inputPaneMiddleRow();
         const up = state.notches < 0;
         forwardWheel(up, mouseSgrRef.current, col, row);
@@ -1100,7 +1147,7 @@ export function MobileLiveTerminal({
       // swipe track remote redraws instead of arriving as a wheel storm.
       if (!queued.raf) flushOne();
     },
-    [lineH, pointerCell, forwardWheel, forwardModeRef, mouseSgrRef, inputPaneMiddleRow],
+    [lineH, pointerCol, forwardWheel, forwardModeRef, mouseSgrRef, inputPaneMiddleRow],
   );
   useEffect(() => cancelTouchWheelQueue, [cancelTouchWheelQueue]);
 
@@ -1188,7 +1235,15 @@ export function MobileLiveTerminal({
       // Keep the hidden input focused so the physical keyboard still types
       // even though we suppressed the click's default focus.
       inputRef.current?.focus({ preventScroll: true });
-      const { col, row } = pointerCell(e.clientX, e.clientY);
+      const el = scrollerRef.current;
+      const origin = el
+        ? (() => {
+            const r = el.getBoundingClientRect();
+            return { left: r.left, gridTop: contentRef.current?.getBoundingClientRect().top ?? r.top };
+          })()
+        : null;
+      dragOriginRef.current = origin;
+      const { col, row } = pointerCell(e.clientX, e.clientY, origin);
       forwardButton(base, false, false, mouseSgrRef.current, col, row);
       forwardBtnRef.current = base;
       lastForwardCellRef.current = { col, row };
@@ -1203,7 +1258,7 @@ export function MobileLiveTerminal({
   const onPointerMove = useCallback(
     (e: React.PointerEvent) => {
       if (e.pointerType !== "mouse" || forwardBtnRef.current == null) return;
-      const { col, row } = pointerCell(e.clientX, e.clientY);
+      const { col, row } = pointerCell(e.clientX, e.clientY, dragOriginRef.current);
       const last = lastForwardCellRef.current;
       if (last && last.col === col && last.row === row) return; // one report per cell
       e.preventDefault();
@@ -1216,7 +1271,8 @@ export function MobileLiveTerminal({
     (e: React.PointerEvent) => {
       if (e.pointerType !== "mouse" || forwardBtnRef.current == null) return;
       e.preventDefault();
-      const { col, row } = pointerCell(e.clientX, e.clientY);
+      const { col, row } = pointerCell(e.clientX, e.clientY, dragOriginRef.current);
+      dragOriginRef.current = null;
       const button = forwardBtnRef.current;
       // OpenCode and other full-screen agents emit OSC 52 after the release
       // that completes a selection. Arm while the browser still considers
@@ -1542,23 +1598,41 @@ export function MobileLiveTerminal({
     };
   }, [active, charW, lineH, sendResize, setWindow, pinIfWasAtBottom, scheduleViewSync, keyboardOpen]);
 
-  // Opening the soft keyboard is an intent to type, not to continue reading
-  // scrollback. Return to the live prompt before the keyboard reduces the
-  // viewport; otherwise a stale reading position can leave the agent's input
-  // box below the visible rows until the user scrolls manually.
+  // Opening the soft keyboard or focusing the input is an intent to type, not
+  // to continue reading scrollback. Trigger only on false -> true transitions
+  // so font/line-height changes while already focused on desktop do not yank a
+  // reader out of reading mode.
+  const prevFocusedRef = useRef(false);
+  const prevKeyboardOpenRef = useRef(false);
+  const liveScrollTargetRef = useRef(liveScrollTarget);
   useEffect(() => {
-    if (!keyboardOpen && !focused) return;
+    liveScrollTargetRef.current = liveScrollTarget;
+  }, [liveScrollTarget]);
+  useEffect(() => {
+    const focusedJustOpened = focused && !prevFocusedRef.current;
+    const keyboardJustOpened = keyboardOpen && !prevKeyboardOpenRef.current;
+    prevFocusedRef.current = focused;
+    prevKeyboardOpenRef.current = keyboardOpen;
+    if (!focusedJustOpened && !keyboardJustOpened) return;
+    let ran = false;
     const id = requestAnimationFrame(() => {
+      ran = true;
       const el = scrollerRef.current;
       if (!el) return;
       forceLiveRef.current = true;
       liveDetachedRef.current = false;
       returnToLive(rowsRef.current * LIVE_WINDOW_SCREENS);
-      el.scrollTop = liveScrollTarget(el);
+      el.scrollTop = liveScrollTargetRef.current(el);
       syncView();
     });
-    return () => cancelAnimationFrame(id);
-  }, [focused, keyboardOpen, liveScrollTarget, returnToLive, syncView]);
+    return () => {
+      cancelAnimationFrame(id);
+      if (!ran) {
+        if (focusedJustOpened) prevFocusedRef.current = false;
+        if (keyboardJustOpened) prevKeyboardOpenRef.current = false;
+      }
+    };
+  }, [focused, keyboardOpen, returnToLive, syncView]);
 
   // Cadence: fast only while this pane is the active, visible surface AND
   // at the live edge. Reading scrollback drops to idle: the window is
@@ -1959,7 +2033,7 @@ export function MobileLiveTerminal({
             sidestepping the flex+overflow top-clip bug. The paired shells
             opt out (`bottomAlign=false`) so a near-empty bash prompt sits at
             the top like a normal terminal. */}
-        <div className={`relative whitespace-pre ${bottomAlign ? "mt-auto" : ""}`} data-live-content>
+        <div ref={contentRef} className={`relative whitespace-pre ${bottomAlign ? "mt-auto" : ""}`} data-live-content>
           {mounted.blocks.flatMap(({ padLines, start, end }) => {
             const rows: ReactNode[] = [];
             if (padLines > 0)

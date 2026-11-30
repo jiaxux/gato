@@ -1,7 +1,6 @@
 //! Rendering for HomeView
 
 use chrono::{DateTime, Utc};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::borrow::Cow;
@@ -1272,143 +1271,6 @@ pub(crate) fn agent_row_icon(inst: &crate::session::Instance) -> &'static str {
 }
 
 /// Compact identity shown at the left of the regular footer. The session row
-/// deliberately stays title-first; the footer is a better home for secondary
-/// context such as which agent owns the selected session and what state it is
-/// in. Detail is a short branch name when available, otherwise the profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FooterSessionContext {
-    agent: Cow<'static, str>,
-    state: &'static str,
-    detail: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FooterContextDensity {
-    Agent,
-    AgentState,
-    Full,
-}
-
-fn pretty_agent_name(raw: &str) -> Cow<'static, str> {
-    match raw {
-        "claude" | "claude-code" => Cow::Borrowed("Claude"),
-        "codex" => Cow::Borrowed("Codex"),
-        "opencode" => Cow::Borrowed("OpenCode"),
-        "aoe-agent" => Cow::Borrowed("AoE Agent"),
-        "omp" => Cow::Borrowed("OMP"),
-        "qwen" => Cow::Borrowed("Qwen"),
-        "kiro" | "kiro-cli" => Cow::Borrowed("Kiro"),
-        _ => Cow::Owned(
-            raw.split(['-', '_'])
-                .filter(|part| !part.is_empty())
-                .map(|part| {
-                    let mut chars = part.chars();
-                    match chars.next() {
-                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                        None => String::new(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-    }
-}
-
-/// Stable destination identity for the live-send badge. All inputs come from
-/// the in-memory session and target captured on entry, so rendering the badge
-/// never probes the pane or adds work to keystroke dispatch.
-fn live_send_destination_label(
-    target: &live_send::LiveSendTarget,
-    inst: Option<&crate::session::Instance>,
-) -> String {
-    let (pretty, fallback) = match target {
-        live_send::LiveSendTarget::Agent => (
-            inst.map(|inst| pretty_agent_name(inst.agent_name.as_deref().unwrap_or(&inst.tool)))
-                .unwrap_or(Cow::Borrowed("Agent")),
-            "Agent",
-        ),
-        live_send::LiveSendTarget::Terminal => (Cow::Borrowed("Terminal"), "Terminal"),
-        live_send::LiveSendTarget::ContainerTerminal => (Cow::Borrowed("Container"), "Container"),
-        live_send::LiveSendTarget::Tool(name) => (pretty_agent_name(name), "Tool"),
-    };
-    let label = if pretty.is_empty() {
-        fallback
-    } else {
-        pretty.as_ref()
-    };
-    truncate_to_width(&label.to_uppercase(), 14)
-}
-
-fn footer_session_context(inst: &crate::session::Instance) -> FooterSessionContext {
-    let raw_agent = inst.agent_name.as_deref().unwrap_or(&inst.tool);
-    let pretty_agent = pretty_agent_name(raw_agent);
-    let agent = if unicode_width::UnicodeWidthStr::width(pretty_agent.as_ref()) > 14 {
-        Cow::Owned(truncate_to_width(pretty_agent.as_ref(), 14))
-    } else {
-        pretty_agent
-    };
-    let state = if inst.is_trashed() {
-        "Trashed"
-    } else if inst.is_archived() {
-        "Archived"
-    } else if inst.is_snoozed() {
-        "Snoozed"
-    } else if inst.is_shown_dormant() {
-        "Dormant"
-    } else {
-        match inst.status {
-            Status::Running => "Running",
-            Status::Waiting => "Waiting",
-            Status::Idle => "Idle",
-            Status::Unknown => "Unknown",
-            Status::Stopped => "Stopped",
-            Status::Error => "Error",
-            Status::Starting => "Starting",
-            Status::Deleting => "Deleting",
-            Status::Creating => "Creating",
-        }
-    };
-    let branch = inst
-        .worktree_info
-        .as_ref()
-        .map(|w| w.branch.as_str())
-        .or_else(|| inst.workspace_info.as_ref().map(|w| w.branch.as_str()))
-        .filter(|branch| !branch.is_empty())
-        .map(|branch| truncate_to_width(branch.rsplit('/').next().unwrap_or(branch), 12));
-    let detail = branch.or_else(|| {
-        (!inst.source_profile.is_empty())
-            .then(|| format!("@{}", truncate_to_width(inst.source_profile.as_str(), 11)))
-    });
-
-    FooterSessionContext {
-        agent,
-        state,
-        detail,
-    }
-}
-
-fn footer_context_density(
-    context: &FooterSessionContext,
-    max_width: usize,
-) -> Option<FooterContextDensity> {
-    let agent_width = 2 + unicode_width::UnicodeWidthStr::width(context.agent.as_ref());
-    let state_width = agent_width + 3 + context.state.len();
-    let full_width = state_width
-        + context.detail.as_deref().map_or(0, |detail| {
-            3 + unicode_width::UnicodeWidthStr::width(detail)
-        });
-
-    if context.detail.is_some() && full_width <= max_width {
-        Some(FooterContextDensity::Full)
-    } else if state_width <= max_width {
-        Some(FooterContextDensity::AgentState)
-    } else if agent_width <= max_width {
-        Some(FooterContextDensity::Agent)
-    } else {
-        None
-    }
-}
-
 /// Append the selected row's `last_error` (in red) to a shelf placeholder's
 /// lines when the row sits in `Status::Error`. A failed permanent delete
 /// parks a trashed/archived row exactly here (`apply_deletion_results`);
@@ -1836,16 +1698,12 @@ impl HomeView {
         update_status: Option<&str>,
         image_update: Option<&ImageUpdate>,
     ) {
-        // Start each frame with no footer buttons and no sidebar
-        // collapse/expand hit rects; the home-view render paths
-        // (`render_status_bar`, `render_list` / `render_collapsed_strip`)
+        // Start each frame with no sidebar collapse/expand hit rects; the
+        // home-view render paths (`render_list` / `render_collapsed_strip`)
         // repopulate them. The takeover views (settings/diff/serve) return
         // before those run, so clearing here keeps a stale rect from a prior
         // home frame from swallowing a click on the diff/serve surface (the
-        // collapse handler runs ahead of `hit_diff`). The live-send banner
-        // likewise replaces the footer, leaving the list empty.
-        self.footer_buttons.clear();
-        self.tips_badge_rect = None;
+        // collapse handler runs ahead of `hit_diff`).
         self.collapse_button_area = Rect::default();
         self.expand_strip_area = Rect::default();
         self.agent_icon_slots.clear();
@@ -2446,7 +2304,7 @@ impl HomeView {
         let inner_h = inner.height as usize;
         let (list_region, divider_y, shelf_region) = if shelf_start.is_some() {
             let shelf_len = self.flat_items.len() - list_len;
-            let divider_rows = if show_divider { 1 } else { 0 };
+            let divider_rows = if show_divider && inner_h > 0 { 1 } else { 0 };
             // Keep the shelf near 40% of the pane at most so an expanded Trash
             // can't crowd out the workspace list, but always leave room for the
             // two section headers.
@@ -2460,10 +2318,12 @@ impl HomeView {
                 width: inner.width,
                 height: list_h as u16,
             };
-            let divider_y = show_divider.then_some(inner.y + list_h as u16);
+            let divider_y = (divider_rows > 0)
+                .then_some(inner.y.saturating_add(list_h as u16))
+                .filter(|&y| y < inner.bottom());
             let shelf_region = Rect {
                 x: inner.x,
-                y: inner.y + (list_h + divider_rows) as u16,
+                y: inner.y.saturating_add((list_h + divider_rows) as u16),
                 width: inner.width,
                 height: shelf_visible as u16,
             };
@@ -2474,86 +2334,19 @@ impl HomeView {
         self.list_inner_area = list_region;
         self.shelf_inner_area = shelf_region;
 
-        // --- Workspace list (every row before the shelf) ---
-        // Sessions render as spacious 2-line cards (title + flush-right status
-        // on row 1, muted branch + age directly underneath on row 2); group
-        // headers remain crisp 1-line dividers.
-        let list_visible_height = if self.search_bar_visible() {
-            (list_region.height as usize).saturating_sub(1)
-        } else {
-            list_region.height as usize
-        };
-        let (scroll_start, scroll_end, has_more_above, has_more_below) =
-            if self.list_scroll_detached || (shelf_start.is_some() && self.cursor >= list_len) {
-                // Keep the workspace viewport anchored where it sits while the
-                // user is inspecting the pinned shelf or wheel-scrolling the
-                // sidebar independently of the live-send target.
-                fit_card_window_from(
-                    &self.flat_items[..list_len],
-                    self.list_scroll_offset,
-                    list_visible_height,
-                )
-            } else {
-                compute_card_scroll(
-                    &self.flat_items[..list_len],
-                    self.cursor,
-                    self.list_scroll_offset,
-                    list_visible_height,
-                )
-            };
-        self.list_scroll_offset = scroll_start;
-
-        // Populate BOTH the workspace and shelf visual-row maps in place BEFORE
-        // computing `hover_idx` so hovering either line of a 2-line session card
-        // or a pinned shelf row resolves to that exact item on the very same
-        // frame without per-frame Vec reallocations.
-        let max_body_rows = list_visible_height.saturating_sub(usize::from(has_more_below));
-        self.list_row_to_item.clear();
-        if has_more_above {
-            self.list_row_to_item.push(None);
-        }
-        for (i, item) in self.flat_items[scroll_start..scroll_end].iter().enumerate() {
-            let abs_idx = scroll_start + i;
-            let h = sidebar_item_height(item);
-            for _ in 0..h {
-                if self.list_row_to_item.len() < max_body_rows {
-                    self.list_row_to_item.push(Some(abs_idx));
-                }
-            }
-        }
-        if has_more_below {
-            self.list_row_to_item.push(None);
-        }
-
-        self.shelf_row_to_item.clear();
-        let shelf_scroll = if shelf_start.is_some() && shelf_region.height > 0 {
-            let shelf_len = self.flat_items.len().saturating_sub(list_len);
-            let shelf_visible = shelf_region.height as usize;
-            let sscroll = if self.cursor >= list_len {
-                compute_sticky_shelf_scroll(
-                    shelf_len,
-                    self.cursor - list_len,
-                    self.shelf_scroll_offset,
-                    shelf_visible,
-                )
-            } else {
-                fit_shelf_window_from(shelf_len, self.shelf_scroll_offset, shelf_visible)
-            };
-            self.shelf_scroll_offset = sscroll.scroll_offset;
-            if sscroll.has_more_above {
-                self.shelf_row_to_item.push(None);
-            }
-            for i in 0..sscroll.list_visible {
-                self.shelf_row_to_item
-                    .push(Some(list_len + sscroll.scroll_offset + i));
-            }
-            if sscroll.has_more_below {
-                self.shelf_row_to_item.push(None);
-            }
-            Some(sscroll)
-        } else {
-            None
-        };
+        // --- Workspace list & pinned shelf scroll + visual-row maps ---
+        // Populated in place BEFORE computing `hover_idx` so hovering either
+        // line of a 2-line session card or a pinned shelf row resolves to that
+        // exact item on the very same frame without per-frame Vec reallocations.
+        let sidebar_window =
+            self.compute_and_sync_sidebar_row_maps(list_region.height, shelf_region.height);
+        let scroll_start = sidebar_window.scroll_start;
+        let scroll_end = sidebar_window.scroll_end;
+        let has_more_above = sidebar_window.has_more_above;
+        let has_more_below = sidebar_window.has_more_below;
+        let list_visible_height = sidebar_window.list_visible_height;
+        let max_body_rows = sidebar_window.max_body_rows;
+        let shelf_scroll = sidebar_window.shelf_scroll;
 
         let hover_idx = self.hovered_index();
 
@@ -2772,7 +2565,7 @@ impl HomeView {
         // live, so the query you searched for stays pinned at the bottom of the
         // list until you Esc out. The inverted cursor cell and the terminal
         // caret are only drawn while actively typing; a committed bar is static.
-        if self.search_bar_visible() {
+        if self.search_bar_visible() && list_region.height > 0 {
             let search_area = Rect {
                 x: list_region.x,
                 y: list_region.y + list_region.height.saturating_sub(1),
@@ -2893,41 +2686,7 @@ impl HomeView {
     }
 
     fn has_overlay_above_search(&self) -> bool {
-        #[cfg(feature = "serve")]
-        let serve_open = self.serve_view.is_some();
-        #[cfg(not(feature = "serve"))]
-        let serve_open = false;
-
-        self.show_help
-            || self.new_dialog.is_some()
-            || self.confirm_dialog.is_some()
-            || self.unified_delete_dialog.is_some()
-            || self.group_delete_options_dialog.is_some()
-            || self.rename_dialog.is_some()
-            || self.worktree_name_dialog.is_some()
-            || self.repo_trust_dialog.is_some()
-            || self.hooks_install_dialog.is_some()
-            || self.volume_ignores_glob_dialog.is_some()
-            || self.intro_dialog.is_some()
-            || self.no_agents_dialog.is_some()
-            || self.changelog_dialog.is_some()
-            || self.telemetry_consent_dialog.is_some()
-            || self.tips_dialog.is_some()
-            || self.info_dialog.is_some()
-            || self.profile_picker_dialog.is_some()
-            || self.group_picker_dialog.is_some()
-            || self.sort_picker_dialog.is_some()
-            || self.attach_project_dialog.is_some()
-            || self.project_session_picker_dialog.is_some()
-            || self.projects_dialog.is_some()
-            || self.plugin_manager_dialog.is_some()
-            || self.skills_manager_dialog.is_some()
-            || self.command_palette.is_some()
-            || self.send_message_dialog.is_some()
-            || self.agent_chat_dialog.is_some()
-            || self.ask_agent_dialog.is_some()
-            || self.update_confirm_dialog.is_some()
-            || serve_open
+        self.has_non_live_send_overlay_ignoring_search()
     }
 
     pub(super) fn render_item_line(
@@ -3265,10 +3024,7 @@ impl HomeView {
                             (icon, title_text, style)
                         }
                         ViewMode::Tool(ref tool_name) => {
-                            let tool_session =
-                                crate::tmux::ToolSession::new(&inst.id, &inst.title, tool_name);
-                            let tool_running =
-                                tool_session.exists() && !tool_session.is_pane_dead();
+                            let tool_running = self.is_tool_session_running(inst, tool_name);
                             let (icon, color) = if tool_running {
                                 (spinner_running(&inst.created_at), theme.terminal_active)
                             } else {
@@ -3689,8 +3445,7 @@ impl HomeView {
                 (glyph, g_style, t_style)
             }
             ViewMode::Tool(tool_name) => {
-                let tool_session = crate::tmux::ToolSession::new(&inst.id, &inst.title, tool_name);
-                let tool_running = tool_session.exists() && !tool_session.is_pane_dead();
+                let tool_running = self.is_tool_session_running(inst, tool_name);
                 if tool_running {
                     let (g, _) = fancy_running_indicator_at(&inst.created_at, now_ms, theme);
                     let s = Style::default().fg(theme.terminal_active);
@@ -5079,24 +4834,28 @@ impl HomeView {
         // In Stacked mode the list and preview still share a horizontal seam;
         // recolor it when the list has focus. SideBySide now floats as two
         // independent rounded cards separated by a 1-column dark gutter.
-        if list_focused && layout == PaneLayout::Stacked {
+        if list_focused && layout == PaneLayout::Stacked && area.height > 0 {
             let buf = frame.buffer_mut();
-            for x in area.x..area.right() {
-                let cell = &mut buf[(x, area.y)];
-                if matches!(cell.symbol(), "─" | "╭" | "╮") {
-                    cell.set_fg(list_focus_color);
+            if area.y < buf.area.bottom() {
+                let x_end = area.right().min(buf.area.right());
+                for x in area.x..x_end {
+                    let cell = &mut buf[(x, area.y)];
+                    if matches!(cell.symbol(), "─" | "╭" | "╮") {
+                        cell.set_fg(list_focus_color);
+                    }
                 }
-            }
-            if area.width >= 2 {
-                if buf[(area.x, area.y)].symbol() == "╭" {
-                    buf[(area.x, area.y)]
-                        .set_symbol("╰")
-                        .set_fg(list_focus_color);
-                }
-                if buf[(area.right() - 1, area.y)].symbol() == "╮" {
-                    buf[(area.right() - 1, area.y)]
-                        .set_symbol("╯")
-                        .set_fg(list_focus_color);
+                if area.width >= 2 && area.x < buf.area.right() && area.right() <= buf.area.right()
+                {
+                    if buf[(area.x, area.y)].symbol() == "╭" {
+                        buf[(area.x, area.y)]
+                            .set_symbol("╰")
+                            .set_fg(list_focus_color);
+                    }
+                    if buf[(area.right() - 1, area.y)].symbol() == "╮" {
+                        buf[(area.right() - 1, area.y)]
+                            .set_symbol("╯")
+                            .set_fg(list_focus_color);
+                    }
                 }
             }
         }
@@ -5513,9 +5272,7 @@ impl HomeView {
                     self.set_preview_text_view(pane_area, total_lines);
 
                     if let Some(inst) = self.get_instance(&id) {
-                        let tool_session =
-                            crate::tmux::ToolSession::new(&inst.id, &inst.title, &tool_name);
-                        let tool_running = tool_session.exists() && !tool_session.is_pane_dead();
+                        let tool_running = self.is_tool_session_running(inst, &tool_name);
 
                         Preview::render_terminal_preview(
                             frame,
@@ -6359,664 +6116,6 @@ impl HomeView {
         frame.render_widget(para, target);
     }
 
-    #[allow(dead_code)]
-    fn render_status_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // Cleared each frame and only set when the badge is actually drawn, so
-        // a stale rect can't make a footer click open tips when the badge is
-        // hidden (live-send, nothing unseen, or no room).
-        self.tips_badge_rect = None;
-        // Live-send banner takes over the status bar so the user has an
-        // always-visible reminder that keystrokes are being relayed to
-        // the pane (and how to get out). Distinct color + bold so it
-        // can't be confused with the regular footer. The scroll
-        // indicator (only present when the user has scrolled back from
-        // the live edge) sits between the title and the exit chord
-        // hint so it gets noticed when there's something to notice.
-        if let Some(state) = &self.live_send {
-            let base_title = if state.title.is_empty() {
-                "session"
-            } else {
-                state.title.as_str()
-            };
-            // Surface which pane keystrokes are landing on; the shared
-            // formatter keeps this label in lockstep with the compose
-            // dialog's title.
-            let raw_title = live_send::format_target_label(base_title, &state.target);
-            let destination =
-                live_send_destination_label(&state.target, self.get_instance(&state.session_id));
-            let chip = format!(" \u{25CF} {destination} ");
-            // Sleek elevated Kanagawa pill for the live-send destination so the
-            // active relay reads unmistakably without introducing neon contrast.
-            let pill_bg = theme.pill_bg();
-            let chip_dot_style = Style::default().fg(theme.running).bg(pill_bg).bold();
-            let chip_style = Style::default().fg(theme.accent).bg(pill_bg).bold();
-            let chip_spans = [
-                Span::styled(" \u{25CF} ", chip_dot_style),
-                Span::styled(format!("{destination} "), chip_style),
-            ];
-
-            // Ctrl+C in live mode is forwarded to the agent (not a quit); the
-            // footer flashes a reminder for a few seconds after each press so
-            // the user sees the keystroke landed on the agent (#2894). While
-            // it shows, the scroll indicator and leader-menu hint step aside
-            // to keep the row from overflowing on narrow terminals.
-            let flash_ctrl_c = self.live_send_ctrl_c_flash_active();
-
-            // Which-key menu: the leader is armed, so surface the live-send
-            // commands the next key can pick instead of the normal exit
-            // hint. This is the discoverability moment the issue asked for;
-            // pressing the leader shows exactly what it does.
-            if self.live_send_pending_leader {
-                if let Some(leader) = state.leader {
-                    let lead = live_send::display_chord(leader);
-                    let sidebar_cmd = if self.sidebar_collapsed {
-                        "b show sidebar"
-                    } else {
-                        "b hide sidebar"
-                    };
-                    let menu =
-                        format!("  {lead}:  k palette \u{00b7} {sidebar_cmd} \u{00b7} q exit ");
-                    let menu_budget = (area.width as usize)
-                        .saturating_sub(unicode_width::UnicodeWidthStr::width(chip.as_str()));
-                    let menu = truncate_to_width(&menu, menu_budget);
-                    let spans = vec![
-                        chip_spans[0].clone(),
-                        chip_spans[1].clone(),
-                        Span::styled(
-                            menu,
-                            Style::default()
-                                .fg(theme.help_key)
-                                .bg(theme.background)
-                                .bold(),
-                        ),
-                    ];
-                    frame.render_widget(
-                        Paragraph::new(Line::from(spans))
-                            .style(Style::default().bg(theme.background)),
-                        area,
-                    );
-                    return;
-                }
-            }
-
-            // The chord display is built from the user's configured
-            // exit-chord list so the hint always shows what actually
-            // exits live mode for this user. Empty list (impossible
-            // under normal config — parse_chord_list falls back to
-            // the default set) renders as "?" so the user notices
-            // something's wrong rather than thinking the mode is
-            // unescapable.
-            let chord = if state.exit_chords.is_empty() {
-                "?".to_string()
-            } else {
-                live_send::display_chord_list(&state.exit_chords)
-            };
-            let chord_pill = format!(" {chord} ");
-            let suffix = " to exit ";
-            // Compact reminder that the leader opens the command menu, so
-            // the user can discover the palette / sidebar toggle without
-            // having entered the menu yet. Empty when the leader is
-            // disabled (the user cleared the setting).
-            let leader_hint = if flash_ctrl_c {
-                String::new()
-            } else {
-                state
-                    .leader
-                    .map(|l| format!(" \u{00b7} {} menu", live_send::display_chord(l)))
-                    .unwrap_or_default()
-            };
-            // `preview_visible_rows` is the output-body height the renderer
-            // last painted into (pane height minus the inner banner row only
-            // when that banner is shown). Reuse it so the live `[offset/max]`
-            // indicator agrees with the actual scroll math; deriving it from
-            // `dimensions` with a fixed `- 1` would over-count the max by a
-            // row whenever the info header is hidden.
-            let visible_height = self.preview_visible_rows;
-            // Pull `captured_lines` from whichever cache is on screen, not the
-            // Agent cache unconditionally: in Terminal/Tool live mode the
-            // wrong cache would show a stale or empty `[offset/max]`. Hidden
-            // while the Ctrl+C flash is up so the reminder has room.
-            let scroll = if flash_ctrl_c {
-                String::new()
-            } else {
-                format_scroll_indicator(
-                    self.active_captured_lines(),
-                    visible_height,
-                    self.preview_scroll_offset,
-                )
-                .unwrap_or_default()
-            };
-            // The Ctrl+C reminder, rendered just before the exit chord so it
-            // reads as "Ctrl+C sent to agent · <chord> to exit". Empty unless
-            // the flash window is open.
-            let flash = if flash_ctrl_c {
-                "Ctrl+C sent to agent \u{00b7} "
-            } else {
-                ""
-            };
-            // Spaces between chip→title and title→chord. Title gets the
-            // budget after the fixed pieces; reserved last so the exit
-            // chord never falls off on narrow terminals.
-            let fixed_width = unicode_width::UnicodeWidthStr::width(chip.as_str())
-                + 1 // single space after the chip
-                + 2 // double space before the chord
-                + unicode_width::UnicodeWidthStr::width(flash)
-                + unicode_width::UnicodeWidthStr::width(chord_pill.as_str())
-                + unicode_width::UnicodeWidthStr::width(suffix)
-                + unicode_width::UnicodeWidthStr::width(leader_hint.as_str())
-                + unicode_width::UnicodeWidthStr::width(scroll.as_str());
-            let title_budget = (area.width as usize).saturating_sub(fixed_width);
-            let title = truncate_to_width(&raw_title, title_budget);
-            let mut spans: Vec<Span<'static>> = vec![
-                chip_spans[0].clone(),
-                chip_spans[1].clone(),
-                Span::styled(" ", Style::default().bg(theme.background)),
-                Span::styled(
-                    title,
-                    Style::default().fg(theme.text).bg(theme.background).bold(),
-                ),
-            ];
-            if !scroll.is_empty() {
-                spans.push(Span::styled(
-                    scroll,
-                    Style::default().fg(theme.help_key).bg(pill_bg).italic(),
-                ));
-            }
-            spans.push(Span::styled("  ", Style::default().bg(theme.background)));
-            if !flash.is_empty() {
-                spans.push(Span::styled(
-                    flash,
-                    Style::default()
-                        .fg(theme.running)
-                        .bg(theme.background)
-                        .bold(),
-                ));
-            }
-            spans.push(Span::styled(
-                chord_pill,
-                Style::default()
-                    .fg(theme.help_key)
-                    .bg(theme.keycap_bg())
-                    .bold(),
-            ));
-            spans.push(Span::styled(
-                suffix,
-                Style::default().fg(theme.dimmed).bg(theme.background),
-            ));
-            if !leader_hint.is_empty() {
-                spans.push(Span::styled(
-                    leader_hint,
-                    Style::default()
-                        .fg(theme.dimmed)
-                        .bg(theme.background)
-                        .italic(),
-                ));
-            }
-            frame.render_widget(
-                Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.background)),
-                area,
-            );
-            return;
-        }
-
-        // Match the regular footer surface to live-send's calm pane background,
-        // with crisp tactile keycap chips (`theme.keycap_bg()`, distinct from
-        // `theme.selection`) for every shortcut trigger.
-        let key_style = Style::default()
-            .fg(theme.accent)
-            .bg(theme.keycap_bg())
-            .bold();
-        let desc_style = Style::default().fg(theme.dimmed).bg(theme.background);
-        let sep_style = Style::default()
-            .fg(theme.chrome_border())
-            .bg(theme.background);
-        let strict = self.strict_hotkeys;
-
-        // A committed search (Enter pressed, search box closed, matches kept)
-        // silently borrows bare `n` for match cycling — the search bar and its
-        // `[i/N]` counter are gone, so the mode is otherwise invisible and `n`
-        // changing meaning surprises users (#3038). Surface it in the footer.
-        let committed_search = !self.search_active && !self.search_matches.is_empty();
-
-        // Priority-tagged shortcut groups. Lower priority = kept longer when
-        // the footer can't fit everything (iPhone Mosh landscape is ~80 cols,
-        // where the full label set used to truncate Help/Quit). Essentials
-        // (Nav / Enter / Help / Quit / Serve indicator) survive first;
-        // Diff / Search / Mode / Group drop first. Groups render in the
-        // declared order; a · separator is inserted between kept groups
-        // at render time.
-        let padded_keycaps = area.width >= 132;
-        let mk = |key: &'static str, desc: &'static str| -> Vec<Span<'static>> {
-            let cap = if padded_keycaps {
-                if key.ends_with(' ') {
-                    format!(" {key}")
-                } else {
-                    format!(" {key} ")
-                }
-            } else {
-                key.to_string()
-            };
-            vec![
-                Span::styled(cap, key_style),
-                Span::styled(" ", desc_style),
-                Span::styled(desc, desc_style),
-            ]
-        };
-        // Key-only entry for keys universal enough that a description would be
-        // noise (? for help, / for search). Saves footer width at iPhone-Mosh
-        // sizes.
-        let mk_key = |key: &'static str| -> Vec<Span<'static>> {
-            let cap = if padded_keycaps {
-                format!(" {key} ")
-            } else {
-                key.to_string()
-            };
-            vec![Span::styled(cap, key_style)]
-        };
-
-        // Key a footer button synthesizes on click. The registry matches on
-        // the bare keycode (Shift implied by an uppercase char, Ctrl by the
-        // flag), so a plain char and a Ctrl char cover every footer chord.
-        let kc = |c: char| Some(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        let kctrl = |c: char| Some(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
-        let kenter = Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let ktab = Some(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-
-        // (priority, click-key, spans). `click-key` is `None` for the
-        // non-actionable status indicators (Serve / watching), which render
-        // but aren't clickable.
-        let mut groups: Vec<(u8, Option<KeyEvent>, Vec<Span<'static>>)> = Vec::new();
-
-        // Selected-session identity. Keep this out of live-send (which has its
-        // own purpose-built footer above) and cap it to one third of the row so
-        // it enriches the toolbar without crowding out the core action hints.
-        // Density falls back full -> agent+state -> agent on narrower screens.
-        if area.width >= 48 {
-            if let Some(inst) = self
-                .selected_session
-                .as_deref()
-                .and_then(|id| self.get_instance(id))
-            {
-                let context = footer_session_context(inst);
-                let max_width = (area.width as usize / 3).clamp(10, 40);
-                if let Some(density) = footer_context_density(&context, max_width) {
-                    let state_style = match context.state {
-                        "Running" => Style::default().fg(theme.running).bg(theme.background),
-                        "Waiting" => Style::default().fg(theme.waiting).bg(theme.background),
-                        "Error" => Style::default().fg(theme.error).bg(theme.background),
-                        "Dormant" => Style::default().fg(theme.dormant()).bg(theme.background),
-                        "Creating" => Style::default().fg(theme.accent).bg(theme.background),
-                        _ => desc_style,
-                    };
-                    let mut spans = vec![
-                        Span::styled(
-                            "◆ ",
-                            Style::default().fg(theme.title).bg(theme.background).bold(),
-                        ),
-                        Span::styled(context.agent, desc_style.add_modifier(Modifier::BOLD)),
-                    ];
-                    if matches!(
-                        density,
-                        FooterContextDensity::AgentState | FooterContextDensity::Full
-                    ) {
-                        spans.push(Span::styled(" · ", sep_style));
-                        spans.push(Span::styled(context.state, state_style));
-                    }
-                    if density == FooterContextDensity::Full {
-                        if let Some(detail) = context.detail {
-                            spans.push(Span::styled(" · ", sep_style));
-                            spans.push(Span::styled(detail, desc_style));
-                        }
-                    }
-                    // Informational context yields before executable actions on
-                    // constrained widths, preserving every established chord.
-                    groups.push((5, None, spans));
-                }
-            }
-        }
-
-        // Serve indicator: shown only when the `aoe serve` daemon is live.
-        // The TUI does not own the daemon, so we probe the PID file each
-        // render. Mode comes from a PID-keyed cache so we don't read the
-        // serve.mode file from disk on every frame.
-        #[cfg(feature = "serve")]
-        {
-            let mode_label = crate::cli::serve::cached_serve_mode_label();
-            if crate::cli::serve::daemon_pid().is_some() {
-                let label = match mode_label {
-                    Some(m) => format!(" \u{25CF} Serving ({}) ", m),
-                    None => " \u{25CF} Serving ".to_string(),
-                };
-                groups.push((
-                    0,
-                    None,
-                    vec![Span::styled(
-                        label,
-                        Style::default().fg(theme.running).bold(),
-                    )],
-                ));
-            }
-        }
-
-        // Other-TUI indicator: shown only when more than one `aoe` TUI is
-        // alive. Two TUIs watching the same agent sessions clash over pane
-        // sizes (tmux reflows to the smallest attached client), so surface the
-        // count as a heads-up. The value is recomputed on a throttle in the
-        // app loop, not per frame.
-        if self.active_tui_count > 1 {
-            groups.push((
-                0,
-                None,
-                vec![Span::styled(
-                    format!(" \u{25C9} {} watching ", self.active_tui_count),
-                    Style::default().fg(theme.accent).bold(),
-                )],
-            ));
-        }
-
-        // Pending-paste indicator: text was captured at the home view but
-        // couldn't be routed yet (no runnable session selected). Surface a
-        // high-priority hint so the user knows the paste/dictation didn't
-        // vanish — pressing `m` after selecting a runnable session drains
-        // pending_paste into the compose dialog.
-        if let Some(buf) = &self.pending_paste {
-            if !buf.is_empty() {
-                let key = if strict { "M" } else { "m" };
-                let desc = format!("send {} buffered", buf.chars().count());
-                let spans = vec![
-                    Span::styled(key, key_style),
-                    Span::styled(" ", key_style),
-                    Span::styled(
-                        desc,
-                        Style::default()
-                            .fg(theme.running)
-                            .bg(theme.background)
-                            .bold(),
-                    ),
-                ];
-                groups.push((0, kc(if strict { 'M' } else { 'm' }), spans));
-            }
-        }
-
-        // On a session row Enter and Tab are complements: `default_attach_mode`
-        // routes Enter to live-send or tmux attach, and Tab does the other one.
-        // Both labels resolve here so they can never advertise the same action
-        // twice. Acp rows ignore the setting entirely (Enter opens the
-        // structured view; Tab mirrors it or no-ops), so they keep the plain
-        // "Attach" label and advertise no complement. Mirrors the wording
-        // `HelpOverlay` uses for the same pairing (`src/tui/components/help.rs`).
-        let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
-            Some(Item::Group {
-                collapsed: true, ..
-            }) => (Some("Expand"), None),
-            Some(Item::Group {
-                collapsed: false, ..
-            }) => (Some("Collapse"), None),
-            Some(Item::Session { id, .. }) => {
-                if self
-                    .get_instance(id)
-                    .is_some_and(|inst| inst.is_structured())
-                {
-                    (Some("Attach"), None)
-                } else if matches!(
-                    self.default_attach_mode(id),
-                    Some(crate::session::AttachMode::LiveSend)
-                ) {
-                    (Some("Live"), Some("Attach"))
-                } else {
-                    (Some("Attach"), Some("Live"))
-                }
-            }
-            None => (None, None),
-        };
-        if let Some(enter_action_text) = enter_action_text {
-            // U+21B5 (↵) renders Enter/Return in one cell across most fonts;
-            // saves 4 cols vs the literal word and matches k9s/lazygit/fzf
-            // conventions. Trailing space inside the key string adds a second
-            // visual gap before the description — at most fonts the arrow
-            // glyph fills its cell tightly and a single mk-internal space
-            // looks too close to the desc.
-            groups.push((0, kenter, mk("↵ ", enter_action_text)));
-        }
-        if let Some(tab_action_text) = tab_action_text {
-            groups.push((1, ktab, mk("⇥ ", tab_action_text)));
-        }
-
-        groups.push((
-            2,
-            kc(if strict { 'T' } else { 't' }),
-            mk(if strict { "T" } else { "t" }, "View"),
-        ));
-        if matches!(self.view_mode, ViewMode::Tool(_)) {
-            groups.push((1, kc(';'), mk(";", "Back")));
-        } else if !self.tool_configs.is_empty() {
-            groups.push((2, kc(';'), mk(";", "Tools")));
-        }
-        groups.push((
-            3,
-            if strict { kctrl('g') } else { kc('g') },
-            mk(if strict { "^G" } else { "g" }, "Group"),
-        ));
-
-        // c: container/host toggle hint for sandboxed sessions in Terminal view
-        if self.view_mode == ViewMode::Terminal {
-            if let Some(id) = &self.selected_session {
-                if let Some(inst) = self.get_instance(id) {
-                    if inst.is_sandboxed() {
-                        groups.push((
-                            4,
-                            kc(if strict { 'C' } else { 'c' }),
-                            mk(if strict { "C" } else { "c" }, "Mode"),
-                        ));
-                    }
-                }
-            }
-        }
-
-        // New session. In non-strict mode bare `n` is the usual chord, but while
-        // a committed search borrows `n` for cycling, advertise Shift+N (which
-        // still creates, #3038) so the footer never claims `n` makes a session
-        // when it actually cycles. Strict already uses `N`, so it needs no swap.
-        let new_uses_shift = committed_search && !strict;
-        groups.push((
-            2,
-            kc(if strict || new_uses_shift { 'N' } else { 'n' }),
-            mk(if strict || new_uses_shift { "N" } else { "n" }, "New"),
-        ));
-
-        // Priority 1: user's core daily workflow (message / del).
-        // These survive the greedy pack under narrow-pane widths (iPad
-        // Termius / Moshi ~80 cols) because they're the actions the user
-        // reaches for most often. Del stays at p3, less frequent,
-        // OK to drop first.
-        if self.selected_session.is_some() {
-            groups.push((
-                1,
-                kc(if strict { 'M' } else { 'm' }),
-                mk(if strict { "M" } else { "m" }, "Msg"),
-            ));
-        }
-        if !self.flat_items.is_empty() {
-            groups.push((
-                3,
-                kc(if strict { 'D' } else { 'd' }),
-                mk(if strict { "D" } else { "d" }, "Del"),
-            ));
-        }
-        // Archive / Snooze only render in Attention sort: they shape the
-        // Attention queue and do nothing visible in Newest / Created / Last
-        // Accessed, so they would just take footer space there.
-        let in_attention = self.sort_order == SortOrder::Attention;
-        if in_attention {
-            if !self.flat_items.is_empty() {
-                groups.push((
-                    1,
-                    kc(if strict { 'Z' } else { 'z' }),
-                    mk(if strict { "Z" } else { "z" }, "Archive"),
-                ));
-            }
-            if self.selected_session.is_some() {
-                groups.push((
-                    1,
-                    kc(if strict { 'H' } else { 'h' }),
-                    mk(if strict { "H" } else { "h" }, "Snooze"),
-                ));
-            }
-        }
-        // Fav follows the key's own gate (`Context::FavoritesUsable`): usable in
-        // Attention, or in any sort order while `favorites_first` is on, so the
-        // footer advertises it wherever `f` actually does something.
-        if self.selected_session.is_some() && (in_attention || crate::session::favorites_first()) {
-            groups.push((
-                1,
-                kc(if strict { 'F' } else { 'f' }),
-                mk(if strict { "F" } else { "f" }, "Fav"),
-            ));
-        }
-
-        // Committed-search cue: spell out that `n` cycles matches and `Esc`
-        // clears (#3038). The `[i/N]` counter lives on the persistent search bar
-        // at the bottom of the list, so it isn't duplicated here. Priority 0 so
-        // it survives the greedy pack; clicking it cycles to the next match.
-        if committed_search {
-            let hint = vec![
-                Span::styled("n", key_style),
-                Span::styled(" next ", desc_style),
-                Span::styled("Esc", key_style),
-                Span::styled(" clear", desc_style),
-            ];
-            groups.push((0, kc('n'), hint));
-        }
-
-        groups.push((4, kc('/'), mk_key("/")));
-        groups.push((
-            4,
-            if strict { kctrl('d') } else { kc('D') },
-            mk(if strict { "^D" } else { "D" }, "Diff"),
-        ));
-        groups.push((1, kctrl('k'), mk("^K", "Cmds")));
-        groups.push((0, kc('?'), mk_key("?")));
-
-        // Greedy pack by priority. Width of a group = sum of span char counts;
-        // separator between kept groups adds 3 cols each (" · "). Reserve 1
-        // col for the leading space margin.
-        // Display-cell width (not `chars().count()`) so the greedy pack and
-        // the click rects line up with the cells ratatui actually paints.
-        let widths: Vec<usize> = groups
-            .iter()
-            .map(|(_, _, g)| g.iter().map(|s| s.width()).sum::<usize>())
-            .collect();
-
-        // Tips badge: pinned to the bottom-right of the footer and clickable. It
-        // takes priority over the keybind hints, the greedy pack below reserves
-        // its width first, so on a thin terminal the hints drop rather than
-        // collide with it. Hidden when nothing is unseen / tips disabled
-        // (`tips_unseen` is zero then) or when even the badge can't fit.
-        // Hover highlight mirrors a session row and stands out from the calm
-        // footer background.
-        let badge_bg = if self.tips_badge_hovered {
-            theme.session_selection
-        } else {
-            theme.pill_bg()
-        };
-        let badge_line = (self.tips_unseen > 0).then(|| {
-            Line::from(Span::styled(
-                format!(" \u{1f4a1} {} tips ", self.tips_unseen),
-                Style::default().fg(theme.accent).bold().bg(badge_bg),
-            ))
-        });
-        let badge_width = badge_line.as_ref().map(|l| l.width()).unwrap_or(0);
-        let badge_fits = badge_width > 0 && badge_width <= area.width as usize;
-        let badge_reserve = if badge_fits { badge_width + 1 } else { 0 };
-
-        let avail = (area.width as usize)
-            .saturating_sub(1)
-            .saturating_sub(badge_reserve);
-
-        let mut order: Vec<usize> = (0..groups.len()).collect();
-        order.sort_by_key(|&i| groups[i].0);
-
-        let mut keep = vec![false; groups.len()];
-        let mut used = 0usize;
-        let mut count = 0usize;
-        for i in order {
-            let sep = if count == 0 { 0 } else { 2 };
-            if used + widths[i] + sep <= avail {
-                keep[i] = true;
-                used += widths[i] + sep;
-                count += 1;
-            }
-        }
-
-        // Inverted-chip highlight for the button under the pointer, matching
-        // the live-send chip's fg/bg swap so hover reads as "this is clickable".
-        let hover_style = Style::default()
-            .fg(theme.background)
-            .bg(theme.accent)
-            .bold();
-
-        let mut spans: Vec<Span> = vec![Span::styled(" ", Style::default().bg(theme.background))];
-        let mut first = true;
-        // Column of the next span; starts past the leading space margin. Used
-        // to record each clickable button's hit rect as it's laid out.
-        let mut col = area.x.saturating_add(1);
-        for (i, (_, key, group)) in groups.into_iter().enumerate() {
-            if !keep[i] {
-                continue;
-            }
-            if !first {
-                spans.push(Span::styled("  ", Style::default().bg(theme.background)));
-                col = col.saturating_add(2);
-            }
-            let width = widths[i] as u16;
-            match key {
-                Some(key) => {
-                    self.footer_buttons.push((
-                        Rect {
-                            x: col,
-                            y: area.y,
-                            width,
-                            height: area.height,
-                        },
-                        key,
-                    ));
-                    if self.footer_hover == Some(key) {
-                        for s in group {
-                            spans.push(Span::styled(s.content, hover_style));
-                        }
-                    } else {
-                        spans.extend(group);
-                    }
-                }
-                None => spans.extend(group),
-            }
-            col = col.saturating_add(width);
-            first = false;
-        }
-
-        let status = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.background));
-        frame.render_widget(status, area);
-
-        // Draw the badge over the reserved right edge and remember its rect so
-        // a click there opens the tips overlay.
-        if badge_fits {
-            if let Some(line) = badge_line {
-                let bw = badge_width as u16;
-                let rect = Rect {
-                    x: area.x + area.width.saturating_sub(bw),
-                    y: area.y,
-                    width: bw,
-                    height: 1,
-                };
-                frame.render_widget(
-                    Paragraph::new(line).style(Style::default().bg(badge_bg)),
-                    rect,
-                );
-                self.tips_badge_rect = Some(rect);
-            }
-        }
-    }
-
     fn render_update_bar(
         &self,
         frame: &mut Frame,
@@ -7166,86 +6265,6 @@ mod tests {
 
     fn geo(id: &str, cols: u16, rows: u16) -> (String, u16, u16) {
         (id.to_string(), cols, rows)
-    }
-
-    #[test]
-    fn footer_context_surfaces_agent_state_and_short_branch() {
-        let mut inst = crate::session::Instance::new("theme-pass", "/tmp/repo");
-        inst.tool = "codex".to_string();
-        inst.status = Status::Waiting;
-        inst.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "feature/kanagawa-footer".to_string(),
-            main_repo_path: "/tmp/repo".to_string(),
-            managed_by_aoe: true,
-            created_at: Utc::now(),
-            base_branch: Some("main".to_string()),
-        });
-
-        let context = footer_session_context(&inst);
-        assert_eq!(context.agent, "Codex");
-        assert_eq!(context.state, "Waiting");
-        assert_eq!(context.detail.as_deref(), Some("kanagawa-fo…"));
-        assert_eq!(
-            footer_context_density(&context, 40),
-            Some(FooterContextDensity::Full)
-        );
-        assert_eq!(
-            footer_context_density(&context, 17),
-            Some(FooterContextDensity::AgentState)
-        );
-        assert_eq!(
-            footer_context_density(&context, 7),
-            Some(FooterContextDensity::Agent)
-        );
-        assert_eq!(footer_context_density(&context, 6), None);
-    }
-
-    #[test]
-    fn footer_context_prefers_structured_agent_identity() {
-        let mut inst = crate::session::Instance::new("structured", "/tmp/repo");
-        inst.tool = "aoe-agent".to_string();
-        inst.agent_name = Some("claude-code".to_string());
-        inst.source_profile = "work".to_string();
-
-        let context = footer_session_context(&inst);
-        assert_eq!(context.agent, "Claude");
-        assert_eq!(context.state, "Idle");
-        assert_eq!(context.detail.as_deref(), Some("@work"));
-    }
-
-    #[test]
-    fn live_send_badge_names_the_destination() {
-        let mut inst = crate::session::Instance::new("live-badge", "/tmp/repo");
-        inst.tool = "codex".to_string();
-
-        assert_eq!(
-            live_send_destination_label(&live_send::LiveSendTarget::Agent, Some(&inst)),
-            "CODEX"
-        );
-        inst.agent_name = Some("claude-code".to_string());
-        assert_eq!(
-            live_send_destination_label(&live_send::LiveSendTarget::Agent, Some(&inst)),
-            "CLAUDE"
-        );
-        assert_eq!(
-            live_send_destination_label(&live_send::LiveSendTarget::Terminal, Some(&inst)),
-            "TERMINAL"
-        );
-        assert_eq!(
-            live_send_destination_label(&live_send::LiveSendTarget::ContainerTerminal, Some(&inst),),
-            "CONTAINER"
-        );
-        assert_eq!(
-            live_send_destination_label(
-                &live_send::LiveSendTarget::Tool("database-shell".to_string()),
-                Some(&inst),
-            ),
-            "DATABASE SHELL"
-        );
-        assert_eq!(
-            live_send_destination_label(&live_send::LiveSendTarget::Agent, None),
-            "AGENT"
-        );
     }
 
     #[test]

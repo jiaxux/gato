@@ -1127,7 +1127,30 @@ fn append_message_in_dir(
             let drain_count = all.len() - COMPACT_KEEP_MESSAGES;
             all.drain(..drain_count);
         }
-        let serialized = serialize_jsonl(&all)?;
+        let target_bytes = (MAX_LOG_BYTES as usize) * 3 / 4;
+        let mut serialized = serialize_jsonl(&all)?;
+        if serialized.len() > target_bytes && all.len() > 1 {
+            let line_lens: Vec<usize> = serialized.split_inclusive('\n').map(str::len).collect();
+            if line_lens.len() == all.len() {
+                let mut total = serialized.len();
+                let mut drop_count = 0usize;
+                let mut byte_offset = 0usize;
+                while total > target_bytes && drop_count + 1 < all.len() {
+                    let len = line_lens[drop_count];
+                    total -= len;
+                    byte_offset += len;
+                    drop_count += 1;
+                }
+                if byte_offset > 0 {
+                    serialized.drain(..byte_offset);
+                }
+            } else {
+                while serialized.len() > target_bytes && all.len() > 1 {
+                    all.remove(0);
+                    serialized = serialize_jsonl(&all)?;
+                }
+            }
+        }
         atomic_write(&log_path, serialized.as_bytes())
             .map_err(|e| annotate_storage_permission_error(e, &log_path))?;
         return Ok(msg);
@@ -1394,11 +1417,14 @@ fn has_active_waiter_with_prefix(profile_dir: &Path, prefix: &str) -> bool {
 
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_t <= 0 {
         return false;
     }
-    // SAFETY: `kill(pid, 0)` only checks existence/permissions and sends no signal.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    // SAFETY: `kill(pid_t, 0)` with `pid_t > 0` only checks existence/permissions and sends no signal.
+    let rc = unsafe { libc::kill(pid_t, 0) };
     if rc == 0 {
         return true;
     }
@@ -5212,5 +5238,47 @@ mod tests {
             ("TMUX_PANE", "%99"),
         ]);
         assert_eq!(current_tmux_session_name(), None);
+    }
+
+    #[test]
+    fn compaction_shrinks_log_when_bytes_exceed_cap_with_few_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // ~60 KiB body -> ~40 messages exceeds 2 MiB MAX_LOG_BYTES while staying
+        // far below COMPACT_KEEP_MESSAGES (1500).
+        let big_body = "x".repeat(60 * 1024);
+        for i in 0..42 {
+            append_message_in_dir(
+                dir,
+                "sender-1",
+                "Sender",
+                "claude",
+                Some("recv-1".to_string()),
+                None,
+                "Recv".to_string(),
+                None,
+                ChatKind::Message,
+                format!("{i}:{big_body}"),
+                true,
+            )
+            .unwrap();
+        }
+        let log_path = chat_log_path_in(dir);
+        let size = fs::metadata(&log_path).unwrap().len();
+        assert!(
+            size <= MAX_LOG_BYTES,
+            "compaction must shrink chat.jsonl below MAX_LOG_BYTES even with <1500 messages (got {size} bytes)"
+        );
+        let remaining = read_messages_from_dir(dir).unwrap();
+        assert!(!remaining.is_empty());
+        assert_eq!(remaining.last().unwrap().seq, 42);
+    }
+
+    #[test]
+    fn is_pid_alive_rejects_zero_and_overflow_pid() {
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        assert!(!is_pid_alive((i32::MAX as u32) + 1));
+        assert!(is_pid_alive(std::process::id()));
     }
 }

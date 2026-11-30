@@ -32,6 +32,9 @@ pub struct UpdateStatus {
     pub error: Option<String>,
 }
 
+/// How many plugins `outdated` checks at once.
+const OUTDATED_CONCURRENCY: usize = 4;
+
 /// One installed external plugin's identity, pulled off the registry before any
 /// blocking work so nothing non-`Send` is held across an await.
 struct Target {
@@ -54,9 +57,16 @@ pub async fn outdated() -> Vec<UpdateStatus> {
         .collect();
 
     let lock = Lockfile::load();
-    let mut out = Vec::with_capacity(targets.len());
-    for target in targets {
-        out.push(check_one(&target, lock.as_ref()).await);
+    let lock_ref = lock.as_ref();
+    // Each check is network- or disk-bound (ls-remote / release lookup /
+    // re-hash); run a bounded number concurrently instead of serially.
+    let mut out: Vec<UpdateStatus> = Vec::with_capacity(targets.len());
+    for chunk in targets.chunks(OUTDATED_CONCURRENCY) {
+        let checks: Vec<_> = chunk
+            .iter()
+            .map(|target| check_one(target, lock_ref))
+            .collect();
+        out.extend(futures_util::future::join_all(checks).await);
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -168,5 +178,120 @@ mod tests {
     fn short_truncates() {
         assert_eq!(short("abcdef0123456789"), "abcdef01");
         assert_eq!(short("abc"), "abc");
+    }
+
+    use super::super::lockfile::LockedPlugin;
+
+    fn target(id: &str, source: &str) -> Target {
+        Target {
+            id: id.to_string(),
+            source: source.to_string(),
+        }
+    }
+
+    fn locked(source: &str, resolved: Option<&str>, tree_hash: &str) -> LockedPlugin {
+        LockedPlugin {
+            source: source.to_string(),
+            requested_ref: None,
+            resolved_commit: resolved.map(str::to_string),
+            version: "1.0.0".to_string(),
+            manifest_hash: "sha256:m".to_string(),
+            tree_hash: tree_hash.to_string(),
+            trust: "community".to_string(),
+            release_tag: None,
+            asset_name: None,
+            asset_sha256: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_lockfile_surfaces_as_itself() {
+        let err = anyhow::anyhow!("bad toml");
+        let status = check_one(&target("acme.a", "gh:acme/a"), Err(&err)).await;
+        assert!(!status.needs_update);
+        assert!(status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("reading plugins.lock") && e.contains("bad toml")));
+    }
+
+    #[tokio::test]
+    async fn missing_lock_entry_and_missing_commit_are_errors() {
+        let lock = Lockfile::default();
+        let status = check_one(&target("acme.a", "gh:acme/a"), Ok(&lock)).await;
+        assert!(status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no lockfile entry")));
+
+        let mut lock = Lockfile::default();
+        lock.upsert("acme.a", locked("gh:acme/a", None, ""));
+        let status = check_one(&target("acme.a", "gh:acme/a@v1"), Ok(&lock)).await;
+        assert!(status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no resolved commit")));
+    }
+
+    #[tokio::test]
+    async fn commit_pinned_github_source_compares_without_network() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let other = "fedcba9876543210fedcba9876543210fedcba98";
+        let mut lock = Lockfile::default();
+        lock.upsert("acme.a", locked("gh:acme/a", Some(sha), ""));
+
+        let current = check_one(&target("acme.a", &format!("gh:acme/a@{sha}")), Ok(&lock)).await;
+        assert_eq!(current.error, None);
+        assert!(!current.needs_update);
+        assert_eq!(current.current, short(sha));
+
+        let moved = check_one(&target("acme.a", &format!("gh:acme/a@{other}")), Ok(&lock)).await;
+        assert_eq!(moved.error, None);
+        assert!(moved.needs_update);
+        assert_eq!(moved.available.as_deref(), Some(short(other).as_str()));
+    }
+
+    #[tokio::test]
+    async fn local_source_detects_tree_hash_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("aoe-plugin.toml"), b"id = \"acme.local\"\n").unwrap();
+        let pinned = crate::plugin::integrity::tree_hash(dir.path()).unwrap();
+        let src = dir.path().display().to_string();
+
+        let mut lock = Lockfile::default();
+        lock.upsert("acme.local", locked(&src, None, &pinned));
+        let same = check_one(&target("acme.local", &src), Ok(&lock)).await;
+        assert_eq!(same.error, None);
+        assert!(!same.needs_update);
+        assert_eq!(same.current, "local");
+
+        std::fs::write(dir.path().join("extra.txt"), b"changed").unwrap();
+        let drifted = check_one(&target("acme.local", &src), Ok(&lock)).await;
+        assert!(drifted.needs_update);
+        assert_eq!(drifted.available.as_deref(), Some("modified"));
+
+        // A pre-v2 lock (empty tree_hash) never reports a phantom update.
+        let mut legacy = Lockfile::default();
+        legacy.upsert("acme.local", locked(&src, None, ""));
+        let status = check_one(&target("acme.local", &src), Ok(&legacy)).await;
+        assert!(!status.needs_update);
+
+        // A missing local source surfaces an error, not "up to date".
+        let gone = dir.path().join("gone").display().to_string();
+        let mut lock = Lockfile::default();
+        lock.upsert("acme.gone", locked(&gone, None, &pinned));
+        let status = check_one(&target("acme.gone", &gone), Ok(&lock)).await;
+        assert!(status.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn unparseable_source_is_reported() {
+        let mut lock = Lockfile::default();
+        lock.upsert("acme.bad", locked("gh:../evil", Some("abc"), ""));
+        let status = check_one(&target("acme.bad", "gh:../evil"), Ok(&lock)).await;
+        assert!(status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("unparseable source")));
     }
 }

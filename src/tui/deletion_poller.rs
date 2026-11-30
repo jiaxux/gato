@@ -27,6 +27,13 @@ impl DeletionPoller {
     pub fn try_recv_result(&self) -> Result<DeletionResult, TryRecvError> {
         self.worker.try_recv()
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test() -> Self {
+        Self {
+            worker: Worker::disconnected_for_test("aoe-deletion-poller-disconnected"),
+        }
+    }
 }
 
 impl Default for DeletionPoller {

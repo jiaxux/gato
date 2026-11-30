@@ -49,7 +49,7 @@ pub async fn install_bundled_sounds() -> anyhow::Result<()> {
         match client.get(&url).send().await {
             Ok(response) if response.status().is_success() => match response.bytes().await {
                 Ok(bytes) => {
-                    if let Err(e) = std::fs::write(&path, &bytes) {
+                    if let Err(e) = crate::session::atomic_write(&path, &bytes) {
                         tracing::warn!(target: "sound.bundled", "Failed to write sound file {}: {}", filename, e);
                         failed.push(filename.to_string());
                     } else {

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import type { LucideIcon } from "lucide-react";
 
 import { usePluginUiEntries } from "./pluginUiContext";
@@ -47,15 +48,21 @@ export function resolvePaneIcon(
   return paneIcon ?? lucideIcon(manifestIconName);
 }
 
+const EMPTY_PLUGIN_PANES: PluginPane[] = [];
+
 /** Plugin panes for the given session, in stable (plugin_id, entry id) order. */
 export function usePluginPanes(sessionId: string | null): PluginPane[] {
   const entries = usePluginUiEntries();
-  if (!sessionId) return [];
-  return sessionEntries(entries, "pane", sessionId).map((entry) => ({
-    id: `${PLUGIN_PANE_PREFIX}${entry.plugin_id}:${entry.id}`,
-    title: paneTitle(entry),
-    defaultDock: defaultDock(entry),
-    icon: lucideIcon(typeof entry.payload["icon"] === "string" ? entry.payload["icon"] : undefined),
-    entry,
-  }));
+  return useMemo(() => {
+    if (!sessionId) return EMPTY_PLUGIN_PANES;
+    const matched = sessionEntries(entries, "pane", sessionId);
+    if (matched.length === 0) return EMPTY_PLUGIN_PANES;
+    return matched.map((entry) => ({
+      id: `${PLUGIN_PANE_PREFIX}${entry.plugin_id}:${entry.id}`,
+      title: paneTitle(entry),
+      defaultDock: defaultDock(entry),
+      icon: lucideIcon(typeof entry.payload["icon"] === "string" ? entry.payload["icon"] : undefined),
+      entry,
+    }));
+  }, [entries, sessionId]);
 }

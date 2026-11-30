@@ -130,22 +130,12 @@ export function useTour({
   }, [begin]);
 
   // Auto-launch: once per mount, dashboard scope, fine pointer, seen state
-  // known and unset. Uses refs so the effect can run once on mount while
-  // reading the latest prop values.
-  const autoLaunchReadyRef = useRef(autoLaunchReady);
-  const seenKnownRef = useRef(seenKnown);
-  const scopeRef = useRef(scope);
-  const isDesktopRef = useRef(isDesktop);
-  const seenRef = useRef(seen);
+  // known and unset. `beginRef` keeps the auto-launch effect from restarting
+  // when `begin` changes identity.
   const beginRef = useRef(begin);
   useEffect(() => {
-    autoLaunchReadyRef.current = autoLaunchReady;
-    seenKnownRef.current = seenKnown;
-    scopeRef.current = scope;
-    isDesktopRef.current = isDesktop;
-    seenRef.current = seen;
     beginRef.current = begin;
-  }, [autoLaunchReady, seenKnown, scope, isDesktop, seen, begin]);
+  }, [begin]);
   useEffect(() => {
     if (autoStartedRef.current) return;
     const automated = isAutomatedSession();

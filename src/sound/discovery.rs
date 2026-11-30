@@ -38,15 +38,26 @@ pub fn list_available_sounds() -> Vec<String> {
     sounds
 }
 
-/// Find the full path for a sound by filename (expects full filename with extension)
-pub(super) fn find_sound_file(filename: &str) -> Option<PathBuf> {
-    let dir = get_sounds_dir()?;
+/// Find the full path for a sound by filename inside `dir`.
+/// Rejects path traversal (`../`), nested paths, absolute paths, and non-files.
+pub(super) fn find_sound_file_in(dir: &std::path::Path, filename: &str) -> Option<PathBuf> {
+    let mut components = std::path::Path::new(filename).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return None,
+    }
     let path = dir.join(filename);
-    if path.exists() {
+    if path.is_file() {
         Some(path)
     } else {
         None
     }
+}
+
+/// Find the full path for a sound by filename (expects full filename with extension)
+pub(super) fn find_sound_file(filename: &str) -> Option<PathBuf> {
+    let dir = get_sounds_dir()?;
+    find_sound_file_in(&dir, filename)
 }
 
 /// Validate that a sound file exists (for settings validation)
@@ -97,5 +108,28 @@ mod tests {
                 msg
             );
         }
+    }
+
+    #[test]
+    fn test_find_sound_file_in_rejects_traversal_and_absolute_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let sounds_dir = root.path().join("sounds");
+        std::fs::create_dir_all(&sounds_dir).unwrap();
+        std::fs::write(root.path().join("outside.wav"), b"RIFF").unwrap();
+        std::fs::write(sounds_dir.join("ok.wav"), b"RIFF").unwrap();
+        std::fs::create_dir_all(sounds_dir.join("nested")).unwrap();
+        std::fs::write(sounds_dir.join("nested/deep.wav"), b"RIFF").unwrap();
+
+        assert_eq!(
+            find_sound_file_in(&sounds_dir, "ok.wav"),
+            Some(sounds_dir.join("ok.wav"))
+        );
+        assert_eq!(find_sound_file_in(&sounds_dir, "../outside.wav"), None);
+        assert_eq!(find_sound_file_in(&sounds_dir, "/etc/hosts"), None);
+        assert_eq!(find_sound_file_in(&sounds_dir, "nested/deep.wav"), None);
+        assert_eq!(find_sound_file_in(&sounds_dir, "nested"), None);
+        assert_eq!(find_sound_file_in(&sounds_dir, ""), None);
+        assert_eq!(find_sound_file_in(&sounds_dir, "."), None);
+        assert_eq!(find_sound_file_in(&sounds_dir, ".."), None);
     }
 }

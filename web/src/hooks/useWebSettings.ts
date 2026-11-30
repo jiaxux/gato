@@ -112,8 +112,7 @@ function normalizeSnapshot(settings: WebSettings): WebSettings {
   };
 }
 
-function getSnapshot(): WebSettings {
-  const raw = safeGetItem(STORAGE_KEY);
+function parseSnapshot(raw: string | null): WebSettings {
   if (raw) {
     try {
       return normalizeSnapshot({ ...getDefaults(), ...JSON.parse(raw) });
@@ -122,6 +121,10 @@ function getSnapshot(): WebSettings {
     }
   }
   return getDefaults();
+}
+
+function getSnapshot(): WebSettings {
+  return parseSnapshot(safeGetItem(STORAGE_KEY));
 }
 
 /** Fresh, normalized settings read outside React. Used by non-reactive code
@@ -145,22 +148,27 @@ function emitChange() {
   for (const l of listeners) l();
 }
 
+const UNSET = Symbol("unset");
+
+// Cache snapshot to return stable reference when nothing changed. Uses a
+// distinct sentinel (`UNSET`) instead of `null` so removing the key from
+// localStorage (where `safeGetItem` returns `null`) still invalidates and
+// resets subscribers back to defaults.
+let cachedRaw: string | null | typeof UNSET = UNSET;
+let cachedSettings: WebSettings = getDefaults();
+
 /** Invalidate the snapshot cache and notify subscribers after an out-of-band
  *  localStorage update (e.g. `hydrateWebUiStateFromServer()`). */
 export function notifyWebSettingsExternalChange(): void {
-  cachedRaw = null;
+  cachedRaw = UNSET;
   emitChange();
 }
-
-// Cache snapshot to return stable reference when nothing changed
-let cachedRaw: string | null = null;
-let cachedSettings: WebSettings = getDefaults();
 
 function getStableSnapshot(): WebSettings {
   const raw = safeGetItem(STORAGE_KEY);
   if (raw !== cachedRaw) {
     cachedRaw = raw;
-    cachedSettings = getSnapshot();
+    cachedSettings = parseSnapshot(raw);
   }
   return cachedSettings;
 }
@@ -174,7 +182,7 @@ export function useWebSettings() {
     if (!safeSetItem(STORAGE_KEY, JSON.stringify(next))) {
       console.warn("aoe-web-settings: failed to persist (storage full or disabled)");
     }
-    cachedRaw = null;
+    cachedRaw = UNSET;
     emitChange();
   }, []);
 

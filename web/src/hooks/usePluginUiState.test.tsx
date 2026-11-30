@@ -202,3 +202,94 @@ describe("usePluginUiState refresh indicator", () => {
     expect(result.current.isRefreshing).toBe(false);
   });
 });
+
+describe("usePluginUiState stability and visibility pause", () => {
+  afterEach(() => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+  });
+
+  it("preserves entries and revisions references across identical consecutive polls (empty and populated)", async () => {
+    const entry = {
+      plugin_id: "acme.kit",
+      id: "status",
+      slot: "row-badge" as const,
+      session_id: "s1",
+      payload: { text: "PR #1" },
+    };
+    fetchMock
+      .mockResolvedValueOnce({ entries: [], revisions: {}, notifications: [] })
+      .mockResolvedValueOnce({ entries: [], revisions: {}, notifications: [] })
+      .mockResolvedValueOnce({ entries: [entry], revisions: { "acme.kit": { s1: 1 } }, notifications: [] })
+      .mockResolvedValue({
+        entries: [{ ...entry, payload: { ...entry.payload } }],
+        revisions: { "acme.kit": { s1: 1 } },
+        notifications: [],
+      });
+
+    const { result } = renderHook(() => usePluginUiState());
+    const initialEntries = result.current.entries;
+    const initialRevisions = result.current.revisions;
+
+    // Poll 1 & 2: empty -> empty keeps initial references.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.entries).toBe(initialEntries);
+    expect(result.current.revisions).toBe(initialRevisions);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(result.current.entries).toBe(initialEntries);
+    expect(result.current.revisions).toBe(initialRevisions);
+
+    // Poll 3: populated snapshot updates references.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    const populatedEntries = result.current.entries;
+    const populatedRevisions = result.current.revisions;
+    expect(populatedEntries).toHaveLength(1);
+
+    // Poll 4: structurally identical JSON preserves references.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(result.current.entries).toBe(populatedEntries);
+    expect(result.current.revisions).toBe(populatedRevisions);
+  });
+
+  it("pauses polling while document.visibilityState is hidden and resumes when visible", async () => {
+    fetchMock.mockResolvedValue(snapshot([]));
+    renderHook(() => usePluginUiState());
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});

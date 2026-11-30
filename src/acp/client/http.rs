@@ -270,7 +270,11 @@ impl HttpClient {
             if let Some(page_rows) = page.rows {
                 rows.reserve(page_rows.len());
                 for row in page_rows {
-                    upsert_transcript_row_indexed(&mut rows, &mut index_by_id, row);
+                    crate::acp::transcript::upsert_transcript_row_indexed(
+                        &mut rows,
+                        &mut index_by_id,
+                        row,
+                    );
                 }
             }
             if page.lost {
@@ -381,7 +385,8 @@ impl HttpClient {
     ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/plugins/{}/enabled",
-            self.endpoint.base_url, plugin_id
+            self.endpoint.base_url,
+            utf8_percent_encode(plugin_id, PATH_SEGMENT)
         );
         let body = serde_json::json!({ "enabled": enabled });
         let res = self.send_authed(|http| http.post(&url).json(&body)).await?;
@@ -592,7 +597,7 @@ impl HttpClient {
     pub async fn list_sessions<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<T>, HttpError> {
         let url = format!("{}/api/sessions", self.endpoint.base_url);
         let res = self.send_authed(|http| http.get(&url)).await?;
-        let res = check_status(res, "<sessions>").await?;
+        let res = check_global_status(res).await?;
         Ok(res.json::<SessionsEnvelope<T>>().await?.sessions)
     }
 
@@ -629,7 +634,7 @@ impl HttpClient {
         }
         let url = format!("{}/api/about", self.endpoint.base_url);
         let res = self.send_authed(|http| http.get(&url)).await?;
-        let res = check_status(res, "<about>").await?;
+        let res = check_global_status(res).await?;
         let about = res.json::<ReminderAbout>().await?;
         Ok(about
             .acp_compaction_reminder
@@ -711,37 +716,6 @@ fn apply_bearer(builder: reqwest::RequestBuilder, token: Option<&str>) -> reqwes
         Some(token) => builder.header(header::AUTHORIZATION, format!("Bearer {token}")),
         None => builder,
     }
-}
-
-/// O(1)-indexed equivalent of [`crate::acp::transcript::upsert_transcript_row`]
-/// used inside [`HttpClient::replay_rows_paged`] so multi-page row merging runs
-/// in O(R) instead of O(R^2).
-fn upsert_transcript_row_indexed(
-    rows: &mut Vec<crate::acp::transcript::TranscriptRow>,
-    index: &mut std::collections::HashMap<String, usize>,
-    incoming: crate::acp::transcript::TranscriptRow,
-) {
-    use crate::acp::transcript::{merge_tool_start, TranscriptRowKind};
-    let Some(&idx) = index.get(&incoming.id) else {
-        let idx = rows.len();
-        index.insert(incoming.id.clone(), idx);
-        rows.push(incoming);
-        return;
-    };
-    let prev = &rows[idx];
-    if prev.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
-        if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
-            let merged = merge_tool_start(prev_tool, inc_tool);
-            let name = merged.name.clone();
-            let started_at = merged.started_at;
-            let row = &mut rows[idx];
-            row.text = name;
-            row.at = started_at;
-            row.tool = Some(merged);
-            return;
-        }
-    }
-    rows[idx] = incoming;
 }
 
 async fn check_status(
@@ -1033,7 +1007,7 @@ mod tests {
         let mut map = std::collections::HashMap::new();
         for row in incoming {
             upsert_transcript_row(&mut linear, row.clone());
-            upsert_transcript_row_indexed(&mut indexed, &mut map, row);
+            crate::acp::transcript::upsert_transcript_row_indexed(&mut indexed, &mut map, row);
         }
         assert_eq!(indexed, linear);
         assert_eq!(indexed.len(), 3);

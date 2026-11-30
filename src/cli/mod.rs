@@ -48,6 +48,10 @@ use crate::session::Instance;
 use anyhow::{bail, Result};
 
 pub fn resolve_session<'a>(identifier: &str, instances: &'a [Instance]) -> Result<&'a Instance> {
+    if identifier.is_empty() {
+        bail!("Session not found: {}", identifier);
+    }
+
     // Try exact ID match. Exact matches always win over prefix matches and
     // can never be ambiguous (IDs are unique).
     if let Some(inst) = instances.iter().find(|i| i.id == identifier) {
@@ -160,19 +164,6 @@ fn purge_acp_transcript_rows(db_path: &std::path::Path, session_id: &str) -> Res
     Ok(())
 }
 
-/// Aggregated `empty-trash` outcome across per-session purge transactions.
-/// Named rather than positional because every field is a `usize`.
-pub(crate) struct EmptyTrashOutcome {
-    /// Successfully-purged rows dropped from storage.
-    pub removed: usize,
-    /// Rows a peer restored AFTER our teardown began (orphan-risk; the caller
-    /// warns). Kept, not dropped.
-    pub restored_after_teardown: usize,
-    /// Rows WE claimed whose teardown/transcript purge failed and are still
-    /// trashed: genuinely kept for retry (distinct from peer restores).
-    pub kept_for_retry: usize,
-}
-
 pub fn truncate(s: &str, max: usize) -> String {
     let char_count = s.chars().count();
     if char_count <= max {
@@ -190,6 +181,34 @@ pub fn truncate_id(id: &str, max_len: usize) -> &str {
         Some((byte_pos, _)) => &id[..byte_pos],
         None => id,
     }
+}
+
+/// Replace a leading `home` directory prefix with `~` on a path-separator
+/// boundary (so `/Users/alice2/x` is never mangled into `~2/x` when `home` is
+/// `/Users/alice`). Callers formatting many rows should resolve
+/// `dirs::home_dir()` once outside their loop and pass it here.
+pub(crate) fn shorten_path_with_home(path: &str, home: Option<&std::path::Path>) -> String {
+    if let Some(home_str) = home.and_then(|h| h.to_str()) {
+        let home_trimmed = home_str.trim_end_matches(['/', '\\']);
+        if !home_trimmed.is_empty() {
+            if let Some(rest) = path.strip_prefix(home_trimmed) {
+                if rest.is_empty() {
+                    return "~".to_string();
+                }
+                if rest.starts_with('/') || rest.starts_with('\\') {
+                    return format!("~{rest}");
+                }
+            }
+        }
+    }
+    path.to_string()
+}
+
+/// Convenience wrapper around [`shorten_path_with_home`] for single-path callers.
+#[allow(dead_code)]
+pub(crate) fn shorten_path(path: &str) -> String {
+    let home = dirs::home_dir();
+    shorten_path_with_home(path, home.as_deref())
 }
 
 /// Resolve `identifier` and run `f` on the matching instance. Designed for
@@ -354,5 +373,95 @@ mod tests {
         // Open creates an empty db with neither acp_events nor acp_attachments.
         rusqlite::Connection::open(&db_path).unwrap();
         purge_acp_transcript_rows(&db_path, "whatever").unwrap();
+    }
+
+    #[test]
+    fn resolve_session_rejects_empty_identifier_even_with_sole_instance() {
+        let mut sole = Instance::new("only-session", "/tmp/only");
+        sole.id = "deadbeef-1234".to_string();
+        let err = resolve_session("", &[sole]).unwrap_err();
+        assert!(
+            err.to_string().contains("Session not found"),
+            "empty identifier must not match sole session, got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_session_full_resolution_matrix() {
+        let mut a = Instance::new("alpha", "/tmp/proj-a");
+        a.id = "abc11111".to_string();
+        let mut b = Instance::new("beta", "/tmp/proj-b");
+        b.id = "abc22222".to_string();
+        let mut c = Instance::new("gamma", "/tmp/proj-c");
+        c.id = "def33333".to_string();
+        let instances = [a, b, c];
+
+        // Exact ID wins
+        assert_eq!(
+            resolve_session("abc11111", &instances).unwrap().title,
+            "alpha"
+        );
+        // Unique prefix match
+        assert_eq!(resolve_session("def3", &instances).unwrap().title, "gamma");
+        // Ambiguous prefix errors
+        let err = resolve_session("abc", &instances).unwrap_err();
+        assert!(err.to_string().contains("Ambiguous"), "got: {err}");
+        // Exact title match
+        assert_eq!(resolve_session("beta", &instances).unwrap().id, "abc22222");
+        // Exact project_path match
+        assert_eq!(
+            resolve_session("/tmp/proj-a", &instances).unwrap().id,
+            "abc11111"
+        );
+        // Unknown identifier
+        let err = resolve_session("nope", &instances).unwrap_err();
+        assert!(err.to_string().contains("Session not found"), "got: {err}");
+        // Empty against multiple instances
+        assert!(resolve_session("", &instances).is_err());
+    }
+
+    #[test]
+    fn truncate_handles_ascii_utf8_and_small_limits() {
+        assert_eq!(truncate("hello", 5), "hello");
+        assert_eq!(truncate("hello world", 8), "hello...");
+        assert_eq!(truncate("hello", 3), "hel");
+        assert_eq!(truncate("hello", 0), "");
+        assert_eq!(truncate("café-bar", 6), "caf...");
+        assert_eq!(truncate("日本語テスト", 5), "日本...");
+        assert_eq!(truncate("日本語", 3), "日本語");
+    }
+
+    #[test]
+    fn shorten_path_respects_home_directory_boundary() {
+        let home = Some(std::path::Path::new("/Users/alice"));
+        assert_eq!(shorten_path_with_home("/Users/alice", home), "~");
+        assert_eq!(shorten_path_with_home("/Users/alice/", home), "~/");
+        assert_eq!(
+            shorten_path_with_home("/Users/alice/code/gato", home),
+            "~/code/gato"
+        );
+        // Sibling directory sharing the prefix must NOT become `~2/code`.
+        assert_eq!(
+            shorten_path_with_home("/Users/alice2/code", home),
+            "/Users/alice2/code"
+        );
+        assert_eq!(shorten_path_with_home("/tmp/repo", home), "/tmp/repo");
+        assert_eq!(
+            shorten_path_with_home("/Users/alice/code", None),
+            "/Users/alice/code"
+        );
+        // Trailing slash on home is normalized.
+        assert_eq!(
+            shorten_path_with_home(
+                "/Users/alice/code",
+                Some(std::path::Path::new("/Users/alice/"))
+            ),
+            "~/code"
+        );
+        // Root home never corrupts absolute paths.
+        assert_eq!(
+            shorten_path_with_home("/tmp/foo", Some(std::path::Path::new("/"))),
+            "/tmp/foo"
+        );
     }
 }

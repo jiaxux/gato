@@ -802,7 +802,7 @@ fn read_dotenv_file(path: &Path) -> Result<HashMap<String, String>> {
         .unwrap_or_default())
 }
 
-fn parse_dotenv_line(line: &str) -> Option<(&str, String, bool)> {
+fn parse_dotenv_line(line: &str) -> Option<(&str, String)> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
@@ -818,7 +818,7 @@ fn parse_dotenv_line(line: &str) -> Option<(&str, String, bool)> {
         return None;
     }
     let raw_value = raw_value.trim_start_matches([' ', '\t']);
-    let (value, expand) = match raw_value.as_bytes().first().copied() {
+    let value = match raw_value.as_bytes().first().copied() {
         Some(quote @ (b'\'' | b'"' | b'`')) => {
             let rest = &raw_value[1..];
             let end = rest
@@ -829,7 +829,7 @@ fn parse_dotenv_line(line: &str) -> Option<(&str, String, bool)> {
                 })
                 .map(|(index, _)| index)
                 .unwrap_or(rest.len());
-            (rest[..end].to_string(), true)
+            rest[..end].to_string()
         }
         _ => {
             let end = raw_value
@@ -837,17 +837,17 @@ fn parse_dotenv_line(line: &str) -> Option<(&str, String, bool)> {
                 .windows(2)
                 .position(|pair| (pair[0] == b' ' || pair[0] == b'\t') && pair[1] == b'#')
                 .unwrap_or(raw_value.len());
-            (raw_value[..end].trim_end().to_string(), true)
+            raw_value[..end].trim_end().to_string()
         }
     };
-    (!value.contains('\0')).then_some((key, value, expand))
+    (!value.contains('\0')).then_some((key, value))
 }
 
 fn parse_dotenv(content: &str) -> HashMap<String, String> {
     let mut values = content
         .lines()
         .filter_map(parse_dotenv_line)
-        .map(|(key, value, _)| (key.to_string(), value))
+        .map(|(key, value)| (key.to_string(), value))
         .collect::<HashMap<_, _>>();
     let mirrors = values
         .iter()
@@ -865,20 +865,16 @@ fn apply_bun_dotenv(
     env: &mut HashMap<String, String>,
     protected: &HashSet<String>,
 ) -> Result<()> {
-    for (key, value, expand) in content.lines().filter_map(parse_dotenv_line) {
+    for (key, value) in content.lines().filter_map(parse_dotenv_line) {
         if protected.contains(key) {
             continue;
         }
-        if expand && is_omp_routing_assignment(key) && has_nonrouting_reference(&value) {
+        if is_omp_routing_assignment(key) && has_nonrouting_reference(&value) {
             anyhow::bail!(
                 "OMP capture cannot safely resolve dotenv routing key {key} from non-routing variables"
             );
         }
-        let value = if expand {
-            expand_dotenv_value(&value, env)
-        } else {
-            value
-        };
+        let value = expand_dotenv_value(&value, env);
         env.insert(key.to_string(), value);
     }
     Ok(())
@@ -1109,24 +1105,7 @@ fn container_exec_command(
     runtime_name: Option<crate::session::config::ContainerRuntimeName>,
     argv: &[&str],
 ) -> std::process::Command {
-    use crate::session::config::ContainerRuntimeName;
-
-    let runtime = match runtime_name {
-        Some(ContainerRuntimeName::AppleContainer) => {
-            crate::containers::ContainerRuntime::apple_container()
-        }
-        Some(ContainerRuntimeName::Docker) => crate::containers::ContainerRuntime::docker(),
-        Some(ContainerRuntimeName::Podman) => crate::containers::ContainerRuntime::podman(),
-        None => crate::containers::get_container_runtime(),
-    };
-    let command_argv = argv
-        .iter()
-        .map(|value| (*value).to_string())
-        .collect::<Vec<_>>();
-    let exec_argv = runtime.build_exec_argv(container_name, "", &command_argv);
-    let mut command = std::process::Command::new(&exec_argv[0]);
-    command.args(&exec_argv[1..]);
-    command
+    super::container_exec_command(container_name, runtime_name, "", argv)
 }
 
 fn read_container_environment(container_name: &str) -> Result<HashMap<String, String>> {
@@ -2617,9 +2596,10 @@ mod tests {
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
         ]);
+        let home = tmp.path().join("home");
         let layout = resolve_omp_store_layout(
             &[
-                "HOME=/home/test".into(),
+                format!("HOME={}", home.display()),
                 "PI_CODING_AGENT_DIR=.store".into(),
             ],
             project.to_str().unwrap(),

@@ -866,7 +866,7 @@ pub(crate) async fn fold_control_state(state: &AppState, session_id: &str) -> Ac
     // locking SQLite scan, so the whole thing goes off the runtime rather than
     // just the scan.
     tokio::task::spawn_blocking(move || {
-        cache.get_or_hydrate(&sid.clone(), || {
+        cache.get_or_hydrate(&sid, || {
             let mut reduced = AcpState::new(AcpSessionId(sid.clone()), agent, model);
             let mut last_seq = 0;
             for (seq, event) in store.replay_from(&sid, 0) {
@@ -1389,14 +1389,6 @@ async fn send_transcript_delta(
     }
 }
 
-/// Helper used by the worker supervisor (and integration tests) to
-/// publish a frame.
-pub fn publish(state: &AppState, frame: AcpBroadcastFrame) {
-    // Discard the receiver count; broadcast::Sender::send is best-effort
-    // and ignores send-with-no-receivers.
-    let _ = state.acp_events_tx.send(frame);
-}
-
 /// Push-notification trigger for "agent needs your approval." Called
 /// by the worker supervisor when it observes an `ApprovalRequested`
 /// structured view event. Re-uses the existing push infrastructure: subscribers
@@ -1561,10 +1553,10 @@ fn push_body_snippet(s: &str) -> String {
 /// the coarse Waiting heuristic.
 async fn send_acp_push<T, F>(state: &AppState, session_id: &str, make_payload: F)
 where
-    T: Serialize,
+    T: Serialize + Send + Sync,
     F: Fn(String, Option<String>, Option<String>) -> T,
 {
-    let Some(push) = state.push.as_ref() else {
+    let Some(push) = state.push.as_ref().cloned() else {
         return;
     };
     if !state.push_enabled {
@@ -1596,35 +1588,22 @@ where
             continue;
         };
         let payload = make_payload(url, tool.clone(), icon.clone());
-        let body_bytes = match serde_json::to_vec(&payload) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(target: "acp.push", "serialise payload: {e}");
-                continue;
+        let client = client.clone();
+        let push = push.clone();
+        let sem = push.send_semaphore.clone();
+        sends.push(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            let outcome =
+                super::push_send::send_json_with_ttl(&client, push.as_ref(), &sub, &payload, 60)
+                    .await;
+            if outcome == super::push_send::SendOutcome::Gone {
+                if let Err(e) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
+                    warn!(target: "acp.push", "Failed to GC stale push subscription: {e}");
+                }
             }
-        };
-        let auth_header = match super::push_send::vapid_auth_header(push, &sub.endpoint) {
-            Ok(h) => h,
-            Err(e) => {
-                warn!(target: "acp.push", "vapid header: {e}");
-                continue;
-            }
-        };
-        let cipher = match super::push_send::encrypt_aes128gcm(&sub, &body_bytes) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(target: "acp.push", "encrypt: {e}");
-                continue;
-            }
-        };
-        let req = client
-            .post(sub.endpoint)
-            .header("Authorization", auth_header)
-            .header("Content-Encoding", "aes128gcm")
-            .header("Content-Type", "application/octet-stream")
-            .header("TTL", "60")
-            .body(cipher);
-        sends.push(req.send());
+        });
     }
     futures_util::future::join_all(sends).await;
 }

@@ -51,12 +51,7 @@ pub struct ClaudeSessionSummary {
 /// Base directory Claude Code stores config/sessions under: `$CLAUDE_CONFIG_DIR`
 /// when set, else `~/.claude`. Returns `None` when neither resolves.
 fn claude_config_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
-    }
-    dirs::home_dir().map(|h| h.join(".claude"))
+    super::capture::resolve_agent_home(Some("CLAUDE_CONFIG_DIR"), ".claude").ok()
 }
 
 /// Literal directory tokens derived from the worktree path templates, e.g.
@@ -145,6 +140,10 @@ pub fn scan_sessions() -> Vec<ClaudeSessionSummary> {
     scan_sessions_in(&config_dir)
 }
 
+/// Maximum bytes read from a single JSONL line during import scanning.
+/// Prevents multi-MB inline base64 screenshot lines from blowing up memory.
+const MAX_SCAN_LINE_BYTES: usize = 256 * 1024;
+
 /// Scan the `projects/` tree under `config_dir` (the resolved Claude config
 /// directory). Split out from [`scan_sessions`] so tests can point at a temp
 /// config tree without mutating the global `CLAUDE_CONFIG_DIR` env (which would
@@ -156,7 +155,10 @@ pub fn scan_sessions_in(config_dir: &Path) -> Vec<ClaudeSessionSummary> {
     };
     let worktree_markers = worktree_dir_markers();
 
-    let mut out = Vec::new();
+    // Collect `(path, mtime)` first and sort newest-first before opening any
+    // JSONL files so callers scan recent conversations first without redundant
+    // `stat` calls.
+    let mut candidate_files: Vec<(PathBuf, u64)> = Vec::new();
     for project in project_dirs.flatten() {
         let path = project.path();
         if !path.is_dir() {
@@ -170,26 +172,37 @@ pub fn scan_sessions_in(config_dir: &Path) -> Vec<ClaudeSessionSummary> {
             if fpath.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            if let Some(summary) = summarize_file(&fpath) {
-                // Scratch sessions live under `<app_dir>/scratch/<id>`. Match by
-                // layout so both release and -dev namespaces are excluded the
-                // same way (the feature does not discriminate between them).
-                if cwd_is_aoe_scratch(&summary.cwd) {
-                    continue;
-                }
-                // AoE creates session worktrees under a directory named by the
-                // worktree path template (e.g. "<repo>-worktrees"). Any cwd
-                // inside one is an AoE-managed worktree (or a one-shot AoE ran
-                // there, like smart-rename), not a conversation to import.
-                if cwd_under_worktree(&summary.cwd, &worktree_markers) {
-                    continue;
-                }
-                out.push(summary);
-            }
+            let last_modified_ms = file
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(crate::util::system_time_to_ms)
+                .unwrap_or(0);
+            candidate_files.push((fpath, last_modified_ms));
         }
     }
 
-    out.sort_by_key(|s| std::cmp::Reverse(s.last_modified_ms));
+    candidate_files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
+
+    let mut out = Vec::new();
+    for (fpath, last_modified_ms) in candidate_files {
+        if let Some(summary) = summarize_file_with_mtime(&fpath, last_modified_ms) {
+            // Scratch sessions live under `<app_dir>/scratch/<id>`. Match by
+            // layout so both release and -dev namespaces are excluded the
+            // same way (the feature does not discriminate between them).
+            if cwd_is_aoe_scratch(&summary.cwd) {
+                continue;
+            }
+            // AoE creates session worktrees under a directory named by the
+            // worktree path template (e.g. "<repo>-worktrees"). Any cwd
+            // inside one is an AoE-managed worktree (or a one-shot AoE ran
+            // there, like smart-rename), not a conversation to import.
+            if cwd_under_worktree(&summary.cwd, &worktree_markers) {
+                continue;
+            }
+            out.push(summary);
+        }
+    }
+
     out
 }
 
@@ -211,23 +224,83 @@ pub fn sessions_under_paths(
         .collect()
 }
 
+/// Read one line from `reader` bounded by `max_bytes`. If a line exceeds
+/// `max_bytes`, discards the remainder up to the next `\n` and returns
+/// `Ok(Some(None))` so callers can skip oversized lines without allocating.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<Option<String>>> {
+    buf.clear();
+    let mut total = 0usize;
+    let mut oversized = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return if total == 0 {
+                Ok(None)
+            } else if oversized {
+                Ok(Some(None))
+            } else {
+                Ok(Some(String::from_utf8(std::mem::take(buf)).ok()))
+            };
+        }
+        let (consume, found_nl) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+        total = total.saturating_add(consume);
+        if !oversized {
+            if buf.len().saturating_add(consume) <= max_bytes {
+                buf.extend_from_slice(&avail[..consume]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(consume);
+        if found_nl {
+            return if oversized {
+                Ok(Some(None))
+            } else {
+                Ok(Some(String::from_utf8(std::mem::take(buf)).ok()))
+            };
+        }
+    }
+}
+
 /// Build a summary for one `.jsonl` file. Returns `None` when the file has no
 /// recoverable `cwd` (a session we could not safely resume), or no session id.
+#[cfg(test)]
 fn summarize_file(path: &Path) -> Option<ClaudeSessionSummary> {
-    let session_id = path.file_stem()?.to_str()?.to_string();
-
     let last_modified_ms = fs::metadata(path)
         .and_then(|m| m.modified())
         .map(crate::util::system_time_to_ms)
         .unwrap_or(0);
+    summarize_file_with_mtime(path, last_modified_ms)
+}
+
+fn summarize_file_with_mtime(path: &Path, last_modified_ms: u64) -> Option<ClaudeSessionSummary> {
+    let session_id = path.file_stem()?.to_str()?.to_string();
 
     let file = fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
 
     let mut cwd: Option<String> = None;
     let mut title: Option<String> = None;
 
-    for line in reader.lines().take(MAX_SCAN_LINES).map_while(Result::ok) {
+    for _ in 0..MAX_SCAN_LINES {
+        let Some(maybe_line) = read_bounded_line(&mut reader, &mut line_buf, MAX_SCAN_LINE_BYTES)
+            .ok()
+            .flatten()
+        else {
+            break;
+        };
+        let Some(line) = maybe_line else {
+            continue;
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -289,7 +362,7 @@ fn extract_user_title(record: &serde_json::Value) -> Option<String> {
 /// rendering wrong` is kept.
 fn displayable_user_text(text: &str) -> Option<&str> {
     let text = text.trim();
-    if text.is_empty() || text.starts_with("<local-command-") || text.starts_with("<command-") {
+    if text.is_empty() || super::memory::is_command_wrapper(text) {
         None
     } else {
         Some(text)
@@ -297,12 +370,18 @@ fn displayable_user_text(text: &str) -> Option<&str> {
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
-    let trimmed: String = s.chars().take(max_chars).collect();
-    if trimmed.chars().count() < s.chars().count() {
-        format!("{trimmed}…")
-    } else {
-        trimmed
+    let mut chars = s.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => out.push(c),
+            None => return out,
+        }
     }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -514,5 +593,28 @@ mod tests {
         assert_eq!(found[0].cwd, cwd_str);
         // Absent projects dir yields an empty scan, never an error.
         assert!(scan_sessions_in(&tmp.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn summarize_file_skips_oversized_jsonl_line_and_recovers_later_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let cwd_str = work.to_str().unwrap();
+        let giant_line = format!(
+            r#"{{"type":"user","cwd":"{cwd_str}","message":{{"role":"user","content":"{}"}}}}"#,
+            "X".repeat(MAX_SCAN_LINE_BYTES + 1024)
+        );
+        let normal_line = format!(
+            r#"{{"type":"user","cwd":"{cwd_str}","message":{{"role":"user","content":"Normal title"}}}}"#
+        );
+        let file = write_jsonl(
+            tmp.path(),
+            "oversized-line-test",
+            &[&giant_line, &normal_line],
+        );
+        let summary = summarize_file(&file).expect("must skip oversized line and parse next line");
+        assert_eq!(summary.cwd, cwd_str);
+        assert_eq!(summary.title.as_deref(), Some("Normal title"));
     }
 }

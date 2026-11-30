@@ -90,14 +90,6 @@ impl RemoteHomeState {
 /// Set up alternate-screen terminal, run the remote home loop, tear it
 /// down. Invoked from `tui::run` when `AOE_DAEMON_URL` is set.
 pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
-    use crossterm::event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-    };
-    use crossterm::execute;
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-    };
     use std::io;
     use std::io::IsTerminal;
 
@@ -105,24 +97,9 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
         anyhow::bail!("stdin is not a terminal; `aoe` needs an interactive TTY");
     }
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableMouseCapture
-    )?;
-    // Push the kitty enhancement stack so the remote picker and the
-    // structured-view it hands off to see `Shift+Enter` as a distinct
-    // KeyEvent (#2362). Best-effort like `TerminalGuard::enter`; the
-    // `AOE_DAEMON_URL` flow never enters via `TerminalGuard`.
-    #[cfg(unix)]
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-    );
-    let backend = CrosstermBackend::new(stdout);
+    let mosh_active = std::env::var_os("MOSH_CONNECTION").is_some();
+    let _terminal_guard = crate::tui::TerminalGuard::enter(!mosh_active, mosh_active)?;
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut event_stream = EventStream::new();
     let theme_name = resolve_theme_name();
@@ -135,18 +112,43 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
     );
 
     let result = run(&mut terminal, &mut event_stream, &theme, endpoint).await;
-
-    #[cfg(unix)]
-    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableBracketedPaste,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    drop(terminal);
     result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteEventOutcome {
+    Ignore,
+    Redraw,
+    Refresh,
+    OpenSelected,
+    Quit,
+}
+
+fn handle_event(state: &mut RemoteHomeState, evt: &CrosstermEvent) -> RemoteEventOutcome {
+    match evt {
+        CrosstermEvent::Resize(_, _) => RemoteEventOutcome::Redraw,
+        CrosstermEvent::Key(key) => {
+            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                return RemoteEventOutcome::Ignore;
+            }
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => RemoteEventOutcome::Quit,
+                KeyCode::Char('r') => RemoteEventOutcome::Refresh,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.move_cursor(1);
+                    RemoteEventOutcome::Redraw
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.move_cursor(-1);
+                    RemoteEventOutcome::Redraw
+                }
+                KeyCode::Enter => RemoteEventOutcome::OpenSelected,
+                _ => RemoteEventOutcome::Redraw,
+            }
+        }
+        _ => RemoteEventOutcome::Ignore,
+    }
 }
 
 async fn run(
@@ -161,23 +163,16 @@ async fn run(
 
     while let Some(evt) = event_stream.next().await {
         let Ok(evt) = evt else { return Ok(()) };
-        let CrosstermEvent::Key(key) = evt else {
-            continue;
-        };
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-            continue;
-        }
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-            KeyCode::Char('r') => {
+        match handle_event(&mut state, &evt) {
+            RemoteEventOutcome::Ignore => continue,
+            RemoteEventOutcome::Quit => return Ok(()),
+            RemoteEventOutcome::Refresh => {
                 state.loading = true;
                 state.status_text = Some("refreshing…".to_string());
                 terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
                 refresh(&mut state).await;
             }
-            KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
-            KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
-            KeyCode::Enter => {
+            RemoteEventOutcome::OpenSelected => {
                 if let Some(session) = state.sessions.get(state.cursor).cloned() {
                     // Hand off to the structured view. Local-only actions
                     // are out of scope by design; tmux PTYs, file edits,
@@ -198,7 +193,7 @@ async fn run(
                     crate::tui::clear_terminal(terminal)?;
                 }
             }
-            _ => {}
+            RemoteEventOutcome::Redraw => {}
         }
         terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
     }
@@ -250,4 +245,74 @@ async fn refresh(state: &mut RemoteHomeState) {
         }
     };
     state.loading = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::client::discovery::{DaemonEndpoint, Source};
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    fn dummy_state(count: usize) -> RemoteHomeState {
+        let mut state = RemoteHomeState::new(DaemonEndpoint::new(
+            "http://127.0.0.1:8080".to_string(),
+            None,
+            Source::Env,
+        ));
+        state.loading = false;
+        state.sessions = (0..count)
+            .map(|i| RemoteSession {
+                id: format!("s{i}"),
+                title: format!("Session {i}"),
+                project_path: format!("/tmp/s{i}"),
+                status: "idle".to_string(),
+                view: crate::session::View::Structured,
+            })
+            .collect();
+        state
+    }
+
+    #[test]
+    fn move_cursor_wraps_and_handles_empty_list() {
+        let mut empty = dummy_state(0);
+        empty.move_cursor(1);
+        assert_eq!(empty.cursor, 0);
+        empty.move_cursor(-1);
+        assert_eq!(empty.cursor, 0);
+
+        let mut state = dummy_state(3);
+        state.move_cursor(-1);
+        assert_eq!(state.cursor, 2);
+        state.move_cursor(1);
+        assert_eq!(state.cursor, 0);
+        state.move_cursor(2);
+        assert_eq!(state.cursor, 2);
+    }
+
+    #[test]
+    fn resize_event_triggers_redraw_and_release_is_ignored() {
+        let mut state = dummy_state(2);
+        assert_eq!(
+            handle_event(&mut state, &CrosstermEvent::Resize(120, 40)),
+            RemoteEventOutcome::Redraw
+        );
+        let release = KeyEvent {
+            code: KeyCode::Char('q'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+        assert_eq!(
+            handle_event(&mut state, &CrosstermEvent::Key(release)),
+            RemoteEventOutcome::Ignore
+        );
+        assert_eq!(
+            handle_event(
+                &mut state,
+                &CrosstermEvent::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            ),
+            RemoteEventOutcome::Redraw
+        );
+        assert_eq!(state.cursor, 1);
+    }
 }

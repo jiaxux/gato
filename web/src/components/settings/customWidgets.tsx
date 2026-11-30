@@ -28,6 +28,21 @@ async function didSave(result: Promise<boolean> | unknown): Promise<boolean> {
   return result !== false;
 }
 
+/** Coalesce concurrent `fetchAgents()` requests (e.g. SmartRenameAgentWidget
+ *  and SmartRenameModelWidget mounting together on the Session tab) without
+ *  retaining a stale cache across subsequent mounts or tests. */
+let inFlightAgents: Promise<AgentInfo[]> | null = null;
+function fetchAgentsDeduped(): Promise<AgentInfo[]> {
+  if (!inFlightAgents) {
+    inFlightAgents = fetchAgents()
+      .catch(() => [] as AgentInfo[])
+      .finally(() => {
+        inFlightAgents = null;
+      });
+  }
+  return inFlightAgents;
+}
+
 /** Theme picker. Options come from the live theme list (builtins plus custom
  *  `~/.agent-of-empires/themes/*.toml`); a successful save repaints the
  *  dashboard chrome. The repaint only fires after the PATCH lands so a failed
@@ -36,11 +51,19 @@ async function didSave(result: Promise<boolean> | unknown): Promise<boolean> {
 export function ThemeNameWidget({ descriptor, value, save }: CustomWidgetProps) {
   const [themes, setThemes] = useState<string[]>([]);
   useEffect(() => {
+    let alive = true;
     // Degrade to an empty list if the theme fetch fails; never leave an
     // unhandled rejection.
     fetchThemes()
-      .then(setThemes)
-      .catch(() => setThemes([]));
+      .then((t) => {
+        if (alive) setThemes(t);
+      })
+      .catch(() => {
+        if (alive) setThemes([]);
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
   return (
     <SelectField
@@ -82,19 +105,29 @@ export function DefaultToolWidget({ descriptor, value, save }: CustomWidgetProps
 export function SmartRenameAgentWidget({ descriptor, value, save }: CustomWidgetProps) {
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   useEffect(() => {
-    fetchAgents()
-      .then(setAgents)
-      .catch(() => setAgents([]));
+    let alive = true;
+    fetchAgentsDeduped().then((list) => {
+      if (alive) setAgents(list);
+    });
+    return () => {
+      alive = false;
+    };
   }, []);
+  const currentValue = typeof value === "string" ? value : "";
+  const installedOptions = agents
+    .filter((a) => a.installed && a.oneshot_capable)
+    .map((a) => ({ value: a.name, label: a.name }));
+  const hasCurrent = !currentValue || installedOptions.some((o) => o.value === currentValue);
   const options = [
     { value: "", label: "Same as session" },
-    ...agents.filter((a) => a.installed && a.oneshot_capable).map((a) => ({ value: a.name, label: a.name })),
+    ...installedOptions,
+    ...(hasCurrent ? [] : [{ value: currentValue, label: currentValue }]),
   ];
   return (
     <SelectField
       label={descriptor.label}
       description={descriptor.description}
-      value={typeof value === "string" ? value : ""}
+      value={currentValue}
       onChange={(v) => save(v)}
       options={options}
     />
@@ -155,6 +188,13 @@ const KNOWN_TARGETS: { value: string; group: string }[] = [
   { value: "log.runtime", group: "Meta" },
 ];
 
+const GROUPED_KNOWN_TARGETS: ReadonlyArray<[string, { value: string; group: string }[]]> = Object.entries(
+  KNOWN_TARGETS.reduce<Record<string, { value: string; group: string }[]>>((acc, t) => {
+    (acc[t.group] ||= []).push(t);
+    return acc;
+  }, {}),
+);
+
 const LEVELS = [
   { value: "", label: "(default)" },
   { value: "trace", label: "trace" },
@@ -178,15 +218,11 @@ export function LoggingTargetsWidget({ descriptor, value, save }: CustomWidgetPr
     }
     save(next);
   };
-  const grouped = KNOWN_TARGETS.reduce<Record<string, typeof KNOWN_TARGETS>>((acc, t) => {
-    (acc[t.group] ||= []).push(t);
-    return acc;
-  }, {});
   return (
     <div className="space-y-4">
       <h4 className="text-sm font-semibold text-text-primary">{descriptor.label}</h4>
       {descriptor.description && <p className="text-xs text-text-dim">{descriptor.description}</p>}
-      {Object.entries(grouped).map(([group, items]) => (
+      {GROUPED_KNOWN_TARGETS.map(([group, items]) => (
         <div key={group} className="space-y-2">
           <h5 className="text-xs font-mono uppercase tracking-widest text-text-primary">{group}</h5>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -217,9 +253,13 @@ export function LoggingTargetsWidget({ descriptor, value, save }: CustomWidgetPr
 export function SmartRenameModelWidget({ descriptor, value, save }: CustomWidgetProps) {
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   useEffect(() => {
-    fetchAgents()
-      .then(setAgents)
-      .catch(() => setAgents([]));
+    let alive = true;
+    fetchAgentsDeduped().then((list) => {
+      if (alive) setAgents(list);
+    });
+    return () => {
+      alive = false;
+    };
   }, []);
   const models = (value ?? {}) as Record<string, string>;
   const saveModel = (agent: string, model: string) => {

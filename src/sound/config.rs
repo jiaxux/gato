@@ -80,14 +80,23 @@ pub fn volume_options() -> Vec<String> {
     (1..=15).map(|i| format!("{:.1}", i as f64 * 0.1)).collect()
 }
 
-/// Convert an f64 volume to the nearest Select index (1..=15)
+pub(super) fn sanitize_volume(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.1, 1.5)
+    } else {
+        default_volume()
+    }
+}
+
+/// Convert an f64 volume to the nearest Select index (0..=14)
 pub fn volume_to_index(v: f64) -> usize {
-    ((v.clamp(0.1, 1.5) / 0.1).round() as usize).min(15) - 1
+    ((sanitize_volume(v) / 0.1).round() as usize).clamp(1, 15) - 1
 }
 
 /// Parse a volume option string back to f64
 pub fn volume_from_option(s: &str) -> f64 {
-    s.parse::<f64>().unwrap_or(1.0).clamp(0.1, 1.5)
+    let parsed = s.parse::<f64>().unwrap_or_else(|_| default_volume());
+    sanitize_volume(parsed)
 }
 
 #[cfg(test)]
@@ -218,5 +227,15 @@ mod tests {
             let v = volume_from_option(opt);
             assert_eq!(volume_to_index(v), i);
         }
+    }
+
+    #[test]
+    fn test_volume_non_finite_values_do_not_panic() {
+        assert_eq!(volume_to_index(f64::NAN), 9);
+        assert_eq!(volume_to_index(f64::INFINITY), 9);
+        assert_eq!(volume_to_index(f64::NEG_INFINITY), 9);
+        assert!((volume_from_option("NaN") - 1.0).abs() < 1e-9);
+        assert!((volume_from_option("inf") - 1.0).abs() < 1e-9);
+        assert!((volume_from_option("-inf") - 1.0).abs() < 1e-9);
     }
 }

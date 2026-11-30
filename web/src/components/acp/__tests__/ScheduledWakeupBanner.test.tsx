@@ -37,4 +37,23 @@ describe("ScheduledWakeupBanner self-dismiss", () => {
     });
     expect(container.textContent).toContain("Asleep until");
   });
+
+  it("refreshes stale now and resets dismissal when a fresh wakeAt arrives after an elapsed wake", () => {
+    const base = new Date("2026-06-01T12:00:00Z").getTime();
+    vi.setSystemTime(base);
+    const firstPast = new Date(base - 1_000).toISOString();
+    const { container, rerender } = render(<ScheduledWakeupBanner wakeAt={firstPast} reason="first" />);
+    expect(container.textContent).toContain("Waking…");
+    // Let the first wake self-dismiss and advance wall clock by 5 minutes.
+    act(() => {
+      vi.advanceTimersByTime(300_000);
+    });
+    expect(container.textContent).toBe("");
+
+    // A new wake arrives 30s in the future relative to the advanced clock.
+    const nextFuture = new Date(Date.now() + 30_000).toISOString();
+    rerender(<ScheduledWakeupBanner wakeAt={nextFuture} reason="second" />);
+    // Must show ~30s, NOT ~330s (stale `now` from the first elapsed wake).
+    expect(container.textContent).toContain("in 30s");
+  });
 });

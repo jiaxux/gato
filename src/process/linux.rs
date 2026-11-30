@@ -139,10 +139,9 @@ pub(super) fn processes_matching(
 /// unparseable leaves its field at the default (0 for the always-present RAM
 /// figures, `None` for the optional ones) so a transient read never fabricates
 /// a reading.
-pub(super) fn sample_memory() -> super::metrics::MemorySample {
-    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let total = parse_meminfo_field(&meminfo, "MemTotal").map(kib_to_bytes);
-    let avail = parse_meminfo_field(&meminfo, "MemAvailable").map(kib_to_bytes);
+fn sample_memory_from_meminfo(meminfo: &str) -> super::metrics::MemorySample {
+    let total = parse_meminfo_field(meminfo, "MemTotal").map(kib_to_bytes);
+    let avail = parse_meminfo_field(meminfo, "MemAvailable").map(kib_to_bytes);
 
     let psi_mem_some_avg10 =
         parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/memory").unwrap_or_default());
@@ -167,7 +166,15 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
     }
 }
 
-pub(super) fn sample_system() -> super::metrics::SystemReading {
+pub(super) fn sample_memory_and_system(
+) -> (super::metrics::MemorySample, super::metrics::SystemReading) {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let memory = sample_memory_from_meminfo(&meminfo);
+    let system = sample_system_with_meminfo(&meminfo);
+    (memory, system)
+}
+
+fn sample_system_with_meminfo(mem: &str) -> super::metrics::SystemReading {
     let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
     let cpu = stat.lines().next().and_then(|line| {
         let values: Vec<u64> = line
@@ -190,17 +197,38 @@ pub(super) fn sample_system() -> super::metrics::SystemReading {
             .collect();
         (values.len() == 3).then(|| [values[0], values[1], values[2]])
     });
-    let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let field = |name: &str| {
-        mem.lines()
-            .find(|line| line.starts_with(name))
-            .and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
-            .unwrap_or(0)
-            * 1024
-    };
-    let total = field("SwapTotal:");
-    let free = field("SwapFree:");
+    let total = parse_meminfo_field(mem, "SwapTotal")
+        .map(kib_to_bytes)
+        .unwrap_or(0);
+    let free = parse_meminfo_field(mem, "SwapFree")
+        .map(kib_to_bytes)
+        .unwrap_or(0);
     (cpu, None, load, (total, total.saturating_sub(free)))
+}
+
+fn parse_process_stat_record(
+    pid: u32,
+    stat: &str,
+    hz: f64,
+    page: u64,
+) -> Option<super::metrics::ProcessRecord> {
+    let end = stat.rfind(')')?;
+    let mut fields = stat.get(end + 1..)?.trim_start().split_whitespace();
+    let ppid = fields.nth(1)?.parse().ok()?;
+    // Relative offsets after consuming index 1 (ppid):
+    // 11 - 1 - 1 = 9 -> utime, next -> stime (12),
+    // 19 - 12 - 1 = 6 -> start_id, 21 - 19 - 1 = 1 -> rss_pages.
+    let utime: u64 = fields.nth(9)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    let start_id = fields.nth(6)?.parse().ok()?;
+    let rss_pages: i64 = fields.nth(1)?.parse().ok()?;
+    Some(super::metrics::ProcessRecord {
+        pid,
+        ppid,
+        start_id,
+        rss_bytes: rss_pages.max(0) as u64 * page,
+        cpu_seconds: (utime + stime) as f64 / hz,
+    })
 }
 
 pub(super) fn process_snapshot_with_cpu() -> (Vec<super::metrics::ProcessRecord>, Option<f64>) {
@@ -214,23 +242,7 @@ pub(super) fn process_snapshot_with_cpu() -> (Vec<super::metrics::ProcessRecord>
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
             let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
-            let end = stat.rfind(')')?;
-            let mut fields = stat[end + 2..].split_whitespace();
-            let ppid = fields.nth(1)?.parse().ok()?;
-            // Relative offsets after consuming index 1 (ppid):
-            // 11 - 1 - 1 = 9 -> utime, next -> stime (12),
-            // 19 - 12 - 1 = 6 -> start_id, 21 - 19 - 1 = 1 -> rss_pages.
-            let utime: u64 = fields.nth(9)?.parse().ok()?;
-            let stime: u64 = fields.next()?.parse().ok()?;
-            let start_id = fields.nth(6)?.parse().ok()?;
-            let rss_pages: i64 = fields.nth(1)?.parse().ok()?;
-            Some(super::metrics::ProcessRecord {
-                pid,
-                ppid,
-                start_id,
-                rss_bytes: rss_pages.max(0) as u64 * page,
-                cpu_seconds: (utime + stime) as f64 / hz,
-            })
+            parse_process_stat_record(pid, &stat, hz, page)
         })
         .collect();
     (records, None)
@@ -337,9 +349,11 @@ fn find_process_in_group(pgrp: u32) -> Option<u32> {
 /// Parse a specific field from /proc/[pid]/stat
 /// Fields are space-separated but comm (field 2) can contain spaces and is in parens
 fn parse_stat_field(content: &str, field_idx: usize) -> Option<i64> {
-    // Find the closing paren of comm field, then parse from there
+    // Find the closing paren of comm field, then parse from there.
+    // `)` is single-byte ASCII, so `close_paren + 1` is always a valid UTF-8
+    // boundary and `.get(..)` avoids panicking on truncated/malformed input.
     let close_paren = content.rfind(')')?;
-    let after_comm = &content[close_paren + 2..]; // Skip ") "
+    let after_comm = content.get(close_paren + 1..)?.trim_start();
 
     // Fields after comm start at index 2 (state is index 2)
     // So field_idx 4 means we want the 3rd field after comm (index 2 in after_comm split)
@@ -367,11 +381,31 @@ impl SystemdInhibitor {
             stdin: None,
         }
     }
+
+    fn release_inner(&mut self) {
+        // Close our stdin fd (cat sees EOF), then SIGKILL as a guaranteed
+        // fallback: logind releases the lock on the holder's death by any
+        // cause, and an uncatchable kill means `wait` cannot wedge on a stuck
+        // child. Then reap.
+        self.stdin = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(feature = "serve")]
+impl Drop for SystemdInhibitor {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
 }
 
 #[cfg(feature = "serve")]
 impl super::SleepInhibit for SystemdInhibitor {
     fn acquire(&mut self) -> anyhow::Result<()> {
+        self.release_inner();
         if super::sleep_inhibit_unavailable() {
             return Ok(());
         }
@@ -407,15 +441,7 @@ impl super::SleepInhibit for SystemdInhibitor {
     }
 
     fn release(&mut self) {
-        // Close our stdin fd (cat sees EOF), then SIGKILL as a guaranteed
-        // fallback: logind releases the lock on the holder's death by any
-        // cause, and an uncatchable kill means `wait` cannot wedge on a stuck
-        // child. Then reap.
-        self.stdin = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.release_inner();
     }
 
     fn is_held_alive(&mut self) -> bool {
@@ -440,6 +466,25 @@ mod tests {
         assert_eq!(parse_stat_field(stat, 3), Some(1233)); // ppid
         assert_eq!(parse_stat_field(stat, 4), Some(1234)); // pgrp
         assert_eq!(parse_stat_field(stat, 7), Some(1234)); // tpgid
+    }
+
+    #[test]
+    fn test_parse_stat_handles_truncated_and_non_ascii_without_panicking() {
+        for malformed in [
+            "",
+            "1234 (bash)",
+            "1234 (bash) ",
+            "1234 (bash)S",
+            "1234 (bash)\u{00e9}",
+            "1234 (bash)\u{00e9} S 1 2 3",
+            "1234 (weird ) name)",
+        ] {
+            assert_eq!(parse_stat_field(malformed, 3), None, "input: {malformed:?}");
+            assert!(
+                parse_process_stat_record(1234, malformed, 100.0, 4096).is_none(),
+                "input: {malformed:?}"
+            );
+        }
     }
 
     const MEMINFO: &str = "\

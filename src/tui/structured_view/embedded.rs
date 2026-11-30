@@ -328,17 +328,129 @@ impl EmbeddedView {
         cache.for_each_line_in_range(start, end, f);
     }
 
-    /// The transcript as the exact pre-wrapped rows the last render
-    /// painted at `width` columns, served directly from the render cache.
-    #[allow(dead_code)]
-    pub fn selection_text(&self, width: u16) -> ratatui::text::Text<'static> {
-        render::wrapped_transcript(&self.state, None, width)
-    }
-
     /// Paste text into the composer, focusing it if needed, then kick off a
     /// non-blocking file index load when the paste leaves an open `@`-mention.
     pub async fn paste_text_with_file_load(&mut self, text: &str) {
         super::paste_into_composer(&mut self.state, text);
         super::trigger_files_load(&mut self.state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::transcript::{TranscriptModel, TranscriptRow};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn rows_for(texts: &[&str]) -> Vec<TranscriptRow> {
+        let mut m = TranscriptModel::new();
+        for (i, t) in texts.iter().enumerate() {
+            m.apply_event(
+                i as u64 + 1,
+                &crate::acp::state::Event::UserPromptSent {
+                    prompt_id: None,
+                    text: (*t).into(),
+                    attachments: Vec::new(),
+                },
+            );
+        }
+        m.rows().to_vec()
+    }
+
+    fn render_into(view: &mut EmbeddedView, w: u16, h: u16) -> Option<render::TranscriptGeometry> {
+        let theme = Theme::default();
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut geom = None;
+        term.draw(|f| {
+            geom = view.render(f, Rect::new(0, 0, w, h), &theme);
+        })
+        .unwrap();
+        geom
+    }
+
+    #[test]
+    fn starts_inactive_and_activation_toggles_focus() {
+        let mut view = EmbeddedView::for_test("s-embed");
+        assert_eq!(view.session_id(), "s-embed");
+        assert!(!view.is_active());
+        view.state.focus = super::super::input::Focus::Transcript;
+        view.activate();
+        assert!(view.is_active());
+        assert!(matches!(
+            view.state.focus,
+            super::super::input::Focus::Composer
+        ));
+        view.deactivate();
+        assert!(!view.is_active());
+    }
+
+    #[test]
+    fn render_skips_empty_area_and_survives_tiny_areas() {
+        let mut view = EmbeddedView::for_test("s-1");
+        view.state
+            .transcript
+            .merge_server_rows(rows_for(&["hello", "world"]));
+        // Zero-sized areas render nothing and report no geometry.
+        assert!(render_into(&mut view, 0, 0).is_none());
+        assert!(render_into(&mut view, 10, 0).is_none());
+        assert!(render_into(&mut view, 0, 10).is_none());
+        // Tiny but non-empty areas must not panic.
+        for (w, h) in [(1, 1), (2, 2), (10, 5), (80, 24)] {
+            let geom = render_into(&mut view, w, h);
+            assert!(geom.is_some(), "{w}x{h} should produce geometry");
+            assert!(view.state.layout.is_some());
+        }
+    }
+
+    #[test]
+    fn tick_expires_toast_once_deadline_passes() {
+        let mut view = EmbeddedView::for_test("s-1");
+        assert!(!view.tick(), "idle tick reports no change");
+        set_toast(
+            &mut view.state,
+            &mut view.toast_deadline,
+            "boom".into(),
+            ToastKind::Error,
+        );
+        // Deadline is in the future: toast stays.
+        assert!(!view.tick());
+        assert!(view.state.toast.is_some());
+        view.toast_deadline = Some(Instant::now());
+        assert!(view.tick(), "expiring the toast is a visible change");
+        assert!(view.state.toast.is_none());
+        assert!(view.toast_deadline.is_none());
+    }
+
+    #[test]
+    fn wrapped_cache_accessors_agree_with_each_other() {
+        let mut view = EmbeddedView::for_test("s-1");
+        view.state
+            .transcript
+            .merge_server_rows(rows_for(&["first prompt", "second prompt"]));
+        let (gen_a, total) = view.wrapped_cache_meta(40);
+        assert!(total > 0);
+        // Warm cache: same generation on a repeat call at the same width.
+        let (gen_b, total_b) = view.wrapped_cache_meta(40);
+        assert_eq!(gen_a, gen_b);
+        assert_eq!(total, total_b);
+
+        let mut visited = Vec::new();
+        view.for_each_wrapped_line(40, 0, total, |idx, _| visited.push(idx));
+        assert_eq!(visited, (0..total).collect::<Vec<_>>());
+        assert!(view.with_wrapped_line(40, 0, |l| l.is_some()));
+        assert!(view.with_wrapped_line(40, total, |l| l.is_none()));
+    }
+
+    #[tokio::test]
+    async fn paste_focuses_composer_and_inserts_text() {
+        let mut view = EmbeddedView::for_test("s-1");
+        view.state.focus = super::super::input::Focus::Transcript;
+        view.paste_text_with_file_load("line one\r\nline two").await;
+        assert_eq!(view.composer_text(), "line one\nline two");
+        assert!(matches!(
+            view.state.focus,
+            super::super::input::Focus::Composer
+        ));
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import type { PluginInstallConsent } from "../../lib/api";
 
@@ -26,9 +26,18 @@ export function PluginInstallConsentModal({
   onApprove,
   onClose,
 }: PluginInstallConsentModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const closeIfIdle = () => {
     if (!busy) onClose();
   };
+
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      prev?.focus?.();
+    };
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -40,7 +49,10 @@ export function PluginInstallConsentModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      data-local-keyboard-scope
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 outline-none"
       role="dialog"
       aria-modal="true"
       aria-label={`Install ${consent.id}`}

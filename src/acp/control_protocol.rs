@@ -165,14 +165,25 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, body: &ControlBody) -
 }
 
 /// Read one frame. Returns `Ok(None)` on a clean EOF at a frame boundary
-/// (the peer closed the socket), so callers can treat that as a normal
-/// disconnect rather than an error.
+/// (the peer closed the socket with 0 bytes remaining), so callers can treat
+/// that as a normal disconnect rather than an error. A truncated 1–3 byte
+/// length prefix returns a framing error.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<ControlBody>> {
     let mut len_buf = [0u8; 4];
-    match r.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let mut filled = 0usize;
+    while filled < len_buf.len() {
+        let n = r.read(&mut len_buf[filled..]).await?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("truncated control frame length prefix ({filled}/4 bytes)"),
+            )
+            .into());
+        }
+        filled += n;
     }
     let len = u32::from_be_bytes(len_buf);
     if len > MAX_CONTROL_FRAME_BYTES {
@@ -297,6 +308,21 @@ mod tests {
         assert_eq!(read_frame(&mut cursor).await.unwrap(), Some(a));
         assert_eq!(read_frame(&mut cursor).await.unwrap(), Some(b));
         assert_eq!(read_frame(&mut cursor).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn truncated_length_prefix_returns_error() {
+        for partial in [&[0u8][..], &[0, 0][..], &[0, 0, 0][..]] {
+            let mut cursor = Cursor::new(partial.to_vec());
+            let err = read_frame(&mut cursor)
+                .await
+                .expect_err("truncated length prefix must fail");
+            assert!(
+                err.to_string().contains("truncated"),
+                "unexpected error for len {}: {err}",
+                partial.len()
+            );
+        }
     }
 
     #[tokio::test]

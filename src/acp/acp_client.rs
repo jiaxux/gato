@@ -2252,6 +2252,10 @@ pub struct AcpClient {
 pub struct SessionSandbox {
     pub container_name: String,
     pub container_workdir: PathBuf,
+    /// Pre-resolved container runtime binary (`"docker"` / `"podman"`),
+    /// captured off the async executor during [`Self::from_info`] so async
+    /// tasks never touch config disk I/O via `get_container_runtime()`.
+    pub runtime_binary: &'static str,
     /// Snapshot of the session's sandbox info, used to re-resolve env on
     /// every `terminal/create` so the agent's shell commands see the same
     /// env entries (including any rotated host values) as the interactive
@@ -2290,13 +2294,12 @@ impl SessionSandbox {
         // available (no container created yet). The mount map stays the computed
         // project volumes; making it workspace-complete needs `workspace_info`,
         // which the reattach path does not carry (tracked separately).
+        let runtime = crate::containers::get_container_runtime();
+        let runtime_binary = runtime.base.binary;
         let workdir = sandbox
             .container_workdir
             .clone()
-            .or_else(|| {
-                crate::containers::get_container_runtime()
-                    .container_working_dir(&sandbox.container_name)
-            })
+            .or_else(|| runtime.container_working_dir(&sandbox.container_name))
             .unwrap_or(computed_workdir);
         let mounts: Vec<(PathBuf, PathBuf)> = volumes
             .into_iter()
@@ -2306,6 +2309,7 @@ impl SessionSandbox {
             Self {
                 container_name: sandbox.container_name.clone(),
                 container_workdir: PathBuf::from(workdir),
+                runtime_binary,
                 sandbox_info: sandbox.clone(),
                 source_profile,
                 project_path: project_path.to_path_buf(),
@@ -2516,6 +2520,17 @@ impl AcpClient {
     /// Spawn an ACP agent subprocess, run the handshake + create a
     /// session, and start pumping notifications into the inbound channel.
     pub async fn spawn(config: SpawnConfig, session_id: AcpSessionId) -> Result<Self, AcpError> {
+        Self::spawn_with_timeout(config, session_id, DEFAULT_HANDSHAKE_TIMEOUT).await
+    }
+
+    /// Spawn an ACP agent subprocess with a caller-provided handshake timeout.
+    /// Guarantees that any stdio child process and connection task are killed /
+    /// aborted if the handshake times out or the future is dropped early.
+    pub(crate) async fn spawn_with_timeout(
+        config: SpawnConfig,
+        session_id: AcpSessionId,
+        handshake_timeout: std::time::Duration,
+    ) -> Result<Self, AcpError> {
         // Pre-flight: if the session's project_path was renamed or moved
         // externally (e.g. `git worktree move` or a plain `mv`), the
         // agent process's `current_dir` will ENOENT at exec time. POSIX
@@ -2523,7 +2538,7 @@ impl AcpClient {
         // so without the pre-flight the UI lands on the wrong "install
         // the adapter" remediation. Fail fast with a typed variant so
         // the supervisor can route to a targeted banner. See #1089.
-        if !config.cwd.exists() {
+        if !tokio::fs::try_exists(&config.cwd).await.unwrap_or(false) {
             return Err(AcpError::ProjectPathMissing {
                 path: config.cwd.clone(),
             });
@@ -2613,6 +2628,7 @@ impl AcpClient {
                 default_effort.clone(),
                 default_mode.clone(),
                 mcp_servers,
+                handshake_timeout,
             )
             .await;
         }
@@ -2637,6 +2653,7 @@ impl AcpClient {
             default_effort,
             default_mode,
             mcp_servers,
+            handshake_timeout,
         )
         .await
     }
@@ -2660,6 +2677,7 @@ impl AcpClient {
         default_effort: Option<String>,
         default_mode: Option<String>,
         mcp_servers: Vec<McpServer>,
+        handshake_timeout: std::time::Duration,
     ) -> Result<Self, AcpError> {
         let (stdin, stdout) = {
             let mut guard = child.lock().await;
@@ -2705,7 +2723,7 @@ impl AcpClient {
         // per-session log tee routes by that field (#1864). The span name
         // must match `crate::acp::session_tee::SESSION_SPAN`.
         let conn_span = tracing::info_span!("acp_session", session = %session_label);
-        tokio::spawn(
+        let conn_handle = tokio::spawn(
             run_connection_task(
                 transport,
                 event_tx,
@@ -2734,8 +2752,20 @@ impl AcpClient {
             )
             .instrument(conn_span),
         );
+        let mut handshake_guard = StdioHandshakeGuard {
+            conn_abort: Some(conn_handle.abort_handle()),
+            child: Some(Arc::clone(&child)),
+        };
 
-        wait_for_handshake(&session_label, ready_rx, Some(&child), &install_binary).await?;
+        wait_for_handshake(
+            &session_label,
+            ready_rx,
+            Some(&child),
+            &install_binary,
+            handshake_timeout,
+        )
+        .await?;
+        handshake_guard.disarm();
 
         Ok(Self {
             session_id,
@@ -2771,6 +2801,7 @@ impl AcpClient {
         default_effort: Option<String>,
         default_mode: Option<String>,
         mcp_servers: Vec<McpServer>,
+        handshake_timeout: std::time::Duration,
     ) -> Result<Self, AcpError> {
         // Poll for the runner to finish binding the socket. The runner
         // binds before it spawns the agent so this is usually fast (a
@@ -2872,7 +2903,14 @@ impl AcpClient {
             .instrument(conn_span),
         );
 
-        wait_for_handshake(&session_label, ready_rx, None, &install_binary).await?;
+        wait_for_handshake(
+            &session_label,
+            ready_rx,
+            None,
+            &install_binary,
+            handshake_timeout,
+        )
+        .await?;
         handshake_control.0.take();
 
         Ok(Self {
@@ -2934,7 +2972,7 @@ impl AcpClient {
         // hint to surface. Empty fallback only when the agent key is
         // not in the registry (an unknown user-configured agent);
         // policy maps that to Other anyway.
-        let install_binary = super::AgentRegistry::with_defaults()
+        let install_binary = super::AgentRegistry::defaults()
             .get(&agent_key)
             .map(|spec| spec.command.clone())
             .unwrap_or_default();
@@ -2960,6 +2998,7 @@ impl AcpClient {
             // (they were applied on first connect).
             None,
             Vec::new(),
+            DEFAULT_HANDSHAKE_TIMEOUT,
         )
         .await
     }
@@ -4163,7 +4202,7 @@ async fn wait_for_socket(
     let started = std::time::Instant::now();
     let mut delay_ms = 20_u64;
     loop {
-        if path.exists() {
+        if tokio::fs::try_exists(path).await.unwrap_or(false) {
             match tokio::net::UnixStream::connect(path).await {
                 Ok(s) => return Ok(s),
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused) => {
@@ -4561,10 +4600,12 @@ async fn spawn_subprocess(config: &SpawnConfig) -> Result<tokio::process::Child,
     // `aoe serve` captures PATH at daemon-launch time and freezes it for
     // its lifetime; without this, a `nvm use` after launch leaves the
     // adapter installed but unreachable. See #1048.
-    let command_for_resolve = config.spec.command.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
+    let config_for_resolve = config.clone();
+    let (resolved, inherited_env) = tokio::task::spawn_blocking(move || {
         let app_dir = crate::session::get_app_dir().ok();
-        resolve_agent_command(&command_for_resolve, app_dir.as_deref())
+        let resolved = resolve_agent_command(&config_for_resolve.spec.command, app_dir.as_deref());
+        let inherited_env = inherited_host_env_pairs(&config_for_resolve);
+        (resolved, inherited_env)
     })
     .await
     .map_err(|e| AcpError::Spawn(format!("resolve agent command task panicked: {e}")))?;
@@ -4591,7 +4632,7 @@ async fn spawn_subprocess(config: &SpawnConfig) -> Result<tokio::process::Child,
     // Under the allowlist, so ALWAYS_FORWARD_ENV's PATH prepend still wins.
     // Same layer the runner path applies in `apply_env_filter`; see #3262.
     let mut inherited_keys: Vec<String> = Vec::new();
-    for (key, value) in inherited_host_env_pairs(config) {
+    for (key, value) in inherited_env {
         cmd.env(&key, value);
         inherited_keys.push(key);
     }
@@ -6642,7 +6683,7 @@ async fn run_connection_task<W, R>(
     // `background_agent::TranscriptSource`.
     let bg_transcript_source = match resources.sandbox.as_ref() {
         Some(sandbox) => crate::acp::background_agent::TranscriptSource::Container {
-            runtime: crate::containers::get_container_runtime().base.binary,
+            runtime: sandbox.runtime_binary,
             container: sandbox.container_name.clone(),
         },
         None => crate::acp::background_agent::TranscriptSource::Host,
@@ -8340,22 +8381,7 @@ async fn run_connection_task<W, R>(
                         // is polled as a select arm rather than awaited
                         // inline so Cancel and ForceStop stay responsive
                         // for the whole round trip.
-                        #[allow(clippy::type_complexity)]
-                        let mut steer_fut: Option<
-                            std::pin::Pin<
-                                Box<
-                                    dyn std::future::Future<
-                                            Output = (
-                                                Vec<ContentBlock>,
-                                                Result<
-                                                    serde_json::Value,
-                                                    agent_client_protocol::Error,
-                                                >,
-                                            ),
-                                        > + Send,
-                                >,
-                            >,
-                        > = None;
+                        let mut steer_fut: Option<PendingSteerFut> = None;
                         let mut steer_backlog: VecDeque<Vec<ContentBlock>> = VecDeque::new();
                         // Issue a steer for `blocks`, or park it behind the
                         // one already in flight.
@@ -8375,9 +8401,10 @@ async fn run_connection_task<W, R>(
                                         acp_session_id.clone(),
                                         blocks.clone(),
                                     ));
-                                    steer_fut = Some(Box::pin(async move {
-                                        (blocks, sent.block_task().await)
-                                    }));
+                                    steer_fut = Some((
+                                        blocks,
+                                        Box::pin(async move { sent.block_task().await }),
+                                    ));
                                 }
                             }};
                         }
@@ -8437,6 +8464,16 @@ async fn run_connection_task<W, R>(
                                                 shutdown = true;
                                                 break;
                                             }
+                                            settle_post_prompt_steers(
+                                                &session_label,
+                                                true,
+                                                steer_fut.take(),
+                                                &mut steer_backlog,
+                                                &mut pending_prompts,
+                                                &event_tx_for_block,
+                                                STEER_SETTLE_TIMEOUT,
+                                            )
+                                            .await;
                                             return Err(e);
                                         }
                                     }
@@ -8564,10 +8601,17 @@ async fn run_connection_task<W, R>(
                                     shutdown = true;
                                     break;
                                 }
-                                (blocks, res) = async {
-                                    steer_fut.as_mut().expect("guarded by the arm condition").await
+                                res = async {
+                                    steer_fut
+                                        .as_mut()
+                                        .expect("guarded by the arm condition")
+                                        .1
+                                        .as_mut()
+                                        .await
                                 }, if steer_fut.is_some() => {
-                                    steer_fut = None;
+                                    let (blocks, _) = steer_fut
+                                        .take()
+                                        .expect("guarded by the arm condition");
                                     match res {
                                         Ok(value) => match SteerOutcome::from_response(&value) {
                                             SteerOutcome::Injected => {
@@ -8680,7 +8724,17 @@ async fn run_connection_task<W, R>(
                                                 target: "acp.protocol",
                                                 "sending session/cancel during in-flight prompt"
                                             );
-                                            send_session_cancel!()?;
+                                            if let Err(err) = send_session_cancel!() {
+                                                warn!(
+                                                    target: "acp.protocol",
+                                                    session = %session_label,
+                                                    error = %err,
+                                                    "session/cancel send failed during in-flight prompt; ending turn and shutting down"
+                                                );
+                                                agent_unresponsive = true;
+                                                shutdown = true;
+                                                break;
+                                            }
                                             // Arm the escalation watchdog on
                                             // the first cancel only; later
                                             // cancels just resend the
@@ -8963,6 +9017,25 @@ async fn run_connection_task<W, R>(
                                     .await;
                             }
                         }
+                        // Settle any in-flight `_session/steering` request and
+                        // parked `steer_backlog` before closing out the turn.
+                        // When `prompt_fut` finishes before a racing steer
+                        // reply arrives, awaiting `steer_fut` (bounded) ensures
+                        // `PromptRequired` and `steer_backlog` items are
+                        // re-dispatched into `pending_prompts` in FIFO order
+                        // instead of silently dropped. On shutdown, unsent
+                        // items receive `PromptRejected` so persisted
+                        // `UserPromptSent` messages are never silently lost.
+                        settle_post_prompt_steers(
+                            &session_label,
+                            shutdown,
+                            steer_fut.take(),
+                            &mut steer_backlog,
+                            &mut pending_prompts,
+                            &event_tx_for_block,
+                            STEER_SETTLE_TIMEOUT,
+                        )
+                        .await;
                         let reason = terminal_stop_reason(
                             rate_limited,
                             force_stopped,
@@ -9473,6 +9546,167 @@ async fn run_connection_task<W, R>(
     }
 }
 
+/// Default upper bound on the ACP initialize + session handshake.
+const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Upper bound when waiting for an in-flight `_session/steering` reply after
+/// `prompt_fut` has already settled, so a racing `promptRequired` response is
+/// not dropped while preventing a wedged steer RPC from hanging turn teardown.
+const STEER_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[allow(clippy::type_complexity)]
+type PendingSteerFut = (
+    Vec<ContentBlock>,
+    std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<serde_json::Value, agent_client_protocol::Error>,
+                > + Send,
+        >,
+    >,
+);
+
+/// Settle an in-flight `_session/steering` future and any parked `steer_backlog`
+/// after the inner prompt loop exits.
+async fn settle_post_prompt_steers(
+    session_label: &str,
+    shutdown: bool,
+    steer_fut: Option<PendingSteerFut>,
+    steer_backlog: &mut VecDeque<Vec<ContentBlock>>,
+    pending_prompts: &mut VecDeque<Vec<ContentBlock>>,
+    event_tx: &mpsc::Sender<Event>,
+    timeout: std::time::Duration,
+) {
+    if shutdown {
+        for blocks in pending_prompts.drain(..) {
+            let _ = event_tx
+                .send(Event::PromptRejected {
+                    reason: "agent_busy".into(),
+                    text: first_text_block(&blocks),
+                })
+                .await;
+        }
+        if let Some((blocks, _)) = steer_fut {
+            let _ = event_tx
+                .send(Event::PromptRejected {
+                    reason: "agent_busy".into(),
+                    text: first_text_block(&blocks),
+                })
+                .await;
+        }
+        for blocks in steer_backlog.drain(..) {
+            let _ = event_tx
+                .send(Event::PromptRejected {
+                    reason: "agent_busy".into(),
+                    text: first_text_block(&blocks),
+                })
+                .await;
+        }
+        return;
+    }
+
+    if let Some((blocks, fut)) = steer_fut {
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok(value)) => match SteerOutcome::from_response(&value) {
+                SteerOutcome::Injected => {
+                    info!(
+                        target: "acp.protocol",
+                        session = %session_label,
+                        "_session/steering injected into the turn that just completed"
+                    );
+                }
+                SteerOutcome::PromptRequired => {
+                    info!(
+                        target: "acp.protocol",
+                        session = %session_label,
+                        "_session/steering returned promptRequired after prompt settled; re-dispatching as a normal prompt"
+                    );
+                    pending_prompts.push_back(blocks);
+                }
+                outcome @ (SteerOutcome::StartedNewTurn | SteerOutcome::Unknown) => {
+                    warn!(
+                        target: "acp.protocol",
+                        session = %session_label,
+                        ?outcome,
+                        "_session/steering returned an outcome that consumed the message after prompt settled"
+                    );
+                }
+            },
+            Ok(Err(e)) => {
+                warn!(
+                    target: "acp.protocol",
+                    session = %session_label,
+                    error = %e,
+                    "_session/steering failed after prompt settled; falling back to agent_busy rejection"
+                );
+                let _ = event_tx
+                    .send(Event::PromptRejected {
+                        reason: "agent_busy".into(),
+                        text: first_text_block(&blocks),
+                    })
+                    .await;
+            }
+            Err(_) => {
+                warn!(
+                    target: "acp.protocol",
+                    session = %session_label,
+                    timeout_secs = timeout.as_secs(),
+                    "_session/steering timed out after prompt settled; falling back to agent_busy rejection"
+                );
+                let _ = event_tx
+                    .send(Event::PromptRejected {
+                        reason: "agent_busy".into(),
+                        text: first_text_block(&blocks),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    pending_prompts.extend(steer_backlog.drain(..));
+}
+
+/// Drop guard for the direct-stdio handshake path: if `start_with_stdio` is
+/// dropped (e.g. cancelled by an outer `tokio::time::timeout`) or returns an
+/// error before the handshake succeeds, abort the connection task and kill the
+/// child subprocess so it cannot leak.
+struct StdioHandshakeGuard {
+    conn_abort: Option<tokio::task::AbortHandle>,
+    child: Option<Arc<Mutex<tokio::process::Child>>>,
+}
+
+impl StdioHandshakeGuard {
+    fn disarm(&mut self) {
+        self.conn_abort = None;
+        self.child = None;
+    }
+}
+
+impl Drop for StdioHandshakeGuard {
+    fn drop(&mut self) {
+        if let Some(abort) = self.conn_abort.take() {
+            abort.abort();
+        }
+        if let Some(child) = self.child.take() {
+            let killed = match child.try_lock() {
+                Ok(mut guard) => {
+                    let _ = guard.start_kill();
+                    true
+                }
+                Err(_) => false,
+            };
+            if !killed {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let mut guard = child.lock().await;
+                        let _ = guard.kill().await;
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Wait for the connection task to finish the ACP handshake (or fail).
 /// Bounds the wait so a wedged agent (the classic `npx -y` first-run
 /// download stall) returns a clear typed error instead of leaving the
@@ -9488,8 +9722,8 @@ async fn wait_for_handshake(
     ready_rx: oneshot::Receiver<Result<(), AcpError>>,
     child: Option<&Arc<Mutex<tokio::process::Child>>>,
     install_binary: &str,
+    timeout: std::time::Duration,
 ) -> Result<(), AcpError> {
-    let timeout = std::time::Duration::from_secs(30);
     match tokio::time::timeout(timeout, ready_rx).await {
         Ok(Ok(Ok(()))) => Ok(()),
         Ok(Ok(Err(e))) => {
@@ -9679,6 +9913,23 @@ async fn handle_write_text_file(
     result
 }
 
+/// Resolve the effective working directory for an ACP `terminal/create`
+/// request. When the agent omits `cwd`, sandboxed sessions default to
+/// `sandbox.container_workdir` (container namespace) rather than the host
+/// `res.cwd` so `docker exec -w` receives a valid in-container path.
+fn effective_terminal_cwd(
+    request_cwd: Option<&Path>,
+    res_cwd: &Path,
+    sandbox: Option<&SessionSandbox>,
+) -> PathBuf {
+    match request_cwd {
+        Some(cwd) => cwd.to_path_buf(),
+        None => sandbox
+            .map(|s| s.container_workdir.clone())
+            .unwrap_or_else(|| res_cwd.to_path_buf()),
+    }
+}
+
 async fn handle_create_terminal(
     request: CreateTerminalRequest,
     responder: Responder<CreateTerminalResponse>,
@@ -9693,7 +9944,7 @@ async fn handle_create_terminal(
         enter_ns,
         "ACP request handler entered"
     );
-    let cwd = request.cwd.clone().unwrap_or_else(|| res.cwd.clone());
+    let cwd = effective_terminal_cwd(request.cwd.as_deref(), &res.cwd, res.sandbox.as_ref());
     // Offload synchronous filesystem canonicalization (`resolve_inside`) and
     // sandbox config/env resolution (`current_env_entries`) to the blocking
     // pool so `terminal/create` never stalls the async executor.
@@ -9704,6 +9955,7 @@ async fn handle_create_terminal(
         fs_policy.resolve_inside(&cwd_for_check)?;
         let terminal_sandbox = sandbox_for_env.map(|s| super::terminal_handler::TerminalSandbox {
             container_name: s.container_name.clone(),
+            runtime_binary: s.runtime_binary,
             env_entries: s.current_env_entries(),
         });
         Ok::<_, fs_handler::FsError>(terminal_sandbox)
@@ -12667,6 +12919,7 @@ done
     /// abandoned request.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial]
     async fn reset_session_new_timeout_releases_the_connection_loop() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let (script, _capture) = write_reset_fake_agent(tmp.path(), 0, 1, 0);
@@ -16247,5 +16500,245 @@ done
             "absent control socket must fall back to the watchdog"
         );
         assert!(event_rx.try_recv().is_err());
+    }
+
+    /// P0 steering race regression: when `prompt_fut` finishes on the wire
+    /// before an in-flight `_session/steering` replies `promptRequired` and
+    /// another prompt sits in `steer_backlog`, BOTH prompts must be
+    /// re-dispatched as normal `session/prompt` turns in FIFO order instead of
+    /// silently dropped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steering_prompt_required_and_backlog_redispatch_in_order_when_prompt_finishes_first() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let capture = tmp.path().join("capture.ndjson");
+        let script_path = tmp.path().join("fake-steer-race-agent.sh");
+        let script = r#"#!/bin/sh
+CAPTURE=__CAPTURE__
+PROMPT_NUM=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$CAPTURE"
+  id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  case $line in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false},"_meta":{"steering":{"supported":true}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-steer-race"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      PROMPT_NUM=$((PROMPT_NUM + 1))
+      if [ "$PROMPT_NUM" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-steer-race","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"turn-1-running"}}}}\n'
+        # Pause long enough for the client to send two mid-turn steers, then
+        # finish prompt #1 BEFORE reading `_session/steering` from stdin.
+        sleep 1
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
+    *'"method":"_session/steering"'*)
+      # Prompt #1 already settled; reply promptRequired after a tiny delay so
+      # the client's prompt_fut has already broken out of its inner select.
+      sleep 0.1
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"promptRequired"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace("__CAPTURE__", capture.to_str().expect("utf8 tmp path"));
+        std::fs::write(&script_path, script).expect("write fake agent");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake agent");
+
+        let mut config = reset_fake_spawn_config(&script_path, tmp.path());
+        config.spec.description = "scripted steer-race fake".into();
+        let mut client = AcpClient::spawn(config, AcpSessionId("steer-race".into()))
+            .await
+            .expect("spawn fake agent");
+
+        client.send_prompt("turn-1", &[]).await.expect("turn 1");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, client.next_event())
+                .await
+                .expect("timed out waiting for turn-1-running")
+                .expect("event channel closed");
+            if matches!(&ev, Event::AgentMessageChunk { text } if text.contains("turn-1-running")) {
+                break;
+            }
+        }
+
+        // Send two mid-turn follow-ups: the first becomes the in-flight
+        // `steer_fut` and the second parks in `steer_backlog`.
+        client.send_prompt("steer-one", &[]).await.expect("steer 1");
+        client.send_prompt("steer-two", &[]).await.expect("steer 2");
+
+        // All 3 turns (turn-1, steer-one, steer-two) must complete with Stopped.
+        let mut stopped_count = 0usize;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stopped_count < 3 {
+            let ev = tokio::time::timeout_at(deadline, client.next_event())
+                .await
+                .expect("timed out waiting for all 3 turns to complete")
+                .expect("event channel closed");
+            if matches!(ev, Event::Stopped { .. }) {
+                stopped_count += 1;
+            }
+        }
+        let _ = client.shutdown().await;
+
+        let wire = std::fs::read_to_string(&capture).expect("read capture");
+        let prompt_texts: Vec<&str> = wire
+            .lines()
+            .filter(|l| l.contains("\"method\":\"session/prompt\""))
+            .map(|l| {
+                if l.contains("turn-1") {
+                    "turn-1"
+                } else if l.contains("steer-one") {
+                    "steer-one"
+                } else if l.contains("steer-two") {
+                    "steer-two"
+                } else {
+                    "other"
+                }
+            })
+            .collect();
+        assert_eq!(
+            prompt_texts,
+            vec!["turn-1", "steer-one", "steer-two"],
+            "both racing steer and backlog prompt must re-dispatch in order;\nwire:\n{wire}"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_post_prompt_steers_emits_prompt_rejected_on_shutdown() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mk_blocks = |s: &str| vec![ContentBlock::Text(TextContent::new(s))];
+        let in_flight: PendingSteerFut = (
+            mk_blocks("in-flight-steer"),
+            Box::pin(std::future::pending()),
+        );
+        let mut backlog = VecDeque::from(vec![mk_blocks("queued-steer")]);
+        let mut pending = VecDeque::new();
+
+        settle_post_prompt_steers(
+            "sess-shutdown",
+            true,
+            Some(in_flight),
+            &mut backlog,
+            &mut pending,
+            &tx,
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+
+        assert!(backlog.is_empty());
+        assert!(pending.is_empty());
+        let mut rejected = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::PromptRejected { text, .. } = ev {
+                rejected.push(text);
+            }
+        }
+        assert_eq!(rejected, vec!["in-flight-steer", "queued-steer"]);
+    }
+
+    #[test]
+    fn sandboxed_terminal_create_with_none_cwd_uses_container_workdir() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let host_cwd = tmp.path().to_path_buf();
+        let container_workdir = PathBuf::from("/workspace/proj");
+        let sandbox = SessionSandbox {
+            container_name: "aoe-test-container".into(),
+            container_workdir: container_workdir.clone(),
+            runtime_binary: "docker",
+            sandbox_info: SandboxInfo {
+                enabled: true,
+                container_id: None,
+                container_name: "aoe-test-container".into(),
+                image: "test:latest".into(),
+                extra_env: None,
+                custom_instruction: None,
+                container_workdir: Some("/workspace/proj".into()),
+                before_start_env: Vec::new(),
+            },
+            source_profile: None,
+            project_path: host_cwd.clone(),
+        };
+
+        let effective = effective_terminal_cwd(None, &host_cwd, Some(&sandbox));
+        assert_eq!(
+            effective, container_workdir,
+            "cwd: None on a sandboxed session must default to container_workdir, not host cwd"
+        );
+
+        let policy = FsPolicy::with_sandbox_map(
+            vec![host_cwd.clone()],
+            SandboxPathMap::new(vec![(container_workdir.clone(), host_cwd.clone())]),
+        );
+        assert!(
+            policy.resolve_inside(&effective).is_ok(),
+            "container_workdir must pass sandboxed FsPolicy::resolve_inside"
+        );
+
+        let ts = crate::acp::terminal_handler::TerminalSandbox {
+            container_name: sandbox.container_name.clone(),
+            runtime_binary: sandbox.runtime_binary,
+            env_entries: Vec::new(),
+        };
+        let (argv, _) =
+            crate::acp::terminal_handler::build_sandbox_exec_args(&ts, &effective, "pwd", &[]);
+        assert_eq!(argv[0], "exec");
+        assert_eq!(argv[1], "-w");
+        assert_eq!(argv[2], "/workspace/proj");
+
+        // Non-sandboxed sessions continue defaulting to host `res.cwd`.
+        assert_eq!(effective_terminal_cwd(None, &host_cwd, None), host_cwd);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_with_timeout_kills_wedged_stdio_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pid_file = tmp.path().join("child.pid");
+        let script_path = tmp.path().join("hang-agent.sh");
+        let script = format!(
+            "#!/bin/sh\necho $$ > {}\nexec sleep 60\n",
+            pid_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = reset_fake_spawn_config(&script_path, tmp.path());
+        let err = match AcpClient::spawn_with_timeout(
+            config,
+            AcpSessionId("__probe__hang".into()),
+            std::time::Duration::from_millis(400),
+        )
+        .await
+        {
+            Ok(_) => panic!("wedged handshake must time out"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("initialize handshake"),
+            "unexpected error: {err}"
+        );
+
+        // Give the OS a moment to finalize signal delivery, then verify PID is gone.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(!alive, "timed-out stdio child pid {pid} must be killed");
+            }
+        }
     }
 }

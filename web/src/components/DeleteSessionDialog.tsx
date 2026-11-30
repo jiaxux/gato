@@ -115,7 +115,9 @@ export function DeleteSessionDialog({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        onCancel();
+        e.preventDefault();
+        e.stopPropagation();
+        if (!deleting) onCancel();
         return;
       }
       if (e.key === "Enter") {
@@ -145,8 +147,12 @@ export function DeleteSessionDialog({
       aria-modal="true"
       aria-labelledby="delete-session-dialog-title"
       data-testid="delete-session-dialog"
-      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in"
-      onClick={onCancel}
+      data-local-keyboard-scope
+      tabIndex={-1}
+      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in outline-none"
+      onClick={() => {
+        if (!deleting) onCancel();
+      }}
     >
       <div
         data-testid="delete-session-dialog-panel"

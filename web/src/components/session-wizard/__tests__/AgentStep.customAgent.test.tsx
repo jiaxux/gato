@@ -15,7 +15,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, fireEvent } from "@testing-library/react";
 
-import { AgentStep } from "../steps/AgentStep";
+import { AgentPickerEssentials } from "../steps/AgentPickerEssentials";
+import { AgentOptions } from "../steps/AgentOptions";
 import { initialData } from "../wizardReducer";
 import type { AgentInfo, ProfileInfo } from "../../../lib/types";
 
@@ -71,15 +72,20 @@ const uninstalledBuiltin: AgentInfo = {
 
 function renderAgentStep(overrides: { tool?: string; agents?: AgentInfo[] }) {
   const onChange = vi.fn();
+  const data = { ...initialData, tool: overrides.tool ?? "claude" };
+  const agents = overrides.agents ?? [builtin, custom];
   const utils = render(
-    <AgentStep
-      data={{ ...initialData, tool: overrides.tool ?? "claude" }}
-      onChange={onChange}
-      agents={overrides.agents ?? [builtin, custom]}
-      profiles={[] as ProfileInfo[]}
-      dockerAvailable={false}
-      onApplyProfileDefaults={() => {}}
-    />,
+    <div>
+      <AgentPickerEssentials data={data} onChange={onChange} agents={agents} />
+      <AgentOptions
+        data={data}
+        onChange={onChange}
+        agents={agents}
+        profiles={[] as ProfileInfo[]}
+        dockerAvailable={false}
+        onApplyProfileDefaults={() => {}}
+      />
+    </div>,
   );
   return { onChange, ...utils };
 }
@@ -154,15 +160,19 @@ describe("AgentStep profile description (#949)", () => {
   function renderWithProfiles(profiles: ProfileInfo[], dataOverrides: Partial<typeof initialData> = {}) {
     const onChange = vi.fn();
     const onApplyProfileDefaults = vi.fn();
+    const data = { ...initialData, tool: "claude", ...dataOverrides };
     const utils = render(
-      <AgentStep
-        data={{ ...initialData, tool: "claude", ...dataOverrides }}
-        onChange={onChange}
-        agents={[builtin]}
-        profiles={profiles}
-        dockerAvailable={false}
-        onApplyProfileDefaults={onApplyProfileDefaults}
-      />,
+      <div>
+        <AgentPickerEssentials data={data} onChange={onChange} agents={[builtin]} />
+        <AgentOptions
+          data={data}
+          onChange={onChange}
+          agents={[builtin]}
+          profiles={profiles}
+          dockerAvailable={false}
+          onApplyProfileDefaults={onApplyProfileDefaults}
+        />
+      </div>,
     );
     return { onChange, onApplyProfileDefaults, ...utils };
   }

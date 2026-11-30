@@ -175,6 +175,15 @@ struct ManagedPane {
     vt_mode: VtEngineMode,
     hidden_env: Mutex<HashMap<String, String>>,
     options: Mutex<HashMap<String, String>>,
+    /// Serializes concurrent PTY + VT resize operations so `master.resize`,
+    /// `vt.resize`, and atomic `cols`/`rows` updates never interleave.
+    resize_lock: Mutex<()>,
+    /// Serializes pane lifecycle transitions (`spawn`/`respawn`/`kill`) so a
+    /// concurrent `Respawn` cannot spawn an orphan child after `Kill` removed
+    /// the pane from `DaemonState::panes`.
+    lifecycle_lock: Mutex<()>,
+    /// Permanently set once `Kill` / `KillAll` / daemon shutdown begins.
+    killed: AtomicBool,
     subscribers: Mutex<Vec<Subscriber>>,
     generation: AtomicU64,
 }
@@ -223,6 +232,9 @@ impl ManagedPane {
             vt_mode,
             hidden_env: Mutex::new(HashMap::new()),
             options: Mutex::new(HashMap::new()),
+            resize_lock: Mutex::new(()),
+            lifecycle_lock: Mutex::new(()),
+            killed: AtomicBool::new(false),
             subscribers: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
         }
@@ -242,6 +254,12 @@ impl ManagedPane {
         exclude_desktop_env: bool,
         reset_vt: bool,
     ) -> Result<()> {
+        if self.killed.load(Ordering::Acquire) {
+            bail!(
+                "Cannot spawn pane '{}': session was killed",
+                self.current_name()
+            );
+        }
         let wd = Path::new(working_dir);
         if !wd.is_dir() {
             bail!(
@@ -355,10 +373,15 @@ impl ManagedPane {
 
         let pane = Arc::clone(self);
         let thread_name = format!("mux-pty-{}", pane_name.chars().take(24).collect::<String>());
-        let child = child_guard.take();
+        // Keep `child_guard` armed until the reader thread itself starts running
+        // so a failed `thread::Builder::spawn` drops the closure and kills/reaps
+        // the child instead of leaking a zombie.
         if let Err(err) = std::thread::Builder::new()
             .name(thread_name)
-            .spawn(move || pty_reader_loop(pane, my_gen, reader, child))
+            .spawn(move || {
+                let child = child_guard.take();
+                pty_reader_loop(pane, my_gen, reader, child);
+            })
         {
             *self.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
             *self.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -652,12 +675,30 @@ impl ManagedPane {
         }
     }
 
-    fn add_subscriber(
+    /// Atomically apply an optional initial attach resize, optionally build a
+    /// VT `Snapshot`, and register a subscriber while holding `vt -> subscribers`
+    /// (matching `pty_reader_loop`'s lock order). Guarantees zero duplicated and
+    /// zero dropped bytes between the initial snapshot and live `FRAME_RAW`
+    /// delivery, and returns the exit generation already reported by the
+    /// snapshot (`0` when live or `want_snapshot == false`).
+    fn attach_subscriber(
         &self,
         id: u64,
         role: ClientRole,
         want_snapshot: bool,
-    ) -> (mpsc::Receiver<SubscriberMsg>, Arc<AtomicBool>) {
+        cols: u16,
+        rows: u16,
+    ) -> Result<(
+        mpsc::Receiver<SubscriberMsg>,
+        Arc<AtomicBool>,
+        Option<DaemonResp>,
+        u64,
+    )> {
+        let _resize_guard = self.resize_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if cols > 0 && rows > 0 {
+            let _ = self.resize_arbitrated_locked(cols, rows, role, None)?;
+        }
+
         let cap = if role == ClientRole::Fullscreen {
             SUBSCRIBER_QUEUE_FULLSCREEN
         } else {
@@ -665,6 +706,24 @@ impl ManagedPane {
         };
         let (tx, rx) = mpsc::channel(cap);
         let lagged = Arc::new(AtomicBool::new(false));
+
+        let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+        let (snap, sent_exit_gen) = if want_snapshot {
+            let dead = self.dead.load(Ordering::Acquire);
+            let exit_gen = if dead {
+                self.generation.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                Some(Self::snapshot_from_vt(&mut **vt, dead, exit_code)),
+                exit_gen,
+            )
+        } else {
+            (None, 0)
+        };
+
         let mut subs = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
         subs.push(Subscriber {
             id,
@@ -673,7 +732,30 @@ impl ManagedPane {
             lagged: Arc::clone(&lagged),
             tx,
         });
-        (rx, lagged)
+        drop(subs);
+        drop(vt);
+        Ok((rx, lagged, snap, sent_exit_gen))
+    }
+
+    /// Atomically drain stale queued chunks, clear the `lagged` flag, and build
+    /// a fresh authoritative `Snapshot` under the `vt` lock so no concurrent PTY
+    /// bytes can be duplicated or skipped during lag recovery.
+    fn resync_snapshot(
+        &self,
+        sub_rx: &mut mpsc::Receiver<SubscriberMsg>,
+        lagged: &AtomicBool,
+    ) -> (DaemonResp, u64) {
+        let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+        while sub_rx.try_recv().is_ok() {}
+        lagged.store(false, Ordering::Release);
+        let dead = self.dead.load(Ordering::Acquire);
+        let exit_gen = if dead {
+            self.generation.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+        (Self::snapshot_from_vt(&mut **vt, dead, exit_code), exit_gen)
     }
 
     fn remove_subscriber(&self, id: u64) {
@@ -700,6 +782,18 @@ impl ManagedPane {
     ///
     /// Returns `Ok(true)` when the pane geometry actually changed.
     fn resize_arbitrated(
+        &self,
+        cols: u16,
+        rows: u16,
+        role: ClientRole,
+        owner: Option<&str>,
+    ) -> Result<bool> {
+        let _resize_guard = self.resize_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.resize_arbitrated_locked(cols, rows, role, owner)
+    }
+
+    /// Inner resize body; caller must hold `self.resize_lock`.
+    fn resize_arbitrated_locked(
         &self,
         cols: u16,
         rows: u16,
@@ -856,10 +950,7 @@ impl ManagedPane {
         }
     }
 
-    fn snapshot(&self) -> DaemonResp {
-        let dead = self.dead.load(Ordering::Acquire);
-        let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
-        let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+    fn snapshot_from_vt(vt: &mut dyn VtBackend, dead: bool, exit_code: Option<i32>) -> DaemonResp {
         let (cols, rows) = vt.size();
         let vt_bytes = vt.rehydrate_vt();
         let history_size = vt.history_size();
@@ -878,6 +969,13 @@ impl ManagedPane {
             dead,
             exit_code,
         }
+    }
+
+    fn snapshot(&self) -> DaemonResp {
+        let mut vt = self.vt.lock().unwrap_or_else(|p| p.into_inner());
+        let dead = self.dead.load(Ordering::Acquire);
+        let exit_code = *self.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+        Self::snapshot_from_vt(&mut **vt, dead, exit_code)
     }
 
     fn capture(
@@ -926,6 +1024,19 @@ impl ManagedPane {
             dead,
             exit_code,
         }
+    }
+
+    /// Permanently mark this pane killed under `lifecycle_lock`, persist its
+    /// final snapshot, and terminate any live child process tree. Serializes
+    /// against `handle_respawn` so a concurrent respawn cannot orphan a child.
+    fn mark_killed_and_terminate_blocking(&self) {
+        self.killed.store(true, Ordering::Release);
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.persist_snapshot_blocking(true, 0, Duration::ZERO);
+        self.kill_live_child_blocking();
     }
 
     /// Safely terminate the child process tree ONLY if the pane is still live
@@ -1047,6 +1158,9 @@ fn pty_reader_loop(
                     let mut vt = pane.vt.lock().unwrap_or_else(|p| p.into_inner());
                     let effects = vt.process(chunk);
                     let sync_active = vt.modes().synchronized_update;
+                    // Broadcast raw bytes while holding `vt` (lock order `vt -> subscribers`)
+                    // so `attach_subscriber` / `resync_snapshot` never duplicate or drop bytes.
+                    pane.broadcast_raw(chunk);
                     (effects, sync_active)
                 };
                 pane.set_sync_update_active(sync_active);
@@ -1054,8 +1168,6 @@ fn pty_reader_loop(
                 for reply in effects.write_pty {
                     pane.try_write_pty(reply);
                 }
-
-                pane.broadcast_raw(chunk);
 
                 if let Some(clip) = effects.clipboard {
                     pane.broadcast_control(DaemonResp::Clipboard {
@@ -1075,8 +1187,12 @@ fn pty_reader_loop(
 
     // Guard against racing with an in-place Respawn that bumped generation.
     if pane.generation.load(Ordering::Acquire) == my_gen {
-        *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit_code;
-        pane.dead.store(true, Ordering::Release);
+        {
+            // Linearize `dead`/`exit_code` against `attach_subscriber`/`resync_snapshot`.
+            let _vt = pane.vt.lock().unwrap_or_else(|p| p.into_inner());
+            *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = exit_code;
+            pane.dead.store(true, Ordering::Release);
+        }
         pane.set_sync_update_active(false);
         *pane.writer_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *pane.master.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -1239,10 +1355,12 @@ impl DaemonState {
         if panes.is_empty() {
             return;
         }
+        for pane in &panes {
+            pane.killed.store(true, Ordering::Release);
+        }
         let _ = tokio::task::spawn_blocking(move || {
             for pane in panes {
-                pane.persist_snapshot_blocking(true, 0, Duration::ZERO);
-                pane.kill_live_child_blocking();
+                pane.mark_killed_and_terminate_blocking();
             }
         })
         .await;
@@ -1342,8 +1460,26 @@ pub async fn run_daemon_async(socket_override: Option<PathBuf>) -> Result<()> {
     // Safe to remove stale socket because we hold the exclusive flock.
     let _ = std::fs::remove_file(&sock_path);
 
+    // Restrict umask to 0177 around `bind(2)` so the socket inode is created
+    // `0600` atomically with zero world-accessible race window (even in `/tmp`).
+    #[cfg(unix)]
+    struct UmaskGuard(libc::mode_t);
+    #[cfg(unix)]
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restoring previous process umask during single-listener daemon startup.
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _umask_guard = UmaskGuard(unsafe { libc::umask(0o177) });
+
     let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)
         .with_context(|| format!("bind mux socket {}", sock_path.display()))?;
+    #[cfg(unix)]
+    drop(_umask_guard);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1374,12 +1510,6 @@ pub async fn run_daemon_async(socket_override: Option<PathBuf>) -> Result<()> {
     );
 
     serve_listener_inner(listener, vt_mode, true).await
-}
-
-/// Core accept loop over a bound [`UnixListener`]. Exposed for in-process tests.
-#[allow(dead_code)]
-pub(crate) async fn serve_listener(listener: UnixListener, vt_mode: VtEngineMode) -> Result<()> {
-    serve_listener_inner(listener, vt_mode, false).await
 }
 
 async fn serve_listener_inner(
@@ -1692,49 +1822,94 @@ async fn handle_attached_session<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return Ok(());
     };
 
-    // Subscribe BEFORE snapshotting so no concurrent output bytes are missed.
+    // Atomically resize (if requested), capture initial Snapshot (if requested),
+    // and subscribe under `vt -> subscribers` so no live bytes are duplicated or
+    // dropped between snapshot and `FRAME_RAW` streaming.
     let sub_id = state.next_sub_id.fetch_add(1, Ordering::Relaxed);
-    let (mut sub_rx, lagged) = pane.add_subscriber(sub_id, role, want_snapshot);
+    let p = Arc::clone(&pane);
+    let (mut sub_rx, lagged, initial_snap, mut sent_exit_gen) =
+        tokio::task::spawn_blocking(move || {
+            p.attach_subscriber(sub_id, role, want_snapshot, cols, rows)
+        })
+        .await
+        .context("attach_subscriber task panicked")??;
     let _guard = SubGuard {
         pane: Arc::clone(&pane),
         sub_id,
     };
 
-    if cols > 0 && rows > 0 {
-        let p = Arc::clone(&pane);
-        let _ =
-            tokio::task::spawn_blocking(move || p.resize_arbitrated(cols, rows, role, None)).await;
-    }
-
-    let mut sent_exit_gen: u64 = if pane.dead.load(Ordering::Acquire) {
-        pane.generation.load(Ordering::Acquire)
-    } else {
-        0
-    };
-
-    if want_snapshot {
-        let p = Arc::clone(&pane);
-        let snap = tokio::task::spawn_blocking(move || p.snapshot())
-            .await
-            .context("snapshot task panicked")?;
+    if let Some(snap) = initial_snap {
         send_control(writer, &snap).await?;
     } else {
         send_control(writer, &DaemonResp::Ok).await?;
     }
 
     loop {
-        // If a preview subscriber lagged behind an output burst, discard torn
-        // queued raw fragments and send a clean authoritative Snapshot resync.
-        if want_snapshot && lagged.swap(false, Ordering::AcqRel) {
-            while sub_rx.try_recv().is_ok() {}
+        // If a preview subscriber lagged behind an output burst, atomically
+        // discard torn queued raw fragments and build a clean authoritative
+        // Snapshot resync under `vt` lock.
+        if want_snapshot && lagged.load(Ordering::Acquire) {
             let p = Arc::clone(&pane);
-            let snap = tokio::task::spawn_blocking(move || p.snapshot())
-                .await
-                .context("resync snapshot task panicked")?;
+            let lagged_clone = Arc::clone(&lagged);
+            let mut rx_moved = sub_rx;
+            let (snap, rx_back, snap_exit_gen) = tokio::task::spawn_blocking(move || {
+                let (snap, exit_gen) = p.resync_snapshot(&mut rx_moved, &lagged_clone);
+                (snap, rx_moved, exit_gen)
+            })
+            .await
+            .context("resync snapshot task panicked")?;
+            sub_rx = rx_back;
+            if snap_exit_gen != 0 {
+                sent_exit_gen = snap_exit_gen;
+            }
             send_control(writer, &snap).await?;
         }
 
+        // Register the exit waiter BEFORE checking `pane.dead` so an exit
+        // occurring while `sub_rx` is full (or between iterations) can never
+        // be missed. Also delivers `Exited` to `want_snapshot: false` clients
+        // attaching to an already-dead pane.
         let exit_notified = pane.exited_notify.notified();
+        tokio::pin!(exit_notified);
+        exit_notified.as_mut().enable();
+
+        if pane.dead.load(Ordering::Acquire) {
+            let cur_gen = pane.generation.load(Ordering::Acquire);
+            if cur_gen != 0 && sent_exit_gen != cur_gen {
+                // Flush any already-queued output ahead of the Exited frame so
+                // clients always observe final crash output before Exited.
+                while let Ok(msg) = sub_rx.try_recv() {
+                    match msg {
+                        SubscriberMsg::Raw(bytes) => {
+                            send_raw(writer, &bytes).await?;
+                        }
+                        SubscriberMsg::Control(resp) => {
+                            if matches!(resp, DaemonResp::Exited { .. }) {
+                                if sent_exit_gen == cur_gen {
+                                    continue;
+                                }
+                                sent_exit_gen = cur_gen;
+                            }
+                            send_control(writer, &resp).await?;
+                        }
+                    }
+                }
+                if sent_exit_gen != cur_gen {
+                    sent_exit_gen = cur_gen;
+                    let exit_code = *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner());
+                    send_control(
+                        writer,
+                        &DaemonResp::Exited {
+                            name: pane.current_name(),
+                            exit_code,
+                        },
+                    )
+                    .await?;
+                }
+                continue;
+            }
+        }
+
         tokio::select! {
             maybe_out = sub_rx.recv() => {
                 match maybe_out {
@@ -1754,22 +1929,9 @@ async fn handle_attached_session<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     None => break,
                 }
             }
-            _ = exit_notified => {
-                if pane.dead.load(Ordering::Acquire) {
-                    let cur_gen = pane.generation.load(Ordering::Acquire);
-                    if sent_exit_gen != cur_gen {
-                        sent_exit_gen = cur_gen;
-                        let exit_code = *pane.exit_code.lock().unwrap_or_else(|p| p.into_inner());
-                        send_control(
-                            writer,
-                            &DaemonResp::Exited {
-                                name: pane.current_name(),
-                                exit_code,
-                            },
-                        )
-                        .await?;
-                    }
-                }
+            _ = &mut exit_notified => {
+                // Loop back around to drain any remaining output and emit Exited
+                // via the unified check above.
             }
             maybe_in = frame_reader.next_frame(reader) => {
                 let Some((tag, payload)) = maybe_in? else {
@@ -2083,7 +2245,8 @@ async fn handle_spawn(state: &Arc<DaemonState>, req: SpawnRequest) -> DaemonResp
     let mut map = state.panes.write().unwrap_or_else(|p| p.into_inner());
     if map.contains_key(&name) {
         let orphan = pane;
-        std::thread::spawn(move || orphan.kill_live_child_blocking());
+        orphan.killed.store(true, Ordering::Release);
+        std::thread::spawn(move || orphan.mark_killed_and_terminate_blocking());
         return DaemonResp::Err {
             message: format!("duplicate session: {name}"),
         };
@@ -2104,11 +2267,6 @@ async fn handle_respawn(
             message: format!("session not found: {name}"),
         };
     };
-
-    if !pane.dead.load(Ordering::Acquire) {
-        let p = Arc::clone(&pane);
-        let _ = tokio::task::spawn_blocking(move || p.kill_live_child_blocking()).await;
-    }
 
     // Preserve the pane's original launch environment (with any explicit respawn
     // overrides layered on top) so `respawn_dead_pane` matches tmux semantics.
@@ -2131,6 +2289,15 @@ async fn handle_respawn(
     let wd = working_dir.to_string();
     let cmd_owned = command.map(str::to_string);
     let res = tokio::task::spawn_blocking(move || {
+        // Serialize against concurrent `Kill` / `KillAll` / daemon shutdown so
+        // respawn can never spawn an orphaned child onto a removed pane.
+        let _lifecycle = p.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if p.killed.load(Ordering::Acquire) {
+            bail!("session not found: {}", p.current_name());
+        }
+        if !p.dead.load(Ordering::Acquire) {
+            p.kill_live_child_blocking();
+        }
         p.spawn_process(
             &wd,
             cmd_owned.as_deref(),
@@ -2165,9 +2332,9 @@ async fn handle_kill(state: &Arc<DaemonState>, name: &str) -> DaemonResp {
         .unwrap_or_else(|p| p.into_inner())
         .remove(name);
     if let Some(pane) = removed {
+        pane.killed.store(true, Ordering::Release);
         let _ = tokio::task::spawn_blocking(move || {
-            pane.persist_snapshot_blocking(true, 0, Duration::ZERO);
-            pane.kill_live_child_blocking();
+            pane.mark_killed_and_terminate_blocking();
         })
         .await;
     }
@@ -2189,10 +2356,12 @@ async fn handle_kill_all(state: &Arc<DaemonState>, prefix: &str) -> DaemonResp {
     };
 
     if !to_kill.is_empty() {
+        for pane in &to_kill {
+            pane.killed.store(true, Ordering::Release);
+        }
         let _ = tokio::task::spawn_blocking(move || {
             for pane in to_kill {
-                pane.persist_snapshot_blocking(true, 0, Duration::ZERO);
-                pane.kill_live_child_blocking();
+                pane.mark_killed_and_terminate_blocking();
             }
         })
         .await;
@@ -3228,6 +3397,317 @@ mod tests {
         assert!(
             shut_snap.contains("SHUTDOWN_SNAP_BODY"),
             "daemon shutdown must persist last-screen snapshot: {shut_snap:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_attach_and_streaming_has_zero_duplicate_or_dropped_bytes() {
+        // Exercise the exact `vt -> subscribers` lock order shared between
+        // `pty_reader_loop` and `ManagedPane::attach_subscriber`: streaming
+        // chunks while attaching must never duplicate a marker into both the
+        // initial `Snapshot` and `FRAME_RAW`, nor drop any marker between them.
+        let pane = Arc::new(ManagedPane::new_shell_state(
+            "attach-stream-race".to_string(),
+            80,
+            24,
+            500,
+            VtEngineMode::Vt100,
+            None,
+        ));
+
+        const TOTAL: usize = 200;
+        let producer_pane = Arc::clone(&pane);
+        let producer = std::thread::spawn(move || {
+            for i in 0..TOTAL {
+                let line = format!("LINE_{i:04}\r\n");
+                {
+                    let mut vt = producer_pane.vt.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = vt.process(line.as_bytes());
+                    producer_pane.broadcast_raw(line.as_bytes());
+                }
+                if i % 17 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        // Wait briefly so some lines are already in the VT before attach.
+        std::thread::sleep(Duration::from_millis(1));
+        let (mut sub_rx, _lagged, snap, _exit_gen) = pane
+            .attach_subscriber(1, ClientRole::Fullscreen, true, 0, 0)
+            .expect("attach_subscriber");
+        producer.join().expect("producer thread");
+
+        let DaemonResp::Snapshot { vt_bytes, .. } = snap.expect("initial snapshot") else {
+            panic!("expected Snapshot response");
+        };
+
+        let mut client_vt = create_vt_backend(80, 24, 500, VtEngineMode::Vt100);
+        let _ = client_vt.process(&vt_bytes);
+        while let Ok(msg) = sub_rx.try_recv() {
+            if let SubscriberMsg::Raw(bytes) = msg {
+                let _ = client_vt.process(&bytes);
+            }
+        }
+
+        let plain = client_vt.render_plain(None);
+        for i in 0..TOTAL {
+            let marker = format!("LINE_{i:04}");
+            let count = plain.matches(&marker).count();
+            assert_eq!(
+                count, 1,
+                "marker {marker} expected exactly once (no dup/drop), saw {count} in:\n{plain}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_attached_session_delivers_exited_when_want_snapshot_false_on_dead_pane() {
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let state = Arc::new(DaemonState::new(VtEngineMode::Vt100, shutdown_tx));
+        let pane = Arc::new(ManagedPane::new_shell_state(
+            "dead-nosnap".to_string(),
+            80,
+            24,
+            100,
+            VtEngineMode::Vt100,
+            None,
+        ));
+        pane.generation.store(1, Ordering::Release);
+        *pane.exit_code.lock().unwrap() = Some(7);
+        pane.dead.store(true, Ordering::Release);
+        state
+            .panes
+            .write()
+            .unwrap()
+            .insert("dead-nosnap".to_string(), pane);
+
+        let (server_io, client_io) = tokio::io::duplex(16 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (mut cli_r, cli_w) = tokio::io::split(client_io);
+        let mut srv_reader = AsyncFrameReader::new();
+        let state_bg = Arc::clone(&state);
+
+        let task = tokio::spawn(async move {
+            handle_attached_session(
+                &mut srv_reader,
+                &mut srv_r,
+                &mut srv_w,
+                &state_bg,
+                "dead-nosnap",
+                ClientRole::Preview,
+                0,
+                0,
+                false,
+            )
+            .await
+        });
+
+        let mut cli_reader = AsyncFrameReader::new();
+        let (tag1, p1) =
+            tokio::time::timeout(Duration::from_secs(2), cli_reader.next_frame(&mut cli_r))
+                .await
+                .expect("timeout reading Ok")
+                .expect("read Ok")
+                .expect("frame 1");
+        assert_eq!(tag1, FRAME_CONTROL);
+        assert_eq!(decode_control::<DaemonResp>(&p1).unwrap(), DaemonResp::Ok);
+
+        let (tag2, p2) =
+            tokio::time::timeout(Duration::from_secs(2), cli_reader.next_frame(&mut cli_r))
+                .await
+                .expect("timeout reading Exited")
+                .expect("read Exited")
+                .expect("frame 2");
+        assert_eq!(tag2, FRAME_CONTROL);
+        assert_eq!(
+            decode_control::<DaemonResp>(&p2).unwrap(),
+            DaemonResp::Exited {
+                name: "dead-nosnap".to_string(),
+                exit_code: Some(7),
+            }
+        );
+
+        drop(cli_w);
+        drop(cli_r);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn handle_attached_session_delivers_exited_even_when_subscriber_queue_is_full() {
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let state = Arc::new(DaemonState::new(VtEngineMode::Vt100, shutdown_tx));
+        let pane = Arc::new(ManagedPane::new_shell_state(
+            "full-queue-exit".to_string(),
+            80,
+            24,
+            100,
+            VtEngineMode::Vt100,
+            None,
+        ));
+        pane.generation.store(1, Ordering::Release);
+        state
+            .panes
+            .write()
+            .unwrap()
+            .insert("full-queue-exit".to_string(), Arc::clone(&pane));
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (mut cli_r, cli_w) = tokio::io::split(client_io);
+        let mut srv_reader = AsyncFrameReader::new();
+        let state_bg = Arc::clone(&state);
+
+        let task = tokio::spawn(async move {
+            handle_attached_session(
+                &mut srv_reader,
+                &mut srv_r,
+                &mut srv_w,
+                &state_bg,
+                "full-queue-exit",
+                ClientRole::Web,
+                0,
+                0,
+                true,
+            )
+            .await
+        });
+
+        let mut cli_reader = AsyncFrameReader::new();
+        let (tag1, p1) =
+            tokio::time::timeout(Duration::from_secs(2), cli_reader.next_frame(&mut cli_r))
+                .await
+                .expect("timeout reading Snapshot")
+                .expect("read Snapshot")
+                .expect("snapshot frame");
+        assert_eq!(tag1, FRAME_CONTROL);
+        assert!(matches!(
+            decode_control::<DaemonResp>(&p1).unwrap(),
+            DaemonResp::Snapshot { dead: false, .. }
+        ));
+
+        // Saturate the Web subscriber's bounded queue (cap = SUBSCRIBER_QUEUE_PREVIEW)
+        // directly so `broadcast_control(Exited)` hits TrySendError::Full and drops
+        // the queued Exited frame — `exited_notify` must still guarantee delivery.
+        {
+            let subs = pane.subscribers.lock().unwrap();
+            assert_eq!(subs.len(), 1);
+            let tx = &subs[0].tx;
+            while tx
+                .try_send(SubscriberMsg::Raw(Arc::from(b"x".as_slice())))
+                .is_ok()
+            {}
+        }
+        *pane.exit_code.lock().unwrap() = Some(13);
+        pane.dead.store(true, Ordering::Release);
+        pane.broadcast_control(DaemonResp::Exited {
+            name: "full-queue-exit".to_string(),
+            exit_code: Some(13),
+        });
+        pane.exited_notify.notify_waiters();
+
+        // Drain frames from the client side and confirm Exited arrives.
+        let mut saw_exited = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                cli_reader.next_frame(&mut cli_r),
+            )
+            .await
+            {
+                Ok(Ok(Some((FRAME_CONTROL, payload)))) => {
+                    if let Ok(DaemonResp::Exited { exit_code, .. }) = decode_control(&payload) {
+                        saw_exited = Some(exit_code);
+                        break;
+                    }
+                }
+                Ok(Ok(Some((FRAME_RAW, _)))) => continue,
+                _ => break,
+            }
+        }
+        assert_eq!(
+            saw_exited,
+            Some(Some(13)),
+            "Exited must be delivered even when subscriber queue was full"
+        );
+
+        drop(cli_w);
+        drop(cli_r);
+        let _ = task.await;
+    }
+
+    #[test]
+    fn concurrent_resize_arbitration_keeps_vt_and_atomic_dims_in_sync() {
+        let pane = Arc::new(ManagedPane::new_shell_state(
+            "resize-race".to_string(),
+            80,
+            24,
+            100,
+            VtEngineMode::Vt100,
+            None,
+        ));
+        let sizes = [(90u16, 30u16), (120, 40), (60, 18), (100, 35)];
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let p = Arc::clone(&pane);
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let (c, r) = sizes[(t + i) % sizes.len()];
+                        let _ = p.resize_arbitrated(c, r, ClientRole::Fullscreen, None);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("resize thread");
+        }
+        let vt_size = pane.vt.lock().unwrap().size();
+        let atomic_size = (
+            pane.cols.load(Ordering::Acquire),
+            pane.rows.load(Ordering::Acquire),
+        );
+        assert_eq!(
+            vt_size, atomic_size,
+            "VT size and atomic cols/rows must stay identical after concurrent resizes"
+        );
+    }
+
+    #[tokio::test]
+    async fn respawn_after_kill_rejects_without_spawning_orphan() {
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let state = Arc::new(DaemonState::new(VtEngineMode::Vt100, shutdown_tx));
+        let pane = Arc::new(ManagedPane::new_shell_state(
+            "kill-respawn-race".to_string(),
+            80,
+            24,
+            100,
+            VtEngineMode::Vt100,
+            None,
+        ));
+        pane.killed.store(true, Ordering::Release);
+        state
+            .panes
+            .write()
+            .unwrap()
+            .insert("kill-respawn-race".to_string(), Arc::clone(&pane));
+
+        let resp = handle_respawn(
+            &state,
+            "kill-respawn-race",
+            "/tmp",
+            Some("sleep 30"),
+            &HashMap::new(),
+        )
+        .await;
+        assert!(
+            matches!(resp, DaemonResp::Err { .. }),
+            "respawn on a killed pane must fail instead of spawning an orphan: {resp:?}"
+        );
+        assert_eq!(
+            pane.child_pid.load(Ordering::Acquire),
+            0,
+            "killed pane must never spawn a child process"
         );
     }
 }

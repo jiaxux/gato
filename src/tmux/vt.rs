@@ -83,6 +83,9 @@ impl Osc52Scanner {
     /// non-empty clipboard write it contains, if any.
     fn feed(&mut self, chunk: &[u8]) -> Option<String> {
         use Osc52State::*;
+        if self.state == Idle && !chunk.contains(&0x1b) {
+            return None;
+        }
         let mut found = None;
         for &b in chunk {
             self.state = match (self.state, b) {
@@ -120,13 +123,17 @@ impl Osc52Scanner {
                 (Payload, 0x1b) => PayloadEsc,
                 (Payload, c) if is_payload_byte(c) => {
                     if self.payload.len() >= OSC52_MAX_PAYLOAD {
+                        self.abort();
                         Idle
                     } else {
                         self.payload.push(c);
                         Payload
                     }
                 }
-                (Payload, _) => Idle,
+                (Payload, _) => {
+                    self.abort();
+                    Idle
+                }
                 (PayloadEsc, b'\\') => {
                     if let Some(text) = self.complete() {
                         found = Some(text);
@@ -136,7 +143,10 @@ impl Osc52Scanner {
                 // A tmux-passthrough-wrapped sequence doubles inner ESCs,
                 // so its ST arrives as `ESC ESC \`.
                 (PayloadEsc, 0x1b) => PayloadEsc,
-                (PayloadEsc, _) => Idle,
+                (PayloadEsc, _) => {
+                    self.abort();
+                    Idle
+                }
                 // Any non-matching byte after a bare ESC: restart if it is
                 // itself an ESC (`ESC ESC ]` from tmux passthrough doubling),
                 // else fall back to searching.
@@ -145,6 +155,12 @@ impl Osc52Scanner {
             };
         }
         found
+    }
+
+    /// Free accumulated payload storage on overflow or malformed abort so a
+    /// rejected OSC 52 sequence cannot retain up to `OSC52_MAX_PAYLOAD` bytes.
+    fn abort(&mut self) {
+        self.payload = Vec::new();
     }
 
     /// Decode the accumulated payload; `None` for queries, empty writes,
@@ -367,7 +383,7 @@ pub(crate) const SCROLLBACK_LINES: usize = 2000;
 fn lookup(session: &str) -> Option<Arc<VtChannel>> {
     REGISTRY
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .get(session)
         .and_then(Weak::upgrade)
 }
@@ -375,7 +391,7 @@ fn lookup(session: &str) -> Option<Arc<VtChannel>> {
 fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
     OSC52_REGISTRY
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .get(session)
         .and_then(Weak::upgrade)
 }
@@ -388,12 +404,9 @@ fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
 /// the two writers don't interleave. Gating on liveness means a dead channel
 /// reports `None` and input falls back to `send-keys` rather than vanishing.
 pub(crate) fn input_mode(session: &str) -> Option<bool> {
-    lookup(session).filter(|c| c.is_alive()).map(|c| {
-        c.native
-            .as_ref()
-            .map(|n| n.application_cursor())
-            .unwrap_or_else(|| c.app_cursor.load(Ordering::Relaxed))
-    })
+    lookup(session)
+        .filter(|c| c.is_alive())
+        .map(|c| c.application_cursor())
 }
 
 /// Deliver raw `bytes` to `session`'s pane via its channel. Returns `true` if
@@ -727,7 +740,8 @@ fn swap_seeded_parser(
     if since.is_some() && pipe_probe.is_some_and(stream_has_unread_bytes) {
         return false;
     }
-    *p = vt100::Parser::new(rows, cols, SCROLLBACK_LINES);
+    // Guard against vt100 0.16's 1-row wrap underflow panic (`rows.max(2)`).
+    *p = vt100::Parser::new(rows.max(2), cols.max(1), SCROLLBACK_LINES);
     p.process(stream);
     app_cursor.store(p.screen().application_cursor(), Ordering::Relaxed);
     seed_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1129,6 +1143,7 @@ fn write_cell_sgr(out: &mut String, style: CellStyle) {
 /// cursor movement, so every gap of padding collapsed and aligned TUIs rendered
 /// with their spaces stripped (#2433 regression). Emitting literal spaces keeps
 /// the column layout intact while preserving colour and intensity.
+#[cfg(test)]
 fn row_to_ansi(screen: &vt100::Screen, row: u16, cols: u16) -> String {
     let last = row_last_col(screen, row, cols);
     row_to_ansi_upto(screen, row, last)
@@ -1160,11 +1175,8 @@ fn row_last_col(screen: &vt100::Screen, row: u16, cols: u16) -> u16 {
     last
 }
 
-/// Serialise columns `0..last` of `row`. Split out of [`row_to_ansi`] so the
-/// pane compositor can ask for a row rendered to its pane's full width rather
-/// than to the trim point.
-fn row_to_ansi_upto(screen: &vt100::Screen, row: u16, last: u16) -> String {
-    let mut out = String::with_capacity(usize::from(last));
+/// Append columns `0..last` of `row` directly into `out`.
+fn write_row_to_ansi_upto(out: &mut String, screen: &vt100::Screen, row: u16, last: u16) {
     let mut cur_style: Option<CellStyle> = None;
     let mut col = 0u16;
     while col < last {
@@ -1173,9 +1185,17 @@ fn row_to_ansi_upto(screen: &vt100::Screen, row: u16, last: u16) -> String {
             col += 1;
             continue;
         };
-        // The trailing half of a wide character carries no contents of its own;
-        // the lead cell already emitted the glyph that spans both columns.
+        // Normal wide characters advance `col += 2` from the lead cell, so
+        // landing directly on a continuation cell means the lead cell was
+        // overwritten; emit a space to keep column widths aligned.
         if cell.is_wide_continuation() {
+            let style = CellStyle::from_cell(cell);
+            if cur_style != Some(style) {
+                out.push_str("\x1b[0m");
+                write_cell_sgr(out, style);
+                cur_style = Some(style);
+            }
+            out.push(' ');
             col += 1;
             continue;
         }
@@ -1184,7 +1204,7 @@ fn row_to_ansi_upto(screen: &vt100::Screen, row: u16, last: u16) -> String {
             // Reset first so a previous cell's attributes never bleed into this
             // one, then apply this cell's own (possibly empty) escape.
             out.push_str("\x1b[0m");
-            write_cell_sgr(&mut out, style);
+            write_cell_sgr(out, style);
             cur_style = Some(style);
         }
         if cell.has_contents() {
@@ -1194,6 +1214,14 @@ fn row_to_ansi_upto(screen: &vt100::Screen, row: u16, last: u16) -> String {
         }
         col += if cell.is_wide() { 2 } else { 1 };
     }
+}
+
+/// Serialise columns `0..last` of `row`. Split out of [`row_to_ansi`] so the
+/// pane compositor can ask for a row rendered to its pane's full width rather
+/// than to the trim point.
+fn row_to_ansi_upto(screen: &vt100::Screen, row: u16, last: u16) -> String {
+    let mut out = String::with_capacity(usize::from(last));
+    write_row_to_ansi_upto(&mut out, screen, row, last);
     out
 }
 
@@ -1261,35 +1289,29 @@ fn grid_content(
     let want = max_lines.clamp(h.min(total), total);
     let target_low = total - want;
 
-    // Absolute row index (0 = oldest scrollback, total-1 = bottom of screen).
-    let mut buf: Vec<Option<String>> = vec![None; total];
-    let mut offset = 0usize;
-    loop {
-        let real = offset.min(total_sb);
-        parser.screen_mut().set_scrollback(real);
-        let base = total_sb - real; // absolute index of this window's top row
+    // Stream rows directly in ascending order (`target_low..total`) into a
+    // single pre-sized buffer without allocating per-row `Option<String>`s.
+    let mut content = String::with_capacity(want.saturating_mul(usize::from(cols).max(16) + 8));
+    let mut next_g = target_low;
+    while next_g < total {
+        let sb = total_sb.saturating_sub(next_g);
+        parser.screen_mut().set_scrollback(sb);
+        let base = total_sb - sb;
         let screen = parser.screen();
-        for r in 0..h {
+        let start_r = next_g.saturating_sub(base);
+        for r in start_r..h {
             let g = base + r;
-            if g < total {
-                buf[g] = Some(row_to_ansi(screen, r as u16, cols));
+            if g >= total {
+                break;
             }
+            let last = row_last_col(screen, r as u16, cols);
+            write_row_to_ansi_upto(&mut content, screen, r as u16, last);
+            // Reset between rows so no SGR state bleeds across the newline.
+            content.push_str("\x1b[0m\n");
+            next_g = g + 1;
         }
-        if real >= total_sb || base <= target_low {
-            break;
-        }
-        offset += h;
     }
     parser.screen_mut().set_scrollback(saved);
-
-    let mut content = String::new();
-    for line in buf[target_low..total].iter() {
-        if let Some(line) = line {
-            content.push_str(line);
-        }
-        // Reset between rows so no SGR state bleeds across the newline.
-        content.push_str("\x1b[0m\n");
-    }
     (content, total_sb)
 }
 
@@ -1337,10 +1359,6 @@ struct ReaderCtx {
 use crate::mux::vt_backend::cbt_target_col;
 use crate::mux::vt_backend::VtSequenceNormalizer;
 
-/// Prefix shared by DEC synchronized-update begin/end markers. The final byte
-/// is `h` (begin) or `l` (end).
-const SYNC_UPDATE_PREFIX: &[u8] = b"\x1b[?2026";
-
 /// Result of scanning one raw `pipe-pane` read for synchronized-update
 /// boundaries. The scanner observes bytes only; the same bytes still go
 /// straight into `vt100::Parser`, so the ordinary output path adds no copies,
@@ -1352,45 +1370,94 @@ struct SyncUpdateScan {
     completed_frame: bool,
 }
 
-/// Tiny streaming recognizer for `CSI ? 2026 h/l`. It carries only the shared
-/// prefix length across socket reads, which is necessary because a kernel read
-/// may split an escape sequence at any byte.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SyncScanState {
+    #[default]
+    Idle,
+    Esc,
+    Csi,
+    DecPrivate,
+}
+
+/// Streaming recognizer for DEC private mode 2026 (`CSI ? ... 2026 ... h/l`),
+/// including multi-parameter forms such as `CSI ? 25 ; 2026 l` split across
+/// arbitrary read boundaries.
 #[derive(Debug, Default)]
 struct SyncUpdateScanner {
-    prefix_len: usize,
+    state: SyncScanState,
+    current_param: u32,
+    has_digits: bool,
+    saw_2026: bool,
     active: bool,
 }
 
 impl SyncUpdateScanner {
     fn feed(&mut self, bytes: &[u8]) -> SyncUpdateScan {
         let was_active = self.active;
+        if self.state == SyncScanState::Idle && !bytes.contains(&0x1b) {
+            return SyncUpdateScan {
+                was_active,
+                is_active: self.active,
+                completed_frame: false,
+            };
+        }
         let mut completed_frame = false;
 
         for &byte in bytes {
-            if self.prefix_len < SYNC_UPDATE_PREFIX.len() {
-                if byte == SYNC_UPDATE_PREFIX[self.prefix_len] {
-                    self.prefix_len += 1;
-                } else {
-                    // The prefix contains no ESC after its first byte, so an
-                    // ESC mismatch is the only possible overlapping restart.
-                    self.prefix_len = usize::from(byte == SYNC_UPDATE_PREFIX[0]);
+            match self.state {
+                SyncScanState::Idle => {
+                    if byte == 0x1b {
+                        self.state = SyncScanState::Esc;
+                    }
                 }
-                continue;
-            }
-
-            // The full prefix was seen; this byte selects SET (begin) or RESET
-            // (end). Unknown private-mode continuations are ignored by this
-            // recognizer and remain untouched in the parser input.
-            self.prefix_len = 0;
-            match byte {
-                b'h' => self.active = true,
-                b'l' => {
-                    completed_frame |= self.active;
-                    self.active = false;
+                SyncScanState::Esc => {
+                    self.state = match byte {
+                        b'[' => SyncScanState::Csi,
+                        0x1b => SyncScanState::Esc,
+                        _ => SyncScanState::Idle,
+                    };
                 }
-                _ => {
-                    self.prefix_len = usize::from(byte == SYNC_UPDATE_PREFIX[0]);
-                }
+                SyncScanState::Csi => match byte {
+                    b'?' => {
+                        self.current_param = 0;
+                        self.has_digits = false;
+                        self.saw_2026 = false;
+                        self.state = SyncScanState::DecPrivate;
+                    }
+                    0x1b => self.state = SyncScanState::Esc,
+                    _ => self.state = SyncScanState::Idle,
+                },
+                SyncScanState::DecPrivate => match byte {
+                    b'0'..=b'9' => {
+                        self.current_param = self
+                            .current_param
+                            .saturating_mul(10)
+                            .saturating_add(u32::from(byte - b'0'));
+                        self.has_digits = true;
+                    }
+                    b';' => {
+                        if self.has_digits && self.current_param == 2026 {
+                            self.saw_2026 = true;
+                        }
+                        self.current_param = 0;
+                        self.has_digits = false;
+                    }
+                    b'h' => {
+                        if self.saw_2026 || (self.has_digits && self.current_param == 2026) {
+                            self.active = true;
+                        }
+                        self.state = SyncScanState::Idle;
+                    }
+                    b'l' => {
+                        if self.saw_2026 || (self.has_digits && self.current_param == 2026) {
+                            completed_frame |= self.active;
+                            self.active = false;
+                        }
+                        self.state = SyncScanState::Idle;
+                    }
+                    0x1b => self.state = SyncScanState::Esc,
+                    _ => self.state = SyncScanState::Idle,
+                },
             }
         }
 
@@ -1406,7 +1473,10 @@ impl SyncUpdateScanner {
     fn force_end(&mut self) -> bool {
         let was_active = self.active;
         self.active = false;
-        self.prefix_len = 0;
+        self.state = SyncScanState::Idle;
+        self.current_param = 0;
+        self.has_digits = false;
+        self.saw_2026 = false;
         was_active
     }
 }
@@ -1421,7 +1491,7 @@ fn run_reader(listener: UnixListener, ctx: ReaderCtx) {
     };
     // Publish the writable half so input dispatch can reach the pane.
     if let Ok(w) = conn.try_clone() {
-        *ctx.stream.lock().unwrap() = Some(w);
+        *ctx.stream.lock().unwrap_or_else(|p| p.into_inner()) = Some(w);
     }
     // The forwarder is connected: the channel is now the live
     // single-writer. `acquire` is blocked until this flips.
@@ -1530,9 +1600,10 @@ fn run_reader(listener: UnixListener, ctx: ReaderCtx) {
                 // Stamp this chunk's arrival so the capture worker can tell a
                 // lone chunk (keystroke echo) from a back-to-back stream (a
                 // multi-chunk repaint) and hold the sample until the stream
-                // settles. Recorded before the wakeup so the woken worker reads
-                // fresh timing.
-                let seq = ctx.chunk_seq.fetch_add(1, Ordering::Relaxed);
+                // settles. Publish `last_chunk_ms` and `prev_gap_ms` BEFORE
+                // Release-storing `chunk_seq` so Acquire readers never see
+                // `chunk_seq > 0` paired with an uninitialized `last_chunk_ms`.
+                let prev_seq = ctx.chunk_seq.load(Ordering::Relaxed);
                 let now = chunk_now_ms();
                 let prev = ctx.last_chunk_ms.swap(now, Ordering::Relaxed);
                 ctx.prev_gap_ms.store(
@@ -1543,13 +1614,14 @@ fn run_reader(listener: UnixListener, ctx: ReaderCtx) {
                         // marker. The inter-publish floor still paces genuinely
                         // sustained output.
                         u64::MAX
-                    } else if seq == 0 {
+                    } else if prev_seq == 0 {
                         u64::MAX
                     } else {
                         now.saturating_sub(prev)
                     },
                     Ordering::Relaxed,
                 );
+                ctx.chunk_seq.store(prev_seq + 1, Ordering::Release);
                 // Wake only for a publishable grid. Intermediate chunks inside
                 // a synchronized frame deliberately stay quiet; the closing
                 // chunk wakes once with the completed frame. Ordinary output
@@ -1587,13 +1659,15 @@ fn run_reader(listener: UnixListener, ctx: ReaderCtx) {
     notify_change_wakeup(&ctx.wakeup);
 }
 
-/// One shared pane channel: a vt100 grid fed by a `pipe-pane -IO` byte stream,
-/// plus the writable half of the same socket for keystroke injection. Methods
-/// take `&self` (interior mutability) so many viewers share one `Arc`.
-pub struct VtChannel {
-    /// tmux session name; the registry key.
-    name: String,
-    /// `name:^.0`, the pane target for tmux commands.
+/// Transport backing a [`VtChannel`]: either a zero-overhead native mux preview
+/// stream or a legacy `tmux pipe-pane -IO` reader + local `vt100::Parser`.
+enum VtTransport {
+    Native(crate::mux::client::MuxPreviewStream),
+    Tmux(Box<TmuxVtState>),
+}
+
+struct TmuxVtState {
+    /// `=name:^.0`, the exact pane target for tmux commands.
     target: String,
     parser: Arc<Mutex<vt100::Parser>>,
     /// Writable half of the socket, `Some` once the forwarder connects. Shared
@@ -1602,45 +1676,23 @@ pub struct VtChannel {
     /// DECCKM snapshot, refreshed by the reader thread on each grid change.
     app_cursor: Arc<AtomicBool>,
     /// `true` while the forwarder is connected and the reader loop is running.
-    /// Set once `accept` publishes the writable half; cleared when the reader
-    /// exits (pipe EOF / socket error). `acquire` only returns after this goes
-    /// true, so a live channel is the single-writer; once it clears, input and
-    /// capture both fall back to the legacy tmux path instead of black-holing.
     alive: Arc<AtomicBool>,
     /// Slot for one in-process poller's wakeup (the TUI capture worker).
-    /// The reader thread pokes it on each grid change and on death; last
-    /// registration wins (one capture worker per process, so a slot rather
-    /// than a list).
     wakeup: Arc<Mutex<Option<ChangeWakeup>>>,
-    /// Latest decoded OSC 52 clipboard write from the pane, filled by the
-    /// reader thread, drained by [`Self::take_clipboard`].
+    /// Latest decoded OSC 52 clipboard write from the pane.
     clipboard: Arc<Mutex<Option<String>>>,
-    /// Number of chunks the reader has parsed. `0` means none yet, so
-    /// `chunk_timing` reports `None` and the caller leaves pacing untouched.
+    /// Number of chunks the reader has parsed.
     chunk_seq: Arc<AtomicU64>,
-    /// Arrival of the most recent chunk (millis since `CHUNK_CLOCK`), stamped
-    /// by the reader thread on every chunk.
+    /// Arrival of the most recent chunk (millis since `CHUNK_CLOCK`).
     last_chunk_ms: Arc<AtomicU64>,
-    /// Interval between the two most recent chunks (millis). Large when the
-    /// latest chunk followed a quiet gap (a lone keystroke echo); small during
-    /// a back-to-back stream (a multi-chunk repaint). The sample debounce keys
-    /// off this to tell the two apart.
+    /// Interval between the two most recent chunks (millis).
     prev_gap_ms: Arc<AtomicU64>,
-    /// Publication gate for DEC synchronized updates. The reader sets it
-    /// before applying the first partial chunk and clears it only after the
-    /// closing chunk is fully parsed.
+    /// Publication gate for DEC synchronized updates.
     sync_update_active: Arc<AtomicBool>,
-    /// Grid generation (see the `ReaderCtx` field of the same name): the
-    /// cache key half of `sample_cache`.
+    /// Grid generation (cache key half of `sample_cache`).
     grid_gen: Arc<AtomicU64>,
     /// Bumped under `parser.lock()` whenever a seed replaces the parser.
     seed_epoch: Arc<AtomicU64>,
-    /// The last assembled sample, keyed by (generation, window, size). Every
-    /// viewer samples on a cadence, but an idle pane's grid doesn't change
-    /// between chunks, so re-walking (scrollback + screen) into ANSI each
-    /// cycle is pure waste; the deeper the user has scrolled, the bigger the
-    /// waste. A hit clones the cached string instead.
-    sample_cache: Mutex<Option<SampleCache>>,
     /// Owner-only (0700) directory holding `sock_path`; removed on drop.
     sock_dir: PathBuf,
     sock_path: PathBuf,
@@ -1649,18 +1701,21 @@ pub struct VtChannel {
     cols: AtomicU16,
     rows: AtomicU16,
     last_size_check: Mutex<Instant>,
-    /// Grid generation a cursor drift was first seen at, or `None` when the
-    /// grid last agreed with the pane. `reconcile_grid` only reseeds when the
-    /// same drift survives a pass with this generation unchanged, so a probe
-    /// that merely raced the byte stream costs nothing (see `reconcile_step`).
+    /// Grid generation a cursor drift was first seen at, or `None` when in sync.
     pending_drift: Mutex<Option<u64>>,
-    /// When this process last refreshed the cross-process VT-owner heartbeat,
-    /// so `sample` refreshes at a fraction of `VT_OWNER_TTL` instead of
-    /// forking `set-option` every call.
+    /// When this process last refreshed the cross-process VT-owner heartbeat.
     last_owner_hb: Mutex<Instant>,
-    /// Native mux daemon preview stream when `crate::mux::is_native()` is active.
-    /// Bypassing `tmux pipe-pane` gives multi-viewer fan-out with zero contention.
-    native: Option<crate::mux::client::MuxPreviewStream>,
+}
+
+/// One shared pane channel: a vt100 grid fed by either the native mux daemon
+/// or a `tmux pipe-pane -IO` byte stream, plus keystroke injection. Methods
+/// take `&self` (interior mutability) so many viewers share one `Arc`.
+pub struct VtChannel {
+    /// Session name; the registry key.
+    name: String,
+    /// The last assembled sample, keyed by (generation, window, size).
+    sample_cache: Mutex<Option<SampleCache>>,
+    transport: VtTransport,
 }
 
 /// One cached [`VtChannel::sample`] assembly, valid while the grid
@@ -1699,12 +1754,12 @@ impl VtChannel {
         // taken on every keystroke and must never wait out an arm (~500ms).
         let arm_lock = ARM_LOCKS
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .entry(session.to_string())
             .or_default()
             .clone();
         let result = {
-            let _armed = arm_lock.lock().unwrap();
+            let _armed = arm_lock.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ch) = lookup(session).filter(|c| c.is_alive()) {
                 Some(ch)
             } else {
@@ -1718,7 +1773,7 @@ impl VtChannel {
                     // longer upgrades).
                     REGISTRY
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|p| p.into_inner())
                         .insert(session.to_string(), Arc::downgrade(&ch));
                     ch
                 })
@@ -1729,9 +1784,24 @@ impl VtChannel {
         // besides the map's).
         ARM_LOCKS
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .retain(|_, l| Arc::strong_count(l) > 1);
         result
+    }
+
+    #[cfg(test)]
+    fn tmux_state(&self) -> &TmuxVtState {
+        match &self.transport {
+            VtTransport::Tmux(state) => state,
+            VtTransport::Native(_) => panic!("expected Tmux transport in test"),
+        }
+    }
+
+    fn application_cursor(&self) -> bool {
+        match &self.transport {
+            VtTransport::Native(native) => native.application_cursor(),
+            VtTransport::Tmux(tmux) => tmux.app_cursor.load(Ordering::Relaxed),
+        }
     }
 
     fn arm(name: &str) -> Option<Self> {
@@ -1759,37 +1829,15 @@ impl VtChannel {
             );
             return Some(Self {
                 name: name.to_string(),
-                target: format!("{name}:^.0"),
-                parser: Arc::new(Mutex::new(vt100::Parser::new(2, 1, 0))),
-                stream: Arc::new(Mutex::new(None)),
-                app_cursor: Arc::new(AtomicBool::new(stream.application_cursor())),
-                alive: Arc::new(AtomicBool::new(true)),
-                wakeup: Arc::new(Mutex::new(None)),
-                clipboard: Arc::new(Mutex::new(None)),
-                chunk_seq: Arc::new(AtomicU64::new(0)),
-                last_chunk_ms: Arc::new(AtomicU64::new(0)),
-                prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-                sync_update_active: Arc::new(AtomicBool::new(false)),
-                grid_gen: Arc::new(AtomicU64::new(0)),
-                seed_epoch: Arc::new(AtomicU64::new(0)),
                 sample_cache: Mutex::new(None),
-                sock_dir: PathBuf::new(),
-                sock_path: PathBuf::new(),
-                stop: Arc::new(AtomicBool::new(false)),
-                reader: Mutex::new(None),
-                cols: AtomicU16::new(cols),
-                rows: AtomicU16::new(rows),
-                last_size_check: Mutex::new(Instant::now()),
-                pending_drift: Mutex::new(None),
-                last_owner_hb: Mutex::new(Instant::now()),
-                native: Some(stream),
+                transport: VtTransport::Native(stream),
             });
         }
 
         if !tmux_supports_pipe_pane_io() {
             return None;
         }
-        let target = format!("{name}:^.0");
+        let target = crate::tmux::utils::exact_pane_target(name)?;
         // `pipe-pane` is exclusive per pane: arming replaces (and thereby
         // kills) any other process's forwarder. Two aoe processes viewing the
         // same pane (a second TUI, the serve daemon's web live view) used to
@@ -1836,7 +1884,12 @@ impl VtChannel {
             session.release_vt_owner(&owner);
             return None;
         };
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)));
+        // Guard against vt100 0.16's 1-row wrap underflow panic (`rows.max(2)`).
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            rows.max(2),
+            cols.max(1),
+            SCROLLBACK_LINES,
+        )));
         let stop = Arc::new(AtomicBool::new(false));
         let seeded = Arc::new(AtomicBool::new(false));
         let stream: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
@@ -1962,44 +2015,38 @@ impl VtChannel {
 
         Some(Self {
             name: name.to_string(),
-            target,
-            parser,
-            stream,
-            app_cursor,
-            alive,
-            wakeup,
-            clipboard,
-            chunk_seq,
-            last_chunk_ms,
-            prev_gap_ms,
-            sync_update_active,
-            grid_gen,
-            seed_epoch,
             sample_cache: Mutex::new(None),
-            sock_dir,
-            sock_path,
-            stop,
-            reader: Mutex::new(Some(reader)),
-            cols: AtomicU16::new(cols),
-            rows: AtomicU16::new(rows),
-            last_size_check: Mutex::new(Instant::now()),
-            pending_drift: Mutex::new(None),
-            last_owner_hb: Mutex::new(Instant::now()),
-            native: None,
+            transport: VtTransport::Tmux(Box::new(TmuxVtState {
+                target,
+                parser,
+                stream,
+                app_cursor,
+                alive,
+                wakeup,
+                clipboard,
+                chunk_seq,
+                last_chunk_ms,
+                prev_gap_ms,
+                sync_update_active,
+                grid_gen,
+                seed_epoch,
+                sock_dir,
+                sock_path,
+                stop,
+                reader: Mutex::new(Some(reader)),
+                cols: AtomicU16::new(cols.max(1)),
+                rows: AtomicU16::new(rows.max(1)),
+                last_size_check: Mutex::new(Instant::now()),
+                pending_drift: Mutex::new(None),
+                last_owner_hb: Mutex::new(Instant::now()),
+            })),
         })
     }
 
     /// Keep the cross-process VT-owner heartbeat fresh while this channel is
-    /// held. Every viewer's capture loop samples at least at idle cadence, so
-    /// routing the refresh through `sample` keeps the lock alive exactly as
-    /// long as someone is actually viewing through the pipe; a crashed
-    /// process stops refreshing and the lock goes stale within
-    /// `VT_OWNER_TTL`. Rate-limited to a fraction of the TTL (one
-    /// `set-option` fork); a lost lock needs no demote here, because the new
-    /// owner's arm replaces our pipe and the reader's EOF death path already
-    /// flips every consumer to the capture fallback.
-    fn refresh_owner_heartbeat(&self) {
-        let mut guard = self.last_owner_hb.lock().unwrap();
+    /// held.
+    fn refresh_owner_heartbeat(&self, tmux: &TmuxVtState) {
+        let mut guard = tmux.last_owner_hb.lock().unwrap_or_else(|p| p.into_inner());
         if guard.elapsed() < Duration::from_millis(1500) {
             return;
         }
@@ -2010,64 +2057,55 @@ impl VtChannel {
 
     /// Reconcile the parser with the pane at most once a second (one
     /// `display-message` fork; rate-limited so it adds no periodic hitch).
-    ///
-    /// Two triggers, both ending in a reseed from `capture-pane` rather than a
-    /// bare `set_size`, because tmux reflows on resize while pipe-pane carries
-    /// no reflow redraw (see `seed_parser`):
-    ///
-    /// - **geometry changed**, the original trigger.
-    /// - **the cursor drifted** and stayed drifted across a pass with no output
-    ///   in between, which means the grid genuinely diverged from tmux. This is
-    ///   the only resync the grid has: `pipe-pane` is an unacknowledged one-way
-    ///   stream, so a missed or doubled byte is permanent, and a pane that never
-    ///   resizes used to carry that divergence forever. `reconcile_step` owns the
-    ///   race-vs-drift call.
-    fn reconcile_grid(&self) {
-        if self.synchronized_update_active() {
+    fn reconcile_grid(&self, tmux: &TmuxVtState) {
+        if tmux.sync_update_active.load(Ordering::Acquire) {
             return;
         }
-        let mut guard = self.last_size_check.lock().unwrap();
+        let mut guard = tmux
+            .last_size_check
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if guard.elapsed() < Duration::from_secs(1) {
             return;
         }
         *guard = Instant::now();
         drop(guard);
-        let Some((c, r, cx, cy)) = pane_size_cursor(&self.target) else {
+        let Some((c, r, cx, cy)) = pane_size_cursor(&tmux.target) else {
             return;
         };
         let (gc, gr) = (
-            self.cols.load(Ordering::Relaxed),
-            self.rows.load(Ordering::Relaxed),
+            tmux.cols.load(Ordering::Relaxed),
+            tmux.rows.load(Ordering::Relaxed),
         );
-        let ((gcy, gcx), grid_gen) = match self.parser.lock() {
+        let ((gcy, gcx), grid_gen) = match tmux.parser.lock() {
             Ok(p) => (
                 p.screen().cursor_position(),
-                self.grid_gen.load(Ordering::Relaxed),
+                tmux.grid_gen.load(Ordering::Relaxed),
             ),
             Err(_) => return,
         };
-        let pending = self.pending_drift.lock().ok().and_then(|g| *g);
+        let pending = tmux.pending_drift.lock().ok().and_then(|g| *g);
         match reconcile_step((c, r, cx, cy), (gc, gr, gcx, gcy), pending, grid_gen) {
-            GridReconcile::InSync => self.clear_drift(),
+            GridReconcile::InSync => Self::clear_drift(tmux),
             GridReconcile::ArmDrift => {
-                if let Ok(mut g) = self.pending_drift.lock() {
+                if let Ok(mut g) = tmux.pending_drift.lock() {
                     *g = Some(grid_gen);
                 }
             }
             GridReconcile::Resize => {
-                self.cols.store(c, Ordering::Relaxed);
-                self.rows.store(r, Ordering::Relaxed);
-                self.reseed(c, r, false);
+                tmux.cols.store(c.max(1), Ordering::Relaxed);
+                tmux.rows.store(r.max(1), Ordering::Relaxed);
+                Self::reseed(tmux, c.max(1), r.max(1), false);
             }
             GridReconcile::Reseed => {
                 tracing::debug!(
                     target: "tmux.vt",
-                    pane = %self.target,
+                    pane = %tmux.target,
                     tmux_cursor = ?(cx, cy),
                     grid_cursor = ?(gcx, gcy),
                     "vt: grid diverged from pane; reseeding",
                 );
-                self.reseed(c, r, true);
+                Self::reseed(tmux, c.max(1), r.max(1), true);
             }
         }
     }
@@ -2077,72 +2115,68 @@ impl VtChannel {
     /// grid and `LiveCaptureWorker` wakes without waiting up to 1s for
     /// `reconcile_grid`'s periodic poll.
     pub(crate) fn apply_known_resize(&self, cols: u16, rows: u16) {
-        if let Some(native) = self.native.as_ref() {
-            if !native.is_alive() || cols == 0 || rows == 0 {
-                return;
+        match &self.transport {
+            VtTransport::Native(_) => {
+                // Native mode already sent the authoritative Resize RPC (with
+                // its owner lease) on the control client; only clear any cached
+                // sample so the next read reflects the daemon's Resized frame.
+                if let Ok(mut cache) = self.sample_cache.lock() {
+                    *cache = None;
+                }
             }
-            if let Ok(mut cache) = self.sample_cache.lock() {
-                *cache = None;
+            VtTransport::Tmux(tmux) => {
+                if !tmux.alive.load(Ordering::Relaxed) || cols == 0 || rows == 0 {
+                    return;
+                }
+                let prev_c = tmux.cols.swap(cols, Ordering::Relaxed);
+                let prev_r = tmux.rows.swap(rows, Ordering::Relaxed);
+                if prev_c == cols && prev_r == rows {
+                    return;
+                }
+                if let Ok(mut guard) = tmux.last_size_check.lock() {
+                    *guard = Instant::now();
+                }
+                if let Ok(mut cache) = self.sample_cache.lock() {
+                    *cache = None;
+                }
+                if !Self::reseed(tmux, cols, rows, false) {
+                    if let Ok(mut parser) = tmux.parser.lock() {
+                        // Guard against vt100 0.16's 1-row wrap underflow panic.
+                        parser.screen_mut().set_size(rows.max(2), cols.max(1));
+                    }
+                    tmux.grid_gen.fetch_add(1, Ordering::Relaxed);
+                }
+                notify_change_wakeup(&tmux.wakeup);
             }
-            if native.size() != (cols, rows) {
-                let _ = native.resize(cols, rows);
-            }
-            return;
         }
-        if !self.is_alive() || cols == 0 || rows == 0 {
-            return;
-        }
-        let prev_c = self.cols.swap(cols, Ordering::Relaxed);
-        let prev_r = self.rows.swap(rows, Ordering::Relaxed);
-        if prev_c == cols && prev_r == rows {
-            return;
-        }
-        if let Ok(mut guard) = self.last_size_check.lock() {
-            *guard = Instant::now();
-        }
-        if let Ok(mut cache) = self.sample_cache.lock() {
-            *cache = None;
-        }
-        if !self.reseed(cols, rows, false) {
-            if let Ok(mut parser) = self.parser.lock() {
-                parser.screen_mut().set_size(rows, cols);
-            }
-            self.grid_gen.fetch_add(1, Ordering::Relaxed);
-        }
-        notify_change_wakeup(&self.wakeup);
     }
 
-    /// Forget any armed cursor drift. A poisoned lock leaves the old value in
-    /// place, which at worst costs one extra reconcile pass; the alternative is
-    /// panicking the render thread over a display-only heuristic.
-    fn clear_drift(&self) {
-        if let Ok(mut g) = self.pending_drift.lock() {
+    /// Forget any armed cursor drift.
+    fn clear_drift(tmux: &TmuxVtState) {
+        if let Ok(mut g) = tmux.pending_drift.lock() {
             *g = None;
         }
     }
 
-    /// Rebuild the grid from `capture-pane` and clear any armed drift, so the
-    /// freshly seeded cursor is not immediately re-judged against a stale
-    /// generation. When `guarded` is true, abandons the swap if live chunks
-    /// arrived or are still buffered in the pipe socket while the capture ran.
-    fn reseed(&self, cols: u16, rows: u16, guarded: bool) -> bool {
-        let since = guarded.then(|| self.grid_gen.load(Ordering::Relaxed));
+    /// Rebuild the grid from `capture-pane` and clear any armed drift.
+    fn reseed(tmux: &TmuxVtState, cols: u16, rows: u16, guarded: bool) -> bool {
+        let since = guarded.then(|| tmux.grid_gen.load(Ordering::Relaxed));
         let pipe_probe = if guarded {
-            self.stream
+            tmux.stream
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()))
         } else {
             None
         };
-        let Some(stream) = capture_seed_stream(&self.target, rows) else {
+        let Some(stream) = capture_seed_stream(&tmux.target, rows) else {
             return false;
         };
         let seeded = swap_seeded_parser(
-            &self.parser,
-            &self.app_cursor,
-            &self.grid_gen,
-            &self.seed_epoch,
+            &tmux.parser,
+            &tmux.app_cursor,
+            &tmux.grid_gen,
+            &tmux.seed_epoch,
             since,
             pipe_probe.as_ref(),
             &stream,
@@ -2150,277 +2184,256 @@ impl VtChannel {
             rows,
         );
         if seeded {
-            self.clear_drift();
+            Self::clear_drift(tmux);
         }
         seeded
     }
 
     /// Rebuild the grid from a fresh `capture-pane` at its current size, so a
     /// grid that has stably diverged from tmux cannot stand indefinitely (#3612).
-    /// Returns `false` if the pane could not be captured or live output raced
-    /// the snapshot, letting the caller retry on its own cadence.
     pub(crate) fn resync_from_pane(&self) -> bool {
-        if self.native.is_some() {
+        let VtTransport::Tmux(tmux) = &self.transport else {
             return true;
-        }
-        if self.synchronized_update_active() {
+        };
+        if tmux.sync_update_active.load(Ordering::Acquire) {
             return false;
         }
-        self.reseed(
-            self.cols.load(Ordering::Relaxed),
-            self.rows.load(Ordering::Relaxed),
+        Self::reseed(
+            tmux,
+            tmux.cols.load(Ordering::Relaxed),
+            tmux.rows.load(Ordering::Relaxed),
             true,
         )
     }
 
     /// Serialise up to `max_lines` of (scrollback + screen) to per-row ANSI,
-    /// plus the authoritative cursor (with `history_size` set to the full
-    /// scrollback depth). `max_lines` mirrors the capture path's window: both
-    /// the TUI scroll and the web's virtual scroll spacer need real history
-    /// here, not just the visible screen.
+    /// plus the authoritative cursor.
     pub fn sample(&self, max_lines: usize) -> Option<(String, Option<PaneCursor>)> {
-        if let Some(native) = self.native.as_ref() {
-            if native.synchronized_update_active() {
-                return None;
-            }
-            let (cols, rows) = native.size();
-            let grid_gen = native.grid_gen();
-            if let Ok(guard) = self.sample_cache.lock() {
-                if let Some(c) = guard.as_ref() {
-                    if (c.grid_gen, c.max_lines, c.cols, c.rows)
-                        == (grid_gen, max_lines, cols, rows)
-                    {
-                        return Some((c.content.clone(), Some(c.cursor)));
-                    }
-                }
-            }
-            let (content, cols, rows, cursor) = native.with_vt(|vt| {
-                let modes = vt.modes();
-                if modes.synchronized_update {
+        match &self.transport {
+            VtTransport::Native(native) => {
+                if native.synchronized_update_active() {
                     return None;
                 }
-                let (c, r) = vt.size();
-                let (ansi, _total) = vt.render_ansi_rows(Some(max_lines));
-                let cur = crate::tmux::session::pane_cursor_from_mux(
-                    vt.cursor(),
-                    modes,
-                    c,
-                    r,
-                    vt.history_size(),
-                );
-                Some((ansi, c, r, cur))
-            })??;
-            if let Ok(mut guard) = self.sample_cache.lock() {
-                *guard = Some(SampleCache {
-                    grid_gen,
-                    max_lines,
-                    cols,
-                    rows,
-                    content: content.clone(),
-                    cursor,
-                });
-            }
-            return Some((content, Some(cursor)));
-        }
-
-        // Fast rejection before the once-a-second reconcile or any grid walk.
-        // A second check under the parser lock below closes the race where a
-        // synchronized frame begins between this load and sampling.
-        if self.synchronized_update_active() {
-            return None;
-        }
-        self.reconcile_grid();
-        self.refresh_owner_heartbeat();
-        let cols = self.cols.load(Ordering::Relaxed);
-        let rows = self.rows.load(Ordering::Relaxed);
-        // Read the generation BEFORE assembling: a chunk that lands
-        // mid-assembly then leaves the cached frame tagged one generation
-        // stale (a wasted rebuild next cycle), never tagged fresh (a stale
-        // frame served as current).
-        let grid_gen = self.grid_gen.load(Ordering::Relaxed);
-        if let Ok(guard) = self.sample_cache.lock() {
-            if let Some(c) = guard.as_ref() {
-                if (c.grid_gen, c.max_lines, c.cols, c.rows) == (grid_gen, max_lines, cols, rows) {
-                    return Some((c.content.clone(), Some(c.cursor)));
+                let (cols, rows) = native.size();
+                let grid_gen = native.grid_gen();
+                if let Ok(guard) = self.sample_cache.lock() {
+                    if let Some(c) = guard.as_ref() {
+                        if (c.grid_gen, c.max_lines, c.cols, c.rows)
+                            == (grid_gen, max_lines, cols, rows)
+                        {
+                            return Some((c.content.clone(), Some(c.cursor)));
+                        }
+                    }
                 }
+                let (content, cols, rows, cursor) = native.with_vt(|vt| {
+                    let modes = vt.modes();
+                    if modes.synchronized_update {
+                        return None;
+                    }
+                    let (c, r) = vt.size();
+                    let (ansi, _total) = vt.render_ansi_rows(Some(max_lines));
+                    let cur = crate::tmux::session::pane_cursor_from_mux(
+                        vt.cursor(),
+                        modes,
+                        c,
+                        r,
+                        vt.history_size(),
+                    );
+                    Some((ansi, c, r, cur))
+                })??;
+                if let Ok(mut guard) = self.sample_cache.lock() {
+                    *guard = Some(SampleCache {
+                        grid_gen,
+                        max_lines,
+                        cols,
+                        rows,
+                        content: content.clone(),
+                        cursor,
+                    });
+                }
+                Some((content, Some(cursor)))
+            }
+            VtTransport::Tmux(tmux) => {
+                if tmux.sync_update_active.load(Ordering::Acquire) {
+                    return None;
+                }
+                self.reconcile_grid(tmux);
+                self.refresh_owner_heartbeat(tmux);
+                let cols = tmux.cols.load(Ordering::Relaxed);
+                let rows = tmux.rows.load(Ordering::Relaxed);
+                let grid_gen = tmux.grid_gen.load(Ordering::Relaxed);
+                if let Ok(guard) = self.sample_cache.lock() {
+                    if let Some(c) = guard.as_ref() {
+                        if (c.grid_gen, c.max_lines, c.cols, c.rows)
+                            == (grid_gen, max_lines, cols, rows)
+                        {
+                            return Some((c.content.clone(), Some(c.cursor)));
+                        }
+                    }
+                }
+                let mut p = tmux.parser.lock().ok()?;
+                if tmux.sync_update_active.load(Ordering::Acquire) {
+                    return None;
+                }
+                let (content, history) = grid_content(&mut p, max_lines, cols, rows);
+                let mut cursor = cursor_from_screen(p.screen(), rows, cols);
+                cursor.history_size = history as u32;
+                drop(p);
+                if let Ok(mut guard) = self.sample_cache.lock() {
+                    *guard = Some(SampleCache {
+                        grid_gen,
+                        max_lines,
+                        cols,
+                        rows,
+                        content: content.clone(),
+                        cursor,
+                    });
+                }
+                Some((content, Some(cursor)))
             }
         }
-        let mut p = self.parser.lock().ok()?;
-        if self.synchronized_update_active() {
-            return None;
-        }
-        let (content, history) = grid_content(&mut p, max_lines, cols, rows);
-        let mut cursor = cursor_from_screen(p.screen(), rows, cols);
-        cursor.history_size = history as u32;
-        drop(p);
-        if let Ok(mut guard) = self.sample_cache.lock() {
-            *guard = Some(SampleCache {
-                grid_gen,
-                max_lines,
-                cols,
-                rows,
-                content: content.clone(),
-                cursor,
-            });
-        }
-        Some((content, Some(cursor)))
     }
 
     /// Sample the VISIBLE grid as `want_rows` rows padded to `want_cols`
     /// display columns, for splicing this pane into a composited window.
-    ///
-    /// Unlike [`sample`](Self::sample) this never reaches into scrollback: a
-    /// composite shows the live window only, since panes have independent
-    /// histories with no coherent way to stack them.
-    ///
-    /// `want_cols` / `want_rows` come from tmux's view of the pane, which can
-    /// briefly disagree with the grid mid-resize. Padding and truncating to the
-    /// requested rectangle keeps that frame merely stale instead of shifting
-    /// every pane to its right.
     pub(crate) fn sample_rows_padded(
         &self,
         want_cols: u16,
         want_rows: u16,
     ) -> Option<(Vec<String>, PaneCursor)> {
-        if let Some(native) = self.native.as_ref() {
-            if native.synchronized_update_active() {
-                return None;
-            }
-            let want_cols = want_cols.max(1);
-            let want_rows = want_rows.max(1);
-            let (ansi, cursor) = native.with_vt(|vt| {
-                let modes = vt.modes();
-                if modes.synchronized_update {
+        match &self.transport {
+            VtTransport::Native(native) => {
+                if native.synchronized_update_active() {
                     return None;
                 }
-                let (cols, rows) = vt.size();
-                let (ansi, _) = vt.render_ansi_rows(Some(rows.max(1) as usize));
-                // Visible screen only (no scrollback), matching the tmux path's
-                // `history_size: 0` on composited samples.
-                let cursor =
-                    crate::tmux::session::pane_cursor_from_mux(vt.cursor(), modes, cols, rows, 0);
-                Some((ansi, cursor))
-            })??;
-            let out = capture_rows_padded(ansi.as_bytes(), want_cols, want_rows);
-            return Some((out, cursor));
-        }
-
-        if self.synchronized_update_active() {
-            return None;
-        }
-        self.reconcile_grid();
-        self.refresh_owner_heartbeat();
-        let cols = self.cols.load(Ordering::Relaxed);
-        let rows = self.rows.load(Ordering::Relaxed);
-        let want_cols = want_cols.max(1);
-        let want_rows = want_rows.max(1);
-
-        let p = self.parser.lock().ok()?;
-        if self.synchronized_update_active() {
-            return None;
-        }
-        let screen = p.screen();
-        let readable_cols = cols.min(want_cols);
-        let out = (0..want_rows)
-            .map(|row| {
-                if row >= rows {
-                    // Grid shorter than tmux says the pane is: blank filler
-                    // rather than a row borrowed from somewhere else.
-                    return " ".repeat(want_cols as usize);
+                let want_cols = want_cols.max(1);
+                let want_rows = want_rows.max(1);
+                let (ansi, cursor) = native.with_vt(|vt| {
+                    let modes = vt.modes();
+                    if modes.synchronized_update {
+                        return None;
+                    }
+                    let (cols, rows) = vt.size();
+                    let (ansi, _) = vt.render_ansi_rows(Some(rows.max(1) as usize));
+                    let cursor = crate::tmux::session::pane_cursor_from_mux(
+                        vt.cursor(),
+                        modes,
+                        cols,
+                        rows,
+                        0,
+                    );
+                    Some((ansi, cursor))
+                })??;
+                let out = capture_rows_padded(ansi.as_bytes(), want_cols, want_rows);
+                Some((out, cursor))
+            }
+            VtTransport::Tmux(tmux) => {
+                if tmux.sync_update_active.load(Ordering::Acquire) {
+                    return None;
                 }
-                let last = row_last_col(screen, row, readable_cols);
-                let mut line = row_to_ansi_upto(screen, row, last);
-                if last < want_cols {
-                    line.push_str("\x1b[0m");
-                    line.extend(std::iter::repeat_n(' ', (want_cols - last) as usize));
+                self.reconcile_grid(tmux);
+                self.refresh_owner_heartbeat(tmux);
+                let cols = tmux.cols.load(Ordering::Relaxed);
+                let rows = tmux.rows.load(Ordering::Relaxed);
+                let want_cols = want_cols.max(1);
+                let want_rows = want_rows.max(1);
+
+                let p = tmux.parser.lock().ok()?;
+                if tmux.sync_update_active.load(Ordering::Acquire) {
+                    return None;
                 }
-                line
-            })
-            .collect();
-        let cursor = cursor_from_screen(screen, rows, cols);
-        drop(p);
-        Some((out, cursor))
+                let screen = p.screen();
+                let readable_cols = cols.min(want_cols);
+                let out = (0..want_rows)
+                    .map(|row| {
+                        if row >= rows {
+                            return " ".repeat(want_cols as usize);
+                        }
+                        let last = row_last_col(screen, row, readable_cols);
+                        let mut line = row_to_ansi_upto(screen, row, last);
+                        if last < want_cols {
+                            line.push_str("\x1b[0m");
+                            line.extend(std::iter::repeat_n(' ', (want_cols - last) as usize));
+                        }
+                        line
+                    })
+                    .collect();
+                let cursor = cursor_from_screen(screen, rows, cols);
+                drop(p);
+                Some((out, cursor))
+            }
+        }
     }
 
-    /// Whether the forwarder is connected and the reader loop is running. A
-    /// channel that never connected, or whose pipe has since closed, reports
-    /// `false` so input and capture fall back to the legacy tmux path instead
-    /// of writing into a dead socket or sampling a frozen grid.
+    /// Whether the forwarder is connected and the reader loop is running.
     pub fn is_alive(&self) -> bool {
-        if let Some(native) = self.native.as_ref() {
-            return native.is_alive();
+        match &self.transport {
+            VtTransport::Native(native) => native.is_alive(),
+            VtTransport::Tmux(tmux) => tmux.alive.load(Ordering::Relaxed),
         }
-        self.alive.load(Ordering::Relaxed)
     }
 
     /// Whether the pane is between DEC synchronized-update begin/end markers.
-    /// Samplers use this to retain the last complete frame instead of exposing
-    /// a parser grid that the application has explicitly marked incomplete.
     pub(crate) fn synchronized_update_active(&self) -> bool {
-        if let Some(native) = self.native.as_ref() {
-            return native.synchronized_update_active();
+        match &self.transport {
+            VtTransport::Native(native) => native.synchronized_update_active(),
+            VtTransport::Tmux(tmux) => tmux.sync_update_active.load(Ordering::Acquire),
         }
-        self.sync_update_active.load(Ordering::Acquire)
     }
 
     /// Take the newest OSC 52 clipboard write the pane has emitted since the
-    /// last call, if any. Consuming and single-slot (a newer copy overwrites
-    /// an unconsumed older one), so exactly one consumer should drain it: the
-    /// TUI capture worker, which forwards it to the host clipboard. Queries
-    /// and empty writes are filtered out at the scanner, so a taken value is
-    /// always non-empty text.
+    /// last call, if any.
     pub fn take_clipboard(&self) -> Option<String> {
-        if let Some(native) = self.native.as_ref() {
-            return native.take_clipboard();
+        match &self.transport {
+            VtTransport::Native(native) => native.take_clipboard(),
+            VtTransport::Tmux(tmux) => tmux
+                .clipboard
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take()),
         }
-        self.clipboard
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
     }
 
     /// Register the in-process poller wakeup this channel pokes on each grid
-    /// change (and on death). The TUI capture worker hands over the same
-    /// condvar pair its retarget/cadence nudges use, so pane output wakes it
-    /// into an immediate sample instead of letting the echo sit out the
-    /// remainder of a poll interval.
+    /// change (and on death).
     pub(crate) fn set_change_wakeup(&self, wakeup: ChangeWakeup) {
-        if let Some(native) = self.native.as_ref() {
-            native.set_change_wakeup(wakeup);
-            return;
-        }
-        if let Ok(mut guard) = self.wakeup.lock() {
-            *guard = Some(wakeup);
+        match &self.transport {
+            VtTransport::Native(native) => native.set_change_wakeup(wakeup),
+            VtTransport::Tmux(tmux) => {
+                if let Ok(mut guard) = tmux.wakeup.lock() {
+                    *guard = Some(wakeup);
+                }
+            }
         }
     }
 
     /// Chunk-arrival timing for the capture worker's repaint-quiescence
-    /// debounce: `(since_last_chunk_ms, prev_gap_ms)`. The first is how long ago
-    /// the most recent chunk landed; the second is the interval between the two
-    /// most recent chunks, large when the latest chunk followed a quiet gap (a
-    /// lone keystroke echo) and small during a back-to-back stream (a
-    /// multi-chunk repaint). `None` until the first chunk arrives, so the caller
-    /// leaves frame pacing untouched.
+    /// debounce: `(since_last_chunk_ms, prev_gap_ms)`.
     pub(crate) fn chunk_timing(&self) -> Option<(u64, u64)> {
-        if let Some(native) = self.native.as_ref() {
-            return native.chunk_timing();
+        match &self.transport {
+            VtTransport::Native(native) => native.chunk_timing(),
+            VtTransport::Tmux(tmux) => {
+                if tmux.chunk_seq.load(Ordering::Acquire) == 0 {
+                    return None;
+                }
+                let since_last =
+                    chunk_now_ms().saturating_sub(tmux.last_chunk_ms.load(Ordering::Relaxed));
+                Some((since_last, tmux.prev_gap_ms.load(Ordering::Relaxed)))
+            }
         }
-        if self.chunk_seq.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
-        let since_last = chunk_now_ms().saturating_sub(self.last_chunk_ms.load(Ordering::Relaxed));
-        Some((since_last, self.prev_gap_ms.load(Ordering::Relaxed)))
     }
 
     fn write_input(&self, bytes: &[u8]) -> bool {
-        if let Some(native) = self.native.as_ref() {
-            return native.send_input(bytes).is_ok();
-        }
-        use std::io::Write;
-        let mut guard = self.stream.lock().unwrap();
-        match guard.as_mut() {
-            Some(stream) => stream.write_all(bytes).is_ok(),
-            None => false,
+        match &self.transport {
+            VtTransport::Native(native) => native.send_input(bytes).is_ok(),
+            VtTransport::Tmux(tmux) => {
+                use std::io::Write;
+                let mut guard = tmux.stream.lock().unwrap_or_else(|p| p.into_inner());
+                match guard.as_mut() {
+                    Some(stream) => stream.write_all(bytes).is_ok(),
+                    None => false,
+                }
+            }
         }
     }
 }
@@ -2431,43 +2444,41 @@ impl Drop for VtChannel {
         // concurrent re-arm under the same name must not be clobbered): our
         // weak no longer upgrades once we're dropping.
         {
-            let mut reg = REGISTRY.lock().unwrap();
+            let mut reg = REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
             if reg.get(&self.name).is_some_and(|w| w.upgrade().is_none()) {
                 reg.remove(&self.name);
             }
         }
-        if let Some(native) = self.native.as_ref() {
-            native.detach();
-            return;
+        match &self.transport {
+            VtTransport::Native(native) => {
+                native.detach();
+            }
+            VtTransport::Tmux(tmux) => {
+                tmux.stop.store(true, Ordering::Relaxed);
+                let _ = crate::tmux::tmux_command()
+                    .args(["pipe-pane", "-t", &tmux.target])
+                    .output();
+                // Unblock a reader still parked in accept().
+                let _ = UnixStream::connect(&tmux.sock_path);
+                if let Some(h) = tmux.reader.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let _ = h.join();
+                }
+                // Remove the whole per-channel 0700 dir (socket included).
+                let _ = std::fs::remove_dir_all(&tmux.sock_dir);
+                crate::tmux::Session::from_name(&self.name).release_vt_owner(&vt_owner_id());
+            }
         }
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = crate::tmux::tmux_command()
-            .args(["pipe-pane", "-t", &self.target])
-            .output();
-        // Unblock a reader still parked in accept().
-        let _ = UnixStream::connect(&self.sock_path);
-        if let Some(h) = self.reader.lock().unwrap().take() {
-            let _ = h.join();
-        }
-        // Remove the whole per-channel 0700 dir (socket included).
-        let _ = std::fs::remove_dir_all(&self.sock_dir);
-        // Free the cross-process VT-owner lock so another viewer (a second
-        // TUI, the serve daemon) can arm immediately instead of waiting out
-        // the TTL. Best-effort like the rest of this teardown.
-        crate::tmux::Session::from_name(&self.name).release_vt_owner(&vt_owner_id());
     }
 }
 
-/// A raw `pipe-pane` reader used when a shell preview renders through
-/// `capture-pane`. It observes OSC 52 writes without constructing a terminal
-/// grid, so prompt redraws cannot affect the displayed frame.
-pub struct Osc52Channel {
-    name: String,
+enum Osc52Transport {
+    Native(crate::mux::client::MuxPreviewStream),
+    Tmux(Box<TmuxOsc52State>),
+}
+
+struct TmuxOsc52State {
     target: String,
     clipboard: Arc<Mutex<Option<String>>>,
-    /// Monotonically bumps after publishing a clipboard value. Consumers keep
-    /// their own cursor so one dashboard viewer cannot consume an event for
-    /// another, and a newly promoted size owner cannot replay an old copy.
     clipboard_seq: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -2475,8 +2486,14 @@ pub struct Osc52Channel {
     sock_dir: PathBuf,
     sock_path: PathBuf,
     last_owner_hb: Mutex<Instant>,
-    /// Native mux daemon stream when `crate::mux::is_native()` is active.
-    native: Option<crate::mux::client::MuxPreviewStream>,
+}
+
+/// A raw `pipe-pane` reader used when a shell preview renders through
+/// `capture-pane`. It observes OSC 52 writes without constructing a terminal
+/// grid, so prompt redraws cannot affect the displayed frame.
+pub struct Osc52Channel {
+    name: String,
+    transport: Osc52Transport,
 }
 
 impl Osc52Channel {
@@ -2489,12 +2506,12 @@ impl Osc52Channel {
         }
         let arm_lock = OSC52_ARM_LOCKS
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .entry(name.to_string())
             .or_default()
             .clone();
         let result = {
-            let _armed = arm_lock.lock().unwrap();
+            let _armed = arm_lock.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(channel) = lookup_osc52(name).filter(|channel| channel.is_alive()) {
                 Some(channel)
             } else {
@@ -2502,7 +2519,7 @@ impl Osc52Channel {
                     let channel = Arc::new(channel);
                     OSC52_REGISTRY
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|p| p.into_inner())
                         .insert(name.to_string(), Arc::downgrade(&channel));
                     channel
                 })
@@ -2510,7 +2527,7 @@ impl Osc52Channel {
         };
         OSC52_ARM_LOCKS
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .retain(|_, lock| Arc::strong_count(lock) > 1);
         result
     }
@@ -2526,23 +2543,14 @@ impl Osc52Channel {
             .ok()?;
             return Some(Self {
                 name: name.to_string(),
-                target: format!("{name}:^.0"),
-                clipboard: Arc::new(Mutex::new(None)),
-                clipboard_seq: Arc::new(AtomicU64::new(0)),
-                alive: Arc::new(AtomicBool::new(true)),
-                stop: Arc::new(AtomicBool::new(false)),
-                reader: Mutex::new(None),
-                sock_dir: PathBuf::new(),
-                sock_path: PathBuf::new(),
-                last_owner_hb: Mutex::new(Instant::now()),
-                native: Some(stream),
+                transport: Osc52Transport::Native(stream),
             });
         }
 
         if !tmux_supports_pipe_pane_io() {
             return None;
         }
-        let target = format!("{name}:^.0");
+        let target = crate::tmux::utils::exact_pane_target(name)?;
         let session = crate::tmux::Session::from_name(name);
         let owner = vt_owner_id();
         if !session.claim_vt_owner(&owner, crate::tmux::session::VT_OWNER_TTL) {
@@ -2618,54 +2626,57 @@ impl Osc52Channel {
         }
         Some(Self {
             name: name.to_string(),
-            target,
-            clipboard,
-            clipboard_seq,
-            alive,
-            stop,
-            reader: Mutex::new(Some(reader)),
-            sock_dir,
-            sock_path,
-            last_owner_hb: Mutex::new(Instant::now()),
-            native: None,
+            transport: Osc52Transport::Tmux(Box::new(TmuxOsc52State {
+                target,
+                clipboard,
+                clipboard_seq,
+                alive,
+                stop,
+                reader: Mutex::new(Some(reader)),
+                sock_dir,
+                sock_path,
+                last_owner_hb: Mutex::new(Instant::now()),
+            })),
         })
     }
 
     pub fn is_alive(&self) -> bool {
-        if let Some(native) = self.native.as_ref() {
-            return native.is_alive();
+        match &self.transport {
+            Osc52Transport::Native(native) => native.is_alive(),
+            Osc52Transport::Tmux(tmux) => tmux.alive.load(Ordering::Relaxed),
         }
-        self.alive.load(Ordering::Relaxed)
     }
 
     /// Start a new consumer at the current event sequence. This intentionally
     /// skips a value emitted before the consumer began observing, mirroring the
     /// old per-WebSocket watch receiver's `borrow_and_update` baseline.
     pub fn clipboard_sequence(&self) -> u64 {
-        if let Some(native) = self.native.as_ref() {
-            return native.clipboard_sequence();
+        match &self.transport {
+            Osc52Transport::Native(native) => native.clipboard_sequence(),
+            Osc52Transport::Tmux(tmux) => tmux.clipboard_seq.load(Ordering::Acquire),
         }
-        self.clipboard_seq.load(Ordering::Acquire)
     }
 
     /// Return the latest clipboard write after `seen`, advancing only this
     /// consumer's cursor. Unlike a destructive slot read, every WebSocket can
     /// mark an event seen while only its size owner forwards it.
     pub fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
-        if let Some(native) = self.native.as_ref() {
-            return native.clipboard_after(seen);
+        match &self.transport {
+            Osc52Transport::Native(native) => native.clipboard_after(seen),
+            Osc52Transport::Tmux(tmux) => {
+                osc52_clipboard_after(&tmux.clipboard, &tmux.clipboard_seq, seen)
+            }
         }
-        osc52_clipboard_after(&self.clipboard, &self.clipboard_seq, seen)
     }
 
     /// Whether the owner-heartbeat interval has elapsed so async callers can
     /// avoid spawning a blocking task on every capture frame.
     #[cfg(feature = "serve")]
     pub(crate) fn needs_owner_heartbeat(&self) -> bool {
-        if self.native.is_some() {
+        let Osc52Transport::Tmux(tmux) = &self.transport else {
             return false;
-        }
-        self.last_owner_hb
+        };
+        tmux.last_owner_hb
             .lock()
             .is_ok_and(|last| last.elapsed() >= Duration::from_millis(1500))
     }
@@ -2673,10 +2684,10 @@ impl Osc52Channel {
     /// Keep the exclusive pipe owner lease alive while the terminal snapshot
     /// worker still observes this pane.
     pub(crate) fn refresh_owner_heartbeat(&self) {
-        if self.native.is_some() {
+        let Osc52Transport::Tmux(tmux) = &self.transport else {
             return;
-        }
-        let Ok(mut last) = self.last_owner_hb.lock() else {
+        };
+        let Ok(mut last) = tmux.last_owner_hb.lock() else {
             return;
         };
         if last.elapsed() < Duration::from_millis(1500) {
@@ -2739,7 +2750,7 @@ fn run_osc52_reader(
 impl Drop for Osc52Channel {
     fn drop(&mut self) {
         {
-            let mut registry = OSC52_REGISTRY.lock().unwrap();
+            let mut registry = OSC52_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
             if registry
                 .get(&self.name)
                 .is_some_and(|channel| channel.upgrade().is_none())
@@ -2747,20 +2758,23 @@ impl Drop for Osc52Channel {
                 registry.remove(&self.name);
             }
         }
-        if let Some(native) = self.native.as_ref() {
-            native.detach();
-            return;
+        match &self.transport {
+            Osc52Transport::Native(native) => {
+                native.detach();
+            }
+            Osc52Transport::Tmux(tmux) => {
+                tmux.stop.store(true, Ordering::Relaxed);
+                let _ = crate::tmux::tmux_command()
+                    .args(["pipe-pane", "-t", &tmux.target])
+                    .output();
+                let _ = UnixStream::connect(&tmux.sock_path);
+                if let Some(reader) = tmux.reader.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let _ = reader.join();
+                }
+                let _ = std::fs::remove_dir_all(&tmux.sock_dir);
+                crate::tmux::Session::from_name(&self.name).release_vt_owner(&vt_owner_id());
+            }
         }
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = crate::tmux::tmux_command()
-            .args(["pipe-pane", "-t", &self.target])
-            .output();
-        let _ = UnixStream::connect(&self.sock_path);
-        if let Some(reader) = self.reader.lock().unwrap().take() {
-            let _ = reader.join();
-        }
-        let _ = std::fs::remove_dir_all(&self.sock_dir);
-        crate::tmux::Session::from_name(&self.name).release_vt_owner(&vt_owner_id());
     }
 }
 
@@ -3263,30 +3277,31 @@ mod tests {
         let alive = Arc::new(AtomicBool::new(false));
         let ch = Arc::new(VtChannel {
             name: name.to_string(),
-            target: format!("{name}:^.0"),
-            parser: Arc::new(Mutex::new(vt100::Parser::new(4, 20, SCROLLBACK_LINES))),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: Arc::new(AtomicBool::new(false)),
-            alive: alive.clone(),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq: Arc::new(AtomicU64::new(0)),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            sync_update_active: Arc::new(AtomicBool::new(false)),
-            grid_gen: Arc::new(AtomicU64::new(0)),
-            seed_epoch: Arc::new(AtomicU64::new(0)),
             sample_cache: Mutex::new(None),
-            sock_dir: dir.to_path_buf(),
-            sock_path: dir.join("s.sock"),
-            stop: Arc::new(AtomicBool::new(false)),
-            reader: Mutex::new(None),
-            cols: AtomicU16::new(20),
-            rows: AtomicU16::new(4),
-            last_size_check: Mutex::new(Instant::now()),
-            pending_drift: Mutex::new(None),
-            last_owner_hb: Mutex::new(Instant::now()),
-            native: None,
+            transport: VtTransport::Tmux(Box::new(TmuxVtState {
+                target: format!("={name}:^.0"),
+                parser: Arc::new(Mutex::new(vt100::Parser::new(4, 20, SCROLLBACK_LINES))),
+                stream: Arc::new(Mutex::new(None)),
+                app_cursor: Arc::new(AtomicBool::new(false)),
+                alive: alive.clone(),
+                wakeup: Arc::new(Mutex::new(None)),
+                clipboard: Arc::new(Mutex::new(None)),
+                chunk_seq: Arc::new(AtomicU64::new(0)),
+                last_chunk_ms: Arc::new(AtomicU64::new(0)),
+                prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
+                sync_update_active: Arc::new(AtomicBool::new(false)),
+                grid_gen: Arc::new(AtomicU64::new(0)),
+                seed_epoch: Arc::new(AtomicU64::new(0)),
+                sock_dir: dir.to_path_buf(),
+                sock_path: dir.join("s.sock"),
+                stop: Arc::new(AtomicBool::new(false)),
+                reader: Mutex::new(None),
+                cols: AtomicU16::new(20),
+                rows: AtomicU16::new(4),
+                last_size_check: Mutex::new(Instant::now()),
+                pending_drift: Mutex::new(None),
+                last_owner_hb: Mutex::new(Instant::now()),
+            })),
         });
         (ch, alive)
     }
@@ -3302,7 +3317,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (ch, _alive) = dummy_channel(&name, dir.path());
         // Grid is 4 rows x 20 cols (see `dummy_channel`).
-        ch.parser
+        ch.tmux_state()
+            .parser
             .lock()
             .unwrap()
             .process(b"hello\r\nworld\r\n\x1b[41mfilled");
@@ -3417,14 +3433,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (ch, _alive) = dummy_channel(&name, dir.path());
 
-        ch.parser.lock().unwrap().process(b"one");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
+        ch.tmux_state().parser.lock().unwrap().process(b"one");
+        ch.tmux_state().grid_gen.fetch_add(1, Ordering::Relaxed);
         let (first, _) = ch.sample(4).expect("complete frame");
         assert!(first.contains("one"), "fresh assembly:\n{first:?}");
 
         // Advance the parser WITHOUT bumping gen: the cache must still serve
         // the old frame (this is what makes an idle pane's cadence cheap).
-        ch.parser.lock().unwrap().process(b" two");
+        ch.tmux_state().parser.lock().unwrap().process(b" two");
         let (cached, _) = ch.sample(4).expect("complete frame");
         assert!(
             !cached.contains("two"),
@@ -3432,7 +3448,7 @@ mod tests {
         );
 
         // Bump gen (what the reader does per chunk): fresh assembly.
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
+        ch.tmux_state().grid_gen.fetch_add(1, Ordering::Relaxed);
         let (fresh, _) = ch.sample(4).expect("complete frame");
         assert!(
             fresh.contains("two"),
@@ -3484,16 +3500,20 @@ mod tests {
         let (ch, alive) = dummy_channel(&name, dir.path());
         alive.store(true, Ordering::Relaxed);
 
-        ch.parser.lock().unwrap().process(b"hello world");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
+        ch.tmux_state()
+            .parser
+            .lock()
+            .unwrap()
+            .process(b"hello world");
+        ch.tmux_state().grid_gen.fetch_add(1, Ordering::Relaxed);
         let _ = ch.sample(4).expect("initial sample populates cache");
         assert!(ch.sample_cache.lock().unwrap().is_some());
 
         ch.apply_known_resize(64, 18);
-        assert_eq!(ch.cols.load(Ordering::Relaxed), 64);
-        assert_eq!(ch.rows.load(Ordering::Relaxed), 18);
+        assert_eq!(ch.tmux_state().cols.load(Ordering::Relaxed), 64);
+        assert_eq!(ch.tmux_state().rows.load(Ordering::Relaxed), 18);
         assert!(ch.sample_cache.lock().unwrap().is_none());
-        let (rows, cols) = ch.parser.lock().unwrap().screen().size();
+        let (rows, cols) = ch.tmux_state().parser.lock().unwrap().screen().size();
         assert_eq!((cols, rows), (64, 18));
     }
 
@@ -3503,16 +3523,26 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (ch, _alive) = dummy_channel(&name, dir.path());
 
-        ch.parser.lock().unwrap().process(b"stable frame");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
+        ch.tmux_state()
+            .parser
+            .lock()
+            .unwrap()
+            .process(b"stable frame");
+        ch.tmux_state().grid_gen.fetch_add(1, Ordering::Relaxed);
         let (stable, _) = ch.sample(4).expect("stable frame is publishable");
         assert!(stable.contains("stable frame"));
 
         // Mirror the reader's ordering: close the publication gate before
         // applying the first destructive chunk, then bump the generation.
-        ch.sync_update_active.store(true, Ordering::Release);
-        ch.parser.lock().unwrap().process(b"\x1b[2J\x1b[Hpartial");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
+        ch.tmux_state()
+            .sync_update_active
+            .store(true, Ordering::Release);
+        ch.tmux_state()
+            .parser
+            .lock()
+            .unwrap()
+            .process(b"\x1b[2J\x1b[Hpartial");
+        ch.tmux_state().grid_gen.fetch_add(1, Ordering::Relaxed);
         assert!(
             ch.sample(4).is_none(),
             "the main preview sampler must retain its last complete frame"
@@ -3523,12 +3553,15 @@ mod tests {
         );
 
         // The closing chunk is fully parsed before the reader opens the gate.
-        ch.parser
+        ch.tmux_state()
+            .parser
             .lock()
             .unwrap()
             .process(b"\x1b[2J\x1b[Hcomplete frame");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        ch.sync_update_active.store(false, Ordering::Release);
+        ch.tmux_state().grid_gen.fetch_add(1, Ordering::Relaxed);
+        ch.tmux_state()
+            .sync_update_active
+            .store(false, Ordering::Release);
         let (complete, _) = ch.sample(4).expect("closed frame is publishable");
         assert!(complete.contains("complete frame"));
         assert!(!complete.contains("partial"));
@@ -4604,5 +4637,118 @@ mod tests {
             .contains("snapshot"));
         assert_eq!(grid_gen.load(Ordering::Relaxed), 6);
         assert_eq!(seed_epoch.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn rows_one_vt_channel_wraps_without_panicking() {
+        let name = format!("aoe_test_vt_row1_{}", std::process::id());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (ch, alive) = dummy_channel(&name, dir.path());
+        alive.store(true, Ordering::Relaxed);
+
+        // Resizing to rows=1 must clamp the internal vt100::Parser to >= 2 rows
+        // so wrapping output never trips vt100 0.16's 1-row underflow panic.
+        ch.apply_known_resize(10, 1);
+        assert_eq!(ch.tmux_state().rows.load(Ordering::Relaxed), 1);
+        ch.tmux_state()
+            .parser
+            .lock()
+            .unwrap()
+            .process(b"0123456789abcdefghij0123456789");
+        ch.tmux_state().grid_gen.fetch_add(1, Ordering::Relaxed);
+
+        let (sampled, cursor) = ch.sample(4).expect("sample on 1-row pane");
+        assert!(cursor.is_some());
+        assert!(!sampled.is_empty());
+
+        let (padded, _) = ch
+            .sample_rows_padded(10, 1)
+            .expect("sample_rows_padded on 1-row pane");
+        assert_eq!(padded.len(), 1);
+
+        // `swap_seeded_parser` with rows=1 must also stay safe on wrapping streams.
+        assert!(swap_seeded_parser(
+            &ch.tmux_state().parser,
+            &ch.tmux_state().app_cursor,
+            &ch.tmux_state().grid_gen,
+            &ch.tmux_state().seed_epoch,
+            None,
+            None,
+            b"wrapping line much wider than ten columns!!",
+            10,
+            1,
+        ));
+    }
+
+    #[test]
+    fn sync_update_scanner_handles_multi_param_dec_private_csi() {
+        let mut scanner = SyncUpdateScanner::default();
+
+        // Combined begin `CSI ? 25 ; 2026 h` activates synchronized update.
+        let begin = scanner.feed(b"before\x1b[?25;2026hmid");
+        assert!(!begin.was_active);
+        assert!(begin.is_active);
+        assert!(!begin.completed_frame);
+
+        // Combined end `CSI ? 25 ; 2026 l` split across reads closes it cleanly.
+        let part1 = scanner.feed(b"\x1b[?25;");
+        assert!(part1.was_active);
+        assert!(part1.is_active);
+        assert!(!part1.completed_frame);
+
+        let part2 = scanner.feed(b"2026lafter");
+        assert!(part2.was_active);
+        assert!(!part2.is_active);
+        assert!(part2.completed_frame);
+
+        // `2026` as the first parameter followed by another mode (`CSI ? 2026 ; 25 h/l`).
+        let begin2 = scanner.feed(b"\x1b[?2026;25h");
+        assert!(begin2.is_active);
+        let end2 = scanner.feed(b"\x1b[?2026;25l");
+        assert!(!end2.is_active);
+        assert!(end2.completed_frame);
+
+        // Unrelated DEC private mode `CSI ? 25 l` must not toggle sync update.
+        let begin3 = scanner.feed(b"\x1b[?2026h");
+        assert!(begin3.is_active);
+        let unrelated = scanner.feed(b"\x1b[?25l");
+        assert!(unrelated.is_active);
+        assert!(!unrelated.completed_frame);
+    }
+
+    #[test]
+    fn osc52_scanner_releases_payload_buffer_on_abort_and_fast_paths_plain_chunks() {
+        let mut scanner = Osc52Scanner::new();
+        assert_eq!(scanner.feed(b"plain output with no escapes"), None);
+        assert_eq!(scanner.payload.capacity(), 0);
+
+        // Start a valid-looking OSC 52 payload, then abort with an illegal byte.
+        let mut bad = b"\x1b]52;c;".to_vec();
+        bad.extend(std::iter::repeat_n(b'A', 4096));
+        bad.push(b'!'); // invalid base64 byte -> abort
+        assert_eq!(scanner.feed(&bad), None);
+        assert_eq!(
+            scanner.payload.capacity(),
+            0,
+            "aborted OSC 52 sequence must drop its payload allocation"
+        );
+    }
+
+    #[test]
+    fn vt_channel_chunk_timing_reports_recent_elapsed_on_first_chunk() {
+        let name = format!("aoe_test_vt_timing_{}", std::process::id());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (ch, _alive) = dummy_channel(&name, dir.path());
+        assert!(ch.chunk_timing().is_none());
+
+        let state = ch.tmux_state();
+        let now = chunk_now_ms();
+        state.last_chunk_ms.store(now, Ordering::Relaxed);
+        state.prev_gap_ms.store(u64::MAX, Ordering::Relaxed);
+        state.chunk_seq.store(1, Ordering::Release);
+
+        let (since, prev_gap) = ch.chunk_timing().expect("timing available after chunk 1");
+        assert!(since < 5_000, "unexpected first-chunk elapsed: {since}");
+        assert_eq!(prev_gap, u64::MAX);
     }
 }

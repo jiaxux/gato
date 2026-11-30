@@ -44,6 +44,19 @@ pub(super) enum SidebarSection {
     Archived,
 }
 
+/// Viewport window and shelf scroll layout returned by
+/// `HomeView::compute_and_sync_sidebar_row_maps` so `render.rs` and
+/// `sync_sidebar_row_maps` share one scroll/row-map implementation.
+pub(super) struct SidebarLayoutWindow {
+    pub(super) scroll_start: usize,
+    pub(super) scroll_end: usize,
+    pub(super) has_more_above: bool,
+    pub(super) has_more_below: bool,
+    pub(super) list_visible_height: usize,
+    pub(super) max_body_rows: usize,
+    pub(super) shelf_scroll: Option<crate::tui::components::scroll::ScrollLayout>,
+}
+
 /// Persist the user's picks from the first-run intro wizard. Theme name goes
 /// to `config.theme.name`; attach mode goes to `default_attach_mode`, which
 /// covers both Enter/double-click activation and the post-create attach.
@@ -592,23 +605,6 @@ impl HomeView {
     }
 
     /// The `KeyEvent` a footer-toolbar button at `(col, row)` synthesizes,
-    /// or `None` when the click misses every button. The caller routes the
-    /// returned key through the normal key handler so a click behaves
-    /// exactly like pressing the shortcut. Returns `None` while a non-live
-    /// overlay (dialog, context menu, help, search) is open: the footer is
-    /// drawn underneath it, but the overlay owns clicks, so a footer button
-    /// must not fire a shortcut behind it.
-    pub fn footer_button_at(&self, col: u16, row: u16) -> Option<KeyEvent> {
-        if self.has_non_live_send_overlay() {
-            return None;
-        }
-        let pos = Position::from((col, row));
-        self.footer_buttons
-            .iter()
-            .find(|(rect, _)| rect.contains(pos))
-            .map(|(_, key)| *key)
-    }
-
     /// Handle a left-click on the sidebar collapse/expand affordances:
     /// the collapse button on the expanded list's top-right border, or
     /// anywhere in the collapsed strip. Returns true when the click landed
@@ -643,23 +639,6 @@ impl HomeView {
         } else {
             false
         }
-    }
-
-    /// Click on the footer tips badge: open the tips overlay. Returns true when
-    /// the click was on the badge (so the caller stops routing it). Gated on no
-    /// overlay being open, the badge rect is captured behind any modal, so this
-    /// keeps a click in the bottom-right corner from punching through.
-    pub fn handle_tips_badge_click(&mut self, col: u16, row: u16) -> bool {
-        if self.has_non_live_send_overlay() || self.diff_view.is_some() {
-            return false;
-        }
-        let hit = self
-            .tips_badge_rect
-            .is_some_and(|r| r.contains(Position::from((col, row))));
-        if hit {
-            self.open_tips_dialog();
-        }
-        hit
     }
 
     /// True when `(col, row)` lands on the side-by-side list/preview
@@ -924,7 +903,7 @@ impl HomeView {
         // the way the wheel forward does (#2421). The extent stays pinned to the
         // screen edge; the agent's redraw is what reveals more text under the
         // held selection.
-        if forward_ready && self.forward_scroll_to_preview(at_top, col, row) {
+        if forward_ready && self.forward_wheel_to_preview(at_top, col, row) {
             self.preview_autoscroll_at = Some(now);
             return true;
         }
@@ -944,11 +923,13 @@ impl HomeView {
         // render erases every frame: the offset oscillates 0->1->0, the view
         // never moves, and because it returns `true` the caller never falls
         // through to the agent scroll-forward fallback.
-        let visible_height = self.preview_visible_rows;
-        let real_max = self
-            .active_preview_cache()
-            .captured_lines
-            .saturating_sub(visible_height) as i32;
+        let active_cache = self.active_preview_cache();
+        let visible_height = if self.preview_visible_rows > 0 {
+            self.preview_visible_rows
+        } else {
+            active_cache.dimensions.1 as usize
+        };
+        let real_max = active_cache.captured_lines.saturating_sub(visible_height) as i32;
         let new = (self.preview_scroll_offset as i32 + delta).clamp(0, real_max) as u16;
         if new == self.preview_scroll_offset {
             return false;
@@ -1546,7 +1527,9 @@ impl HomeView {
         }
         if let Some(dialog) = &self.info_dialog {
             if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
-                self.info_dialog = None;
+                if let Some(action) = self.dismiss_info_dialog() {
+                    self.pending_dialog_click_action = Some(action);
+                }
             }
             return true;
         }
@@ -2289,10 +2272,7 @@ impl HomeView {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
                 DialogResult::Cancel | DialogResult::Submit(_) => {
-                    self.info_dialog = None;
-                    if let Some(session_id) = self.pending_attach_after_warning.take() {
-                        return Some(Action::AttachSession(session_id));
-                    }
+                    return self.dismiss_info_dialog();
                 }
             }
             return None;
@@ -2507,12 +2487,8 @@ impl HomeView {
                     if let Some(hook_agent) =
                         resolve_hook_install_agent(&tool_name, &resolved_config.session)
                     {
-                        let config = crate::session::config::load_config().ok().flatten();
                         let hooks_enabled = resolved_config.session.agent_status_hooks;
-                        let acknowledged = config
-                            .as_ref()
-                            .map(|c| c.app_state.has_acknowledged_agent_hooks)
-                            .unwrap_or(false);
+                        let acknowledged = resolved_config.app_state.has_acknowledged_agent_hooks;
 
                         if hooks_enabled && !acknowledged {
                             self.hooks_install_dialog = Some(HooksInstallDialog::new_for_profile(
@@ -5100,33 +5076,14 @@ impl HomeView {
     /// sequence with typed keystrokes. In passive preview there is no worker,
     /// so it goes out as a one-shot fork to the previewed pane's tmux target.
     /// Returns true when the event was forwarded.
-    fn forward_wheel_to_preview(&self, up: bool, col: u16, row: u16) -> bool {
-        let cursor = self
-            .preview_capture_worker
-            .as_ref()
-            .and_then(|w| w.current_cursor());
-        let Some(cursor) = cursor else { return false };
-        let Some(key) = wheel_forward_key(&cursor, up, self.preview_text_view.pane, col, row)
-        else {
-            return false;
-        };
-        self.send_to_preview_pane(key)
+    fn dismiss_info_dialog(&mut self) -> Option<Action> {
+        self.info_dialog = None;
+        self.pending_attach_after_warning
+            .take()
+            .map(Action::AttachSession)
     }
 
-    /// During an edge-held preview selection over a full-screen
-    /// (alternate-screen) agent, the aoe capture-window scroll is inert (the
-    /// alternate screen has no scrollback, so `scroll_preview_offset` can't
-    /// move), so forward the SAME scroll input one wheel notch would, scrolling
-    /// the agent's OWN transcript. Mirrors `forward_wheel_to_preview` by reusing
-    /// `wheel_forward_key`: a mouse-tracking app gets a wheel-up/down mouse
-    /// report at the held cell (PageUp does nothing while it owns the mouse), a
-    /// no-mouse app gets `PageUp`/`PageDown`. `wheel_forward_key` also enforces
-    /// the alternate-screen gate, so a normal-buffer pane that has merely
-    /// bottomed out its scrollback never gets scroll input injected into its
-    /// shell. `up` selects the top-edge (scroll back) vs bottom-edge (scroll
-    /// forward) direction; `col`/`row` is the held pointer cell, mapped into the
-    /// pane for the mouse-byte encoding. Returns true when something was sent.
-    fn forward_scroll_to_preview(&self, up: bool, col: u16, row: u16) -> bool {
+    fn forward_wheel_to_preview(&self, up: bool, col: u16, row: u16) -> bool {
         let Some(cursor) = self
             .preview_capture_worker
             .as_ref()
@@ -5374,39 +5331,7 @@ impl HomeView {
             return true;
         }
 
-        let active_cache = match self.view_mode {
-            ViewMode::Structured => &self.preview_cache,
-            ViewMode::Terminal => {
-                let terminal_mode = self
-                    .selected_session
-                    .as_ref()
-                    .and_then(|id| self.get_instance(id))
-                    .map(|inst| {
-                        if inst.is_sandboxed() {
-                            self.get_terminal_mode(&inst.id)
-                        } else {
-                            TerminalMode::Host
-                        }
-                    })
-                    .unwrap_or(TerminalMode::Host);
-                match terminal_mode {
-                    TerminalMode::Container => &self.container_terminal_preview_cache,
-                    TerminalMode::Host => &self.terminal_preview_cache,
-                }
-            }
-            ViewMode::Tool(_) => &self.tool_preview_cache,
-        };
-
-        let visible_height = active_cache.dimensions.1.saturating_sub(1) as usize;
-        let real_max = active_cache.captured_lines.saturating_sub(visible_height) as u16;
-
-        let new_offset = self.preview_scroll_offset.saturating_add(STEP);
-        let clamped = new_offset.min(real_max);
-        if clamped == self.preview_scroll_offset {
-            return false;
-        }
-        self.preview_scroll_offset = clamped;
-        true
+        self.scroll_preview_offset(STEP as i32)
     }
 
     /// True when `(col, row)` falls inside a sidebar region (`list_inner_area`
@@ -5441,26 +5366,17 @@ impl HomeView {
         col >= min_x && col < max_x
     }
 
-    /// Recompute `list_row_to_item` and `shelf_row_to_item` immediately after
-    /// `flat_items` or sidebar scroll changes so back-to-back mouse events
-    /// arriving before the next frame still hit-test against exact rows.
-    /// No-op before the first render (preserving synthetic tests that set
-    /// `list_inner_area` without calling `render`).
-    pub(super) fn sync_sidebar_row_maps(&mut self) {
-        if self.list_row_to_item.is_empty() && self.shelf_row_to_item.is_empty() {
-            return;
-        }
-        if self.flat_items.is_empty() {
-            self.list_row_to_item.clear();
-            self.shelf_row_to_item.clear();
-            return;
-        }
+    pub(super) fn compute_and_sync_sidebar_row_maps(
+        &mut self,
+        list_region_height: u16,
+        shelf_region_height: u16,
+    ) -> SidebarLayoutWindow {
         let shelf_start = self.shelf_start();
         let list_len = shelf_start.unwrap_or(self.flat_items.len());
         let list_visible_height = if self.search_bar_visible() {
-            (self.list_inner_area.height as usize).saturating_sub(1)
+            (list_region_height as usize).saturating_sub(1)
         } else {
-            self.list_inner_area.height as usize
+            list_region_height as usize
         };
         let list_items = &self.flat_items[..list_len];
         let (scroll_start, scroll_end, has_more_above, has_more_below) =
@@ -5479,8 +5395,9 @@ impl HomeView {
                 )
             };
         self.list_scroll_offset = scroll_start;
-        self.list_row_to_item.clear();
+
         let max_body_rows = list_visible_height.saturating_sub(usize::from(has_more_below));
+        self.list_row_to_item.clear();
         if has_more_above {
             self.list_row_to_item.push(None);
         }
@@ -5498,9 +5415,9 @@ impl HomeView {
         }
 
         self.shelf_row_to_item.clear();
-        if shelf_start.is_some() && self.shelf_inner_area.height > 0 {
+        let shelf_scroll = if shelf_start.is_some() && shelf_region_height > 0 {
             let shelf_len = self.flat_items.len().saturating_sub(list_len);
-            let shelf_visible = self.shelf_inner_area.height as usize;
+            let shelf_visible = shelf_region_height as usize;
             let sscroll = if self.cursor >= list_len {
                 super::render::compute_sticky_shelf_scroll(
                     shelf_len,
@@ -5526,7 +5443,40 @@ impl HomeView {
             if sscroll.has_more_below {
                 self.shelf_row_to_item.push(None);
             }
+            Some(sscroll)
+        } else {
+            None
+        };
+
+        SidebarLayoutWindow {
+            scroll_start,
+            scroll_end,
+            has_more_above,
+            has_more_below,
+            list_visible_height,
+            max_body_rows,
+            shelf_scroll,
         }
+    }
+
+    /// Recompute `list_row_to_item` and `shelf_row_to_item` immediately after
+    /// `flat_items` or sidebar scroll changes so back-to-back mouse events
+    /// arriving before the next frame still hit-test against exact rows.
+    /// No-op before the first render (preserving synthetic tests that set
+    /// `list_inner_area` without calling `render`).
+    pub(super) fn sync_sidebar_row_maps(&mut self) {
+        if self.list_row_to_item.is_empty() && self.shelf_row_to_item.is_empty() {
+            return;
+        }
+        if self.flat_items.is_empty() {
+            self.list_row_to_item.clear();
+            self.shelf_row_to_item.clear();
+            return;
+        }
+        self.compute_and_sync_sidebar_row_maps(
+            self.list_inner_area.height,
+            self.shelf_inner_area.height,
+        );
     }
 
     /// Wheel-scroll the sidebar cursor outside live-send mode while keeping
@@ -6848,18 +6798,6 @@ impl HomeView {
             overlay_changed |= dialog.handle_hover(col, row);
         }
 
-        // Footer-toolbar hover: the hovered button's shortcut drives the
-        // inverted-chip highlight on the next render. Recomputed against the
-        // current button rects so it clears the moment the pointer leaves a
-        // button.
-        let prev_footer_hover = self.footer_hover;
-        self.footer_hover = self
-            .footer_buttons
-            .iter()
-            .find(|(rect, _)| rect.contains(Position::from((col, row))))
-            .map(|(_, key)| *key);
-        let footer_changed = prev_footer_hover != self.footer_hover;
-
         let diagnostics_hovered = !self.has_non_live_send_overlay()
             && self.diagnostics_area.contains(Position::from((col, row)));
         let diagnostics_changed = diagnostics_hovered != self.diagnostics_hovered;
@@ -6876,21 +6814,7 @@ impl HomeView {
         self.mouse_pos = new_pos;
         let new_idx = self.hovered_index();
 
-        // Footer tips badge: highlight on hover like a session row. Gated to no
-        // overlay being open (the badge isn't clickable then), matching
-        // `handle_tips_badge_click`.
-        let badge_hover = !self.has_non_live_send_overlay()
-            && self
-                .tips_badge_rect
-                .is_some_and(|r| r.contains(Position::from((col, row))));
-        let badge_changed = badge_hover != self.tips_badge_hovered;
-        self.tips_badge_hovered = badge_hover;
-
-        overlay_changed
-            || footer_changed
-            || diagnostics_changed
-            || badge_changed
-            || prev_idx != new_idx
+        overlay_changed || diagnostics_changed || prev_idx != new_idx
     }
 
     /// Route a mouse-wheel-down at (col, row); see handle_scroll_up.
@@ -7045,6 +6969,13 @@ impl HomeView {
         }
         if let Some(ref mut settings) = self.settings_view {
             settings.handle_paste(text);
+            return;
+        }
+
+        // Do not spawn SendMessageDialog over active search or any non-paste
+        // modal overlay (e.g. command palette, confirm/info/diff/media/lazygit/
+        // group/sort/profile pickers).
+        if self.search_active || self.has_non_live_send_overlay() {
             return;
         }
 
@@ -7348,7 +7279,7 @@ impl HomeView {
     /// instead of growing to the client, and detaching drops the user
     /// back into live mode rather than the home list (#2290). No-op when
     /// not live-sending.
-    fn exit_live_send_before_attach(&mut self) {
+    pub(super) fn exit_live_send_before_attach(&mut self) {
         if let Some(state) = self.live_send.clone() {
             self.exit_live_send_and_restore_sizing(&state);
         }
@@ -7888,12 +7819,9 @@ impl HomeView {
         self.sync_sidebar_row_maps();
     }
 
-    pub(super) fn refresh_search_matches(&mut self) {
-        let query = self.search_query.value();
+    fn compute_search_matches(&self, query: &str) -> Vec<usize> {
         if query.is_empty() {
-            self.search_matches.clear();
-            self.search_match_index = 0;
-            return;
+            return Vec::new();
         }
 
         use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
@@ -7932,7 +7860,12 @@ impl HomeView {
         }
 
         scored.sort_by_key(|a| std::cmp::Reverse(a.1));
-        self.search_matches = scored.into_iter().map(|(idx, _)| idx).collect();
+        scored.into_iter().map(|(idx, _)| idx).collect()
+    }
+
+    pub(super) fn refresh_search_matches(&mut self) {
+        let query = self.search_query.value().to_string();
+        self.search_matches = self.compute_search_matches(&query);
         // Clamp match_index in case matches shrank
         if self.search_matches.is_empty() {
             self.search_match_index = 0;
@@ -7942,51 +7875,9 @@ impl HomeView {
     }
 
     pub(super) fn update_search(&mut self) {
-        self.search_matches.clear();
         self.search_match_index = 0;
-
-        let query = self.search_query.value();
-        if query.is_empty() {
-            return;
-        }
-
-        use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
-        use nucleo_matcher::{Config, Matcher, Utf32Str};
-
-        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-        let atom = Atom::new(
-            query,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Fuzzy,
-            false,
-        );
-
-        let mut scored: Vec<(usize, u16)> = Vec::new();
-        let mut buf = Vec::new();
-
-        for (idx, item) in self.flat_items.iter().enumerate() {
-            let haystack = match item {
-                Item::Session { id, .. } => {
-                    if let Some(inst) = self.get_instance(id) {
-                        Self::search_haystack_for(inst)
-                    } else {
-                        continue;
-                    }
-                }
-                Item::Group { name, path, .. } => {
-                    format!("{} {}", name, path)
-                }
-            };
-
-            let haystack_utf32 = Utf32Str::new(&haystack, &mut buf);
-            if let Some(score) = atom.score(haystack_utf32, &mut matcher) {
-                scored.push((idx, score));
-            }
-        }
-
-        scored.sort_by_key(|a| std::cmp::Reverse(a.1));
-        self.search_matches = scored.into_iter().map(|(idx, _)| idx).collect();
+        let query = self.search_query.value().to_string();
+        self.search_matches = self.compute_search_matches(&query);
 
         if let Some(&best) = self.search_matches.first() {
             self.cursor = best;

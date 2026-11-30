@@ -36,13 +36,13 @@ const MAX_QUEUED_ATTACHMENT_BYTES_PER_SESSION: u64 = 64 * 1024 * 1024;
 /// mutation rewrites the whole profile session file, so depth costs disk I/O on
 /// each enqueue rather than just memory. Well above any plausible run of
 /// follow-ups a person lines up behind one turn.
-const MAX_QUEUED_PROMPTS_PER_SESSION: usize = 100;
+pub(super) const MAX_QUEUED_PROMPTS_PER_SESSION: usize = 100;
 
 /// Cap on a single queued prompt's text. Matches nothing upstream because
 /// `/acp/prompt` streams straight to the agent, while this text is persisted to
 /// the session file and rewritten on every subsequent queue mutation. 256 KiB
 /// is far past a pasted stack trace and still bounds that rewrite.
-const MAX_QUEUED_TEXT_BYTES: usize = 256 * 1024;
+pub(super) const MAX_QUEUED_TEXT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct EnqueueRequest {
@@ -180,11 +180,7 @@ pub(super) async fn buffer_and_enqueue(
     let buffer_res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
         if !blobs.is_empty() {
             let incoming: u64 = blobs.iter().map(|b| b.data.len() as u64).sum();
-            let existing_for_prompt: u64 = store
-                .load_pending_attachments_for_ref(&sid, &pid)
-                .iter()
-                .map(|b| b.data.len() as u64)
-                .sum();
+            let existing_for_prompt = store.pending_attachment_bytes_for_ref(&sid, &pid);
             let session_total = store.pending_attachment_bytes(&sid);
             let projected = session_total.saturating_sub(existing_for_prompt) + incoming;
             if projected > MAX_QUEUED_ATTACHMENT_BYTES_PER_SESSION {
@@ -204,7 +200,20 @@ pub(super) async fn buffer_and_enqueue(
         // deliver or reclaim before the 24h sweep.
         store.delete_pending_attachments_for_ref(&sid, &pid);
         for blob in &blobs {
-            store.record_pending_attachment(&sid, &pid, blob);
+            if !store.record_pending_attachment(&sid, &pid, blob) {
+                store.delete_pending_attachments_for_ref(&sid, &pid);
+                tracing::error!(
+                    target: "http.api.acp",
+                    session = %sid,
+                    prompt_id = %pid,
+                    attachment_id = %blob.id,
+                    "failed to persist pending attachment blob"
+                );
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to persist queued attachments".to_string(),
+                ));
+            }
         }
         Ok(())
     })
@@ -411,6 +420,63 @@ mod tests {
                 .pending_attachment_bytes("missing-sess"),
             0,
             "buffered blobs must be cleaned up on rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn buffer_and_enqueue_returns_500_and_cleans_up_when_blob_insert_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("acp_events.db");
+        let store =
+            Arc::new(crate::acp::event_store::EventStore::open(&db_path, 100).expect("open store"));
+        // Force the second attachment insert to fail inside SQLite so we prove
+        // partial writes are cleaned up and no dangling queue row is enqueued.
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_second_blob \
+                 BEFORE INSERT ON acp_pending_attachments \
+                 WHEN NEW.attachment_id = 'a2' \
+                 BEGIN SELECT RAISE(ABORT, 'simulated disk full'); END;",
+            )
+            .expect("create trigger");
+        }
+
+        let mut inst = Instance::new("q-fail-test", "/tmp/aoe-queue-fail-test");
+        inst.id = "sess-q-fail".to_string();
+        let mut raw_state = Arc::try_unwrap(build_test_app_state(vec![inst]))
+            .ok()
+            .expect("unique test AppState");
+        raw_state.acp_event_store = Arc::clone(&store);
+        let state = Arc::new(raw_state);
+
+        let err = buffer_and_enqueue(
+            &state,
+            "sess-q-fail",
+            "p-fail",
+            "prompt with two images".to_string(),
+            vec![
+                sample_blob("a1", b"first-blob"),
+                sample_blob("a2", b"second-blob"),
+            ],
+            None,
+            "2026-01-01T00:00:00Z".to_string(),
+        )
+        .await
+        .expect_err("failed blob insert must return 500");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            store.pending_attachment_bytes("sess-q-fail"),
+            0,
+            "partially written first blob must be cleaned up"
+        );
+        assert!(
+            state
+                .session_service
+                .queued_prompts_snapshot("sess-q-fail")
+                .await
+                .is_empty(),
+            "queue must not contain a row with dangling attachment refs"
         );
     }
 }

@@ -115,20 +115,6 @@ pub fn bundled_adapter_bin(app_dir: &Path, binary: &str) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xF) as usize] as char);
-    }
-    out
-}
-
 /// True when a complete, current install of `binary` is present: the digest
 /// sidecar matches its embedded lockfile AND the binary exists. Drives both
 /// the skip-reinstall path and the upgrade-after-aoe-bump path.
@@ -136,7 +122,7 @@ pub fn installation_is_current(app_dir: &Path, binary: &str) -> bool {
     let Some(adapter) = lookup(binary) else {
         return false;
     };
-    let expected = sha256_hex(adapter.package_lock);
+    let expected = super::sha256_hex(adapter.package_lock);
     let digest_ok = std::fs::read_to_string(adapter_dir(app_dir, binary).join(DIGEST_FILE))
         .map(|s| s.trim() == expected)
         .unwrap_or(false);
@@ -206,7 +192,7 @@ pub fn install(app_dir: &Path, node: &ResolvedNode, binary: &str) -> Result<(), 
     // a matching digest behind.
     std::fs::write(
         tmp.join(DIGEST_FILE),
-        format!("{}\n", sha256_hex(adapter.package_lock)),
+        format!("{}\n", super::sha256_hex(adapter.package_lock)),
     )?;
 
     publish(&tmp, &adapter_dir(app_dir, binary))?;
@@ -336,7 +322,7 @@ mod tests {
         let adapter = lookup(binary).unwrap();
         std::fs::write(
             adapter_dir(app_dir, binary).join(DIGEST_FILE),
-            format!("{}\n", sha256_hex(adapter.package_lock)),
+            format!("{}\n", crate::acp::sha256_hex(adapter.package_lock)),
         )
         .unwrap();
     }

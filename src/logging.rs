@@ -106,11 +106,12 @@ pub struct RotationPolicy {
 impl From<&LoggingConfig> for RotationPolicy {
     fn from(cfg: &LoggingConfig) -> Self {
         // Defensive clamp: a hand-edited keep_count = 0 would otherwise yield
-        // a rotation that deletes the only copy. UI fields enforce >= 1; this
-        // makes the invariant hold for any path into the writer.
+        // a rotation that deletes the only copy, and max_size_mib = 0 would
+        // rotate and fsync on every single log line. UI fields enforce >= 1;
+        // this makes the invariant hold for any path into the writer.
         Self {
             kind: cfg.rotation,
-            max_size_bytes: cfg.max_size_mib.saturating_mul(1024 * 1024),
+            max_size_bytes: cfg.max_size_mib.max(1).saturating_mul(1024 * 1024),
             keep_count: cfg.keep_count.max(1),
         }
     }
@@ -150,6 +151,10 @@ pub const DEFAULT_TARGET_ROOTS: &[&str] = &[
     "sound",
     "telemetry",
     "smart_rename",
+    "task",
+    "events",
+    "trial",
+    "fleet",
 ];
 
 /// Sub-targets users can tune individually from the settings UI.
@@ -263,13 +268,13 @@ pub fn build_filter_from_config(
         if target.is_empty() {
             continue;
         }
-        if LogLevel::parse(lvl).is_none() {
+        let Some(parsed) = LogLevel::parse(lvl) else {
             continue;
-        }
+        };
         s.push(',');
         s.push_str(target);
         s.push('=');
-        s.push_str(lvl);
+        s.push_str(parsed.as_str());
     }
     Some(s)
 }
@@ -404,7 +409,10 @@ pub struct FilterController {
 
 impl FilterController {
     pub fn current(&self) -> String {
-        self.current.lock().unwrap().clone()
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn set_filter(&self, directive: &str) -> Result<SwapResult, LogFilterError> {
@@ -436,7 +444,10 @@ impl FilterController {
     fn swap(&self, filter: EnvFilter, directive: String) -> Result<SwapResult, LogFilterError> {
         // Hold the `current` lock across the compare and the modify so two
         // concurrent swaps cannot interleave and both observe `changed`.
-        let mut current = self.current.lock().unwrap();
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = current.clone();
         // No-op: the active directive already equals the requested one.
         // Skip the reload-handle modify entirely and report `changed=false`
@@ -738,20 +749,23 @@ impl SizeRotatingWriter {
         Ok((file, file_inode(&meta)))
     }
 
-    fn emit_line(&mut self, line: &[u8]) -> std::io::Result<()> {
-        if line.is_empty() {
+    fn emit_buffered_line(&mut self) -> std::io::Result<()> {
+        if self.line_buf.is_empty() {
             return Ok(());
         }
-        self.bytes_since_stat = self.bytes_since_stat.saturating_add(line.len() as u64);
+        let len = self.line_buf.len() as u64;
+        self.bytes_since_stat = self.bytes_since_stat.saturating_add(len);
         // Stat every STAT_TICK_BYTES OR when accumulated bytes start
         // approaching the threshold (so a small max_size_bytes doesn't get
         // overshot N× before the stat tick fires).
         let tick = STAT_TICK_BYTES.min(self.policy.max_size_bytes / 4).max(1);
-        if self.bytes_since_stat >= tick || line.len() as u64 >= tick {
+        if self.bytes_since_stat >= tick || len >= tick {
             let _ = self.check_rotation();
             self.bytes_since_stat = 0;
         }
-        self.file.write_all(line)
+        let res = self.file.write_all(&self.line_buf);
+        self.line_buf.clear();
+        res
     }
 
     fn check_rotation(&mut self) -> std::io::Result<()> {
@@ -806,37 +820,51 @@ impl SizeRotatingWriter {
         }
 
         // Re-stat under lock to avoid double-rotation when two processes race
-        // through `check_rotation` simultaneously.
-        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        if size >= self.policy.max_size_bytes {
-            let _ = self.file.sync_all();
-            let keep = self.policy.keep_count.max(1);
-            for i in (1..keep).rev() {
-                let src = path_with_suffix(&self.path, &format!(".{i}"));
-                let dst = path_with_suffix(&self.path, &format!(".{}", i + 1));
-                let _ = std::fs::rename(&src, &dst);
+        // through `check_rotation` simultaneously. If a peer already rotated
+        // the file before we got the lock, reopen the new current inode so we
+        // don't keep writing into `.1`.
+        match std::fs::metadata(&self.path) {
+            Ok(meta) if file_inode(&meta) != self.fd_inode => {
+                let (file, ino) = Self::open_and_stat(&self.path)?;
+                self.file = file;
+                self.fd_inode = ino;
             }
-            let dst = path_with_suffix(&self.path, ".1");
-            let _ = std::fs::rename(&self.path, &dst);
-            // Sweep orphan files above the current keep_count: if the user
-            // lowered the threshold between runs, the in-place rename chain
-            // doesn't touch indices > keep. Walk upward until two consecutive
-            // misses to keep the cost bounded.
-            let mut misses = 0;
-            let mut i = u32::from(keep) + 1;
-            while misses < 2 {
-                let p = path_with_suffix(&self.path, &format!(".{i}"));
-                if p.exists() {
-                    let _ = std::fs::remove_file(&p);
-                    misses = 0;
-                } else {
-                    misses += 1;
+            Ok(meta) if meta.len() >= self.policy.max_size_bytes => {
+                let _ = self.file.sync_all();
+                let keep = self.policy.keep_count.max(1);
+                for i in (1..keep).rev() {
+                    let src = path_with_suffix(&self.path, &format!(".{i}"));
+                    let dst = path_with_suffix(&self.path, &format!(".{}", i + 1));
+                    let _ = std::fs::rename(&src, &dst);
                 }
-                i += 1;
+                let dst = path_with_suffix(&self.path, ".1");
+                let _ = std::fs::rename(&self.path, &dst);
+                // Sweep orphan files above the current keep_count: if the user
+                // lowered the threshold between runs, the in-place rename chain
+                // doesn't touch indices > keep. Walk upward until two consecutive
+                // misses to keep the cost bounded.
+                let mut misses = 0;
+                let mut i = u32::from(keep) + 1;
+                while misses < 2 {
+                    let p = path_with_suffix(&self.path, &format!(".{i}"));
+                    if p.exists() {
+                        let _ = std::fs::remove_file(&p);
+                        misses = 0;
+                    } else {
+                        misses += 1;
+                    }
+                    i += 1;
+                }
+                let (file, ino) = Self::open_and_stat(&self.path)?;
+                self.file = file;
+                self.fd_inode = ino;
             }
-            let (file, ino) = Self::open_and_stat(&self.path)?;
-            self.file = file;
-            self.fd_inode = ino;
+            Ok(_) => {}
+            Err(_) => {
+                let (file, ino) = Self::open_and_stat(&self.path)?;
+                self.file = file;
+                self.fd_inode = ino;
+            }
         }
         // fs2 releases the lock when `lock_file` drops. We deliberately
         // leave the lockfile on disk; removing it races with another
@@ -854,15 +882,13 @@ impl Write for SizeRotatingWriter {
                 Some(idx) => {
                     self.line_buf.extend_from_slice(&rest[..=idx]);
                     consumed += idx + 1;
-                    let line = std::mem::take(&mut self.line_buf);
-                    self.emit_line(&line)?;
+                    self.emit_buffered_line()?;
                 }
                 None => {
                     self.line_buf.extend_from_slice(rest);
                     consumed = buf.len();
                     if self.line_buf.len() >= MAX_BUFFERED_LINE {
-                        let line = std::mem::take(&mut self.line_buf);
-                        self.emit_line(&line)?;
+                        self.emit_buffered_line()?;
                     }
                 }
             }
@@ -872,8 +898,7 @@ impl Write for SizeRotatingWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.line_buf.is_empty() {
-            let line = std::mem::take(&mut self.line_buf);
-            self.emit_line(&line)?;
+            self.emit_buffered_line()?;
         }
         self.file.flush()
     }
@@ -909,11 +934,16 @@ fn file_inode(_meta: &std::fs::Metadata) -> u64 {
 static CONTROLLER: Mutex<Option<Arc<FilterController>>> = Mutex::new(None);
 
 pub fn install_controller(c: Arc<FilterController>) {
-    *CONTROLLER.lock().unwrap() = Some(c);
+    *CONTROLLER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(c);
 }
 
 pub fn controller() -> Option<Arc<FilterController>> {
-    CONTROLLER.lock().unwrap().clone()
+    CONTROLLER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 pub fn current_filter() -> Option<String> {
@@ -948,18 +978,14 @@ pub fn persist_runtime_filter(directive: &str, app_dir: &std::path::Path) {
         return;
     }
     let path = runtime_filter_path(app_dir);
-    let tmp = app_dir.join("runtime_filter.tmp");
-    if let Err(e) = std::fs::write(&tmp, directive) {
-        tracing::warn!(target: "log.runtime", error = %e, "could not write runtime_filter.tmp");
+    if let Err(e) = crate::session::atomic_write(&path, directive.as_bytes()) {
+        tracing::warn!(target: "log.runtime", error = %e, "could not write runtime_filter");
         return;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        tracing::warn!(target: "log.runtime", error = %e, "could not rename runtime_filter");
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
 }
 
@@ -1461,5 +1487,73 @@ mod tests {
         cfg.keep_count = 0;
         let policy = RotationPolicy::from(&cfg);
         assert_eq!(policy.keep_count, 1, "keep_count=0 must clamp to 1");
+    }
+
+    #[test]
+    fn rotation_policy_clamps_max_size_mib_zero_to_one_mib() {
+        let mut cfg = make_cfg(RotationKind::Size, 0, 3);
+        cfg.max_size_mib = 0;
+        let policy = RotationPolicy::from(&cfg);
+        assert_eq!(
+            policy.max_size_bytes,
+            1024 * 1024,
+            "max_size_mib=0 must clamp to 1 MiB"
+        );
+    }
+
+    #[test]
+    fn default_target_roots_cover_task_events_and_trial() {
+        assert!(DEFAULT_TARGET_ROOTS.contains(&"task"));
+        assert!(DEFAULT_TARGET_ROOTS.contains(&"events"));
+        assert!(DEFAULT_TARGET_ROOTS.contains(&"trial"));
+    }
+
+    #[test]
+    fn build_filter_from_config_normalizes_warning_for_env_filter() {
+        let mut targets = std::collections::BTreeMap::new();
+        targets.insert("events".to_string(), " warning ".to_string());
+        let filter_str =
+            build_filter_from_config("warning", &targets).expect("warning should parse");
+        assert!(
+            filter_str.ends_with(",events=warn"),
+            "warning must be normalized to warn: {filter_str}"
+        );
+        EnvFilter::builder()
+            .with_regex(false)
+            .parse(&filter_str)
+            .expect("normalized filter must parse in EnvFilter");
+    }
+
+    #[test]
+    fn rotation_writer_reuses_line_buffer_and_reopens_after_peer_rotate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("debug.log");
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: 1024,
+            keep_count: 2,
+        };
+        let mut writer = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        let cap_before = writer.line_buf.capacity();
+        writer.write_all(b"first line\nsecond line\n").unwrap();
+        assert!(
+            writer.line_buf.capacity() >= cap_before && cap_before >= 1024,
+            "line_buf capacity must be preserved across writes"
+        );
+
+        // Simulate peer process rotating debug.log -> debug.log.1 and creating a new debug.log.
+        let archived = path.with_extension("log.1");
+        std::fs::rename(&path, &archived).unwrap();
+        std::fs::write(&path, b"peer-created\n").unwrap();
+
+        writer.try_rotate().unwrap();
+        writer.write_all(b"after-peer-rotate\n").unwrap();
+        writer.flush().unwrap();
+
+        let current_contents = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            current_contents.contains("after-peer-rotate"),
+            "try_rotate must reopen new inode when peer rotated: {current_contents:?}"
+        );
     }
 }

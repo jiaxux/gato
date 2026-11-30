@@ -343,17 +343,25 @@ impl PluginHost {
     /// Abort each supervisor, retire its UI generation, and reap its group.
     /// Reaps in parallel and off the table lock; each escalating reap awaits up
     /// to [`REAP_GRACE`] before SIGKILL, so join_all bounds the whole thing to
-    /// one grace period. Aborting the task first stops it from respawning the
-    /// worker we are about to reap.
+    /// one grace period.
+    ///
+    /// The group is signalled BEFORE the supervisor task is aborted: the task
+    /// owns the worker's `Child`, so while it is alive the leader cannot be
+    /// reaped and its PID/PGID stays pinned. Aborting first would drop the
+    /// `Child` (kill_on_drop + background reap) and turn the later `killpg`
+    /// into a PID-reuse race. A slot torn down before its PID was registered
+    /// (`pid == 0`) is aborted and awaited so its freshly spawned child is
+    /// dropped (and killed) before teardown returns.
     async fn teardown_workers(&self, workers: Vec<(String, RunningWorker)>) {
         futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| async move {
-            w.task.abort();
             if let Some(generation) = w.ui_generation {
                 self.api.clear_ui(&plugin_id, generation);
             }
             if w.pid != 0 {
                 worker::reap_group_escalating(w.pid, REAP_GRACE).await;
             }
+            w.task.abort();
+            let _ = w.task.await;
             tracing::debug!(target: "plugin.host", plugin = %plugin_id, "stopped plugin worker");
         }))
         .await;
@@ -480,11 +488,27 @@ impl PluginHost {
 
         let worker_id = uuid::Uuid::new_v4().to_string();
         let log_path = worker::log_path(&self.workers_dir, &worker_id)?;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut log_opts = std::fs::OpenOptions::new();
+        log_opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            log_opts.mode(0o600);
+        }
+        let log = log_opts
             .open(&log_path)
             .with_context(|| format!("open worker log {}", log_path.display()))?;
+        // An empty per-spawn log carries no post-mortem value; sweep it once the
+        // worker is gone so a crash loop cannot litter the workers dir.
+        struct EmptyLogSweep(PathBuf);
+        impl Drop for EmptyLogSweep {
+            fn drop(&mut self) {
+                if matches!(std::fs::metadata(&self.0), Ok(m) if m.len() == 0) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+        }
+        let _log_sweep = EmptyLogSweep(log_path.clone());
 
         let mut cmd = tokio::process::Command::new(&prepared.program);
         cmd.args(&prepared.args)
@@ -501,8 +525,13 @@ impl PluginHost {
         // group, reapable in one signal.
         #[cfg(unix)]
         unsafe {
+            // SAFETY: runs between fork and exec, where only async-signal-safe
+            // operations are allowed. `setsid` is async-signal-safe, and
+            // `io::Error::from_raw_os_error` (unlike `Error::other`, which boxes
+            // on the heap) builds the error without allocating.
             cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
+                nix::unistd::setsid()
+                    .map_err(|errno| std::io::Error::from_raw_os_error(errno as i32))?;
                 Ok(())
             });
         }
@@ -574,12 +603,12 @@ impl PluginHost {
             program = %prepared.program.display(),
             "launched plugin worker"
         );
-        let ctx = PluginRpcContext {
+        let ctx = Arc::new(PluginRpcContext {
             plugin_id: plugin_id.to_string(),
             granted_capabilities: granted,
             ui_contributions,
             ui_generation,
-        };
+        });
         serve_connection(
             &self.api,
             &ctx,
@@ -608,10 +637,7 @@ impl PluginHost {
         // whole group so no forked helper is left behind, and let the caller
         // decide whether to respawn.
         self.api.clear_ui(plugin_id, ui_generation);
-        if pid != 0 {
-            worker::reap_group_escalating(pid, REAP_GRACE).await;
-        }
-        let _ = child.wait().await;
+        reap_worker_after_eof(&mut child, pid).await;
         Ok(())
     }
 
@@ -622,6 +648,33 @@ impl PluginHost {
         // across that await. Reuses the same teardown path as reconcile.
         let workers: Vec<_> = self.state.lock().await.running.drain().collect();
         self.teardown_workers(workers).await;
+    }
+}
+
+/// How long to wait for a worker that closed stdout to actually exit before
+/// escalating with a group SIGTERM/SIGKILL.
+const EXIT_AFTER_EOF_GRACE: Duration = Duration::from_millis(200);
+
+/// Reap a worker whose stdout reached EOF without stalling the respawn loop.
+///
+/// A worker that exited cleanly is reaped within [`EXIT_AFTER_EOF_GRACE`]; the
+/// group is then escalated only if some forked helper is still alive (the PGID
+/// stays reserved by the kernel while any member exists, so the signal cannot
+/// hit a recycled process). A worker that closed stdout but kept running is
+/// escalated while its leader is still unreaped, which pins its PID/PGID.
+async fn reap_worker_after_eof(child: &mut tokio::process::Child, pid: u32) {
+    match tokio::time::timeout(EXIT_AFTER_EOF_GRACE, child.wait()).await {
+        Ok(_) => {
+            if pid != 0 && worker::process_group_alive(pid) {
+                worker::reap_group_escalating(pid, REAP_GRACE).await;
+            }
+        }
+        Err(_) => {
+            if pid != 0 {
+                worker::reap_group_escalating(pid, REAP_GRACE).await;
+            }
+            let _ = child.wait().await;
+        }
     }
 }
 
@@ -659,7 +712,7 @@ fn plan_reconcile(
 /// the worker closes stdout or sends an unparseable line (fatal).
 async fn serve_connection(
     api: &Arc<HostApiState>,
-    ctx: &PluginRpcContext,
+    ctx: &Arc<PluginRpcContext>,
     stdout: tokio::process::ChildStdout,
     stdin: mpsc::UnboundedSender<String>,
     session_rpc: Option<&Arc<crate::plugin::session_api::SessionRpcDeps>>,
@@ -761,23 +814,14 @@ async fn serve_connection(
 
         // Dispatch does blocking SQLite and session-storage IO; run it off the
         // async runtime. The handler is fully synchronous and self-contained.
+        // The context is shared by `Arc` rather than deep-cloned per call.
         let api = api.clone();
-        let ctx_id = ctx.plugin_id.clone();
-        let caps = ctx.granted_capabilities.clone();
-        let ui_contributions = ctx.ui_contributions.clone();
-        let ui_generation = ctx.ui_generation;
+        let ctx_shared = Arc::clone(ctx);
         let params = request.params.clone();
         let method_log = method.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let ctx = PluginRpcContext {
-                plugin_id: ctx_id,
-                granted_capabilities: caps,
-                ui_contributions,
-                ui_generation,
-            };
-            dispatch(&api, &ctx, &method, &params)
-        })
-        .await;
+        let outcome =
+            tokio::task::spawn_blocking(move || dispatch(&api, &ctx_shared, &method, &params))
+                .await;
 
         // Trace every dispatch outcome host-side, before the notification
         // early-return below: a rejected call (a worker pushing an undeclared
@@ -890,12 +934,12 @@ mod tests {
         );
         // Granted only runtime.worker: events.* succeed, session.meta.set is
         // refused with FORBIDDEN.
-        let ctx = PluginRpcContext {
+        let ctx = Arc::new(PluginRpcContext {
             plugin_id: "acme.worker".to_string(),
             granted_capabilities: vec!["runtime.worker".to_string()],
             ui_contributions: std::collections::HashSet::new(),
             ui_generation: 0,
-        };
+        });
 
         // The worker: request a forbidden method, then publish the error code it
         // got back over the granted events bus, then exit.
@@ -961,12 +1005,12 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"session.meta.set
         let api = Arc::new(
             HostApiState::open(&tmp.path().join("plugin_events.db"), "default", 100).unwrap(),
         );
-        let ctx = PluginRpcContext {
+        let ctx = Arc::new(PluginRpcContext {
             plugin_id: "acme.worker".to_string(),
             granted_capabilities: vec!["runtime.worker".to_string()],
             ui_contributions: std::collections::HashSet::new(),
             ui_generation: 0,
-        };
+        });
 
         // Worker initiates nothing; it reacts to the host's `host.ping` push by
         // publishing, then exits once it sees the publish response.

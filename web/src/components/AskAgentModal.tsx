@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Check, MessageSquare, RefreshCw, Send, X } from "lucide-react";
 import { fetchChatPeers, instructAgentChat, type ChatPeerSummary } from "../lib/api";
+import { statusDotClass } from "../lib/statusDotClass";
 import { reportInfo } from "../lib/toastBus";
 
 export interface AskAgentSessionSeed {
@@ -16,23 +17,6 @@ interface Props {
   onClose: () => void;
   /** Optional handoff to open the full AgentChatDrawer history log. */
   onOpenChatLog?: () => void;
-}
-
-function statusDotClass(status: string): string {
-  switch (status.toLowerCase()) {
-    case "running":
-    case "active":
-    case "starting":
-      return "bg-status-running";
-    case "waiting":
-      return "bg-status-waiting";
-    case "idle":
-      return "bg-status-idle";
-    case "error":
-      return "bg-status-error";
-    default:
-      return "bg-text-dim";
-  }
 }
 
 function toolDotClass(tool: string | undefined): string {
@@ -277,6 +261,7 @@ export function AskAgentModal({ initialSession, onClose, onOpenChatLog }: Props)
         role="dialog"
         aria-modal="true"
         aria-labelledby="ask-agent-modal-title"
+        tabIndex={-1}
         data-local-keyboard-scope
         data-testid="ask-agent-modal"
         onKeyDown={onDialogKeyDown}

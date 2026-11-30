@@ -1,29 +1,45 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createProfile, deleteProfile, fetchProfiles, renameProfile } from "../../lib/api";
 import type { ProfileInfo } from "../../lib/types";
+import { validateProfileName } from "../profiles/validateProfileName";
 
 interface Props {
   selectedProfile: string;
   onSelect: (profile: string) => void;
+  /** Optional externally-managed profiles list (from SettingsView) so header
+   *  and ProfilesSection stay in sync without duplicate fetches. */
+  profiles?: ProfileInfo[];
+  onProfilesChanged?: () => Promise<void> | void;
 }
 
-export function ProfileSelector({ selectedProfile, onSelect }: Props) {
-  const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
+export function ProfileSelector({ selectedProfile, onSelect, profiles: externalProfiles, onProfilesChanged }: Props) {
+  const [ownProfiles, setOwnProfiles] = useState<ProfileInfo[]>([]);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [inputValue, setInputValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
 
-  const load = useCallback(() => {
-    fetchProfiles().then(setProfiles);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
-  const validateName = (name: string): string | null => {
-    if (!name) return "Name is required";
-    if (!/^[a-zA-Z0-9_-]+$/.test(name)) return "Only letters, digits, hyphens, and underscores";
-    return null;
-  };
+  const profiles = externalProfiles ?? ownProfiles;
+  const managedExternally = externalProfiles !== undefined;
+
+  const load = useCallback(() => {
+    if (onProfilesChanged) {
+      void onProfilesChanged();
+      return;
+    }
+    fetchProfiles().then((list) => {
+      if (mountedRef.current) setOwnProfiles(list);
+    });
+  }, [onProfilesChanged]);
 
   const closeInput = () => {
     setCreating(false);
@@ -32,9 +48,16 @@ export function ProfileSelector({ selectedProfile, onSelect }: Props) {
     setError(null);
   };
 
+  const loadStandalone = useCallback(() => {
+    if (managedExternally) return;
+    fetchProfiles().then((list) => {
+      if (mountedRef.current) setOwnProfiles(list);
+    });
+  }, [managedExternally]);
+
   useEffect(() => {
-    load();
-  }, [load]);
+    loadStandalone();
+  }, [loadStandalone]);
 
   const activeProfile = profiles.find((p) => p.is_default);
 
@@ -52,12 +75,13 @@ export function ProfileSelector({ selectedProfile, onSelect }: Props) {
 
   const handleCreate = async () => {
     const trimmed = inputValue.trim();
-    const err = validateName(trimmed);
+    const err = validateProfileName(trimmed);
     if (err) {
       setError(err);
       return;
     }
     const ok = await createProfile(trimmed);
+    if (!mountedRef.current) return;
     if (ok) {
       closeInput();
       load();
@@ -70,12 +94,13 @@ export function ProfileSelector({ selectedProfile, onSelect }: Props) {
       closeInput();
       return;
     }
-    const err = validateName(trimmed);
+    const err = validateProfileName(trimmed);
     if (err) {
       setError(err);
       return;
     }
     const ok = await renameProfile(selectedProfile, trimmed);
+    if (!mountedRef.current) return;
     if (ok) {
       onSelect(trimmed);
       closeInput();
@@ -84,8 +109,10 @@ export function ProfileSelector({ selectedProfile, onSelect }: Props) {
   };
 
   const handleDelete = async (name: string) => {
+    if (!name) return;
     if (!confirm(`Delete profile "${name}"?`)) return;
     const ok = await deleteProfile(name);
+    if (!mountedRef.current) return;
     if (ok) {
       // Fall back to the default profile
       const fallback = activeProfile?.name ?? "default";
@@ -95,6 +122,7 @@ export function ProfileSelector({ selectedProfile, onSelect }: Props) {
   };
 
   const startRename = () => {
+    if (!selectedProfile) return;
     setRenaming(true);
     setCreating(false);
     setInputValue(selectedProfile);
@@ -139,12 +167,13 @@ export function ProfileSelector({ selectedProfile, onSelect }: Props) {
           <>
             <button
               onClick={startRename}
-              className="text-xs text-text-dim hover:text-text-primary cursor-pointer"
+              disabled={!selectedProfile}
+              className="text-xs text-text-dim hover:text-text-primary cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               title="Rename profile"
             >
               Rename
             </button>
-            {(!activeProfile || activeProfile.name !== selectedProfile) && (
+            {selectedProfile !== "" && (!activeProfile || activeProfile.name !== selectedProfile) && (
               <button
                 onClick={() => handleDelete(selectedProfile)}
                 className="text-xs text-text-dim hover:text-red-400 cursor-pointer"

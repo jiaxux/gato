@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use crate::session::Instance;
+use crate::session::{builder, Instance, Storage};
 
 use super::session_service::SessionService;
 
@@ -119,9 +119,8 @@ pub(crate) async fn spawn_structured_session(
     let file_watch_for_create = service.file_watch.clone();
 
     let result = tokio::task::spawn_blocking(move || {
-        use crate::session::builder::{self, InstanceParams};
+        use crate::session::builder::InstanceParams;
         use crate::session::Config;
-        use crate::session::Storage;
 
         let StructuredSessionSpec {
             title,
@@ -421,54 +420,27 @@ pub(crate) async fn spawn_structured_session(
         }
 
         // Anything that fails between here and the final `Ok(..)`
-        // would otherwise orphan the scratch directory `build_instance`
-        // already provisioned (Storage::new, storage.update,
-        // instance.start). Wrap the tail in an IIFE-equivalent closure
-        // so we can run cleanup on Err once, regardless of which step
-        // tripped. Matches the CLI cleanup path in
-        // `cleanup_partial_session(... scratch_dir: Some(...))`.
-        let mut persist_and_start = || -> anyhow::Result<()> {
-            let storage = Storage::new(&profile, file_watch_for_create.clone())?;
-            let to_persist = instance.clone();
-            storage.update(|all, _groups| {
-                all.push(to_persist);
-                Ok(())
-            })?;
-
-            // Acp-mode sessions are not backed by tmux; the structured view
-            // supervisor spawns the ACP agent on demand. Skip the tmux
-            // `start()` to avoid creating an empty pane that no one will
-            // attach to.
-            #[cfg(feature = "serve")]
-            let skip_tmux_start = instance.is_structured();
-            #[cfg(not(feature = "serve"))]
-            let skip_tmux_start = false;
-            if !skip_tmux_start {
-                instance.start()?;
-            }
-            Ok(())
-        };
-
-        if let Err(e) = persist_and_start() {
-            // Guarded the same way as the deletion path: only remove a
-            // path that `is_scratch_path` blesses, so a corrupted
-            // `project_path` cannot trick us into wiping unrelated
-            // state.
-            if instance.scratch {
-                let scratch_path = std::path::PathBuf::from(&instance.project_path);
-                if crate::session::scratch::is_scratch_path(&scratch_path) {
-                    if let Err(rm_err) = std::fs::remove_dir_all(&scratch_path) {
-                        tracing::warn!(
-                            target: "http.api.sessions",
-                            "Failed to clean up orphan scratch dir {} after create failure: {}",
-                            scratch_path.display(),
-                            rm_err
-                        );
-                    }
+        // would otherwise orphan the scratch directory, newly-created
+        // worktrees, or the persisted `sessions.json` row (when `start()`
+        // fails after `storage.update`). Delegate to `persist_and_start_with`
+        // so every failure path rolls back cleanly.
+        #[cfg(feature = "serve")]
+        let skip_tmux_start = instance.is_structured();
+        #[cfg(not(feature = "serve"))]
+        let skip_tmux_start = false;
+        persist_and_start_with(
+            &profile,
+            &file_watch_for_create,
+            &mut instance,
+            created_worktree.as_ref(),
+            &created_workspace_worktrees,
+            |inst| {
+                if !skip_tmux_start {
+                    inst.start()?;
                 }
-            }
-            return Err(e);
-        }
+                Ok(())
+            },
+        )?;
 
         #[cfg(feature = "serve")]
         return Ok::<(Instance, Vec<String>, Option<String>), anyhow::Error>((
@@ -548,13 +520,7 @@ pub(crate) async fn spawn_structured_session(
                 let cwd = std::path::PathBuf::from(project_path);
                 let supervisor = service.acp_supervisor.clone();
                 let service_for_check = service.clone();
-                let has_pending_initial_turn = {
-                    let instances = service.instances.read().await;
-                    instances
-                        .iter()
-                        .find(|i| i.id == id)
-                        .is_some_and(|i| i.pending_initial_turn.is_some())
-                };
+                let has_pending_initial_turn = response_instance.pending_initial_turn.is_some();
                 tokio::spawn(async move {
                     let inst_lock = service_for_check.instance_lock(&id).await;
                     let sandbox_info = match crate::acp::sandbox::ensure_container_for_session(
@@ -659,5 +625,126 @@ pub(crate) async fn spawn_structured_session(
         }
         Ok(Err(e)) => Err(e),
         Err(e) => Err(anyhow::Error::new(SessionBuildPanicked(e.to_string()))),
+    }
+}
+
+/// Persist `instance` to profile storage and invoke `start_fn`. If either step
+/// fails, roll back any persisted row from storage, tear down newly-created
+/// worktrees/containers via `builder::cleanup_instance`, and remove any
+/// provisioned scratch directory so a failed create leaves no orphans.
+fn persist_and_start_with<F>(
+    profile: &str,
+    file_watch: &Arc<crate::file_watch::FileWatchService>,
+    instance: &mut Instance,
+    created_worktree: Option<&builder::CreatedWorktree>,
+    created_workspace_worktrees: &[builder::CreatedWorktree],
+    start_fn: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(&mut Instance) -> anyhow::Result<()>,
+{
+    let mut persisted_in_storage = false;
+    let res = (|| -> anyhow::Result<()> {
+        let storage = Storage::new(profile, file_watch.clone())?;
+        let to_persist = instance.clone();
+        storage.update(|all, _groups| {
+            all.push(to_persist);
+            Ok(())
+        })?;
+        persisted_in_storage = true;
+        start_fn(instance)?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        if persisted_in_storage {
+            match Storage::new(profile, file_watch.clone()) {
+                Ok(storage) => {
+                    let id_remove = instance.id.clone();
+                    if let Err(rm_err) = storage.update(|all, _groups| {
+                        all.retain(|i| i.id != id_remove);
+                        Ok(())
+                    }) {
+                        tracing::warn!(
+                            target: "http.api.sessions",
+                            session = %instance.id,
+                            "Failed to roll back persisted session row after create failure: {rm_err}"
+                        );
+                    }
+                }
+                Err(open_err) => {
+                    tracing::warn!(
+                        target: "http.api.sessions",
+                        session = %instance.id,
+                        "Failed to open storage to roll back session row after create failure: {open_err}"
+                    );
+                }
+            }
+        }
+        builder::cleanup_instance(
+            instance,
+            created_worktree,
+            created_workspace_worktrees,
+            None,
+        );
+        // Guarded the same way as the deletion path: only remove a path that
+        // `is_scratch_path` blesses, so a corrupted `project_path` cannot
+        // trick us into wiping unrelated state.
+        if instance.scratch {
+            let scratch_path = std::path::PathBuf::from(&instance.project_path);
+            if crate::session::scratch::is_scratch_path(&scratch_path) {
+                if let Err(rm_err) = std::fs::remove_dir_all(&scratch_path) {
+                    tracing::warn!(
+                        target: "http.api.sessions",
+                        "Failed to clean up orphan scratch dir {} after create failure: {}",
+                        scratch_path.display(),
+                        rm_err
+                    );
+                }
+            }
+        }
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn persist_and_start_rolls_back_storage_row_and_scratch_on_start_error() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let profile = "rollback-test";
+        let file_watch = crate::file_watch::FileWatchService::noop();
+
+        // Provision a real scratch dir blessed by `is_scratch_path`.
+        let scratch_dir =
+            crate::session::scratch::provision_scratch_dir("sess-rollback-1").unwrap();
+        assert!(scratch_dir.exists());
+
+        let mut inst = Instance::new("rollback", scratch_dir.to_str().unwrap());
+        inst.id = "sess-rollback-1".to_string();
+        inst.source_profile = profile.to_string();
+        inst.scratch = true;
+
+        let err = persist_and_start_with(profile, &file_watch, &mut inst, None, &[], |_| {
+            anyhow::bail!("simulated tmux start failure")
+        })
+        .expect_err("start failure must propagate");
+        assert!(err.to_string().contains("simulated tmux start failure"));
+
+        let storage = Storage::new_unwatched(profile).unwrap();
+        let remaining = storage.load().unwrap();
+        assert!(
+            !remaining.iter().any(|i| i.id == "sess-rollback-1"),
+            "failed start() must roll back persisted sessions.json row"
+        );
+        assert!(
+            !scratch_dir.exists(),
+            "failed start() must clean up provisioned scratch dir"
+        );
     }
 }

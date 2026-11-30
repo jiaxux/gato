@@ -13,10 +13,14 @@ import type { SessionResponse } from "../../lib/types";
 import type { useDiffComments } from "../../hooks/useDiffComments";
 
 vi.mock("../TerminalSessionStack", () => ({
-  TerminalSessionStack: () => <div data-testid="agent-terminal" />,
+  TerminalSessionStack: ({ active }: { active?: boolean }) => (
+    <div data-testid="agent-terminal" data-active={String(active)} />
+  ),
 }));
 vi.mock("../PairedTerminal", () => ({
-  PairedShellPane: () => <div data-testid="paired-shell" />,
+  PairedShellPane: ({ active }: { active?: boolean }) => (
+    <div data-testid="paired-shell" data-active={String(active)} />
+  ),
 }));
 vi.mock("../diff/DiffFileList", () => ({
   DiffFileList: () => <div data-testid="diff-list" />,
@@ -140,9 +144,46 @@ describe("MobileMainPane", () => {
     expect(screen.queryByTestId("paired-shell")).toBeNull();
   });
 
-  it("keeps the paired shell mounted after first activation", () => {
-    setup({ view: "agent", pairedMounted: true });
-    expect(screen.getByTestId("paired-shell")).toBeDefined();
+  it("keeps the paired shell mounted after first activation and toggles active exclusively per view", () => {
+    const onBackToAgent = vi.fn();
+    const baseProps: Parameters<typeof MobileMainPane>[0] = {
+      view: "paired",
+      pluginPanes: [],
+      onBackToAgent,
+      pairedMounted: true,
+      activeSession: session(),
+      activeSessionId: "s1",
+      sessions: [session()],
+      webSettings: { persistentTerminals: false, maxPersistentTerminals: 3 },
+      selectedFilePath: null,
+      selectedRepoName: undefined,
+      selectedFileLine: undefined,
+      revision: 0,
+      diffFiles: [],
+      perRepoBases: [],
+      warning: null,
+      diffFilesLoading: false,
+      onSelectFile: vi.fn(),
+      onOpenFileRef: vi.fn(),
+      onCloseFile: vi.fn(),
+      onDiffRefresh: vi.fn(),
+      commentsEnabled: false,
+      commentSendEnabled: false,
+      commentSendDisabledReason: "",
+      diffComments,
+      commentsIsMultiRepo: false,
+      sendDialogOpen: false,
+      onOpenSendDialog: vi.fn(),
+      onCloseSendDialog: vi.fn(),
+      onClearSelectedFile: vi.fn(),
+    };
+    const { rerender } = render(<MobileMainPane {...baseProps} />);
+    expect(screen.getByTestId("agent-terminal").getAttribute("data-active")).toBe("false");
+    expect(screen.getByTestId("paired-shell").getAttribute("data-active")).toBe("true");
+
+    rerender(<MobileMainPane {...baseProps} view="agent" />);
+    expect(screen.getByTestId("agent-terminal").getAttribute("data-active")).toBe("true");
+    expect(screen.getByTestId("paired-shell").getAttribute("data-active")).toBe("false");
   });
 
   it("shows the diff file list in diff view", () => {
@@ -187,16 +228,16 @@ describe("MobileMainPane", () => {
     expect(screen.getByTestId("comments-banner")).toBeDefined();
   });
 
-  it("renders the send dialog when open", () => {
+  it("renders the send dialog when open", async () => {
     setup({
       view: "diff",
       commentsEnabled: true,
       sendDialogOpen: true,
     });
-    expect(screen.getByTestId("send-dialog")).toBeDefined();
+    expect(await screen.findByTestId("send-dialog")).toBeDefined();
   });
 
-  it("on send: clears comments + drafts, closes the dialog and the open file", () => {
+  it("on send: clears comments + drafts, closes the dialog and the open file", async () => {
     const onCloseSendDialog = vi.fn();
     const onClearSelectedFile = vi.fn();
     const store = makeStore({ clearAfterSend: true });
@@ -208,14 +249,14 @@ describe("MobileMainPane", () => {
       onCloseSendDialog,
       onClearSelectedFile,
     });
-    fireEvent.click(screen.getByTestId("send-dialog"));
+    fireEvent.click(await screen.findByTestId("send-dialog"));
     expect(store.clearComments).toHaveBeenCalled();
     expect(store.setIntroDraft).toHaveBeenCalledWith("");
     expect(onCloseSendDialog).toHaveBeenCalled();
     expect(onClearSelectedFile).toHaveBeenCalled();
   });
 
-  it("on send with clearAfterSend off: keeps comments but still closes", () => {
+  it("on send with clearAfterSend off: keeps comments but still closes", async () => {
     const onCloseSendDialog = vi.fn();
     const store = makeStore({ clearAfterSend: false });
     setup({
@@ -225,7 +266,7 @@ describe("MobileMainPane", () => {
       diffComments: store,
       onCloseSendDialog,
     });
-    fireEvent.click(screen.getByTestId("send-dialog"));
+    fireEvent.click(await screen.findByTestId("send-dialog"));
     expect(store.clearComments).not.toHaveBeenCalled();
     expect(onCloseSendDialog).toHaveBeenCalled();
   });

@@ -366,23 +366,22 @@ fn validate_hook_leaf(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Open a file inside an already-verified per-instance dir for reading.
-/// `O_NOFOLLOW` forbids the leaf being a symlink. `ENOENT` / `ELOOP` map to
-/// `Ok(None)`. Non-regular leaves (directory, FIFO, device, socket) also
-/// map to `Ok(None)`: only regular files are valid hook sidecars and the
-/// fstat-on-fd check is symmetric with the `S_IFREG` gate in
-/// `remove_instance_dir`.
-pub(crate) fn read_file_at(
+/// Open a file inside an already-verified per-instance dir for reading and
+/// return both its bounded contents and `fstat` metadata from the same open
+/// descriptor. `O_NOFOLLOW` forbids symlinks; `O_NONBLOCK` ensures opening a
+/// FIFO never blocks waiting for a writer before `is_file()` rejects it.
+/// `ENOENT` / `ELOOP` / non-regular leaves map to `Ok(None)`.
+pub(crate) fn read_file_with_metadata_at(
     dir: BorrowedFd<'_>,
     name: &str,
     max_bytes: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<(Vec<u8>, Metadata)>> {
     use std::io::Read;
     validate_hook_leaf(name)?;
     let fd = match openat(
         dir,
         name,
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -390,23 +389,38 @@ pub(crate) fn read_file_at(
         Err(e) => return Err(e).with_context(|| format!("openat read {name}")),
     };
     let mut file = std::fs::File::from(fd);
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Ok(None);
     }
     let mut buf = Vec::with_capacity(max_bytes.min(4096));
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     file.by_ref().take(limit).read_to_end(&mut buf)?;
-    Ok(Some(buf))
+    Ok(Some((buf, meta)))
+}
+
+/// Open a file inside an already-verified per-instance dir for reading.
+/// `O_NOFOLLOW` forbids the leaf being a symlink; `O_NONBLOCK` prevents
+/// blocking on a FIFO. `ENOENT` / `ELOOP` map to `Ok(None)`. Non-regular
+/// leaves (directory, FIFO, device, socket) also map to `Ok(None)`: only
+/// regular files are valid hook sidecars and the fstat-on-fd check is
+/// symmetric with the `S_IFREG` gate in `remove_instance_dir`.
+pub(crate) fn read_file_at(
+    dir: BorrowedFd<'_>,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    Ok(read_file_with_metadata_at(dir, name, max_bytes)?.map(|(buf, _)| buf))
 }
 
 /// `fstatat(AT_SYMLINK_NOFOLLOW)` view for mtime gating. Returns `Ok(None)` on
-/// missing or symlinked entries.
+/// missing, symlinked, or non-regular entries without blocking on FIFOs.
 pub(crate) fn metadata_at(dir: BorrowedFd<'_>, name: &str) -> Result<Option<Metadata>> {
     validate_hook_leaf(name)?;
     let fd = match openat(
         dir,
         name,
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -633,7 +647,7 @@ fn walk_and_unlink_entries(dir_fd: &OwnedFd) -> Result<()> {
         match openat(
             dir_fd,
             name_str,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
             Mode::empty(),
         ) {
             Ok(child_fd) => {
@@ -1130,5 +1144,39 @@ mod tests {
         with_hook_base(|_| Ok(())).expect("prefix symlink must not block init");
         clear_base_override_for_test();
         reset_for_test();
+    }
+
+    #[test]
+    #[serial(hook_base)]
+    fn fifo_entries_do_not_block_read_metadata_or_cleanup() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        let dir = open_instance_dir("fifo_test").unwrap();
+        let fifo_path = base.join("fifo_test").join("status");
+        nix::unistd::mkfifo(&fifo_path, Mode::from_bits_truncate(0o600)).expect("mkfifo");
+        write_short(dir.as_fd(), "other", b"hello").unwrap();
+
+        assert_eq!(
+            read_file_at(dir.as_fd(), "status", 64).unwrap(),
+            None,
+            "FIFO must return None without blocking"
+        );
+        assert!(
+            metadata_at(dir.as_fd(), "status").unwrap().is_none(),
+            "metadata_at on FIFO must return None without blocking"
+        );
+        drop(dir);
+
+        // Cleanup must return promptly without blocking on the FIFO,
+        // unlinking regular siblings while skipping the hostile FIFO.
+        remove_instance_dir("fifo_test").expect("remove_instance_dir must not hang on FIFO");
+        assert!(
+            !base.join("fifo_test").join("other").exists(),
+            "regular sibling file should have been unlinked"
+        );
+        assert!(
+            fifo_path.exists(),
+            "non-regular FIFO entry is skipped by S_IFREG gate"
+        );
+        let _ = std::fs::remove_file(&fifo_path);
     }
 }

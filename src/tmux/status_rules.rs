@@ -190,11 +190,12 @@ pub fn install_from_config(profile: &str, config: &crate::session::Config) {
 /// poller to let an agent's own rules take precedence over its
 /// `agent_detect_as` alias.
 pub fn has_rules(profile: &str, tool: &str) -> bool {
+    let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+    if reg.is_empty() {
+        return false;
+    }
     let profile = crate::session::config::effective_profile(profile);
-    registry()
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains_key(&(profile, tool.to_string()))
+    reg.contains_key(&(profile, tool.to_string()))
 }
 
 /// Evaluate `tool`'s rules under `profile` against ANSI-stripped pane text.
@@ -202,13 +203,18 @@ pub fn has_rules(profile: &str, tool: &str) -> bool {
 /// back to the built-in detector), `Some(Idle)` when rules exist but none
 /// match.
 pub fn detect(profile: &str, tool: &str, clean_content: &str) -> Option<Status> {
-    let profile = crate::session::config::effective_profile(profile);
     let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+    if reg.is_empty() {
+        return None;
+    }
+    let profile = crate::session::config::effective_profile(profile);
     let rules = reg.get(&(profile, tool.to_string()))?;
-    let lower = clean_content.to_lowercase();
+    let mut lower: Option<String> = None;
     for rule in rules {
         let matched = match &rule.matcher {
-            Matcher::Contains(needle) => lower.contains(needle),
+            Matcher::Contains(needle) => lower
+                .get_or_insert_with(|| clean_content.to_lowercase())
+                .contains(needle),
             Matcher::Regex(re) => re.is_match(clean_content),
         };
         if matched {
@@ -244,11 +250,12 @@ pub fn effective_detect_as<'a>(profile: &str, tool: &str, detect_as: &'a str) ->
     if !detect_as.is_empty() {
         return Cow::Borrowed(detect_as);
     }
+    let map = aliases().read().unwrap_or_else(|p| p.into_inner());
+    if map.is_empty() {
+        return Cow::Borrowed("");
+    }
     let profile = crate::session::config::effective_profile(profile);
-    aliases()
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&(profile, tool.to_string()))
+    map.get(&(profile, tool.to_string()))
         .map(|alias| Cow::Owned(alias.clone()))
         .unwrap_or(Cow::Borrowed(""))
 }

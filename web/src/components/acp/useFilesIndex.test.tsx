@@ -153,4 +153,79 @@ describe("useFilesIndex hook", () => {
     });
     expect(result.current.files).toEqual([]);
   });
+
+  function filesResponse(files: string[]) {
+    return { ok: true, json: async () => ({ files }) };
+  }
+
+  it("does not fetch and reports an empty, non-loading index for an empty sessionId", async () => {
+    const { result } = renderHook(() => useFilesIndex(""));
+    expect(result.current).toMatchObject({ files: [], loading: false, error: false });
+    // reload() on no session is a no-op rather than GET /api/sessions//acp/files.
+    act(() => result.current.reload());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current).toMatchObject({ files: [], loading: false, error: false });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a cached session's files after the 60s TTL expires (no stuck loading)", async () => {
+    // Fake only Date so TTL math is controllable while RTL's waitFor keeps
+    // real timers.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      fetchSpy.mockImplementation(async (url: string) =>
+        filesResponse(url.includes("/s-a/") ? ["a.txt"] : ["b.txt"]),
+      );
+      const { result, rerender } = renderHook(({ id }: { id: string }) => useFilesIndex(id), {
+        initialProps: { id: "s-a" },
+      });
+      await waitFor(() => expect(result.current.files).toEqual(["a.txt"]));
+      rerender({ id: "s-b" });
+      await waitFor(() => expect(result.current.files).toEqual(["b.txt"]));
+
+      // Switch back to the cached session: served from cache, no fetch.
+      rerender({ id: "s-a" });
+      expect(result.current).toMatchObject({ files: ["a.txt"], loading: false, error: false });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // TTL expires; an unrelated rerender must not flip to loading forever.
+      vi.setSystemTime(new Date("2026-01-01T00:01:01Z"));
+      rerender({ id: "s-a" });
+      expect(result.current).toMatchObject({ files: ["a.txt"], loading: false, error: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("scopes reload() to its session so other sessions keep using the cache", async () => {
+    fetchSpy.mockImplementation(async (url: string) => filesResponse(url.includes("/s-a/") ? ["a.txt"] : ["b.txt"]));
+    const { result, rerender } = renderHook(({ id }: { id: string }) => useFilesIndex(id), {
+      initialProps: { id: "s-a" },
+    });
+    await waitFor(() => expect(result.current.files).toEqual(["a.txt"]));
+    rerender({ id: "s-b" });
+    await waitFor(() => expect(result.current.files).toEqual(["b.txt"]));
+    rerender({ id: "s-a" });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Refresh s-a: forces exactly one re-fetch for s-a.
+    act(() => result.current.reload());
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(fetchSpy).toHaveBeenLastCalledWith("/api/sessions/s-a/acp/files");
+
+    // s-b is still cached: switching to it must not bypass the cache.
+    rerender({ id: "s-b" });
+    expect(result.current).toMatchObject({ files: ["b.txt"], loading: false });
+    // And s-a is served from the refreshed cache entry on the way back.
+    rerender({ id: "s-a" });
+    expect(result.current).toMatchObject({ files: ["a.txt"], loading: false });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
 });

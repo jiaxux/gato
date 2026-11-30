@@ -28,12 +28,11 @@ export function useDiffComments(sessionId: string | null): UseDiffCommentsResult
     sessionId ? loadComments(sessionId) : { ...EMPTY_STORAGE },
   );
 
-  // Track the latest state in a ref so save operations always have
-  // the current data without depending on state in effect deps.
+  // Track the latest state and whether it has unpersisted edits so save
+  // operations flush dirty data on session switch / unmount / pagehide without
+  // writing clean sessions or scheduling idle timers.
   const stateRef = useRef(state);
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
+  const dirtyRef = useRef(false);
   const [trackedSessionId, setTrackedSessionId] = useState(sessionId);
 
   // Render-time sync: reload from storage when sessionId changes.
@@ -42,34 +41,62 @@ export function useDiffComments(sessionId: string | null): UseDiffCommentsResult
     setState(sessionId ? loadComments(sessionId) : { ...EMPTY_STORAGE });
   }
 
-  // Debounced save to localStorage. A counter drives the effect so
-  // it re-runs when state changes, but we read the latest state via
-  // stateRef to avoid a direct state dependency.
+  // Debounced save to localStorage. A counter drives the effect so it re-runs
+  // on edits; clean mounts/switches skip scheduling a write timer entirely.
   const [saveCounter, setSaveCounter] = useState(0);
-  const bumpSave = useCallback(() => setSaveCounter((c) => c + 1), []);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    if (!sessionId) return;
-    debounceTimerRef.current = setTimeout(() => {
-      saveComments(sessionId, stateRef.current);
-    }, 200);
-    return () => {
-      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    };
-  }, [sessionId, saveCounter]);
 
-  // Flush any pending debounced write before the tab closes / hides
-  // so the user doesn't lose the last keystrokes on a refresh.
+  // Flush any pending dirty writes synchronously before tab close, hide,
+  // session switch, or unmount. Because React runs all effect cleanups before
+  // any new effect setups on commit, `stateRef.current` still holds the
+  // outgoing session's latest edits when this cleanup runs on a session switch.
   useEffect(() => {
     if (!sessionId) return;
-    const flush = () => saveComments(sessionId, stateRef.current);
+    const flush = () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (!dirtyRef.current) return;
+      dirtyRef.current = false;
+      saveComments(sessionId, stateRef.current);
+    };
     window.addEventListener("beforeunload", flush);
     window.addEventListener("pagehide", flush);
     return () => {
       window.removeEventListener("beforeunload", flush);
       window.removeEventListener("pagehide", flush);
+      flush();
     };
   }, [sessionId]);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  useEffect(() => {
+    if (!sessionId || !dirtyRef.current) return;
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      if (!dirtyRef.current) return;
+      dirtyRef.current = false;
+      saveComments(sessionId, stateRef.current);
+    }, 200);
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [sessionId, saveCounter]);
+
+  const mutate = useCallback((updater: (prev: DiffCommentsStorageV1) => DiffCommentsStorageV1) => {
+    const next = updater(stateRef.current);
+    stateRef.current = next;
+    dirtyRef.current = true;
+    setState(next);
+    setSaveCounter((c) => c + 1);
+  }, []);
 
   const addComment = useCallback(
     (draft: DiffCommentDraft): DiffComment => {
@@ -78,63 +105,56 @@ export function useDiffComments(sessionId: string | null): UseDiffCommentsResult
         createdAt: new Date().toISOString(),
         ...draft,
       };
-      setState((s) => ({ ...s, comments: [...s.comments, created] }));
-      bumpSave();
+      mutate((s) => ({ ...s, comments: [...s.comments, created] }));
       return created;
     },
-    [bumpSave],
+    [mutate],
   );
 
   const updateComment = useCallback(
     (id: string, body: string) => {
       const ts = new Date().toISOString();
-      setState((s) => ({
+      mutate((s) => ({
         ...s,
         comments: s.comments.map((c) => (c.id === id ? { ...c, body, updatedAt: ts } : c)),
       }));
-      bumpSave();
     },
-    [bumpSave],
+    [mutate],
   );
 
   const deleteComment = useCallback(
     (id: string) => {
-      setState((s) => ({
+      mutate((s) => ({
         ...s,
         comments: s.comments.filter((c) => c.id !== id),
       }));
-      bumpSave();
     },
-    [bumpSave],
+    [mutate],
   );
 
   const clearComments = useCallback(() => {
-    setState((s) => ({ ...s, comments: [] }));
-    bumpSave();
-  }, [bumpSave]);
+    mutate((s) => ({ ...s, comments: [] }));
+  }, [mutate]);
 
   const setClearAfterSend = useCallback(
     (v: boolean) => {
-      setState((s) => ({ ...s, clearAfterSend: v }));
-      bumpSave();
+      mutate((s) => ({ ...s, clearAfterSend: v }));
     },
-    [bumpSave],
+    [mutate],
   );
 
   const setIntroDraft = useCallback(
     (v: string) => {
-      setState((s) => ({ ...s, introDraft: v }));
-      bumpSave();
+      mutate((s) => ({ ...s, introDraft: v }));
     },
-    [bumpSave],
+    [mutate],
   );
 
   const setOutroDraft = useCallback(
     (v: string) => {
-      setState((s) => ({ ...s, outroDraft: v }));
-      bumpSave();
+      mutate((s) => ({ ...s, outroDraft: v }));
     },
-    [bumpSave],
+    [mutate],
   );
 
   return useMemo(
@@ -157,5 +177,17 @@ export function useDiffComments(sessionId: string | null): UseDiffCommentsResult
 }
 
 function cryptoRandomId(): string {
-  return globalThis.crypto.randomUUID();
+  const cryptoObj = globalThis.crypto;
+  if (typeof cryptoObj?.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  if (typeof cryptoObj?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+    bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }

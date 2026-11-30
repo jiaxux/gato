@@ -308,12 +308,13 @@ fn apply_https_credential(git: &GitIdentity, app_dir: &Path) -> Result<()> {
     };
 
     let path = app_dir.join(CREDENTIALS_FILE);
-    write_owner_only(&path, &credential_line(host, username, token))
-        .with_context(|| format!("writing {}", path.display()))?;
+    let line = credential_line(host, username, token)?;
+    write_owner_only(&path, &line).with_context(|| format!("writing {}", path.display()))?;
 
+    // Shell-quote the path because git passes `credential.helper` to a shell.
     git_config_global(
         "credential.helper",
-        &format!("store --file={}", path.display()),
+        &format!("store --file={}", shell_quote(&path)),
     )
 }
 
@@ -399,30 +400,34 @@ fn line_terminated(s: &str) -> String {
     format!("{}\n", s.trim_end())
 }
 
-/// A path as one POSIX shell word.
-///
-/// Single quotes alone are not enough: they do not protect a path that contains
-/// one, and `/home/o'connor/...` is a perfectly ordinary home directory. Ending
-/// the quoted run, escaping the apostrophe, and reopening is the standard way to
-/// spell it.
+/// A path as one POSIX shell word, reusing [`super::environment::shell_escape`].
 fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r#"'"'"'"#))
+    super::environment::shell_escape(&path.to_string_lossy())
 }
 
 /// One `.git-credentials` line: `https://user:token@host`.
 ///
-/// Both userinfo halves are percent-encoded, so a token containing `@` or `/`
-/// cannot corrupt the line (or silently authenticate against the wrong host).
-fn credential_line(host: &str, username: &str, token: &str) -> String {
+/// Rejects CR/LF/NUL in `host` (which could inject extra credential lines) and
+/// percent-encodes both userinfo halves so `@`, `/`, `\r`, or `\n` cannot
+/// corrupt the line or silently authenticate against the wrong host.
+fn credential_line(host: &str, username: &str, token: &str) -> Result<String> {
+    if host.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        bail!("credential_host contains forbidden control characters");
+    }
+    if username.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        || token.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+    {
+        bail!("credential username/token contains forbidden control characters");
+    }
     let (scheme, authority) = host
         .split_once("://")
         .unwrap_or(("https", host.trim_end_matches('/')));
     let user = utf8_percent_encode(username, NON_ALPHANUMERIC);
     let pass = utf8_percent_encode(token, NON_ALPHANUMERIC);
-    format!(
+    Ok(format!(
         "{scheme}://{user}:{pass}@{}\n",
         authority.trim_end_matches('/')
-    )
+    ))
 }
 
 /// Write a secret so it is owner-only from the moment it exists.
@@ -689,7 +694,7 @@ mod tests {
         );
         assert_eq!(
             shell_quote(Path::new("/home/o'connor/ssh/id")),
-            r#"'/home/o'"'"'connor/ssh/id'"#
+            r"'/home/o'\''connor/ssh/id'"
         );
 
         // What a shell actually makes of it: one word, spelled back exactly.
@@ -773,8 +778,15 @@ mod tests {
             (("github.com/", "u", "t"), "https://u:t@github.com\n"),
         ];
         for ((host, username, token), expected) in cases {
-            assert_eq!(credential_line(host, username, token), expected, "{host}");
+            assert_eq!(
+                credential_line(host, username, token).unwrap(),
+                expected,
+                "{host}"
+            );
         }
+        assert!(credential_line("https://github.com\nhttps://evil.com", "u", "t").is_err());
+        assert!(credential_line("https://github.com", "u\r\n", "t").is_err());
+        assert!(credential_line("https://github.com", "u", "t\n").is_err());
     }
 
     /// An origin can embed a token, and the bundle is stored and served, so the

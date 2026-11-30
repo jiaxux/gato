@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentInfo, ProfileInfo } from "../../../lib/types";
 import { fetchSettings } from "../../../lib/api";
 import { isAcpEligible } from "../../../lib/acpCapableTools";
@@ -97,16 +97,10 @@ function ViewPickerCard({
 }) {
   const sandboxedStructuredView = checked && sandboxEnabled;
   // Styled to match the sibling Core toggles (sandbox / auto-approve):
-  // a full-row clickable label, so the whole card is a hit target, not just
-  // the 12px switch. See #2101.
+  // a full-row native <label>, so clicking the row activates the child
+  // <button role="switch"> once without double-toggling. See #2101.
   return (
-    <label
-      className="mb-5 flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer"
-      onClick={(e) => {
-        if ((e.target as HTMLElement).closest('button[role="switch"]')) return;
-        onChange(!checked);
-      }}
-    >
+    <label className="mb-5 flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer">
       <div className="flex-1">
         <div className="text-sm font-medium text-text-primary">Structured view</div>
         <p className="text-xs text-text-dim mt-0.5 leading-snug">
@@ -160,6 +154,16 @@ export function AgentOptions({
   }).full;
   const extraArgsIgnored = willUseStructuredView && data.extraArgs.trim().length > 0;
 
+  const profileReqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      profileReqSeqRef.current += 1;
+    };
+  }, []);
+
   const handleProfileChange = useCallback(
     async (profileName: string) => {
       // If user had manual edits, confirm before overwriting
@@ -168,6 +172,7 @@ export function AgentOptions({
         if (!ok) return;
       }
 
+      const seq = ++profileReqSeqRef.current;
       onChange("profile", profileName);
 
       if (!profileName) return;
@@ -175,6 +180,7 @@ export function AgentOptions({
       // Load profile-resolved settings (global + profile overrides merged)
       try {
         const settings = await fetchSettings(profileName);
+        if (!mountedRef.current || seq !== profileReqSeqRef.current) return;
         if (settings) {
           const session = settings.session as Record<string, unknown> | undefined;
           const sandbox = settings.sandbox as Record<string, unknown> | undefined;
@@ -387,8 +393,9 @@ export function AgentOptions({
       {/* Core toggles */}
       <div className="space-y-2 mb-4">
         <label
-          className="flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer"
-          onClick={() => !(isHostOnly || !dockerAvailable) && onChange("sandboxEnabled", !data.sandboxEnabled)}
+          className={`flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg ${
+            isHostOnly || !dockerAvailable ? "cursor-not-allowed" : "cursor-pointer"
+          }`}
         >
           <div className="flex-1">
             <div className="text-sm font-medium text-text-primary">Run in a safe container</div>
@@ -402,20 +409,22 @@ export function AgentOptions({
             checked={data.sandboxEnabled}
             onChange={(v) => onChange("sandboxEnabled", v)}
             disabled={isHostOnly || !dockerAvailable}
+            label="Run in a safe container"
           />
         </label>
 
-        <label
-          className="flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer"
-          onClick={() => onChange("yoloMode", !data.yoloMode)}
-        >
+        <label className="flex items-center justify-between gap-3 p-3 bg-surface-900 border border-surface-700 rounded-lg cursor-pointer">
           <div className="flex-1">
             <div className="text-sm font-medium text-text-primary">Auto-approve actions</div>
             <div className="text-xs text-text-dim mt-0.5 leading-snug">
               Let the agent run commands without asking. Faster, less safe.
             </div>
           </div>
-          <Toggle checked={data.yoloMode} onChange={(v) => onChange("yoloMode", v)} />
+          <Toggle
+            checked={data.yoloMode}
+            onChange={(v) => onChange("yoloMode", v)}
+            label="Auto-approve actions"
+          />
         </label>
       </div>
 

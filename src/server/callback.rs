@@ -154,12 +154,19 @@ fn embedded_v4(ip: IpAddr) -> Option<std::net::Ipv4Addr> {
 }
 
 fn is_forbidden_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
     v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_unspecified()
+        || v4.is_broadcast()
         || v4.is_multicast()
         || is_cgnat_v4(v4)
+        // RFC 6890 "this network" (0.0.0.0/8), benchmarking (198.18.0.0/15),
+        // and reserved/Class E (240.0.0.0/4).
+        || o[0] == 0
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 240
 }
 
 /// Whether an IP is inside a range a callback must never reach: loopback,
@@ -279,7 +286,7 @@ pub fn spawn_consumer(state: Arc<AppState>) {
                 recv = rx.recv() => {
                     match recv {
                         Ok(change) => {
-                            handle_status_change(state.clone(), semaphore.clone(), change);
+                            handle_status_change(state.clone(), semaphore.clone(), change).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(target: "http.middleware", lagged = n, "callback: consumer lagged, skipped events");
@@ -299,7 +306,7 @@ pub fn spawn_consumer(state: Arc<AppState>) {
     });
 }
 
-fn handle_status_change(
+async fn handle_status_change(
     state: Arc<AppState>,
     semaphore: Arc<tokio::sync::Semaphore>,
     change: StatusChange,
@@ -307,11 +314,30 @@ fn handle_status_change(
     if !is_fire_worthy(change.new) {
         return;
     }
+    // Fast-path skip when this session has no `callback_url` configured:
+    // avoids bumping the global debounce map and spawning a 500ms sleep task
+    // on every Idle/Waiting/Error transition for ordinary sessions.
+    let has_callback = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .find(|i| i.id == change.instance_id)
+            .is_some_and(|i| i.callback_url.is_some())
+    };
+    if !has_callback {
+        return;
+    }
     let session_id = change.instance_id.clone();
     let generation = bump_debounce(&session_id);
 
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
+        tokio::select! {
+            _ = state.shutdown.cancelled() => {
+                let _ = claim_debounce(&session_id, generation);
+                return;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)) => {}
+        }
         // Superseded by a later transition within the debounce window? That
         // later transition owns firing (or dropping).
         if !claim_debounce(&session_id, generation) {
@@ -546,5 +572,24 @@ mod tests {
             !claim_debounce(session_id, gen2),
             "a fired generation must not be claimable twice"
         );
+    }
+
+    #[test]
+    fn forbidden_v4_rejects_this_network_broadcast_benchmark_and_reserved() {
+        for bad in [
+            "http://0.0.0.1/hook",
+            "http://255.255.255.255/hook",
+            "http://198.18.0.1/hook",
+            "http://198.19.255.254/hook",
+            "http://240.0.0.1/hook",
+            "http://[::ffff:0.0.0.1]/hook",
+            "http://[::ffff:255.255.255.255]/hook",
+        ] {
+            assert!(
+                validate_callback_url(bad).is_err(),
+                "{bad} must be rejected as a forbidden SSRF target"
+            );
+        }
+        assert!(validate_callback_url("https://203.0.113.5/hook").is_ok());
     }
 }

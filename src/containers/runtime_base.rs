@@ -345,12 +345,11 @@ impl RuntimeBase {
         let mut cmd = self.command();
         cmd.args(self.pull_prefix);
         cmd.arg(image);
-        cmd.stdin(Stdio::null());
         let start = Instant::now();
         tracing::info!(target: "containers.image", runtime = %self.name, %image, "pulling image");
-        let output = match crate::process::run_with_timeout(&mut cmd, PULL_TIMEOUT)? {
-            Some(output) => output,
-            None => {
+        let output = match self.probe_output_with_timeout(&mut cmd, PULL_TIMEOUT) {
+            Ok(output) => output,
+            Err(DockerError::IoError(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
                 let dur_ms = start.elapsed().as_millis() as u64;
                 tracing::warn!(
                     target: "containers.image",
@@ -366,23 +365,24 @@ impl RuntimeBase {
                     PULL_TIMEOUT.as_secs()
                 )));
             }
+            Err(e) => return Err(e),
         };
         let dur_ms = start.elapsed().as_millis() as u64;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let sanitized = sanitize_stderr(&stderr);
             tracing::warn!(
                 target: "containers.image",
                 runtime = %self.name,
                 %image,
                 duration_ms = dur_ms,
-                stderr_summary = %stderr.trim().chars().take(200).collect::<String>(),
+                stderr_summary = %sanitized.chars().take(200).collect::<String>(),
                 "image pull failed"
             );
             return Err(DockerError::ImageNotFound(format!(
                 "{}: {}",
-                image,
-                stderr.trim()
+                image, sanitized
             )));
         }
 
@@ -423,6 +423,15 @@ impl RuntimeBase {
         image: &str,
         config: &ContainerConfig,
     ) -> Vec<String> {
+        self.build_create_args_and_inherit(name, image, config).0
+    }
+
+    fn build_create_args_and_inherit(
+        &self,
+        name: &str,
+        image: &str,
+        config: &ContainerConfig,
+    ) -> (Vec<String>, Vec<(String, String)>) {
         let mut args = vec![
             "run".to_string(),
             "-d".to_string(),
@@ -487,7 +496,7 @@ impl RuntimeBase {
             }
         }
 
-        let (env_argv, _inherit) = docker_env_args(&config.environment);
+        let (env_argv, inherit) = docker_env_args(&config.environment);
         args.extend(env_argv);
 
         // Apple Container's `run` doesn't take Docker-style `--network` modes,
@@ -541,19 +550,18 @@ impl RuntimeBase {
         args.push("sleep".to_string());
         args.push("infinity".to_string());
 
-        args
+        (args, inherit)
     }
 
     /// Run the container creation command (after existence has already been checked by the caller).
     pub fn run_create(&self, name: &str, image: &str, config: &ContainerConfig) -> Result<String> {
-        let args = self.build_create_args(name, image, config);
+        let (args, inherit) = self.build_create_args_and_inherit(name, image, config);
         tracing::debug!(target: "containers.runtime", "{} create args: {}", self.name, args.join(" "));
 
         let mut cmd = self.command();
         cmd.args(&args);
         // Set inherited env vars on the child process so docker can read them
         // via `-e KEY` without the values appearing in argv
-        let (_, inherit) = docker_env_args(&config.environment);
         for (key, value) in inherit {
             cmd.env(key, value);
         }

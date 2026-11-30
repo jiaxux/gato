@@ -360,7 +360,7 @@ pub fn load_repo_config(project_path: &Path) -> Result<Option<RepoConfig>> {
 
     // Name what the repo asked for and will not get. Paths only: a dropped
     // command may carry secrets or terminal escape sequences.
-    let rejected = sanitize_repo_overrides(&config.overrides).1;
+    let (allowed, rejected) = sanitize_repo_overrides(&config.overrides);
     if !rejected.is_empty() {
         tracing::warn!(target: "session.store",
             path = %config_path.display(),
@@ -372,7 +372,8 @@ pub fn load_repo_config(project_path: &Path) -> Result<Option<RepoConfig>> {
     // Type-check the repo overrides by merging onto a default Config (the sparse
     // map accepts any JSON). A wrong-typed value surfaces as a load error here
     // rather than a merge-time panic; the caller degrades to profile config.
-    super::profile_config::validate_overrides_typecheck(&config.allowed_overrides())
+    let allowed_value = serde_json::Value::Object(allowed);
+    super::profile_config::validate_overrides_typecheck(&allowed_value)
         .with_context(|| format!("Invalid override in {}", config_path.display()))?;
 
     Ok(Some(config))
@@ -978,9 +979,6 @@ enum HookTarget<'a> {
 /// attached so the user's shell can still service prompts.
 #[derive(Clone, Copy, Default)]
 struct HookSpawnOpts {
-    /// Append `2>&1` to the shell command so stderr is captured alongside
-    /// stdout. Used by the streamed path that pipes a single fd to the UI.
-    merge_stderr: bool,
     /// Severs every channel a credential prompt could escape through.
     detach_tty: bool,
 }
@@ -1008,17 +1006,11 @@ fn build_hook_command(
     opts: HookSpawnOpts,
     extra_env: &[(&'static str, String)],
 ) -> std::process::Command {
-    let shell_cmd = if opts.merge_stderr {
-        format!("{} 2>&1", cmd)
-    } else {
-        cmd.to_string()
-    };
-
     let mut command = match target {
         HookTarget::Local { project_path } => {
             let shell = super::environment::user_shell();
             let mut command = std::process::Command::new(shell);
-            command.arg("-c").arg(shell_cmd).current_dir(project_path);
+            command.arg("-c").arg(cmd).current_dir(project_path);
             for (k, v) in extra_env {
                 command.env(k, v);
             }
@@ -1041,11 +1033,7 @@ fn build_hook_command(
                     command.arg("-e").arg(format!("{}={}", k, v));
                 }
             }
-            command
-                .arg(container_name)
-                .arg("bash")
-                .arg("-c")
-                .arg(&shell_cmd);
+            command.arg(container_name).arg("bash").arg("-c").arg(cmd);
             command
         }
     };
@@ -1200,12 +1188,18 @@ fn run_hook_with_timeout(
     let pid = child.id();
 
     let (tx, rx) = mpsc::channel::<std::io::Result<std::process::Output>>();
-    std::thread::Builder::new()
+    if let Err(spawn_err) = std::thread::Builder::new()
         .name(format!("aoe-hook-drain-{}", pid))
         .spawn(move || {
             let _ = tx.send(child.wait_with_output());
         })
-        .expect("hook drain thread spawn");
+    {
+        crate::process::kill_process_tree(pid);
+        return Err(anyhow::Error::from(spawn_err).context(format!(
+            "Failed to spawn hook drain thread for: {}",
+            cmd_label
+        )));
+    }
 
     match rx.recv_timeout(timeout) {
         Ok(Ok(output)) => Ok(output),
@@ -1256,34 +1250,82 @@ fn run_hooks_streamed(
         tracing::info!(target: "session.store", "Running hook (streamed): {}", cmd);
         let _ = progress_tx.send(HookProgress::Started(cmd.clone()));
 
-        let mut command = build_hook_command(
-            cmd,
-            target,
-            HookSpawnOpts {
-                merge_stderr: true,
-                detach_tty: true,
-            },
-            extra_env,
-        );
-        let mut child = command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to execute hook: {}", cmd))?;
+        let mut command =
+            build_hook_command(cmd, target, HookSpawnOpts { detach_tty: true }, extra_env);
 
         let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
         let mut total_lines = 0usize;
-        if let Some(stdout) = child.stdout.take() {
-            let reader = std::io::BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                total_lines += 1;
-                if tail.len() == ERROR_TAIL_LINES {
-                    tail.pop_front();
-                }
-                tail.push_back(line.clone());
-                let _ = progress_tx.send(HookProgress::Output(line));
+
+        let mut push_line = |line: String| {
+            total_lines += 1;
+            if tail.len() == ERROR_TAIL_LINES {
+                tail.pop_front();
             }
-        }
+            tail.push_back(line.clone());
+            let _ = progress_tx.send(HookProgress::Output(line));
+        };
+
+        // Merge stdout and stderr at the OS pipe level rather than splicing
+        // ` 2>&1` onto the command text, so compound commands (`a && b`),
+        // trailing `# comments`, and non-POSIX shells (`csh`, `tcsh`, `nu`)
+        // all stream both stdout and stderr accurately.
+        #[cfg(unix)]
+        let mut child = {
+            let (pipe_read, pipe_write) = nix::unistd::pipe()
+                .with_context(|| format!("Failed to create pipe for hook: {}", cmd))?;
+            let stderr_write = pipe_write
+                .try_clone()
+                .with_context(|| format!("Failed to clone pipe writer for hook: {}", cmd))?;
+            command
+                .stdout(std::process::Stdio::from(pipe_write))
+                .stderr(std::process::Stdio::from(stderr_write));
+            let child = command
+                .spawn()
+                .with_context(|| format!("Failed to execute hook: {}", cmd))?;
+            // Drop `command` before reading so the parent closes its copies of
+            // the pipe write ends and EOF is observed as soon as the child exits.
+            drop(command);
+            let reader = std::io::BufReader::new(std::fs::File::from(pipe_read));
+            for line in reader.lines().map_while(Result::ok) {
+                push_line(line);
+            }
+            child
+        };
+
+        #[cfg(not(unix))]
+        let mut child = {
+            let mut child = command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .with_context(|| format!("Failed to execute hook: {}", cmd))?;
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let (line_tx, line_rx) = mpsc::channel::<String>();
+            std::thread::scope(|s| {
+                if let Some(out) = stdout {
+                    let tx = line_tx.clone();
+                    s.spawn(move || {
+                        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                            let _ = tx.send(line);
+                        }
+                    });
+                }
+                if let Some(err) = stderr {
+                    let tx = line_tx.clone();
+                    s.spawn(move || {
+                        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                            let _ = tx.send(line);
+                        }
+                    });
+                }
+                drop(line_tx);
+                for line in line_rx {
+                    push_line(line);
+                }
+            });
+            child
+        };
 
         let status = child.wait()?;
         if !status.success() {
@@ -1488,10 +1530,7 @@ fn run_env_minting_hooks(
         let mut command = build_hook_command(
             cmd,
             &HookTarget::Local { project_path },
-            HookSpawnOpts {
-                merge_stderr: false,
-                detach_tty: true,
-            },
+            HookSpawnOpts { detach_tty: true },
             extra_env,
         );
         command.envs(session_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -1552,15 +1591,7 @@ fn run_hooks_best_effort(
 
     for cmd in commands {
         tracing::info!(target: "session.store", "Running hook (best-effort): {}", cmd);
-        let mut command = build_hook_command(
-            cmd,
-            target,
-            HookSpawnOpts {
-                merge_stderr: false,
-                detach_tty,
-            },
-            extra_env,
-        );
+        let mut command = build_hook_command(cmd, target, HookSpawnOpts { detach_tty }, extra_env);
         match command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1691,8 +1722,6 @@ pub const INIT_TEMPLATE: &str = r#"# Agent of Empires - Repository Configuration
 # default_tool = "claude"
 
 # [sandbox]
-# enabled_by_default = true
-# default_image = "ghcr.io/agent-of-empires/aoe-dev-sandbox:0.10"
 # List fields below replace (not append to) global settings when set:
 # environment = ["NODE_ENV", "DATABASE_URL"]
 # volume_ignores = ["node_modules", ".next"]
@@ -2639,7 +2668,12 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let _config: RepoConfig = toml::from_str(&uncommented).unwrap();
+        let config: RepoConfig = toml::from_str(&uncommented).unwrap();
+        let (_, rejected) = sanitize_repo_overrides(&config.overrides);
+        assert!(
+            rejected.is_empty(),
+            "INIT_TEMPLATE must not advertise repo-denied keys: {rejected:?}"
+        );
     }
 
     #[test]
@@ -2913,10 +2947,7 @@ trusted_at = "2026-01-31T00:00:00Z"
         let detached = build_hook_command(
             "git clone https://example.com/repo",
             &target,
-            HookSpawnOpts {
-                merge_stderr: true,
-                detach_tty: true,
-            },
+            HookSpawnOpts { detach_tty: true },
             &[],
         );
         let args: Vec<String> = detached
@@ -3142,6 +3173,41 @@ trusted_at = "2026-01-31T00:00:00Z"
             has_pair("AOE_SESSION_TITLE", "My Title"),
             "expected (-e, AOE_SESSION_TITLE=My Title) pair as single argv element, got: {:?}",
             args
+        );
+    }
+
+    #[test]
+    fn streamed_hook_captures_stderr_from_compound_commands_and_trailing_comments() {
+        let Some(_shell) = pin_host_shell() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let commands = vec![
+            "echo err-first >&2 && echo out-second".to_string(),
+            "echo err-comment >&2 # trailing comment".to_string(),
+        ];
+        execute_hooks_streamed(&commands, tmp.path(), &tx, &[]).unwrap();
+        drop(tx);
+
+        let lines: Vec<String> = rx
+            .into_iter()
+            .filter_map(|p| match p {
+                HookProgress::Output(line) => Some(line),
+                HookProgress::Started(_) => None,
+            })
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.contains("err-first")),
+            "stderr from first command in `&&` chain must be captured: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("out-second")),
+            "stdout from second command in `&&` chain must be captured: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("err-comment")),
+            "stderr from command with trailing `# comment` must be captured: {lines:?}"
         );
     }
 }

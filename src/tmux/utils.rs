@@ -9,9 +9,11 @@ use std::sync::OnceLock;
 
 pub(crate) const PANE_ENV_FILE_PREFIX: &str = "aoe-pane-env-";
 
-pub fn strip_ansi(content: &str) -> String {
+/// Strip ANSI CSI and OSC escape sequences, borrowing the input with zero heap
+/// allocations when no ESC (`0x1b`) byte is present.
+pub fn strip_ansi_cow(content: &str) -> std::borrow::Cow<'_, str> {
     if !content.contains('\x1b') {
-        return content.to_string();
+        return std::borrow::Cow::Borrowed(content);
     }
 
     let mut current: std::borrow::Cow<'_, str> = if content.contains("\x1b]") {
@@ -20,9 +22,9 @@ pub fn strip_ansi(content: &str) -> String {
         std::borrow::Cow::Borrowed(content)
     };
 
-    // Strip CSI sequences (`\x1b[...<ascii_alphabetic>`) in linear time rather
-    // than re-allocating the entire buffer per escape. Re-runs only if splicing
-    // exposed a newly adjacent `\x1b[` (effectively never in real pane output).
+    // Strip CSI sequences (`\x1b[...<final byte 0x40..=0x7E>`) per ECMA-48 in
+    // linear time rather than re-allocating the entire buffer per escape.
+    // Re-runs only if splicing exposed a newly adjacent `\x1b[`.
     while current.contains("\x1b[") {
         let mut out = String::with_capacity(current.len());
         let mut remaining = current.as_ref();
@@ -30,7 +32,7 @@ pub fn strip_ansi(content: &str) -> String {
             out.push_str(&remaining[..start]);
             let rest = &remaining[start + 2..];
             let end_offset = rest
-                .find(|c: char| c.is_ascii_alphabetic())
+                .find(|c: char| matches!(c, '@'..='~'))
                 .map(|i| i + 1)
                 .unwrap_or(rest.len());
             remaining = &rest[end_offset..];
@@ -41,7 +43,7 @@ pub fn strip_ansi(content: &str) -> String {
 
     // Strip BEL-terminated OSC sequences (`\x1b]...\x07`) in a single pass.
     if !current.contains("\x1b]") {
-        return current.into_owned();
+        return current;
     }
     let mut result = String::with_capacity(current.len());
     let mut remaining = current.as_ref();
@@ -54,7 +56,11 @@ pub fn strip_ansi(content: &str) -> String {
         }
     }
     result.push_str(remaining);
-    result
+    std::borrow::Cow::Owned(result)
+}
+
+pub fn strip_ansi(content: &str) -> String {
+    strip_ansi_cow(content).into_owned()
 }
 
 /// Only targets ST-terminated (`\x1b\\`) OSC sequences; BEL-terminated ones
@@ -302,10 +308,38 @@ pub(crate) fn exact_session_target(name: &str) -> Option<String> {
     }
 }
 
+/// Build an exact-match target for the first window (`=<session>:^`), rejecting
+/// empty or whitespace-only session names.
+pub(crate) fn exact_window_target(session_name: &str) -> Option<String> {
+    exact_session_target(session_name).map(|target| format!("{target}:^"))
+}
+
 /// Build an exact-match target for the first window's first pane
 /// (`=<session>:^.0`), rejecting empty or whitespace-only session names.
 pub(crate) fn exact_pane_target(session_name: &str) -> Option<String> {
     exact_session_target(session_name).map(|target| format!("{target}:^.0"))
+}
+
+/// Attach to an exact tmux session target (`=<session>`), using `switch-client`
+/// with fallback to `attach-session` when `$TMUX` is set (handling terminals
+/// spawned from within tmux that are not themselves a tmux client).
+pub(crate) fn attach_tmux_session(session_name: &str) -> Result<std::process::ExitStatus> {
+    let Some(target) = exact_session_target(session_name) else {
+        bail!("invalid empty tmux session name");
+    };
+    if std::env::var("TMUX").is_ok() {
+        let status = crate::tmux::tmux_command()
+            .args(["switch-client", "-t", &target])
+            .status()?;
+        if status.success() {
+            return Ok(status);
+        }
+        // Fall back to attach-session if switch-client fails (e.g. terminal
+        // spawned from within tmux via `open -a Terminal`).
+    }
+    Ok(crate::tmux::tmux_command()
+        .args(["attach-session", "-t", &target])
+        .status()?)
 }
 
 pub fn probe_pane(session_name: &str) -> PaneProbe {
@@ -1135,13 +1169,7 @@ mod tests {
         );
     }
 
-    fn tmux_available() -> bool {
-        crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
+    use super::super::test_helpers::tmux_available;
 
     // Serialized like every test that talks to the shared tmux server: a
     // non-serial test that kills the server's last session makes the server
@@ -1321,5 +1349,30 @@ mod pane_probe_tests {
     fn probe_pane_rejects_an_empty_session_name() {
         assert_eq!(probe_pane(""), PaneProbe::Missing);
         assert!(!is_pane_dead(""));
+    }
+
+    #[test]
+    fn strip_ansi_stops_on_ecma48_final_bytes_tilde_and_at_and_borrows_plain() {
+        assert_eq!(strip_ansi("\x1b[200~hello\x1b[201~"), "hello");
+        assert_eq!(strip_ansi("prefix\x1b[3@world"), "prefixworld");
+        assert_eq!(strip_ansi("\x1b[1;32mok\x1b[0m"), "ok");
+        assert!(matches!(
+            strip_ansi_cow("plain text without escapes"),
+            std::borrow::Cow::Borrowed("plain text without escapes")
+        ));
+    }
+
+    #[test]
+    fn exact_window_target_prefixes_equals_and_rejects_empty() {
+        assert_eq!(exact_window_target(""), None);
+        assert_eq!(exact_window_target("   "), None);
+        assert_eq!(
+            exact_window_target("aoe_term_foo_12345678").as_deref(),
+            Some("=aoe_term_foo_12345678:^")
+        );
+        assert_eq!(
+            exact_window_target("=aoe_term_foo_12345678").as_deref(),
+            Some("=aoe_term_foo_12345678:^")
+        );
     }
 }

@@ -377,36 +377,67 @@ fn session_details(inst: &Instance, profile: &str) -> SessionDetails {
     }
 }
 
+/// Returns `true` only for session subcommands that genuinely require a Tokio
+/// runtime (`restart --all` parallel JoinSet, `rename` spawn_blocking). All
+/// other 21 session subcommands execute synchronously without booting Tokio.
+pub fn command_needs_async(command: &SessionCommands) -> bool {
+    matches!(
+        command,
+        SessionCommands::Restart(RestartArgs { all: true, .. }) | SessionCommands::Rename(_)
+    )
+}
+
 #[tracing::instrument(target = "cli.session", skip_all, fields(profile = %profile))]
-pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
+pub fn run_sync(profile: &str, command: SessionCommands) -> Result<()> {
     match command {
-        SessionCommands::Start(args) => start_session(profile, args).await,
-        SessionCommands::Stop(args) => stop_session(profile, args).await,
-        SessionCommands::Restart(args) => restart_session_dispatch(profile, args).await,
-        SessionCommands::Attach(args) => attach_session(profile, args).await,
-        SessionCommands::Show(args) => show_session(profile, args).await,
-        SessionCommands::Capture(args) => capture_session(profile, args).await,
-        SessionCommands::Rename(args) => rename_session(profile, args).await,
-        SessionCommands::SetWorktreeName(args) => set_worktree_name(profile, args).await,
-        SessionCommands::Current(args) => current_session(args).await,
-        SessionCommands::SetSessionId(args) => set_session_id(profile, args).await,
-        SessionCommands::AddProject(args) => add_project(profile, args).await,
-        SessionCommands::SetBase(args) => set_base(profile, args).await,
-        SessionCommands::Snooze(args) => snooze_session(profile, args).await,
-        SessionCommands::Unsnooze(args) => unsnooze_session(profile, args).await,
-        SessionCommands::Favorite(args) => favorite_session(profile, args).await,
-        SessionCommands::Unfavorite(args) => unfavorite_session(profile, args).await,
-        SessionCommands::Color(args) => set_color_session(profile, args).await,
-        SessionCommands::Archive(args) => archive_session(profile, args).await,
-        SessionCommands::Unarchive(args) => unarchive_session(profile, args).await,
-        SessionCommands::Restore(args) => restore_session(profile, args).await,
-        SessionCommands::Import(args) => import_sessions(profile, args).await,
-        SessionCommands::ListTrash => list_trash(profile).await,
-        SessionCommands::EmptyTrash => empty_trash(profile).await,
+        SessionCommands::Start(args) => start_session(profile, args),
+        SessionCommands::Stop(args) => stop_session(profile, args),
+        SessionCommands::Restart(args) => {
+            if args.all {
+                bail!("internal error: `session restart --all` must run on async path");
+            }
+            let identifier = args
+                .identifier
+                .ok_or_else(|| anyhow::anyhow!("session identifier required (or pass --all)"))?;
+            restart_session(profile, SessionIdArgs { identifier })
+        }
+        SessionCommands::Attach(args) => attach_session(profile, args),
+        SessionCommands::Show(args) => show_session(profile, args),
+        SessionCommands::Capture(args) => capture_session(profile, args),
+        SessionCommands::Rename(_) => {
+            bail!("internal error: `session rename` must run on async path")
+        }
+        SessionCommands::SetWorktreeName(args) => set_worktree_name(profile, args),
+        SessionCommands::Current(args) => current_session(args),
+        SessionCommands::SetSessionId(args) => set_session_id(profile, args),
+        SessionCommands::AddProject(args) => add_project(profile, args),
+        SessionCommands::SetBase(args) => set_base(profile, args),
+        SessionCommands::Snooze(args) => snooze_session(profile, args),
+        SessionCommands::Unsnooze(args) => unsnooze_session(profile, args),
+        SessionCommands::Favorite(args) => favorite_session(profile, args),
+        SessionCommands::Unfavorite(args) => unfavorite_session(profile, args),
+        SessionCommands::Color(args) => set_color_session(profile, args),
+        SessionCommands::Archive(args) => archive_session(profile, args),
+        SessionCommands::Unarchive(args) => unarchive_session(profile, args),
+        SessionCommands::Restore(args) => restore_session(profile, args),
+        SessionCommands::Import(args) => import_sessions(profile, args),
+        SessionCommands::ListTrash => list_trash(profile),
+        SessionCommands::EmptyTrash => empty_trash(profile),
     }
 }
 
-async fn favorite_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+#[tracing::instrument(target = "cli.session", skip_all, fields(profile = %profile))]
+pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
+    match command {
+        SessionCommands::Restart(args) if args.all => {
+            restart_all_sessions(profile, args.parallel).await
+        }
+        SessionCommands::Rename(args) => rename_session(profile, args).await,
+        other => run_sync(profile, other),
+    }
+}
+
+fn favorite_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let title = storage.update(|instances, _groups| {
         super::patch_instance(instances, &args.identifier, |inst| {
@@ -418,7 +449,7 @@ async fn favorite_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     Ok(())
 }
 
-async fn unfavorite_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+fn unfavorite_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let title = storage.update(|instances, _groups| {
         super::patch_instance(instances, &args.identifier, |inst| {
@@ -430,7 +461,7 @@ async fn unfavorite_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     Ok(())
 }
 
-async fn set_color_session(profile: &str, args: SetColorArgs) -> Result<()> {
+fn set_color_session(profile: &str, args: SetColorArgs) -> Result<()> {
     // `none`/`clear`/empty clears the label; anything else must be a palette
     // member (validated inside `Instance::set_color`).
     let normalized = args.color.trim().to_lowercase();
@@ -439,7 +470,7 @@ async fn set_color_session(profile: &str, args: SetColorArgs) -> Result<()> {
         other => Some(other.to_string()),
     };
 
-    let storage = Storage::new_unwatched(profile)?;
+    let storage = Storage::open_unwatched(profile)?;
     let (title, color) = storage.update(|instances, _groups| {
         super::patch_instance(instances, &args.identifier, |inst| {
             inst.set_color(new_color.clone())
@@ -455,7 +486,7 @@ async fn set_color_session(profile: &str, args: SetColorArgs) -> Result<()> {
     Ok(())
 }
 
-async fn archive_session(profile: &str, args: ArchiveArgs) -> Result<()> {
+fn archive_session(profile: &str, args: ArchiveArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
     // Phase 1 (unlocked): resolve identifier.
@@ -498,7 +529,7 @@ async fn archive_session(profile: &str, args: ArchiveArgs) -> Result<()> {
     }
 }
 
-async fn unarchive_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+fn unarchive_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let title = storage.update(|instances, _groups| {
         super::patch_instance(instances, &args.identifier, |inst| {
@@ -510,7 +541,7 @@ async fn unarchive_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     Ok(())
 }
 
-async fn restore_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+fn restore_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
     // Resolve within the trashed subset only. The CLI advertises the argument
@@ -596,7 +627,7 @@ fn release_restore_reservation(storage: &Storage, restore_id: &str, generation: 
     });
 }
 
-async fn list_trash(profile: &str) -> Result<()> {
+fn list_trash(profile: &str) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let (instances, _groups) = storage.load_with_groups()?;
     let trashed: Vec<_> = instances.iter().filter(|i| i.is_trashed()).collect();
@@ -615,7 +646,20 @@ async fn list_trash(profile: &str) -> Result<()> {
     Ok(())
 }
 
-async fn empty_trash(profile: &str) -> Result<()> {
+/// Aggregated `empty-trash` outcome across per-session purge transactions.
+/// Named rather than positional because every field is a `usize`.
+struct EmptyTrashOutcome {
+    /// Successfully-purged rows dropped from storage.
+    removed: usize,
+    /// Rows a peer restored AFTER our teardown began (orphan-risk; the caller
+    /// warns). Kept, not dropped.
+    restored_after_teardown: usize,
+    /// Rows WE claimed whose teardown/transcript purge failed and are still
+    /// trashed: genuinely kept for retry (distinct from peer restores).
+    kept_for_retry: usize,
+}
+
+fn empty_trash(profile: &str) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
     // Snapshot the trashed sessions. Each row's selected-profile lifecycle
@@ -709,7 +753,7 @@ async fn empty_trash(profile: &str) -> Result<()> {
             crate::session::deletion::DeletionDisposition::AlreadyGone => {}
         }
     }
-    let outcome = super::EmptyTrashOutcome {
+    let outcome = EmptyTrashOutcome {
         removed,
         restored_after_teardown,
         kept_for_retry,
@@ -755,7 +799,7 @@ async fn empty_trash(profile: &str) -> Result<()> {
     Ok(())
 }
 
-async fn snooze_session(profile: &str, args: SnoozeArgs) -> Result<()> {
+fn snooze_session(profile: &str, args: SnoozeArgs) -> Result<()> {
     let config = crate::session::profile_config::resolve_config(profile)?;
 
     // `--minutes` overrides the profile default; otherwise use the
@@ -779,7 +823,7 @@ async fn snooze_session(profile: &str, args: SnoozeArgs) -> Result<()> {
     Ok(())
 }
 
-async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let title = storage.update(|instances, _groups| {
         super::patch_instance(instances, &args.identifier, |inst| {
@@ -791,7 +835,7 @@ async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     Ok(())
 }
 
-async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
     // Phase 1 (unlocked): snapshot the target by identifier, rehydrate
@@ -976,7 +1020,7 @@ fn apply_import_mode(
     inst.resume_intent = ResumeIntent::Use(s.session_id.clone());
 }
 
-async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
+fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     use crate::session::claude_import::{scan_sessions, sessions_under_paths, MAX_SESSIONS};
 
     #[cfg(feature = "serve")]
@@ -1073,12 +1117,12 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
             }
             let inst = build_import_instance(s, structured, &group);
             ids.push(inst.id.clone());
-            all_instances.push(inst.clone());
-            if !inst.group_path.is_empty() {
-                let mut tree = GroupTree::new_with_groups(all_instances, groups);
-                tree.create_group(&inst.group_path);
-                *groups = tree.get_all_groups();
-            }
+            all_instances.push(inst);
+        }
+        if !ids.is_empty() && !group.is_empty() {
+            let mut tree = GroupTree::new_with_groups(all_instances, groups);
+            tree.create_group(&group);
+            *groups = tree.get_all_groups();
         }
         Ok(ids)
     })?;
@@ -1116,7 +1160,7 @@ fn launch_imported(profile: &str, ids: &[String]) -> Result<()> {
             continue;
         };
         let mut working = inst.clone();
-        working.source_profile = profile.to_string();
+        working.source_profile = storage.profile().to_string();
         // See `start_session`: a cleared sid whose rollout is still newest on
         // disk would be re-adopted by the drain below.
         let prior_sid = working.agent_session_id.clone();
@@ -1155,7 +1199,7 @@ fn launch_imported(profile: &str, ids: &[String]) -> Result<()> {
 /// "Session is not running" against a container whose state cannot be
 /// confirmed. The `warn!` for the Unknown case is emitted inside
 /// [`crate::session::Instance::stop`], so this call site does not re-warn.
-async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
     // Resolve the identifier before the lifecycle-locked shutdown.
@@ -1201,16 +1245,6 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     Ok(())
 }
 
-async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()> {
-    if args.all {
-        return restart_all_sessions(profile, args.parallel).await;
-    }
-    let identifier = args
-        .identifier
-        .ok_or_else(|| anyhow::anyhow!("session identifier required (or pass --all)"))?;
-    restart_session(profile, SessionIdArgs { identifier }).await
-}
-
 async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
@@ -1220,7 +1254,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     let (instances, _groups) = storage.load_with_groups()?;
     let target_ids = pick_targets_for_restart_all(&instances);
     if target_ids.is_empty() {
-        println!("No sessions to restart in profile '{}'.", profile);
+        println!("No sessions to restart in profile '{}'.", storage.profile());
         return Ok(());
     }
 
@@ -1237,7 +1271,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     for id in &target_ids {
         if let Some(inst) = instances.iter().find(|i| &i.id == id) {
             let mut clone = inst.clone();
-            clone.source_profile = profile.to_string();
+            clone.source_profile = storage.profile().to_string();
             targets.push(clone);
         }
     }
@@ -1390,6 +1424,7 @@ fn pick_targets_for_restart_all(instances: &[crate::session::Instance]) -> Vec<S
     use crate::session::Status;
     instances
         .iter()
+        .filter(|i| !i.is_trashed())
         .filter(|i| !matches!(i.status, Status::Deleting | Status::Creating))
         .filter(|_i| {
             #[cfg(feature = "serve")]
@@ -1405,7 +1440,7 @@ fn pick_targets_for_restart_all(instances: &[crate::session::Instance]) -> Vec<S
         .collect()
 }
 
-async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
     // Phase 1 (unlocked): snapshot the target by identifier and
@@ -1414,7 +1449,7 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let inst = super::resolve_session(&args.identifier, &instances)?;
     bail_if_acp(inst, "restart")?;
     let mut working = inst.clone();
-    working.source_profile = profile.to_string();
+    working.source_profile = storage.profile().to_string();
 
     // Snapshot the sid before `restart_with_size` clears it on a forced-fresh
     // path: the abandoned rollout lingers and stays newest-by-mtime, so the
@@ -1530,7 +1565,7 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     Ok(())
 }
 
-async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let (instances, _) = storage.load_with_groups()?;
 
@@ -1566,26 +1601,31 @@ fn detect_current_mux_session_name() -> Option<String> {
         .and_then(|_| crate::tmux::get_current_session_name())
 }
 
-async fn show_session(profile: &str, args: ShowArgs) -> Result<()> {
+/// Resolve an explicit session identifier, or auto-detect the current session
+/// from native mux (`$GATO_MUX_SESSION`) or tmux (`$TMUX_PANE`) when omitted.
+fn resolve_session_or_current<'a>(
+    identifier: Option<&str>,
+    instances: &'a [crate::session::Instance],
+) -> Result<&'a crate::session::Instance> {
+    if let Some(id) = identifier {
+        return super::resolve_session(id, instances);
+    }
+    let Some(session_name) = detect_current_mux_session_name() else {
+        bail!(
+            "Not in a Gato or tmux session. Specify a session ID or run inside a managed session."
+        );
+    };
+    instances
+        .iter()
+        .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
+        .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))
+}
+
+fn show_session(profile: &str, args: ShowArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let (instances, _) = storage.load_with_groups()?;
 
-    let mut inst = if let Some(id) = &args.identifier {
-        super::resolve_session(id, &instances)?.clone()
-    } else {
-        // Auto-detect from native mux (`$GATO_MUX_SESSION`) or tmux (`$TMUX_PANE`)
-        let current_session = detect_current_mux_session_name();
-
-        if let Some(session_name) = current_session {
-            instances
-                .iter()
-                .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))?
-                .clone()
-        } else {
-            bail!("Not in a Gato or tmux session. Specify a session ID or run inside a managed session.");
-        }
-    };
+    let mut inst = resolve_session_or_current(args.identifier.as_deref(), &instances)?.clone();
     inst.source_profile = storage.profile().to_string();
 
     // Resolving the profile config installs the declarative status-rule
@@ -1629,24 +1669,11 @@ async fn show_session(profile: &str, args: ShowArgs) -> Result<()> {
     Ok(())
 }
 
-async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
+fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let (instances, _) = storage.load_with_groups()?;
 
-    let inst = if let Some(id) = &args.identifier {
-        super::resolve_session(id, &instances)?
-    } else {
-        let current_session = detect_current_mux_session_name();
-
-        if let Some(session_name) = current_session {
-            instances
-                .iter()
-                .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))?
-        } else {
-            bail!("Not in a Gato or tmux session. Specify a session ID or run inside a managed session.");
-        }
-    };
+    let inst = resolve_session_or_current(args.identifier.as_deref(), &instances)?;
 
     // Resolving the profile config installs the declarative status-rule
     // registry for this profile; the status detection below never loads config
@@ -1676,6 +1703,10 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
             } else {
                 hook_status
             }
+        } else if args.lines >= 50 {
+            // Already captured >= 50 lines above; detect status directly
+            // without issuing a second `capture_pane(50)` call.
+            crate::tmux::detect_status_from_content_in(profile, &raw, &detection_tool)
         } else {
             tmux_session
                 .detect_status(profile, &detection_tool)
@@ -1729,21 +1760,7 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
     // no identifier given) and the old/new title pair so we can do the
     // tmux rename outside the storage flock.
     let (instances, _groups) = storage.load_with_groups()?;
-    let inst = if let Some(id) = &args.identifier {
-        super::resolve_session(id, &instances)?.clone()
-    } else {
-        let current_session = detect_current_mux_session_name();
-
-        if let Some(session_name) = current_session {
-            instances
-                .iter()
-                .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))?
-        } else {
-            bail!("Not in a Gato or tmux session. Specify a session ID or run inside a managed session.");
-        }
-    };
+    let inst = resolve_session_or_current(args.identifier.as_deref(), &instances)?.clone();
 
     let id = inst.id.clone();
     let title_requested = args.title.is_some();
@@ -2497,22 +2514,10 @@ mod rename_tests {
     }
 }
 
-async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<()> {
+fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let (instances, _groups) = storage.load_with_groups()?;
-    let inst = if let Some(id) = &args.identifier {
-        super::resolve_session(id, &instances)?
-    } else {
-        let current_session = detect_current_mux_session_name();
-        if let Some(session_name) = current_session {
-            instances
-                .iter()
-                .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
-                .ok_or_else(|| anyhow::anyhow!("Current session is not a Gato session"))?
-        } else {
-            bail!("Not in a Gato or tmux session. Specify a session ID or run inside a managed session.");
-        }
-    };
+    let inst = resolve_session_or_current(args.identifier.as_deref(), &instances)?;
 
     let id = inst.id.clone();
     let _identity_lock = acquire_session_identity_lock()?;
@@ -2558,6 +2563,7 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
     // a still-running session is unsafe. Recompute from live tmux state before
     // enforcing the guard.
     let mut live = inst.clone();
+    live.source_profile = storage.profile().to_string();
     crate::tmux::refresh_session_cache();
     live.update_status();
     // A sandbox container keeps the worktree dir mounted even while the agent
@@ -2628,7 +2634,7 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
     Ok(())
 }
 
-async fn current_session(args: CurrentArgs) -> Result<()> {
+fn current_session(args: CurrentArgs) -> Result<()> {
     // Auto-detect profile and session via `$AOE_INSTANCE_ID` first (works in
     // tmux, subshells, ACP workers, and containers), then `$TMUX_PANE`.
     let found = crate::session::chat::detect_current_session_across_profiles()?;
@@ -2672,7 +2678,7 @@ async fn current_session(args: CurrentArgs) -> Result<()> {
     bail!("Current session is not a Gato session")
 }
 
-async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
+fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
     let new_intent = if args.session_id.trim().is_empty() {
         crate::session::ResumeIntent::Cleared
     } else {
@@ -2747,7 +2753,7 @@ async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
 /// same restart marker `aoe acp restart` uses, because the supervisor lives in
 /// `aoe serve`; the marker is written after the persist so the daemon cannot
 /// respawn the worker into the directory the conversion is moving.
-async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
+fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
     let instances = storage.load()?;
     let inst = super::resolve_session(&args.identifier, &instances)?;
@@ -2756,12 +2762,16 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
     let is_sandboxed = inst.is_sandboxed();
 
     // Attaching restarts the agent, so a turn in flight would lose its reply (or,
-    // in `Waiting`, a pending approval). The daemon refuses this on the
-    // event-log probe; the CLI has no handle on that store, so it uses the status
-    // set `blocks_worktree_edit` encodes for exactly this class of operation. The
-    // unambiguous states (Creating, Deleting, trashed, archived) are refused in
-    // `attach_project::plan`, shared with every other surface.
-    if inst.status.blocks_worktree_edit() {
+    // in `Waiting`, a pending approval). Persisted disk status can lag the real
+    // tmux pane, so refresh live status before checking `blocks_worktree_edit`.
+    // The unambiguous states (Creating, Deleting, trashed, archived) are refused
+    // in `attach_project::plan`, shared with every other surface.
+    crate::session::profile_config::resolve_config_or_warn(storage.profile());
+    let mut live = inst.clone();
+    live.source_profile = storage.profile().to_string();
+    crate::tmux::refresh_session_cache();
+    live.update_status();
+    if live.status.blocks_worktree_edit() {
         bail!(
             "'{title}' has a turn in flight and attaching restarts the agent. Wait for it to \
              finish, or stop the session first."
@@ -2849,7 +2859,7 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
     Ok(())
 }
 
-async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
+fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
     if !args.clear && args.branch.is_none() {
         bail!("Provide a branch ref or pass --clear to remove the override.");
     }
@@ -3187,7 +3197,9 @@ mod target_filter_tests {
     }
 
     #[test]
-    fn skips_deleting_and_creating() {
+    fn skips_deleting_creating_and_trashed() {
+        let mut trashed = instance_with_status("trashed", Status::Stopped);
+        trashed.trash();
         let instances = vec![
             instance_with_status("running", Status::Running),
             instance_with_status("idle", Status::Idle),
@@ -3198,6 +3210,7 @@ mod target_filter_tests {
             instance_with_status("unknown", Status::Unknown),
             instance_with_status("deleting", Status::Deleting),
             instance_with_status("creating", Status::Creating),
+            trashed,
         ];
         let mut picked = pick_targets_for_restart_all(&instances);
         picked.sort();
@@ -3225,15 +3238,11 @@ mod set_session_id_tests {
     use super::{set_session_id, SetSessionIdArgs};
     use crate::session::{Instance, ResumeIntent, Storage};
     use serial_test::serial;
-    use tempfile::tempdir;
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn set_session_id_clears_resume_probe_failed_marker() {
-        let temp = tempdir().unwrap();
-        std::env::set_var("HOME", temp.path());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        std::env::set_var("XDG_CONFIG_HOME", temp.path().join(".config"));
+    fn set_session_id_clears_resume_probe_failed_marker() {
+        let _guard = crate::session::test_support::isolate_app_dir();
 
         let storage = Storage::new_unwatched("set-sid-clear-marker").unwrap();
         let mut inst = Instance::new("marked_session", "/tmp/x");
@@ -3258,7 +3267,6 @@ mod set_session_id_tests {
                 session_id: "22222222-2222-2222-2222-222222222222".to_string(),
             },
         )
-        .await
         .unwrap();
 
         let loaded = storage.load().unwrap();
@@ -3276,9 +3284,8 @@ mod set_color_tests {
     use super::{set_color_session, SetColorArgs};
     use crate::session::{Instance, Storage};
     use serial_test::serial;
-    use tempfile::tempdir;
 
-    async fn seed(profile: &str) -> (Storage, String) {
+    fn seed(profile: &str) -> (Storage, String) {
         let storage = Storage::new_unwatched(profile).unwrap();
         let inst = Instance::new("color_session", "/tmp/x");
         let id = inst.id.clone();
@@ -3295,15 +3302,12 @@ mod set_color_tests {
         (storage, id)
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn set_color_persists_palette_value_and_clears() {
-        let temp = tempdir().unwrap();
-        std::env::set_var("HOME", temp.path());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        std::env::set_var("XDG_CONFIG_HOME", temp.path().join(".config"));
+    fn set_color_persists_palette_value_and_clears() {
+        let _guard = crate::session::test_support::isolate_app_dir();
 
-        let (storage, id) = seed("set-color-ok").await;
+        let (storage, id) = seed("set-color-ok");
 
         set_color_session(
             "set-color-ok",
@@ -3312,7 +3316,6 @@ mod set_color_tests {
                 color: "Red".to_string(), // case-insensitive
             },
         )
-        .await
         .unwrap();
         let loaded = storage.load().unwrap();
         assert_eq!(
@@ -3327,21 +3330,17 @@ mod set_color_tests {
                 color: "none".to_string(),
             },
         )
-        .await
         .unwrap();
         let loaded = storage.load().unwrap();
         assert_eq!(loaded.iter().find(|i| i.id == id).unwrap().color, None);
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn set_color_rejects_unknown_color() {
-        let temp = tempdir().unwrap();
-        std::env::set_var("HOME", temp.path());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        std::env::set_var("XDG_CONFIG_HOME", temp.path().join(".config"));
+    fn set_color_rejects_unknown_color() {
+        let _guard = crate::session::test_support::isolate_app_dir();
 
-        let (storage, id) = seed("set-color-bad").await;
+        let (storage, id) = seed("set-color-bad");
 
         let result = set_color_session(
             "set-color-bad",
@@ -3349,12 +3348,34 @@ mod set_color_tests {
                 identifier: id.clone(),
                 color: "chartreuse".to_string(),
             },
-        )
-        .await;
+        );
         assert!(result.is_err(), "unknown color must error");
         // The rejected write must not have touched disk.
         let loaded = storage.load().unwrap();
         assert_eq!(loaded.iter().find(|i| i.id == id).unwrap().color, None);
+    }
+
+    #[test]
+    #[serial]
+    fn set_color_rejects_unknown_profile_without_creating_ghost_dir() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+
+        let result = set_color_session(
+            "nonexistent-ghost-profile",
+            SetColorArgs {
+                identifier: "some-id".to_string(),
+                color: "red".to_string(),
+            },
+        );
+        assert!(result.is_err(), "unknown profile must fail");
+        assert!(
+            !app_dir
+                .join("profiles")
+                .join("nonexistent-ghost-profile")
+                .exists(),
+            "session color must not create a ghost profile directory on unknown -p"
+        );
     }
 }
 
@@ -3363,15 +3384,11 @@ mod acp_reject_tests {
     use super::{set_session_id, SetSessionIdArgs};
     use crate::session::{Instance, Storage};
     use serial_test::serial;
-    use tempfile::tempdir;
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn set_session_id_rejects_structured_view_session() {
-        let temp = tempdir().unwrap();
-        std::env::set_var("HOME", temp.path());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        std::env::set_var("XDG_CONFIG_HOME", temp.path().join(".config"));
+    fn set_session_id_rejects_structured_view_session() {
+        let _guard = crate::session::test_support::isolate_app_dir();
 
         let storage = Storage::new_unwatched("acp-reject").unwrap();
         let mut inst = Instance::new("acp_session", "/tmp/x");
@@ -3394,8 +3411,7 @@ mod acp_reject_tests {
                 identifier: id.clone(),
                 session_id: "11111111-1111-1111-1111-111111111111".to_string(),
             },
-        )
-        .await;
+        );
 
         let err = result.expect_err("set-session-id must reject structured view-mode sessions");
         let msg = format!("{:#}", err);

@@ -193,12 +193,11 @@ impl InfoDialog {
         )]);
         let button_area = chunks[1];
         const OK_WIDTH: u16 = 4; // "[OK]"
-        self.ok_button_area = if button_area.width >= OK_WIDTH {
-            let ok_x = button_area.x + (button_area.width - OK_WIDTH) / 2;
-            Rect::new(ok_x, button_area.y, OK_WIDTH, 1)
-        } else {
-            Rect::default()
-        };
+        self.ok_button_area =
+            match crate::tui::components::buttons::centered_row_x(button_area, OK_WIDTH) {
+                Some(ok_x) => Rect::new(ok_x, button_area.y, OK_WIDTH, 1),
+                None => Rect::default(),
+            };
         frame.render_widget(
             Paragraph::new(button).alignment(Alignment::Center),
             button_area,
@@ -413,5 +412,35 @@ mod tests {
         // Off the button clears the highlight.
         assert!(dialog.handle_hover(0, 0));
         assert_eq!(dialog.hover.current(), None);
+    }
+
+    #[test]
+    fn ok_button_hit_rect_aligns_with_rendered_label_odd_and_even() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = Theme::default();
+        for width in [49u16, 50, 51, 80, 81] {
+            let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            let mut dialog = InfoDialog::new("Test", "Message").with_size(width.min(50), 10);
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let r = dialog.ok_button_area;
+            let got: String = (r.x..r.x + r.width)
+                .map(|x| buf[(x, r.y)].symbol())
+                .collect();
+            assert_eq!(got, "[OK]", "width={width}");
+        }
+    }
+
+    #[test]
+    fn render_tiny_viewports_do_not_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = Theme::default();
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut dialog = InfoDialog::new("Test", "Message");
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+        }
     }
 }

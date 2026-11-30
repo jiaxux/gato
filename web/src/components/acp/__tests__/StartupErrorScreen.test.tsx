@@ -263,4 +263,70 @@ describe("StartupErrorScreen", () => {
       expect(hint.textContent).toContain("inside the sandbox container");
     });
   });
+
+  describe("async error and unmount guards (P2 #20)", () => {
+    it("handles fetchSettings rejection gracefully without throwing", async () => {
+      fetchSettings.mockRejectedValueOnce(new Error("settings offline"));
+      const { findByTestId } = render(<StartupErrorScreen detail={incompatible(true)} sessionId="s1" />);
+      await Promise.resolve();
+      const disabledBtn = await findByTestId("startup-error-update-restart-disabled");
+      expect((disabledBtn as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    it("does not respawn if unmounted while installAcpAgent is in flight", async () => {
+      fetchSettings.mockResolvedValue({ acp: { allow_agent_install: true } });
+      let resolveInstall: (v: unknown) => void = () => {};
+      installAcpAgent.mockImplementation(
+        () =>
+          new Promise((r) => {
+            resolveInstall = r;
+          }),
+      );
+      const { findByTestId, unmount } = render(<StartupErrorScreen detail={incompatible(true)} sessionId="s1" />);
+      fireEvent.click(await findByTestId("startup-error-update-restart"));
+      expect(installAcpAgent).toHaveBeenCalledWith("s1");
+
+      unmount();
+      resolveInstall({
+        session_id: "s1",
+        package: "@agentclientprotocol/claude-agent-acp@latest",
+        success: true,
+        exit_code: 0,
+        stdout: "ok",
+        stderr: "",
+        recovered_sessions: 0,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("does not respawn if sessionId changes while installAcpAgent is in flight", async () => {
+      fetchSettings.mockResolvedValue({ acp: { allow_agent_install: true } });
+      let resolveInstall: (v: unknown) => void = () => {};
+      installAcpAgent.mockImplementation(
+        () =>
+          new Promise((r) => {
+            resolveInstall = r;
+          }),
+      );
+      const { findByTestId, rerender } = render(<StartupErrorScreen detail={incompatible(true)} sessionId="s1" />);
+      fireEvent.click(await findByTestId("startup-error-update-restart"));
+      expect(installAcpAgent).toHaveBeenCalledWith("s1");
+
+      rerender(<StartupErrorScreen detail={incompatible(true)} sessionId="s2" />);
+      resolveInstall({
+        session_id: "s1",
+        package: "@agentclientprotocol/claude-agent-acp@latest",
+        success: true,
+        exit_code: 0,
+        stdout: "ok",
+        stderr: "",
+        recovered_sessions: 0,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+  });
 });

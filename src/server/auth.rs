@@ -198,6 +198,47 @@ fn normalize_path(path: &str) -> &str {
     path.strip_suffix('/').unwrap_or(path)
 }
 
+/// Whether a request targets an API or WebSocket endpoint (as opposed to an
+/// HTML SPA route or static asset). Unauthenticated requests to these paths
+/// must be rejected with HTTP 401 JSON instead of falling through to the
+/// handler / SPA shell or redirecting to `/login`.
+///
+/// Covers `/api/*`, `/ws` routes (e.g. `/sessions/{id}/acp/ws`), and all
+/// `/live-ws` terminal WebSocket routes (`/sessions/{id}/live-ws`,
+/// `/sessions/{id}/terminal/live-ws`, `/sessions/{id}/container-terminal/live-ws`).
+/// Deliberately leaves SPA deep-links like `/sessions/{id}/acp` and
+/// `/session/{id}` outside this predicate so browsers can load the SPA or
+/// redirect to `/login`.
+fn is_api_or_ws_path(path: &str) -> bool {
+    let p = normalize_path(path);
+    p.starts_with("/api/")
+        || p == "/api"
+        || p.contains("/ws")
+        || p.ends_with("/live-ws")
+        || p.contains("/live-ws/")
+        || p.ends_with("-ws")
+        || p.contains("-ws/")
+}
+
+/// Whether the handler's response already wrote a `Set-Cookie` header for
+/// `aoe_session` (for instance `POST /api/login/logout-all` or self-revoking
+/// `DELETE /api/login/sessions/{id}` clearing the cookie with `Max-Age=0`).
+/// When true, middleware must not append a sliding-window refresh cookie
+/// afterwards, because browsers apply `Set-Cookie` headers in order and the
+/// refresh would clobber the handler's cookie deletion.
+fn response_sets_login_cookie(response: &Response) -> bool {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|v| {
+            v.to_str()
+                .ok()
+                .map(|s| s.trim_start().starts_with("aoe_session="))
+                .unwrap_or(false)
+        })
+}
+
 /// Whether a request path is exempt from the passphrase session +
 /// device-binding check. These are the login bootstrap surfaces and
 /// static assets that pre-load the SPA shell. Browser document
@@ -591,7 +632,7 @@ async fn run_passphrase_wall(
     };
 
     if !has_valid_session {
-        if path.starts_with("/api/") || path.contains("/ws") {
+        if is_api_or_ws_path(&path) {
             tracing::warn!(
                 target: "auth",
                 ip = %client_ip,
@@ -638,13 +679,17 @@ async fn run_passphrase_wall(
 
     let mut response = next.run(request).await;
 
-    // Refresh login session cookie (sliding window). No token cookie
+    // Refresh login session cookie (sliding window) unless the path is
+    // login-exempt or the handler already took ownership of `aoe_session`
+    // (e.g. logout-all or self-revoke emitting `Max-Age=0`). No token cookie
     // refresh: there is no token in this auth mode.
-    let login_cookie = super::login::build_login_cookie(&session_id, state.behind_tunnel);
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        login_cookie.parse().expect("cookie format must be valid"),
-    );
+    if should_refresh_session_cookie(&path) && !response_sets_login_cookie(&response) {
+        let login_cookie = super::login::build_login_cookie(&session_id, state.behind_tunnel);
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            login_cookie.parse().expect("cookie format must be valid"),
+        );
+    }
 
     response
 }
@@ -817,8 +862,7 @@ pub async fn auth_middleware(
         // anything else serve the SPA shell so the frontend can
         // render its own re-auth UI.
         let path = request.uri().path();
-        let is_api_or_ws = path.starts_with("/api/") || path.contains("/ws");
-        if !is_api_or_ws {
+        if !is_api_or_ws_path(path) {
             return next.run(request).await;
         }
         let locked = state.rate_limiter.record_failure(client_ip).await;
@@ -889,7 +933,7 @@ pub async fn auth_middleware(
                 had_device_binding = presented_binding.is_some(),
                 "valid token but no session on non-login-exempt path; returning login_required"
             );
-            if path.starts_with("/api/") || path.contains("/ws") {
+            if is_api_or_ws_path(&path) {
                 return (
                     StatusCode::UNAUTHORIZED,
                     axum::Json(serde_json::json!({
@@ -983,7 +1027,7 @@ async fn handle_session_authenticated(
 
     let mut response = next.run(request).await;
 
-    if should_refresh_session_cookie(&path) {
+    if should_refresh_session_cookie(&path) && !response_sets_login_cookie(&response) {
         let login_cookie = super::login::build_login_cookie(&session_id, state.behind_tunnel);
         response.headers_mut().append(
             header::SET_COOKIE,
@@ -1671,5 +1715,57 @@ mod tests {
         // But listing devices (read-only) and self-logout are not gated.
         assert!(!requires_elevation(&Method::GET, "/api/devices"));
         assert!(!requires_elevation(&Method::POST, "/api/logout"));
+    }
+
+    #[test]
+    fn is_api_or_ws_path_covers_live_ws_and_leaves_spa_routes_alone() {
+        // API & all WebSocket routes must return 401 when unauthenticated.
+        for path in [
+            "/api/sessions",
+            "/api/login/status",
+            "/sessions/s1/acp/ws",
+            "/sessions/s1/live-ws",
+            "/sessions/s1/live-ws/",
+            "/sessions/s1/terminal/live-ws",
+            "/sessions/s1/container-terminal/live-ws",
+            "/sessions/s1/terminal/live-ws/",
+        ] {
+            assert!(is_api_or_ws_path(path), "expected api/ws match for {path}");
+        }
+
+        // SPA routes (including push-notification deep-links) must stay HTML/redirect.
+        for path in [
+            "/",
+            "/login",
+            "/session/s1",
+            "/sessions/s1/acp",
+            "/assets/index.js",
+            "/manifest.json",
+        ] {
+            assert!(
+                !is_api_or_ws_path(path),
+                "expected non-api/ws (SPA) for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_sets_login_cookie_detects_clear_cookie_but_ignores_token_cookie() {
+        let mut resp = StatusCode::OK.into_response();
+        assert!(!response_sets_login_cookie(&resp));
+
+        resp.headers_mut().append(
+            header::SET_COOKIE,
+            "aoe_token=abc; HttpOnly; Path=/".parse().unwrap(),
+        );
+        assert!(!response_sets_login_cookie(&resp));
+
+        resp.headers_mut().append(
+            header::SET_COOKIE,
+            "aoe_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                .parse()
+                .unwrap(),
+        );
+        assert!(response_sets_login_cookie(&resp));
     }
 }

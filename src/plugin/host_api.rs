@@ -98,6 +98,13 @@ const CAP_FS_WRITE: &str = "fs.write";
 /// cannot make the host buffer an unbounded blob over the worker protocol.
 const MAX_FS_BYTES: u64 = 1024 * 1024;
 
+/// Bounds on the plugin event bus so one worker cannot make the host buffer or
+/// persist unbounded blobs: a topic name, a single serialized payload, and the
+/// number of events returned by one `events.subscribe` call.
+const MAX_EVENT_TOPIC_BYTES: usize = 256;
+const MAX_EVENT_PAYLOAD_BYTES: usize = 256 * 1024;
+const MAX_EVENTS_PER_SUBSCRIBE: usize = 1000;
+
 /// Shared, host-owned state behind the API: the plugin event bus and the
 /// profile whose session storage the API reads and writes. One per running
 /// host; cloned cheaply via `Arc` by each worker's dispatch task.
@@ -500,11 +507,21 @@ fn optional_str_param<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str
 
 fn events_publish(state: &HostApiState, params: &Value) -> Result<Value, DispatchError> {
     let topic = str_param(params, "topic")?;
+    if topic.is_empty() || topic.len() > MAX_EVENT_TOPIC_BYTES {
+        return Err(DispatchError::invalid_params(format!(
+            "\"topic\" must be 1..={MAX_EVENT_TOPIC_BYTES} bytes"
+        )));
+    }
     let payload = params
         .get("payload")
         .ok_or_else(|| DispatchError::invalid_params("missing param \"payload\""))?;
     let payload_json =
         serde_json::to_string(payload).map_err(|e| DispatchError::internal(e.to_string()))?;
+    if payload_json.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return Err(DispatchError::invalid_params(format!(
+            "\"payload\" exceeds {MAX_EVENT_PAYLOAD_BYTES} bytes"
+        )));
+    }
     let conn = state.events.lock().unwrap_or_else(|p| p.into_inner());
     // The host assigns the seq, so a worker cannot forge ordering. Serialized
     // by the connection mutex, so highest_seq + 1 is race-free within the host.
@@ -546,7 +563,7 @@ fn events_subscribe(state: &HostApiState, params: &Value) -> Result<Value, Dispa
             topic,
             SeqBound::After(after_seq),
             Order::Asc,
-            None,
+            Some(MAX_EVENTS_PER_SUBSCRIBE),
         ) {
             high_seq = high_seq.max(seq);
             let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
@@ -1312,9 +1329,12 @@ fn mcp_resolve_conflict(state: &HostApiState, params: &Value) -> Result<Value, D
 /// app dir; a host-discovered agent skills dir (`~/.claude/skills`, ...) is
 /// deliberately NOT reachable, so `fs.write` can never mutate a read-only host
 /// skill. That path exists only through the constrained `skills.propagate`.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum FsRoot {
-    /// The calling plugin's private storage, `<app_dir>/plugins/<id>/files`.
-    /// Scoped to the caller's own id, never a request parameter.
+    /// The calling plugin's private storage, `<app_dir>/plugin-data/<id>/files`.
+    /// Scoped to the caller's own id, never a request parameter. Lives outside
+    /// the hashed install dir so writes neither change `tree_hash` (which
+    /// would downgrade a Featured plugin) nor get wiped by an update.
     Plugin,
     /// The AoE-managed skills store, `<app_dir>/skills`.
     Skills,
@@ -1337,9 +1357,18 @@ fn fs_root_dir(ctx: &PluginRpcContext, root: FsRoot) -> Result<PathBuf, Dispatch
     let app_dir =
         crate::session::get_app_dir().map_err(|e| DispatchError::internal(e.to_string()))?;
     Ok(match root {
-        FsRoot::Plugin => app_dir.join("plugins").join(&ctx.plugin_id).join("files"),
+        FsRoot::Plugin => super::plugin_files_dir(&app_dir, &ctx.plugin_id),
         FsRoot::Skills => app_dir.join("skills"),
     })
+}
+
+/// The pre-relocation plugin storage dir (`<app_dir>/plugins/<id>/files`),
+/// consulted read-only as a fallback so data written by an older aoe stays
+/// readable until the plugin's next update migrates it.
+fn legacy_plugin_files_dir(ctx: &PluginRpcContext) -> Result<PathBuf, DispatchError> {
+    let app_dir =
+        crate::session::get_app_dir().map_err(|e| DispatchError::internal(e.to_string()))?;
+    Ok(super::legacy_plugin_files_dir(&app_dir, &ctx.plugin_id))
 }
 
 /// Join `rel` onto `root` after a lexical containment check: `rel` must be
@@ -1438,9 +1467,26 @@ fn create_dirs_confined(root: &Path, target: &Path) -> Result<(), DispatchError>
 /// Read a UTF-8 file from one of the two `fs.*` roots. Refuses symlinks and
 /// non-regular files; bounded by [`MAX_FS_BYTES`].
 fn fs_read(ctx: &PluginRpcContext, params: &Value) -> Result<Value, DispatchError> {
-    let root = fs_root_dir(ctx, parse_fs_root(params)?)?;
+    let kind = parse_fs_root(params)?;
     let rel = str_param(params, "path")?;
-    let target = confine_lexical(&root, rel)?;
+    let root = fs_root_dir(ctx, kind)?;
+    if let Some(content) = fs_read_in(&root, rel)? {
+        return Ok(json!({ "content": content }));
+    }
+    if kind == FsRoot::Plugin {
+        let legacy = legacy_plugin_files_dir(ctx)?;
+        if legacy.is_dir() {
+            if let Some(content) = fs_read_in(&legacy, rel)? {
+                return Ok(json!({ "content": content }));
+            }
+        }
+    }
+    Err(DispatchError::invalid_params("no such file"))
+}
+
+/// Read `rel` under `root`, returning `Ok(None)` when it does not exist.
+fn fs_read_in(root: &Path, rel: &str) -> Result<Option<String>, DispatchError> {
+    let target = confine_lexical(root, rel)?;
     match std::fs::symlink_metadata(&target) {
         Ok(m) if m.file_type().is_symlink() => {
             return Err(DispatchError::with_kind(
@@ -1453,21 +1499,22 @@ fn fs_read(ctx: &PluginRpcContext, params: &Value) -> Result<Value, DispatchErro
             return Err(DispatchError::invalid_params("path is not a regular file"))
         }
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(DispatchError::invalid_params("no such file"))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Ok(None),
         Err(e) => return Err(DispatchError::internal(e.to_string())),
     }
-    ensure_under_root(&root, &target)?;
+    ensure_under_root(root, &target)?;
     // Bounded single-handle read so a file that grows after the metadata check
     // above cannot exceed the cap (the metadata-then-read TOCTOU).
     let content = crate::session::skills_model::read_file_capped(&target, MAX_FS_BYTES)
         .map_err(|e| DispatchError::invalid_params(e.to_string()))?;
-    Ok(json!({ "content": content }))
+    Ok(Some(content))
 }
 
 /// Write a UTF-8 file into one of the two `fs.*` roots, creating parent dirs.
-/// Refuses to overwrite through a symlink; bounded by [`MAX_FS_BYTES`].
+/// Refuses to overwrite through a symlink or onto a directory / FIFO / other
+/// non-regular file, and replaces the file atomically (temp + rename) so a
+/// concurrent reader never observes a torn write; bounded by [`MAX_FS_BYTES`].
 fn fs_write(ctx: &PluginRpcContext, params: &Value) -> Result<Value, DispatchError> {
     let root = fs_root_dir(ctx, parse_fs_root(params)?)?;
     let rel = str_param(params, "path")?;
@@ -1481,16 +1528,23 @@ fn fs_write(ctx: &PluginRpcContext, params: &Value) -> Result<Value, DispatchErr
     // outside the root before a later containment check would reject it.
     let parent = target.parent().unwrap_or(&root);
     create_dirs_confined(&root, parent)?;
-    if let Ok(m) = std::fs::symlink_metadata(&target) {
-        if m.file_type().is_symlink() {
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => {
             return Err(DispatchError::with_kind(
                 codes::FORBIDDEN,
                 "is_symlink",
                 "refusing to overwrite a symlink",
             ));
         }
+        Ok(m) if !m.is_file() => {
+            return Err(DispatchError::invalid_params("path is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(DispatchError::internal(e.to_string())),
     }
-    std::fs::write(&target, content).map_err(|e| DispatchError::internal(e.to_string()))?;
+    crate::session::atomic_write(&target, content.as_bytes())
+        .map_err(|e| DispatchError::internal(e.to_string()))?;
     Ok(json!({ "ok": true }))
 }
 
@@ -1684,7 +1738,9 @@ fn ui_state_set(
     let payload = params
         .get("payload")
         .ok_or_else(|| DispatchError::invalid_params("missing param \"payload\""))?;
-    if slot == UiSlot::ComposerAction && payload.get("draft_operation").is_some() {
+    if slot == UiSlot::ComposerAction
+        && payload.get("draft_operation").is_some_and(|v| !v.is_null())
+    {
         ctx.require(CAP_COMPOSER_WRITE)?;
     }
     state
@@ -2700,6 +2756,93 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn composer_action_null_draft_operation_does_not_require_composer_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ui_ctx(&state, &[CAP_WORKER], UiSlot::ComposerAction, "voice");
+        dispatch(
+            &state,
+            &c,
+            "ui.state.set",
+            &json!({
+                "slot": "composer-action",
+                "id": "voice",
+                "session_id": "s1",
+                "payload": {"label": "Voice", "method": "voice.start", "draft_operation": null}
+            }),
+        )
+        .expect("explicit null draft_operation is the same as absent");
+    }
+
+    #[test]
+    fn events_publish_caps_topic_and_payload_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ctx(&[CAP_WORKER]);
+        let long_topic = "t".repeat(MAX_EVENT_TOPIC_BYTES + 1);
+        let err = dispatch(
+            &state,
+            &c,
+            "events.publish",
+            &json!({"topic": long_topic, "payload": 1}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        let big = "x".repeat(MAX_EVENT_PAYLOAD_BYTES + 1);
+        let err = dispatch(
+            &state,
+            &c,
+            "events.publish",
+            &json!({"topic": "t", "payload": big}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        dispatch(
+            &state,
+            &c,
+            "events.publish",
+            &json!({"topic": "t", "payload": {"ok": true}}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn events_subscribe_bounds_page_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let total = MAX_EVENTS_PER_SUBSCRIBE + 5;
+        let state =
+            HostApiState::open(&tmp.path().join("events.db"), "default", total + 10).unwrap();
+        let c = ctx(&[CAP_WORKER]);
+        for i in 0..total {
+            dispatch(
+                &state,
+                &c,
+                "events.publish",
+                &json!({"topic": "page", "payload": i}),
+            )
+            .unwrap();
+        }
+        let got = dispatch(
+            &state,
+            &c,
+            "events.subscribe",
+            &json!({"topics": ["page"], "after_seq": 0}),
+        )
+        .unwrap();
+        let events = got["events"].as_array().unwrap();
+        assert_eq!(events.len(), MAX_EVENTS_PER_SUBSCRIBE);
+        let high = got["high_seq"].as_u64().unwrap();
+        let rest = dispatch(
+            &state,
+            &c,
+            "events.subscribe",
+            &json!({"topics": ["page"], "after_seq": high}),
+        )
+        .unwrap();
+        assert_eq!(rest["events"].as_array().unwrap().len(), 5);
+    }
+
     /// Restore HOME + XDG_CONFIG_HOME on drop so a failing assertion never leaks
     /// the temp override into the rest of the test process.
     struct HomeGuard {
@@ -3233,7 +3376,7 @@ mod tests {
         let c = ctx(&[CAP_FS_WRITE]);
 
         let app_dir = crate::session::get_app_dir().unwrap();
-        let files = app_dir.join("plugins").join("acme.worker").join("files");
+        let files = crate::plugin::plugin_files_dir(&app_dir, "acme.worker");
         std::fs::create_dir_all(&files).unwrap();
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
@@ -3249,5 +3392,103 @@ mod tests {
         assert_eq!(err.code, codes::FORBIDDEN);
         // No directory was materialized through the symlink.
         assert!(!outside.join("new").exists());
+    }
+
+    /// `fs.write { root: "plugin" }` lands in `<app_dir>/plugin-data/<id>/files`,
+    /// outside the hashed install dir, so a plugin's own writes never change its
+    /// `tree_hash` (a Featured pin) and survive the install dir being replaced.
+    #[test]
+    #[serial_test::serial]
+    fn fs_write_plugin_root_preserves_tree_hash_and_survives_install_replace() {
+        let _env = SkillsEnvGuard::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ctx(&[CAP_FS_WRITE, CAP_FS_READ]);
+
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let install = app_dir.join("plugins").join("acme.worker");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("aoe-plugin.toml"), b"id = \"acme.worker\"\n").unwrap();
+        let before = crate::plugin::integrity::tree_hash(&install).unwrap();
+
+        dispatch(
+            &state,
+            &c,
+            "fs.write",
+            &json!({"root": "plugin", "path": "state/cache.json", "content": "{}"}),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::plugin::integrity::tree_hash(&install).unwrap(),
+            before,
+            "plugin runtime writes must not change the install tree hash"
+        );
+        assert!(crate::plugin::plugin_files_dir(&app_dir, "acme.worker")
+            .join("state/cache.json")
+            .is_file());
+
+        // Simulate an update replacing the install dir: data must survive.
+        std::fs::remove_dir_all(&install).unwrap();
+        let got = dispatch(
+            &state,
+            &c,
+            "fs.read",
+            &json!({"root": "plugin", "path": "state/cache.json"}),
+        )
+        .unwrap();
+        assert_eq!(got["content"], json!("{}"));
+    }
+
+    /// Files written by an older aoe under the legacy in-install location stay
+    /// readable through the fallback.
+    #[test]
+    #[serial_test::serial]
+    fn fs_read_plugin_root_falls_back_to_legacy_location() {
+        let _env = SkillsEnvGuard::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ctx(&[CAP_FS_READ]);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let legacy = crate::plugin::legacy_plugin_files_dir(&app_dir, "acme.worker");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("old.txt"), "legacy").unwrap();
+        let got = dispatch(
+            &state,
+            &c,
+            "fs.read",
+            &json!({"root": "plugin", "path": "old.txt"}),
+        )
+        .unwrap();
+        assert_eq!(got["content"], json!("legacy"));
+        let err = dispatch(
+            &state,
+            &c,
+            "fs.read",
+            &json!({"root": "plugin", "path": "missing.txt"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    }
+
+    /// `fs.write` refuses to replace a directory (or other non-regular file).
+    #[test]
+    #[serial_test::serial]
+    fn fs_write_refuses_directory_target() {
+        let _env = SkillsEnvGuard::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ctx(&[CAP_FS_WRITE]);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let files = crate::plugin::plugin_files_dir(&app_dir, "acme.worker");
+        std::fs::create_dir_all(files.join("adir")).unwrap();
+        let err = dispatch(
+            &state,
+            &c,
+            "fs.write",
+            &json!({"root": "plugin", "path": "adir", "content": "x"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert!(files.join("adir").is_dir());
     }
 }

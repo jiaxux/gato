@@ -535,7 +535,7 @@ pub fn resolve_recovery_boot_size(target_size: Option<(u16, u16)>) -> Option<(u1
 ///
 /// Blocks; callers must invoke it off the main event-loop thread. Worst
 /// case is `N_hooks * RECOVERY_HOOK_TIMEOUT + ~4 s` resume-probe latency.
-#[allow(dead_code)]
+#[cfg(any(feature = "serve", test))]
 pub fn run_recovery_for_instance(inst: &mut Instance) -> Result<StartOutcome> {
     run_recovery_for_instance_with_size(inst, None)
 }

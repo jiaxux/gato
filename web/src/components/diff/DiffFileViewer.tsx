@@ -19,6 +19,7 @@ import { FindBar } from "./find/FindBar";
 import { changedLines } from "./find/changedLines";
 import type { FindMatch } from "./find/findMatches";
 import { targetScrollFraction } from "./scrollFraction";
+import { STATUS_COLORS } from "./statusStyles";
 
 interface Props {
   sessionId: string;
@@ -51,16 +52,13 @@ const STATUS_LABELS: Record<string, string> = {
   unchanged: "Unchanged",
 };
 
-const STATUS_COLORS: Record<string, string> = {
-  added: "text-status-running",
-  modified: "text-status-waiting",
-  deleted: "text-status-error",
-  renamed: "text-accent-600",
-  copied: "text-accent-600",
-  untracked: "text-text-muted",
-  conflicted: "text-status-waiting",
-  unchanged: "text-text-muted",
-};
+function countLines(text: string): number {
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
 
 /** Transient draft for an in-progress comment range. */
 interface DraftRange {
@@ -134,9 +132,19 @@ export function DiffFileViewer({
 
   const oldContent = contents?.old_content ?? "";
   const newContent = contents?.new_content ?? "";
+  const oldLineCount = useMemo(() => countLines(oldContent), [oldContent]);
+  const newLineCount = useMemo(() => countLines(newContent), [newContent]);
   const patch = contents?.patch ?? "";
   const resolvedPath = contents?.file.path ?? filePath;
   const oldPath = contents?.file.old_path ?? resolvedPath;
+  // While loading an uncached file switch, `contents` still holds the previous
+  // file under a scrim; never anchor the incoming file's comments or capture
+  // new draft snippets against that mismatched text.
+  const isMismatchedLoading =
+    loading &&
+    contents != null &&
+    (contents.file.path !== filePath ||
+      (contents.file.repo_name != null && repoName != null && contents.file.repo_name !== repoName));
 
   // Markdown rendering (#3088). Defined before the keydown handler that reads
   // `showRendered`. `contents` may be null before load, so guard with optional
@@ -149,8 +157,8 @@ export function DiffFileViewer({
   const comments = useMemo(() => commentsStore?.comments ?? [], [commentsStore]);
 
   const anchored = useMemo(
-    () => anchorCommentsToContents(comments, filePath, repoName, oldContent, newContent),
-    [comments, filePath, repoName, oldContent, newContent],
+    () => (isMismatchedLoading ? [] : anchorCommentsToContents(comments, filePath, repoName, oldContent, newContent)),
+    [isMismatchedLoading, comments, filePath, repoName, oldContent, newContent],
   );
   const staleComments = useMemo(() => anchored.filter((a) => a.status === "stale"), [anchored]);
 
@@ -160,12 +168,12 @@ export function DiffFileViewer({
     [resolvedPath, newContent],
   );
 
-  // Identity of the currently rendered file + revision. Drives the Pierre
-  // parse cache and (below) remounts the Virtualizer on a file switch: the
+  // Identity of the currently rendered session + file + revision. Drives the
+  // Pierre parse cache and (below) remounts the Virtualizer on a switch: the
   // virtualizer caches row measurements internally and does not reset them
   // when its children change, so without a fresh mount it can keep painting
   // the previously opened file's rows even after the contents update.
-  const viewKey = `${repoName ?? ""}:${resolvedPath}:${revision ?? 0}`;
+  const viewKey = `${sessionId}:${repoName ?? ""}:${resolvedPath}:${revision ?? 0}`;
 
   // Parse the server-computed patch into Pierre's diff metadata. Plain text
   // parsing; no diff algorithm runs in the browser, so even huge generated
@@ -246,6 +254,7 @@ export function DiffFileViewer({
 
   const handleLineSelected = useCallback(
     (range: SelectedLineRange | null) => {
+      if (isMismatchedLoading) return;
       setSelected(range);
       if (!commentsActive || !range) return;
       const side = annotationToSide(range.side ?? "additions");
@@ -255,7 +264,7 @@ export function DiffFileViewer({
       if (snippet == null) return;
       setDraft({ side, startLine, endLine, snippet });
     },
-    [commentsActive, oldContent, newContent],
+    [isMismatchedLoading, commentsActive, oldContent, newContent],
   );
 
   const options = useMemo<FileDiffOptions<AnnotationMeta>>(
@@ -295,14 +304,13 @@ export function DiffFileViewer({
       // observer backs off.
       const scroller = scrollerRef.current;
       if (scroller) {
-        const text = match.side === "old" ? oldContent : newContent;
-        const lineCount = text.split("\n").length;
+        const lineCount = match.side === "old" ? oldLineCount : newLineCount;
         const frac = Math.min(1, Math.max(0, (match.lineNumber - 1) / lineCount));
         userScrolledRef.current = true;
         scroller.scrollTop = frac * (scroller.scrollHeight - scroller.clientHeight);
       }
     },
-    [oldContent, newContent],
+    [oldLineCount, newLineCount],
   );
 
   const onKeyDown = useCallback(
@@ -335,7 +343,7 @@ export function DiffFileViewer({
     scrollerRef.current = scroller;
     userScrolledRef.current = false;
     targetFracRef.current =
-      targetLine != null && fileDiff ? targetScrollFraction(fileDiff, targetLine, newContent.split("\n").length) : null;
+      targetLine != null && fileDiff ? targetScrollFraction(fileDiff, targetLine, newLineCount) : null;
     const apply = () => {
       if (userScrolledRef.current) return;
       const frac = targetFracRef.current;
@@ -357,7 +365,7 @@ export function DiffFileViewer({
       scroller.removeEventListener("keydown", markUser);
       if (scrollerRef.current === scroller) scrollerRef.current = null;
     };
-  }, [resolvedPath, repoName, splitActive, oldContent, newContent, fileDiff, targetLine]);
+  }, [resolvedPath, repoName, splitActive, oldContent, newContent, newLineCount, fileDiff, targetLine]);
 
   if (loading && !contents) {
     return (
@@ -516,7 +524,7 @@ export function DiffFileViewer({
             painted and lay a light scrim over it (the full loading screen is
             only used on the very first load, handled above). */}
         {loading && (
-          <div className="animate-fade-in absolute inset-0 z-10 flex items-center justify-center bg-surface-900/25 pointer-events-none">
+          <div className="animate-fade-in absolute inset-0 z-10 flex items-center justify-center bg-surface-900/25">
             <span className="text-xs text-text-dim bg-surface-900/80 rounded px-2 py-1">Loading diff...</span>
           </div>
         )}

@@ -721,6 +721,11 @@ pub fn build_response(
                         continue;
                     }
                 };
+                if !value.is_finite() {
+                    return Err(ElicitationValidationError::OutOfRange {
+                        field: question.field_key.clone(),
+                    });
+                }
                 check_range(question, value)?;
                 content.insert(
                     question.field_key.clone(),
@@ -735,11 +740,14 @@ pub fn build_response(
                     // an out-of-range or non-finite float must be rejected
                     // before the cast or it would silently clamp to
                     // i64::MIN / i64::MAX and slip past check_range.
+                    // Note: `i64::MAX as f64` rounds up to `2^63`, which is
+                    // out of `i64` range and saturates on `as i64`, so the
+                    // upper bound must be strictly `< (i64::MAX as f64)`.
                     Some(AnswerValue::Number(n))
                         if n.is_finite()
                             && n.fract() == 0.0
                             && *n >= i64::MIN as f64
-                            && *n <= i64::MAX as f64 =>
+                            && *n < (i64::MAX as f64) =>
                     {
                         *n as i64
                     }
@@ -1416,5 +1424,50 @@ mod tests {
             content.get("question_0"),
             Some(&ElicitationContentValue::String("abc".into()))
         );
+    }
+
+    #[test]
+    fn build_integer_rejects_i64_max_f64_saturation_and_number_rejects_non_finite() {
+        let int_form = Elicitation {
+            questions: vec![empty_question("count", ElicitationFieldKind::Integer, true)],
+            ..sample_elicitation()
+        };
+        // `i64::MAX as f64` rounds up to 2^63, which cannot be represented as i64.
+        assert_eq!(
+            build_response(
+                &int_form,
+                accept(vec![("count", AnswerValue::Number(i64::MAX as f64))])
+            ),
+            Err(ElicitationValidationError::OutOfRange {
+                field: "count".into()
+            })
+        );
+        // `i64::MIN as f64` (-2^63) is exact and still accepted.
+        let content = accept_content(
+            &int_form,
+            vec![("count", AnswerValue::Number(i64::MIN as f64))],
+        );
+        assert_eq!(
+            content.get("count"),
+            Some(&ElicitationContentValue::Integer(i64::MIN))
+        );
+
+        let num_form = Elicitation {
+            questions: vec![ElicitationQuestion {
+                minimum: Some(0.0),
+                maximum: Some(100.0),
+                ..empty_question("ratio", ElicitationFieldKind::Number, true)
+            }],
+            ..sample_elicitation()
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                build_response(&num_form, accept(vec![("ratio", AnswerValue::Number(bad))])),
+                Err(ElicitationValidationError::OutOfRange {
+                    field: "ratio".into()
+                }),
+                "non-finite {bad:?} must be rejected"
+            );
+        }
     }
 }

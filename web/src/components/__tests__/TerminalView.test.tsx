@@ -16,40 +16,34 @@ import type { SessionResponse } from "../../lib/types";
 // terminal or open a WebSocket.
 
 const ensureSession = vi.fn(async () => ({ ok: true }));
-const mockedContainerRef = { current: null } as const;
-const mockedTermRef = { current: null } as const;
-const mockedManualReconnect = vi.fn();
-const mockedSendData = vi.fn();
-const mockedActivate = vi.fn();
-const mockedExitScrollback = vi.fn();
-const mockedCtrlActiveRef = { current: false };
-const mockedClearCtrlRef = { current: null };
 vi.mock("../../lib/api", () => ({
   ensureSession: (id: string, signal?: AbortSignal) => ensureSession(id, signal),
   ensureTerminal: vi.fn(),
+  pasteImage: vi.fn().mockResolvedValue(null),
 }));
 
-// The full hook is exercised by useTerminal.lifecycle.test.ts and the
-// Playwright suites. Stubbing it here keeps the component test fast
-// and free of jsdom canvas warnings.
-vi.mock("../../hooks/useTerminal", () => ({
-  useTerminal: () => ({
-    containerRef: mockedContainerRef,
-    termRef: mockedTermRef,
+vi.mock("../../hooks/useLiveTerminal", () => ({
+  useLiveTerminal: () => ({
     state: {
       connected: false,
       reconnecting: false,
       retryCount: 0,
       retryCountdown: 0,
-      isPrimary: true,
-      isInScrollback: false,
+      frame: null,
+      reading: false,
+      isOwner: true,
+      ownerKnown: true,
     },
-    manualReconnect: mockedManualReconnect,
-    sendData: mockedSendData,
-    activate: mockedActivate,
-    exitScrollback: mockedExitScrollback,
-    ctrlActiveRef: mockedCtrlActiveRef,
-    clearCtrlRef: mockedClearCtrlRef,
+    manualReconnect: vi.fn(),
+    sendData: vi.fn(),
+    forwardWheel: vi.fn(),
+    forwardButton: vi.fn(),
+    sendResize: vi.fn(),
+    setWindow: vi.fn(),
+    setCadence: vi.fn(),
+    enterReading: vi.fn(),
+    returnToLive: vi.fn(),
+    claim: vi.fn(),
     maxRetries: 7,
   }),
 }));
@@ -92,12 +86,6 @@ function makeSession(overrides: Partial<SessionResponse> = {}): SessionResponse 
 afterEach(() => {
   ensureSession.mockReset();
   ensureSession.mockImplementation(async () => ({ ok: true }));
-  mockedManualReconnect.mockReset();
-  mockedSendData.mockReset();
-  mockedActivate.mockReset();
-  mockedExitScrollback.mockReset();
-  mockedCtrlActiveRef.current = false;
-  mockedClearCtrlRef.current = null;
 });
 
 describe("TerminalView early-return states", () => {

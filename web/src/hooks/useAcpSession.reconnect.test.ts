@@ -14,8 +14,11 @@ import {
   ACP_WS_STALE_MS,
   ACP_WS_WAKE_STALE_MS,
   acpRetryDelayMs,
+  clearAcpCache,
   useAcpSession,
 } from "./useAcpSession";
+import { emptyAcpState, type AcpState } from "../lib/acpTypes";
+import { STORAGE_KEY_PREFIX } from "../lib/acpStateStorage";
 
 describe("acpRetryDelayMs", () => {
   it("returns 1s for the first attempt", () => {
@@ -429,6 +432,237 @@ describe("useAcpSession mobile background & iOS wake hygiene", () => {
     });
     await flushAsync();
     expect(sockets).toHaveLength(2);
+    unmount();
+  });
+});
+
+describe("warm replay cursor, seq-reset, dialGen & lagged dedupe (#97 P0 #5, P1 #6, P2 #20)", () => {
+  beforeEach(() => {
+    clearAcpCache();
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    clearAcpCache();
+    window.localStorage.clear();
+  });
+
+  it("synchronously advances lastSeqRef on warm replay before dialing WS ?since=", async () => {
+    // Hydrated cache sits at lastSeq=100; server has advanced to highest_seq=125.
+    const persisted: AcpState = { ...emptyAcpState(), lastSeq: 100 };
+    window.localStorage.setItem(
+      STORAGE_KEY_PREFIX + "sess-warm-advance",
+      JSON.stringify({ savedAt: Date.now(), state: persisted }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/acp/replay")) {
+          return new Response(
+            JSON.stringify({
+              frames: [{ session_id: "sess-warm-advance", seq: 125, event: { Stopped: { reason: "end_turn" } } }],
+              rows: [],
+              lost: false,
+              highest_seq: 125,
+              has_more: false,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("[]", { status: 200 });
+      }),
+    );
+
+    renderHook(() => useAcpSession("sess-warm-advance"));
+    await flushAsync();
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.url).toContain("/acp/ws?since=125");
+  });
+
+  it("recovers from a server-side seq reset by re-fetching from since=0 and dialing ?since=highest_seq", async () => {
+    // Cached lastSeq=200 (firstSince=150), but server restarted with highest_seq=3.
+    const persisted: AcpState = {
+      ...emptyAcpState(),
+      lastSeq: 200,
+      activity: [{ id: "old-row", kind: "user_prompt", text: "stale", at: "t0" }],
+    };
+    window.localStorage.setItem(
+      STORAGE_KEY_PREFIX + "sess-seq-reset",
+      JSON.stringify({ savedAt: Date.now(), state: persisted }),
+    );
+    const seenSince: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/acp/replay")) {
+          const q = new URL(url, "http://x").searchParams;
+          const since = q.get("since") ?? "";
+          if (!q.get("view")) seenSince.push(since);
+          if (Number(since) > 3) {
+            return new Response(JSON.stringify({ frames: [], rows: [], lost: false, highest_seq: 3, has_more: false }), {
+              status: 200,
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              frames: [
+                { session_id: "sess-seq-reset", seq: 1, event: { UserPromptSent: { text: "fresh" } } },
+                { session_id: "sess-seq-reset", seq: 3, event: { Stopped: { reason: "end_turn" } } },
+              ],
+              rows: [{ id: "user-seq-1", group_id: "g1", kind: "user_prompt", at: "t1", text: "fresh" }],
+              lost: false,
+              highest_seq: 3,
+              has_more: false,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("[]", { status: 200 });
+      }),
+    );
+
+    const { result } = renderHook(() => useAcpSession("sess-seq-reset"));
+    await flushAsync();
+    await flushAsync();
+
+    // First hit since=150, noticed highest_seq=3 < 150, reset and re-fetched since=0.
+    expect(seenSince).toEqual(["150", "0"]);
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["user-seq-1"]);
+    expect(result.current.state.lastSeq).toBe(3);
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.url).toContain("/acp/ws?since=3");
+  });
+
+  it("drops stale fetchReplay responses superseded by manualReconnect (dialGen guard)", async () => {
+    let releaseFirst: (() => void) | null = null;
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/acp/replay")) {
+          const isRows = url.includes("view=rows");
+          if (!isRows) call += 1;
+          const myCall = call;
+          if (myCall === 1) {
+            await new Promise<void>((resolve) => {
+              if (!isRows) releaseFirst = resolve;
+              else resolve();
+            });
+            return new Response(
+              JSON.stringify({
+                frames: [{ session_id: "sess-gen", seq: 1, event: { UserPromptSent: { text: "stale" } } }],
+                rows: [{ id: "stale-row", group_id: "g1", kind: "user_prompt", at: "t1", text: "stale" }],
+                lost: false,
+                highest_seq: 1,
+                has_more: false,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              frames: [{ session_id: "sess-gen", seq: 2, event: { UserPromptSent: { text: "fresh" } } }],
+              rows: [{ id: "fresh-row", group_id: "g2", kind: "user_prompt", at: "t2", text: "fresh" }],
+              lost: false,
+              highest_seq: 2,
+              has_more: false,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("[]", { status: 200 });
+      }),
+    );
+
+    const { result } = renderHook(() => useAcpSession("sess-gen"));
+    await flushAsync();
+    // Dial 1 is blocked mid-replay; trigger manualReconnect (dial 2).
+    act(() => {
+      result.current.manualReconnect();
+    });
+    await flushAsync();
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["fresh-row"]);
+
+    // Now resolve the stale dial-1 replay: it must be ignored completely.
+    releaseFirst?.();
+    await flushAsync();
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["fresh-row"]);
+  });
+
+  it("deduplicates concurrent lagged replays on the same socket and runs one coalesced follow-up", async () => {
+    let replayFetches = 0;
+    let releaseLagged: (() => void) | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/acp/replay")) {
+          if (!url.includes("view=rows")) replayFetches += 1;
+          if (replayFetches === 2 && !url.includes("view=rows")) {
+            await new Promise<void>((resolve) => {
+              releaseLagged = resolve;
+            });
+          }
+          return new Response(JSON.stringify({ frames: [], rows: [], lost: false, highest_seq: 0, has_more: false }), {
+            status: 200,
+          });
+        }
+        return new Response("[]", { status: 200 });
+      }),
+    );
+
+    renderHook(() => useAcpSession("sess-lag-dedupe"));
+    await flushAsync();
+    expect(replayFetches).toBe(1);
+    const ws = sockets[0]!;
+    act(() => {
+      ws.readyState = FakeWebSocket.OPEN;
+      ws.onopen?.({} as Event);
+    });
+
+    // Fire 3 lagged frames back-to-back while the first recovery fetch is blocked.
+    act(() => {
+      ws.onmessage?.({ data: JSON.stringify({ kind: "lagged", skipped: 5 }) } as MessageEvent);
+      ws.onmessage?.({ data: JSON.stringify({ kind: "lagged", skipped: 6 }) } as MessageEvent);
+      ws.onmessage?.({ data: JSON.stringify({ kind: "lagged", skipped: 7 }) } as MessageEvent);
+    });
+    await flushAsync();
+    // Only 1 recovery replay started while in flight (initial + 1 = 2).
+    expect(replayFetches).toBe(2);
+
+    releaseLagged?.();
+    await flushAsync();
+    // Exactly 1 coalesced follow-up ran for the queued lag notices (total = 3, not 4).
+    expect(replayFetches).toBe(3);
+  });
+
+  it("flushes buffered wsQueue synchronously on visibilitychange -> hidden", async () => {
+    const { result, unmount } = renderHook(() => useAcpSession("sess-vis-flush"));
+    await flushAsync();
+    const ws = sockets[0]!;
+    act(() => {
+      ws.readyState = FakeWebSocket.OPEN;
+      ws.onopen?.({} as Event);
+    });
+
+    // Enqueue a WS frame, then immediately background the tab before microtasks/rAF drain.
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          session_id: "sess-vis-flush",
+          seq: 1,
+          event: { UserPromptSent: { text: "buffered before hide" } },
+        }),
+      } as MessageEvent);
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(result.current.state.lastSeq).toBe(1);
+    expect(result.current.state.turnActive).toBe(true);
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     unmount();
   });
 });

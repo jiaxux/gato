@@ -113,7 +113,7 @@ fn env_mouse_capture_allows() -> bool {
 /// raw mode, alt screen, paste, mouse, and the enhancement stack into the
 /// user's shell; recovery from a leaked enhancement stack is
 /// `printf '\e[<1u'`. Same exposure as a SIGKILL/SIGSEGV mid-TUI.
-struct TerminalGuard {
+pub(crate) struct TerminalGuard {
     /// Whether to emit `DisableMouseCapture` on teardown. Mirrors the startup
     /// gate: under Mosh we never enable capture, so we must not disable it
     /// either; otherwise we always disable (a mid-session settings toggle can
@@ -122,7 +122,7 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter(enable_mouse: bool, mosh_active: bool) -> Result<Self> {
+    pub(crate) fn enter(enable_mouse: bool, mosh_active: bool) -> Result<Self> {
         // Roll back any already-applied state if a later step fails, so a
         // partial enter (e.g. raw mode on, alternate screen failed) never
         // leaves the shell wedged before a guard exists to restore it on drop.
@@ -182,10 +182,10 @@ impl Drop for TerminalGuard {
         let mut stdout = io::stdout();
         // Pop the kitty enhancement stack first, before anything else, so the
         // shell never inherits an active stack even if a later restore fails.
-        // Best-effort, ignore errors.
+        // Disable raw mode last so escape sequences leave the alternate screen
+        // cleanly without echoing stray keystrokes in cooked mode.
         #[cfg(unix)]
         let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-        let _ = disable_raw_mode();
         if self.disable_mouse {
             let _ = execute!(stdout, DisableMouseCapture);
         }
@@ -202,6 +202,7 @@ impl Drop for TerminalGuard {
                 crossterm::terminal::SetTitle(host_title::FALLBACK_TITLE)
             );
         }
+        let _ = disable_raw_mode();
     }
 }
 use crate::session::get_update_settings;

@@ -18,7 +18,7 @@
 // once when the burst ends (1200 ms timeout, blur, or non-replacement
 // input event).
 
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 
 /** Dictation burst state for the iOS-Safari native-mic input path
  *  (#1431). Tracks whether we are currently inside a sequence of
@@ -28,7 +28,7 @@ export type DictationBurstState = { active: false } | { active: true; sinceMs: n
 /** Event the composer feeds into {@link decideDictationAction}. The
  *  helper only needs the discriminator + the current monotonic clock
  *  reading; the imperative wiring lives in the hook below. */
-export type DictationEvent =
+type DictationEvent =
   | { kind: "input"; inputType: string; nowMs: number }
   | { kind: "timeout"; nowMs: number }
   | { kind: "blur" };
@@ -37,7 +37,7 @@ export type DictationEvent =
  *  applies the actions imperatively (refs, timers, `setText`); the
  *  helper itself is pure so the burst-state matrix can be tested
  *  without mounting the composer + the WebKit dictation engine. */
-export interface DictationDecision {
+interface DictationDecision {
   /** Next burst state to commit. */
   next: DictationBurstState;
   /** Caller should `preventDefault()` on the React `onChange` so that
@@ -127,7 +127,7 @@ export function decideDictationAction(prev: DictationBurstState, ev: DictationEv
  *  the returned handlers from `onBeforeInput`, `onChange`, and
  *  `onBlur`; the hook owns the burst state ref, the buffered text
  *  ref, and the burst-timeout timer. */
-export interface DictationGuard {
+interface DictationGuard {
   /** Call from `onBeforeInput` with the native input event's
    *  `inputType` and the current clock reading. Updates the burst
    *  state, (re)arms or clears the burst timer, and flushes the
@@ -146,25 +146,19 @@ export interface DictationGuard {
 }
 
 /** Builds a {@link DictationGuard} bound to a single `setText` sink.
- *  The hook owns three refs (state, buffered text, timer handle) and
- *  one cleanup effect that clears the timer on unmount. */
+ *  The hook owns four refs (state, buffered text, timer handle, latest
+ *  `setText`) and one cleanup effect that clears the timer on unmount. The
+ *  returned guard is referentially stable, and the 1200ms burst timer always
+ *  flushes into the latest `setText`, never one captured at arm time. */
 export function useDictationBurstGuard(setText: (text: string) => void): DictationGuard {
   const stateRef = useRef<DictationBurstState>({ active: false });
   const bufferRef = useRef<string | null>(null);
   const timerRef = useRef<number | null>(null);
+  const setTextRef = useRef(setText);
 
-  const flush = () => {
-    const buffered = bufferRef.current;
-    stateRef.current = { active: false };
-    bufferRef.current = null;
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    if (buffered !== null) {
-      setText(buffered);
-    }
-  };
+  useLayoutEffect(() => {
+    setTextRef.current = setText;
+  }, [setText]);
 
   useEffect(() => {
     return () => {
@@ -175,38 +169,52 @@ export function useDictationBurstGuard(setText: (text: string) => void): Dictati
     };
   }, []);
 
-  return {
-    observeInputType(inputType, nowMs) {
-      const decision = decideDictationAction(stateRef.current, {
-        kind: "input",
-        inputType,
-        nowMs,
-      });
-      if (decision.flushPending) {
-        flush();
+  return useMemo<DictationGuard>(() => {
+    const flush = () => {
+      const buffered = bufferRef.current;
+      stateRef.current = { active: false };
+      bufferRef.current = null;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
-      stateRef.current = decision.next;
-      if (decision.armTimeoutMs !== null) {
-        if (timerRef.current !== null) {
-          window.clearTimeout(timerRef.current);
+      if (buffered !== null) {
+        setTextRef.current(buffered);
+      }
+    };
+    return {
+      observeInputType(inputType, nowMs) {
+        const decision = decideDictationAction(stateRef.current, {
+          kind: "input",
+          inputType,
+          nowMs,
+        });
+        if (decision.flushPending) {
+          flush();
         }
-        timerRef.current = window.setTimeout(flush, decision.armTimeoutMs);
-      }
-    },
-    shouldSuppressUpstream(value) {
-      if (stateRef.current.active) {
-        bufferRef.current = value;
-        return true;
-      }
-      return false;
-    },
-    flushOnBlur() {
-      const decision = decideDictationAction(stateRef.current, {
-        kind: "blur",
-      });
-      if (decision.flushPending) {
-        flush();
-      }
-    },
-  };
+        stateRef.current = decision.next;
+        if (decision.armTimeoutMs !== null) {
+          if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+          }
+          timerRef.current = window.setTimeout(flush, decision.armTimeoutMs);
+        }
+      },
+      shouldSuppressUpstream(value) {
+        if (stateRef.current.active) {
+          bufferRef.current = value;
+          return true;
+        }
+        return false;
+      },
+      flushOnBlur() {
+        const decision = decideDictationAction(stateRef.current, {
+          kind: "blur",
+        });
+        if (decision.flushPending) {
+          flush();
+        }
+      },
+    };
+  }, []);
 }

@@ -267,6 +267,16 @@ describe("getHighlighter", () => {
     expect(a).toBe(b);
     expect(createHighlighterCoreMock).toHaveBeenCalledTimes(1);
   });
+
+  it("resets loading after a rejected createHighlighterCore so a retry succeeds", async () => {
+    vi.resetModules();
+    createHighlighterCoreMock.mockRejectedValueOnce(new Error("wasm failed"));
+    const fresh = await import("./highlighter");
+    await expect(fresh.getHighlighter()).rejects.toThrow("wasm failed");
+    const recovered = await fresh.getHighlighter();
+    expect(recovered).toBeTruthy();
+    expect(createHighlighterCoreMock).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("ensureThemeLoaded", () => {
@@ -285,16 +295,17 @@ describe("ensureThemeLoaded", () => {
     expect(loadThemeMock).not.toHaveBeenCalled();
   });
 
-  it("returns the appearance-appropriate fallback for an unknown theme", async () => {
-    expect(await ensureThemeLoaded("not-a-real-theme", "light")).toBe(DEFAULT_SHIKI_THEME_LIGHT);
+  it("loads the light fallback theme before returning it for an unknown light theme", async () => {
+    expect(await ensureThemeLoaded("custom-light", "light")).toBe(DEFAULT_SHIKI_THEME_LIGHT);
+    expect(loadedThemes).toContain(DEFAULT_SHIKI_THEME_LIGHT);
     expect(await ensureThemeLoaded("not-a-real-theme", "dark")).toBe(DEFAULT_SHIKI_THEME);
     expect(await ensureThemeLoaded("not-a-real-theme")).toBe(DEFAULT_SHIKI_THEME);
   });
 
-  it("falls back when the module resolves without a usable default", async () => {
+  it("falls back and loads github-light when the module resolves without a usable default", async () => {
     const name = await ensureThemeLoaded("tokyo-night", "light");
     expect(name).toBe(DEFAULT_SHIKI_THEME_LIGHT);
-    expect(loadThemeMock).not.toHaveBeenCalled();
+    expect(loadedThemes).toContain(DEFAULT_SHIKI_THEME_LIGHT);
   });
 
   it("falls back when the importer rejects", async () => {

@@ -48,21 +48,27 @@ impl ListPicker {
         }
     }
 
-    /// Resolve a `(col, row)` to a filtered-list index using the last
-    /// rendered list area + scroll offset. `None` for clicks outside
-    /// the list rows.
-    fn row_to_filtered_idx(&self, col: u16, row: u16) -> Option<usize> {
+    /// Resolve a `(col, row)` to a `(filtered_idx, item)` pair using the last
+    /// rendered list area + scroll offset. `None` for clicks outside the list
+    /// rows. Scans the filtered stream once so `handle_click` does not
+    /// recompute `filtered_items()` a second time to fetch the value.
+    fn row_to_filtered_item(&self, col: u16, row: u16) -> Option<(usize, &String)> {
         let pos = ratatui::layout::Position::from((col, row));
         if !self.list_area.contains(pos) {
             return None;
         }
         let row_in_list = (row - self.list_area.y) as usize;
         let abs_idx = self.list_scroll_offset + row_in_list;
-        let filtered = self.filtered_items();
-        if abs_idx >= filtered.len() {
-            return None;
-        }
-        Some(abs_idx)
+        let filter = self.filter.value().to_lowercase();
+        let item = if filter.is_empty() {
+            self.items.get(abs_idx)
+        } else {
+            self.items
+                .iter()
+                .filter(|item| item.to_lowercase().contains(&filter))
+                .nth(abs_idx)
+        }?;
+        Some((abs_idx, item))
     }
 
     /// Route a left-click. Returns:
@@ -80,8 +86,8 @@ impl ListPicker {
             self.active = false;
             return ListPickerResult::Cancelled;
         }
-        if let Some(idx) = self.row_to_filtered_idx(col, row) {
-            let value = self.filtered_items()[idx].clone();
+        if let Some((_, item)) = self.row_to_filtered_item(col, row) {
+            let value = item.clone();
             self.active = false;
             return ListPickerResult::Selected(value);
         }
@@ -91,7 +97,7 @@ impl ListPicker {
     /// Move the highlight to whatever row the mouse is hovering.
     /// Returns true when the selection actually changed.
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        let Some(idx) = self.row_to_filtered_idx(col, row) else {
+        let Some((idx, _)) = self.row_to_filtered_item(col, row) else {
             return false;
         };
         if self.selected == idx {
@@ -166,25 +172,32 @@ impl ListPicker {
         }
     }
 
+    fn filtered_indices(&self) -> Vec<usize> {
+        let filter = self.filter.value().to_lowercase();
+        if filter.is_empty() {
+            (0..self.items.len()).collect()
+        } else {
+            self.items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| item.to_lowercase().contains(&filter).then_some(i))
+                .collect()
+        }
+    }
+
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // Compute the dialog rect first (only needs the filtered count)
-        // and stash it before calling `filtered_items()` again below.
-        // The cached `filtered_items()` borrow holds self immutably for
-        // its whole lifetime, which conflicts with the `&mut self`
-        // assignment to `dialog_area` if we keep one Vec around.
+        // Compute filtered indices once: `Vec<usize>` avoids cloning every
+        // matching String and does not borrow `self`, so we can update
+        // `self.dialog_area` / `self.list_area` below without filtering twice.
         let max_visible: usize = 8;
-        let filtered_count = self.filtered_items().len();
-        let list_height = filtered_count.min(max_visible) as u16;
+        let filtered_indices = self.filtered_indices();
+        let list_height = filtered_indices.len().min(max_visible) as u16;
         // filter input (1) + border gap (1) + list + hint (1) + borders (2) + margin (2)
         let dialog_height = (list_height + 7).min(area.height);
         let dialog_width: u16 = 50;
 
         let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
         self.dialog_area = dialog_area;
-        // Own the filtered list (Vec<String>) instead of borrowing
-        // (Vec<&String>) so subsequent `&mut self` writes below don't
-        // conflict with the borrow.
-        let filtered: Vec<String> = self.filtered_items().into_iter().cloned().collect();
         frame.render_widget(Clear, dialog_area);
 
         let title = format!(" {} ", self.title);
@@ -221,7 +234,7 @@ impl ListPicker {
 
         // Item list with scrolling
         let visible_height = chunks[2].height as usize;
-        let scroll_offset = if self.selected >= visible_height {
+        let scroll_offset = if visible_height > 0 && self.selected >= visible_height {
             self.selected - visible_height + 1
         } else {
             0
@@ -230,18 +243,19 @@ impl ListPicker {
         self.list_scroll_offset = scroll_offset;
 
         let mut lines: Vec<Line> = Vec::new();
-        if filtered.is_empty() {
+        if filtered_indices.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  (no matches)",
                 Style::default().fg(theme.dimmed),
             )));
         } else {
-            for (i, item) in filtered
+            for (i, &item_idx) in filtered_indices
                 .iter()
                 .skip(scroll_offset)
                 .take(visible_height)
                 .enumerate()
             {
+                let item = &self.items[item_idx];
                 let abs_idx = i + scroll_offset;
                 let is_selected = abs_idx == self.selected;
                 let prefix = if is_selected { "> " } else { "  " };
@@ -482,6 +496,43 @@ mod tests {
         match result {
             ListPickerResult::Selected(value) => assert_eq!(value, "Beta"),
             _ => panic!("Expected Selected"),
+        }
+    }
+
+    #[test]
+    fn test_click_hover_and_tiny_viewports() {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = load_theme("empire");
+
+        let mut picker = ListPicker::new("Items");
+        picker.activate((0..15).map(|i| format!("item-{i:02}")).collect());
+        // Scroll down past the 8-row viewport.
+        for _ in 0..10 {
+            picker.handle_key(key(KeyCode::Down));
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| picker.render(f, f.area(), &theme))
+            .unwrap();
+        assert!(picker.list_scroll_offset > 0);
+        let first_row_col = picker.list_area.x + 1;
+        let first_row_y = picker.list_area.y;
+        assert!(picker.handle_hover(first_row_col, first_row_y));
+        assert_eq!(picker.selected, picker.list_scroll_offset);
+        let expected = format!("item-{:02}", picker.list_scroll_offset);
+        assert!(matches!(
+            picker.handle_click(first_row_col, first_row_y),
+            ListPickerResult::Selected(v) if v == expected
+        ));
+
+        // Tiny viewports must not panic.
+        picker.activate(sample_items());
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| picker.render(f, f.area(), &theme)).unwrap();
         }
     }
 }

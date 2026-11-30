@@ -103,11 +103,11 @@ struct ProjectInfo {
 }
 
 #[tracing::instrument(target = "cli.project", skip_all, fields(profile = %profile, profile_explicit))]
-pub async fn run(profile: &str, profile_explicit: bool, command: ProjectCommands) -> Result<()> {
+pub fn run(profile: &str, profile_explicit: bool, command: ProjectCommands) -> Result<()> {
     match command {
-        ProjectCommands::List(args) => list(profile, args).await,
-        ProjectCommands::Add(args) => add(profile, profile_explicit, args).await,
-        ProjectCommands::Remove(args) => remove(profile, profile_explicit, args).await,
+        ProjectCommands::List(args) => list(profile, args),
+        ProjectCommands::Add(args) => add(profile, profile_explicit, args),
+        ProjectCommands::Remove(args) => remove(profile, profile_explicit, args),
     }
 }
 
@@ -119,7 +119,27 @@ fn resolve_default_scope(profile_explicit: bool) -> ProjectScope {
     }
 }
 
-async fn list(profile: &str, args: ProjectListArgs) -> Result<()> {
+/// Resolve the target scope (`--scope` or default from `profile_explicit`) and,
+/// when targeting profile scope, resolve/validate the existing profile without
+/// touching profile storage for global-scoped commands.
+fn resolve_scope_and_profile(
+    scope_arg: Option<ScopeArg>,
+    profile: &str,
+    profile_explicit: bool,
+) -> Result<(ProjectScope, Option<String>)> {
+    let scope = match scope_arg {
+        Some(ScopeArg::Global) => ProjectScope::Global,
+        Some(ScopeArg::Profile) => ProjectScope::Profile,
+        None => resolve_default_scope(profile_explicit),
+    };
+    let resolved_profile = match scope {
+        ProjectScope::Global => None,
+        ProjectScope::Profile => Some(resolve_existing_profile(profile)?),
+    };
+    Ok((scope, resolved_profile))
+}
+
+fn list(profile: &str, args: ProjectListArgs) -> Result<()> {
     // Global-only listing never touches profile-scoped storage, so it must
     // not require a profile to exist (or resolve/bootstrap a default one).
     let resolved_profile = match args.scope {
@@ -169,18 +189,9 @@ async fn list(profile: &str, args: ProjectListArgs) -> Result<()> {
     Ok(())
 }
 
-async fn add(profile: &str, profile_explicit: bool, args: ProjectAddArgs) -> Result<()> {
-    let scope = match args.scope {
-        Some(ScopeArg::Global) => ProjectScope::Global,
-        Some(ScopeArg::Profile) => ProjectScope::Profile,
-        None => resolve_default_scope(profile_explicit),
-    };
-    // Global-scope adds never touch profile-scoped storage, so they must
-    // not require a profile to exist.
-    let resolved_profile = match scope {
-        ProjectScope::Global => None,
-        ProjectScope::Profile => Some(resolve_existing_profile(profile)?),
-    };
+fn add(profile: &str, profile_explicit: bool, args: ProjectAddArgs) -> Result<()> {
+    let (scope, resolved_profile) =
+        resolve_scope_and_profile(args.scope, profile, profile_explicit)?;
     let profile = resolved_profile.as_deref().unwrap_or(profile);
 
     let canonical = args
@@ -227,18 +238,9 @@ async fn add(profile: &str, profile_explicit: bool, args: ProjectAddArgs) -> Res
     Ok(())
 }
 
-async fn remove(profile: &str, profile_explicit: bool, args: ProjectRemoveArgs) -> Result<()> {
-    let scope = match args.scope {
-        Some(ScopeArg::Global) => ProjectScope::Global,
-        Some(ScopeArg::Profile) => ProjectScope::Profile,
-        None => resolve_default_scope(profile_explicit),
-    };
-    // Global-scope removes never touch profile-scoped storage, so they must
-    // not require a profile to exist.
-    let resolved_profile = match scope {
-        ProjectScope::Global => None,
-        ProjectScope::Profile => Some(resolve_existing_profile(profile)?),
-    };
+fn remove(profile: &str, profile_explicit: bool, args: ProjectRemoveArgs) -> Result<()> {
+    let (scope, resolved_profile) =
+        resolve_scope_and_profile(args.scope, profile, profile_explicit)?;
     let profile = resolved_profile.as_deref().unwrap_or(profile);
     let removed = projects::remove(profile, scope, &args.name_or_path)?;
     println!(

@@ -2144,8 +2144,13 @@ fn render_error_screen(
 
 async fn wait_for_dismiss(event_stream: &mut EventStream) -> Result<()> {
     while let Some(evt) = event_stream.next().await {
-        if let Ok(CrosstermEvent::Key(_)) = evt {
-            return Ok(());
+        // Kitty keyboard flags report releases too; only a press (or repeat)
+        // dismisses, so the release of the key that triggered the error
+        // screen can't immediately close it.
+        if let Ok(CrosstermEvent::Key(key)) = evt {
+            if key.kind != KeyEventKind::Release {
+                return Ok(());
+            }
         }
     }
     Ok(())

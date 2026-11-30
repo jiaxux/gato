@@ -288,6 +288,81 @@ pub fn cli_usage_window() -> (BTreeMap<String, u32>, Option<DateTime<Utc>>) {
     (state.cli_command_counts, state.cli_usage_window_start)
 }
 
+fn is_cli_usage_due_in_state(
+    state: &TelemetryState,
+    now: DateTime<Utc>,
+    success_gap: Duration,
+    retry_gap: Duration,
+) -> bool {
+    // A stamp is "fresh" when its positive elapsed is still inside the gap. A
+    // negative elapsed (clock skew) counts as not fresh, so the send is allowed.
+    let fresh = |stamp: Option<DateTime<Utc>>, gap: Duration| match stamp {
+        Some(last) => matches!((now - last).to_std(), Ok(elapsed) if elapsed < gap),
+        None => false,
+    };
+    !fresh(state.last_cli_usage_flush, success_gap)
+        && !fresh(state.last_cli_usage_flush_attempt, retry_gap)
+}
+
+/// Record one CLI subcommand invocation and, if a `cli_usage` flush is due,
+/// snapshot the allowlisted counts, window start, and install id all under a
+/// single `telemetry.json` lock/read/write cycle.
+pub(crate) fn record_cli_command_and_prepare_flush(
+    name: &str,
+    success_gap: Duration,
+    retry_gap: Duration,
+) -> Option<(String, BTreeMap<String, u32>, Option<DateTime<Utc>>)> {
+    let valid_name = crate::cli::CLI_COMMAND_NAMES.contains(&name);
+    let dnt = super::do_not_track();
+    let result = update_state_locked(|state| {
+        let mut dirty = false;
+        let now = Utc::now();
+        if valid_name {
+            let entry = state
+                .cli_command_counts
+                .entry(name.to_string())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            if state.cli_usage_window_start.is_none() {
+                state.cli_usage_window_start = Some(now);
+            }
+            dirty = true;
+        }
+        if !is_cli_usage_due_in_state(state, now, success_gap, retry_gap) {
+            return (None, dirty);
+        }
+        let command_counts: BTreeMap<String, u32> = state
+            .cli_command_counts
+            .iter()
+            .filter(|(k, &v)| v > 0 && crate::cli::CLI_COMMAND_NAMES.contains(&k.as_str()))
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        if command_counts.is_empty() || dnt {
+            return (None, dirty);
+        }
+        let install_id = match state.install_id.as_ref().filter(|s| !s.trim().is_empty()) {
+            Some(id) => id.clone(),
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                state.install_id = Some(id.clone());
+                dirty = true;
+                id
+            }
+        };
+        (
+            Some((install_id, command_counts, state.cli_usage_window_start)),
+            dirty,
+        )
+    });
+    match result {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            tracing::debug!(target: "telemetry", "failed to record/prepare cli usage: {e}");
+            None
+        }
+    }
+}
+
 /// Whether a CLI `cli_usage` send is due. Due when the last *confirmed* send is
 /// older than `success_gap` (or never) AND the last *attempt* is older than
 /// `retry_gap` (or never). `success_gap` is the real once-per-day throttle that
@@ -297,15 +372,7 @@ pub fn cli_usage_window() -> (BTreeMap<String, u32>, Option<DateTime<Utc>>) {
 /// the stamps are written by [`record_cli_usage_flush`] after the send.
 pub fn cli_usage_due(success_gap: Duration, retry_gap: Duration) -> bool {
     let state = load_state();
-    let now = Utc::now();
-    // A stamp is "fresh" when its positive elapsed is still inside the gap. A
-    // negative elapsed (clock skew) counts as not fresh, so the send is allowed.
-    let fresh = |stamp: Option<DateTime<Utc>>, gap: Duration| match stamp {
-        Some(last) => matches!((now - last).to_std(), Ok(elapsed) if elapsed < gap),
-        None => false,
-    };
-    !fresh(state.last_cli_usage_flush, success_gap)
-        && !fresh(state.last_cli_usage_flush_attempt, retry_gap)
+    is_cli_usage_due_in_state(&state, Utc::now(), success_gap, retry_gap)
 }
 
 /// Record a CLI `cli_usage` send. Always stamps the attempt (so `retry_gap`
@@ -327,5 +394,67 @@ pub fn record_cli_usage_flush(success: bool) {
     });
     if let Err(e) = result {
         tracing::debug!(target: "telemetry", "failed to persist cli usage flush state: {e}");
+    }
+}
+
+/// Record a CLI `cli_usage` send while subtracting only the counts that were
+/// actually reported, so concurrent CLI invocations recorded during the HTTP
+/// POST are preserved for the next flush instead of being wiped by `.clear()`.
+pub(crate) fn record_cli_usage_flush_reported(success: bool, reported: &BTreeMap<String, u32>) {
+    let result = update_state_locked(|state| {
+        let now = Utc::now();
+        state.last_cli_usage_flush_attempt = Some(now);
+        if success {
+            state.last_cli_usage_flush = Some(now);
+            subtract_reported_cli_counts(&mut state.cli_command_counts, reported);
+            state.cli_usage_window_start = if state.cli_command_counts.is_empty() {
+                None
+            } else {
+                Some(now)
+            };
+        }
+        ((), true)
+    });
+    if let Err(e) = result {
+        tracing::debug!(target: "telemetry", "failed to persist cli usage flush state: {e}");
+    }
+}
+
+fn subtract_reported_cli_counts(
+    counts: &mut BTreeMap<String, u32>,
+    reported: &BTreeMap<String, u32>,
+) {
+    for (name, &sent) in reported {
+        if let Some(current) = counts.get_mut(name) {
+            let remaining = current.saturating_sub(sent);
+            if remaining == 0 {
+                counts.remove(name);
+            } else {
+                *current = remaining;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtract_reported_cli_counts_preserves_concurrent_increments() {
+        let mut counts = BTreeMap::new();
+        counts.insert("add".to_string(), 5);
+        counts.insert("list".to_string(), 2);
+        counts.insert("status".to_string(), 1);
+
+        let mut reported = BTreeMap::new();
+        reported.insert("add".to_string(), 3);
+        reported.insert("list".to_string(), 2);
+
+        subtract_reported_cli_counts(&mut counts, &reported);
+
+        assert_eq!(counts.get("add"), Some(&2));
+        assert!(!counts.contains_key("list"));
+        assert_eq!(counts.get("status"), Some(&1));
     }
 }

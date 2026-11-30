@@ -27,7 +27,6 @@
 //! avoid elsewhere.
 
 use anyhow::{anyhow, Context, Result};
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::time::Duration;
@@ -87,6 +86,7 @@ pub struct PushPayload {
 pub fn build_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(SEND_TIMEOUT)
         .build()
         .context("build reqwest client for push")
@@ -108,7 +108,7 @@ pub fn shared_client() -> Result<reqwest::Client> {
 /// Construct the VAPID `Authorization: vapid t=<jwt>, k=<pub_b64url>`
 /// header value for a given endpoint's origin (aud).
 pub fn vapid_auth_header(state: &PushState, endpoint: &str) -> Result<String> {
-    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use jsonwebtoken::{encode, Algorithm, Header};
 
     let aud = endpoint_origin(endpoint)?;
     let exp = chrono::Utc::now().timestamp() as u64 + VAPID_EXP_SECS;
@@ -118,9 +118,7 @@ pub fn vapid_auth_header(state: &PushState, endpoint: &str) -> Result<String> {
         sub: state.subject.clone(),
     };
     let header = Header::new(Algorithm::ES256);
-    let key = EncodingKey::from_ec_pem(state.vapid.private_pem.as_bytes())
-        .context("load VAPID private key for JWT signing")?;
-    let jwt = encode(&header, &claims, &key).context("sign VAPID JWT")?;
+    let jwt = encode(&header, &claims, &state.vapid.encoding_key).context("sign VAPID JWT")?;
     Ok(format!("vapid t={}, k={}", jwt, state.vapid.public_b64url))
 }
 
@@ -180,9 +178,13 @@ pub fn encrypt_aes128gcm(subscription: &Subscription, plaintext: &[u8]) -> Resul
 
     // First HKDF: derive IKM from (auth_secret, shared, WebPush info).
     //   info = "WebPush: info\0" || ua_pub || as_pub
+    // RFC 8291 §3.3 requires the uncompressed 65-byte SEC1 representation of
+    // ua_pub; re-encoding from the parsed `PublicKey` normalizes compressed
+    // 33-byte subscriber keys cleanly.
+    let p_ua_uncompressed = p_ua.to_encoded_point(false);
     let mut info1 = Vec::with_capacity(14 + 65 + 65);
     info1.extend_from_slice(b"WebPush: info\0");
-    info1.extend_from_slice(&p_ua_bytes);
+    info1.extend_from_slice(p_ua_uncompressed.as_bytes());
     info1.extend_from_slice(p_as_bytes);
 
     let hk1 = Hkdf::<Sha256>::new(Some(&auth_secret), shared_bytes.as_ref());
@@ -241,7 +243,21 @@ pub async fn send_one(
     subscription: &Subscription,
     payload: &PushPayload,
 ) -> SendOutcome {
-    match send_one_inner(client, state, subscription, payload).await {
+    send_json_with_ttl(client, state, subscription, payload, PUSH_TTL_SECS).await
+}
+
+/// Send an arbitrary JSON-serializable push payload with an explicit TTL.
+/// Shared by status pushes (`send_one`), ACP approval/elicitation pushes, and
+/// new-login alerts so every push path enforces the same encryption, VAPID
+/// signing, timeout, redirect policy, and 410/404 `SendOutcome::Gone` handling.
+pub async fn send_json_with_ttl<T: Serialize>(
+    client: &reqwest::Client,
+    state: &PushState,
+    subscription: &Subscription,
+    payload: &T,
+    ttl_secs: u32,
+) -> SendOutcome {
+    match send_one_inner(client, state, subscription, payload, ttl_secs).await {
         Ok(outcome) => outcome,
         Err(e) => {
             tracing::warn!(target: "http.middleware",
@@ -254,11 +270,12 @@ pub async fn send_one(
     }
 }
 
-async fn send_one_inner(
+async fn send_one_inner<T: Serialize>(
     client: &reqwest::Client,
     state: &PushState,
     subscription: &Subscription,
-    payload: &PushPayload,
+    payload: &T,
+    ttl_secs: u32,
 ) -> Result<SendOutcome> {
     let plaintext = serde_json::to_vec(payload).context("serialize push payload")?;
     let encrypted = encrypt_aes128gcm(subscription, &plaintext)?;
@@ -269,7 +286,7 @@ async fn send_one_inner(
         .header("Authorization", authorization)
         .header("Content-Type", "application/octet-stream")
         .header("Content-Encoding", "aes128gcm")
-        .header("TTL", PUSH_TTL_SECS.to_string())
+        .header("TTL", ttl_secs.to_string())
         .body(encrypted)
         .send()
         .await
@@ -293,14 +310,6 @@ async fn send_one_inner(
         );
         Ok(SendOutcome::Failed)
     }
-}
-
-/// URL-safe base64 without padding, for things that aren't subscription
-/// keys. Exposed as an alias for callers so they don't have to import
-/// `base64` directly.
-pub fn b64url(bytes: &[u8]) -> String {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 #[cfg(test)]
@@ -344,8 +353,8 @@ mod tests {
         };
         let subscription = super::super::push::Subscription {
             endpoint: "https://example.com/push/xyz".to_string(),
-            p256dh: b64url(&p_ua_bytes),
-            auth: b64url(&[9u8; 16]),
+            p256dh: super::super::push::base64_url_encode(&p_ua_bytes),
+            auth: super::super::push::base64_url_encode(&[9u8; 16]),
             owner_token_hash: [0u8; 32],
             user_agent: String::new(),
             created_at: chrono::Utc::now(),
@@ -357,6 +366,22 @@ mod tests {
         // Layout: salt(16) + record_size(4) + idlen(1) + keyid(65) + ciphertext(>=5+1+16)
         assert!(body.len() >= 16 + 4 + 1 + 65 + 5 + 1 + 16);
         assert_eq!(body[20], 65, "idlen byte must be 65 for uncompressed P-256");
+
+        // Compressed 33-byte SEC1 subscriber key must also encrypt using the
+        // uncompressed 65-byte point per RFC 8291 §3.3.
+        let p_ua_compressed = {
+            let sk = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+            use p256::elliptic_curve::sec1::ToEncodedPoint;
+            sk.public_key().to_encoded_point(true).as_bytes().to_vec()
+        };
+        assert_eq!(p_ua_compressed.len(), 33);
+        let compressed_sub = super::super::push::Subscription {
+            p256dh: super::super::push::base64_url_encode(&p_ua_compressed),
+            ..subscription
+        };
+        let compressed_body =
+            encrypt_aes128gcm(&compressed_sub, b"hello").expect("encrypt compressed");
+        assert_eq!(compressed_body[20], 65);
     }
 
     #[test]

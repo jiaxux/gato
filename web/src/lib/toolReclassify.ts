@@ -17,7 +17,7 @@ const SEARCH_BIN = /^\s*(?:ripgrep|rg|grep|egrep|fgrep|ack|ag|find|fd)\b/;
 // inside a pattern argument that the user genuinely typed.
 const MUTATING = /[|;&]|>{1,2}|<(?!=)|-delete\b|-exec\b|--exec\b/;
 
-export interface Reclassified {
+interface Reclassified {
   /** Effective tool kind to dispatch to (may differ from tool.kind). */
   kind: string;
   /** Origin of the call when reclassified; used to surface "search · bash"

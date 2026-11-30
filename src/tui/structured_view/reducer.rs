@@ -370,27 +370,7 @@ impl AcpTranscript {
                     return;
                 }
             }
-            let old_kind = prev.kind;
-            let new_kind = incoming.kind;
-            let new_tcid = incoming.tool_call_id.clone();
-            self.server_rows[idx] = incoming;
-            let rev = self.bump_rev();
-            self.row_content_revisions[idx] = rev;
-            self.row_display_revisions[idx] = rev;
-            if let Some(tcid) = new_tcid {
-                if new_kind == TranscriptRowKind::ToolStart {
-                    self.tool_start_index.insert(tcid, idx);
-                } else if Self::is_tool_terminal(new_kind) {
-                    self.tool_terminal_index.insert(tcid.clone(), idx);
-                    if let Some(&start_idx) = self.tool_start_index.get(&tcid) {
-                        self.row_display_revisions[start_idx] = rev;
-                    }
-                }
-            }
-            if Self::affects_context_primer(old_kind) || Self::affects_context_primer(new_kind) {
-                self.context_primer_pending = self.scan_context_primer_pending();
-            }
-            self.transcript_version += 1;
+            self.replace_row_at(idx, incoming);
             return;
         }
 
@@ -454,13 +434,54 @@ impl AcpTranscript {
         if self.server_rows[idx] == row {
             return;
         }
+        self.replace_row_at(idx, row);
+    }
+
+    /// Overwrite the already-indexed row at `idx`, keeping the tool-call
+    /// indices consistent: entries that pointed at `idx` for the *old*
+    /// `(kind, tool_call_id)` are evicted (and re-paired with another row for
+    /// the same tool call when one exists) before the new row is indexed.
+    fn replace_row_at(&mut self, idx: usize, row: TranscriptRow) {
         let old_kind = self.server_rows[idx].kind;
+        let old_tcid = self.server_rows[idx].tool_call_id.clone();
         let new_kind = row.kind;
         let new_tcid = row.tool_call_id.clone();
         self.server_rows[idx] = row;
         let rev = self.bump_rev();
         self.row_content_revisions[idx] = rev;
         self.row_display_revisions[idx] = rev;
+
+        let identity_changed = old_kind != new_kind || old_tcid != new_tcid;
+        if identity_changed {
+            if let Some(tcid) = old_tcid.as_deref() {
+                if old_kind == TranscriptRowKind::ToolStart
+                    && self.tool_start_index.get(tcid) == Some(&idx)
+                {
+                    self.tool_start_index.remove(tcid);
+                    if let Some(other) = self.server_rows.iter().rposition(|r| {
+                        r.kind == TranscriptRowKind::ToolStart
+                            && r.tool_call_id.as_deref() == Some(tcid)
+                    }) {
+                        self.tool_start_index.insert(tcid.to_string(), other);
+                    }
+                } else if Self::is_tool_terminal(old_kind)
+                    && self.tool_terminal_index.get(tcid) == Some(&idx)
+                {
+                    self.tool_terminal_index.remove(tcid);
+                    if let Some(other) = self.server_rows.iter().rposition(|r| {
+                        Self::is_tool_terminal(r.kind) && r.tool_call_id.as_deref() == Some(tcid)
+                    }) {
+                        self.tool_terminal_index.insert(tcid.to_string(), other);
+                    }
+                    // The paired ToolStart block renders the terminal state;
+                    // invalidate it now that the pairing changed.
+                    if let Some(&start_idx) = self.tool_start_index.get(tcid) {
+                        self.row_display_revisions[start_idx] = rev;
+                    }
+                }
+            }
+        }
+
         if let Some(tcid) = new_tcid {
             if new_kind == TranscriptRowKind::ToolStart {
                 self.tool_start_index.insert(tcid, idx);
@@ -1263,6 +1284,56 @@ mod tests {
         assert!(t.context_primer_pending());
         t.drop_rows();
         assert!(!t.context_primer_pending());
+    }
+
+    #[test]
+    fn overwriting_tool_row_evicts_stale_tool_indices() {
+        let mut t = AcpTranscript::new("s-1");
+        let rows = server_rows(&[
+            Event::ToolCallStarted {
+                tool_call: tool("t-a", "Read"),
+            },
+            Event::UserPromptSent {
+                prompt_id: None,
+                text: "after".into(),
+                attachments: Vec::new(),
+            },
+        ]);
+        t.merge_server_rows(rows.clone());
+        assert_eq!(t.tool_start_index.get("t-a"), Some(&0));
+
+        // Patch the ToolStart row into a plain message: the stale
+        // `tool_start_index["t-a"] -> 0` entry must go away.
+        let mut demoted = rows[0].clone();
+        demoted.kind = TranscriptRowKind::Notice;
+        demoted.tool_call_id = None;
+        t.apply_transcript_delta(TranscriptDelta::Patch {
+            id: demoted.id.clone(),
+            row: demoted,
+        });
+        assert!(t.tool_start_index.get("t-a").is_none());
+
+        // Re-key it as a terminal row for another tool call: indexed under the
+        // new id only, and the old start mapping stays gone.
+        let mut terminal = rows[0].clone();
+        terminal.kind = TranscriptRowKind::ToolComplete;
+        terminal.tool_call_id = Some("t-b".into());
+        t.apply_transcript_delta(TranscriptDelta::Patch {
+            id: terminal.id.clone(),
+            row: terminal.clone(),
+        });
+        assert_eq!(t.tool_terminal_index.get("t-b"), Some(&0));
+        assert!(t.tool_start_index.get("t-a").is_none());
+
+        // Changing the terminal's tool_call_id evicts the old terminal entry.
+        let mut rekeyed = terminal;
+        rekeyed.tool_call_id = Some("t-c".into());
+        t.apply_transcript_delta(TranscriptDelta::Patch {
+            id: rekeyed.id.clone(),
+            row: rekeyed,
+        });
+        assert!(t.tool_terminal_index.get("t-b").is_none());
+        assert_eq!(t.tool_terminal_index.get("t-c"), Some(&0));
     }
 
     #[test]

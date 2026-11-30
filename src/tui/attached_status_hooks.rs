@@ -54,7 +54,7 @@ impl AttachedStatusHookWatcher {
         })
     }
 
-    pub(super) fn stop(mut self) -> Vec<StatusUpdate> {
+    fn stop_inner(&mut self) {
         let _ = self.stop_tx.send(());
         if let Some(handle) = self.handle.take() {
             if let Err(e) = handle.join() {
@@ -65,12 +65,22 @@ impl AttachedStatusHookWatcher {
                 );
             }
         }
+    }
+
+    pub(super) fn stop(mut self) -> Vec<StatusUpdate> {
+        self.stop_inner();
 
         let mut latest = Vec::new();
         while let Ok(snapshot) = self.snapshot_rx.try_recv() {
             latest = snapshot;
         }
         latest
+    }
+}
+
+impl Drop for AttachedStatusHookWatcher {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 
@@ -82,7 +92,7 @@ fn run_loop(
     let mut state = StatusPollState::new();
 
     loop {
-        if stop_rx.try_recv().is_ok() {
+        if !matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             break;
         }
 
@@ -93,7 +103,10 @@ fn run_loop(
         let updates = poll_statuses_once(instances, &mut state, false);
         apply_updates(&mut sessions, updates, true);
 
-        if stop_rx.recv_timeout(REFRESH_INTERVAL).is_ok() {
+        if !matches!(
+            stop_rx.recv_timeout(REFRESH_INTERVAL),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
             break;
         }
     }
@@ -297,5 +310,20 @@ mod tests {
             sessions[0].instance.idle_entered_at, None,
             "IdleIntent::Clear must reset idle_entered_at to None"
         );
+    }
+
+    #[test]
+    fn run_loop_exits_cleanly_when_stop_sender_drops() {
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (snapshot_tx, snapshot_rx) = mpsc::channel();
+        drop(stop_tx);
+
+        let handle = thread::spawn(move || run_loop(Vec::new(), stop_rx, snapshot_tx));
+        // Must observe Disconnected immediately and exit without spinning.
+        let snapshot = snapshot_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run_loop should exit and emit snapshot after stop_tx drop");
+        assert!(snapshot.is_empty());
+        handle.join().expect("run_loop thread should join cleanly");
     }
 }

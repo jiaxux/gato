@@ -55,3 +55,35 @@ pub use agent_registry::{
 };
 pub use approvals::{Approval, ApprovalDecision, Nonce};
 pub use state::{AcpState, Event};
+
+/// Lowercase hex encoding without prefixes or separators.
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xF) as usize] as char);
+    }
+    out
+}
+
+/// Lowercase hex-encoded SHA-256 digest of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    encode_hex_lower(&hasher.finalize())
+}
+
+/// Placeholder token used in built-in ACP agent commands to reference the
+/// application's data directory at runtime.
+pub const AOE_DATA_DIR_PLACEHOLDER: &str = "${aoe_data_dir}";
+
+/// Substitute `${aoe_data_dir}` in `value` with `data_dir` when present.
+pub fn substitute_data_dir(value: &str, data_dir: &std::path::Path) -> String {
+    if value.contains(AOE_DATA_DIR_PLACEHOLDER) {
+        value.replace(AOE_DATA_DIR_PLACEHOLDER, &data_dir.to_string_lossy())
+    } else {
+        value.to_string()
+    }
+}

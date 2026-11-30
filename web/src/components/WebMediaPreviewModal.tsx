@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, X } from "lucide-react";
 import { getToken } from "../lib/token";
 
@@ -32,14 +32,40 @@ export function WebMediaPreviewModal({ sessionId, mediaPath, onClose }: Props) {
   const name = basename(mediaPath);
   const directUrl = buildMediaUrl(sessionId, mediaPath);
 
+  const [prevDirectUrl, setPrevDirectUrl] = useState(directUrl);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(kind !== "video");
   const [error, setError] = useState<string | null>(null);
   const [videoFallbackBlob, setVideoFallbackBlob] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const videoFallbackControllerRef = useRef<AbortController | null>(null);
+  const videoFallbackInFlightRef = useRef(false);
+
+  // Reset per-media state when `sessionId`/`mediaPath` changes while mounted.
+  // Adjusting state during render avoids synchronous setState inside effects.
+  if (directUrl !== prevDirectUrl) {
+    setPrevDirectUrl(directUrl);
+    setBlobUrl(null);
+    setVideoFallbackBlob(null);
+    setError(null);
+    setLoading(kind !== "video");
+  }
+
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      prev?.focus?.();
+    };
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -47,17 +73,14 @@ export function WebMediaPreviewModal({ sessionId, mediaPath, onClose }: Props) {
 
   useEffect(() => {
     if (kind === "video") return;
-    let active = true;
+    const controller = new AbortController();
     let createdUrl: string | null = null;
-    setLoading(true);
-    setError(null);
-    setBlobUrl(null);
 
     const headers: Record<string, string> = {};
     const token = getToken();
     if (token) headers.Authorization = `Bearer ${token}`;
 
-    fetch(directUrl, { credentials: "same-origin", headers })
+    fetch(directUrl, { credentials: "same-origin", headers, signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) {
           const msg = (await res.text().catch(() => "")).trim();
@@ -66,22 +89,38 @@ export function WebMediaPreviewModal({ sessionId, mediaPath, onClose }: Props) {
         return res.blob();
       })
       .then((blob) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         createdUrl = URL.createObjectURL(blob);
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(createdUrl);
+          createdUrl = null;
+          return;
+        }
         setBlobUrl(createdUrl);
         setLoading(false);
       })
       .catch((err: unknown) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : "Failed to load media file");
         setLoading(false);
       });
 
     return () => {
-      active = false;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
+      controller.abort();
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+        createdUrl = null;
+      }
     };
   }, [directUrl, kind]);
+
+  useEffect(() => {
+    return () => {
+      videoFallbackControllerRef.current?.abort();
+      videoFallbackControllerRef.current = null;
+      videoFallbackInFlightRef.current = false;
+    };
+  }, [directUrl]);
 
   useEffect(() => {
     return () => {
@@ -90,26 +129,40 @@ export function WebMediaPreviewModal({ sessionId, mediaPath, onClose }: Props) {
   }, [videoFallbackBlob]);
 
   const handleVideoError = () => {
+    // Guard against concurrent double onError firing while a fallback fetch is in flight.
+    if (videoFallbackInFlightRef.current) return;
     // If cookie auth wasn't attached on a token-header-only session, retry via
     // authenticated fetch -> blob URL so playback still works smoothly.
     if (videoFallbackBlob) {
       setError("Could not play this video format in browser.");
       return;
     }
+    const controller = new AbortController();
+    videoFallbackControllerRef.current = controller;
+    videoFallbackInFlightRef.current = true;
     const headers: Record<string, string> = {};
     const token = getToken();
     if (token) headers.Authorization = `Bearer ${token}`;
     setLoading(true);
-    fetch(directUrl, { credentials: "same-origin", headers })
+    fetch(directUrl, { credentials: "same-origin", headers, signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) throw new Error(`Video unavailable (HTTP ${res.status})`);
         return res.blob();
       })
       .then((blob) => {
-        setVideoFallbackBlob(URL.createObjectURL(blob));
+        videoFallbackInFlightRef.current = false;
+        if (controller.signal.aborted) return;
+        const created = URL.createObjectURL(blob);
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(created);
+          return;
+        }
+        setVideoFallbackBlob(created);
         setLoading(false);
       })
       .catch((err: unknown) => {
+        videoFallbackInFlightRef.current = false;
+        if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : "Failed to load video");
         setLoading(false);
       });
@@ -126,10 +179,13 @@ export function WebMediaPreviewModal({ sessionId, mediaPath, onClose }: Props) {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
+      data-local-keyboard-scope
       role="dialog"
       aria-modal="true"
       aria-label={`Preview ${name}`}
-      className="fixed inset-0 z-50 flex flex-col bg-black/85 safe-area-inset animate-fade-in"
+      className="fixed inset-0 z-50 flex flex-col bg-black/85 safe-area-inset animate-fade-in outline-none"
       onClick={onClose}
     >
       {/* Top Kanagawa header bar */}

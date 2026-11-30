@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ProjectInfo } from "../lib/types";
 import { createProject, updateProject } from "../lib/api";
 import { DirectoryBrowser } from "./DirectoryBrowser";
@@ -32,24 +32,56 @@ export function ProjectFormModal({ initial, onClose, onSaved }: Props) {
   const [showBrowser, setShowBrowser] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
 
-  const close = () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    const prev = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      mountedRef.current = false;
+      prev?.focus?.();
+    };
+  }, []);
+
+  const close = useCallback(() => {
     if (submitting) return;
     onClose();
-  };
+  }, [submitting, onClose]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [close]);
 
   const handleSubmit = async () => {
     if (isEdit) {
       setSubmitting(true);
       setError(null);
-      const result = await updateProject(initial.name, initial.scope, baseBranch.trim() || null);
-      if (!result.ok) {
-        setSubmitting(false);
-        setError(result.error || "Update failed");
-        return;
+      try {
+        const result = await updateProject(initial.name, initial.scope, baseBranch.trim() || null);
+        if (!mountedRef.current) return;
+        if (!result.ok) {
+          setError(result.error || "Update failed");
+          return;
+        }
+        await onSaved();
+        if (mountedRef.current) onClose();
+      } catch (err) {
+        if (mountedRef.current) {
+          setError(err instanceof Error ? err.message : "Update failed");
+        }
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
       }
-      await onSaved();
-      onClose();
       return;
     }
 
@@ -57,25 +89,38 @@ export function ProjectFormModal({ initial, onClose, onSaved }: Props) {
     if (!trimmedPath) return;
     setSubmitting(true);
     setError(null);
-    const result = await createProject({
-      path: trimmedPath,
-      name: name.trim() || undefined,
-      scope,
-      allow_override: allowOverride || undefined,
-      default_base_branch: baseBranch.trim() || undefined,
-    });
-    if (!result.ok) {
-      setSubmitting(false);
-      setError(result.error || "Add failed");
-      return;
+    try {
+      const result = await createProject({
+        path: trimmedPath,
+        name: name.trim() || undefined,
+        scope,
+        allow_override: allowOverride || undefined,
+        default_base_branch: baseBranch.trim() || undefined,
+      });
+      if (!mountedRef.current) return;
+      if (!result.ok) {
+        setError(result.error || "Add failed");
+        return;
+      }
+      await onSaved();
+      if (mountedRef.current) onClose();
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : "Add failed");
+      }
+    } finally {
+      if (mountedRef.current) setSubmitting(false);
     }
-    await onSaved();
-    onClose();
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      data-local-keyboard-scope
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 outline-none"
       onClick={close}
       data-testid="project-form-modal"
     >

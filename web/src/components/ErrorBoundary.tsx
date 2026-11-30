@@ -28,13 +28,37 @@ export class ErrorBoundary extends Component<Props, State> {
     });
   }
 
+  handleReset = (): void => {
+    this.setState({ hasError: false });
+  };
+
+  handleReload = (): void => {
+    window.location.reload();
+  };
+
   render(): ReactNode {
     if (this.state.hasError) {
       return (
         this.props.fallback ?? (
-          <div style={{ padding: 24 }}>
-            <h2>Something went wrong</h2>
-            <p>The error has been reported. Reload the page to retry.</p>
+          <div className="p-6 max-w-md mx-auto text-text-primary space-y-3" role="alert">
+            <h2 className="text-base font-semibold">Something went wrong</h2>
+            <p className="text-sm text-text-muted">The error has been reported. Reload the page to retry.</p>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={this.handleReload}
+                className="px-3 py-1.5 text-xs font-medium rounded-md bg-brand-600 text-white hover:bg-brand-500 cursor-pointer"
+              >
+                Reload
+              </button>
+              <button
+                type="button"
+                onClick={this.handleReset}
+                className="px-3 py-1.5 text-xs font-medium rounded-md bg-surface-800 border border-surface-700 text-text-secondary hover:bg-surface-700 cursor-pointer"
+              >
+                Try again
+              </button>
+            </div>
           </div>
         )
       );

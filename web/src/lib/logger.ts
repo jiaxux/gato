@@ -40,6 +40,23 @@ let dropped = 0;
 let tokens = RATE_CAP;
 let lastRefill = Date.now();
 let isReporting = false;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleFlush(): void {
+  if (!installed || flushTimer !== null) return;
+  if (queue.length === 0 && dropped === 0) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    void flush(false);
+  }, FLUSH_INTERVAL_MS);
+}
+
+function clearFlushTimer(): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+}
 
 function sanitizedPath(): string {
   try {
@@ -84,15 +101,19 @@ function enqueue(entry: ClientLogEntry): void {
   if (isReporting) return;
   if (!tryConsumeToken()) {
     dropped += 1;
+    scheduleFlush();
     return;
   }
   queue.push(entry);
   if (queue.length >= MAX_BATCH) {
     void flush(false);
+  } else {
+    scheduleFlush();
   }
 }
 
 async function flush(viaBeacon: boolean): Promise<void> {
+  clearFlushTimer();
   if (queue.length === 0 && dropped === 0) return;
   if (isReporting) return;
   isReporting = true;
@@ -131,6 +152,9 @@ async function flush(viaBeacon: boolean): Promise<void> {
     // Drop the batch on failure; don't recurse into the logger.
   } finally {
     isReporting = false;
+    if (queue.length > 0 || dropped > 0) {
+      scheduleFlush();
+    }
   }
 }
 
@@ -176,7 +200,9 @@ export function installClientLogger(): void {
     reportError(e.reason, { target: "window.unhandledrejection" });
   });
 
-  setInterval(() => void flush(false), FLUSH_INTERVAL_MS);
+  // Arm on-demand flush only if anything queued before installClientLogger();
+  // otherwise stay completely idle (no background setInterval waking hidden PWAs).
+  scheduleFlush();
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {

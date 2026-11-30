@@ -167,3 +167,53 @@ describe("WorkingSpinner cancelling / force-stop (#1727)", () => {
     expect(screen.queryByRole("button", { name: /force end turn/i })).toBeNull();
   });
 });
+
+describe("WorkingSpinner visibility pause", () => {
+  it("pauses the 80ms glyph interval while document.visibilityState is hidden and resumes when visible", () => {
+    const spy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    try {
+      const ref = makeRef(Date.now());
+      const { container } = render(
+        <WorkingSpinner
+          thinking
+          tool={null}
+          cancelling={false}
+          cancelEscalatesAt={null}
+          compacting={false}
+          lastActivityRef={ref}
+          onForceEndTurn={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+      const glyph = () => container.querySelector('[aria-hidden="true"]')?.textContent ?? "";
+      const initial = glyph();
+      act(() => {
+        vi.advanceTimersByTime(160);
+      });
+      const afterVisibleTick = glyph();
+      expect(afterVisibleTick).not.toBe(initial);
+
+      // Hide tab: glyph must stay frozen across multiple 80ms intervals.
+      spy.mockReturnValue("hidden");
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      const frozen = glyph();
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(glyph()).toBe(frozen);
+
+      // Return to foreground: glyph resumes advancing.
+      spy.mockReturnValue("visible");
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      act(() => {
+        vi.advanceTimersByTime(160);
+      });
+      expect(glyph()).not.toBe(frozen);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

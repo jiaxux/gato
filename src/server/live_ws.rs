@@ -537,45 +537,21 @@ async fn handle_live_ws(
             // Fetch tmux's authoritative rendered cells. A position-unreliable
             // cursor is treated as "no cursor" because the web frame has no
             // reliability channel and its renderer maps the row onto content.
-            let outcome: CaptureOutcome;
-            #[cfg(unix)]
+            let name = capture_tmux.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                crate::tmux::Session::from_name(&name).capture_window_composited_with_cursor(lines)
+            })
+            .await
             {
-                let name = capture_tmux.clone();
-                outcome = match tokio::task::spawn_blocking(move || {
-                    crate::tmux::Session::from_name(&name)
-                        .capture_window_composited_with_cursor(lines)
-                })
-                .await
+                Ok(Ok((content, cursor)))
+                    if !content.is_empty()
+                        || cursor.as_ref().is_some_and(|c| c.position_reliable) =>
                 {
-                    Ok(Ok((content, cursor)))
-                        if !content.is_empty()
-                            || cursor.as_ref().is_some_and(|c| c.position_reliable) =>
-                    {
-                        CaptureOutcome::Frame(content, cursor)
-                    }
-                    Ok(Ok(_)) => CaptureOutcome::Dead,
-                    _ => break,
-                };
-            }
-            #[cfg(not(unix))]
-            {
-                let name = capture_tmux.clone();
-                outcome = match tokio::task::spawn_blocking(move || {
-                    crate::tmux::Session::from_name(&name)
-                        .capture_window_composited_with_cursor(lines)
-                })
-                .await
-                {
-                    Ok(Ok((content, cursor)))
-                        if !content.is_empty()
-                            || cursor.as_ref().is_some_and(|c| c.position_reliable) =>
-                    {
-                        CaptureOutcome::Frame(content, cursor)
-                    }
-                    Ok(Ok(_)) => CaptureOutcome::Dead,
-                    _ => break,
-                };
-            }
+                    CaptureOutcome::Frame(content, cursor)
+                }
+                Ok(Ok(_)) => CaptureOutcome::Dead,
+                _ => break,
+            };
 
             match outcome {
                 CaptureOutcome::Frame(content, cursor) => {
@@ -809,12 +785,6 @@ async fn handle_live_ws(
             // Wait for the next capture. `ms` is the ceiling for death
             // detection and size-owner heartbeat; a nudge wakes us for typed
             // echo or a settings change.
-            #[cfg(unix)]
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
-                _ = capture_nudge.notified() => {}
-            }
-            #[cfg(not(unix))]
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
                 _ = capture_nudge.notified() => {}
@@ -1007,12 +977,13 @@ async fn handle_live_ws(
                 }
             }
             _ = shutdown.cancelled() => {
-                let _ = out_tx
-                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                        code: CLOSE_CODE_GOING_AWAY,
-                        reason: "server shutdown".into(),
-                    })))
-                    .await;
+                // Non-blocking best-effort Close: if `out_tx` is full because
+                // the peer is stalled, we must still break immediately so
+                // `capture_task` aborts and `release_size_owner` runs.
+                let _ = out_tx.try_send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: CLOSE_CODE_GOING_AWAY,
+                    reason: "server shutdown".into(),
+                })));
                 break;
             }
         }
@@ -1021,7 +992,14 @@ async fn handle_live_ws(
     capture_task.abort();
     let _ = capture_task.await;
     drop(out_tx);
-    let _ = send_task.await;
+    let mut send_task = send_task;
+    if tokio::time::timeout(Duration::from_millis(500), &mut send_task)
+        .await
+        .is_err()
+    {
+        send_task.abort();
+        let _ = send_task.await;
+    }
 
     // Release the size-owner lock if we held it, and drop the final
     // `Osc52Channel` handle off the async runtime so its blocking tmux/join

@@ -192,10 +192,12 @@ impl HooksInstallDialog {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let content_lines = self.build_content_lines();
-        let content_height = content_lines.len() as u16 + 6; // header + spacing + buttons
+        let content_height = (content_lines.len() as u16).saturating_add(6); // header + spacing + buttons
 
         let dialog_width = 64.min(area.width.saturating_sub(4));
-        let dialog_height = (content_height + 6).min(area.height.saturating_sub(4));
+        let dialog_height = content_height
+            .saturating_add(6)
+            .min(area.height.saturating_sub(4));
         let dialog_area = super::centered_rect(area, dialog_width, dialog_height);
 
         frame.render_widget(Clear, dialog_area);
@@ -259,18 +261,14 @@ impl HooksInstallDialog {
         let prefix: u16 = 2;
         let accept_w = accept_label.chars().count() as u16;
         let cancel_w = cancel_label.chars().count() as u16;
-        let total = prefix + accept_w + gap + cancel_w;
         let button_area = chunks[2];
-        if button_area.width >= total {
-            let left_pad = (button_area.width - total) / 2;
-            let accept_x = button_area.x + left_pad + prefix;
-            let cancel_x = accept_x + accept_w + gap;
-            self.accept_button_area = Rect::new(accept_x, button_area.y, accept_w, 1);
-            self.cancel_button_area = Rect::new(cancel_x, button_area.y, cancel_w, 1);
-        } else {
-            self.accept_button_area = Rect::default();
-            self.cancel_button_area = Rect::default();
-        }
+        [self.accept_button_area, self.cancel_button_area] =
+            crate::tui::components::buttons::centered_button_rects(
+                button_area,
+                prefix,
+                [accept_w, cancel_w],
+                gap,
+            );
 
         let buttons = Line::from(vec![
             Span::raw("  "),
@@ -518,5 +516,45 @@ mod tests {
 
         assert!(!text.contains("trust these hooks in /hooks"));
         assert!(!text.contains("pane-based status detection"));
+    }
+
+    #[test]
+    fn button_hit_rects_align_with_rendered_labels_odd_and_even() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("zinc");
+        for width in [60u16, 61, 80, 81] {
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let mut dialog = HooksInstallDialog::new("claude");
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let read = |r: Rect| -> String {
+                (r.x..r.x + r.width)
+                    .map(|x| buf[(x, r.y)].symbol())
+                    .collect()
+            };
+            assert_eq!(
+                read(dialog.accept_button_area),
+                "[Accept (y)]",
+                "width={width}"
+            );
+            assert_eq!(
+                read(dialog.cancel_button_area),
+                "[Cancel (Esc)]",
+                "width={width}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_tiny_viewports_do_not_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("zinc");
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut dialog = HooksInstallDialog::new("claude");
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+        }
     }
 }

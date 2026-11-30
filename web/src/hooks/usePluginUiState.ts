@@ -42,6 +42,11 @@ export function usePluginUiState() {
   const [entries, setEntries] = useState<PluginUiEntry[]>([]);
   const [revisions, setRevisions] = useState<Record<string, Record<string, number>>>({});
   const [isRefreshing, setIsRefreshing] = useState(false);
+  // Structural fingerprints so identical consecutive polls (including empty
+  // `[]` / `{}` when no plugins are installed) preserve array/object identity
+  // and avoid cascading re-renders across AppContent every 3s.
+  const entriesFpRef = useRef<string>("[]");
+  const revisionsFpRef = useRef<string>("{}");
   // Highest notification seq already toasted. Seeded from the first snapshot so
   // a page load does not replay the whole backlog as fresh toasts.
   const lastNotifySeqRef = useRef<number | null>(null);
@@ -56,6 +61,15 @@ export function usePluginUiState() {
     let slowTimer: ReturnType<typeof setTimeout> | null = null;
     let inFlight = false;
     let boostUntil = 0;
+
+    const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+
+    const clearPollTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
 
     const apply = (notifications: PluginUiNotification[]) => {
       const maxSeq = notifications.reduce((m, n) => Math.max(m, n.seq), 0);
@@ -75,9 +89,13 @@ export function usePluginUiState() {
     };
 
     const scheduleNext = () => {
-      if (cancelled) return;
+      if (cancelled || isHidden()) return;
+      clearPollTimer();
       const delay = Date.now() < boostUntil ? BOOST_INTERVAL : POLL_INTERVAL;
-      timer = setTimeout(() => void tick(), delay);
+      timer = setTimeout(() => {
+        timer = null;
+        void tick();
+      }, delay);
     };
 
     // Recursive setTimeout, not setInterval: the next poll is scheduled only
@@ -85,7 +103,7 @@ export function usePluginUiState() {
     // response cannot land after a newer one and roll the dashboard back to
     // stale plugin UI. A failed fetch (null) just skips this round.
     const tick = async () => {
-      if (inFlight) return; // a poke during an in-flight fetch; scheduleNext re-fires
+      if (inFlight || cancelled || isHidden()) return;
       inFlight = true;
       // Flip the indicator on only once the poll outlasts the threshold, so a
       // fast fetch never shows it. Cleared in finally whether the fetch
@@ -96,11 +114,37 @@ export function usePluginUiState() {
       try {
         const state = await fetchPluginUiState();
         if (cancelled || state === null) return;
-        setEntries(state.entries);
-        setRevisions(state.revisions ?? {});
+        if (state.entries.length === 0) {
+          if (entriesFpRef.current !== "[]") {
+            entriesFpRef.current = "[]";
+            setEntries(state.entries);
+          }
+        } else {
+          const nextEntriesFp = JSON.stringify(state.entries);
+          if (nextEntriesFp !== entriesFpRef.current) {
+            entriesFpRef.current = nextEntriesFp;
+            setEntries(state.entries);
+          }
+        }
+        const nextRevisions = state.revisions ?? {};
+        if (Object.keys(nextRevisions).length === 0) {
+          if (revisionsFpRef.current !== "{}") {
+            revisionsFpRef.current = "{}";
+            setRevisions(nextRevisions);
+          }
+        } else {
+          const nextRevisionsFp = JSON.stringify(nextRevisions);
+          if (nextRevisionsFp !== revisionsFpRef.current) {
+            revisionsFpRef.current = nextRevisionsFp;
+            setRevisions(nextRevisions);
+          }
+        }
         apply(state.notifications);
       } finally {
-        if (slowTimer) clearTimeout(slowTimer);
+        if (slowTimer) {
+          clearTimeout(slowTimer);
+          slowTimer = null;
+        }
         inFlight = false;
         if (!cancelled) {
           setIsRefreshing(false);
@@ -111,17 +155,35 @@ export function usePluginUiState() {
 
     pokeRef.current = () => {
       boostUntil = Date.now() + BOOST_MS;
-      if (inFlight) return; // the in-flight fetch's scheduleNext picks up the boost
-      if (timer) clearTimeout(timer);
+      if (inFlight || isHidden()) return;
+      clearPollTimer();
       void tick();
     };
 
-    void tick();
+    const onVisibilityChange = () => {
+      if (isHidden()) {
+        clearPollTimer();
+      } else {
+        clearPollTimer();
+        void tick();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    if (!isHidden()) {
+      void tick();
+    }
     return () => {
       cancelled = true;
       pokeRef.current = () => {};
-      if (timer) clearTimeout(timer);
+      clearPollTimer();
       if (slowTimer) clearTimeout(slowTimer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, []);
 

@@ -426,26 +426,12 @@ impl ProfilePickerDialog {
         }
 
         // Buttons
-        let yes_style = if self.confirm_selected {
-            Style::default().fg(theme.error).bold()
-        } else {
-            Style::default().fg(theme.dimmed)
-        };
-        let no_style = if !self.confirm_selected {
-            Style::default().fg(theme.running).bold()
-        } else {
-            Style::default().fg(theme.dimmed)
-        };
-
-        let buttons = Line::from(vec![
-            Span::raw("  "),
-            Span::styled("[Yes]", yes_style),
-            Span::raw("    "),
-            Span::styled("[No]", no_style),
-        ]);
-        frame.render_widget(
-            Paragraph::new(buttons).alignment(Alignment::Center),
+        crate::tui::components::buttons::render_yes_no(
+            frame,
             chunks[1],
+            theme,
+            self.confirm_selected,
+            None,
         );
     }
 }
@@ -693,5 +679,28 @@ mod tests {
 
         dialog.handle_key(key(KeyCode::Char('k')));
         assert_eq!(dialog.selected, 0);
+    }
+
+    #[test]
+    fn render_tiny_viewports_do_not_panic() {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = load_theme("empire");
+        for mode_setup in [0u8, 1, 2] {
+            let mut dialog = ProfilePickerDialog::new(sample_profiles(), "default");
+            if mode_setup == 1 {
+                dialog.handle_key(key(KeyCode::Char('n')));
+            } else if mode_setup == 2 {
+                dialog.handle_key(key(KeyCode::Down));
+                dialog.handle_key(key(KeyCode::Char('d')));
+            }
+            for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                terminal
+                    .draw(|f| dialog.render(f, f.area(), &theme))
+                    .unwrap();
+            }
+        }
     }
 }

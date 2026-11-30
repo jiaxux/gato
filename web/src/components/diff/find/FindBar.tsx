@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { findMatches, type FindMatch, type SearchableLine } from "./findMatches";
 
 interface Props {
@@ -10,15 +10,21 @@ interface Props {
   onClose: () => void;
 }
 
+interface SearchState {
+  lines: SearchableLine[];
+  query: string;
+  caseSensitive: boolean;
+  regex: boolean;
+  matches: FindMatch[];
+  error: string | null;
+}
+
 /**
  * In-diff find bar. Searches the diff *model* via {@link findMatches} (not the
  * DOM), so it reaches lines the virtualized renderer hasn't mounted. Enter /
  * Shift+Enter step through matches; Esc closes.
  */
 export function FindBar({ lines, onJump, onClose }: Props) {
-  const [query, setQuery] = useState("");
-  const [caseSensitive, setCaseSensitive] = useState(false);
-  const [regex, setRegex] = useState(false);
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -26,33 +32,45 @@ export function FindBar({ lines, onJump, onClose }: Props) {
     inputRef.current?.focus();
   }, []);
 
-  const safeFind = useCallback(
-    (q: string, cs: boolean, rx: boolean) => {
-      try {
-        return {
-          matches: findMatches(lines, q, { caseSensitive: cs, regex: rx }),
-          error: null as string | null,
-        };
-      } catch {
-        return { matches: [] as FindMatch[], error: "Invalid pattern" };
-      }
-    },
-    [lines],
-  );
+  const safeFind = useCallback((targetLines: SearchableLine[], q: string, cs: boolean, rx: boolean) => {
+    try {
+      return {
+        matches: findMatches(targetLines, q, { caseSensitive: cs, regex: rx }),
+        error: null as string | null,
+      };
+    } catch {
+      return { matches: [] as FindMatch[], error: "Invalid pattern" };
+    }
+  }, []);
 
-  const { matches, error } = useMemo(
-    () => safeFind(query, caseSensitive, regex),
-    [safeFind, query, caseSensitive, regex],
-  );
+  const [search, setSearch] = useState<SearchState>(() => ({
+    lines,
+    query: "",
+    caseSensitive: false,
+    regex: false,
+    matches: [],
+    error: null,
+  }));
+
+  // If the diff lines change while the find bar is open, recompute once at
+  // render time (avoiding a redundant second scan on normal keystrokes).
+  if (search.lines !== lines) {
+    const res = safeFind(lines, search.query, search.caseSensitive, search.regex);
+    setSearch({ ...search, lines, ...res });
+  }
+
+  const { query, caseSensitive, regex, matches, error } = search;
 
   // Displayed index is derived at render; jumps fire from the event handlers
   // below (not an effect), per the no-set-state-in-effect lint posture.
   const activeIdx = matches.length === 0 ? 0 : Math.min(active, matches.length - 1);
 
-  /** Re-run the search with new inputs and jump to its first match. */
-  const retarget = (q: string, cs: boolean, rx: boolean) => {
+  /** Run the search once for new inputs, store the result, and jump to match 0. */
+  const applySearch = (q: string, cs: boolean, rx: boolean) => {
+    const res = safeFind(lines, q, cs, rx);
+    setSearch({ lines, query: q, caseSensitive: cs, regex: rx, ...res });
     setActive(0);
-    onJump(safeFind(q, cs, rx).matches[0] ?? null);
+    onJump(res.matches[0] ?? null);
   };
 
   const step = (delta: number) => {
@@ -68,10 +86,7 @@ export function FindBar({ lines, onJump, onClose }: Props) {
         ref={inputRef}
         type="text"
         value={query}
-        onChange={(e) => {
-          setQuery(e.target.value);
-          retarget(e.target.value, caseSensitive, regex);
-        }}
+        onChange={(e) => applySearch(e.target.value, caseSensitive, regex)}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
@@ -90,19 +105,13 @@ export function FindBar({ lines, onJump, onClose }: Props) {
       </span>
       <ToggleButton
         active={caseSensitive}
-        onClick={() => {
-          setCaseSensitive(!caseSensitive);
-          retarget(query, !caseSensitive, regex);
-        }}
+        onClick={() => applySearch(query, !caseSensitive, regex)}
         title="Match case"
         label="Aa"
       />
       <ToggleButton
         active={regex}
-        onClick={() => {
-          setRegex(!regex);
-          retarget(query, caseSensitive, !regex);
-        }}
+        onClick={() => applySearch(query, caseSensitive, !regex)}
         title="Regular expression"
         label=".*"
       />

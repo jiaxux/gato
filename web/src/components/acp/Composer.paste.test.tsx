@@ -132,4 +132,84 @@ describe("Composer clipboard paste attachments", () => {
     ).toBe(true);
     expect(setPendingAttachments).not.toHaveBeenCalled();
   });
+
+  // P2 #20: addFiles must filter to supported kinds BEFORE slicing to the
+  // remaining 8-attachment cap so unsupported files early in a batch never
+  // crowd out valid ones that follow.
+  it("filters unsupported kinds before slicing to the attachment cap", async () => {
+    const setPendingAttachments = vi.fn();
+    const { textarea } = mountComposer(setPendingAttachments);
+    // Capabilities in Harness only accept image/* (audio + resource unsupported).
+    const unsupported = Array.from(
+      { length: 8 },
+      (_, i) => new File([new Uint8Array([i + 1])], `note-${i}.txt`, { type: "text/plain" }),
+    );
+    const validImage = new File([new Uint8Array([4, 5, 6])], "kept.png", { type: "image/png" });
+    const all = [...unsupported, validImage];
+
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: all.map((f) => ({ kind: "file", getAsFile: () => f })),
+      },
+    });
+
+    await waitFor(() => expect(setPendingAttachments).toHaveBeenCalled());
+    const update = setPendingAttachments.mock.calls[0]?.[0] as (
+      prev: PromptAttachmentInput[],
+    ) => PromptAttachmentInput[];
+    expect(update([])).toEqual([
+      {
+        kind: "image",
+        mimeType: "image/png",
+        name: "kept.png",
+        dataB64: "BAUG",
+      },
+    ]);
+  });
+
+  // P2 #20: a single unreadable file (FileReader error) must be skipped rather
+  // than aborting the batch with an unhandled rejection.
+  it("skips a failing file read and still stages remaining files in the batch", async () => {
+    const RealFileReader = globalThis.FileReader;
+    class PartiallyFailingFileReader extends RealFileReader {
+      override readAsDataURL(blob: Blob): void {
+        if (blob instanceof File && blob.name === "broken.png") {
+          queueMicrotask(() => {
+            Object.defineProperty(this, "error", { value: new DOMException("read failed"), configurable: true });
+            this.onerror?.(new ProgressEvent("error") as ProgressEvent<FileReader>);
+          });
+          return;
+        }
+        super.readAsDataURL(blob);
+      }
+    }
+    vi.stubGlobal("FileReader", PartiallyFailingFileReader);
+
+    const setPendingAttachments = vi.fn();
+    const { textarea } = mountComposer(setPendingAttachments);
+    const broken = new File([new Uint8Array([9])], "broken.png", { type: "image/png" });
+    const good = new File([new Uint8Array([7, 8, 9])], "good.png", { type: "image/png" });
+
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [
+          { kind: "file", getAsFile: () => broken },
+          { kind: "file", getAsFile: () => good },
+        ],
+      },
+    });
+
+    await waitFor(() => expect(setPendingAttachments).toHaveBeenCalled());
+    const update = setPendingAttachments.mock.calls[0]?.[0] as (
+      prev: PromptAttachmentInput[],
+    ) => PromptAttachmentInput[];
+    expect(update([])).toEqual([
+      {
+        kind: "image",
+        mimeType: "image/png",
+        name: "good.png",
+        dataB64: "BwgJ",
+      },
+    ]);
+  });
 });

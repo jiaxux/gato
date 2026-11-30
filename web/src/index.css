@@ -164,15 +164,6 @@
   /* Typography */
   --font-sans: "Geist Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", monospace;
-
-  /* Layout widths */
-  --width-sidebar: 280px;
-  --width-sidebar-sm: 220px;
-  --min-width-sidebar: 280px;
-  --min-width-sidebar-sm: 220px;
-  --width-dialog: 400px;
-  --width-panel: 420px;
-  --width-content-max: 600px;
 }
 
 html {
@@ -523,16 +514,6 @@ body {
     transform: translate3d(0, 0, 0);
   }
 }
-@keyframes slide-in-right {
-  from {
-    opacity: 0;
-    transform: translate3d(16px, 0, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
 @keyframes liquid-glass-pop {
   from {
     opacity: 0;
@@ -553,9 +534,6 @@ body {
 .animate-sheet-up {
   animation: sheet-up 280ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
-.animate-slide-in-right {
-  animation: slide-in-right 220ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
-}
 .animate-liquid-glass-pop {
   animation: liquid-glass-pop 190ms var(--ease-ios-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
@@ -566,7 +544,6 @@ body {
   .animate-fade-in,
   .animate-slide-up,
   .animate-sheet-up,
-  .animate-slide-in-right,
   .animate-liquid-glass-pop {
     animation: none;
   }

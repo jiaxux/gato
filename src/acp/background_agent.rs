@@ -66,6 +66,11 @@ const WAIT_FILE_FOR: Duration = Duration::from_secs(30);
 const CONTAINER_EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cap on the assistant-text preview carried in progress/result.
 const TEXT_PREVIEW_CHARS: usize = 240;
+/// Cap on bytes read per poll tick so a huge transcript burst cannot spike
+/// memory or stall a single poll iteration.
+const MAX_POLL_READ_BYTES: usize = 2 * 1024 * 1024;
+/// Cap on an unterminated partial JSONL line buffered across polls.
+const MAX_LINE_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Where a sub-agent transcript lives, and how to read it.
 ///
@@ -129,7 +134,12 @@ impl TranscriptSource {
                     return Vec::new();
                 }
                 let mut chunk = Vec::new();
-                if file.read_to_end(&mut chunk).await.is_err() {
+                if file
+                    .take(MAX_POLL_READ_BYTES as u64)
+                    .read_to_end(&mut chunk)
+                    .await
+                    .is_err()
+                {
                     return Vec::new();
                 }
                 chunk
@@ -142,12 +152,37 @@ impl TranscriptSource {
                 let mut cmd = tokio::process::Command::new(runtime);
                 cmd.args(["exec", container, "tail", "-c", &start, path])
                     .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
                     .kill_on_drop(true);
-                match tokio::time::timeout(CONTAINER_EXEC_TIMEOUT, cmd.output()).await {
-                    Ok(Ok(out)) if out.status.success() => out.stdout,
-                    _ => Vec::new(),
-                }
+                let Ok(mut child) = cmd.spawn() else {
+                    return Vec::new();
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Vec::new();
+                };
+                let read_fut = async move {
+                    let mut buf = Vec::new();
+                    let mut limited = stdout.take(MAX_POLL_READ_BYTES as u64);
+                    if limited.read_to_end(&mut buf).await.is_err() {
+                        return Vec::new();
+                    }
+                    if buf.len() >= MAX_POLL_READ_BYTES {
+                        drop(limited);
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return buf;
+                    }
+                    match child.wait().await {
+                        Ok(status) if status.success() => buf,
+                        _ => Vec::new(),
+                    }
+                };
+                tokio::time::timeout(CONTAINER_EXEC_TIMEOUT, read_fut)
+                    .await
+                    .unwrap_or_default()
             }
         }
     }
@@ -276,11 +311,13 @@ async fn run_tailer(
 ) {
     // Wait for the transcript to appear (the SDK writes it shortly after
     // the launch event). Bail to Error if it never shows. For a sandboxed
-    // session this checks inside the container, not the host.
-    let mut waited = Duration::ZERO;
+    // session this checks inside the container, not the host. Use monotonic
+    // time so slow `source.exists()` execs count against `WAIT_FILE_FOR`.
+    let wait_deadline = tokio::time::Instant::now() + WAIT_FILE_FOR;
     let mut wait_interval = POLL_INTERVAL;
     while !source.exists(&output_file).await {
-        if waited >= WAIT_FILE_FOR {
+        let now = tokio::time::Instant::now();
+        if now >= wait_deadline {
             let _ = event_tx
                 .send(completed(
                     agent_id,
@@ -292,26 +329,26 @@ async fn run_tailer(
                 .await;
             return;
         }
-        let sleep_for = wait_interval.min(WAIT_FILE_FOR.saturating_sub(waited));
+        let sleep_for = wait_interval.min(wait_deadline.saturating_duration_since(now));
         tokio::select! {
-            _ = tokio::time::sleep(sleep_for) => waited += sleep_for,
+            _ = tokio::time::sleep(sleep_for) => {}
             _ = event_tx.closed() => return, // session gone
         }
         wait_interval = next_idle_poll_interval(&source, wait_interval);
     }
 
     let mut offset: u64 = 0;
-    let mut line_buf = String::new();
+    let mut line_buf: Vec<u8> = Vec::new();
     let mut snap = Snapshot::default();
-    let mut last_progress = Utc::now() - chrono::Duration::seconds(10);
-    let mut last_growth = Utc::now();
+    let mut last_progress: Option<tokio::time::Instant> = None;
+    let mut last_growth = tokio::time::Instant::now();
     let mut stalled_emitted = false;
     let mut poll_interval = POLL_INTERVAL;
 
     loop {
         let grew =
             read_new_lines(&source, &output_file, &mut offset, &mut line_buf, &mut snap).await;
-        let now = Utc::now();
+        let now = tokio::time::Instant::now();
         if grew {
             last_growth = now;
             stalled_emitted = false;
@@ -334,7 +371,7 @@ async fn run_tailer(
             return;
         }
 
-        let idle = (now - last_growth).to_std().unwrap_or(Duration::ZERO);
+        let idle = now.saturating_duration_since(last_growth);
         if idle >= ABORT_AFTER {
             // Stopped tracking. No end_turn marker was ever seen, but the
             // transcript may still show the sub-agent actually finished;
@@ -360,9 +397,8 @@ async fn run_tailer(
 
         // Emit a throttled snapshot on real growth, or once when the
         // agent first transitions to Stalled so the panel reflects it.
-        let throttle_ok = (now - last_progress)
-            .to_std()
-            .map(|d| d >= PROGRESS_THROTTLE)
+        let throttle_ok = last_progress
+            .map(|prev| now.saturating_duration_since(prev) >= PROGRESS_THROTTLE)
             .unwrap_or(true);
         let stall_edge = status == BackgroundAgentStatus::Stalled && !stalled_emitted;
         if (grew && throttle_ok) || stall_edge {
@@ -373,7 +409,7 @@ async fn run_tailer(
             {
                 return; // session gone
             }
-            last_progress = now;
+            last_progress = Some(now);
             if stall_edge {
                 stalled_emitted = true;
             }
@@ -391,12 +427,14 @@ async fn run_tailer(
 
 /// Read any bytes appended since `offset`, splitting on newlines and
 /// folding complete JSONL records into `snap`. Returns true if the file
-/// grew. A partial trailing line stays in `line_buf` for the next poll.
+/// grew. A partial trailing line stays in `line_buf` (as raw bytes, so a
+/// multi-byte UTF-8 sequence split across poll boundaries is not corrupted)
+/// until its terminating `\n` arrives.
 async fn read_new_lines(
     source: &TranscriptSource,
     path: &str,
     offset: &mut u64,
-    line_buf: &mut String,
+    line_buf: &mut Vec<u8>,
     snap: &mut Snapshot,
 ) -> bool {
     let chunk = source.read_from(path, *offset).await;
@@ -404,13 +442,12 @@ async fn read_new_lines(
         return false;
     }
     *offset += chunk.len() as u64;
-    // Transcript is UTF-8 JSONL; lossy is fine for our previews and never
-    // splits a record (we only act on whole, newline-terminated lines).
-    line_buf.push_str(&String::from_utf8_lossy(&chunk));
+    line_buf.extend_from_slice(&chunk);
     let mut pos = 0;
-    while let Some(rel_nl) = line_buf[pos..].find('\n') {
+    while let Some(rel_nl) = line_buf[pos..].iter().position(|&b| b == b'\n') {
         let end = pos + rel_nl;
-        let line = line_buf[pos..end].trim();
+        let decoded = String::from_utf8_lossy(&line_buf[pos..end]);
+        let line = decoded.trim();
         if !line.is_empty() {
             fold_line(line, snap);
         }
@@ -418,6 +455,10 @@ async fn read_new_lines(
     }
     if pos > 0 {
         line_buf.drain(..pos);
+    }
+    if line_buf.len() > MAX_LINE_BUF_BYTES {
+        line_buf.clear();
+        snap.parse_errors += 1;
     }
     true
 }
@@ -495,7 +536,11 @@ fn fold_tool_use(block: &serde_json::Value, snap: &mut Snapshot) {
         .to_string();
     // Tracked past the cap: `tools` is truncated to bound the event
     // payload, but completion state must stay accurate for every call.
-    snap.unresolved_tools.insert(id.clone());
+    // Omit missing/empty ids so an unkeyed tool_use can never poison
+    // `infer_idle_outcome` into permanently reporting `Stalled`.
+    if !id.is_empty() {
+        snap.unresolved_tools.insert(id.clone());
+    }
     if snap.tools.len() >= MAX_TOOLS {
         return;
     }
@@ -652,7 +697,7 @@ mod tests {
         // First write ends mid-line (no trailing newline): nothing folds yet.
         tokio::fs::write(&path, line).await.unwrap();
         let mut offset = 0u64;
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         let mut snap = Snapshot::default();
         assert!(read_new_lines(&source, &path_str, &mut offset, &mut buf, &mut snap).await);
         assert_eq!(snap.tool_count, 0, "a partial line must not fold");
@@ -886,5 +931,49 @@ mod tests {
             next_idle_poll_interval(&TranscriptSource::Host, POLL_INTERVAL),
             POLL_INTERVAL
         );
+    }
+
+    #[test]
+    fn tool_use_without_id_does_not_poison_infer_idle_outcome() {
+        let mut snap = Snapshot::default();
+        fold_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#,
+            &mut snap,
+        );
+        fold_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"all finished"}]}}"#,
+            &mut snap,
+        );
+        assert!(snap.unresolved_tools.is_empty());
+        let (status, result, _) = infer_idle_outcome(&snap);
+        assert_eq!(status, BackgroundAgentStatus::Completed);
+        assert_eq!(result.as_deref(), Some("all finished"));
+    }
+
+    #[tokio::test]
+    async fn multibyte_utf8_split_across_poll_chunks_parses_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utf8.jsonl");
+        let path_str = path.to_string_lossy().to_string();
+        let source = TranscriptSource::Host;
+
+        let full =
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done 🚀 日本語\"}]}}\n";
+        let bytes = full.as_bytes();
+        // Split right in the middle of the 4-byte emoji '🚀'.
+        let rocket_pos = full.find('🚀').unwrap();
+        let split_at = rocket_pos + 2;
+
+        tokio::fs::write(&path, &bytes[..split_at]).await.unwrap();
+        let mut offset = 0u64;
+        let mut buf = Vec::new();
+        let mut snap = Snapshot::default();
+        assert!(read_new_lines(&source, &path_str, &mut offset, &mut buf, &mut snap).await);
+        assert!(!snap.done);
+
+        tokio::fs::write(&path, bytes).await.unwrap();
+        assert!(read_new_lines(&source, &path_str, &mut offset, &mut buf, &mut snap).await);
+        assert!(snap.done);
+        assert_eq!(snap.result.as_deref(), Some("done 🚀 日本語"));
     }
 }

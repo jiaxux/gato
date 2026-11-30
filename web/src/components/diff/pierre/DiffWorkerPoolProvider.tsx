@@ -1,15 +1,28 @@
-import { WorkerPoolContextProvider } from "@pierre/diffs/react";
-import { useCallback, useState, type ReactNode } from "react";
+import { useWorkerPool, WorkerPoolContextProvider } from "@pierre/diffs/react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useShikiTheme } from "../../../hooks/useShikiTheme";
+
+function WorkerPoolThemeSync({ theme }: { theme: string }) {
+  const pool = useWorkerPool();
+  useEffect(() => {
+    if (!pool) return;
+    void pool.setRenderOptions({ theme }).catch(() => {
+      // Pool may be terminated or failed to load; main-thread fallback handles it.
+    });
+  }, [pool, theme]);
+  return null;
+}
 
 /**
  * Provides a shared off-main-thread highlighter worker pool for the diff
  * renderer, so syntax highlighting of large diffs doesn't block the UI.
  *
- * Keyed by the active Shiki theme so a theme switch re-initializes the pool
- * with the new theme. When `Worker` is unavailable (SSR / jsdom tests) it
- * renders children directly; the diff components then highlight on the main
- * thread (`disableWorkerPool`), preserving correctness.
+ * Theme switches are pushed to the existing singleton pool via
+ * `pool.setRenderOptions({ theme })` instead of remounting the provider (which
+ * would leave the singleton stuck on its initial theme while remounting the
+ * virtualizer and dropping scroll position). When `Worker` is unavailable
+ * (SSR / jsdom tests) it renders children directly; the diff components then
+ * highlight on the main thread (`disableWorkerPool`), preserving correctness.
  *
  * The same bare-children fallback also engages when a worker fails to load.
  * `@pierre/diffs@1.2.12` resolves each worker's init promise only on an
@@ -61,7 +74,8 @@ export function DiffWorkerPoolProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <WorkerPoolContextProvider key={theme} poolOptions={{ workerFactory, poolSize: 4 }} highlighterOptions={{ theme }}>
+    <WorkerPoolContextProvider poolOptions={{ workerFactory, poolSize: 4 }} highlighterOptions={{ theme }}>
+      <WorkerPoolThemeSync theme={theme} />
       {children}
     </WorkerPoolContextProvider>
   );

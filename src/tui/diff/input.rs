@@ -33,6 +33,7 @@ impl DiffView {
 
         // Clear transient messages on any key
         self.success_message = None;
+        self.error_message = None;
 
         // Handle help overlay
         if self.show_help {
@@ -56,12 +57,16 @@ impl DiffView {
 
     /// Route a left-click. Currently only the file-list panel accepts
     /// click input (select the clicked file). Clicks elsewhere are
-    /// swallowed by the modal but no-op.
+    /// swallowed by the modal but no-op. While an overlay (warning dialog,
+    /// help, branch picker) is open the file list behind it is inert.
     pub fn handle_click(&mut self, col: u16, row: u16) {
+        if self.warning_dialog.is_some() || self.show_help || self.branch_select.is_some() {
+            return;
+        }
         let pos = ratatui::layout::Position::from((col, row));
         if self.file_list_inner.contains(pos) {
-            let row_in_list = (row - self.file_list_inner.y) as usize;
-            let file_index = self.file_list_scroll_offset + row_in_list;
+            let row_in_list = row.saturating_sub(self.file_list_inner.y) as usize;
+            let file_index = self.file_list_scroll_offset.saturating_add(row_in_list);
             if file_index < self.files.len() && self.selected_file != file_index {
                 self.selected_file = file_index;
                 self.scroll_offset = 0;
@@ -418,6 +423,66 @@ mod tests {
 
         assert_eq!(view.selected_file, 12);
         assert_eq!(view.scroll_offset, 0);
+    }
+
+    fn view_with_clickable_file_list() -> DiffView {
+        let mut view = make_diff_view_no_warning();
+        view.files = (0..20)
+            .map(|i| diff_file(&format!("src/file_{i}.rs")))
+            .collect();
+        view.file_list_inner = ratatui::layout::Rect::new(0, 5, 20, 5);
+        view.scroll_offset = 4;
+        view
+    }
+
+    #[test]
+    fn file_list_click_is_ignored_behind_warning_dialog() {
+        let mut view = view_with_clickable_file_list();
+        view.warning_dialog = Some(InfoDialog::new("Warning", "Test warning"));
+        view.handle_click(1, 7);
+        assert_eq!(view.selected_file, 0);
+        assert_eq!(view.scroll_offset, 4);
+    }
+
+    #[test]
+    fn file_list_click_is_ignored_behind_help_overlay() {
+        let mut view = view_with_clickable_file_list();
+        view.show_help = true;
+        view.handle_click(1, 7);
+        assert_eq!(view.selected_file, 0);
+        assert_eq!(view.scroll_offset, 4);
+    }
+
+    #[test]
+    fn file_list_click_is_ignored_behind_branch_picker() {
+        let mut view = view_with_clickable_file_list();
+        view.branch_select = Some(super::super::BranchSelectState {
+            branches: vec!["main".to_string()],
+            selected: 0,
+        });
+        view.handle_click(1, 7);
+        assert_eq!(view.selected_file, 0);
+        assert_eq!(view.scroll_offset, 4);
+    }
+
+    #[test]
+    fn keypress_clears_error_message() {
+        let mut view = make_diff_view_no_warning();
+        view.error_message = Some("boom".to_string());
+        view.success_message = Some("ok".to_string());
+        view.handle_key(key(KeyCode::Down));
+        assert!(view.error_message.is_none());
+        assert!(view.success_message.is_none());
+    }
+
+    #[test]
+    fn scroll_down_saturates_instead_of_overflowing() {
+        let mut view = make_diff_view_no_warning();
+        view.total_lines = u16::MAX;
+        view.visible_lines = 0;
+        view.scroll_offset = u16::MAX - 1;
+        view.scroll_down(10);
+        assert_eq!(view.scroll_offset, u16::MAX);
     }
 
     #[test]

@@ -249,15 +249,16 @@ export function useHasDraftForSessions(sessionIds: readonly string[]): boolean {
   // renders unless the relevant drafts actually change; otherwise
   // useSyncExternalStore would tear under React 18's strict checks.
   const ids = sessionIds.join("|");
+  const idList = useMemo(() => (ids ? ids.split("|").filter(Boolean) : []), [ids]);
   const subscribe = useMemo(() => {
-    const filter = new Set(ids ? ids.split("|").filter(Boolean) : []);
+    const filter = new Set(idList);
     return (cb: Listener) => subscribeDrafts(cb, filter);
-  }, [ids]);
+  }, [idList]);
   const getSnapshot = useCallback(() => {
-    for (const id of ids ? ids.split("|") : []) {
-      if (id && hasDraft(id)) return true;
+    for (const id of idList) {
+      if (hasDraft(id)) return true;
     }
     return false;
-  }, [ids]);
+  }, [idList]);
   return useSyncExternalStore(subscribe, getSnapshot, getServerHasDraft);
 }

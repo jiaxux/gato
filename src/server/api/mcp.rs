@@ -28,10 +28,11 @@ pub struct AgentQuery {
 }
 
 /// Resolve the agent to inspect: explicit query value, else the profile's
-/// configured default tool, else `claude`.
-fn resolve_agent(state: &AppState, requested: Option<String>) -> String {
+/// configured default tool, else `claude`. Must run on a blocking thread when
+/// `requested` is `None`.
+fn resolve_agent(profile: &str, requested: Option<String>) -> String {
     requested.unwrap_or_else(|| {
-        profile_config::resolve_config_or_warn(&state.profile)
+        profile_config::resolve_config_or_warn(profile)
             .session
             .default_tool
             .unwrap_or_else(|| "claude".to_string())
@@ -43,9 +44,10 @@ pub async fn get_mcp_servers(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AgentQuery>,
 ) -> impl IntoResponse {
-    let agent = resolve_agent(&state, query.agent);
     let profile = state.profile.clone();
+    let requested_agent = query.agent;
     let result = tokio::task::spawn_blocking(move || {
+        let agent = resolve_agent(&profile, requested_agent);
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let profile_opt = (!profile.is_empty()).then_some(profile.as_str());
         let view = mcp_model::resolve_surface(&agent, profile_opt, &cwd);
@@ -72,11 +74,14 @@ pub async fn get_mcp_servers(
 
     match result {
         Ok(body) => Json(body).into_response(),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "resolve_failed"})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(target: "http.api.mcp", "MCP surface resolve task failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "resolve_failed"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -98,7 +103,7 @@ pub async fn resolve_mcp_conflict(
     body: Result<Json<ResolveConflictBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return read_only_response();
+        return super::read_only_response();
     }
     // CityHall renders the MCP servers tab read-only (display only).
     if let Some(resp) = super::cityhall_block(&state) {
@@ -148,7 +153,14 @@ pub async fn resolve_mcp_conflict(
             Json(serde_json::json!({"status": "stale"})),
         )
             .into_response(),
-        _ => internal_error(),
+        Ok(Err(e)) => {
+            tracing::error!(target: "http.api.mcp", "resolve_mcp_conflict failed: {e:#}");
+            internal_error()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.mcp", "resolve_mcp_conflict task failed: {e}");
+            internal_error()
+        }
     }
 }
 
@@ -165,7 +177,7 @@ pub async fn keep_mcp_server(
     body: Result<Json<AgentBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return read_only_response();
+        return super::read_only_response();
     }
     // CityHall renders the MCP servers tab read-only (display only).
     if let Some(resp) = super::cityhall_block(&state) {
@@ -183,7 +195,14 @@ pub async fn keep_mcp_server(
             Json(serde_json::json!({"status": "not_found"})),
         )
             .into_response(),
-        _ => internal_error(),
+        Ok(Err(e)) => {
+            tracing::error!(target: "http.api.mcp", "keep_mcp_server failed: {e:#}");
+            internal_error()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.mcp", "keep_mcp_server task failed: {e}");
+            internal_error()
+        }
     }
 }
 
@@ -195,7 +214,7 @@ pub async fn drop_mcp_server(
     body: Result<Json<AgentBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return read_only_response();
+        return super::read_only_response();
     }
     // CityHall renders the MCP servers tab read-only (display only).
     if let Some(resp) = super::cityhall_block(&state) {
@@ -208,16 +227,15 @@ pub async fn drop_mcp_server(
         tokio::task::spawn_blocking(move || mcp_state::forget_native(&body.agent, &name)).await;
     match result {
         Ok(Ok(())) => Json(serde_json::json!({"status": "dropped"})).into_response(),
-        _ => internal_error(),
+        Ok(Err(e)) => {
+            tracing::error!(target: "http.api.mcp", "drop_mcp_server failed: {e:#}");
+            internal_error()
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.mcp", "drop_mcp_server task failed: {e}");
+            internal_error()
+        }
     }
-}
-
-fn read_only_response() -> axum::response::Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"})),
-    )
-        .into_response()
 }
 
 fn bad_body() -> axum::response::Response {

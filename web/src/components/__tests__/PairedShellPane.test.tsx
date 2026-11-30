@@ -14,27 +14,32 @@ import type { SessionResponse } from "../../lib/types";
 const ensureTerminal = vi.fn();
 vi.mock("../../lib/api", () => ({
   ensureSession: vi.fn(),
-  ensureTerminal: (id: string, container: boolean) => ensureTerminal(id, container),
+  ensureTerminal: (id: string, index?: number, container?: boolean) => ensureTerminal(id, index, container),
+  pasteImage: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock("../../hooks/useTerminal", () => ({
-  useTerminal: () => ({
-    containerRef: { current: null },
-    termRef: { current: null },
+vi.mock("../../hooks/useLiveTerminal", () => ({
+  useLiveTerminal: () => ({
     state: {
       connected: false,
       reconnecting: false,
       retryCount: 0,
       retryCountdown: 0,
-      isPrimary: true,
-      isInScrollback: false,
+      frame: null,
+      reading: false,
+      isOwner: true,
+      ownerKnown: true,
     },
     manualReconnect: vi.fn(),
     sendData: vi.fn(),
-    activate: vi.fn(),
-    exitScrollback: vi.fn(),
-    ctrlActiveRef: { current: false },
-    clearCtrlRef: { current: null },
+    forwardWheel: vi.fn(),
+    forwardButton: vi.fn(),
+    sendResize: vi.fn(),
+    setWindow: vi.fn(),
+    setCadence: vi.fn(),
+    enterReading: vi.fn(),
+    returnToLive: vi.fn(),
+    claim: vi.fn(),
     maxRetries: 7,
   }),
 }));

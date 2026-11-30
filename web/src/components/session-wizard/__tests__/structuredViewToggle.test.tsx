@@ -17,7 +17,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, fireEvent, waitFor } from "@testing-library/react";
 
-import { AgentStep } from "../steps/AgentStep";
+import { AgentPickerEssentials } from "../steps/AgentPickerEssentials";
+import { AgentOptions } from "../steps/AgentOptions";
 import { SessionWizard } from "../SessionWizard";
 import { initialData } from "../wizardReducer";
 import type { AgentInfo, ProfileInfo } from "../../../lib/types";
@@ -85,20 +86,25 @@ function renderAgentStep(overrides: {
   sandboxEnabled?: boolean;
 }) {
   const onChange = vi.fn();
+  const data = {
+    ...initialData,
+    tool: overrides.tool ?? "claude",
+    useStructuredView: overrides.useStructuredView ?? true,
+    sandboxEnabled: overrides.sandboxEnabled ?? false,
+  };
+  const agents = overrides.agents ?? [claude, nonAcpBuiltin, custom];
   const utils = render(
-    <AgentStep
-      data={{
-        ...initialData,
-        tool: overrides.tool ?? "claude",
-        useStructuredView: overrides.useStructuredView ?? true,
-        sandboxEnabled: overrides.sandboxEnabled ?? false,
-      }}
-      onChange={onChange}
-      agents={overrides.agents ?? [claude, nonAcpBuiltin, custom]}
-      profiles={[] as ProfileInfo[]}
-      dockerAvailable={overrides.sandboxEnabled ?? false}
-      onApplyProfileDefaults={() => {}}
-    />,
+    <div>
+      <AgentPickerEssentials data={data} onChange={onChange} agents={agents} />
+      <AgentOptions
+        data={data}
+        onChange={onChange}
+        agents={agents}
+        profiles={[] as ProfileInfo[]}
+        dockerAvailable={overrides.sandboxEnabled ?? false}
+        onApplyProfileDefaults={() => {}}
+      />
+    </div>,
   );
   return { onChange, ...utils };
 }

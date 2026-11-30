@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { useFocusTerminalTarget } from "../hooks/useFocusTerminalTarget";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
@@ -14,12 +15,6 @@ import { ensureSession, ensureTerminal, pasteImage } from "../lib/api";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
 import type { SessionResponse } from "../lib/types";
-import {
-  FOCUS_TERMINAL_EVENT,
-  consumePendingTerminalFocus,
-  setPendingTerminalFocus,
-  type FocusTerminalDetail,
-} from "../lib/terminalFocus";
 
 interface Props {
   session: SessionResponse;
@@ -100,29 +95,26 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
   }, [ctrlActive]);
 
   const [previewMediaPath, setPreviewMediaPath] = useState<string | null>(null);
-  const [trackedSessionId, setTrackedSessionId] = useState(session.id);
-  if (session.id !== trackedSessionId) {
-    setTrackedSessionId(session.id);
+  const ensureKey = `${session.id}:${surface}:${terminalIndex}`;
+  const [trackedEnsureKey, setTrackedEnsureKey] = useState(ensureKey);
+  if (ensureKey !== trackedEnsureKey) {
+    setTrackedEnsureKey(ensureKey);
     setEnsureState("pending");
     setEnsureError(null);
     setPreviewMediaPath(null);
   }
-  const lastEnsuredSessionIdRef = useRef<string | null>(null);
+  const [ensureAttempt, setEnsureAttempt] = useState(0);
+  const lastEnsuredKeyRef = useRef<string | null>(null);
 
   const uploadPastedImage = useCallback((file: File) => pasteImage(session.id, file), [session.id]);
 
-  const focusSelf = useCallback(() => {
-    const ta = inputRef.current;
-    if (ta) {
-      ta.focus();
-      return true;
-    }
-    return false;
-  }, []);
+  // Drain a pending focus latch once ready and handle Cmd+` focus events,
+  // gated on `active` so hidden persistent panes never steal focus or consume
+  // the latch.
+  useFocusTerminalTarget(focusTarget, inputRef, active, ensureState === "ready");
 
   useEffect(() => {
-    if (lastEnsuredSessionIdRef.current === session.id) {
-      if (consumePendingTerminalFocus(focusTarget)) focusSelf();
+    if (lastEnsuredKeyRef.current === ensureKey) {
       return;
     }
     const controller = new AbortController();
@@ -136,7 +128,7 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
     ensure.then((res) => {
       if (controller.signal.aborted) return;
       if (res.ok) {
-        lastEnsuredSessionIdRef.current = session.id;
+        lastEnsuredKeyRef.current = ensureKey;
         setEnsureState("ready");
       } else {
         setEnsureState("error");
@@ -144,51 +136,14 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
       }
     });
     return () => controller.abort();
-  }, [session.id, focusSelf, surface, focusTarget, terminalIndex]);
-
-  // Drain a pending focus latch once the pane is mounted.
-  useEffect(() => {
-    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (ensureState !== "ready") return;
-    if (consumePendingTerminalFocus(focusTarget)) focusSelf();
-  }, [ensureState, focusSelf, focusTarget]);
-
-  // Cmd+` shortcut focuses this terminal when it is the dispatched target.
-  useEffect(() => {
-    const onFocusEvent = (e: Event) => {
-      const detail = (e as CustomEvent<FocusTerminalDetail>).detail;
-      if (detail?.target !== focusTarget) return;
-      if (!focusSelf()) setPendingTerminalFocus(focusTarget);
-    };
-    window.addEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
-    return () => window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
-  }, [focusSelf, focusTarget]);
+  }, [ensureKey, ensureAttempt, session.id, surface, terminalIndex]);
 
   const retryEnsure = useCallback(() => {
-    setEnsureState((prev) => {
-      if (prev === "pending") return prev;
-      setEnsureError(null);
-      const controller = new AbortController();
-      const ensure =
-        surface === "agent"
-          ? ensureSession(session.id, controller.signal)
-          : ensureTerminal(session.id, terminalIndex, surface === "paired-container").then((ok) => ({
-              ok,
-              message: null as string | null,
-            }));
-      ensure.then((res) => {
-        if (controller.signal.aborted) return;
-        if (res.ok) {
-          lastEnsuredSessionIdRef.current = session.id;
-          setEnsureState("ready");
-        } else {
-          setEnsureState("error");
-          setEnsureError(res.message ?? "Could not start session.");
-        }
-      });
-      return "pending";
-    });
-  }, [session.id, surface, terminalIndex]);
+    if (ensureState === "pending") return;
+    setEnsureError(null);
+    setEnsureState("pending");
+    setEnsureAttempt((n) => n + 1);
+  }, [ensureState]);
 
   // Focus/blur MUST be first in the handler so iOS keeps the user-gesture
   // chain and actually shows the keyboard.
@@ -282,21 +237,7 @@ export function LiveTerminalView({ session, active = true, surface = "agent", te
         </div>
       )}
 
-      <div
-        className="flex-1 overflow-hidden bg-[var(--term-bg)] relative"
-        // Click-to-type, like every terminal. The rendered pane is plain
-        // (non-focusable) DOM text, so clicking it blurs the hidden input to
-        // <body> and the session reads as view-only. On a fine pointer, a
-        // plain click refocuses the input; a click that ends a text selection
-        // is left alone so select-to-copy still works. Touch devices focus via
-        // the keyboard toggle, not taps (which scroll).
-        onClick={() => {
-          if (coarse) return;
-          const sel = window.getSelection();
-          if (sel && !sel.isCollapsed) return;
-          focusSelf();
-        }}
-      >
+      <div className="flex-1 overflow-hidden bg-[var(--term-bg)] relative">
         <MobileLiveTerminal
           frame={live.state.frame}
           armAgentClipboard={armAgentClipboard}

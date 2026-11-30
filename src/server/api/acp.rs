@@ -19,8 +19,8 @@ use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::protocol::{
     ApprovalDecisionWire, ContextPrimerQuery, ContextPrimerResponse, DiffCommentsPromptRequest,
-    FilesResponse, PromptAttachmentUpload, PromptRequest, ReplayQuery, ReplayResponse,
-    ResolveApprovalRequest, SwitchAgentRequest, SwitchAgentResponse,
+    PromptAttachmentUpload, PromptRequest, ReplayQuery, ReplayResponse, ResolveApprovalRequest,
+    SwitchAgentRequest, SwitchAgentResponse,
 };
 use crate::acp::state::{Event, PromptAttachmentKind, RateLimitInfo};
 use crate::acp::supervisor::SupervisorError;
@@ -382,13 +382,9 @@ pub async fn spawn_acp(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
-    {
-        let instances = state.instances.read().await;
-        if !instances.iter().any(|i| i.id == id) {
-            return (StatusCode::NOT_FOUND, "session not found").into_response();
-        }
-    }
-    let inst_lock = state.instance_lock(&id).await;
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (StatusCode::NOT_FOUND, "session not found").into_response();
+    };
     let _guard = inst_lock.lock().await;
     let instance = {
         let instances = state.instances.read().await;
@@ -653,13 +649,19 @@ async fn install_in_container(
     use crate::containers::DockerContainer;
 
     let sid = session_id.to_string();
-    let running = tokio::task::spawn_blocking(move || {
-        DockerContainer::from_session_id(&sid)
+    let (running, runtime_bin) = tokio::task::spawn_blocking(move || {
+        let running = DockerContainer::from_session_id(&sid)
             .is_running()
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let runtime_bin = if running {
+            crate::containers::runtime_binary()
+        } else {
+            ""
+        };
+        (running, runtime_bin)
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or((false, ""));
     if !running {
         return Err((
             StatusCode::CONFLICT,
@@ -672,7 +674,6 @@ async fn install_in_container(
     }
 
     let container_name = DockerContainer::generate_name(session_id);
-    let runtime_bin = crate::containers::runtime_binary();
     match tokio::time::timeout(
         INSTALL_TIMEOUT,
         tokio::process::Command::new(runtime_bin)
@@ -806,7 +807,9 @@ pub async fn install_agent(
     // (archive/rename/prompt/reconciler) are not starved during install.
     let _install_guard = INSTALL_LOCK.lock().await;
     let is_sandboxed = {
-        let inst_lock = state.instance_lock(&id).await;
+        let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+            return (StatusCode::NOT_FOUND, "session not found").into_response();
+        };
         let _guard = inst_lock.lock().await;
         let instances = state.instances.read().await;
         match instances.iter().find(|i| i.id == id) {
@@ -971,10 +974,81 @@ pub async fn get_option_catalog() -> impl IntoResponse {
 ///   6. Emit `AgentSwitched { from, to, reason }` so the reducer
 ///      clears agent-specific transient state and the UI renders a
 ///      transcript divider.
+/// Persist the post-switch agent metadata (`agent_name`, cleared
+/// `acp_session_id`/`import_pending`/`acp_effort`, and optional `agent_model`)
+/// to both the in-memory registry and on-disk storage. Callers MUST hold the
+/// session's per-instance mutex (`instance_lock`) so memory and disk stay
+/// serialized against concurrent session mutations.
+async fn persist_agent_switch_locked(
+    state: &Arc<AppState>,
+    id: &str,
+    profile: &str,
+    target: &str,
+    model: Option<&str>,
+) {
+    {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+            inst.agent_name = Some(target.to_string());
+            inst.acp_session_id = None;
+            // Switching backend abandons any pending import (#2276), else a
+            // later spawn/reconciler pass treats this as an import and clears
+            // the store before spawning.
+            inst.import_pending = None;
+            // Drop the old agent's effort pick: its vocabulary does not carry
+            // to the new agent, so the session falls back to the new agent's
+            // configured default until the user picks again.
+            inst.acp_effort = None;
+            if let Some(m) = model {
+                inst.agent_model = Some(m.to_string());
+            }
+        }
+    }
+    let profile_for_save = profile.to_string();
+    let id_for_save = id.to_string();
+    let target_for_save = target.to_string();
+    let model_for_save = model.map(str::to_string);
+    let file_watch_for_save = state.file_watch.clone();
+    let save_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let storage = crate::session::Storage::new(&profile_for_save, file_watch_for_save)?;
+        storage.update(|instances, _groups| {
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id_for_save) {
+                inst.agent_name = Some(target_for_save.clone());
+                inst.acp_session_id = None;
+                inst.import_pending = None;
+                inst.acp_effort = None;
+                if let Some(m) = &model_for_save {
+                    inst.agent_model = Some(m.clone());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .await;
+    match save_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(
+                target: "http.api.acp",
+                session = %id,
+                "failed to persist agent_name after switch: {e}"
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                target: "http.api.acp",
+                session = %id,
+                "persist agent_name task panicked after switch: {e}"
+            );
+        }
+    }
+}
+
 pub async fn switch_acp_agent(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(req): Json<SwitchAgentRequest>,
+    req: Result<Json<SwitchAgentRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if let Some(resp) = read_only_block(&state) {
         return resp;
@@ -984,14 +1058,27 @@ pub async fn switch_acp_agent(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    let Json(req) = match req {
+        Ok(j) => j,
+        Err(rej) => return rej.into_response(),
+    };
 
     let target = req.target.trim().to_string();
     if target.is_empty() {
         return (StatusCode::BAD_REQUEST, "target is required").into_response();
     }
 
-    // Look up the instance first: custom agents are profile-specific, so
-    // validation needs the session's source_profile and project_path. This
+    // Acquire the per-session lock only after confirming existence so 404
+    // probes never leak entries into `state.instance_locks`, then hold it
+    // across the full shutdown -> spawn -> persist sequence so concurrent
+    // switches or lifecycle mutations cannot interleave.
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (StatusCode::NOT_FOUND, "session not found").into_response();
+    };
+    let _guard = inst_lock.lock().await;
+
+    // Look up the instance under the lock: custom agents are profile-specific,
+    // so validation needs the session's source_profile and project_path. This
     // also means a non-existent session returns 404 before an unknown agent
     // returns 400, and a configured-but-disallowed custom agent returns 403
     // instead of 400.
@@ -1121,10 +1208,8 @@ pub async fn switch_acp_agent(
     }
 
     let cwd = PathBuf::from(&instance.project_path);
-    let inst_lock = state.instance_lock(&id).await;
-    let sandbox_info = match crate::acp::sandbox::ensure_container_for_session(
+    let sandbox_info = match crate::acp::sandbox::ensure_container_for_session_locked(
         &state.instances,
-        &inst_lock,
         &id,
         false,
     )
@@ -1195,60 +1280,14 @@ pub async fn switch_acp_agent(
     // Persist the agent change AFTER spawn succeeded. The new agent's
     // session/new will emit a fresh AcpSessionAssigned which will then
     // populate acp_session_id via the existing listener.
-    let profile_for_save = instance.source_profile.clone();
-    let id_for_save = id.clone();
-    let target_for_save = target.clone();
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-            inst.agent_name = Some(target_for_save.clone());
-            inst.acp_session_id = None;
-            // Switching backend abandons any pending import (#2276), else a
-            // later spawn/reconciler pass treats this as an import and clears
-            // the store before spawning.
-            inst.import_pending = None;
-            // Drop the old agent's effort pick: its vocabulary does not carry
-            // to the new agent, so the session falls back to the new agent's
-            // configured default until the user picks again.
-            inst.acp_effort = None;
-            if let Some(m) = &model {
-                inst.agent_model = Some(m.clone());
-            }
-        }
-    }
-    let file_watch_for_save = state.file_watch.clone();
-    let id_for_log = id_for_save.clone();
-    let save_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let storage = crate::session::Storage::new(&profile_for_save, file_watch_for_save)?;
-        storage.update(|instances, _groups| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == id_for_save) {
-                inst.agent_name = Some(target_for_save.clone());
-                inst.acp_session_id = None;
-                inst.import_pending = None;
-                inst.acp_effort = None;
-            }
-            Ok(())
-        })?;
-        Ok(())
-    })
+    persist_agent_switch_locked(
+        &state,
+        &id,
+        &instance.source_profile,
+        &target,
+        model.as_deref(),
+    )
     .await;
-    match save_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::error!(
-                target: "http.api.acp",
-                session = %id_for_log,
-                "failed to persist agent_name after switch: {e}"
-            );
-        }
-        Err(e) => {
-            tracing::error!(
-                target: "http.api.acp",
-                session = %id_for_log,
-                "persist agent_name task panicked after switch: {e}"
-            );
-        }
-    }
 
     let reason = req
         .reason
@@ -1298,9 +1337,11 @@ pub async fn switch_acp_agent(
 /// can synchronously kick a background respawn (the reconciler's ~2s tick
 /// is too slow for the prompt that triggered the wake; see #1748).
 async fn touch_and_wake_if_sunk(state: &Arc<AppState>, id: &str) -> bool {
-    let inst_lock = state.instance_lock(id).await;
+    let Some(inst_lock) = super::existing_instance_lock(state, id).await else {
+        return false;
+    };
     let _guard = inst_lock.lock().await;
-    let (triage_changed, woke_idle_dormant) = {
+    let (profile_to_save, woke_idle_dormant) = {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
             let was_idle_dormant = inst.is_idle_dormant();
@@ -1317,46 +1358,40 @@ async fn touch_and_wake_if_sunk(state: &Arc<AppState>, id: &str) -> bool {
                         "waking idle-dormant structured view session on prompt; spawning a fresh worker"
                     );
                 }
+                (Some(inst.source_profile.clone()), was_idle_dormant)
+            } else {
+                (None, false)
             }
-            (was_sunk, was_idle_dormant)
         } else {
-            (false, false)
+            (None, false)
         }
     };
-    if triage_changed {
-        let profile = {
-            let instances = state.instances.read().await;
-            instances
-                .iter()
-                .find(|i| i.id == id)
-                .map(|i| i.source_profile.clone())
-                .unwrap_or_default()
-        };
-        if let Ok(storage) = crate::session::Storage::new(&profile, state.file_watch.clone()) {
-            let id_clone = id.to_string();
-            let session_id_for_log = id.to_string();
-            match tokio::task::spawn_blocking(move || {
-                storage.update(|instances, _groups| {
-                    if let Some(inst) = instances.iter_mut().find(|i| i.id == id_clone) {
-                        inst.touch_last_accessed();
-                    }
-                    Ok(())
-                })
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!(
-                    target: "http.api.acp",
-                    session = %session_id_for_log,
-                    "failed to save after triage auto-wake: {e}"
-                ),
-                Err(join_err) => tracing::warn!(
-                    target: "http.api.acp",
-                    session = %session_id_for_log,
-                    "spawn_blocking join error during triage auto-wake save: {join_err}"
-                ),
-            }
+    if let Some(profile) = profile_to_save {
+        let id_clone = id.to_string();
+        let file_watch = state.file_watch.clone();
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let storage = crate::session::Storage::new(&profile, file_watch)?;
+            storage.update(|instances, _groups| {
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == id_clone) {
+                    inst.touch_last_accessed();
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(
+                target: "http.api.acp",
+                session = %id,
+                "failed to save after triage auto-wake: {e}"
+            ),
+            Err(join_err) => tracing::warn!(
+                target: "http.api.acp",
+                session = %id,
+                "spawn_blocking join error during triage auto-wake save: {join_err}"
+            ),
         }
     }
     woke_idle_dormant
@@ -1425,8 +1460,7 @@ pub async fn acp_prompt(
     // burning `WORKER_READY_TIMEOUT` waiting for that spawn. Resume +
     // publish + forward still live in the shared service so the plugin host
     // delivers turns through the same path (#2897).
-    {
-        let inst_lock = state.instance_lock(&id).await;
+    if let Some(inst_lock) = super::existing_instance_lock(&state, &id).await {
         let _serialized = inst_lock.lock().await;
         state.session_service.clear_pending_initial_turn(&id).await;
     }
@@ -1444,6 +1478,23 @@ pub async fn acp_prompt(
         crate::acp::dispatch::decide(&control, liveness)
     };
     if let crate::acp::dispatch::PromptDispatch::Queued { reason } = dispatch {
+        // Mirror `queue_enqueue`'s bounds: a prompt the daemon parks on the
+        // server-owned queue is persisted to the session file just like an
+        // explicit `/queue` POST, so enforce the same empty, text-size, and
+        // depth caps.
+        if req.text.trim().is_empty() && attachments.is_empty() {
+            return (StatusCode::BAD_REQUEST, "empty prompt").into_response();
+        }
+        if req.text.len() > super::queue::MAX_QUEUED_TEXT_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "queued prompt text exceeds the {} KiB limit",
+                    super::queue::MAX_QUEUED_TEXT_BYTES / 1024
+                ),
+            )
+                .into_response();
+        }
         // Park it on the server-owned queue the turn-end drain already
         // services. A client-minted id reconciles the caller's optimistic row;
         // without one the server mints the id it returns.
@@ -1451,6 +1502,23 @@ pub async fn acp_prompt(
             .prompt_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // Depth cap. Re-enqueuing an existing id replaces that row rather than
+        // adding one, so it must not count against a full queue.
+        {
+            let queue = state.session_service.queued_prompts_snapshot(&id).await;
+            if queue.len() >= super::queue::MAX_QUEUED_PROMPTS_PER_SESSION
+                && !queue.iter().any(|q| q.id == prompt_id)
+            {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "queue is full ({} prompts)",
+                        super::queue::MAX_QUEUED_PROMPTS_PER_SESSION
+                    ),
+                )
+                    .into_response();
+            }
+        }
         return match super::queue::buffer_and_enqueue(
             &state,
             &id,
@@ -1560,10 +1628,19 @@ pub async fn acp_prompt_diff_comments(
             return (StatusCode::NOT_FOUND, "session not found").into_response();
         }
     }
-    // Idle-dormant wake: respawn synchronously-reserved + detached so the
-    // send_prompt below waits for the worker instead of 404ing. Mirrors
-    // acp_prompt. See #1748.
-    if woke_idle_dormant {
+    // A fresh user prompt supersedes any queued rate-limit resume
+    // continuation, matching `acp_prompt` (#3028). Release `instance_lock`
+    // before awaiting worker readiness so a detached resume task cannot
+    // deadlock inside `build_spawn_request` (#3172).
+    if let Some(inst_lock) = super::existing_instance_lock(&state, &id).await {
+        let _serialized = inst_lock.lock().await;
+        state.session_service.clear_pending_initial_turn(&id).await;
+    }
+    // Resume a dead or idle-dormant worker synchronously-reserved + detached so
+    // the readiness barrier below waits for the worker instead of 404ing.
+    // Mirrors `acp_prompt` / `SessionService::send_turn`. See #1748.
+    let needs_resume = woke_idle_dormant || !state.acp_supervisor.is_running(&id).await;
+    if needs_resume {
         use crate::server::acp_reconciler::ResumeTrigger;
         match crate::server::acp_reconciler::trigger_resume_background(&state.session_service, &id)
             .await
@@ -1588,6 +1665,26 @@ pub async fn acp_prompt_diff_comments(
             }
         }
     }
+    // Gate the durable publish below on the worker actually being ready so a
+    // 503 `worker_not_ready` retry never leaves duplicate `UserDiffCommentsPrompt`
+    // rows in the event store (#3172).
+    if let Err(e) = state.acp_supervisor.wait_until_ready(&id).await {
+        return match e {
+            SupervisorError::UnknownSession(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "worker_not_ready").into_response()
+            }
+            SupervisorError::CapacityFull { current, limit } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("worker_capacity_full ({current}/{limit})"),
+            )
+                .into_response(),
+            other => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("worker_not_ready: {other}"),
+            )
+                .into_response(),
+        };
+    }
     // Publish the typed event BEFORE forwarding so the replay buffer /
     // on-disk store captures the user's side even if the forward fails,
     // matching acp_prompt.
@@ -1609,7 +1706,7 @@ pub async fn acp_prompt_diff_comments(
     {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         // Retryable worker_not_ready override; mirrors acp_prompt. See #1748.
-        Err(SupervisorError::UnknownSession(_)) if woke_idle_dormant => {
+        Err(SupervisorError::UnknownSession(_)) if needs_resume => {
             (StatusCode::SERVICE_UNAVAILABLE, "worker_not_ready").into_response()
         }
         Err(e) => supervisor_error_response("prompt failed", &e),
@@ -1694,7 +1791,23 @@ const WORKSPACE_FILES_CACHE_MAX_ENTRIES: usize = 64;
 
 struct CachedWorkspaceFiles {
     refreshed_at: std::time::Instant,
-    files: Vec<String>,
+    files: Arc<Vec<String>>,
+    truncated: bool,
+}
+
+fn serialize_arc_strings<S: serde::Serializer>(
+    files: &Arc<Vec<String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    files.as_slice().serialize(serializer)
+}
+
+/// Wire-identical projection of [`crate::acp::protocol::FilesResponse`] backed
+/// by `Arc<Vec<String>>`, avoiding cloning up to 5,000 strings on cache hit/insert.
+#[derive(Serialize)]
+struct CachedFilesResponse {
+    #[serde(serialize_with = "serialize_arc_strings")]
+    files: Arc<Vec<String>>,
     truncated: bool,
 }
 
@@ -1713,17 +1826,17 @@ impl WorkspaceFilesCache {
         }
     }
 
-    fn get(&self, root: &std::path::Path) -> Option<(Vec<String>, bool)> {
+    fn get(&self, root: &std::path::Path) -> Option<(Arc<Vec<String>>, bool)> {
         let guard = self.entries.read().ok()?;
         let entry = guard.get(root)?;
         if entry.refreshed_at.elapsed() < self.ttl {
-            Some((entry.files.clone(), entry.truncated))
+            Some((Arc::clone(&entry.files), entry.truncated))
         } else {
             None
         }
     }
 
-    fn insert(&self, root: PathBuf, files: Vec<String>, truncated: bool) {
+    fn insert(&self, root: PathBuf, files: Arc<Vec<String>>, truncated: bool) {
         let Ok(mut guard) = self.entries.write() else {
             return;
         };
@@ -1772,14 +1885,15 @@ pub async fn acp_files(
 
     let root = std::path::PathBuf::from(&inst.project_path);
     if let Some((files, truncated)) = WORKSPACE_FILES_CACHE.get(&root) {
-        return Json(FilesResponse { files, truncated }).into_response();
+        return Json(CachedFilesResponse { files, truncated }).into_response();
     }
     let root_for_scan = root.clone();
     let result = tokio::task::spawn_blocking(move || list_files(&root_for_scan, 5000)).await;
     match result {
         Ok(Ok((files, truncated))) => {
-            WORKSPACE_FILES_CACHE.insert(root, files.clone(), truncated);
-            Json(FilesResponse { files, truncated }).into_response()
+            let files = Arc::new(files);
+            WORKSPACE_FILES_CACHE.insert(root, Arc::clone(&files), truncated);
+            Json(CachedFilesResponse { files, truncated }).into_response()
         }
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1848,22 +1962,28 @@ pub async fn acp_worker_log(
         return (StatusCode::NOT_FOUND, "session not found").into_response();
     }
 
-    let log_path = match crate::process::worker_registry::log_path_for(&id) {
-        Ok(p) => p,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, format!("invalid session id: {e}")).into_response();
-        }
-    };
-
     let tail = q
         .tail
         .unwrap_or(WORKER_LOG_DEFAULT_TAIL)
         .clamp(1, WORKER_LOG_MAX_TAIL);
 
-    let log_path_display = log_path.display().to_string();
-    let read_result = tokio::task::spawn_blocking(move || read_log_tail(&log_path, tail)).await;
+    enum WorkerLogReadError {
+        InvalidSessionId(anyhow::Error),
+        Io(std::io::Error),
+    }
+
+    let id_for_read = id.clone();
+    let read_result = tokio::task::spawn_blocking(move || {
+        let log_path = crate::process::worker_registry::log_path_for(&id_for_read)
+            .map_err(WorkerLogReadError::InvalidSessionId)?;
+        let log_path_display = log_path.display().to_string();
+        let (lines, truncated, exists) =
+            read_log_tail(&log_path, tail).map_err(WorkerLogReadError::Io)?;
+        Ok((log_path_display, lines, truncated, exists))
+    })
+    .await;
     match read_result {
-        Ok(Ok((lines, truncated, exists))) => {
+        Ok(Ok((log_path_display, lines, truncated, exists))) => {
             let lines_returned = lines.len();
             let body = lines.join("\n");
             Json(WorkerLogResponse {
@@ -1875,7 +1995,10 @@ pub async fn acp_worker_log(
             })
             .into_response()
         }
-        Ok(Err(e)) => (
+        Ok(Err(WorkerLogReadError::InvalidSessionId(e))) => {
+            (StatusCode::BAD_REQUEST, format!("invalid session id: {e}")).into_response()
+        }
+        Ok(Err(WorkerLogReadError::Io(e))) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("worker log read failed: {e}"),
         )
@@ -2075,6 +2198,10 @@ pub async fn acp_enable(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (StatusCode::NOT_FOUND, "session not found").into_response();
+    };
+    let _guard = inst_lock.lock().await;
     let (mut instance, profile) = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id).cloned() else {
@@ -2209,6 +2336,10 @@ pub async fn acp_enable(
             }
         }
     }
+    // Release the per-session lock before spawning the detached worker task so
+    // the detached container-ensure can acquire it immediately without waiting
+    // on the transcript probe below.
+    drop(_guard);
 
     // Spawn the structured view worker. If this fails the supervisor publishes
     // an AgentStartupError that the UI surfaces as the red banner; we
@@ -2267,7 +2398,10 @@ pub async fn acp_enable(
     let tool_for_spawn = instance.tool.clone();
     let state_for_spawn = state.clone();
     tokio::spawn(async move {
-        let inst_lock = state_for_spawn.instance_lock(&session_id).await;
+        let Some(inst_lock) = super::existing_instance_lock(&state_for_spawn, &session_id).await
+        else {
+            return;
+        };
         let sandbox_info = match crate::acp::sandbox::ensure_container_for_session(
             &state_for_spawn.instances,
             &inst_lock,
@@ -2348,13 +2482,9 @@ pub async fn acp_disable(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    {
-        let instances = state.instances.read().await;
-        if !instances.iter().any(|i| i.id == id) {
-            return (StatusCode::NOT_FOUND, "session not found").into_response();
-        }
-    }
-    let inst_lock = state.instance_lock(&id).await;
+    let Some(inst_lock) = super::existing_instance_lock(&state, &id).await else {
+        return (StatusCode::NOT_FOUND, "session not found").into_response();
+    };
     let _guard = inst_lock.lock().await;
     let (mut instance, profile) = {
         let instances = state.instances.read().await;
@@ -2539,6 +2669,31 @@ fn is_plan_mode_value(value: &str) -> bool {
     value == "plan"
 }
 
+async fn finish_set_mode(
+    state: &Arc<AppState>,
+    id: &str,
+    mode_id: &str,
+    result: Result<(), SupervisorError>,
+) -> axum::response::Response {
+    match result {
+        Ok(()) => {
+            // The agent accepted the mode switch; tally plan-mode adoption for
+            // the opt-in telemetry snapshot. Other modes are out of scope for now.
+            if is_plan_mode_value(mode_id) {
+                state
+                    .telemetry_structured
+                    .plan_mode_seen
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Persist `acp_mode_id` so the mode survives a worker respawn
+            // (matching `acp_set_config_option`, #2897 / #3086).
+            persist_selector(state, id, PersistedSelector::Mode, mode_id).await;
+            StatusCode::ACCEPTED.into_response()
+        }
+        Err(e) => supervisor_error_response("set_mode failed", &e),
+    }
+}
+
 /// Set the active session mode (Default / Plan / AcceptEdits /
 /// BypassPermissions) through the adapter's advertised mode channel.
 pub async fn acp_set_mode(
@@ -2557,20 +2712,8 @@ pub async fn acp_set_mode(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
-    match state.acp_supervisor.set_mode(&id, &req.mode_id).await {
-        Ok(()) => {
-            // The agent accepted the mode switch; tally plan-mode adoption for
-            // the opt-in telemetry snapshot. Other modes are out of scope for now.
-            if is_plan_mode_value(&req.mode_id) {
-                state
-                    .telemetry_structured
-                    .plan_mode_seen
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            StatusCode::ACCEPTED.into_response()
-        }
-        Err(e) => supervisor_error_response("set_mode failed", &e),
-    }
+    let result = state.acp_supervisor.set_mode(&id, &req.mode_id).await;
+    finish_set_mode(&state, &id, &req.mode_id, result).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -2615,14 +2758,22 @@ impl PersistedSelector {
 /// Write a picked selector value back onto the instance, both in the in-memory
 /// registry (what the reconciler reads to respawn a worker this daemon
 /// lifetime) and on disk (what survives a daemon restart). Called from
-/// `acp_set_config_option` after the live pick succeeds; see the comment there
-/// for why the live call alone is not enough.
+/// `acp_set_mode` and `acp_set_config_option` after the live pick succeeds; see
+/// the comment there for why the live call alone is not enough.
+///
+/// Serialized under the per-session `instance_lock` (acquired only if the
+/// session exists so 404 probes cannot leak entries) so memory and disk
+/// updates cannot race concurrent session mutations.
 async fn persist_selector(
     state: &Arc<AppState>,
     id: &str,
     selector: PersistedSelector,
     value: &str,
 ) {
+    let Some(inst_lock) = super::existing_instance_lock(state, id).await else {
+        return;
+    };
+    let _guard = inst_lock.lock().await;
     let profile = {
         let mut instances = state.instances.write().await;
         let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
@@ -3034,6 +3185,11 @@ pub async fn acp_replay(
 /// historical prompt metadata. See #2276.
 pub async fn list_claude_sessions(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     if let Some(resp) = read_only_block(&state) {
+        return resp;
+    }
+    // External Claude session history is outside CityHall's locked-down
+    // composer surface.
+    if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
     let mut sessions = tokio::task::spawn_blocking(crate::session::claude_import::scan_sessions)
@@ -3916,14 +4072,32 @@ mod tests {
         let p3 = PathBuf::from("/tmp/ws-3");
 
         assert!(cache.get(&p1).is_none());
-        cache.insert(p1.clone(), vec!["a.rs".into()], false);
-        assert_eq!(cache.get(&p1), Some((vec!["a.rs".into()], false)));
+        let f1 = Arc::new(vec!["a.rs".into()]);
+        cache.insert(p1.clone(), Arc::clone(&f1), false);
+        let (hit, truncated) = cache.get(&p1).expect("cache hit");
+        assert!(
+            Arc::ptr_eq(&hit, &f1),
+            "cache hit must share Arc without cloning"
+        );
+        assert_eq!(hit.as_slice(), ["a.rs"]);
+        assert!(!truncated);
+
+        // Verify CachedFilesResponse serializes to the exact FilesResponse wire shape.
+        let wire_json = serde_json::to_string(&CachedFilesResponse {
+            files: Arc::clone(&hit),
+            truncated,
+        })
+        .unwrap();
+        let decoded: crate::acp::protocol::FilesResponse =
+            serde_json::from_str(&wire_json).unwrap();
+        assert_eq!(decoded.files, vec!["a.rs".to_string()]);
+        assert!(!decoded.truncated);
 
         std::thread::sleep(std::time::Duration::from_millis(5));
-        cache.insert(p2.clone(), vec!["b.rs".into()], true);
+        cache.insert(p2.clone(), Arc::new(vec!["b.rs".into()]), true);
         std::thread::sleep(std::time::Duration::from_millis(5));
         // Inserting a 3rd entry evicts oldest (`p1`).
-        cache.insert(p3.clone(), vec!["c.rs".into()], false);
+        cache.insert(p3.clone(), Arc::new(vec!["c.rs".into()]), false);
         assert!(cache.get(&p1).is_none());
         assert!(cache.get(&p2).is_some());
         assert!(cache.get(&p3).is_some());
@@ -3932,5 +4106,392 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         assert!(cache.get(&p2).is_none());
         assert!(cache.get(&p3).is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_acp_agent_persists_agent_model_to_disk() {
+        use crate::session::test_support::isolate_app_dir;
+        let _tmp = isolate_app_dir();
+        let profile = "default";
+
+        let mut inst = crate::session::Instance::new("switch-model", "/tmp");
+        inst.source_profile = profile.to_string();
+        inst.agent_name = Some("claude".to_string());
+        inst.agent_model = Some("claude-sonnet-4-6".to_string());
+        inst.acp_session_id = Some("old-acp-id".to_string());
+        inst.import_pending = Some(true);
+        inst.acp_effort = Some("high".to_string());
+        let id = inst.id.clone();
+
+        let storage = crate::session::Storage::new_unwatched(profile).unwrap();
+        let seed = inst.clone();
+        storage
+            .update(|instances, _groups| {
+                instances.push(seed);
+                Ok(())
+            })
+            .unwrap();
+
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let inst_lock = super::super::existing_instance_lock(&state, &id)
+            .await
+            .expect("lock for existing instance");
+        let _guard = inst_lock.lock().await;
+        persist_agent_switch_locked(&state, &id, profile, "codex", Some("gpt-5.4")).await;
+        drop(_guard);
+
+        // In-memory state updated.
+        {
+            let instances = state.instances.read().await;
+            let mem = instances.iter().find(|i| i.id == id).unwrap();
+            assert_eq!(mem.agent_name.as_deref(), Some("codex"));
+            assert_eq!(mem.agent_model.as_deref(), Some("gpt-5.4"));
+            assert_eq!(mem.acp_session_id, None);
+            assert_eq!(mem.import_pending, None);
+            assert_eq!(mem.acp_effort, None);
+        }
+
+        // Persisted on disk too so the model survives daemon restart.
+        let reloaded = crate::session::Storage::new_unwatched(profile)
+            .unwrap()
+            .load()
+            .unwrap();
+        let disk = reloaded.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(disk.agent_name.as_deref(), Some("codex"));
+        assert_eq!(disk.agent_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(disk.acp_session_id, None);
+        assert_eq!(disk.import_pending, None);
+        assert_eq!(disk.acp_effort, None);
+    }
+
+    /// #1229 regression: `switch_acp_agent` must extract its JSON body lazily
+    /// so a malformed body under `--read-only` returns 403 `read_only`, not
+    /// axum's 400/422 JSON rejection.
+    #[tokio::test]
+    async fn switch_acp_agent_read_only_rejects_malformed_json_with_403() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let mut state = crate::server::test_support::build_test_app_state(Vec::new());
+        Arc::get_mut(&mut state)
+            .expect("unique test AppState")
+            .read_only = true;
+
+        let app = axum::Router::new()
+            .route(
+                "/api/sessions/{id}/acp/switch-agent",
+                post(switch_acp_agent),
+            )
+            .with_state(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/sess-1/acp/switch-agent")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not valid json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "read_only");
+    }
+
+    #[tokio::test]
+    async fn switch_acp_agent_acp_enable_and_persist_selector_missing_session_do_not_leak_lock() {
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+
+        let resp = switch_acp_agent(
+            State(state.clone()),
+            Path("missing-switch".to_string()),
+            Ok(Json(SwitchAgentRequest {
+                target: "codex".to_string(),
+                model: None,
+                reason: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let resp = acp_enable(State(state.clone()), Path("missing-enable".to_string()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        persist_selector(&state, "missing-sel", PersistedSelector::Mode, "plan").await;
+
+        assert!(
+            state.instance_locks.read().await.is_empty(),
+            "404 probes must not leak entries into state.instance_locks"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_set_mode_persists_acp_mode_id_to_disk() {
+        use crate::session::test_support::isolate_app_dir;
+
+        let _app_dir = isolate_app_dir();
+        let profile = "default";
+        let mut inst = crate::session::Instance::new("mode-persist", "/tmp");
+        inst.source_profile = profile.to_string();
+        inst.view = crate::session::View::Structured;
+        inst.acp_mode_id = None;
+        let id = inst.id.clone();
+
+        let storage = crate::session::Storage::new_unwatched(profile).unwrap();
+        let seed = inst.clone();
+        storage
+            .update(|instances, _groups| {
+                instances.push(seed);
+                Ok(())
+            })
+            .unwrap();
+
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        // Without a running worker, `acp_set_mode` returns 404 and does not
+        // mutate memory or disk.
+        let missing = acp_set_mode(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(SetModeRequest {
+                mode_id: "plan".to_string(),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.instances.read().await[0].acp_mode_id, None);
+
+        // Once the supervisor's live `set_mode` succeeds, `acp_set_mode`
+        // tallies plan-mode telemetry and persists `acp_mode_id` to both
+        // memory and disk so it survives worker respawn / daemon restart.
+        let resp = finish_set_mode(&state, &id, "plan", Ok(())).await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            state
+                .telemetry_structured
+                .plan_mode_seen
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        assert_eq!(
+            state.instances.read().await[0].acp_mode_id.as_deref(),
+            Some("plan")
+        );
+
+        let reloaded = crate::session::Storage::new_unwatched(profile)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(
+            reloaded
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .acp_mode_id
+                .as_deref(),
+            Some("plan")
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_diff_comments_does_not_publish_event_on_worker_not_ready() {
+        use crate::acp::supervisor::{ResumeKind, ResumeReservationOutcome};
+        use axum::body::to_bytes;
+        use std::time::Duration;
+
+        let mut inst = crate::session::Instance::new("diff-3172", "/tmp/aoe-diff-3172");
+        inst.id = "sess-diff-3172".to_string();
+        inst.view = crate::session::View::Structured;
+        inst.pending_initial_turn = Some("stale rate-limit continuation".to_string());
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        // Hold a reservation so `wait_until_ready` parks until it drops without
+        // a worker landing, reproducing the transient 503 retry window (#3172).
+        let reservation = match state
+            .acp_supervisor
+            .begin_resume(&id, ResumeKind::Spawn)
+            .await
+            .expect("begin_resume must succeed")
+        {
+            ResumeReservationOutcome::Reserved(r) => r,
+            ResumeReservationOutcome::AlreadyPresent => panic!("expected fresh reservation"),
+        };
+
+        let handler = tokio::spawn({
+            let state = Arc::clone(&state);
+            let id = id.clone();
+            async move {
+                acp_prompt_diff_comments(
+                    State(state),
+                    Path(id),
+                    Ok(Json(DiffCommentsPromptRequest {
+                        intro: "Please review".to_string(),
+                        outro: String::new(),
+                        is_multi_repo: false,
+                        comments: Vec::new(),
+                        assembled_markdown: "Please review".to_string(),
+                    })),
+                )
+                .await
+                .into_response()
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Handler must have released `instance_lock` before awaiting readiness.
+        let inst_lock = state.instance_lock(&id).await;
+        let acquired = tokio::time::timeout(Duration::from_secs(2), inst_lock.lock()).await;
+        assert!(
+            acquired.is_ok(),
+            "acp_prompt_diff_comments must not hold instance_lock while awaiting worker readiness"
+        );
+        drop(acquired);
+
+        drop(reservation);
+        let resp = tokio::time::timeout(Duration::from_secs(30), handler)
+            .await
+            .expect("handler must finish once reservation drops")
+            .expect("handler task must not panic");
+
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&body), "worker_not_ready");
+
+        // No `UserDiffCommentsPrompt` event was persisted, preventing duplicate
+        // transcript rows when the client retries after 503.
+        assert!(
+            !state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .iter()
+                .any(|(_, e)| matches!(e, Event::UserDiffCommentsPrompt { .. })),
+            "UserDiffCommentsPrompt must not be published when worker is not ready"
+        );
+
+        // Fresh user prompt also cleared any stale pending initial turn (#3028).
+        assert_eq!(
+            state.instances.read().await[0].pending_initial_turn,
+            None,
+            "acp_prompt_diff_comments must clear pending_initial_turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_claude_sessions_returns_403_in_cityhall_mode() {
+        use axum::body::to_bytes;
+
+        let state = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        let resp = list_claude_sessions(State(state)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "cityhall_mode");
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_queued_branch_enforces_empty_size_and_depth_limits() {
+        let mut inst = crate::session::Instance::new("queued-limits", "/tmp/aoe-queued-limits");
+        inst.id = "sess-queued-limits".to_string();
+        inst.view = crate::session::View::Structured;
+        let id = inst.id.clone();
+        // No running worker and not idle-dormant -> `dispatch::decide` chooses
+        // `PromptDispatch::Queued { reason: WorkerDown }`.
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        // 1. Empty / whitespace-only prompt with no attachments -> 400.
+        let resp = acp_prompt(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(PromptRequest {
+                text: "   \n\t ".to_string(),
+                attachments: Vec::new(),
+                prompt_id: Some("p-empty".to_string()),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Oversized text exceeding MAX_QUEUED_TEXT_BYTES -> 413.
+        let resp = acp_prompt(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(PromptRequest {
+                text: "a".repeat(super::super::queue::MAX_QUEUED_TEXT_BYTES + 1),
+                attachments: Vec::new(),
+                prompt_id: Some("p-huge".to_string()),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Fill the queue up to MAX_QUEUED_PROMPTS_PER_SESSION.
+        {
+            let mut instances = state.instances.write().await;
+            let slot = instances.iter_mut().find(|i| i.id == id).unwrap();
+            for i in 0..super::super::queue::MAX_QUEUED_PROMPTS_PER_SESSION {
+                slot.queued_prompts
+                    .push(crate::acp::state::QueuedPromptEntry {
+                        id: format!("existing-{i}"),
+                        seq: (i + 1) as u64,
+                        text: format!("prompt {i}"),
+                        created_at: "2026-01-01T00:00:00Z".to_string(),
+                        origin_device: None,
+                        attachments: Vec::new(),
+                    });
+            }
+        }
+
+        // A new prompt id when queue is full -> 429.
+        let resp = acp_prompt(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(PromptRequest {
+                text: "one too many".to_string(),
+                attachments: Vec::new(),
+                prompt_id: Some("brand-new-id".to_string()),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 4. Idempotent re-enqueue of an existing id when queue is full -> 202.
+        let resp = acp_prompt(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(PromptRequest {
+                text: "updated existing prompt".to_string(),
+                attachments: Vec::new(),
+                prompt_id: Some("existing-0".to_string()),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            state
+                .session_service
+                .queued_prompts_snapshot(&id)
+                .await
+                .len(),
+            super::super::queue::MAX_QUEUED_PROMPTS_PER_SESSION
+        );
     }
 }

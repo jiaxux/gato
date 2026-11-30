@@ -6,6 +6,7 @@ import {
   applyReducedState,
   webRendersServerRow,
   emptyAcpState,
+  mergePrependedActivity,
   mergeServerRows,
   patchServerRow,
   summarizeAnswers,
@@ -605,5 +606,146 @@ describe("applyEvent / UserPromptSent prompt counter (Tier 4)", () => {
     });
     expect(next.promptSeq).toBe(1);
     expect(next.inflightPromptIds).toEqual([]);
+  });
+});
+
+describe("toolCallEqual structural equality (#97 #18)", () => {
+  function reducedWithTool(tool: NonNullable<AcpState["inFlightTool"]>) {
+    return {
+      agent: null,
+      model: null,
+      mode: "Default",
+      available_modes: [],
+      current_mode_id: null,
+      available_commands: [],
+      plan: null,
+      in_flight_tool: tool,
+      pending_approvals: [],
+      pending_elicitations: [],
+      thinking: false,
+      turn_active: true,
+      cancelling: false,
+      compacting: false,
+      rate_limit: null,
+    };
+  }
+
+  it("preserves inFlightTool identity when freshly-parsed diffs and memory_recall match structurally", () => {
+    const toolA = {
+      id: "tc-1",
+      name: "Edit",
+      kind: "edit" as const,
+      args_preview: '{"path":"a.ts"}',
+      started_at: "2026-01-01T00:00:00Z",
+      diffs: [{ path: "a.ts", old_text: "old", new_text: "new", created_at: "2026-01-01T00:00:00Z" }],
+      memory_recall: { mode: "recall", paths: ["/mem/a.md"], synthesized_text: null },
+    };
+    const s1 = applyReducedState(emptyAcpState(), reducedWithTool(toolA), []);
+    const toolB = JSON.parse(JSON.stringify(toolA)) as typeof toolA;
+    const s2 = applyReducedState(s1, reducedWithTool(toolB), []);
+    expect(s2.inFlightTool).toBe(s1.inFlightTool);
+
+    // Mutating a diff field or memory_recall path produces a fresh reference.
+    const toolC = {
+      ...toolB,
+      diffs: [{ path: "a.ts", old_text: "old", new_text: "newer", created_at: "2026-01-01T00:00:00Z" }],
+    };
+    const s3 = applyReducedState(s2, reducedWithTool(toolC), []);
+    expect(s3.inFlightTool).not.toBe(s2.inFlightTool);
+
+    const toolD = {
+      ...toolC,
+      memory_recall: { mode: "recall", paths: ["/mem/a.md", "/mem/b.md"], synthesized_text: null },
+    };
+    const s4 = applyReducedState(s3, reducedWithTool(toolD), []);
+    expect(s4.inFlightTool).not.toBe(s3.inFlightTool);
+  });
+});
+
+describe("P2 #20 reducer edge cases", () => {
+  it("mergeServerRows does not coalesce message rows when group_id is undefined", () => {
+    const r1 = { id: "m1", kind: "message" as const, text: "first", at: "t1" };
+    const r2 = { id: "m2", kind: "message" as const, text: "second", at: "t2" };
+    const single = mergeServerRows([r1], [r2]);
+    expect(single).toHaveLength(2);
+    expect(single.map((r) => r.text)).toEqual(["first", "second"]);
+
+    const batch = mergeServerRows([], [r1, r2]);
+    expect(batch).toHaveLength(2);
+    expect(batch.map((r) => r.text)).toEqual(["first", "second"]);
+  });
+
+  it("patchServerRow honors mergedIds and does not append a duplicate row", () => {
+    const coalesced = mergeServerRows(
+      [{ id: "m1", kind: "message", group_id: "g1", text: "hello ", at: "t1" }],
+      [{ id: "m2", kind: "message", group_id: "g1", text: "world", at: "t2" }],
+    );
+    expect(coalesced).toHaveLength(1);
+    expect(coalesced[0]!.mergedIds).toEqual(["m2"]);
+
+    const patched = patchServerRow(coalesced, {
+      id: "m2",
+      kind: "message",
+      group_id: "g1",
+      text: "world",
+      at: "t2",
+    });
+    expect(patched).toBe(coalesced);
+    expect(patched).toHaveLength(1);
+  });
+
+  it("mergePrependedActivity dedupes overlapping non-tool rows (and mergedIds) at the seam", () => {
+    const older = [
+      { id: "u1", kind: "user_prompt" as const, text: "early", at: "t1" },
+      { id: "u2", kind: "user_prompt" as const, text: "seam overlap", at: "t2" },
+      { id: "m-merged", kind: "message" as const, group_id: "g2", text: "part", at: "t3" },
+    ];
+    const tail = [
+      { id: "u2", kind: "user_prompt" as const, text: "seam overlap", at: "t2" },
+      { id: "m-head", kind: "message" as const, group_id: "g2", text: "full", mergedIds: ["m-merged"], at: "t3" },
+    ];
+    const merged = mergePrependedActivity(older, tail);
+    expect(merged.map((r) => r.id)).toEqual(["u1", "u2", "m-head"]);
+  });
+
+  it("applyEvent idle_auto_stop clears agentUnresponsive and agentOrphaned", () => {
+    const seeded: AcpState = {
+      ...emptyAcpState(),
+      agentUnresponsive: true,
+      agentOrphaned: true,
+    };
+    const next = applyEvent(seeded, {
+      session_id: "s-1",
+      seq: 5,
+      event: { Stopped: { reason: "idle_auto_stop" } },
+    });
+    expect(next.workerIdleStopped).toBe(true);
+    expect(next.agentUnresponsive).toBe(false);
+    expect(next.agentOrphaned).toBe(false);
+  });
+
+  it("applyEvent AgentSwitched clears workerIdleStopped, agentOrphaned, incompatibleAgent, and modeSwitchFailed", () => {
+    const seeded: AcpState = {
+      ...emptyAcpState(),
+      workerIdleStopped: true,
+      agentOrphaned: true,
+      incompatibleAgent: {
+        agent: "old-agent",
+        reason: "too old",
+        current_version: "0.1",
+        minimum_version: "1.0",
+        install_hint: null,
+      },
+      modeSwitchFailed: { modeId: "plan", reason: "unsupported", at: "2026-01-01T00:00:00Z" },
+    };
+    const next = applyEvent(seeded, {
+      session_id: "s-1",
+      seq: 10,
+      event: { AgentSwitched: { from: "old-agent", to: "new-agent", reason: "user" } },
+    });
+    expect(next.workerIdleStopped).toBe(false);
+    expect(next.agentOrphaned).toBe(false);
+    expect(next.incompatibleAgent).toBeNull();
+    expect(next.modeSwitchFailed).toBeNull();
   });
 });

@@ -102,3 +102,76 @@ describe("useAcpSession / dispatchPromptNow settles on every POST outcome", () =
     ).toBe(false);
   });
 });
+
+describe("failed optimistic prompt lifecycle (#97 P0 #4)", () => {
+  function sent(id: string, text = "bad prompt"): AcpState {
+    return acpHookReducer(emptyAcpState(), { kind: "user_prompt", id, text });
+  }
+
+  it("drops a 4xx-rejected optimistic row when the next user_prompt is dispatched", () => {
+    let state = acpHookReducer(sent("p-400", "rejected"), { kind: "prompt_send_rejected", id: "p-400" });
+    expect(state.optimisticRows.map((r) => r.id)).toEqual(["p-400"]);
+    expect(state.optimisticRows[0]?.sendFailed).toBe(true);
+
+    state = acpHookReducer(state, { kind: "user_prompt", id: "p-ok", text: "retry" });
+    expect(state.optimisticRows.map((r) => r.id)).toEqual(["p-ok"]);
+  });
+
+  it("drops settled failed optimistic rows on SessionCleared and on a new UserPromptSent frame", () => {
+    const failed400 = acpHookReducer(sent("p-400"), { kind: "prompt_send_rejected", id: "p-400" });
+    const cleared = applyEvent(failed400, { session_id: "s-1", seq: 1, event: "SessionCleared" });
+    expect(cleared.optimisticRows).toEqual([]);
+
+    const failed500 = acpHookReducer(sent("p-500"), { kind: "settle_inflight_prompt", id: "p-500" });
+    expect(failed500.optimisticRows.map((r) => r.id)).toEqual(["p-500"]);
+    const nextTurn = applyEvent(failed500, {
+      session_id: "s-1",
+      seq: 2,
+      event: { UserPromptSent: { text: "from other tab", prompt_id: "p-other" } },
+    });
+    expect(nextTurn.optimisticRows).toEqual([]);
+  });
+
+  it("drops a failed optimistic row on live transcript_append user_prompt or session_cleared", () => {
+    const failed = acpHookReducer(sent("p-400"), { kind: "prompt_send_rejected", id: "p-400" });
+    const afterPrompt = acpHookReducer(failed, {
+      kind: "transcript_append",
+      row: { id: "srv-p2", kind: "user_prompt", text: "next", at: "t" },
+    });
+    expect(afterPrompt.optimisticRows).toEqual([]);
+
+    const afterClear = acpHookReducer(failed, {
+      kind: "transcript_append",
+      row: { id: "srv-clr", kind: "session_cleared", text: "", at: "t" },
+    });
+    expect(afterClear.optimisticRows).toEqual([]);
+  });
+
+  it("end-to-end: 400-rejected prompt does not remain in optimisticRows after a later send", async () => {
+    clearAcpCache();
+    window.localStorage.clear();
+    let call = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
+      const url = String(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.includes("/acp/prompt")) {
+        call += 1;
+        if (call === 1) return new Response("unsupported attachment", { status: 400 });
+        return new Response(JSON.stringify({ disposition: "sent" }), { status: 202 });
+      }
+      return new Response(JSON.stringify({ frames: [], lost: false, highest_seq: 0 }), { status: 200 });
+    }) as typeof fetch);
+
+    const { result } = renderHook(() => useAcpSession("s-failed-lifecycle"));
+    await act(async () => {
+      await result.current.sendPrompt("first bad");
+    });
+    expect(result.current.state.optimisticRows.map((r) => r.text)).toEqual(["first bad"]);
+    expect(result.current.state.turnActive).toBe(false);
+
+    await act(async () => {
+      await result.current.sendPrompt("second good");
+    });
+    expect(result.current.state.optimisticRows.map((r) => r.text)).toEqual(["second good"]);
+    vi.restoreAllMocks();
+  });
+});

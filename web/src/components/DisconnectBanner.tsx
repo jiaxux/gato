@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { onServerDownChange, isServerDown } from "../lib/connectionState";
 
 /**
@@ -9,20 +9,40 @@ import { onServerDownChange, isServerDown } from "../lib/connectionState";
 export function DisconnectBanner() {
   const [down, setDown] = useState(isServerDown);
   const [reconnected, setReconnected] = useState(false);
+  const downRef = useRef(down);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    return onServerDownChange((isDown) => {
-      if (!isDown && down) {
+    const clearBannerTimer = () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+
+    const unsubscribe = onServerDownChange((isDown) => {
+      const wasDown = downRef.current;
+      downRef.current = isDown;
+      clearBannerTimer();
+      if (!isDown && wasDown) {
         // Server came back. Flash a "reconnected" message briefly.
         setReconnected(true);
         setDown(false);
-        const t = setTimeout(() => setReconnected(false), 3000);
-        return () => clearTimeout(t);
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          setReconnected(false);
+        }, 3000);
+        return;
       }
       setDown(isDown);
       if (isDown) setReconnected(false);
     });
-  }, [down]);
+
+    return () => {
+      unsubscribe();
+      clearBannerTimer();
+    };
+  }, []);
 
   if (reconnected) {
     return (

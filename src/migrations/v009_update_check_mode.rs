@@ -17,30 +17,15 @@
 
 use anyhow::{Context, Result};
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use tracing::{debug, info};
 
 pub fn run() -> Result<()> {
     let app_dir = crate::session::get_app_dir()?;
-
-    let global_config = app_dir.join("config.toml");
-    migrate_config_file(&global_config)?;
-
-    let profiles_dir = app_dir.join("profiles");
-    if profiles_dir.exists() {
-        for entry in fs::read_dir(&profiles_dir)? {
-            let entry = entry?;
-            if entry.path().is_dir() {
-                let profile_config = entry.path().join("config.toml");
-                migrate_config_file(&profile_config)?;
-            }
-        }
-    }
-
-    Ok(())
+    super::helpers::for_each_config_path(&app_dir, migrate_config_file)
 }
 
-fn migrate_config_file(path: &PathBuf) -> Result<()> {
+fn migrate_config_file(path: &Path) -> Result<()> {
     if !path.exists() {
         debug!("Config file {} does not exist, skipping", path.display());
         return Ok(());
@@ -66,7 +51,15 @@ fn migrate_config_file(path: &PathBuf) -> Result<()> {
     // gets dropped unconditionally; `check_enabled` determines the new
     // `update_check_mode` value when present.
     let legacy_check_enabled = updates.remove("check_enabled");
-    let _ = updates.remove("auto_update");
+    let legacy_auto_update = updates.remove("auto_update");
+
+    if legacy_check_enabled.is_none() && legacy_auto_update.is_none() {
+        debug!(
+            "No legacy [updates] fields in {}, skipping rewrite",
+            path.display()
+        );
+        return Ok(());
+    }
 
     // If the user already has `update_check_mode` set (manual edit or
     // future re-run of this migration), don't clobber it.
@@ -101,6 +94,7 @@ fn migrate_config_file(path: &PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn write(content: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -223,5 +217,17 @@ default_tool = "claude"
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("nonexistent.toml");
         migrate_config_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_noop_preserves_comments_and_exact_bytes() {
+        let original = "# keep my comment\n[updates]\nupdate_check_mode = \"auto\"\n";
+        let (_dir, path) = write(original);
+        migrate_config_file(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original,
+            "no-op v009 must not rewrite file or strip comments"
+        );
     }
 }

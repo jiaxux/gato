@@ -915,7 +915,7 @@ function SortableSessionRow({
   workspace: Workspace;
   isActive: boolean;
   isSelected: boolean;
-  onActivate: (e: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => void;
+  onActivate: (e: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }, workspaceId: string) => void;
   onDelete?: (workspaceId: string) => void;
   onStop?: (workspaceId: string) => void;
   onStart?: (workspaceId: string) => void;
@@ -1025,13 +1025,17 @@ function SortableRepoGroup({
     position: "relative",
     zIndex: isDragging ? 20 : "auto",
   } as const;
+  const handle = useMemo<DragHandleProps>(
+    () => ({ setActivatorNodeRef, attributes, listeners, isDragging }),
+    [setActivatorNodeRef, attributes, listeners, isDragging],
+  );
   return (
     <div
       ref={setNodeRef}
       style={style}
       className={"transition-shadow duration-150 " + (isDragging ? "ring-2 ring-inset ring-brand-500 shadow-lg" : "")}
     >
-      {children({ setActivatorNodeRef, attributes, listeners, isDragging })}
+      {children(handle)}
     </div>
   );
 }
@@ -1062,8 +1066,9 @@ export const SessionRow = memo(function SessionRow({
   isSelected: boolean;
   // Row click. The parent interprets the modifier keys (plain navigates,
   // Cmd/Ctrl toggles, Shift ranges), so the row forwards the event up rather
-  // than navigating directly. See #1724.
-  onActivate: (e: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => void;
+  // than navigating directly. Passing `workspace.id` as the second arg lets the
+  // parent pass a single stable handler without breaking React.memo. See #1724.
+  onActivate: (e: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }, workspaceId: string) => void;
   onDelete?: (workspaceId: string) => void;
   onStop?: (workspaceId: string) => void;
   onStart?: (workspaceId: string) => void;
@@ -1630,7 +1635,7 @@ export const SessionRow = memo(function SessionRow({
           // decides navigate vs. select. Always preventDefault so a modifier
           // click builds the selection instead of following the href.
           e.preventDefault();
-          onActivate(e);
+          onActivate(e, workspace.id);
         }}
         onContextMenu={handleContextMenu}
         onTouchStart={handleTouchStart}
@@ -2236,11 +2241,11 @@ export function WorkdirNameModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape" && !busy) onCancel();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [onCancel]);
+  }, [onCancel, busy]);
 
   const submit = async () => {
     if (busy) return;
@@ -2261,8 +2266,9 @@ export function WorkdirNameModal({
   return (
     <div
       data-testid="workdir-modal-backdrop"
+      data-local-keyboard-scope
       onClick={(e) => {
-        if (e.target === e.currentTarget) onCancel();
+        if (e.target === e.currentTarget && !busy) onCancel();
       }}
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 px-4 py-8 overflow-y-auto"
       role="dialog"
@@ -2322,7 +2328,8 @@ export function WorkdirNameModal({
         <div className="px-4 py-3 border-t border-surface-700/40 flex justify-end gap-2">
           <button
             onClick={onCancel}
-            className="px-3 py-1 text-sm text-text-secondary hover:bg-surface-700/50 rounded cursor-pointer transition-colors"
+            disabled={busy}
+            className="px-3 py-1 text-sm text-text-secondary hover:bg-surface-700/50 rounded cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Cancel
           </button>
@@ -2415,6 +2422,7 @@ export function AddProjectModal({
   return (
     <div
       data-testid="add-project-modal-backdrop"
+      data-local-keyboard-scope
       onClick={(e) => {
         if (e.target === e.currentTarget && !busy) onCancel();
       }}
@@ -2531,7 +2539,8 @@ export function AddProjectModal({
             <>
               <button
                 onClick={onCancel}
-                className="px-3 py-1 text-sm text-text-secondary hover:bg-surface-700/50 rounded cursor-pointer transition-colors"
+                disabled={busy}
+                className="px-3 py-1 text-sm text-text-secondary hover:bg-surface-700/50 rounded cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Cancel
               </button>
@@ -2654,6 +2663,7 @@ export function SnoozeModal({
   return (
     <div
       data-testid="snooze-modal-backdrop"
+      data-local-keyboard-scope
       onClick={(e) => {
         if (e.target === e.currentTarget) onCancel();
       }}
@@ -2773,6 +2783,8 @@ export function SnoozeModal({
 
 export const SidebarGroupHeader = memo(function SidebarGroupHeader({
   group,
+  collapsed,
+  parentGroupId,
   hasActiveChild,
   onClick,
   onNewSession,
@@ -2784,13 +2796,19 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader({
   dragHandle,
 }: {
   group: SidebarGroup;
+  /** Optional display-collapse override (e.g. force-expanded while a filter is
+   *  active) so callers can pass `group` by reference without cloning. */
+  collapsed?: boolean;
+  /** Optional parent group id for nested/org axes so callers can pass a stable
+   *  `onClick(group, parentGroupId)` callback without inline closures. */
+  parentGroupId?: string;
   hasActiveChild: boolean;
-  onClick: () => void;
-  onNewSession: () => void;
+  onClick: (group: SidebarGroup, parentGroupId?: string) => void;
+  onNewSession: (group: SidebarGroup) => void;
   onUpdateAppearance: (repoId: string, update: RepoAppearanceUpdate) => void;
   /** Archive every active session under this group. Omitted (read-only /
    *  offline) hides the action; the parent owns the confirmation. */
-  onArchiveAll?: () => void;
+  onArchiveAll?: (group: SidebarGroup) => void;
   /** Register this repo in the pin registry so it persists with zero
    *  sessions. Repo axis only; omitted (read-only / offline) hides it. */
   onPin?: (repoPath: string) => void;
@@ -2800,6 +2818,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader({
   offline: boolean;
   dragHandle?: DragHandleProps;
 }) {
+  const isCollapsed = collapsed ?? group.collapsed;
   // Appearance (rename/alias/color) and its context menu are repo-axis
   // only. The user-group axis has no per-group appearance in v1, so the
   // menu trigger and rename input are gated off rather than rendered inert.
@@ -2967,8 +2986,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader({
       >
         <span className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`} />
         <button
-          onClick={onClick}
-          aria-expanded={!group.collapsed}
+          onClick={() => onClick(group, parentGroupId)}
+          aria-expanded={!isCollapsed}
           className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
         >
           <span className="relative h-4 w-4 shrink-0">
@@ -2992,7 +3011,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader({
                 viewBox="0 0 10 10"
                 fill="currentColor"
                 aria-hidden="true"
-                className={`text-text-dim transition-transform duration-75 ${group.collapsed ? "-rotate-90" : ""}`}
+                className={`text-text-dim transition-transform duration-75 ${isCollapsed ? "-rotate-90" : ""}`}
               >
                 <path
                   d="M2 3 L5 6.5 L8 3"
@@ -3042,7 +3061,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader({
         {!compact && (
           <Tooltip text={offline ? OFFLINE_TITLE : "New session"}>
             <button
-              onClick={onNewSession}
+              onClick={() => onNewSession(group)}
               disabled={offline}
               className="w-8 h-8 flex items-center justify-center shrink-0 rounded-md transition-colors text-text-muted hover:text-text-secondary hover:bg-surface-700/50 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-muted disabled:hover:bg-transparent"
               aria-label={`New session in ${group.displayName}`}
@@ -3112,7 +3131,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader({
                 <button
                   onClick={() => {
                     setContextMenu(null);
-                    onArchiveAll?.();
+                    onArchiveAll?.(group);
                   }}
                   data-testid="sidebar-group-context-menu-archive-all"
                   className={CTX_ITEM}
@@ -3331,8 +3350,10 @@ export function WorkspaceSidebar({
   // A facet filter narrows the visible rows, but handleDragEnd rebuilds order
   // from the full group list, so a drag inside a filtered subset could move
   // hidden rows and persist an order the user never saw. Gate reorder off while
-  // facets are active, like the computed sort modes. See #2401.
-  const dragDisabled = !!readOnly || sortMode === "lastActivity" || pluginSortActive || activeFacets.length > 0;
+  // facets are active, and in every computed sort mode (lastActivity, attention,
+  // or plugin sort). See #2401.
+  const dragDisabled =
+    !!readOnly || sortMode === "lastActivity" || sortMode === "attention" || pluginSortActive || activeFacets.length > 0;
   // Reorder (group drag + row drag) is also off whenever any visible group
   // forbids it, which is the whole user-group axis: groups have no manual
   // order in v1. Gating here keeps the shared DndContext from firing a
@@ -3363,12 +3384,12 @@ export function WorkspaceSidebar({
   const facetPanelOpen = facetOpen && !compact;
   const activeFilterQuery = compact ? "" : filterQuery;
   const [sunkExpanded, setSunkExpanded] = useState<boolean>(loadSunkExpanded);
+  const sunkExpandedRef = useRef(sunkExpanded);
   const toggleSunkExpanded = useCallback(() => {
-    setSunkExpanded((prev) => {
-      const next = !prev;
-      safeSetItem(SUNK_EXPANDED_KEY, next ? "true" : "false");
-      return next;
-    });
+    const next = !sunkExpandedRef.current;
+    sunkExpandedRef.current = next;
+    safeSetItem(SUNK_EXPANDED_KEY, next ? "true" : "false");
+    setSunkExpanded(next);
   }, []);
   const [optimisticActive, setOptimisticActive] = useState<{
     id: string;
@@ -3557,10 +3578,10 @@ export function WorkspaceSidebar({
   // or persisted); the anchor pivots Shift+click ranges. See #1724.
   const [selection, dispatchSelection] = useReducer(selectionReducer, EMPTY_SELECTION);
 
-  // Workspace ids in the exact order they render, so a Shift+click range
-  // spans only what the user can see: collapsed groups and (when collapsed)
-  // the sunk section contribute no rows, and a filter trims to matches. This
-  // must mirror the render below; both walk filteredGroups the same way.
+  // Workspace ids in the exact order they render on the active axis, so a
+  // Shift+click range spans only what the user can see: collapsed groups and
+  // (when collapsed) the sunk section contribute no rows, and a filter trims
+  // to matches. Mirrors the render branches below for flat, repo+group, and org.
   const flatRenderedOrder = useMemo(() => {
     const ids: string[] = [];
     const seen = new Set<string>();
@@ -3572,6 +3593,56 @@ export function WorkspaceSidebar({
       seen.add(id);
       ids.push(id);
     };
+    if (isNested) {
+      for (const ng of filteredNested) {
+        if (!nestedSidebarGroupShouldRender(ng)) continue;
+        const repoExpanded = hasFilter ? true : !ng.repo.collapsed;
+        if (!repoExpanded) continue;
+        for (const sg of ng.subgroups) {
+          if (!sidebarGroupHasLiveWorkspace(sg)) continue;
+          const subExpanded = hasFilter ? true : !sg.collapsed;
+          if (!subExpanded) continue;
+          for (const v of sg.workspaces) {
+            if (!workspaceIsSunk(v.workspace)) push(v.workspace.id);
+          }
+        }
+      }
+      if (sunkExpanded) {
+        for (const ng of filteredNested) {
+          for (const sg of ng.subgroups) {
+            for (const v of sg.workspaces) {
+              if (workspaceIsSunk(v.workspace) && !workspaceIsTrashed(v.workspace)) push(v.workspace.id);
+            }
+          }
+        }
+      }
+      return ids;
+    }
+    if (isOrgAxis) {
+      for (const og of filteredOrgGroups) {
+        if (!orgNestedGroupShouldRender(og)) continue;
+        const orgExpanded = hasFilter ? true : !og.org.collapsed;
+        if (!orgExpanded) continue;
+        for (const r of og.repos) {
+          if (!sidebarGroupShouldRender(r)) continue;
+          const repoExpanded = hasFilter ? true : !r.collapsed;
+          if (!repoExpanded) continue;
+          for (const v of r.workspaces) {
+            if (!workspaceIsSunk(v.workspace)) push(v.workspace.id);
+          }
+        }
+      }
+      if (sunkExpanded) {
+        for (const og of filteredOrgGroups) {
+          for (const r of og.repos) {
+            for (const v of r.workspaces) {
+              if (workspaceIsSunk(v.workspace) && !workspaceIsTrashed(v.workspace)) push(v.workspace.id);
+            }
+          }
+        }
+      }
+      return ids;
+    }
     for (const g of filteredGroups) {
       if (!sidebarGroupHasLiveWorkspace(g)) continue;
       const expanded = hasFilter ? true : !g.collapsed;
@@ -3583,12 +3654,12 @@ export function WorkspaceSidebar({
     if (sunkExpanded) {
       for (const g of filteredGroups) {
         for (const v of g.workspaces) {
-          if (workspaceIsSunk(v.workspace)) push(v.workspace.id);
+          if (workspaceIsSunk(v.workspace) && !workspaceIsTrashed(v.workspace)) push(v.workspace.id);
         }
       }
     }
     return ids;
-  }, [filteredGroups, hasFilter, sunkExpanded]);
+  }, [isNested, isOrgAxis, filteredNested, filteredOrgGroups, filteredGroups, hasFilter, sunkExpanded]);
 
   // Drop selected ids for workspaces that no longer exist (a session was
   // deleted or moved). Existence-based, not visibility-based: collapsing a
@@ -3737,11 +3808,59 @@ export function WorkspaceSidebar({
   // `ng.repo` unchanged); only the flat header and nested subgroups need it.
   const groupById = useMemo(() => new Map(groups.map((g) => [g.id, g])), [groups]);
 
+  const hasFilterRef = useRef(hasFilter);
+  useLayoutEffect(() => {
+    hasFilterRef.current = hasFilter;
+  }, [hasFilter]);
+
+  const handleFlatGroupToggle = useCallback(
+    (g: SidebarGroup) => {
+      if (!hasFilterRef.current) onToggleGroup(g.id);
+    },
+    [onToggleGroup],
+  );
+
+  const handleNestedSubgroupToggle = useCallback(
+    (g: SidebarGroup, repoId?: string) => {
+      if (!hasFilterRef.current && repoId) onToggleSubgroup(repoId, g.groupPath ?? "");
+    },
+    [onToggleSubgroup],
+  );
+
+  const handleOrgToggle = useCallback(
+    (g: SidebarGroup) => {
+      if (!hasFilterRef.current) onToggleOrg(g.id);
+    },
+    [onToggleOrg],
+  );
+
+  const handleOrgRepoToggle = useCallback(
+    (g: SidebarGroup, orgId?: string) => {
+      if (!hasFilterRef.current && orgId) onToggleOrgRepo(orgId, g.id);
+    },
+    [onToggleOrgRepo],
+  );
+
+  const handleGroupNewSession = useCallback(
+    (g: SidebarGroup) => {
+      if (g.capabilities.create === "repo" && g.repoPath) {
+        onCreateSession(g.repoPath);
+      } else {
+        onNew();
+      }
+    },
+    [onCreateSession, onNew],
+  );
+
+  const handleGroupArchiveAll = readOnly || offline ? undefined : onArchiveGroup;
+  const handleGroupPin = readOnly || offline ? undefined : onPinProject;
+  const handleGroupUnpin = readOnly || offline ? undefined : onUnpinProject;
+
   // Interpret a row click: plain click clears the selection and navigates
   // (today's behavior), modifier clicks build the selection instead. The row
   // has already guarded button / deleting / drag, and called preventDefault.
   const handleRowActivate = useCallback(
-    (workspaceId: string, e: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => {
+    (e: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }, workspaceId: string) => {
       // Read-only: ignore modifier gestures entirely and always navigate, so
       // no hidden selection state can build up.
       if (readOnly) {
@@ -3782,14 +3901,21 @@ export function WorkspaceSidebar({
   );
 
   const toggleFilter = () => {
-    setFilterOpen((o) => {
-      if (o) setFilterQuery("");
-      return !o;
-    });
-    if (!filterOpen) {
+    if (filterOpen) {
+      setFilterOpen(false);
+      setFilterQuery("");
+    } else {
+      setFilterOpen(true);
       requestAnimationFrame(() => filterRef.current?.focus());
     }
   };
+
+  const widthRef = useRef(width);
+  const pendingWidthRef = useRef<number | null>(null);
+  const resizeRafRef = useRef<number | null>(null);
+  useEffect(() => {
+    widthRef.current = width;
+  }, [width]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -3799,26 +3925,54 @@ export function WorkspaceSidebar({
   }, []);
 
   useEffect(() => {
+    const cancelRaf = () => {
+      if (resizeRafRef.current !== null) {
+        cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
+    };
+
     const handleMouseMove = (e: MouseEvent) => {
       if (!dragging.current) return;
       const newWidth = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, e.clientX));
-      setWidth(newWidth);
+      pendingWidthRef.current = newWidth;
+      if (resizeRafRef.current === null) {
+        resizeRafRef.current = requestAnimationFrame(() => {
+          resizeRafRef.current = null;
+          const next = pendingWidthRef.current;
+          if (next !== null) {
+            pendingWidthRef.current = null;
+            widthRef.current = next;
+            setWidth(next);
+          }
+        });
+      }
     };
 
     const handleMouseUp = () => {
       if (!dragging.current) return;
       dragging.current = false;
+      cancelRaf();
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
-      setWidth((w) => {
-        safeSetItem(SIDEBAR_WIDTH_KEY, String(w));
-        return w;
-      });
+      if (pendingWidthRef.current !== null) {
+        const next = pendingWidthRef.current;
+        pendingWidthRef.current = null;
+        widthRef.current = next;
+        setWidth(next);
+      }
+      safeSetItem(SIDEBAR_WIDTH_KEY, String(widthRef.current));
     };
 
     document.addEventListener("mousemove", handleMouseMove);
     document.addEventListener("mouseup", handleMouseUp);
     return () => {
+      cancelRaf();
+      if (dragging.current) {
+        dragging.current = false;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
       document.removeEventListener("mousemove", handleMouseMove);
       document.removeEventListener("mouseup", handleMouseUp);
     };
@@ -4052,18 +4206,15 @@ export function WorkspaceSidebar({
                     return (
                       <>
                         <SidebarGroupHeader
-                          group={{ ...fullGroup, collapsed: !showExpanded }}
+                          group={fullGroup}
+                          collapsed={!showExpanded}
                           hasActiveChild={!showExpanded && hasActiveChild}
-                          onClick={() => !hasFilter && onToggleGroup(group.id)}
+                          onClick={handleFlatGroupToggle}
                           onUpdateAppearance={onUpdateRepoAppearance}
-                          onArchiveAll={readOnly || offline ? undefined : () => onArchiveGroup(fullGroup)}
-                          onPin={readOnly || offline ? undefined : onPinProject}
-                          onUnpin={readOnly || offline ? undefined : onUnpinProject}
-                          onNewSession={() =>
-                            group.capabilities.create === "repo" && group.repoPath
-                              ? onCreateSession(group.repoPath)
-                              : onNew()
-                          }
+                          onArchiveAll={handleGroupArchiveAll}
+                          onPin={handleGroupPin}
+                          onUnpin={handleGroupUnpin}
+                          onNewSession={handleGroupNewSession}
                           offline={offline}
                           dragHandle={dragHandle}
                         />
@@ -4088,7 +4239,7 @@ export function WorkspaceSidebar({
                                     workspace={v.workspace}
                                     isActive={v.workspace.id === displayedActiveId}
                                     isSelected={!readOnly && selection.selectedIds.has(v.workspace.id)}
-                                    onActivate={(e) => handleRowActivate(v.workspace.id, e)}
+                                    onActivate={handleRowActivate}
                                     onDelete={onDeleteSession}
                                     onStop={onStopSession}
                                     onStart={onStartSession}
@@ -4104,7 +4255,7 @@ export function WorkspaceSidebar({
                                     bulkApi={rowBulkApi}
                                     // Drag is disabled when the tier
                                     // comparator already controls placement:
-                                    // lastActivity mode has no manual
+                                    // lastActivity/attention mode has no manual
                                     // concept, pinned rows always float to
                                     // the top of their group, and the
                                     // user-group axis has no manual order.
@@ -4148,16 +4299,15 @@ export function WorkspaceSidebar({
               return (
                 <div key={repo.id} data-testid="sidebar-nested-repo" data-repo-id={repo.id}>
                   <SidebarGroupHeader
-                    group={{ ...repo, collapsed: !repoExpanded }}
+                    group={repo}
+                    collapsed={!repoExpanded}
                     hasActiveChild={!repoExpanded && repoHasActiveChild}
-                    onClick={() => !hasFilter && onToggleGroup(repo.id)}
+                    onClick={handleFlatGroupToggle}
                     onUpdateAppearance={onUpdateRepoAppearance}
-                    onArchiveAll={readOnly || offline ? undefined : () => onArchiveGroup(repo)}
-                    onPin={readOnly || offline ? undefined : onPinProject}
-                    onUnpin={readOnly || offline ? undefined : onUnpinProject}
-                    onNewSession={() =>
-                      repo.capabilities.create === "repo" && repo.repoPath ? onCreateSession(repo.repoPath) : onNew()
-                    }
+                    onArchiveAll={handleGroupArchiveAll}
+                    onPin={handleGroupPin}
+                    onUnpin={handleGroupUnpin}
+                    onNewSession={handleGroupNewSession}
                     offline={offline}
                   />
                   {repoExpanded &&
@@ -4183,11 +4333,13 @@ export function WorkspaceSidebar({
                           data-repo-id={repo.id}
                         >
                           <SidebarGroupHeader
-                            group={{ ...fullSubgroup, collapsed: !subExpanded }}
+                            group={fullSubgroup}
+                            collapsed={!subExpanded}
+                            parentGroupId={repo.id}
                             hasActiveChild={!subExpanded && subHasActiveChild}
-                            onClick={() => !hasFilter && onToggleSubgroup(repo.id, groupPath)}
+                            onClick={handleNestedSubgroupToggle}
                             onUpdateAppearance={onUpdateRepoAppearance}
-                            onArchiveAll={readOnly || offline ? undefined : () => onArchiveGroup(fullSubgroup)}
+                            onArchiveAll={handleGroupArchiveAll}
                             onNewSession={onNew}
                             offline={offline}
                           />
@@ -4198,11 +4350,12 @@ export function WorkspaceSidebar({
                                 workspace={v.workspace}
                                 isActive={v.workspace.id === displayedActiveId}
                                 isSelected={!readOnly && selection.selectedIds.has(v.workspace.id)}
-                                onActivate={(e) => handleRowActivate(v.workspace.id, e)}
+                                onActivate={handleRowActivate}
                                 onDelete={onDeleteSession}
                                 onStop={onStopSession}
                                 onStart={onStartSession}
                                 onSwitchView={onSwitchView}
+                                onCreateSession={onCreateSession}
                                 onAskAgent={onAskAgent}
                                 readOnly={readOnly}
                                 optimistic={triage.optimisticFor(v.workspace.id)}
@@ -4230,11 +4383,12 @@ export function WorkspaceSidebar({
               return (
                 <div key={org.id} data-testid="sidebar-org-group" data-org-id={org.id}>
                   <SidebarGroupHeader
-                    group={{ ...org, collapsed: !orgExpanded }}
+                    group={org}
+                    collapsed={!orgExpanded}
                     hasActiveChild={!orgExpanded && orgHasActiveChild}
-                    onClick={() => !hasFilter && onToggleOrg(org.id)}
+                    onClick={handleOrgToggle}
                     onUpdateAppearance={onUpdateRepoAppearance}
-                    onArchiveAll={readOnly || offline ? undefined : () => onArchiveGroup(org)}
+                    onArchiveAll={handleGroupArchiveAll}
                     onNewSession={onNew}
                     offline={offline}
                   />
@@ -4257,16 +4411,14 @@ export function WorkspaceSidebar({
                           data-repo-id={repo.id}
                         >
                           <SidebarGroupHeader
-                            group={{ ...fullRepo, collapsed: !repoExpanded }}
+                            group={fullRepo}
+                            collapsed={!repoExpanded}
+                            parentGroupId={org.id}
                             hasActiveChild={!repoExpanded && repoHasActiveChild}
-                            onClick={() => !hasFilter && onToggleOrgRepo(org.id, repo.id)}
+                            onClick={handleOrgRepoToggle}
                             onUpdateAppearance={onUpdateRepoAppearance}
-                            onArchiveAll={readOnly || offline ? undefined : () => onArchiveGroup(fullRepo)}
-                            onNewSession={() =>
-                              fullRepo.capabilities.create === "repo" && fullRepo.repoPath
-                                ? onCreateSession(fullRepo.repoPath)
-                                : onNew()
-                            }
+                            onArchiveAll={handleGroupArchiveAll}
+                            onNewSession={handleGroupNewSession}
                             offline={offline}
                           />
                           {repoExpanded &&
@@ -4276,11 +4428,12 @@ export function WorkspaceSidebar({
                                 workspace={v.workspace}
                                 isActive={v.workspace.id === displayedActiveId}
                                 isSelected={!readOnly && selection.selectedIds.has(v.workspace.id)}
-                                onActivate={(e) => handleRowActivate(v.workspace.id, e)}
+                                onActivate={handleRowActivate}
                                 onDelete={onDeleteSession}
                                 onStop={onStopSession}
                                 onStart={onStartSession}
                                 onSwitchView={onSwitchView}
+                                onCreateSession={onCreateSession}
                                 onAskAgent={onAskAgent}
                                 readOnly={readOnly}
                                 optimistic={triage.optimisticFor(v.workspace.id)}
@@ -4363,11 +4516,12 @@ export function WorkspaceSidebar({
                       workspace={v.workspace}
                       isActive={v.workspace.id === displayedActiveId}
                       isSelected={!readOnly && selection.selectedIds.has(v.workspace.id)}
-                      onActivate={(e) => handleRowActivate(v.workspace.id, e)}
+                      onActivate={handleRowActivate}
                       onDelete={onDeleteSession}
                       onStop={onStopSession}
                       onStart={onStartSession}
                       onSwitchView={onSwitchView}
+                      onCreateSession={onCreateSession}
                       onAskAgent={onAskAgent}
                       readOnly={readOnly}
                       optimistic={triage.optimisticFor(v.workspace.id)}
@@ -4398,7 +4552,9 @@ export function WorkspaceSidebar({
 
           {!hasResults && hasFilter && (
             <div className="px-4 py-8 text-center">
-              <p className="text-sm text-text-muted">No matches for &ldquo;{activeFilterQuery}&rdquo;</p>
+              <p className="text-sm text-text-muted">
+                {q ? <>No matches for &ldquo;{activeFilterQuery}&rdquo;</> : "No sessions match the active filters"}
+              </p>
             </div>
           )}
 
@@ -4435,7 +4591,7 @@ export function WorkspaceSidebar({
             <TrashMenu
               trashedWorkspaces={trashedWorkspaces}
               readOnly={readOnly}
-              onOpen={handleRowActivate}
+              onOpen={(id, e) => handleRowActivate(e, id)}
               onRestore={(ids) => onRestoreSession?.(ids)}
               onDelete={(id) => onDeleteSession?.(id)}
               onEmptyTrash={() => onEmptyTrash?.()}

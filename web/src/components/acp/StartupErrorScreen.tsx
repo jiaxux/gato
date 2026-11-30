@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { IncompatibleAgentDetail } from "../../lib/acpTypes";
 import { fetchSettings, installAcpAgent } from "../../lib/api";
@@ -46,14 +46,26 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
   const [installError, setInstallError] = useState<string | null>(null);
   const [installOutput, setInstallOutput] = useState<string | null>(null);
   const [recoveredCount, setRecoveredCount] = useState(0);
+  const activeSessionRef = useRef<string | null>(sessionId);
+
+  useEffect(() => {
+    activeSessionRef.current = sessionId;
+    return () => {
+      activeSessionRef.current = null;
+    };
+  }, [sessionId]);
 
   useEffect(() => {
     let alive = true;
-    fetchSettings().then((s) => {
-      if (alive) {
-        setAllowInstall(Boolean((s as { acp?: { allow_agent_install?: boolean } } | null)?.acp?.allow_agent_install));
-      }
-    });
+    fetchSettings()
+      .then((s) => {
+        if (alive) {
+          setAllowInstall(Boolean((s as { acp?: { allow_agent_install?: boolean } } | null)?.acp?.allow_agent_install));
+        }
+      })
+      .catch(() => {
+        // Leave one-click install disabled if settings fail to load.
+      });
     return () => {
       alive = false;
     };
@@ -62,11 +74,13 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
   const busy = respawnState === "retrying" || installState === "installing";
 
   const handleUpdateAndRestart = async () => {
+    const targetSessionId = sessionId;
     setInstallState("installing");
     setInstallError(null);
     setInstallOutput(null);
     try {
-      const res = await installAcpAgent(sessionId);
+      const res = await installAcpAgent(targetSessionId);
+      if (activeSessionRef.current !== targetSessionId) return;
       const log = `${res.stdout}\n${res.stderr}`.trim();
       setInstallOutput(log || null);
       if (!res.success) {
@@ -79,6 +93,7 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
       // Re-run the handshake against the freshly installed version.
       await respawn();
     } catch (e) {
+      if (activeSessionRef.current !== targetSessionId) return;
       setInstallState("failed");
       setInstallError(e instanceof Error ? e.message : String(e));
     }

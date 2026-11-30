@@ -5,7 +5,7 @@ use crate::session::Status;
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::utils::strip_ansi;
+use super::utils::{strip_ansi, strip_ansi_cow};
 
 /// Lowercase omp banner footer, shared with pane-error summarization.
 pub(crate) const OMP_BANNER_DISMISSAL_ANCHOR: &str = "dismissed when you send your next message";
@@ -75,7 +75,8 @@ fn contains_approval_prompt(text_lower: &str, extra: &[&str]) -> bool {
 
 fn matches_input_prompt(non_empty_lines: &[&str], take_n: usize, tool_prompts: &[&str]) -> bool {
     for line in non_empty_lines.iter().rev().take(take_n) {
-        let clean_line = strip_ansi(line).trim().to_string();
+        let stripped = strip_ansi_cow(line);
+        let clean_line = stripped.trim();
         if clean_line == ">" {
             return true;
         }
@@ -98,7 +99,7 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     // Strip ANSI escape codes before passing to detectors. capture-pane is
     // called with -e (to preserve colors for the TUI preview), but color codes
     // interspersed in text like "esc interrupt" break plain substring matches.
-    let clean = strip_ansi(content);
+    let clean = strip_ansi_cow(content);
     if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
         return status;
     }
@@ -113,7 +114,7 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
 /// `reconcile_waiting_hook`), so their behavior is independent of any
 /// configured `[[agents.<name>.status_rules]]`.
 pub fn detect_status_from_content(content: &str, tool: &str) -> Status {
-    let clean = strip_ansi(content);
+    let clean = strip_ansi_cow(content);
     crate::agents::get_agent(tool)
         .map(|a| (a.detect_status)(&clean))
         .unwrap_or(Status::Idle)
@@ -1359,7 +1360,7 @@ pub fn detect_opencode_status(raw_content: &str) -> Status {
         .copied()
         .collect();
 
-    let last_lines: String = non_empty_lines
+    let last_lines_lower: String = non_empty_lines
         .iter()
         .rev()
         .take(30)
@@ -1367,7 +1368,6 @@ pub fn detect_opencode_status(raw_content: &str) -> Status {
         .copied()
         .collect::<Vec<&str>>()
         .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
 
     if last_lines_lower.contains("esc to interrupt") || last_lines_lower.contains("esc interrupt") {
         return Status::Running;
@@ -1385,9 +1385,7 @@ pub fn detect_opencode_status(raw_content: &str) -> Status {
     }
 
     for line in &lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with("❯") && trimmed.len() > 2 {
-            let after_cursor = trimmed.get(3..).unwrap_or("").trim_start();
+        if let Some(after_cursor) = line.trim().strip_prefix('❯').map(str::trim_start) {
             if after_cursor.starts_with("1.")
                 || after_cursor.starts_with("2.")
                 || after_cursor.starts_with("3.")
@@ -1423,7 +1421,8 @@ pub fn detect_opencode_status(raw_content: &str) -> Status {
         .any(|ind| last_lines_lower.contains(ind));
     if has_completion {
         for line in non_empty_lines.iter().rev().take(10) {
-            let clean = strip_ansi(line).trim().to_string();
+            let stripped = strip_ansi_cow(line);
+            let clean = stripped.trim();
             if clean == ">" || clean == ">>" {
                 return Status::Waiting;
             }
@@ -1442,7 +1441,7 @@ pub fn detect_vibe_status(raw_content: &str) -> Status {
         .copied()
         .collect();
 
-    let last_lines: String = non_empty_lines
+    let last_lines_lower: String = non_empty_lines
         .iter()
         .rev()
         .take(30)
@@ -1450,11 +1449,10 @@ pub fn detect_vibe_status(raw_content: &str) -> Status {
         .copied()
         .collect::<Vec<&str>>()
         .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
 
     // Vibe uses Textual TUI which can render text vertically (one char per line).
     // Join recent single-char lines to reconstruct words for detection.
-    let recent_text: String = non_empty_lines
+    let recent_text_lower: String = non_empty_lines
         .iter()
         .rev()
         .take(50)
@@ -1462,7 +1460,6 @@ pub fn detect_vibe_status(raw_content: &str) -> Status {
         .map(|l| l.trim())
         .collect::<Vec<&str>>()
         .join("");
-    let recent_text_lower = recent_text.to_lowercase();
 
     if last_lines_lower.contains("↑↓ navigate")
         || last_lines_lower.contains("enter select")
@@ -1471,7 +1468,7 @@ pub fn detect_vibe_status(raw_content: &str) -> Status {
         return Status::Waiting;
     }
 
-    if last_lines.contains("⚠") && last_lines_lower.contains("command") {
+    if last_lines_lower.contains("⚠") && last_lines_lower.contains("command") {
         return Status::Waiting;
     }
 
@@ -1489,14 +1486,17 @@ pub fn detect_vibe_status(raw_content: &str) -> Status {
     }
 
     for line in &lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with("›") && trimmed.len() > 2 {
+        if line
+            .trim()
+            .strip_prefix('›')
+            .is_some_and(|rest| !rest.trim().is_empty())
+        {
             return Status::Waiting;
         }
     }
 
     for spinner in SPINNER_CHARS {
-        if recent_text.contains(spinner) {
+        if recent_text_lower.contains(spinner) {
             return Status::Running;
         }
     }
@@ -1516,7 +1516,7 @@ pub fn detect_vibe_status(raw_content: &str) -> Status {
         }
     }
 
-    if recent_text.ends_with("…") || recent_text.ends_with("...") {
+    if recent_text_lower.ends_with("…") || recent_text_lower.ends_with("...") {
         return Status::Running;
     }
 
@@ -1548,7 +1548,7 @@ pub fn detect_codex_status(raw_content: &str) -> Status {
         .copied()
         .collect();
 
-    let last_lines: String = non_empty_lines
+    let last_lines_lower: String = non_empty_lines
         .iter()
         .rev()
         .take(30)
@@ -1556,7 +1556,6 @@ pub fn detect_codex_status(raw_content: &str) -> Status {
         .copied()
         .collect::<Vec<&str>>()
         .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
 
     if codex_has_plan_radio_prompt(&non_empty_lines) {
         return Status::Waiting;
@@ -1610,7 +1609,7 @@ pub(crate) fn reconcile_codex_hook_status(hook_status: Status, raw_content: &str
 /// generation and caches the result against that file's modification time, so
 /// an unanswered question never creates a repeated pane-capture loop.
 pub(crate) fn reconcile_codex_idle_hook_status(raw_content: &str) -> Status {
-    let clean = strip_ansi(raw_content);
+    let clean = strip_ansi_cow(raw_content);
     let content = clean.to_lowercase();
     let non_empty_lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
 
@@ -1800,7 +1799,8 @@ fn codex_has_completed_confirmation_prompt(non_empty_lines: &[&str]) -> bool {
 }
 
 fn codex_response_tail_requests_binary_answer(response_tail: &str) -> bool {
-    let normalized = collapse_ascii_whitespace(&response_tail.to_lowercase())
+    // Caller passes already-lowercased pane lines; avoid a redundant allocation.
+    let normalized = collapse_ascii_whitespace(response_tail)
         .replace("y / n", "y/n")
         .replace("yes / no", "yes/no");
     let unpunctuated = normalized.trim_end_matches(['.', '!', '?']);
@@ -1851,6 +1851,11 @@ fn codex_interruption_marker_end_index(non_empty_lines: &[&str]) -> Option<usize
         "conversation interrupted - tell the model what to do differently";
     const MAX_MARKER_LINES: usize = 4;
 
+    // Fast rejection: avoid O(N) string joins/allocations on normal panes.
+    if !non_empty_lines.iter().any(|l| l.contains("interrupted")) {
+        return None;
+    }
+
     for start in (0..non_empty_lines.len()).rev() {
         let end_exclusive = (start + MAX_MARKER_LINES).min(non_empty_lines.len());
         let mut joined = String::new();
@@ -1866,7 +1871,9 @@ fn codex_interruption_marker_end_index(non_empty_lines: &[&str]) -> Option<usize
             }
             joined.push_str(codex_interruption_line_body(line));
 
-            if collapse_ascii_whitespace(&joined).contains(INTERRUPTED_MARKER) {
+            if joined.contains("interrupted")
+                && collapse_ascii_whitespace(&joined).contains(INTERRUPTED_MARKER)
+            {
                 return Some(end);
             }
         }
@@ -2142,7 +2149,7 @@ pub fn detect_copilot_status(raw_content: &str) -> Status {
         .copied()
         .collect();
 
-    let last_lines: String = non_empty_lines
+    let last_lines_lower: String = non_empty_lines
         .iter()
         .rev()
         .take(30)
@@ -2150,7 +2157,6 @@ pub fn detect_copilot_status(raw_content: &str) -> Status {
         .copied()
         .collect::<Vec<&str>>()
         .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
 
     // Terminal states are checked before Running. capture-pane grabs 50 lines of
     // scrollback (`-S -50`), and Copilot leaves a finished turn's `◎ Working esc
@@ -2300,11 +2306,20 @@ pub fn detect_pi_status(raw_content: &str) -> Status {
 /// turn events; the structured error/retry path (herdr-style extension) is
 /// tracked in #3380.
 pub fn detect_omp_status(raw_content: &str) -> Status {
-    let clean = strip_ansi(raw_content);
+    let clean = strip_ansi_cow(raw_content);
     let non_empty_lines: Vec<&str> = clean
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
+
+    // Lowercase the largest freshness window (12 lines) once and slice smaller
+    // windows (`footer`, `window6`, `window8`) directly from it.
+    let window12 = tail_lines(&non_empty_lines, 12);
+    let window12_lower: Vec<String> = window12.iter().map(|l| l.to_lowercase()).collect();
+    let tail_lower = |n: usize| -> &[String] {
+        let start = window12_lower.len().saturating_sub(n);
+        &window12_lower[start..]
+    };
 
     // Each signal registers the position of its lowest matching line (1 =
     // bottom, within its freshness window); the lowest position wins, ties
@@ -2319,9 +2334,11 @@ pub fn detect_omp_status(raw_content: &str) -> Status {
 
     // Spinner: live loader, footer (last 3 non-empty lines) only.
     let footer = tail_lines(&non_empty_lines, 3);
-    let footer_lower = footer.join("\n").to_lowercase();
+    let footer_lower = tail_lower(3);
     if has_any_spinner(footer)
-        && (footer_lower.contains("working") || footer_lower.contains("⟦esc⟧"))
+        && footer_lower
+            .iter()
+            .any(|l| l.contains("working") || l.contains("⟦esc⟧"))
     {
         let pos = footer
             .iter()
@@ -2334,29 +2351,29 @@ pub fn detect_omp_status(raw_content: &str) -> Status {
     // Retry countdown: fixed live region above the prompt (window 6). (a)
     // single-line match; (b) if none, the window joined with single spaces so
     // a character-wrap cut between tokens still matches.
-    let window6 = tail_lines(&non_empty_lines, 6);
+    let window6_lower = tail_lower(6);
     let mut countdown_pos = None;
-    for (i, line) in window6.iter().rev().enumerate() {
-        if countdown_a().is_match(&line.to_lowercase()) {
+    for (i, line) in window6_lower.iter().rev().enumerate() {
+        if countdown_a().is_match(line) {
             countdown_pos = Some(i + 1);
             break;
         }
     }
     if countdown_pos.is_none() {
         let mut joined = String::new();
-        let mut line_ends = Vec::with_capacity(window6.len());
-        for (i, line) in window6.iter().enumerate() {
+        let mut line_ends = Vec::with_capacity(window6_lower.len());
+        for (i, line) in window6_lower.iter().enumerate() {
             if i > 0 {
                 joined.push(' ');
             }
-            joined.push_str(&line.to_lowercase());
+            joined.push_str(line);
             line_ends.push(joined.len());
         }
         // The last (lowest) fragment wins, matching the lowest-signal rule.
         if let Some(m) = countdown_b().find_iter(&joined).last() {
             for (i, end) in line_ends.iter().enumerate() {
                 if m.end() <= *end {
-                    countdown_pos = Some(window6.len() - i);
+                    countdown_pos = Some(window6_lower.len() - i);
                     break;
                 }
             }
@@ -2366,14 +2383,19 @@ pub fn detect_omp_status(raw_content: &str) -> Status {
         consider(pos, OmpSignal::Countdown);
     }
 
+    fn lowest_in(slice: &[String], pred: impl Fn(&str) -> bool) -> Option<usize> {
+        slice
+            .iter()
+            .rev()
+            .position(|line| pred(line))
+            .map(|i| i + 1)
+    }
+
     // Pinned error banner anchor and terminal retry lines: window 6.
-    if let Some(pos) = lowest_matching_line(window6, |l| {
-        l.to_lowercase().contains(OMP_BANNER_DISMISSAL_ANCHOR)
-    }) {
+    if let Some(pos) = lowest_in(window6_lower, |l| l.contains(OMP_BANNER_DISMISSAL_ANCHOR)) {
         consider(pos, OmpSignal::Anchor);
     }
-    if let Some(pos) = lowest_matching_line(window6, |l| {
-        let l = l.to_lowercase();
+    if let Some(pos) = lowest_in(window6_lower, |l| {
         OMP_TERMINAL_RETRY_MARKERS
             .iter()
             .any(|marker| l.contains(marker))
@@ -2382,30 +2404,19 @@ pub fn detect_omp_status(raw_content: &str) -> Status {
     }
 
     // Approval prompt: window 8, all three substrings present.
-    let window8 = tail_lines(&non_empty_lines, 8);
-    let approval_footer = window8.join("\n").to_lowercase();
-    if approval_footer.contains("allow tool:")
-        && approval_footer.contains("approve")
-        && approval_footer.contains("deny")
+    let window8_lower = tail_lower(8);
+    if window8_lower.iter().any(|l| l.contains("allow tool:"))
+        && window8_lower.iter().any(|l| l.contains("approve"))
+        && window8_lower.iter().any(|l| l.contains("deny"))
     {
-        // Position on `allow tool:` alone. `approve` / `deny` gate the
-        // prompt's presence but are too weak to place it: `approve` is a
-        // substring of omp's own "Plan approved." render and of any prose or
-        // composer draft the user types, and the composer line is position 1,
-        // so positioning on them let a granted approval outrank a live loader
-        // three lines above it.
-        if let Some(pos) =
-            lowest_matching_line(window8, |l| l.to_lowercase().contains("allow tool:"))
-        {
+        if let Some(pos) = lowest_in(window8_lower, |l| l.contains("allow tool:")) {
             consider(pos, OmpSignal::Approval);
         }
     }
 
     // Sub-agent retry labels and rule-repair progress: window 12.
-    let window12 = tail_lines(&non_empty_lines, 12);
-    if let Some(pos) = lowest_matching_line(window12, |l| {
-        let l = l.to_lowercase();
-        label_re().is_match(&l) || attempt_re().is_match(&l)
+    if let Some(pos) = lowest_in(&window12_lower, |l| {
+        label_re().is_match(l) || attempt_re().is_match(l)
     }) {
         consider(pos, OmpSignal::Labels);
     }
@@ -2445,16 +2456,6 @@ enum OmpSignal {
 /// Last `n` non-empty lines in pane order (top-down), without allocating.
 fn tail_lines<'slice, 'line>(lines: &'slice [&'line str], n: usize) -> &'slice [&'line str] {
     &lines[lines.len().saturating_sub(n)..]
-}
-
-/// Position (1 = bottom) of the lowest line matching `matches`, within
-/// `lines` (assumed to be in pane order).
-fn lowest_matching_line(lines: &[&str], matches: impl Fn(&str) -> bool) -> Option<usize> {
-    lines
-        .iter()
-        .rev()
-        .position(|line| matches(line))
-        .map(|i| i + 1)
 }
 
 fn countdown_a() -> &'static Regex {
@@ -2501,7 +2502,7 @@ pub fn detect_droid_status(raw_content: &str) -> Status {
         .copied()
         .collect();
 
-    let last_lines: String = non_empty_lines
+    let last_lines_lower: String = non_empty_lines
         .iter()
         .rev()
         .take(30)
@@ -2509,7 +2510,6 @@ pub fn detect_droid_status(raw_content: &str) -> Status {
         .copied()
         .collect::<Vec<&str>>()
         .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
 
     if has_any_spinner(&lines) {
         return Status::Running;
@@ -2672,7 +2672,7 @@ pub fn detect_gemini_status(raw_content: &str) -> Status {
         .copied()
         .collect();
 
-    let last_lines: String = non_empty_lines
+    let last_lines_lower: String = non_empty_lines
         .iter()
         .rev()
         .take(30)
@@ -2680,7 +2680,6 @@ pub fn detect_gemini_status(raw_content: &str) -> Status {
         .copied()
         .collect::<Vec<&str>>()
         .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
 
     if last_lines_lower.contains("esc to interrupt")
         || last_lines_lower.contains("ctrl+c to interrupt")
@@ -2702,8 +2701,8 @@ pub fn detect_gemini_status(raw_content: &str) -> Status {
     // Gemini's input prompt is a bare `>` with nothing after it, so we don't
     // share matches_input_prompt (which also fires on `> something` lines).
     for line in non_empty_lines.iter().rev().take(10) {
-        let clean_line = strip_ansi(line).trim().to_string();
-        if clean_line == ">" {
+        let stripped = strip_ansi_cow(line);
+        if stripped.trim() == ">" {
             return Status::Waiting;
         }
     }
@@ -6875,5 +6874,18 @@ Antigravity CLI requires permission to read, edit, and execute files here.
     fn test_detect_kiro_status_is_stub() {
         // Kiro CLI uses hook-based detection; the stub always returns Idle
         assert_eq!(detect_kiro_status("anything"), Status::Idle);
+    }
+
+    #[test]
+    fn test_detect_vibe_bare_prompt_is_idle_and_option_is_waiting() {
+        // `'›'` is 3 UTF-8 bytes; bare `"›"` must be Idle, not Waiting.
+        assert_eq!(detect_vibe_status("›"), Status::Idle);
+        assert_eq!(detect_vibe_status("  ›   \n"), Status::Idle);
+        assert_eq!(detect_vibe_status("› 1. Allow"), Status::Waiting);
+        assert_eq!(detect_vibe_status("› Run command"), Status::Waiting);
+
+        // Similarly bare `"❯"` in opencode must stay Idle while numbered options wait.
+        assert_eq!(detect_opencode_status("❯"), Status::Idle);
+        assert_eq!(detect_opencode_status("❯ 1. Yes"), Status::Waiting);
     }
 }

@@ -9,8 +9,25 @@
 // `web/tests/profile-lifecycle.spec.ts`. This test focuses on the
 // branch logic.
 
-import { describe, expect, it } from "vitest";
-import { buildSidebar, resolveSelectedProfile } from "../SettingsView";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+vi.mock("../../lib/api", () => ({
+  fetchProfiles: vi.fn(),
+  fetchPlugins: vi.fn(),
+  fetchSettings: vi.fn(),
+  getSettingsSchema: vi.fn(),
+  updateProfileSettings: vi.fn(),
+  updateTheme: vi.fn(),
+  fetchThemes: vi.fn(),
+  setDefaultProfile: vi.fn(),
+  createProfile: vi.fn(),
+  renameProfile: vi.fn(),
+  deleteProfile: vi.fn(),
+}));
+
+import * as api from "../../lib/api";
+import { SettingsView, buildSidebar, pluginPageTabId, resolveSelectedProfile } from "../SettingsView";
 
 // Story #1: the web sidebar divider/tab order mirrors the TUI grouping
 // (categories_for_scope() in src/tui/settings/mod.rs) so muscle memory carries
@@ -92,5 +109,170 @@ describe("resolveSelectedProfile", () => {
 
   it("falls back to 'default' on an empty profile list (boundary)", () => {
     expect(resolveSelectedProfile("anything", [])).toBe("default");
+  });
+});
+
+describe("SettingsView P0/P1 regressions", () => {
+  const PROFILES = [
+    { name: "default", is_default: true },
+    { name: "work", is_default: false },
+  ];
+  const SCHEMA = [
+    {
+      section: "sound",
+      field: "enabled",
+      category: "Sound",
+      label: "Sound Enabled",
+      description: "",
+      widget: { kind: "toggle" as const },
+      web_write: { policy: "allow" as const },
+      profile_overridable: true,
+      validation: { rule: "none" as const },
+      advanced: false,
+    },
+    {
+      section: "theme",
+      field: "name",
+      category: "Theme",
+      label: "Theme Name",
+      description: "",
+      widget: { kind: "custom" as const, id: "theme-name" },
+      web_write: { policy: "allow" as const },
+      profile_overridable: false,
+      validation: { rule: "none" as const },
+      advanced: false,
+    },
+  ];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.fetchProfiles).mockResolvedValue(PROFILES);
+    vi.mocked(api.fetchPlugins).mockResolvedValue({
+      plugins: [
+        {
+          id: "acme.demo",
+          name: "Acme Demo",
+          version: "1.0.0",
+          description: "",
+          enabled: true,
+          builtin: false,
+          source: null,
+          validation: "featured",
+          capabilities: [],
+          granted: true,
+          needs_reapproval: false,
+          ui_contributions: [{ slot: "settings-page", id: "main" }],
+          icon: null,
+          icon_asset_url: null,
+        },
+      ],
+      load_errors: [],
+    } as never);
+    vi.mocked(api.getSettingsSchema).mockResolvedValue(SCHEMA as never);
+    vi.mocked(api.fetchSettings).mockImplementation(async (profile) =>
+      profile === "work" ? ({ sound: { enabled: true }, theme: { name: "dark" } } as never) : ({ sound: { enabled: false }, theme: { name: "light" } } as never),
+    );
+    vi.mocked(api.updateProfileSettings).mockResolvedValue(true);
+    vi.mocked(api.updateTheme).mockResolvedValue(true);
+    vi.mocked(api.fetchThemes).mockResolvedValue(["dark", "light"]);
+  });
+
+  afterEach(cleanup);
+
+  it("resolves ?profile=missing to default without snapping back to 'missing' on re-render", async () => {
+    const { container, rerender } = render(
+      <SettingsView
+        onClose={vi.fn()}
+        tab="sound"
+        onSelectTab={vi.fn()}
+        onServerAboutRefresh={vi.fn()}
+        profile="missing"
+      />,
+    );
+
+    await screen.findByText("Sound Enabled");
+    const select = container.querySelector('[data-testid="settings-header"] select') as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe("default"));
+
+    // Re-rendering with the unchanged prop `profile="missing"` must keep `"default"`.
+    rerender(
+      <SettingsView
+        onClose={vi.fn()}
+        tab="sound"
+        onSelectTab={vi.fn()}
+        onServerAboutRefresh={vi.fn()}
+        profile="missing"
+      />,
+    );
+    expect(select.value).toBe("default");
+    expect(vi.mocked(api.fetchSettings)).toHaveBeenLastCalledWith("default");
+  });
+
+  it("does not let a failed save on profile A overwrite profile B's settings after switching", async () => {
+    let resolveSaveA!: (ok: boolean) => void;
+    vi.mocked(api.updateProfileSettings).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSaveA = resolve;
+        }),
+    );
+
+    const { container } = render(
+      <SettingsView onClose={vi.fn()} tab="sound" onSelectTab={vi.fn()} onServerAboutRefresh={vi.fn()} />,
+    );
+
+    await screen.findByText("Sound Enabled");
+    await waitFor(() => {
+      const sw = container.querySelector('button[role="switch"]');
+      expect(sw?.getAttribute("aria-checked")).toBe("false");
+    });
+
+    // Trigger save on "default" (profile A), which stays pending.
+    fireEvent.click(container.querySelector('button[role="switch"]')!);
+    await waitFor(() => expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("default", { sound: { enabled: true } }));
+
+    // Switch to "work" (profile B), whose sound.enabled is true.
+    const profileSelect = container.querySelector('[data-testid="settings-header"] select') as HTMLSelectElement;
+    fireEvent.change(profileSelect, { target: { value: "work" } });
+    await waitFor(() => expect(vi.mocked(api.fetchSettings)).toHaveBeenCalledWith("work"));
+    await waitFor(() => {
+      expect(container.querySelector('button[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+    });
+
+    const fetchCallsBeforeFailure = vi.mocked(api.fetchSettings).mock.calls.length;
+
+    // Now profile A's save fails: must NOT rollback-fetch profile A or overwrite profile B.
+    await act(async () => {
+      resolveSaveA(false);
+    });
+    await Promise.resolve();
+
+    expect(vi.mocked(api.fetchSettings).mock.calls.length).toBe(fetchCallsBeforeFailure);
+    expect(container.querySelector('button[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByTestId("settings-header-save-error")).toBeNull();
+  });
+
+  it("blocks plugin-page: routes and excludes terminal hits from SettingsSearch in CityHall mode", async () => {
+    render(
+      <SettingsView
+        onClose={vi.fn()}
+        tab={pluginPageTabId("acme.demo", "main")}
+        onSelectTab={vi.fn()}
+        onServerAboutRefresh={vi.fn()}
+        cityhall
+      />,
+    );
+
+    // Clamps to Theme instead of loading/rendering the plugin settings page.
+    await screen.findByText("Theme Name");
+    expect(vi.mocked(api.fetchPlugins)).not.toHaveBeenCalled();
+
+    // SettingsSearch must exclude terminal hits in CityHall mode while keeping UI font.
+    const searchInput = screen.getByPlaceholderText("Search settings...");
+    fireEvent.change(searchInput, { target: { value: "font" } });
+    expect(screen.getByTestId("settings-search-hit-theme-ui_font_family")).toBeTruthy();
+    expect(screen.queryByTestId("settings-search-hit-terminal-terminal_font_family")).toBeNull();
+    expect(screen.queryByTestId("settings-search-hit-terminal-terminal_font_size")).toBeNull();
+    expect(screen.queryByTestId("settings-search-hit-terminal-terminal_line_height")).toBeNull();
   });
 });

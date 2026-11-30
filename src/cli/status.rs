@@ -21,18 +21,8 @@ pub struct StatusArgs {
     json: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 struct StatusCounts {
-    running: usize,
-    waiting: usize,
-    idle: usize,
-    stopped: usize,
-    error: usize,
-    total: usize,
-}
-
-#[derive(Serialize)]
-struct StatusJson {
     waiting: usize,
     running: usize,
     idle: usize,
@@ -51,9 +41,7 @@ pub async fn run(profile: &str, args: StatusArgs) -> Result<()> {
 
     if instances.is_empty() {
         if args.json {
-            println!(
-                r#"{{"waiting": 0, "running": 0, "idle": 0, "stopped": 0, "error": 0, "total": 0}}"#
-            );
+            println!("{}", serde_json::to_string(&StatusCounts::default())?);
         } else if args.quiet {
             println!("0");
         } else {
@@ -79,23 +67,16 @@ pub async fn run(profile: &str, args: StatusArgs) -> Result<()> {
     let counts = count_by_status(&instances);
 
     if args.json {
-        let status_json = StatusJson {
-            waiting: counts.waiting,
-            running: counts.running,
-            idle: counts.idle,
-            stopped: counts.stopped,
-            error: counts.error,
-            total: counts.total,
-        };
-        println!("{}", serde_json::to_string(&status_json)?);
+        println!("{}", serde_json::to_string(&counts)?);
     } else if args.quiet {
         println!("{}", counts.waiting);
     } else if args.verbose {
-        print_status_group("WAITING", "⠃", Status::Waiting, &instances);
-        print_status_group("RUNNING", "⠋", Status::Running, &instances);
-        print_status_group("IDLE", "⠒", Status::Idle, &instances);
-        print_status_group("STOPPED", "⠒", Status::Stopped, &instances);
-        print_status_group("ERROR", "✕", Status::Error, &instances);
+        let home = dirs::home_dir();
+        print_status_group("WAITING", "⠃", Status::Waiting, &instances, home.as_deref());
+        print_status_group("RUNNING", "⠋", Status::Running, &instances, home.as_deref());
+        print_status_group("IDLE", "⠒", Status::Idle, &instances, home.as_deref());
+        print_status_group("STOPPED", "⠒", Status::Stopped, &instances, home.as_deref());
+        print_status_group("ERROR", "✕", Status::Error, &instances, home.as_deref());
         println!(
             "Total: {} sessions in profile '{}'",
             counts.total,
@@ -145,6 +126,7 @@ fn print_status_group(
     symbol: &str,
     status: Status,
     instances: &[crate::session::Instance],
+    home: Option<&std::path::Path>,
 ) {
     let matching: Vec<_> = instances.iter().filter(|i| i.status == status).collect();
     if matching.is_empty() {
@@ -153,19 +135,8 @@ fn print_status_group(
 
     println!("{} ({}):", label, matching.len());
     for inst in matching {
-        let path = shorten_path(&inst.project_path);
+        let path = super::shorten_path_with_home(&inst.project_path, home);
         println!("  {} {:<16} {:<10} {}", symbol, inst.title, inst.tool, path);
     }
     println!();
-}
-
-fn shorten_path(path: &str) -> String {
-    if let Some(home) = dirs::home_dir() {
-        if let Some(home_str) = home.to_str() {
-            if let Some(stripped) = path.strip_prefix(home_str) {
-                return format!("~{}", stripped);
-            }
-        }
-    }
-    path.to_string()
 }

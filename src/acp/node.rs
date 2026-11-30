@@ -130,7 +130,7 @@ fn resolve_uncached(
         return verify_path(&path, NodeSource::Settings);
     }
 
-    if let Some(path) = which("node") {
+    if let Ok(path) = ::which::which("node") {
         if let Ok(node) = verify_path(&path, NodeSource::Path) {
             return Ok(node);
         }
@@ -218,17 +218,6 @@ fn parse_major(raw: &str) -> Option<u32> {
     let trimmed = raw.trim_start_matches('v');
     let major_str = trimmed.split('.').next()?;
     major_str.parse::<u32>().ok()
-}
-
-fn which(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 pub fn bundled_node_path(app_dir: &Path) -> PathBuf {
@@ -337,7 +326,13 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     );
     info!(target: "acp.node", url = %url, "downloading Node runtime");
 
-    let bytes = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| NodeError::Io(std::io::Error::other(format!("http client: {e}"))))?;
+
+    let bytes = client
         .get(&url)
         .send()
         .await
@@ -348,54 +343,50 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
         .await
         .map_err(|e| NodeError::Io(std::io::Error::other(format!("body: {e}"))))?;
 
-    let actual = sha256_hex(&bytes);
-    if !actual.eq_ignore_ascii_case(tarball.sha256) {
-        return Err(NodeError::Io(std::io::Error::other(format!(
-            "Node tarball SHA-256 mismatch: expected {} got {}",
-            tarball.sha256, actual
-        ))));
-    }
-    info!(target: "acp.node", "downloaded {} bytes; SHA-256 verified", bytes.len());
+    // Offload SHA-256 verification, xz/tar extraction, directory rename, and
+    // `node --version` subprocess verification off the async runtime.
+    let app_dir_owned = app_dir.to_path_buf();
+    let expected_sha = tarball.sha256;
+    let slug = tarball.slug;
+    let resolved = tokio::task::spawn_blocking(move || -> Result<ResolvedNode, NodeError> {
+        let actual = super::sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected_sha) {
+            return Err(NodeError::Io(std::io::Error::other(format!(
+                "Node tarball SHA-256 mismatch: expected {} got {}",
+                expected_sha, actual
+            ))));
+        }
+        info!(target: "acp.node", "downloaded {} bytes; SHA-256 verified", bytes.len());
 
-    // Extract under app_dir/acp/. The tarball's top-level dir is
-    // `node-vX.Y.Z-{slug}` so we extract into the parent and then
-    // rename/symlink to `node-vX.Y.Z` for a stable bundled-path lookup.
-    let acp_dir = app_dir.join("acp");
-    std::fs::create_dir_all(&acp_dir)?;
+        // Extract under app_dir/acp/. The tarball's top-level dir is
+        // `node-vX.Y.Z-{slug}` so we extract into the parent and then
+        // rename/symlink to `node-vX.Y.Z` for a stable bundled-path lookup.
+        let acp_dir = app_dir_owned.join("acp");
+        std::fs::create_dir_all(&acp_dir)?;
 
-    let cursor = std::io::Cursor::new(bytes);
-    let xz_decoder = xz2::read::XzDecoder::new(cursor);
-    let mut archive = tar::Archive::new(xz_decoder);
-    archive.unpack(&acp_dir)?;
+        let cursor = std::io::Cursor::new(bytes);
+        let xz_decoder = xz2::read::XzDecoder::new(cursor);
+        let mut archive = tar::Archive::new(xz_decoder);
+        archive.unpack(&acp_dir)?;
 
-    // Move/rename the extracted dir to the stable name.
-    let extracted = acp_dir.join(format!("node-v{}-{}", PINNED_NODE_VERSION, tarball.slug));
-    let stable = acp_dir.join(format!("node-v{}", PINNED_NODE_VERSION));
-    if stable.exists() {
-        std::fs::remove_dir_all(&stable)?;
-    }
-    std::fs::rename(&extracted, &stable)?;
+        // Move/rename the extracted dir to the stable name.
+        let extracted = acp_dir.join(format!("node-v{}-{}", PINNED_NODE_VERSION, slug));
+        let stable = acp_dir.join(format!("node-v{}", PINNED_NODE_VERSION));
+        if stable.exists() {
+            std::fs::remove_dir_all(&stable)?;
+        }
+        std::fs::rename(&extracted, &stable)?;
 
-    let bundled = bundled_node_path(app_dir);
-    let resolved = verify_path(&bundled, NodeSource::Bundled)?;
+        let bundled = bundled_node_path(&app_dir_owned);
+        verify_path(&bundled, NodeSource::Bundled)
+    })
+    .await
+    .map_err(|e| NodeError::Io(std::io::Error::other(format!("extract task failed: {e}"))))??;
+
     if let Ok(mut cache) = resolve_cache().lock() {
         cache.retain(|k, _| k.app_dir != app_dir);
     }
     Ok(resolved)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xF) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -413,7 +404,7 @@ mod tests {
     #[test]
     fn sha256_hex_matches_known_vector() {
         // SHA-256 of the empty string per RFC 6234 / Wikipedia.
-        let hex = sha256_hex(b"");
+        let hex = super::super::sha256_hex(b"");
         assert_eq!(
             hex,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -451,7 +442,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn resolve_uses_env_var_when_set() {
-        let Some(p) = which("node") else {
+        let Ok(p) = ::which::which("node") else {
             eprintln!("skipping: node not on PATH");
             return;
         };

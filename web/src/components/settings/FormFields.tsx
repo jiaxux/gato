@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 export function CollapsibleSection({
   title,
@@ -88,6 +88,8 @@ export function TextField({
   placeholder,
   mono,
   multiline,
+  ariaLabel,
+  inputClassName,
 }: {
   label: string;
   description?: string;
@@ -96,29 +98,40 @@ export function TextField({
   placeholder?: string;
   mono?: boolean;
   multiline?: boolean;
+  ariaLabel?: string;
+  inputClassName?: string;
 }) {
   const [local, setLocal] = useState(value);
   const [focused, setFocused] = useState(false);
 
-  // Sync from parent when not focused (external updates)
+  // Sync from parent when not focused (external updates).
+  // Keep `focused` true across Enter commits so continued typing before blur
+  // is never reverted back to the previous prop value.
   if (!focused && local !== value) setLocal(value);
 
   const commit = () => {
     if (local !== value) onChange(local);
+  };
+
+  const handleBlur = () => {
+    commit();
     setFocused(false);
   };
 
-  const cls = `w-full bg-surface-900 border border-surface-700 rounded-md px-3 py-2 text-sm text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none ${mono ? "font-mono" : ""}`;
+  const cls =
+    inputClassName ??
+    `w-full bg-surface-900 border border-surface-700 rounded-md px-3 py-2 text-sm text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none ${mono ? "font-mono" : ""}`;
   return (
     <div>
-      <label className="block text-sm text-text-bright mb-1">{label}</label>
+      {label && <label className="block text-sm text-text-bright mb-1">{label}</label>}
       {description && <div className="text-xs text-text-dim mb-1">{description}</div>}
       {multiline ? (
         <textarea
+          aria-label={ariaLabel}
           value={local}
           onChange={(e) => setLocal(e.target.value)}
           onFocus={() => setFocused(true)}
-          onBlur={commit}
+          onBlur={handleBlur}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
@@ -132,10 +145,11 @@ export function TextField({
       ) : (
         <input
           type="text"
+          aria-label={ariaLabel}
           value={local}
           onChange={(e) => setLocal(e.target.value)}
           onFocus={() => setFocused(true)}
-          onBlur={commit}
+          onBlur={handleBlur}
           onKeyDown={(e) => {
             if (e.key === "Enter") commit();
           }}
@@ -205,8 +219,17 @@ export function NumberField({
   if (!focused && local !== String(value)) setLocal(String(value));
 
   const commit = () => {
-    const n = Number(local);
-    if (!isNaN(n) && n !== value) onChange(n);
+    const trimmed = local.trim();
+    if (trimmed === "") return;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return;
+    if (min !== undefined && n < min) return;
+    if (max !== undefined && n > max) return;
+    if (n !== value) onChange(n);
+  };
+
+  const handleBlur = () => {
+    commit();
     setFocused(false);
   };
 
@@ -219,7 +242,7 @@ export function NumberField({
         value={local}
         onChange={(e) => setLocal(e.target.value)}
         onFocus={() => setFocused(true)}
-        onBlur={commit}
+        onBlur={handleBlur}
         onKeyDown={(e) => {
           if (e.key === "Enter") commit();
         }}
@@ -250,11 +273,56 @@ export function SliderField({
   step: number;
   formatValue?: (v: number) => string;
 }) {
+  const [local, setLocal] = useState(value);
+  const [dragging, setDragging] = useState(false);
+  const draggingRef = useRef(false);
+  const latestRef = useRef(value);
+  const valueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+
+  if (!dragging && local !== value) {
+    setLocal(value);
+  }
+
+  useEffect(() => {
+    valueRef.current = value;
+    onChangeRef.current = onChange;
+    if (!draggingRef.current) latestRef.current = value;
+  }, [value, onChange]);
+
+  const onWindowPointerEndRef = useRef<() => void>(() => {});
+  const onWindowPointerEnd = useCallback(() => {
+    onWindowPointerEndRef.current();
+  }, []);
+
+  const finishDrag = useCallback(() => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    setDragging(false);
+    window.removeEventListener("pointerup", onWindowPointerEnd);
+    window.removeEventListener("pointercancel", onWindowPointerEnd);
+    if (latestRef.current !== valueRef.current) {
+      onChangeRef.current(latestRef.current);
+    }
+  }, [onWindowPointerEnd]);
+
+  useEffect(() => {
+    onWindowPointerEndRef.current = finishDrag;
+  }, [finishDrag]);
+
+  useEffect(
+    () => () => {
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
+    },
+    [onWindowPointerEnd],
+  );
+
   return (
     <div>
       <div className="flex items-center justify-between mb-1">
         <label className="text-sm text-text-bright">{label}</label>
-        <span className="text-sm font-mono text-text-primary">{formatValue ? formatValue(value) : value}</span>
+        <span className="text-sm font-mono text-text-primary">{formatValue ? formatValue(local) : local}</span>
       </div>
       {description && <div className="text-xs text-text-dim mb-1">{description}</div>}
       <input
@@ -262,8 +330,24 @@ export function SliderField({
         min={min}
         max={max}
         step={step}
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
+        value={local}
+        onPointerDown={() => {
+          draggingRef.current = true;
+          latestRef.current = local;
+          setDragging(true);
+          window.addEventListener("pointerup", onWindowPointerEnd);
+          window.addEventListener("pointercancel", onWindowPointerEnd);
+        }}
+        onPointerUp={finishDrag}
+        onPointerCancel={finishDrag}
+        onChange={(e) => {
+          const next = Number(e.target.value);
+          setLocal(next);
+          latestRef.current = next;
+          if (!draggingRef.current) {
+            onChange(next);
+          }
+        }}
         className="w-full accent-brand-600 h-1.5"
       />
     </div>

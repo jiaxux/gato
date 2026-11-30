@@ -286,9 +286,19 @@ impl StartupError {
                 expected_package,
                 install_command,
                 ..
-            } => format!(
-                "Adapter did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
-            ),
+            } => {
+                let min_version = version_gates()
+                    .find(|g| g.package_name == expected_package)
+                    .map(|g| g.min_version);
+                match min_version {
+                    Some(min) => format!(
+                        "Adapter did not report its package version. aoe requires {expected_package} >={min}. Run: {install_command}",
+                    ),
+                    None => format!(
+                        "Adapter did not report its package version for {expected_package}. Run: {install_command}",
+                    ),
+                }
+            }
             Self::MismatchedAgentName {
                 expected,
                 received,
@@ -885,5 +895,29 @@ mod tests {
         // The version-suffixed form would only show up if a user wired
         // it manually into AgentSpec.command, which is not a supported
         // configuration today.
+    }
+
+    #[test]
+    fn missing_agent_info_message_uses_matching_agent_min_version() {
+        let init = make_init_no_info();
+        let oc_err = validate(ExpectedAgent::OpenCode, &init).unwrap_err();
+        let oc_msg = oc_err.user_message();
+        assert!(
+            oc_msg.contains(&format!("OpenCode >={OPENCODE_MIN_VERSION}")),
+            "expected OpenCode min version {OPENCODE_MIN_VERSION}, got: {oc_msg}"
+        );
+        assert!(
+            !oc_msg.contains(CLAUDE_AGENT_ACP_MIN_VERSION),
+            "OpenCode message must not cite Claude floor: {oc_msg}"
+        );
+
+        let claude_err = validate(ExpectedAgent::ClaudeAgentAcp, &init).unwrap_err();
+        let claude_msg = claude_err.user_message();
+        assert!(
+            claude_msg.contains(&format!(
+                "@agentclientprotocol/claude-agent-acp >={CLAUDE_AGENT_ACP_MIN_VERSION}"
+            )),
+            "expected Claude min version {CLAUDE_AGENT_ACP_MIN_VERSION}, got: {claude_msg}"
+        );
     }
 }

@@ -4,7 +4,6 @@ import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane } from "./PairedTerminal";
 import { DiffFileList } from "./diff/DiffFileList";
 import { CommentsBanner } from "./diff/comments/CommentsBanner";
-import { SendCommentsDialog } from "./diff/comments/SendCommentsDialog";
 import { PluginPaneBody } from "./plugin/PluginSlots";
 import type { RightPanelView } from "../lib/rightPanelView";
 import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
@@ -14,6 +13,9 @@ import type { FileRef } from "../lib/fileRef";
 
 const StructuredView = lazy(() => import("./acp/StructuredView").then((m) => ({ default: m.StructuredView })));
 const DiffFileViewer = lazy(() => import("./diff/DiffFileViewer").then((m) => ({ default: m.DiffFileViewer })));
+const SendCommentsDialog = lazy(() =>
+  import("./diff/comments/SendCommentsDialog").then((m) => ({ default: m.SendCommentsDialog })),
+);
 
 interface Props {
   view: RightPanelView;
@@ -144,6 +146,7 @@ export const MobileMainPane = memo(function MobileMainPane({
                 sessions={terminalSessions}
                 persistent={webSettings.persistentTerminals}
                 maxPersistentTerminals={webSettings.maxPersistentTerminals}
+                active={view === "agent"}
               />
             </div>
           )}
@@ -162,7 +165,7 @@ export const MobileMainPane = memo(function MobileMainPane({
             data-testid="mobile-paired-layer"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            <PairedShellPane session={activeSession} sessionId={activeSessionId} />
+            <PairedShellPane session={activeSession} sessionId={activeSessionId} active={view === "paired"} />
           </div>
         )}
 
@@ -229,29 +232,31 @@ export const MobileMainPane = memo(function MobileMainPane({
         )}
       </div>
       {sendDialogOpen && commentsEnabled && activeSessionId && (
-        <SendCommentsDialog
-          sessionId={activeSessionId}
-          comments={diffComments.comments}
-          isMultiRepo={commentsIsMultiRepo}
-          sendEnabled={commentSendEnabled}
-          sendDisabledReason={commentSendDisabledReason}
-          introDraft={diffComments.introDraft}
-          outroDraft={diffComments.outroDraft}
-          clearAfterSend={diffComments.clearAfterSend}
-          onChangeIntro={diffComments.setIntroDraft}
-          onChangeOutro={diffComments.setOutroDraft}
-          onChangeClearAfterSend={diffComments.setClearAfterSend}
-          onClose={onCloseSendDialog}
-          onSent={() => {
-            if (diffComments.clearAfterSend) {
-              diffComments.clearComments();
-              diffComments.setIntroDraft("");
-              diffComments.setOutroDraft("");
-            }
-            onCloseSendDialog();
-            onClearSelectedFile();
-          }}
-        />
+        <Suspense fallback={null}>
+          <SendCommentsDialog
+            sessionId={activeSessionId}
+            comments={diffComments.comments}
+            isMultiRepo={commentsIsMultiRepo}
+            sendEnabled={commentSendEnabled}
+            sendDisabledReason={commentSendDisabledReason}
+            introDraft={diffComments.introDraft}
+            outroDraft={diffComments.outroDraft}
+            clearAfterSend={diffComments.clearAfterSend}
+            onChangeIntro={diffComments.setIntroDraft}
+            onChangeOutro={diffComments.setOutroDraft}
+            onChangeClearAfterSend={diffComments.setClearAfterSend}
+            onClose={onCloseSendDialog}
+            onSent={() => {
+              if (diffComments.clearAfterSend) {
+                diffComments.clearComments();
+                diffComments.setIntroDraft("");
+                diffComments.setOutroDraft("");
+              }
+              onCloseSendDialog();
+              onClearSelectedFile();
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

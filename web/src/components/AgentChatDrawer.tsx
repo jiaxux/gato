@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { MessageSquare, RefreshCw, Reply, Send, X } from "lucide-react";
 import {
   fetchChatMessages,
@@ -8,6 +18,7 @@ import {
   type ChatMessage,
   type ChatPeerSummary,
 } from "../lib/api";
+import { statusDotClass } from "../lib/statusDotClass";
 
 const POLL_INTERVAL_MS = 2500;
 const MESSAGE_LIMIT = 50;
@@ -38,23 +49,6 @@ function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMe
   for (const msg of incoming) bySeq.set(msg.seq, msg);
   const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   return sorted.length > MAX_RETAINED_MESSAGES ? sorted.slice(-MAX_RETAINED_MESSAGES) : sorted;
-}
-
-function statusDotClass(status: string): string {
-  switch (status.toLowerCase()) {
-    case "running":
-    case "active":
-    case "starting":
-      return "bg-status-running";
-    case "waiting":
-      return "bg-status-waiting";
-    case "idle":
-      return "bg-status-idle";
-    case "error":
-      return "bg-status-error";
-    default:
-      return "bg-text-dim";
-  }
 }
 
 const SAME_DAY_TIME_FMT = new Intl.DateTimeFormat(undefined, {
@@ -318,11 +312,44 @@ const ChatMessageBody = memo(function ChatMessageBody({
 
 type ThreadCardState = "idle" | "active" | "dimmed";
 
+const CARD_IDLE_CLASSES = ["border-surface-700/60", "bg-surface-850/70", "hover:border-surface-600/80"];
+const CARD_DIMMED_CLASSES = ["border-surface-700/60", "bg-surface-850/70", "opacity-55"];
+const CARD_ACTIVE_CLASSES = [
+  "border-brand-500/50",
+  "bg-surface-850/90",
+  "ring-1",
+  "ring-brand-500/30",
+  "shadow-[0_0_12px_rgba(245,158,11,0.1)]",
+];
+const CARD_FOCUS_CLASSES = [
+  "border-brand-400/75",
+  "bg-surface-850",
+  "ring-1",
+  "ring-brand-400/50",
+  "shadow-[0_0_16px_rgba(245,158,11,0.16)]",
+];
+const ALL_THREAD_CLASSES = Array.from(
+  new Set([...CARD_IDLE_CLASSES, ...CARD_DIMMED_CLASSES, ...CARD_ACTIVE_CLASSES, ...CARD_FOCUS_CLASSES]),
+);
+
+function applyCardThreadState(node: HTMLElement, state: ThreadCardState, isFocus: boolean, isPinned: boolean) {
+  node.dataset.threadState = state;
+  if (isPinned) node.dataset.threadPinned = "true";
+  else delete node.dataset.threadPinned;
+  node.classList.remove(...ALL_THREAD_CLASSES);
+  const nextClasses =
+    state === "active"
+      ? isFocus
+        ? CARD_FOCUS_CLASSES
+        : CARD_ACTIVE_CLASSES
+      : state === "dimmed"
+        ? CARD_DIMMED_CLASSES
+        : CARD_IDLE_CLASSES;
+  node.classList.add(...nextClasses);
+}
+
 interface ChatMessageCardProps {
   msg: ChatMessage;
-  threadState: ThreadCardState;
-  isFocusCard: boolean;
-  isPinned: boolean;
   readOnly: boolean;
   onRegisterRef: (seq: number, node: HTMLElement | null) => void;
   onHoverEnter: (seq: number) => void;
@@ -334,9 +361,6 @@ interface ChatMessageCardProps {
 
 const ChatMessageCard = memo(function ChatMessageCard({
   msg,
-  threadState,
-  isFocusCard,
-  isPinned,
   readOnly,
   onRegisterRef,
   onHoverEnter,
@@ -354,8 +378,6 @@ const ChatMessageCard = memo(function ChatMessageCard({
     },
     [onRegisterRef, msg.seq],
   );
-  const inActiveThread = threadState === "active";
-  const isDimmed = threadState === "dimmed";
 
   return (
     <article
@@ -364,17 +386,8 @@ const ChatMessageCard = memo(function ChatMessageCard({
       onMouseLeave={() => onHoverLeave(msg.seq)}
       onClick={() => onCardClick(msg.seq)}
       data-testid={`chat-message-${msg.seq}`}
-      data-thread-state={threadState}
-      data-thread-pinned={isPinned ? "true" : undefined}
-      className={`rounded-lg border border-l-2 px-3 py-2.5 transition-[opacity,border-color,background-color,box-shadow] duration-150 ${railClass} ${
-        inActiveThread
-          ? isFocusCard
-            ? "border-brand-400/75 bg-surface-850 ring-1 ring-brand-400/50 shadow-[0_0_16px_rgba(245,158,11,0.16)]"
-            : "border-brand-500/50 bg-surface-850/90 ring-1 ring-brand-500/30 shadow-[0_0_12px_rgba(245,158,11,0.1)]"
-          : isDimmed
-            ? "border-surface-700/60 bg-surface-850/70 opacity-55"
-            : "border-surface-700/60 bg-surface-850/70 hover:border-surface-600/80"
-      }`}
+      data-thread-state="idle"
+      className={`rounded-lg border border-l-2 px-3 py-2.5 transition-[opacity,border-color,background-color,box-shadow] duration-150 ${railClass} border-surface-700/60 bg-surface-850/70 hover:border-surface-600/80`}
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
         <span className="font-mono text-[11px] text-text-dim">#{msg.seq}</span>
@@ -465,8 +478,6 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
 
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
-  const [hoveredThreadSeq, setHoveredThreadSeq] = useState<number | null>(null);
-  const [pinnedThreadSeq, setPinnedThreadSeq] = useState<number | null>(null);
 
   const [composerTarget, setComposerTarget] = useState<string>(activeSessionId ?? BROADCAST_TARGET);
   const [composerKind, setComposerKind] = useState<"message" | "ask">("message");
@@ -483,8 +494,15 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
   const stickToBottomRef = useRef(true);
   const peersFpRef = useRef("[]");
   const peersRef = useRef<ChatPeerSummary[]>([]);
+  const selectedPeerIdRef = useRef<string | null>(null);
+  const hoveredThreadSeqRef = useRef<number | null>(null);
   const pinnedThreadSeqRef = useRef<number | null>(null);
+  const threadIndexRef = useRef<ThreadIndex>({ rootBySeq: new Map(), membersByRoot: new Map() });
   const unmountControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    selectedPeerIdRef.current = selectedPeerId;
+  }, [selectedPeerId]);
 
   const applyPeers = useCallback((nextPeers: ChatPeerSummary[]) => {
     const fp = JSON.stringify(nextPeers);
@@ -668,49 +686,77 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
     return effectiveTarget;
   }, [effectiveTarget, peers, replyContext]);
 
-  const activeThreadSeq = pinnedThreadSeq ?? hoveredThreadSeq;
-
   const threadIndex = useMemo(() => buildThreadIndex(messages), [messages]);
 
-  const activeThreadSet = useMemo(() => {
-    if (activeThreadSeq === null) return null;
-    const rootSeq = threadIndex.rootBySeq.get(activeThreadSeq) ?? activeThreadSeq;
-    return threadIndex.membersByRoot.get(rootSeq) ?? new Set<number>([activeThreadSeq]);
-  }, [threadIndex, activeThreadSeq]);
+  const syncThreadHighlights = useCallback(() => {
+    const pinnedSeq = pinnedThreadSeqRef.current;
+    const activeSeq = pinnedSeq ?? hoveredThreadSeqRef.current;
+    const index = threadIndexRef.current;
+    let activeSet: Set<number> | null = null;
+    if (activeSeq !== null) {
+      const rootSeq = index.rootBySeq.get(activeSeq) ?? activeSeq;
+      activeSet = index.membersByRoot.get(rootSeq) ?? new Set<number>([activeSeq]);
+    }
+    for (const [seq, node] of messageRefs.current.entries()) {
+      const state: ThreadCardState = activeSet === null ? "idle" : activeSet.has(seq) ? "active" : "dimmed";
+      applyCardThreadState(node, state, activeSeq === seq, pinnedSeq === seq);
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    threadIndexRef.current = threadIndex;
+    syncThreadHighlights();
+  }, [threadIndex, readOnly, syncThreadHighlights]);
 
   const handleRegisterMessageRef = useCallback((seq: number, node: HTMLElement | null) => {
     if (node) messageRefs.current.set(seq, node);
     else messageRefs.current.delete(seq);
   }, []);
 
-  const handleCardMouseEnter = useCallback((seq: number) => {
-    if (pinnedThreadSeqRef.current !== null) return;
-    setHoveredThreadSeq(seq);
-  }, []);
+  const handleCardMouseEnter = useCallback(
+    (seq: number) => {
+      if (pinnedThreadSeqRef.current !== null) return;
+      if (hoveredThreadSeqRef.current === seq) return;
+      hoveredThreadSeqRef.current = seq;
+      syncThreadHighlights();
+    },
+    [syncThreadHighlights],
+  );
 
-  const handleCardMouseLeave = useCallback((seq: number) => {
-    if (pinnedThreadSeqRef.current !== null) return;
-    setHoveredThreadSeq((cur) => (cur === seq ? null : cur));
-  }, []);
+  const handleCardMouseLeave = useCallback(
+    (seq: number) => {
+      if (pinnedThreadSeqRef.current !== null) return;
+      if (hoveredThreadSeqRef.current !== seq) return;
+      hoveredThreadSeqRef.current = null;
+      syncThreadHighlights();
+    },
+    [syncThreadHighlights],
+  );
 
-  const handleJumpToMessage = useCallback((seq: number) => {
-    pinnedThreadSeqRef.current = seq;
-    setPinnedThreadSeq(seq);
-    setHoveredThreadSeq(null);
-    const target = messageRefs.current.get(seq);
-    if (target && typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, []);
+  const handleJumpToMessage = useCallback(
+    (seq: number) => {
+      pinnedThreadSeqRef.current = seq;
+      hoveredThreadSeqRef.current = null;
+      syncThreadHighlights();
+      const target = messageRefs.current.get(seq);
+      if (target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    },
+    [syncThreadHighlights],
+  );
 
-  const handleCardClick = useCallback((seq: number) => {
-    const selection = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
-    if (selection) return;
-    const next = pinnedThreadSeqRef.current === seq ? null : seq;
-    pinnedThreadSeqRef.current = next;
-    setPinnedThreadSeq(next);
-    setHoveredThreadSeq(null);
-  }, []);
+  const handleCardClick = useCallback(
+    (seq: number) => {
+      const selection = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+      if (selection) return;
+      const next = pinnedThreadSeqRef.current === seq ? null : seq;
+      pinnedThreadSeqRef.current = next;
+      hoveredThreadSeqRef.current = null;
+      syncThreadHighlights();
+    },
+    [syncThreadHighlights],
+  );
 
   const handleFeedScroll = () => {
     const el = feedRef.current;
@@ -726,10 +772,13 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
 
   const handleSelectPeerFilter = (peerId: string | null) => {
     if (peerId === selectedPeerId) return;
+    selectedPeerIdRef.current = peerId;
+    latestSeqRef.current = 0;
     setSelectedPeerId(peerId);
+    setMessages([]);
     pinnedThreadSeqRef.current = null;
-    setPinnedThreadSeq(null);
-    setHoveredThreadSeq(null);
+    hoveredThreadSeqRef.current = null;
+    syncThreadHighlights();
     setLoading(true);
     setLoadError(null);
     stickToBottomRef.current = true;
@@ -810,15 +859,16 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
 
     if (result.message) {
       const created = result.message;
-      if (created.seq > latestSeqRef.current) {
-        latestSeqRef.current = created.seq;
-      }
+      const currentPeerId = selectedPeerIdRef.current;
       const matchesCurrentFilter =
-        selectedPeerId === null ||
-        created.from_id === selectedPeerId ||
-        created.to_id === selectedPeerId ||
+        currentPeerId === null ||
+        created.from_id === currentPeerId ||
+        created.to_id === currentPeerId ||
         created.to_id == null;
       if (matchesCurrentFilter) {
+        if (created.seq > latestSeqRef.current) {
+          latestSeqRef.current = created.seq;
+        }
         setMessages((prev) => mergeMessages(prev, [created]));
         scheduleScrollToBottom();
       }
@@ -1009,8 +1059,8 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
           onClick={(event) => {
             if (event.target === event.currentTarget && pinnedThreadSeqRef.current !== null) {
               pinnedThreadSeqRef.current = null;
-              setPinnedThreadSeq(null);
-              setHoveredThreadSeq(null);
+              hoveredThreadSeqRef.current = null;
+              syncThreadHighlights();
             }
           }}
           className="min-h-0 flex-1 overflow-y-auto px-4 py-3 space-y-2.5"
@@ -1029,27 +1079,19 @@ export function AgentChatDrawer({ onClose, activeSessionId = null, readOnly = fa
               </p>
             </div>
           ) : (
-            messages.map((msg) => {
-              const inActiveThread = activeThreadSet !== null && activeThreadSet.has(msg.seq);
-              const threadState: ThreadCardState =
-                activeThreadSet === null ? "idle" : inActiveThread ? "active" : "dimmed";
-              return (
-                <ChatMessageCard
-                  key={msg.seq}
-                  msg={msg}
-                  threadState={threadState}
-                  isFocusCard={activeThreadSeq === msg.seq}
-                  isPinned={pinnedThreadSeq === msg.seq}
-                  readOnly={readOnly}
-                  onRegisterRef={handleRegisterMessageRef}
-                  onHoverEnter={handleCardMouseEnter}
-                  onHoverLeave={handleCardMouseLeave}
-                  onCardClick={handleCardClick}
-                  onJumpToMessage={handleJumpToMessage}
-                  onStartReply={handleStartReply}
-                />
-              );
-            })
+            messages.map((msg) => (
+              <ChatMessageCard
+                key={msg.seq}
+                msg={msg}
+                readOnly={readOnly}
+                onRegisterRef={handleRegisterMessageRef}
+                onHoverEnter={handleCardMouseEnter}
+                onHoverLeave={handleCardMouseLeave}
+                onCardClick={handleCardClick}
+                onJumpToMessage={handleJumpToMessage}
+                onStartReply={handleStartReply}
+              />
+            ))
           )}
         </main>
 

@@ -38,6 +38,8 @@ export function EmptyTrashConfirm({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         onCancel();
         return;
       }
@@ -61,7 +63,9 @@ export function EmptyTrashConfirm({
       aria-modal="true"
       aria-labelledby="empty-trash-dialog-title"
       data-testid="empty-trash-dialog"
-      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in"
+      data-local-keyboard-scope
+      tabIndex={-1}
+      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in outline-none"
       onClick={onCancel}
     >
       <div

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { findMatches, type SearchableLine } from "./findMatches";
+import { DEFAULT_MAX_FIND_MATCHES, findMatches, type SearchableLine } from "./findMatches";
 
 // Changed lines in rendered order (deletions before additions per change).
 const LINES: SearchableLine[] = [
@@ -70,5 +70,18 @@ describe("findMatches", () => {
         regex: true,
       }),
     ).toThrow();
+  });
+
+  it("caps returned matches for pathological regex or large inputs", () => {
+    const hugeZeroWidthLine: SearchableLine = {
+      side: "new",
+      lineNumber: 1,
+      text: "b".repeat(DEFAULT_MAX_FIND_MATCHES * 3),
+    };
+    const capped = findMatches([hugeZeroWidthLine], "a*", { regex: true });
+    expect(capped).toHaveLength(DEFAULT_MAX_FIND_MATCHES);
+
+    const customCapped = findMatches([hugeZeroWidthLine], "b", { maxMatches: 5 });
+    expect(customCapped).toHaveLength(5);
   });
 });

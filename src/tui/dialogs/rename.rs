@@ -285,8 +285,14 @@ impl RenameDialog {
         self.group_ghost.as_ref().map(|g| g.ghost_text())
     }
 
+    /// Currently selected profile. Falls back to the session's current
+    /// profile when `available_profiles` is empty (or the index is stale),
+    /// so an empty profile list never panics.
     fn selected_profile(&self) -> &str {
-        &self.available_profiles[self.profile_index]
+        self.available_profiles
+            .get(self.profile_index)
+            .map(String::as_str)
+            .unwrap_or(&self.current_profile)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<RenameData> {
@@ -382,8 +388,8 @@ impl RenameDialog {
                     rename_branch: self.shows_branch_toggle() && self.rename_branch,
                 })
             }
-            KeyCode::Tab => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
+            KeyCode::Tab | KeyCode::BackTab => {
+                if key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.prev_field();
                 } else {
                     self.next_field();
@@ -427,8 +433,11 @@ impl RenameDialog {
                 DialogResult::Continue
             }
             KeyCode::Right | KeyCode::Char(' ') if self.is_profile_field() => {
-                // Cycle profile forwards
-                self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
+                // Cycle profile forwards (no-op with 0 or 1 profiles; guards
+                // the modulo against an empty list).
+                if self.available_profiles.len() > 1 {
+                    self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
+                }
                 DialogResult::Continue
             }
             _ => {
@@ -445,8 +454,20 @@ impl RenameDialog {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        if let Some(input) = self.focused_input() {
-            super::paste_into_input(input, text);
+        // The group picker overlay owns input while open; a paste must not
+        // leak into the field hidden behind it.
+        if self.group_picker.is_active() {
+            return;
+        }
+        let Some(input) = self.focused_input() else {
+            return;
+        };
+        super::paste_into_input(input, text);
+        // Mirror the typed-key path: refresh the ghost completion and drop
+        // any stale duplicate-name error once the group text changes.
+        if self.is_group_field() {
+            self.recompute_group_ghost();
+            self.validation_error = None;
         }
     }
 
@@ -1764,5 +1785,136 @@ mod tests {
             "unique name should submit"
         );
         assert!(dialog.validation_error.is_none());
+    }
+    #[test]
+    fn test_empty_available_profiles_does_not_panic() {
+        let mut dialog = RenameDialog::new("Title", "g", "default", Vec::new(), Vec::new());
+        assert_eq!(dialog.selected_profile(), "default");
+        dialog.handle_key(key(KeyCode::Tab)); // group
+        dialog.handle_key(key(KeyCode::Tab)); // profile
+        assert!(dialog.is_profile_field());
+        dialog.handle_key(key(KeyCode::Right));
+        dialog.handle_key(key(KeyCode::Char(' ')));
+        dialog.handle_key(key(KeyCode::Left));
+        assert_eq!(dialog.selected_profile(), "default");
+        // Nothing changed -> Enter cancels instead of panicking.
+        let result = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(result, DialogResult::Cancel));
+
+        let mut group = RenameDialog::new_for_group("g", "default", Vec::new(), Vec::new());
+        group.handle_key(key(KeyCode::Tab)); // profile
+        group.handle_key(key(KeyCode::Right));
+        assert_eq!(group.selected_profile(), "default");
+    }
+
+    #[test]
+    fn test_empty_available_profiles_renders() {
+        let mut dialog = RenameDialog::new("Title", "g", "default", Vec::new(), Vec::new());
+        let backend = ratatui::backend::TestBackend::new(80, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        terminal
+            .draw(|f| dialog.render(f, f.area(), &theme))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_backtab_switches_fields_backwards() {
+        let mut dialog =
+            RenameDialog::new("Test", "group", "default", default_profiles(), Vec::new());
+        dialog.handle_key(key(KeyCode::BackTab));
+        assert_eq!(dialog.focused_field, 2);
+        dialog.handle_key(shift_key(KeyCode::BackTab));
+        assert_eq!(dialog.focused_field, 1);
+        dialog.handle_key(key(KeyCode::BackTab));
+        assert_eq!(dialog.focused_field, 0);
+    }
+
+    #[test]
+    fn test_paste_ignored_while_group_picker_active() {
+        let mut dialog = RenameDialog::new(
+            "Title",
+            "",
+            "default",
+            default_profiles(),
+            existing_groups_with_personal(),
+        );
+        dialog.handle_key(key(KeyCode::Tab)); // group field
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(dialog.group_picker.is_active());
+        dialog.handle_paste("leak");
+        assert_eq!(dialog.new_group.value(), "");
+        assert_eq!(dialog.new_title.value(), "");
+    }
+
+    #[test]
+    fn test_paste_into_group_recomputes_ghost() {
+        let mut dialog = RenameDialog::new(
+            "Title",
+            "",
+            "default",
+            default_profiles(),
+            existing_groups_with_personal(),
+        );
+        dialog.handle_key(key(KeyCode::Tab)); // group field
+        dialog.handle_paste("pers");
+        assert_eq!(dialog.new_group.value(), "pers");
+        assert!(dialog.group_ghost.is_some(), "paste should refresh ghost");
+    }
+
+    #[test]
+    fn test_paste_clears_group_validation_error() {
+        let mut dialog = RenameDialog::new_for_group(
+            "work",
+            "default",
+            default_profiles(),
+            existing_groups_with_personal(),
+        );
+        for _ in 0..4 {
+            dialog.handle_key(key(KeyCode::Backspace));
+        }
+        for ch in "personal".chars() {
+            dialog.handle_key(key(KeyCode::Char(ch)));
+        }
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.validation_error.is_some());
+        dialog.handle_paste("2");
+        assert!(dialog.validation_error.is_none());
+        assert_eq!(dialog.new_group.value(), "personal2");
+    }
+
+    #[test]
+    fn test_paste_on_profile_field_is_noop() {
+        let mut dialog =
+            RenameDialog::new("Test", "group", "default", default_profiles(), Vec::new());
+        dialog.handle_key(key(KeyCode::Tab));
+        dialog.handle_key(key(KeyCode::Tab)); // profile
+        dialog.handle_paste("x");
+        assert_eq!(dialog.new_title.value(), "");
+        assert_eq!(dialog.new_group.value(), "group");
+    }
+
+    #[test]
+    fn test_click_does_not_leak_behind_active_group_picker() {
+        let mut dialog = RenameDialog::new(
+            "Title",
+            "work",
+            "default",
+            multi_profiles(),
+            existing_groups_with_personal(),
+        );
+        // Stage a profile rect behind the picker and open the picker on the group field.
+        dialog.focusable_rects.push((2, Rect::new(0, 0, 30, 1)));
+        dialog.handle_key(key(KeyCode::Tab)); // group field
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(dialog.group_picker.is_active());
+        let profile_before = dialog.profile_index;
+
+        // Clicking the staged profile rect while group_picker is active must not
+        // move focus or cycle profile.
+        let res = dialog.handle_click(5, 0);
+        assert!(matches!(res, Some(DialogResult::Continue)));
+        assert_eq!(dialog.focused_field, 1);
+        assert_eq!(dialog.profile_index, profile_before);
     }
 }

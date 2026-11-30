@@ -17,10 +17,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::github::{
-    GitHubClient, GitHubClientConfig, GitHubCompareCommit, GitHubError, GitHubRelease,
-    DEFAULT_USER_AGENT,
-};
+use crate::github::{GitHubClient, GitHubCompareCommit, GitHubError, GitHubRelease};
 
 use super::source::PluginSource;
 
@@ -99,11 +96,7 @@ fn unavailable_for(err: &GitHubError) -> UpdateChangelog {
 }
 
 fn client() -> Result<GitHubClient, GitHubError> {
-    GitHubClient::unauthenticated(GitHubClientConfig {
-        api_base: super::fetch::github_api_base(),
-        user_agent: DEFAULT_USER_AGENT.to_string(),
-        timeout: Duration::from_secs(30),
-    })
+    super::fetch::github_client(Duration::from_secs(30))
 }
 
 /// The first line of a commit message, the conventional "subject".

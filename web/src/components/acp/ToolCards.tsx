@@ -48,7 +48,7 @@ import {
 import { ensureThemeLoaded, getHighlighter, langKeyForExt, loadLanguage } from "../../lib/highlighter";
 import { useShikiTheme } from "../../hooks/useShikiTheme";
 import { hasAnsi, parseAnsi, type AnsiStyle } from "../../lib/ansi";
-import { parseJsonObject, pickFirst, pickStr, todoItemsFromArgs } from "../../lib/acpArgs";
+import { parseJsonObjectCached, pickFirst, pickStr, todoItemsFromArgs } from "../../lib/acpArgs";
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
 import { diffPair } from "../../lib/diffPair";
@@ -63,8 +63,8 @@ import {
   parseMemoryFrontmatter,
   type MemoryHit,
 } from "../../lib/memoryClassify";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
+import { formatDurationMs, formatDurationSeconds } from "./formatDuration";
+import { makeHighlightCacheKey, readHighlightCache, writeHighlightCache } from "./highlightCache";
 import { reclassifyBash } from "../../lib/toolReclassify";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { useAcpFileRef } from "./AcpFileRefContext";
@@ -86,17 +86,38 @@ interface Props {
   args?: Record<string, unknown> | null;
 }
 
+export { formatDurationMs };
+
 /** Keys AcpRuntime smuggles through `args_preview` for renderer
  *  bookkeeping (the ACP title, the real `started_at` for the duration
  *  label, the sub-agent parent tool-call id, the immutable wire tool
- *  name). Excluded from any user-visible input JSON dumps. */
+ *  name, structured diffs, etc.). Excluded from any user-visible input
+ *  JSON dumps and expandability checks. */
 function isAcpBookkeepingKey(key: string): boolean {
-  return (
-    key === "_aoe_title" ||
-    key === "_aoe_started_at" ||
-    key === "_aoe_parent_tool_call_id" ||
-    key === "_aoe_raw_tool_name"
-  );
+  return key.startsWith("_aoe_");
+}
+
+/** Build the user-visible input JSON for a tool card, stripping `_aoe_*`
+ *  bookkeeping fields (and any caller-specified keys such as wakeup's
+ *  internal `prompt`). Reports whether any displayable input remains so
+ *  cards only offer an expand affordance when there is a real body. */
+function formatToolInput(
+  args: Record<string, unknown> | null,
+  rawPreview: string,
+  omitKey?: (key: string) => boolean,
+): { hasInput: boolean; inputJson: string } {
+  if (!args) {
+    return rawPreview ? { hasInput: true, inputJson: rawPreview } : { hasInput: false, inputJson: "" };
+  }
+  const rest: Record<string, unknown> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(args)) {
+    if (isAcpBookkeepingKey(k) || omitKey?.(k)) continue;
+    rest[k] = v;
+    count++;
+  }
+  if (count === 0) return { hasInput: false, inputJson: "" };
+  return { hasInput: true, inputJson: JSON.stringify(rest, null, 2) };
 }
 
 /** Read the smuggled `_aoe_parent_tool_call_id` from a tool's parsed args.
@@ -119,7 +140,7 @@ export const ToolCard = memo(function ToolCard({ tool, result, nested }: ToolCar
   const profile = useAgentProfile();
   // Parse `tool.args_preview` once per tool card and thread the result into
   // every classifier and concrete card renderer.
-  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  const args = useMemo(() => parseJsonObjectCached(tool.args_preview), [tool.args_preview]);
   const card = renderToolCard(tool, result, profile, args);
   // Structured media/resources the agent shipped at completion render
   // below the per-kind card, regardless of tool kind. See #1818.
@@ -154,8 +175,11 @@ function ToolOutputMedia({ blocks }: { blocks: ToolOutputBlock[] }) {
   );
 }
 
+const VALID_MIME_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i;
+
 function dataUri(mimeType: string, data: string): string {
-  return `data:${mimeType};base64,${data}`;
+  const safeMime = VALID_MIME_RE.test(mimeType) ? mimeType : "application/octet-stream";
+  return `data:${safeMime};base64,${data}`;
 }
 
 // Tool output uris are agent-controlled, so a `javascript:` uri must never
@@ -511,6 +535,10 @@ interface CardChromeProps {
    *  rather than expanding the card, show an up-right arrow instead of
    *  the disclosure chevron so the row doesn't read as collapsible. */
   navigate?: boolean;
+  /** When true, `primary` may itself contain an interactive control (e.g.
+   *  `ClickableFilePath`). Render a non-button flex header row with a
+   *  sibling toggle button so interactive `<button>`s are never nested. */
+  interactivePrimary?: boolean;
   /** ISO-8601 start timestamp for the underlying tool call. When set
    *  with `endedAt` (completed call) or alone (in-flight call), the
    *  header shows a duration label next to the status badge (#1060).
@@ -557,35 +585,61 @@ function CardChrome({
   endedAt,
   neutralOnDone,
   navigate,
+  interactivePrimary,
 }: CardChromeProps) {
   const { showToolDurations } = useAcpPrefs();
   const Header = onToggle ? "button" : "div";
   const settled = status !== "running";
   const showNeutral = neutralOnDone === true && settled;
+  const trailing = (
+    <>
+      {meta}
+      {showToolDurations && startedAt && <DurationLabel startedAt={startedAt} endedAt={endedAt} />}
+      {!showNeutral && <StatusBadge status={status} />}
+      {onToggle && navigate && <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-text-dim" />}
+      {onToggle && !navigate && (
+        <ChevronDown
+          className={["h-3.5 w-3.5 shrink-0 text-text-dim transition-transform", expanded ? "rotate-180" : ""].join(
+            " ",
+          )}
+        />
+      )}
+    </>
+  );
   return (
     <div className="my-1 overflow-hidden rounded-md border border-surface-700 bg-surface-800/50 text-sm">
-      <Header
-        type={onToggle ? "button" : undefined}
-        onClick={onToggle}
-        className={[
-          "flex w-full items-center gap-2 px-3 py-1.5 text-left",
-          onToggle ? "cursor-pointer hover:bg-surface-800" : "",
-        ].join(" ")}
-      >
-        <StatusDot status={status} neutral={showNeutral} />
-        <span className="text-text-dim">{icon}</span>
-        <span className="text-[11px] uppercase tracking-wider text-text-dim">{label}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">{primary}</span>
-        {meta}
-        {showToolDurations && startedAt && <DurationLabel startedAt={startedAt} endedAt={endedAt} />}
-        {!showNeutral && <StatusBadge status={status} />}
-        {onToggle && navigate && <ArrowUpRight className="h-3.5 w-3.5 text-text-dim" />}
-        {onToggle && !navigate && (
-          <ChevronDown
-            className={["h-3.5 w-3.5 text-text-dim transition-transform", expanded ? "rotate-180" : ""].join(" ")}
-          />
-        )}
-      </Header>
+      {interactivePrimary && onToggle ? (
+        <div className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800">
+          <StatusDot status={status} neutral={showNeutral} />
+          <span className="shrink-0 text-text-dim">{icon}</span>
+          <span className="shrink-0 text-[11px] uppercase tracking-wider text-text-dim">{label}</span>
+          <span className="min-w-0 truncate font-mono text-xs text-text-secondary">{primary}</span>
+          <button
+            type="button"
+            onClick={onToggle}
+            aria-expanded={navigate ? undefined : expanded}
+            aria-label={navigate ? `Open ${label}` : expanded ? `Collapse ${label}` : `Expand ${label}`}
+            className="flex grow shrink-0 cursor-pointer items-center justify-end gap-2 text-left"
+          >
+            {trailing}
+          </button>
+        </div>
+      ) : (
+        <Header
+          type={onToggle ? "button" : undefined}
+          onClick={onToggle}
+          className={[
+            "flex w-full items-center gap-2 px-3 py-1.5 text-left",
+            onToggle ? "cursor-pointer hover:bg-surface-800" : "",
+          ].join(" ")}
+        >
+          <StatusDot status={status} neutral={showNeutral} />
+          <span className="text-text-dim">{icon}</span>
+          <span className="text-[11px] uppercase tracking-wider text-text-dim">{label}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">{primary}</span>
+          {trailing}
+        </Header>
+      )}
       {subBody}
       {expanded && body}
     </div>
@@ -619,15 +673,6 @@ function DurationLabel({ startedAt, endedAt }: { startedAt: string; endedAt?: st
       {text}
     </span>
   );
-}
-
-export function formatDurationMs(ms: number): string {
-  if (ms < 1000) return `${ms} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const totalSec = Math.floor(ms / 1000);
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m}m ${s}s`;
 }
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -715,14 +760,21 @@ function HighlightedBlock({ text, language, maxLines = 20 }: { text: string; lan
   // segments directly instead.
   const ansi = useMemo(() => hasAnsi(shown), [shown]);
   const overShikiLimit = shown.length > HIGHLIGHT_SHIKI_MAX_CHARS;
-  const highlightKey = `${effectiveLang ?? ""}:${shiki.theme}:${shiki.appearance}:${shown}`;
+  const langKey = effectiveLang ? (langKeyForExt(effectiveLang) ?? effectiveLang) : null;
+  const cacheKey = useMemo(
+    () =>
+      !ansi && !overShikiLimit && langKey
+        ? makeHighlightCacheKey(langKey, shiki.theme, shiki.appearance, shown)
+        : null,
+    [ansi, overShikiLimit, langKey, shiki.theme, shiki.appearance, shown],
+  );
+  const cachedHtml = cacheKey ? readHighlightCache(cacheKey) : undefined;
 
   useEffect(() => {
-    if (ansi || overShikiLimit || !effectiveLang) return;
+    if (!cacheKey || !langKey || cachedHtml !== undefined) return;
     let cancelled = false;
     (async () => {
       try {
-        const langKey = langKeyForExt(effectiveLang) ?? effectiveLang;
         await loadLanguage(langKey);
         const resolvedTheme = await ensureThemeLoaded(shiki.theme, shiki.appearance);
         const hl = await getHighlighter();
@@ -731,7 +783,8 @@ function HighlightedBlock({ text, language, maxLines = 20 }: { text: string; lan
           lang: langKey,
           theme: resolvedTheme,
         });
-        setHtmlState({ key: highlightKey, html: out });
+        writeHighlightCache(cacheKey, out);
+        if (!cancelled) setHtmlState({ key: cacheKey, html: out });
       } catch {
         // unknown language; fall back to plain
       }
@@ -739,9 +792,9 @@ function HighlightedBlock({ text, language, maxLines = 20 }: { text: string; lan
     return () => {
       cancelled = true;
     };
-  }, [effectiveLang, shown, shiki.theme, shiki.appearance, ansi, overShikiLimit, highlightKey]);
+  }, [langKey, cacheKey, cachedHtml, shown, shiki.theme, shiki.appearance]);
 
-  const html = !ansi && !overShikiLimit && htmlState?.key === highlightKey ? htmlState.html : null;
+  const html = cachedHtml ?? (cacheKey && htmlState?.key === cacheKey ? htmlState.html : null);
 
   return (
     <div className="border-t border-surface-800 bg-surface-950">
@@ -808,7 +861,7 @@ function ansiSegmentStyle(style: AnsiStyle): CSSProperties {
 function ExecuteToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const argCommand = pickStr(args, "command", "cmd", "args");
@@ -890,7 +943,7 @@ function ClickableFilePath({ rawPath, display }: { rawPath: string; display: Rea
         e.stopPropagation();
         onOpenFileRef({ path: rawPath });
       }}
-      className="cursor-pointer text-left hover:text-text-primary hover:underline"
+      className="block max-w-full cursor-pointer truncate text-left hover:text-text-primary hover:underline"
     >
       {display}
     </button>
@@ -903,7 +956,7 @@ function ReadToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
   const { fileRefSession } = useAcpFileRef();
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const argPath = pickStr(args, "path", "file_path", "filePath", "filename");
@@ -927,6 +980,7 @@ function ReadToolCard({ tool, result, args: providedArgs }: Props) {
       icon={<FileText className="h-3.5 w-3.5" />}
       label="read"
       primary={<ClickableFilePath rawPath={rawPath} display={path} />}
+      interactivePrimary
       meta={
         <>
           {range && <span className="text-[11px] text-text-dim">{range}</span>}
@@ -960,7 +1014,7 @@ function EditToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
   const { fileRefSession } = useAcpFileRef();
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const argPath = pickStr(args, "path", "file_path", "filePath", "filename");
@@ -1027,6 +1081,7 @@ function EditToolCard({ tool, result, args: providedArgs }: Props) {
           display={multiFile ? `${path} +${structuredDiffs.length - 1} more` : path}
         />
       }
+      interactivePrimary
       meta={errorChip ? undefined : meta}
       expanded={open}
       onToggle={status === "err" || hasDiff ? () => setOpen((v) => !v) : undefined}
@@ -1064,7 +1119,7 @@ function DeleteToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
   const { fileRefSession } = useAcpFileRef();
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const argPath = pickStr(args, "path", "file_path", "filePath", "filename");
@@ -1105,7 +1160,7 @@ interface SearchProps extends Props {
 function SearchToolCard({ tool, result, args: providedArgs, provenance }: SearchProps) {
   const status = statusFor(result);
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const argQuery = pickStr(args, "query", "pattern", "q", "search");
@@ -1166,7 +1221,7 @@ function SearchToolCard({ tool, result, args: providedArgs, provenance }: Search
 function FetchToolCard({ tool, result, args: providedArgs }: Props) {
   const status = statusFor(result);
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const argUrl = pickStr(args, "url", "uri", "endpoint");
@@ -1224,7 +1279,7 @@ function classifyTodoWrite(
   parsedArgs?: Record<string, unknown> | null,
 ): { isTodoWrite: true; todos: TodoItem[] } | { isTodoWrite: false } {
   if (!profile.capabilities.todos) return { isTodoWrite: false };
-  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObject(tool.args_preview);
+  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObjectCached(tool.args_preview);
   // Array-presence, not item count: an empty `todos: []` is a real
   // clear-list snapshot, while a non-todo think tool carries no `todos`
   // key at all. Gating on length rejected legitimate clears. See #2003.
@@ -1446,7 +1501,7 @@ function classifySkill(
   const title = tool.name?.trim().toLowerCase() ?? "";
   const names = profile.specialTitles.skillNames;
   if (!names.includes(title)) return { isSkill: false };
-  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObject(tool.args_preview);
+  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObjectCached(tool.args_preview);
   const name = pickStr(args, "skill", "name", "skill_name") ?? "skill";
   return { isSkill: true, name };
 }
@@ -1461,7 +1516,7 @@ function SkillToolCard({ tool, result, args: providedArgs, skillName }: SkillPro
   const [open, setOpen] = useToolCardExpansion(status);
   // Reuse pre-parsed args from ToolCard when available.
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const output = result?.text ?? "";
@@ -1472,19 +1527,15 @@ function SkillToolCard({ tool, result, args: providedArgs, skillName }: SkillPro
   const skillIndex = useSkillIndex();
   const skillSource = useMemo(() => resolveSkillSource(skillIndex, skillName), [skillIndex, skillName]);
 
-  // Pretty-printed input minus the bookkeeping _aoe_title field so the
-  // user sees the actual skill arguments, not the adapter's title echo.
-  const inputJson = useMemo<string>(() => {
-    if (!args) return tool.args_preview;
-    const rest: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(args)) {
-      if (isAcpBookkeepingKey(k)) continue;
-      rest[k] = v;
-    }
-    return JSON.stringify(rest, null, 2);
-  }, [args, tool.args_preview]);
+  // Pretty-printed input minus bookkeeping `_aoe_*` fields so the user sees
+  // the actual skill arguments, and cards with only bookkeeping keys don't
+  // show an empty expand toggle.
+  const { hasInput, inputJson } = useMemo(
+    () => formatToolInput(args, tool.args_preview),
+    [args, tool.args_preview],
+  );
 
-  const hasBody = Boolean((args && Object.keys(args).length > 0) || output);
+  const hasBody = hasInput || Boolean(output);
 
   return (
     <CardChrome
@@ -1504,7 +1555,7 @@ function SkillToolCard({ tool, result, args: providedArgs, skillName }: SkillPro
       endedAt={result?.at}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {args && Object.keys(args).filter((k) => !isAcpBookkeepingKey(k)).length > 0 && (
+          {hasInput && (
             <div className="border-t border-surface-800 bg-surface-950 px-3 py-2">
               <div className="mb-1 flex items-center justify-between text-[10px] uppercase tracking-wider text-text-dim">
                 <span>input</span>
@@ -1621,7 +1672,7 @@ interface SubagentProps {
  *  neutral "runs in background" card. The SDK launch-marker body (which
  *  carries an internal agent id) is never rendered. */
 export const AsyncSubagentCard = memo(function AsyncSubagentCard({ tool }: { tool: ToolCall }) {
-  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  const args = useMemo(() => parseJsonObjectCached(tool.args_preview), [tool.args_preview]);
   const description = pickStr(args, "description", "_aoe_title") ?? tool.name ?? "Subagent task";
   const agent = useBackgroundAgentFor(tool.id);
   const openPane = useOpenBackgroundAgentsPane();
@@ -1682,7 +1733,7 @@ export function extractTaskResult(text: string): string {
 }
 
 export const SubagentCard = memo(function SubagentCard({ tool, result, children }: SubagentProps) {
-  const args = useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
+  const args = useMemo(() => parseJsonObjectCached(tool.args_preview), [tool.args_preview]);
   const description = pickStr(args, "description", "_aoe_title") ?? tool.name ?? "Subagent task";
 
   // A childless subagent is an off-protocol launch (opencode `task`):
@@ -1696,12 +1747,20 @@ export const SubagentCard = memo(function SubagentCard({ tool, result, children 
   const runningChildren = children.filter((c) => !c.result).length;
   const parentDone = result !== undefined;
   const parentErrored = result?.kind === "tool_error";
+  const parentStopped = result?.kind === "tool_stopped";
   // Only the parent Task's own error rolls up to the header. A child
   // tool inside a successful subagent run errored is the same noise
   // as #1102 spotted on tool groups; let the per-child card carry
   // the actionable signal instead of marking the whole subagent
   // "failed".
-  const status: Status = !parentDone || runningChildren > 0 ? "running" : parentErrored ? "err" : "ok";
+  const status: Status =
+    !parentDone || runningChildren > 0
+      ? "running"
+      : parentErrored
+        ? "err"
+        : parentStopped
+          ? "stopped"
+          : "ok";
   const [open, setOpen] = useToolCardExpansion(status);
 
   // Span the earliest started_at across the parent and any children
@@ -1815,7 +1874,7 @@ function McpToolCard({ tool, result, args: providedArgs, server, verb }: McpProp
   const [open, setOpen] = useToolCardExpansion(status);
   // Reuse pre-parsed args from ToolCard when available.
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const output = result?.text ?? "";
@@ -1835,20 +1894,14 @@ function McpToolCard({ tool, result, args: providedArgs, server, verb }: McpProp
     return null;
   }, [args]);
 
-  // Pretty-printed input, excluding the bookkeeping _aoe_title field
-  // so the user sees the actual MCP arguments, not the adapter's
-  // forwarded title.
-  const inputJson = useMemo<string>(() => {
-    if (!args) return tool.args_preview;
-    const rest: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(args)) {
-      if (isAcpBookkeepingKey(k)) continue;
-      rest[k] = v;
-    }
-    return JSON.stringify(rest, null, 2);
-  }, [args, tool.args_preview]);
+  // Pretty-printed input minus bookkeeping `_aoe_*` fields so the user sees
+  // the actual MCP arguments and bookkeeping-only calls stay non-expandable.
+  const { hasInput, inputJson } = useMemo(
+    () => formatToolInput(args, tool.args_preview),
+    [args, tool.args_preview],
+  );
 
-  const hasBody = Boolean((args && Object.keys(args).length > 0) || output);
+  const hasBody = hasInput || Boolean(output);
 
   return (
     <CardChrome
@@ -1868,7 +1921,7 @@ function McpToolCard({ tool, result, args: providedArgs, server, verb }: McpProp
       onToggle={status === "err" || hasBody ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {args && Object.keys(args).filter((k) => !isAcpBookkeepingKey(k)).length > 0 && (
+          {hasInput && (
             <div className="border-t border-surface-800 bg-surface-950 px-3 py-2">
               <div className="mb-1 flex items-center justify-between text-[10px] uppercase tracking-wider text-text-dim">
                 <span>input</span>
@@ -1902,7 +1955,7 @@ function MemoryCard({ tool, result, args: providedArgs, hit }: MemoryCardProps) 
   const [open, setOpen] = useToolCardExpansion(status);
 
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
 
@@ -1989,6 +2042,43 @@ function MemoryCard({ tool, result, args: providedArgs, hit }: MemoryCardProps) 
  *  user-driven reads of memory files, never the session-start load
  *  the agent received before any prompt was sent. The structured tool
  *  call now makes the load visible. */
+type MarkdownSanitizer = (markdown: string) => string;
+let cachedMarkdownSanitizer: MarkdownSanitizer | null = null;
+let markdownSanitizerInflight: Promise<MarkdownSanitizer> | null = null;
+
+/** Lazily load `marked` and `dompurify` only when a synthesized memory card is
+ *  actually expanded, keeping both libraries out of the static ToolCards
+ *  chunk. Sanitized links are rewritten to open safely in a new tab. */
+function loadMarkdownSanitizer(): Promise<MarkdownSanitizer> {
+  if (cachedMarkdownSanitizer) return Promise.resolve(cachedMarkdownSanitizer);
+  if (!markdownSanitizerInflight) {
+    markdownSanitizerInflight = Promise.all([import("marked"), import("dompurify")])
+      .then(([{ marked }, { default: DOMPurify }]) => {
+        const sanitize: MarkdownSanitizer = (md: string) => {
+          const rawHtml = marked.parse(md, { async: false }) as string;
+          const clean = DOMPurify.sanitize(rawHtml);
+          if (!clean.includes("<a")) return clean;
+          if (typeof DOMParser !== "undefined") {
+            const doc = new DOMParser().parseFromString(clean, "text/html");
+            for (const anchor of doc.querySelectorAll("a[href]")) {
+              anchor.setAttribute("target", "_blank");
+              anchor.setAttribute("rel", "noopener noreferrer");
+            }
+            return doc.body.innerHTML;
+          }
+          return clean;
+        };
+        cachedMarkdownSanitizer = sanitize;
+        return sanitize;
+      })
+      .catch((err) => {
+        markdownSanitizerInflight = null;
+        throw err;
+      });
+  }
+  return markdownSanitizerInflight;
+}
+
 function MemoryRecallCard({ tool, result, args }: Props) {
   const status = statusFor(result);
   const recall = tool.memory_recall;
@@ -2000,19 +2090,36 @@ function MemoryRecallCard({ tool, result, args }: Props) {
     () => (isSynthesize && rawSynthesized ? cleanRecalledMemory(rawSynthesized) : ""),
     [isSynthesize, rawSynthesized],
   );
-  // Render the cleaned memory body as markdown only when expanded so collapsed
-  // cards avoid synchronous marked + DOMPurify parsing on every render.
-  // We use `marked` rather than the structured-view `<Markdown>` component
-  // because that one requires the assistant-ui runtime provider (it throws
-  // "requires an AuiProvider" outside the transcript), the same reason
-  // CommentMarkdown exists. The `.acp-markdown` class reuses the panel's
-  // prose styling. `marked` does not sanitize HTML, so the parsed output is
-  // run through DOMPurify before it reaches dangerouslySetInnerHTML; the
-  // recalled text is agent-surfaced and could carry an injected payload.
-  const synthesizedHtml = useMemo(
-    () => (open && isSynthesize && synthesized ? DOMPurify.sanitize(marked.parse(synthesized, { async: false }) as string) : ""),
+  // Render the cleaned memory body as markdown only when expanded, and lazy
+  // load `marked` + `dompurify` on demand so ToolCards doesn't pull both into
+  // the cold bundle. While the dynamic import resolves, show the cleaned plain
+  // text as a safe fallback. We use `marked` rather than `<Markdown>` because
+  // `<Markdown>` requires an AuiProvider; `.acp-markdown` reuses the panel's
+  // prose styling, and DOMPurify sanitizes the agent-surfaced HTML.
+  const [rendered, setRendered] = useState<{ src: string; html: string } | null>(null);
+  const syncHtml = useMemo(
+    () => (open && isSynthesize && synthesized && cachedMarkdownSanitizer ? cachedMarkdownSanitizer(synthesized) : null),
     [open, isSynthesize, synthesized],
   );
+
+  useEffect(() => {
+    if (!open || !isSynthesize || !synthesized || syncHtml !== null) return;
+    let cancelled = false;
+    void loadMarkdownSanitizer()
+      .then((sanitize) => {
+        if (cancelled) return;
+        setRendered({ src: synthesized, html: sanitize(synthesized) });
+      })
+      .catch(() => {
+        // Keep the plain-text fallback if the lazy chunk fails to load.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isSynthesize, synthesized, syncHtml]);
+
+  const synthesizedHtml =
+    syncHtml ?? (open && isSynthesize && rendered?.src === synthesized ? rendered.html : null);
 
   if (!recall) {
     // Defensive: dispatcher only enters this branch when memory_recall
@@ -2049,11 +2156,20 @@ function MemoryRecallCard({ tool, result, args }: Props) {
           {status !== "err" && hasBody ? (
             <div className="border-t border-surface-800 bg-surface-950 px-3 py-2">
               {isSynthesize ? (
-                <div
-                  data-testid="memory-recall-synthesized"
-                  className="acp-markdown break-words text-[11px] text-text-secondary"
-                  dangerouslySetInnerHTML={{ __html: synthesizedHtml }}
-                />
+                synthesizedHtml !== null ? (
+                  <div
+                    data-testid="memory-recall-synthesized"
+                    className="acp-markdown break-words text-[11px] text-text-secondary"
+                    dangerouslySetInnerHTML={{ __html: synthesizedHtml }}
+                  />
+                ) : (
+                  <div
+                    data-testid="memory-recall-synthesized"
+                    className="acp-markdown whitespace-pre-wrap break-words text-[11px] text-text-secondary"
+                  >
+                    {synthesized}
+                  </div>
+                )
               ) : (
                 <ul data-testid="memory-recall-paths" className="space-y-0.5 text-[11px] text-text-secondary">
                   {paths.map((p) => (
@@ -2089,7 +2205,7 @@ function classifySchedule(
   parsedArgs?: Record<string, unknown> | null,
 ): { kind: "wakeup" | "cron_create" | "cron_list" | "cron_delete" | null } {
   if (tool.kind !== "other") return { kind: null };
-  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObject(tool.args_preview);
+  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObjectCached(tool.args_preview);
   // ACP titles come through the `_aoe_title` smuggle; the tool's own
   // `name` is usually the same value but matching both keeps us robust
   // to upstream relabels (e.g. claude-agent-acp future kind handling).
@@ -2110,27 +2226,6 @@ function classifySchedule(
   }
 }
 
-/** Format `seconds` as a short human-readable duration: `45s`, `3m 14s`,
- *  `1h 7m`, `2d 4h`. Used in schedule card headers so users see "wake
- *  in 3m 14s" instead of `delaySeconds: 194`. */
-function formatDurationSeconds(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) {
-    const rem = s % 60;
-    return rem === 0 ? `${m}m` : `${m}m ${rem}s`;
-  }
-  const h = Math.floor(m / 60);
-  if (h < 24) {
-    const rem = m % 60;
-    return rem === 0 ? `${h}h` : `${h}h ${rem}m`;
-  }
-  const d = Math.floor(h / 24);
-  const rem = h % 24;
-  return rem === 0 ? `${d}d` : `${d}d ${rem}h`;
-}
-
 /** Format an absolute clock time as `HH:MM` (24h, local timezone) for
  *  the wake-at meta line. */
 function formatClockTime(date: Date): string {
@@ -2147,7 +2242,7 @@ function ScheduleToolCard({ tool, result, args: providedArgs, kind }: SchedulePr
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const output = result?.text ?? "";
@@ -2155,21 +2250,10 @@ function ScheduleToolCard({ tool, result, args: providedArgs, kind }: SchedulePr
   // Hide the bookkeeping fields and (for wakeup) the `prompt` field:
   // it's either the `<<autonomous-loop-dynamic>>` sentinel or a repeat
   // of the user's prior input, never user-relevant in the card view.
-  const inputJson = useMemo<string>(() => {
-    if (!args) return tool.args_preview;
-    const rest: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(args)) {
-      if (isAcpBookkeepingKey(k)) continue;
-      if (kind === "wakeup" && k === "prompt") continue;
-      rest[k] = v;
-    }
-    return JSON.stringify(rest, null, 2);
-  }, [args, tool.args_preview, kind]);
-
-  const hasRawInput = useMemo(() => {
-    if (!args) return Boolean(tool.args_preview);
-    return Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !(kind === "wakeup" && k === "prompt"));
-  }, [args, tool.args_preview, kind]);
+  const { hasInput: hasRawInput, inputJson } = useMemo(
+    () => formatToolInput(args, tool.args_preview, kind === "wakeup" ? (k) => k === "prompt" : undefined),
+    [args, tool.args_preview, kind],
+  );
 
   let icon: React.ReactNode;
   let label: string;
@@ -2284,7 +2368,7 @@ function classifyHarnessTool(
   parsedArgs?: Record<string, unknown> | null,
 ): { kind: "tool_search" | "monitor" | "task_stop" | null } {
   if (tool.kind !== "other") return { kind: null };
-  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObject(tool.args_preview);
+  const args = parsedArgs !== undefined ? parsedArgs : parseJsonObjectCached(tool.args_preview);
   const title = (pickStr(args, "_aoe_title") ?? tool.name ?? "").trim();
   if (!profile.specialTitles.harnessNames.includes(title)) return { kind: null };
   switch (title) {
@@ -2307,25 +2391,15 @@ function HarnessToolCard({ tool, result, args: providedArgs, kind }: HarnessProp
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useMemo(
-    () => (providedArgs !== undefined ? providedArgs : parseJsonObject(tool.args_preview)),
+    () => (providedArgs !== undefined ? providedArgs : parseJsonObjectCached(tool.args_preview)),
     [providedArgs, tool.args_preview],
   );
   const output = result?.text ?? "";
 
-  const inputJson = useMemo<string>(() => {
-    if (!args) return tool.args_preview;
-    const rest: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(args)) {
-      if (isAcpBookkeepingKey(k)) continue;
-      rest[k] = v;
-    }
-    return JSON.stringify(rest, null, 2);
-  }, [args, tool.args_preview]);
-
-  const hasRawInput = useMemo(() => {
-    if (!args) return Boolean(tool.args_preview);
-    return Object.keys(args).some((k) => !isAcpBookkeepingKey(k));
-  }, [args, tool.args_preview]);
+  const { hasInput: hasRawInput, inputJson } = useMemo(
+    () => formatToolInput(args, tool.args_preview),
+    [args, tool.args_preview],
+  );
 
   let icon: React.ReactNode;
   let label: string;

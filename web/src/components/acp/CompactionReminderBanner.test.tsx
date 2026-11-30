@@ -40,7 +40,6 @@ function gateState(over: Partial<GateState> = {}): GateState {
 function prefs(over: Partial<AcpPrefs> = {}): AcpPrefs {
   return {
     showToolDurations: true,
-    replayEvents: 0,
     compactionReminder: true,
     compactionReminderPercent: 80,
     ...over,

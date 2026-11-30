@@ -168,7 +168,7 @@ pub(crate) struct CheckpointRow {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) enum CheckpointLoadState {
+pub(crate) enum HistoryLoadState {
     #[default]
     Dormant,
     Loading,
@@ -179,29 +179,9 @@ pub(crate) enum CheckpointLoadState {
     Failed(String),
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) enum TrialLoadState {
-    #[default]
-    Dormant,
-    Loading,
-    Ready {
-        loaded: usize,
-        errors: Vec<String>,
-    },
-    Failed(String),
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) enum CampaignLoadState {
-    #[default]
-    Dormant,
-    Loading,
-    Ready {
-        loaded: usize,
-        errors: Vec<String>,
-    },
-    Failed(String),
-}
+pub(crate) type CheckpointLoadState = HistoryLoadState;
+pub(crate) type TrialLoadState = HistoryLoadState;
+pub(crate) type CampaignLoadState = HistoryLoadState;
 
 /// Immutable projection the fleet dialog renders. Replaced wholesale when an
 /// index changes; a render pass only reads it.
@@ -253,12 +233,18 @@ struct SessionEntry {
     scan_error: Option<String>,
 }
 
+#[derive(Debug, Default)]
+struct RepoRadar {
+    radar: ConflictRadar,
+    sessions: HashSet<SessionKey>,
+}
+
 pub(crate) struct FleetOpsState {
     inbox: AttentionInbox,
     governor: BudgetGovernor,
     /// One radar per repository identity, so the same filename in two
     /// unrelated repos never reads as a collision.
-    radars: BTreeMap<String, ConflictRadar>,
+    radars: BTreeMap<String, RepoRadar>,
     timeline: CheckpointTimeline,
     checkpoint_load: CheckpointLoadState,
     campaigns: BTreeMap<String, crate::campaigns::CampaignSummaryRecord>,
@@ -320,13 +306,14 @@ impl FleetOpsState {
     /// each storage reload: it walks the sessions once and touches only the
     /// entries whose facts changed.
     pub(crate) fn sync_sessions(&mut self, inputs: Vec<FleetSessionInput>) {
-        let live: HashSet<String> = inputs.iter().map(|input| input.id.clone()).collect();
-        let gone_ids: Vec<String> = self
-            .sessions
-            .keys()
-            .filter(|id| !live.contains(*id))
-            .cloned()
-            .collect();
+        let gone_ids: Vec<String> = {
+            let live: HashSet<&str> = inputs.iter().map(|input| input.id.as_str()).collect();
+            self.sessions
+                .keys()
+                .filter(|id| !live.contains(id.as_str()))
+                .cloned()
+                .collect()
+        };
         for id in &gone_ids {
             self.forget(id);
         }
@@ -335,6 +322,22 @@ impl FleetOpsState {
         let previous_rejected_sessions = std::mem::take(&mut self.rejected_sessions);
         let mut changed = !gone_ids.is_empty();
         for input in inputs {
+            let unchanged = self
+                .sessions
+                .get(&input.id)
+                .is_some_and(|entry| entry.input == input);
+            if unchanged {
+                if input.holds_worker() {
+                    let key = SessionKey::new(input.id.clone());
+                    let admission = self.admit(&key);
+                    if !matches!(admission, Admission::Granted | Admission::AlreadyActive) {
+                        self.rejected_sessions.insert(input.id);
+                        self.rejected.push(input.title);
+                    }
+                }
+                continue;
+            }
+
             let key = SessionKey::new(input.id.clone());
             match input.attention() {
                 Some((reason, summary)) => self.inbox.upsert(AttentionItem {
@@ -360,9 +363,6 @@ impl FleetOpsState {
 
             match self.sessions.get_mut(&input.id) {
                 Some(entry) => {
-                    if entry.input == input {
-                        continue;
-                    }
                     if entry.input.scan_path != input.scan_path
                         || entry.input.base_branch != input.base_branch
                         || entry.input.repo_identity != input.repo_identity
@@ -508,13 +508,14 @@ impl FleetOpsState {
     /// Apply a worker result. A result for a generation the session has since
     /// left is dropped.
     pub(crate) fn apply_scan(&mut self, outcome: ScanOutcome) {
-        self.in_flight.remove(&outcome.session_id);
         let Some(entry) = self.sessions.get_mut(&outcome.session_id) else {
+            self.in_flight.remove(&outcome.session_id);
             return;
         };
         if entry.generation != outcome.generation {
             return;
         }
+        self.in_flight.remove(&outcome.session_id);
         let key = SessionKey::new(outcome.session_id.clone());
         match outcome.result {
             Ok(paths) => {
@@ -526,10 +527,11 @@ impl FleetOpsState {
                     .clone()
                     .unwrap_or_else(|| entry.input.scan_path.clone());
                 remove_from_radars(&mut self.radars, &key);
-                self.radars
-                    .entry(repo)
-                    .or_default()
-                    .replace_paths(key, paths);
+                if !paths.is_empty() {
+                    let repo_radar = self.radars.entry(repo).or_default();
+                    repo_radar.sessions.insert(key.clone());
+                    repo_radar.radar.replace_paths(key, paths);
+                }
             }
             Err(error) => {
                 entry.changed_paths = None;
@@ -618,6 +620,7 @@ impl FleetOpsState {
     pub(crate) fn apply_trial_load(&mut self, report: crate::trials::TrialLoadReport) {
         let loaded = report.trials.len();
         self.trial_evidence.clear();
+        self.trials.clear();
         for trial in &report.trials {
             self.update_trial_evidence(trial);
         }
@@ -885,8 +888,8 @@ impl FleetOpsState {
 
         let mut conflicts = Vec::new();
         let mut conflict_paths: HashMap<String, Vec<String>> = HashMap::new();
-        for (repo, radar) in &self.radars {
-            for conflict in radar.conflicts() {
+        for (repo, repo_radar) in &self.radars {
+            for conflict in repo_radar.radar.conflicts() {
                 let path = conflict.path.to_string_lossy().into_owned();
                 let session_ids: Vec<_> = conflict
                     .sessions
@@ -1207,18 +1210,40 @@ fn attention_reason_key(reason: AttentionReason) -> &'static str {
 }
 
 fn attention_item_id(kind: &str, session_id: &str, revision: u64, detail: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    // Format u64 revision into a stack buffer (max 20 decimal digits).
+    let mut rev_buf = [0u8; 20];
+    let rev_str = {
+        let mut n = revision;
+        let mut pos = rev_buf.len();
+        if n == 0 {
+            pos -= 1;
+            rev_buf[pos] = b'0';
+        } else {
+            while n > 0 {
+                pos -= 1;
+                rev_buf[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        // SAFETY: `rev_buf[pos..]` contains only ASCII digits.
+        std::str::from_utf8(&rev_buf[pos..]).expect("ascii digits")
+    };
+
     let mut digest = Sha256::new();
-    let revision = revision.to_string();
-    for part in [kind, session_id, revision.as_str(), detail] {
+    for part in [kind, session_id, rev_str, detail] {
         digest.update((part.len() as u64).to_le_bytes());
         digest.update(part.as_bytes());
     }
-    let digest = digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("sha256:{digest}")
+    let bytes = digest.finalize();
+    let mut out = String::with_capacity(7 + bytes.len() * 2);
+    out.push_str("sha256:");
+    for &byte in bytes.iter() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn upsert_attention(rows: &mut HashMap<String, AttentionRow>, candidate: AttentionRow) {
@@ -1244,10 +1269,13 @@ fn worker_limits(max_workers: u32) -> FleetLimits {
     }
 }
 
-fn remove_from_radars(radars: &mut BTreeMap<String, ConflictRadar>, key: &SessionKey) {
-    for radar in radars.values_mut() {
-        radar.remove_session(key);
-    }
+fn remove_from_radars(radars: &mut BTreeMap<String, RepoRadar>, key: &SessionKey) {
+    radars.retain(|_, entry| {
+        if entry.sessions.remove(key) {
+            entry.radar.remove_session(key);
+        }
+        !entry.sessions.is_empty()
+    });
 }
 
 fn repo_label(repo: &str) -> String {
@@ -1704,5 +1732,71 @@ mod tests {
             1,
             "Waiting Remote SSH session should still surface in fleet attention inbox"
         );
+    }
+
+    #[test]
+    fn stale_scan_outcome_does_not_clear_newer_in_flight_guard() {
+        let mut state = FleetOpsState::new(4);
+        state.sync_sessions(vec![input("one", Status::Running, "/repo")]);
+        let gen1 = state.pending_scans();
+        assert_eq!(gen1.len(), 1);
+        assert_eq!(gen1[0].generation, 1);
+
+        // Transition to Idle bumps generation to 2 and clears gen-1 in_flight.
+        state.sync_sessions(vec![input("one", Status::Idle, "/repo")]);
+        let gen2 = state.pending_scans();
+        assert_eq!(gen2.len(), 1);
+        assert_eq!(gen2[0].generation, 2);
+
+        // Late gen-1 outcome arrives while gen-2 is still in flight.
+        ok_scan(&mut state, "one", 1, &["src/stale.rs"]);
+        assert!(
+            state.pending_scans().is_empty(),
+            "stale gen-1 result must not clear gen-2 in_flight guard and trigger duplicate scan"
+        );
+        assert!(state.radars.is_empty());
+
+        // Now gen-2 finishes and populates the radar; forgetting removes the empty radar.
+        ok_scan(&mut state, "one", 2, &["src/fresh.rs"]);
+        assert_eq!(state.radars.len(), 1);
+        state.sync_sessions(Vec::new());
+        assert!(
+            state.radars.is_empty(),
+            "empty repo radars must be pruned when sessions leave"
+        );
+    }
+
+    #[test]
+    fn apply_trial_load_prunes_removed_trials() {
+        let mut state = FleetOpsState::new(4);
+        let mk_trial = |id: &str| crate::trials::TrialSummary {
+            id: id.to_string(),
+            checkpoint_id: "cp1".to_string(),
+            checkpoint_source_session_id: Some("s1".to_string()),
+            prompt: "test".to_string(),
+            state: crate::trials::TrialState::Completed,
+            completed: 1,
+            failed: 0,
+            total: 1,
+            session_ids: vec!["s1".to_string()],
+            contenders: Vec::new(),
+            verification_recipe: None,
+            retained_winner_session_id: None,
+            ranking: Vec::new(),
+            updated_at_ms: 2,
+        };
+        state.apply_trial_load(crate::trials::TrialLoadReport {
+            trials: vec![mk_trial("t1"), mk_trial("t2")],
+            errors: Vec::new(),
+        });
+        assert_eq!(state.snapshot().trials.len(), 2);
+
+        state.apply_trial_load(crate::trials::TrialLoadReport {
+            trials: vec![mk_trial("t2")],
+            errors: Vec::new(),
+        });
+        let snap = state.snapshot();
+        let ids: Vec<&str> = snap.trials.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t2"]);
     }
 }

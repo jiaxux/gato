@@ -37,6 +37,10 @@ const MAX_CACHED_OUTPUTS: usize = 32;
 #[derive(Debug, Clone)]
 pub struct TerminalSandbox {
     pub container_name: String,
+    /// Pre-resolved container runtime binary (`"docker"` / `"podman"`),
+    /// resolved off the async executor in `SessionSandbox::from_info` or
+    /// `handle_create_terminal`'s `spawn_blocking` preflight.
+    pub runtime_binary: &'static str,
     /// Resolved env entries to forward into the container for this command.
     ///
     /// Without this, ACP `terminal/create` would silently rely on whatever
@@ -174,8 +178,7 @@ impl TerminalManager {
 
         let mut child = match sandbox {
             Some(s) => {
-                let runtime = crate::containers::get_container_runtime();
-                let binary = runtime.base.binary;
+                let binary = s.runtime_binary;
                 let (full_args, inherit_pairs) = build_sandbox_exec_args(s, &cwd, command, &args);
                 let mut cmd = Command::new(binary);
                 cmd.args(&full_args)
@@ -363,6 +366,7 @@ mod tests {
     fn sandbox_exec_args_emit_e_flags_for_each_entry() {
         let sandbox = TerminalSandbox {
             container_name: "aoe-sandbox-test".into(),
+            runtime_binary: "docker",
             env_entries: vec![
                 EnvEntry::Inherit {
                     key: "GH_TOKEN".into(),
@@ -423,6 +427,7 @@ mod tests {
     fn sandbox_exec_args_no_env_entries() {
         let sandbox = TerminalSandbox {
             container_name: "aoe-sandbox-test".into(),
+            runtime_binary: "docker",
             env_entries: vec![],
         };
         let (argv, inherit) = build_sandbox_exec_args(

@@ -2,13 +2,14 @@
 
 use std::path::Path;
 
+use super::command::redact_url_credentials;
 use super::error::{GitError, Result};
 use super::open_repo_at;
 
 /// Clone a git repository as a bare repo with worktree setup, following the
 /// workflow-guide structure. Returns the path to the created worktree
 /// (`<destination>/main`). Cleans up `<destination>` on failure.
-#[tracing::instrument(target = "git.fetch", skip_all, fields(url = %redact_url(url)))]
+#[tracing::instrument(target = "git.fetch", skip_all, fields(url = %redact_url_credentials(url)))]
 pub fn clone_bare_repo(url: &str, destination: &Path) -> Result<String> {
     if destination.exists() {
         return Err(GitError::CloneFailed(format!(
@@ -22,27 +23,27 @@ pub fn clone_bare_repo(url: &str, destination: &Path) -> Result<String> {
         .to_str()
         .ok_or_else(|| GitError::CloneFailed("Invalid bare directory path".to_string()))?;
 
-    let redacted_url = redact_url(url);
+    let redacted_url = redact_url_credentials(url);
 
     tracing::debug!(
         target: "git.command",
-        args = ?["clone", "--bare", &redacted_url, bare_str],
+        args = ?["clone", "--bare", "--", &redacted_url, bare_str],
         "spawning git clone --bare"
     );
     // Stdin is piped to null so SSH passphrase prompts fail immediately;
     // output capture and the kill-on-deadline are handled by
-    // run_with_timeout, which writes stdout/stderr to temporary regular
-    // files, so a grandchild that inherits them (credential helper, pager)
-    // cannot block past the timeout.
+    // run_with_timeout_process_group, which writes stdout/stderr to temporary
+    // regular files and kills the whole process group (including ssh/https
+    // remote helpers) on timeout.
     let mut cmd = std::process::Command::new("git");
-    cmd.args(["clone", "--bare", url, bare_str])
+    cmd.args(["clone", "--bare", "--", url, bare_str])
         .stdin(std::process::Stdio::null());
     let timeout = std::time::Duration::from_secs(300);
 
-    match crate::process::run_with_timeout(&mut cmd, timeout) {
+    match crate::process::run_with_timeout_process_group(&mut cmd, timeout) {
         Ok(Some(output)) if output.status.success() => {}
         Ok(Some(output)) => {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr = redact_url_credentials(String::from_utf8_lossy(&output.stderr).trim());
             let _ = std::fs::remove_dir_all(destination);
             return Err(GitError::CloneFailed(stderr));
         }
@@ -60,21 +61,33 @@ pub fn clone_bare_repo(url: &str, destination: &Path) -> Result<String> {
         }
     }
 
-    let run_in_bare = |args: &[&str]| -> Result<std::process::Output> {
-        let output = std::process::Command::new("git")
-            .args(args)
+    let run_in_bare = |args: &[&str],
+                       step_timeout: std::time::Duration|
+     -> Result<std::process::Output> {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args)
             .current_dir(&bare_dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .map_err(|e| GitError::CloneFailed(format!("Git command failed: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let _ = std::fs::remove_dir_all(destination);
-            return Err(GitError::CloneFailed(stderr));
+            .stdin(std::process::Stdio::null());
+        match crate::process::run_with_timeout_process_group(&mut cmd, step_timeout) {
+            Ok(Some(output)) if output.status.success() => Ok(output),
+            Ok(Some(output)) => {
+                let stderr = redact_url_credentials(String::from_utf8_lossy(&output.stderr).trim());
+                let _ = std::fs::remove_dir_all(destination);
+                Err(GitError::CloneFailed(stderr))
+            }
+            Ok(None) => {
+                let _ = std::fs::remove_dir_all(destination);
+                Err(GitError::CloneFailed(format!(
+                    "Git {} timed out after {}s",
+                    args.first().copied().unwrap_or("command"),
+                    step_timeout.as_secs()
+                )))
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(destination);
+                Err(GitError::CloneFailed(format!("Git command failed: {e}")))
+            }
         }
-        Ok(output)
     };
 
     let gitfile_path = destination.join(".git");
@@ -85,13 +98,16 @@ pub fn clone_bare_repo(url: &str, destination: &Path) -> Result<String> {
         )));
     }
 
-    run_in_bare(&[
-        "config",
-        "remote.origin.fetch",
-        "+refs/heads/*:refs/remotes/origin/*",
-    ])?;
+    run_in_bare(
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        std::time::Duration::from_secs(30),
+    )?;
 
-    run_in_bare(&["fetch", "origin"])?;
+    run_in_bare(&["fetch", "origin"], timeout)?;
 
     // Detect the default branch. `git clone --bare` points the bare repo's
     // own HEAD at the remote's default branch, which works on every git
@@ -142,18 +158,30 @@ pub fn clone_bare_repo(url: &str, destination: &Path) -> Result<String> {
     };
 
     let worktree_path = destination.join("main");
-    let worktree_str = worktree_path
-        .to_str()
-        .ok_or_else(|| GitError::CloneFailed("Invalid worktree path".to_string()))?;
+    let worktree_str = match worktree_path.to_str() {
+        Some(s) => s,
+        None => {
+            let _ = std::fs::remove_dir_all(destination);
+            return Err(GitError::CloneFailed("Invalid worktree path".to_string()));
+        }
+    };
 
-    let output = std::process::Command::new("git")
-        .args(["worktree", "add", worktree_str, &default_branch])
+    let output = match std::process::Command::new("git")
+        .args(["worktree", "add", "--", worktree_str, &default_branch])
         .current_dir(destination)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
-        .map_err(|e| GitError::CloneFailed(format!("Git worktree add failed: {e}")))?;
+    {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(destination);
+            return Err(GitError::CloneFailed(format!(
+                "Git worktree add failed: {e}"
+            )));
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -205,7 +233,7 @@ pub fn clone_bare_repo(url: &str, destination: &Path) -> Result<String> {
 /// The destination must not already exist. If `shallow` is true, only the
 /// latest commit is fetched (`--depth 1`). The clone is killed after 5
 /// minutes to prevent indefinite hangs (unresponsive remotes, SSH prompts).
-#[tracing::instrument(target = "git.fetch", skip_all, fields(url = %redact_url(url), shallow))]
+#[tracing::instrument(target = "git.fetch", skip_all, fields(url = %redact_url_credentials(url), shallow))]
 pub fn clone_repo(url: &str, destination: &Path, shallow: bool) -> Result<()> {
     if destination.exists() {
         return Err(GitError::CloneFailed(format!(
@@ -222,11 +250,11 @@ pub fn clone_repo(url: &str, destination: &Path, shallow: bool) -> Result<()> {
     if shallow {
         args.extend(["--depth", "1"]);
     }
-    args.extend([url, dest_str]);
+    args.extend(["--", url, dest_str]);
 
     // Pipe stdin to /dev/null so SSH passphrase prompts fail immediately
     // instead of hanging the blocking thread.
-    let redacted_url = redact_url(url);
+    let redacted_url = redact_url_credentials(url);
     let redacted_args: Vec<&str> = args
         .iter()
         .map(|a| if *a == url { redacted_url.as_str() } else { *a })
@@ -240,14 +268,17 @@ pub fn clone_repo(url: &str, destination: &Path, shallow: bool) -> Result<()> {
     cmd.args(&args).stdin(std::process::Stdio::null());
 
     // 5-minute timeout to avoid blocking the thread pool forever; output is
-    // captured in temporary regular files, so a grandchild that inherits the
-    // handles cannot hang the wait.
+    // captured in temporary regular files and the whole process group is killed
+    // on timeout so ssh/https remote helpers cannot leak.
     let timeout = std::time::Duration::from_secs(300);
 
-    match crate::process::run_with_timeout(&mut cmd, timeout) {
+    match crate::process::run_with_timeout_process_group(&mut cmd, timeout) {
         Ok(Some(output)) if output.status.success() => Ok(()),
         Ok(Some(output)) => {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if destination.exists() {
+                let _ = std::fs::remove_dir_all(destination);
+            }
+            let stderr = redact_url_credentials(String::from_utf8_lossy(&output.stderr).trim());
             Err(GitError::CloneFailed(stderr))
         }
         Ok(None) => {
@@ -258,23 +289,15 @@ pub fn clone_repo(url: &str, destination: &Path, shallow: bool) -> Result<()> {
                 "Clone timed out after 5 minutes".to_string(),
             ))
         }
-        Err(e) => Err(GitError::CloneFailed(format!(
-            "Failed to run git clone: {e}"
-        ))),
-    }
-}
-
-/// Strip userinfo (`user:token@`) from a URL so credentials don't reach logs.
-fn redact_url(url: &str) -> String {
-    if let Some(scheme_end) = url.find("://") {
-        let after = &url[scheme_end + 3..];
-        if let Some(at_off) = after.find('@') {
-            let prefix = &url[..scheme_end + 3];
-            let rest = &after[at_off + 1..];
-            return format!("{prefix}***@{rest}");
+        Err(e) => {
+            if destination.exists() {
+                let _ = std::fs::remove_dir_all(destination);
+            }
+            Err(GitError::CloneFailed(format!(
+                "Failed to run git clone: {e}"
+            )))
         }
     }
-    url.to_string()
 }
 
 /// Split a git remote URL into its host and the path segment after it,
@@ -330,10 +353,8 @@ pub(crate) fn parse_owner_from_remote_url(url: &str) -> Option<String> {
 /// Returns `None` if the path is not a git repo, has no origin remote, or the
 /// URL cannot be parsed.
 pub fn get_remote_owner(path: &Path) -> Option<String> {
-    let repo = open_repo_at(path).ok()?;
-    let remote = repo.find_remote("origin").ok()?;
-    let url = remote.url().ok()?;
-    parse_owner_from_remote_url(url)
+    let url = get_remote_url(path)?;
+    parse_owner_from_remote_url(&url)
 }
 
 /// Extract a host-scoped owner identity ("owner@host") from a git remote
@@ -359,10 +380,8 @@ pub(crate) fn parse_owner_with_key_from_remote_url(url: &str) -> Option<(String,
 /// merge into one bucket. Returns `None` under the same conditions as
 /// `get_remote_owner`.
 pub fn get_remote_owner_with_key(path: &Path) -> Option<(String, String)> {
-    let repo = open_repo_at(path).ok()?;
-    let remote = repo.find_remote("origin").ok()?;
-    let url = remote.url().ok()?;
-    parse_owner_with_key_from_remote_url(url)
+    let url = get_remote_url(path)?;
+    parse_owner_with_key_from_remote_url(&url)
 }
 
 /// Extract the `owner/repo` slug from a git remote URL, stripping any `.git`
@@ -401,10 +420,8 @@ pub fn get_remote_url(path: &Path) -> Option<String> {
 /// remote URL. Returns `None` if the path is not a git repo, has no origin
 /// remote, or the URL cannot be parsed into an owner/repo pair.
 pub fn get_remote_slug(path: &Path) -> Option<String> {
-    let repo = open_repo_at(path).ok()?;
-    let remote = repo.find_remote("origin").ok()?;
-    let url = remote.url().ok()?;
-    parse_slug_from_remote_url(url)
+    let url = get_remote_url(path)?;
+    parse_slug_from_remote_url(&url)
 }
 
 #[cfg(test)]
@@ -662,6 +679,29 @@ mod tests {
             err.to_string().contains("already exists"),
             "Expected 'already exists' error, got: {}",
             err
+        );
+    }
+
+    #[test]
+    fn test_clone_rejects_upload_pack_option_injection() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let sentinel = dir.path().join("pwned");
+        let malicious_url = format!("--upload-pack=touch {}", sentinel.display());
+
+        let dest1 = dir.path().join("clone-std");
+        assert!(clone_repo(&malicious_url, &dest1, false).is_err());
+        assert!(
+            !sentinel.exists(),
+            "clone_repo must not treat leading-dash URL as --upload-pack option"
+        );
+
+        let dest2 = dir.path().join("clone-bare");
+        assert!(clone_bare_repo(&malicious_url, &dest2).is_err());
+        assert!(
+            !sentinel.exists(),
+            "clone_bare_repo must not treat leading-dash URL as --upload-pack option"
         );
     }
 }

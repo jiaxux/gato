@@ -24,11 +24,11 @@ export function ContextPrimerBanner({ sessionId, available, onInsertPrimer, onDi
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Reset transient state whenever a new reset incident lands.
-  const [handledResetSeq, setHandledResetSeq] = useState<number | null>(null);
-  const resetSeq = available?.resetSeq ?? null;
-  if (resetSeq !== handledResetSeq) {
-    setHandledResetSeq(resetSeq);
+  // Reset transient state whenever a new session or reset incident lands.
+  const incidentKey = available ? `${sessionId}:${available.resetSeq}` : null;
+  const [handledKey, setHandledKey] = useState<string | null>(incidentKey);
+  if (incidentKey !== handledKey) {
+    setHandledKey(incidentKey);
     setError(null);
     setLoading(false);
   }

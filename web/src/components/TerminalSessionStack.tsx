@@ -8,6 +8,7 @@ interface Props {
   sessions: SessionResponse[];
   persistent: boolean;
   maxPersistentTerminals?: number;
+  active?: boolean;
 }
 
 export function TerminalSessionStack({
@@ -15,6 +16,7 @@ export function TerminalSessionStack({
   sessions,
   persistent,
   maxPersistentTerminals = DEFAULT_PERSISTENT_TERMINALS,
+  active: parentActive = true,
 }: Props) {
   const [recentIds, setRecentIds] = useState<string[]>([]);
   const limit = normalizePersistentTerminalLimit(maxPersistentTerminals);
@@ -55,13 +57,14 @@ export function TerminalSessionStack({
       {visibleIds.map((sessionId) => {
         const session = sessionsById.get(sessionId);
         if (!session) return null;
-        const active = sessionId === activeSessionId;
+        const isCurrent = sessionId === activeSessionId;
+        const active = parentActive && isCurrent;
         return (
           <div
             key={sessionId}
             aria-hidden={!active}
             className={
-              active
+              isCurrent
                 ? "absolute inset-0 flex flex-col min-h-0"
                 : "absolute inset-0 flex flex-col min-h-0 invisible pointer-events-none"
             }

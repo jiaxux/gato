@@ -225,7 +225,9 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     let scope = ctx.event_scope(event)?;
-    for span in scope.from_root() {
+    // `scope` yields spans from innermost (leaf) to root, so nested
+    // `acp_session` spans route to the innermost session.
+    for span in scope {
         if let Some(tag) = span.extensions().get::<SessionTag>() {
             return Some(tag.0.clone());
         }
@@ -240,10 +242,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Debug-formatted values arrive quoted (`"abc"`); strip surrounding
-/// quotes so `session` values pass `log_path_for` validation and the
-/// rendered line reads cleanly. Mirrors `StageRecorder` in `deletion.rs`.
-fn unquote(s: &str) -> String {
-    s.trim_matches('"').to_string()
+/// quotes in place so `session` values pass `log_path_for` validation and the
+/// rendered line reads cleanly without a second allocation.
+fn format_debug_unquoted(value: &dyn std::fmt::Debug) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = write!(&mut s, "{value:?}");
+    let trimmed_end = s.trim_end_matches('"').len();
+    s.truncate(trimmed_end);
+    let leading = s.len() - s.trim_start_matches('"').len();
+    if leading > 0 {
+        s.drain(..leading);
+    }
+    s
 }
 
 #[derive(Default)]
@@ -263,10 +274,20 @@ impl SessionVisitor {
 
 impl Visit for SessionVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.capture(field, value.to_string());
+        match field.name() {
+            "session" => self.session = Some(value.to_string()),
+            "session_id" if self.session.is_none() => self.session = Some(value.to_string()),
+            _ => {}
+        }
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.capture(field, unquote(&format!("{value:?}")));
+        match field.name() {
+            "session" => self.capture(field, format_debug_unquoted(value)),
+            "session_id" if self.session.is_none() => {
+                self.capture(field, format_debug_unquoted(value));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -319,7 +340,7 @@ impl Visit for LineVisitor {
         self.push(field, value.to_string());
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.push(field, unquote(&format!("{value:?}")));
+        self.push(field, format_debug_unquoted(value));
     }
 }
 
@@ -448,6 +469,25 @@ mod tests {
                 read_log("sess-z").is_empty(),
                 "events on the acp.tee target must be skipped"
             );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn nested_session_spans_route_to_innermost_session() {
+        with_temp_home(|| {
+            let sub = Registry::default().with(SessionTeeLayer::new());
+            with_default(sub, || {
+                let outer = tracing::info_span!("acp_session", session = %"sess-outer");
+                let _g1 = outer.enter();
+                let inner = tracing::info_span!("acp_session", session = %"sess-inner");
+                let _g2 = inner.enter();
+                tracing::info!(target: "acp.protocol", "innermost wins");
+            });
+            let inner = read_log("sess-inner");
+            let outer = read_log("sess-outer");
+            assert!(inner.contains("innermost wins"), "inner log: {inner}");
+            assert!(!outer.contains("innermost wins"), "outer log: {outer}");
         });
     }
 }

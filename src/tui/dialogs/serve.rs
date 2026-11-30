@@ -197,8 +197,76 @@ fn forget_passphrase_in_memory() {
 
 /// How long we wait for `serve.url` to appear after spawning the daemon.
 const TUNNEL_STARTUP_TIMEOUT_SECS: u64 = 60;
-/// How much of the configured log file to keep in memory for the tail pane.
+/// How many trailing log lines to include in startup-failure messages.
 const LOG_TAIL_LINES: usize = 200;
+/// Cap on how many trailing bytes we read from `debug.log` on error paths
+/// so a huge log file never causes an unbounded allocation.
+const MAX_ERROR_LOG_BYTES: u64 = 64 * 1024;
+/// How long transient flash messages stay on screen.
+const FLASH_TTL: Duration = Duration::from_millis(1500);
+
+/// Background `stop + respawn` job started by [`ServeView::do_restart`].
+/// Polled from [`ServeView::tick`] so the TUI thread never blocks on the
+/// `gato serve --stop` / `gato serve --daemon` subprocesses.
+type RestartJob = std::thread::JoinHandle<Result<(), String>>;
+
+/// QR rendering of one URL, computed once when the URL becomes the
+/// active one instead of re-encoding on every frame.
+pub struct QrCache {
+    url: String,
+    text: String,
+    is_code: bool,
+}
+
+impl QrCache {
+    fn for_url(url: &str) -> Self {
+        let (text, is_code) = match QrCode::new(url.as_bytes()) {
+            Ok(code) => (
+                code.render::<Dense1x2>()
+                    .quiet_zone(true)
+                    .dark_color(Dense1x2::Dark)
+                    .light_color(Dense1x2::Light)
+                    .build(),
+                true,
+            ),
+            Err(_) => (String::from("(QR unavailable; use the URL below)"), false),
+        };
+        Self {
+            url: url.to_string(),
+            text,
+            is_code,
+        }
+    }
+
+    /// Cache for `urls[url_index]` (falling back to the first URL, matching
+    /// what `render_active` displays). Empty cache when there are no URLs.
+    fn for_active(urls: &[ServeUrl], url_index: usize) -> Self {
+        match urls.get(url_index).or_else(|| urls.first()) {
+            Some(u) => Self::for_url(&u.url),
+            None => Self {
+                url: String::new(),
+                text: String::new(),
+                is_code: false,
+            },
+        }
+    }
+}
+
+/// Human label for the primary local interface shown on the Local card.
+fn local_primary_label(ips: &[(crate::server::IpKind, std::net::Ipv4Addr)]) -> String {
+    ips.first()
+        .map(|(kind, ip)| match kind {
+            crate::server::IpKind::Tailscale => format!("{} (Tailscale)", ip),
+            crate::server::IpKind::Lan => format!("{} (LAN)", ip),
+            crate::server::IpKind::Loopback => format!("{} (loopback)", ip),
+        })
+        .unwrap_or_else(|| "only localhost available".to_string())
+}
+
+/// True once `flash` has been visible for longer than [`FLASH_TTL`].
+fn flash_expired(flash: &Option<(String, Instant)>) -> bool {
+    flash.as_ref().is_some_and(|(_, t)| t.elapsed() > FLASH_TTL)
+}
 
 pub enum ServeViewState {
     /// No daemon running; first screen the user sees. They pick Local
@@ -212,6 +280,9 @@ pub enum ServeViewState {
         /// Tunnel card; actual transport choice happens on Confirm.
         tunnel_available: bool,
         local_available: bool,
+        /// Label for the primary local interface, computed once when the
+        /// picker opens (interface discovery is too costly per frame).
+        local_primary: String,
         /// Transient flash message shown for ~1s after a rejected keypress
         /// (e.g., picking Tunnel when no tunnel tool is installed).
         flash: Option<(String, Instant)>,
@@ -231,18 +302,16 @@ pub enum ServeViewState {
     },
     /// We issued `aoe serve --daemon`; now polling `serve.url`.
     /// `passphrase` is Some only for Tunnel spawns from this TUI.
-    /// `log_tail` is a rolling window of the configured log file (since the
-    /// captured offset taken before spawn) so the user sees real progress
-    /// during the 30-60s cert-provisioning wait on a fresh Tailscale node
-    /// instead of a frozen screen.
     Starting {
         mode: ServeMode,
         /// Remembered for restart. None for Local mode or external daemons.
         transport: Option<TunnelTransport>,
         passphrase: Option<String>,
         started_at: Instant,
-        log_tail: Vec<String>,
-        log_offset: u64,
+        /// In-flight background restart (stop + respawn). While Some, the
+        /// daemon may legitimately be absent, so `tick` waits for the job
+        /// before applying the "daemon exited" / timeout checks.
+        restart_job: Option<RestartJob>,
     },
     /// Daemon is live. No child field — the TUI does not own it.
     Active {
@@ -260,11 +329,75 @@ pub enum ServeViewState {
         /// Always None for Local mode.
         passphrase: Option<String>,
         opened_at: Instant,
-        log_tail: Vec<String>,
-        /// Last-seen log-file length so we only read appended bytes.
-        log_offset: u64,
+        /// QR encoding of the active URL; refreshed when `url_index` moves.
+        qr: QrCache,
     },
     Error(String),
+}
+
+impl ServeViewState {
+    /// Fresh ModePicker: probes tunnel tools and local interfaces once.
+    fn mode_picker() -> Self {
+        // Tunnel mode is usable if EITHER a logged-in Tailscale or
+        // cloudflared is installed. Transport-specific readiness is
+        // re-evaluated when the user reaches the Confirm screen.
+        let tailscale_ok = crate::server::tunnel::tailscale_available_sync();
+        let cloudflared_ok = crate::server::tunnel::check_cloudflared().is_ok();
+        let tunnel_available = tailscale_ok || cloudflared_ok;
+        let ips = crate::server::discover_tagged_ips();
+        let local_available = !ips.is_empty();
+        // Default highlight: the last mode the user successfully
+        // launched (read from serve.last_mode). Fall back to Local as
+        // safer first-time default. If Local isn't actually available,
+        // prefer Tunnel (and vice versa for cloudflared-missing).
+        let remembered_default = read_last_mode().unwrap_or(ServeMode::Local);
+        let selected = match remembered_default {
+            ServeMode::Local if local_available => ServeMode::Local,
+            ServeMode::Local if tunnel_available => ServeMode::Tunnel,
+            ServeMode::Tunnel if tunnel_available => ServeMode::Tunnel,
+            ServeMode::Tunnel if local_available => ServeMode::Local,
+            _ => ServeMode::Local, // no-op default when neither works; picker handles it
+        };
+        ServeViewState::ModePicker {
+            selected,
+            tunnel_available,
+            local_available,
+            local_primary: local_primary_label(&ips),
+            flash: None,
+        }
+    }
+
+    fn starting(
+        mode: ServeMode,
+        transport: Option<TunnelTransport>,
+        passphrase: Option<String>,
+    ) -> Self {
+        ServeViewState::Starting {
+            mode,
+            transport,
+            passphrase,
+            started_at: Instant::now(),
+            restart_job: None,
+        }
+    }
+
+    fn active(
+        mode: ServeMode,
+        transport: Option<TunnelTransport>,
+        urls: Vec<ServeUrl>,
+        passphrase: Option<String>,
+    ) -> Self {
+        let qr = QrCache::for_active(&urls, 0);
+        ServeViewState::Active {
+            mode,
+            transport,
+            urls,
+            url_index: 0,
+            passphrase,
+            opened_at: Instant::now(),
+            qr,
+        }
+    }
 }
 
 /// A destructive action awaiting confirmation (press the key again).
@@ -289,6 +422,9 @@ pub struct ServeView {
     copy_flash: Option<Instant>,
     /// Whether the help overlay is visible.
     show_help: bool,
+    /// Elapsed-clock text last reported by `tick`, so the Starting /
+    /// Active elapsed counters redraw once per visible change.
+    last_clock: String,
 }
 
 impl Default for ServeView {
@@ -298,6 +434,17 @@ impl Default for ServeView {
 }
 
 impl ServeView {
+    fn with_state(state: ServeViewState, pending_passphrase: String) -> Self {
+        Self {
+            state,
+            pending_passphrase,
+            pending_confirm: None,
+            copy_flash: None,
+            show_help: false,
+            last_clock: String::new(),
+        }
+    }
+
     /// Construct the dialog. If a daemon is already running (detected via
     /// `$APP_DIR/serve.pid`), jump straight to Active so the user can see
     /// the URL and stop it; otherwise show ModePicker.
@@ -320,71 +467,15 @@ impl ServeView {
                 None
             };
             let urls = read_serve_urls();
-            if urls.is_empty() {
-                Self {
-                    state: ServeViewState::Starting {
-                        mode,
-                        transport: None, // unknown for reattached daemons
-                        passphrase: remembered,
-                        started_at: Instant::now(),
-                        log_tail: initial_log_tail(),
-                        log_offset: log_file_size(),
-                    },
-                    pending_passphrase: pending,
-                    pending_confirm: None,
-                    copy_flash: None,
-                    show_help: false,
-                }
+            // Transport is unknown for reattached daemons.
+            let state = if urls.is_empty() {
+                ServeViewState::starting(mode, None, remembered)
             } else {
-                Self {
-                    state: ServeViewState::Active {
-                        mode,
-                        transport: None, // unknown for reattached daemons
-                        urls,
-                        url_index: 0,
-                        passphrase: remembered,
-                        opened_at: Instant::now(),
-                        log_tail: initial_log_tail(),
-                        log_offset: log_file_size(),
-                    },
-                    pending_passphrase: pending,
-                    pending_confirm: None,
-                    copy_flash: None,
-                    show_help: false,
-                }
-            }
-        } else {
-            // Tunnel mode is usable if EITHER a logged-in Tailscale or
-            // cloudflared is installed. Transport-specific readiness is
-            // re-evaluated when the user reaches the Confirm screen.
-            let tailscale_ok = crate::server::tunnel::tailscale_available_sync();
-            let cloudflared_ok = crate::server::tunnel::check_cloudflared().is_ok();
-            let tunnel_available = tailscale_ok || cloudflared_ok;
-            let local_available = !crate::server::discover_tagged_ips().is_empty();
-            // Default highlight: the last mode the user successfully
-            // launched (read from serve.last_mode). Fall back to Local as
-            // safer first-time default. If Local isn't actually available,
-            // prefer Tunnel (and vice versa for cloudflared-missing).
-            let remembered_default = read_last_mode().unwrap_or(ServeMode::Local);
-            let selected = match remembered_default {
-                ServeMode::Local if local_available => ServeMode::Local,
-                ServeMode::Local if tunnel_available => ServeMode::Tunnel,
-                ServeMode::Tunnel if tunnel_available => ServeMode::Tunnel,
-                ServeMode::Tunnel if local_available => ServeMode::Local,
-                _ => ServeMode::Local, // no-op default when neither works; picker handles it
+                ServeViewState::active(mode, None, urls, remembered)
             };
-            Self {
-                state: ServeViewState::ModePicker {
-                    selected,
-                    tunnel_available,
-                    local_available,
-                    flash: None,
-                },
-                pending_passphrase: pending,
-                pending_confirm: None,
-                copy_flash: None,
-                show_help: false,
-            }
+            Self::with_state(state, pending)
+        } else {
+            Self::with_state(ServeViewState::mode_picker(), pending)
         }
     }
 
@@ -429,6 +520,7 @@ impl ServeView {
                 tunnel_available,
                 local_available,
                 flash,
+                ..
             } => {
                 // Helper: attempt to commit the current `selected` mode,
                 // transitioning to Confirm (Tunnel) or Starting (Local).
@@ -478,24 +570,11 @@ impl ServeView {
                             ServeAction::Continue
                         }
                         ServeMode::Local => {
-                            // Capture the offset before spawn so the tail
-                            // pane starts at the byte boundary just past any
-                            // pre-existing TUI/runner content; the new
-                            // daemon's startup marker and first events are
-                            // appended past this point and stream in via
-                            // append_new_log_lines.
-                            let offset = log_file_size();
                             match spawn_daemon(ServeMode::Local, None, None) {
                                 Ok(()) => {
                                     remember_last_mode(ServeMode::Local);
-                                    dialog.state = ServeViewState::Starting {
-                                        mode: ServeMode::Local,
-                                        transport: None,
-                                        passphrase: None,
-                                        started_at: Instant::now(),
-                                        log_tail: initial_log_tail(),
-                                        log_offset: offset,
-                                    };
+                                    dialog.state =
+                                        ServeViewState::starting(ServeMode::Local, None, None);
                                 }
                                 Err(e) => dialog.state = ServeViewState::Error(e),
                             }
@@ -506,11 +585,7 @@ impl ServeView {
 
                 // Clear stale flash on any key press (helps the user feel
                 // they're making progress even if the next key is invalid).
-                if flash
-                    .as_ref()
-                    .map(|(_, t)| t.elapsed() > Duration::from_millis(1500))
-                    .unwrap_or(false)
-                {
+                if flash_expired(flash) {
                     *flash = None;
                 }
 
@@ -560,11 +635,7 @@ impl ServeView {
                 flash,
             } => {
                 // Expire stale flash on next key.
-                if flash
-                    .as_ref()
-                    .map(|(_, t)| t.elapsed() > Duration::from_millis(1500))
-                    .unwrap_or(false)
-                {
+                if flash_expired(flash) {
                     *flash = None;
                 }
 
@@ -604,9 +675,6 @@ impl ServeView {
                         }
                         return ServeAction::Continue;
                     }
-                    // Capture offset before spawn so the tail pane streams in
-                    // only the new daemon's startup events.
-                    let offset = log_file_size();
                     match spawn_daemon(
                         ServeMode::Tunnel,
                         Some(&dialog.pending_passphrase),
@@ -614,14 +682,11 @@ impl ServeView {
                     ) {
                         Ok(()) => {
                             remember_last_mode(ServeMode::Tunnel);
-                            dialog.state = ServeViewState::Starting {
-                                mode: ServeMode::Tunnel,
-                                transport: Some(pick),
-                                passphrase: Some(dialog.pending_passphrase.clone()),
-                                started_at: Instant::now(),
-                                log_tail: initial_log_tail(),
-                                log_offset: offset,
-                            };
+                            dialog.state = ServeViewState::starting(
+                                ServeMode::Tunnel,
+                                Some(pick),
+                                Some(dialog.pending_passphrase.clone()),
+                            );
                         }
                         Err(e) => dialog.state = ServeViewState::Error(e),
                     }
@@ -680,6 +745,7 @@ impl ServeView {
                 urls,
                 url_index,
                 passphrase,
+                qr,
                 ..
             } => {
                 // Help overlay intercepts all keys when visible.
@@ -771,6 +837,7 @@ impl ServeView {
                     }
                     KeyCode::Tab if urls.len() > 1 => {
                         *url_index = (*url_index + 1) % urls.len();
+                        *qr = QrCache::for_active(urls, *url_index);
                         self.copy_flash = None;
                         ServeAction::Continue
                     }
@@ -828,95 +895,70 @@ impl ServeView {
         }
     }
 
-    /// Restart the daemon and transition to Starting (or directly to
-    /// Active if the server comes up fast enough to avoid a flash).
+    /// Restart the daemon on a background thread and transition to
+    /// Starting right away; `tick` polls the job and then waits for the
+    /// new daemon's URL exactly like a fresh spawn. Keeps the TUI thread
+    /// responsive while `gato serve --stop` / `--daemon` run.
     fn do_restart(
         &mut self,
         mode: ServeMode,
         transport: Option<TunnelTransport>,
         passphrase: Option<String>,
     ) {
-        let pp_ref = passphrase.as_deref();
-        // Capture offset before restart so the tail pane streams in only
-        // the new daemon's events.
-        let offset = log_file_size();
-        match restart_daemon(mode, pp_ref, transport) {
-            Ok(()) => {
-                if let Some(ref pp) = passphrase {
+        let pp = passphrase.clone();
+        let job = std::thread::Builder::new()
+            .name("serve-restart".to_string())
+            .spawn(move || {
+                restart_daemon(mode, pp.as_deref(), transport)?;
+                if let Some(ref pp) = pp {
                     remember_passphrase(pp);
                 }
-                // If the server comes back fast (Tailscale reusing an
-                // existing tunnel), skip the Starting flash entirely.
-                // Give it a brief moment then check for the URL file.
-                std::thread::sleep(Duration::from_millis(200));
-                let urls = read_serve_urls();
-                if !urls.is_empty() {
-                    self.state = ServeViewState::Active {
-                        mode,
-                        transport,
-                        urls,
-                        url_index: 0,
-                        passphrase,
-                        opened_at: Instant::now(),
-                        log_tail: initial_log_tail(),
-                        log_offset: offset,
-                    };
-                } else {
-                    self.state = ServeViewState::Starting {
-                        mode,
-                        transport,
-                        passphrase,
-                        started_at: Instant::now(),
-                        log_tail: initial_log_tail(),
-                        log_offset: offset,
-                    };
-                }
-            }
-            Err(e) => {
-                self.state = ServeViewState::Error(format!("Restart failed: {}", e));
-            }
-        }
+                Ok(())
+            });
+        self.state = match job {
+            Ok(handle) => ServeViewState::Starting {
+                mode,
+                transport,
+                passphrase,
+                started_at: Instant::now(),
+                restart_job: Some(handle),
+            },
+            Err(e) => ServeViewState::Error(format!("Restart failed: {}", e)),
+        };
     }
 
     /// Reset to the mode picker (used after stopping the daemon so
     /// the user can restart with different settings instead of being
     /// kicked back to the home screen).
     fn reset_to_mode_picker(&mut self) {
-        let tailscale_ok = crate::server::tunnel::tailscale_available_sync();
-        let cloudflared_ok = crate::server::tunnel::check_cloudflared().is_ok();
-        let tunnel_available = tailscale_ok || cloudflared_ok;
-        let local_available = !crate::server::discover_tagged_ips().is_empty();
-        let remembered_default = read_last_mode().unwrap_or(ServeMode::Local);
-        let selected = match remembered_default {
-            ServeMode::Local if local_available => ServeMode::Local,
-            ServeMode::Local if tunnel_available => ServeMode::Tunnel,
-            ServeMode::Tunnel if tunnel_available => ServeMode::Tunnel,
-            ServeMode::Tunnel if local_available => ServeMode::Local,
-            _ => ServeMode::Local,
-        };
-        self.state = ServeViewState::ModePicker {
-            selected,
-            tunnel_available,
-            local_available,
-            flash: None,
-        };
+        self.state = ServeViewState::mode_picker();
         self.pending_confirm = None;
         self.copy_flash = None;
         self.show_help = false;
+    }
+
+    /// Record the elapsed-clock text the current screen displays and
+    /// report whether it changed since the last tick (so the counter
+    /// redraws once per visible change instead of every frame).
+    fn clock_changed(&mut self, label: String) -> bool {
+        if self.last_clock == label {
+            false
+        } else {
+            self.last_clock = label;
+            true
+        }
     }
 
     /// Poll files on disk and drive state transitions. Returns true when
     /// the visible state changed and a redraw is needed.
     pub fn tick(&mut self) -> bool {
         match &mut self.state {
-            ServeViewState::ModePicker { flash, .. } => {
+            ServeViewState::ModePicker { flash, .. } | ServeViewState::Confirm { flash, .. } => {
                 // Expire the flash message after 1.5s so it doesn't stick
                 // around forever without a follow-up key press.
-                if let Some((_, t)) = flash {
-                    if t.elapsed() > Duration::from_millis(1500) {
-                        *flash = None;
-                        return true;
-                    }
+                if flash_expired(flash) {
+                    *flash = None;
+                    return true;
                 }
                 false
             }
@@ -925,15 +967,33 @@ impl ServeView {
                 transport,
                 passphrase,
                 started_at,
-                log_tail,
-                log_offset,
+                restart_job,
             } => {
-                // Tail the configured log file so the user watches real
-                // progress (cert generation, tunnel handshake, etc.)
-                // during the 30-60s wait instead of a frozen screen.
-                let log_changed = append_new_log_lines(log_tail, log_offset);
+                // A background restart is still stopping/respawning the
+                // daemon: the pid/url files are in flux, so hold off on
+                // the exit/timeout checks until it reports back.
+                if restart_job.as_ref().is_some_and(|job| !job.is_finished()) {
+                    let label = format!("starting:{}", started_at.elapsed().as_secs());
+                    return self.clock_changed(label);
+                }
+                if let Some(job) = restart_job.take() {
+                    match job.join() {
+                        Ok(Ok(())) => *started_at = Instant::now(),
+                        Ok(Err(e)) => {
+                            self.state = ServeViewState::Error(format!("Restart failed: {}", e));
+                            return true;
+                        }
+                        Err(_) => {
+                            self.state = ServeViewState::Error(
+                                "Restart failed: the restart worker panicked.".to_string(),
+                            );
+                            return true;
+                        }
+                    }
+                }
                 let mode = *mode;
                 let xport = *transport;
+                let elapsed = started_at.elapsed();
                 let urls = read_serve_urls();
                 if !urls.is_empty() {
                     // If we entered Starting without a passphrase (e.g.
@@ -945,16 +1005,7 @@ impl ServeView {
                         None if matches!(mode, ServeMode::Tunnel) => recall_passphrase(),
                         None => None,
                     };
-                    self.state = ServeViewState::Active {
-                        mode,
-                        transport: xport,
-                        urls,
-                        url_index: 0,
-                        passphrase: pp,
-                        opened_at: Instant::now(),
-                        log_tail: initial_log_tail(),
-                        log_offset: log_file_size(),
-                    };
+                    self.state = ServeViewState::active(mode, xport, urls, pp);
                     return true;
                 }
                 // If the daemon process dies before writing serve.url,
@@ -962,15 +1013,9 @@ impl ServeView {
                 // why. Common Local mode causes: port in use, EADDRNOTAVAIL
                 // (Tailscale iface went away), permission denied.
                 if crate::cli::serve::daemon_pid().is_none() {
-                    let tail = initial_log_tail();
+                    let tail = read_error_log_tail();
                     let raw_joined = tail.join("\n");
                     let hint = diagnose_daemon_exit(&raw_joined, mode);
-                    let compact: Vec<String> = tail.iter().map(|l| compact_log_line(l)).collect();
-                    let detail = if compact.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n\nLast log lines:\n{}", compact.join("\n"))
-                    };
                     let prefix = match mode {
                         ServeMode::Tunnel => {
                             "`gato serve --remote --daemon` exited before the tunnel came up."
@@ -979,13 +1024,18 @@ impl ServeView {
                             "`gato serve --daemon` exited before the server started."
                         }
                     };
-                    self.state = ServeViewState::Error(format!("{}{}{}", prefix, hint, detail));
+                    self.state = ServeViewState::Error(format!(
+                        "{}{}{}",
+                        prefix,
+                        hint,
+                        compact_tail_detail(&tail)
+                    ));
                     return true;
                 }
                 // Local mode comes up ~instantly; no need for the 60s
                 // cloudflared-timeout path. Tunnel mode keeps it.
                 if matches!(mode, ServeMode::Tunnel)
-                    && started_at.elapsed() > Duration::from_secs(TUNNEL_STARTUP_TIMEOUT_SECS)
+                    && elapsed > Duration::from_secs(TUNNEL_STARTUP_TIMEOUT_SECS)
                 {
                     // Timeout: the daemon is alive but never produced a
                     // tunnel URL (cloudflared rate-limited, captive portal,
@@ -1000,13 +1050,7 @@ impl ServeView {
                             e
                         ),
                     };
-                    let tail = initial_log_tail();
-                    let compact: Vec<String> = tail.iter().map(|l| compact_log_line(l)).collect();
-                    let tail_detail = if compact.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n\nLast log lines:\n{}", compact.join("\n"))
-                    };
+                    let tail_detail = compact_tail_detail(&read_error_log_tail());
                     self.state = ServeViewState::Error(format!(
                         "HTTPS tunnel did not announce a URL within {}s. \
                          {}\n\n\
@@ -1018,37 +1062,35 @@ impl ServeView {
                     ));
                     return true;
                 }
-                log_changed
+                // Keep the "Elapsed: Ns" counter moving.
+                self.clock_changed(format!("starting:{}", elapsed.as_secs()))
             }
-            ServeViewState::Active {
-                log_tail,
-                log_offset,
-                ..
-            } => {
-                let log_changed = append_new_log_lines(log_tail, log_offset);
+            ServeViewState::Active { opened_at, .. } => {
+                let clock = format!("active:{}", format_elapsed(opened_at.elapsed()));
                 // Expire stale pending confirmation so the footer hint
                 // disappears after 3s even without a keypress.
                 let confirm_expired = self
                     .pending_confirm
                     .as_ref()
-                    .map(|(_, t)| t.elapsed() > Duration::from_secs(3))
-                    .unwrap_or(false);
+                    .is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(3));
                 if confirm_expired {
                     self.pending_confirm = None;
+                    self.last_clock = clock;
                     return true;
                 }
                 let copy_expired = self
                     .copy_flash
                     .as_ref()
-                    .map(|t| t.elapsed() > Duration::from_secs(2))
-                    .unwrap_or(false);
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(2));
                 if copy_expired {
                     self.copy_flash = None;
+                    self.last_clock = clock;
                     return true;
                 }
-                log_changed
+                // Keep the "open 1m 05s" header counter moving.
+                self.clock_changed(clock)
             }
-            _ => false,
+            ServeViewState::Error(_) => false,
         }
     }
 
@@ -1058,6 +1100,7 @@ impl ServeView {
                 selected,
                 tunnel_available,
                 local_available,
+                local_primary,
                 flash,
             } => render_mode_picker(
                 frame,
@@ -1066,6 +1109,7 @@ impl ServeView {
                 *selected,
                 *tunnel_available,
                 *local_available,
+                local_primary,
                 flash.as_ref().map(|(m, _)| m.as_str()),
             ),
             ServeViewState::Confirm {
@@ -1091,6 +1135,7 @@ impl ServeView {
                 url_index,
                 passphrase,
                 opened_at,
+                qr,
                 ..
             } => {
                 let copied = self
@@ -1107,6 +1152,7 @@ impl ServeView {
                     opened_at.elapsed(),
                     self.pending_confirm.as_ref().map(|(a, _)| *a),
                     copied,
+                    qr,
                 );
                 if self.show_help {
                     render_help_overlay(frame, area, theme, *mode);
@@ -1127,13 +1173,21 @@ pub(crate) async fn start_local_daemon_and_wait(
 ) -> Result<crate::acp::client::DaemonEndpoint, String> {
     use crate::acp::client::{discovery::discover, HttpClient};
 
-    spawn_daemon(ServeMode::Local, None, None)?;
+    // spawn_daemon / discover / the log read do synchronous process and
+    // file I/O; run them on the blocking pool so the async runtime (and
+    // the TUI event loop driving this future) keeps making progress.
+    tokio::task::spawn_blocking(|| spawn_daemon(ServeMode::Local, None, None))
+        .await
+        .map_err(|e| format!("daemon spawn task failed: {e}"))??;
     // The daemonized child double-forks, binds, then writes serve.url;
     // ~1s on a warm start. 20s covers a cold start on a slow disk
     // without wedging the UI forever if the daemon dies mid-boot.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let ready = match discover() {
+        let discovered = tokio::task::spawn_blocking(discover)
+            .await
+            .map_err(|e| format!("daemon discovery task failed: {e}"))?;
+        let ready = match discovered {
             Ok(endpoint) => match HttpClient::new(endpoint.clone()) {
                 Ok(client) => client.health_check().await.is_ok().then_some(endpoint),
                 Err(_) => None,
@@ -1144,7 +1198,9 @@ pub(crate) async fn start_local_daemon_and_wait(
             return Ok(endpoint);
         }
         if std::time::Instant::now() >= deadline {
-            let tail = initial_log_tail();
+            let tail = tokio::task::spawn_blocking(read_error_log_tail)
+                .await
+                .unwrap_or_default();
             let hint = if tail.is_empty() {
                 String::new()
             } else {
@@ -1240,7 +1296,7 @@ fn spawn_daemon(
         // If the daemon failed because the port was in use, clear the
         // persisted port so the next attempt picks a fresh one instead
         // of getting stuck on the same occupied port forever.
-        let tail = initial_log_tail().join("\n");
+        let tail = read_error_log_tail().join("\n");
         if tail.contains("EADDRINUSE") || tail.contains("Address already in use") {
             if let Ok(dir) = crate::session::get_app_dir() {
                 let _ = std::fs::remove_file(dir.join("serve.last_port"));
@@ -1376,26 +1432,53 @@ fn log_file_path() -> Option<PathBuf> {
     crate::cli::serve::stdio_redirect_path().ok()
 }
 
-fn log_file_size() -> u64 {
-    log_file_path()
-        .and_then(|p| std::fs::metadata(&p).ok())
-        .map(|m| m.len())
-        .unwrap_or(0)
-}
-
-fn initial_log_tail() -> Vec<String> {
+/// Bounded read of the trailing lines of the current daemon's run in the
+/// configured log file. Only called on startup-failure / timeout error paths
+/// (never during normal ticks or state transitions).
+fn read_error_log_tail() -> Vec<String> {
     let Some(path) = log_file_path() else {
         return Vec::new();
     };
-    let Ok(contents) = std::fs::read_to_string(&path) else {
+    read_error_log_tail_from(&path)
+}
+
+/// Path-explicit inner helper so tests can exercise the bounded tail logic
+/// against a tempfile.
+fn read_error_log_tail_from(path: &std::path::Path) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let truncated = len > MAX_ERROR_LOG_BYTES;
+    if truncated
+        && file
+            .seek(SeekFrom::Start(len - MAX_ERROR_LOG_BYTES))
+            .is_err()
+    {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    // Lossy: a stray non-UTF-8 byte (or splitting a multi-byte char at the
+    // seek boundary) must never hide the rest of the log tail.
+    let raw = String::from_utf8_lossy(&bytes);
+    let contents = if truncated {
+        raw.find('\n').map(|i| &raw[i + 1..]).unwrap_or(&*raw)
+    } else {
+        &*raw
     };
     let all: Vec<&str> = contents.lines().collect();
     // debug.log carries TUI + runner + daemon lines now that serve.log is
-    // gone. Anchor the initial tail at the last [AOE_START_MARKER] (written
-    // by `init_subscriber` for every process) so we show the current
-    // daemon's run rather than mixed history. Falls back to the trailing
-    // window when no marker is found.
+    // gone. Anchor the tail at the last [AOE_START_MARKER] (written by
+    // `init_subscriber` for every process) so we show the current daemon's
+    // run rather than mixed history. Falls back to the trailing window when
+    // no marker is found.
     let anchor = all
         .iter()
         .rposition(|line| line.contains("[AOE_START_MARKER]"))
@@ -1406,60 +1489,14 @@ fn initial_log_tail() -> Vec<String> {
     window[start..].iter().map(|s| s.to_string()).collect()
 }
 
-/// Read any new bytes appended to the log file since `offset` and push the
-/// resulting lines into `tail`, clamped to LOG_TAIL_LINES. Returns true if
-/// new content arrived.
-fn append_new_log_lines(tail: &mut Vec<String>, offset: &mut u64) -> bool {
-    let Some(path) = log_file_path() else {
-        return false;
-    };
-    append_new_log_lines_from(&path, tail, offset)
-}
-
-/// Path-explicit inner helper so tests can exercise the real logic
-/// against a tempfile.
-fn append_new_log_lines_from(
-    path: &std::path::Path,
-    tail: &mut Vec<String>,
-    offset: &mut u64,
-) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(size) = file.metadata().map(|m| m.len()) else {
-        return false;
-    };
-    if size <= *offset {
-        if size < *offset {
-            // File was truncated (daemon restart). Reset.
-            *offset = 0;
-            tail.clear();
-        } else {
-            return false;
-        }
+/// `"\n\nLast log lines:\n..."` block (compacted) for error messages, or
+/// an empty string when there is nothing to show.
+fn compact_tail_detail(tail: &[String]) -> String {
+    if tail.is_empty() {
+        return String::new();
     }
-
-    if file.seek(SeekFrom::Start(*offset)).is_err() {
-        return false;
-    }
-    let mut buf = String::new();
-    if file.read_to_string(&mut buf).is_err() {
-        return false;
-    }
-    *offset = size;
-
-    let mut changed = false;
-    for line in buf.lines() {
-        tail.push(line.to_string());
-        changed = true;
-    }
-    if tail.len() > LOG_TAIL_LINES {
-        let drop = tail.len() - LOG_TAIL_LINES;
-        tail.drain(..drop);
-    }
-    changed
+    let compact: Vec<String> = tail.iter().map(|l| compact_log_line(l)).collect();
+    format!("\n\nLast log lines:\n{}", compact.join("\n"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1470,6 +1507,7 @@ fn render_mode_picker(
     selected: ServeMode,
     tunnel_available: bool,
     local_available: bool,
+    local_primary: &str,
     flash: Option<&str>,
 ) {
     frame.render_widget(Clear, area);
@@ -1538,15 +1576,6 @@ fn render_mode_picker(
         .split(rows[2]);
 
     // ── Local card ────────────────────────────────────────────────────────
-    let local_primary = crate::server::discover_tagged_ips()
-        .into_iter()
-        .next()
-        .map(|(kind, ip)| match kind {
-            crate::server::IpKind::Tailscale => format!("{} (Tailscale)", ip),
-            crate::server::IpKind::Lan => format!("{} (LAN)", ip),
-            crate::server::IpKind::Loopback => format!("{} (loopback)", ip),
-        })
-        .unwrap_or_else(|| "only localhost available".to_string());
     let (local_border, local_title_style, local_body_style) =
         if selected == ServeMode::Local && local_available {
             (theme.accent, theme.accent, theme.text)
@@ -2019,6 +2048,7 @@ fn render_active(
     elapsed: Duration,
     pending_confirm: Option<PendingConfirm>,
     copied: bool,
+    qr: &QrCache,
 ) {
     let Some(active_url) = urls.get(url_index).or_else(|| urls.first()) else {
         let msg = "Daemon started but no URL available yet.";
@@ -2028,20 +2058,18 @@ fn render_active(
     let url = &active_url.url;
     let kind_label = active_url.label.as_deref();
 
-    let (qr_text, qr_is_code) = match QrCode::new(url.as_bytes()) {
-        Ok(code) => (
-            code.render::<Dense1x2>()
-                .quiet_zone(true)
-                .dark_color(Dense1x2::Dark)
-                .light_color(Dense1x2::Light)
-                .build(),
-            true,
-        ),
-        Err(_) => (String::from("(QR unavailable; use the URL below)"), false),
+    let fallback_qr;
+    let qr = if qr.url == *url {
+        qr
+    } else {
+        fallback_qr = QrCache::for_url(url);
+        &fallback_qr
     };
+    let qr_text = qr.text.as_str();
+    let qr_is_code = qr.is_code;
 
     let qr_lines: Vec<&str> = qr_text.lines().collect();
-    let qr_height = qr_lines.len() as u16;
+    let qr_height = u16::try_from(qr_lines.len()).unwrap_or(u16::MAX);
 
     let full_url = url.as_str();
     let url_prefix = "URL: ";
@@ -2321,14 +2349,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme, mode: Serve
     let is_tunnel = matches!(mode, ServeMode::Tunnel);
     let dialog_height: u16 = if is_tunnel { 23 } else { 17 };
     let dialog_height = dialog_height.min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(dialog_width)) / 2;
-    let y = area.y + (area.height.saturating_sub(dialog_height)) / 2;
-    let dialog_area = Rect {
-        x,
-        y,
-        width: dialog_width,
-        height: dialog_height,
-    };
+    let dialog_area = super::centered_rect(area, dialog_width, dialog_height);
 
     frame.render_widget(Clear, dialog_area);
     let block = Block::default()
@@ -2719,69 +2740,45 @@ mod tests {
     }
 
     #[test]
-    fn append_new_log_lines_initial_read() {
+    fn read_error_log_tail_anchors_on_start_marker_and_clamps() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("debug.log");
-        std::fs::write(&path, "first line\nsecond line\n").unwrap();
+        std::fs::write(
+            &path,
+            "old line 1\n[AOE_START_MARKER] run1\nrun1 line\n[AOE_START_MARKER] run2\nafter marker\n",
+        )
+        .unwrap();
 
-        let mut tail: Vec<String> = Vec::new();
-        let mut offset: u64 = 0;
-        let grew = append_new_log_lines_from(&path, &mut tail, &mut offset);
-        assert!(grew);
-        assert_eq!(tail, vec!["first line", "second line"]);
-        assert_eq!(offset, std::fs::metadata(&path).unwrap().len());
-    }
+        let tail = read_error_log_tail_from(&path);
+        assert_eq!(tail, vec!["[AOE_START_MARKER] run2", "after marker"]);
 
-    #[test]
-    fn append_new_log_lines_detects_growth_and_truncation() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("debug.log");
-
-        // Seed.
-        std::fs::write(&path, "one\ntwo\n").unwrap();
-        let mut tail: Vec<String> = Vec::new();
-        let mut offset: u64 = 0;
-        assert!(append_new_log_lines_from(&path, &mut tail, &mut offset));
-        assert_eq!(tail, vec!["one", "two"]);
-        let after_seed_offset = offset;
-
-        // Append only.
-        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
-        assert!(append_new_log_lines_from(&path, &mut tail, &mut offset));
-        assert_eq!(tail, vec!["one", "two", "three"]);
-        assert!(offset > after_seed_offset);
-
-        // No growth → no change.
-        let before = offset;
-        assert!(!append_new_log_lines_from(&path, &mut tail, &mut offset));
-        assert_eq!(offset, before);
-
-        // Truncation (daemon restart): file shrank, tail resets.
-        std::fs::write(&path, "fresh\n").unwrap();
-        assert!(append_new_log_lines_from(&path, &mut tail, &mut offset));
-        assert_eq!(tail, vec!["fresh"]);
-    }
-
-    #[test]
-    fn append_new_log_lines_clamps_to_max_lines() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("debug.log");
-
-        // Write well over LOG_TAIL_LINES.
+        // Clamps to LOG_TAIL_LINES when no marker is present.
         let mut big = String::new();
         for i in 0..(LOG_TAIL_LINES + 50) {
             big.push_str(&format!("line {}\n", i));
         }
         std::fs::write(&path, big).unwrap();
-
-        let mut tail: Vec<String> = Vec::new();
-        let mut offset: u64 = 0;
-        assert!(append_new_log_lines_from(&path, &mut tail, &mut offset));
+        let tail = read_error_log_tail_from(&path);
         assert_eq!(tail.len(), LOG_TAIL_LINES);
         assert_eq!(
             tail.last().unwrap(),
             &format!("line {}", LOG_TAIL_LINES + 49)
         );
+    }
+
+    #[test]
+    fn read_error_log_tail_handles_non_utf8_and_large_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("debug.log");
+
+        // Larger than MAX_ERROR_LOG_BYTES with invalid UTF-8 bytes in the tail.
+        let mut raw = vec![b'a'; (MAX_ERROR_LOG_BYTES as usize) + 1024];
+        raw.extend_from_slice(b"\nbad\xffutf8\nfinal line\n");
+        std::fs::write(&path, &raw).unwrap();
+
+        let tail = read_error_log_tail_from(&path);
+        assert_eq!(tail.last().map(String::as_str), Some("final line"));
+        assert!(tail.iter().any(|l| l.contains("bad")));
     }
 
     // These tests share the module-global LAST_SPAWNED_PASSPHRASE, so they
@@ -3105,6 +3102,7 @@ localhost\thttp://localhost:54321/?token=abc\n";
         let backend = TestBackend::new(120, 45);
         let mut terminal = Terminal::new(backend).unwrap();
 
+        let qr = QrCache::for_active(&urls, 0);
         terminal
             .draw(|frame| {
                 render_active(
@@ -3118,6 +3116,7 @@ localhost\thttp://localhost:54321/?token=abc\n";
                     Duration::from_secs(12),
                     None,
                     false,
+                    &qr,
                 );
             })
             .unwrap();
@@ -3186,52 +3185,42 @@ localhost\thttp://localhost:54321/?token=abc\n";
     fn active_tab_cycles_urls_and_c_triggers_copy_flash() {
         use crossterm::event::KeyModifiers;
 
-        let mut view = ServeView {
-            state: ServeViewState::Active {
-                mode: ServeMode::Local,
-                transport: None,
-                urls: vec![
-                    ServeUrl {
-                        label: Some("tailscale".to_string()),
-                        url: "http://100.64.0.5:54321/?token=abc".to_string(),
-                    },
-                    ServeUrl {
-                        label: Some("lan".to_string()),
-                        url: "http://192.168.1.20:54321/?token=abc".to_string(),
-                    },
-                    ServeUrl {
-                        label: Some("localhost".to_string()),
-                        url: "http://localhost:54321/?token=abc".to_string(),
-                    },
-                ],
-                url_index: 0,
-                passphrase: None,
-                opened_at: Instant::now(),
-                log_tail: Vec::new(),
-                log_offset: 0,
+        let urls = vec![
+            ServeUrl {
+                label: Some("tailscale".to_string()),
+                url: "http://100.64.0.5:54321/?token=abc".to_string(),
             },
-            pending_passphrase: "test pass word list".to_string(),
-            pending_confirm: None,
-            copy_flash: None,
-            show_help: false,
-        };
+            ServeUrl {
+                label: Some("lan".to_string()),
+                url: "http://192.168.1.20:54321/?token=abc".to_string(),
+            },
+            ServeUrl {
+                label: Some("localhost".to_string()),
+                url: "http://localhost:54321/?token=abc".to_string(),
+            },
+        ];
+        let mut view = ServeView::with_state(
+            ServeViewState::active(ServeMode::Local, None, urls.clone(), None),
+            "test pass word list".to_string(),
+        );
 
-        // Tab cycles through Tailscale -> LAN -> localhost -> Tailscale.
+        // Tab cycles through Tailscale -> LAN -> localhost -> Tailscale
+        // and updates the cached QR code to match the new active URL.
         let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
         view.handle_key(tab);
         assert!(matches!(
-            view.state,
-            ServeViewState::Active { url_index: 1, .. }
+            &view.state,
+            ServeViewState::Active { url_index: 1, qr, .. } if qr.url == urls[1].url && qr.is_code
         ));
         view.handle_key(tab);
         assert!(matches!(
-            view.state,
-            ServeViewState::Active { url_index: 2, .. }
+            &view.state,
+            ServeViewState::Active { url_index: 2, qr, .. } if qr.url == urls[2].url && qr.is_code
         ));
         view.handle_key(tab);
         assert!(matches!(
-            view.state,
-            ServeViewState::Active { url_index: 0, .. }
+            &view.state,
+            ServeViewState::Active { url_index: 0, qr, .. } if qr.url == urls[0].url && qr.is_code
         ));
 
         // Pressing `c` sets `copy_flash` (and Tab clears it on next cycle).
@@ -3239,5 +3228,165 @@ localhost\thttp://localhost:54321/?token=abc\n";
         assert!(view.copy_flash.is_some());
         view.handle_key(tab);
         assert!(view.copy_flash.is_none());
+    }
+
+    #[test]
+    fn confirm_flash_expires_in_tick() {
+        let mut view = ServeView::with_state(
+            ServeViewState::Confirm {
+                selected: TunnelTransport::Tailscale,
+                tailscale: TransportStatus::FunnelNotEnabled,
+                cloudflare: TransportStatus::Ready,
+                flash: Some(("Refreshed.".to_string(), Instant::now())),
+            },
+            "test pass word list".to_string(),
+        );
+        // Fresh flash stays visible.
+        assert!(!view.tick());
+        assert!(matches!(
+            view.state,
+            ServeViewState::Confirm { flash: Some(_), .. }
+        ));
+
+        // Once older than FLASH_TTL, tick() clears it and requests a redraw.
+        if let ServeViewState::Confirm { flash, .. } = &mut view.state {
+            *flash = Some((
+                "Refreshed.".to_string(),
+                Instant::now()
+                    .checked_sub(FLASH_TTL + Duration::from_millis(50))
+                    .unwrap_or_else(Instant::now),
+            ));
+        }
+        assert!(view.tick());
+        assert!(matches!(
+            view.state,
+            ServeViewState::Confirm { flash: None, .. }
+        ));
+        // Subsequent ticks are no-ops.
+        assert!(!view.tick());
+    }
+
+    #[test]
+    fn starting_restart_job_error_transitions_to_error_in_tick() {
+        let handle = std::thread::spawn(|| Err("simulated stop failure".to_string()));
+        // Wait for the trivial thread to finish so tick() observes it deterministically.
+        while !handle.is_finished() {
+            std::thread::yield_now();
+        }
+        let mut view = ServeView::with_state(
+            ServeViewState::Starting {
+                mode: ServeMode::Local,
+                transport: None,
+                passphrase: None,
+                started_at: Instant::now(),
+                restart_job: Some(handle),
+            },
+            "test pass word list".to_string(),
+        );
+        assert!(view.tick());
+        match &view.state {
+            ServeViewState::Error(msg) => {
+                assert!(
+                    msg.contains("Restart failed: simulated stop failure"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected ServeViewState::Error after failed restart job"),
+        }
+    }
+
+    #[test]
+    fn mode_picker_renders_cached_local_primary() {
+        use ratatui::backend::TestBackend;
+
+        let view = ServeView::with_state(
+            ServeViewState::ModePicker {
+                selected: ServeMode::Local,
+                tunnel_available: true,
+                local_available: true,
+                local_primary: "10.42.0.7 (LAN)".to_string(),
+                flash: None,
+            },
+            "test pass word list".to_string(),
+        );
+        let theme = crate::tui::styles::load_theme("kanagawa");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| view.render(frame, frame.area(), &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("10.42.0.7 (LAN)"));
+    }
+
+    #[test]
+    fn render_tiny_areas_does_not_panic_across_all_states() {
+        use ratatui::backend::TestBackend;
+
+        let theme = crate::tui::styles::load_theme("kanagawa");
+        let urls = vec![ServeUrl {
+            label: Some("tailscale".to_string()),
+            url: "http://100.64.0.5:54321/?token=abc123".to_string(),
+        }];
+
+        let mut active_with_help = ServeView::with_state(
+            ServeViewState::active(
+                ServeMode::Tunnel,
+                Some(TunnelTransport::Tailscale),
+                urls.clone(),
+                Some("alpha beta gamma delta".to_string()),
+            ),
+            "alpha beta gamma delta".to_string(),
+        );
+        active_with_help.show_help = true;
+
+        let views = [
+            ServeView::with_state(
+                ServeViewState::ModePicker {
+                    selected: ServeMode::Local,
+                    tunnel_available: true,
+                    local_available: true,
+                    local_primary: "192.168.1.5 (LAN)".to_string(),
+                    flash: Some(("flash".to_string(), Instant::now())),
+                },
+                "p".to_string(),
+            ),
+            ServeView::with_state(
+                ServeViewState::Confirm {
+                    selected: TunnelTransport::Cloudflare,
+                    tailscale: TransportStatus::FunnelNotEnabled,
+                    cloudflare: TransportStatus::Ready,
+                    flash: Some(("flash".to_string(), Instant::now())),
+                },
+                "p".to_string(),
+            ),
+            ServeView::with_state(
+                ServeViewState::starting(ServeMode::Tunnel, Some(TunnelTransport::Tailscale), None),
+                "p".to_string(),
+            ),
+            ServeView::with_state(
+                ServeViewState::active(ServeMode::Local, None, urls, None),
+                "p".to_string(),
+            ),
+            active_with_help,
+            ServeView::with_state(
+                ServeViewState::Error("tailscale funnel failed\nline 2".to_string()),
+                "p".to_string(),
+            ),
+        ];
+
+        for (w, h) in [(0, 0), (1, 1), (2, 2), (4, 4), (10, 5)] {
+            for view in &views {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                terminal
+                    .draw(|frame| view.render(frame, frame.area(), &theme))
+                    .unwrap();
+            }
+        }
     }
 }

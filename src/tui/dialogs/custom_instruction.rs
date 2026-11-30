@@ -4,14 +4,20 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use ratatui_textarea::TextArea;
+use std::cell::RefCell;
 
 use super::DialogResult;
+use crate::tui::components::set_textarea_cursor_position;
 use crate::tui::styles::Theme;
 
 pub struct CustomInstructionDialog {
     focused_zone: usize,   // 0 = text area, 1 = button row
     focused_button: usize, // 0 = Save, 1 = Cancel
-    text_area: TextArea<'static>,
+    /// `RefCell` so `render(&self)` can apply the theme/focus styles in place
+    /// instead of cloning the whole buffer (lines + undo history) per frame.
+    /// `TextArea` already holds `Cell`/`RefCell` internally, so this adds no
+    /// new `!Sync` constraint.
+    text_area: RefCell<TextArea<'static>>,
 }
 
 impl CustomInstructionDialog {
@@ -29,12 +35,12 @@ impl CustomInstructionDialog {
         Self {
             focused_zone: 0,
             focused_button: 0,
-            text_area,
+            text_area: RefCell::new(text_area),
         }
     }
 
     fn get_text(&self) -> String {
-        self.text_area.lines().join("\n")
+        self.text_area.borrow().lines().join("\n")
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<Option<String>> {
@@ -72,7 +78,7 @@ impl CustomInstructionDialog {
             }
 
             _ if self.focused_zone == 0 => {
-                self.text_area.input(key);
+                self.text_area.get_mut().input(key);
                 DialogResult::Continue
             }
 
@@ -82,13 +88,18 @@ impl CustomInstructionDialog {
 
     pub fn handle_paste(&mut self, text: &str) {
         if self.focused_zone == 0 {
-            self.text_area.insert_str(text);
+            self.text_area.get_mut().insert_str(text);
         }
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let dialog_width = (area.width * 70 / 100).max(40).min(area.width);
-        let dialog_height = (area.height * 60 / 100).max(10).min(area.height);
+        // Widen to u32: `area.width * 70` overflows u16 past ~936 columns.
+        let dialog_width = ((u32::from(area.width) * 70 / 100) as u16)
+            .max(40)
+            .min(area.width);
+        let dialog_height = ((u32::from(area.height) * 60 / 100) as u16)
+            .max(10)
+            .min(area.height);
         let dialog_area = super::centered_rect(area, dialog_width, dialog_height);
 
         frame.render_widget(Clear, dialog_area);
@@ -124,38 +135,32 @@ impl CustomInstructionDialog {
             .border_style(Style::default().fg(textarea_border_color));
         let textarea_inner = textarea_block.inner(chunks[0]);
 
-        let mut text_area_clone = self.text_area.clone();
-        text_area_clone.set_block(textarea_block);
-        text_area_clone.set_style(Style::default().fg(theme.text));
+        let mut text_area = self.text_area.borrow_mut();
+        text_area.set_block(textarea_block);
+        text_area.set_style(Style::default().fg(theme.text));
         if self.focused_zone == 0 {
-            text_area_clone
-                .set_cursor_style(Style::default().fg(theme.background).bg(theme.accent));
+            text_area.set_cursor_style(Style::default().fg(theme.background).bg(theme.accent));
         } else {
-            text_area_clone.set_cursor_style(Style::default());
+            text_area.set_cursor_style(Style::default());
         }
 
-        frame.render_widget(&text_area_clone, chunks[0]);
-        if self.focused_zone == 0 && textarea_inner.width > 0 && textarea_inner.height > 0 {
-            let cursor = text_area_clone.screen_cursor();
-            let max_x = textarea_inner
-                .x
-                .saturating_add(textarea_inner.width.saturating_sub(1));
-            let max_y = textarea_inner
-                .y
-                .saturating_add(textarea_inner.height.saturating_sub(1));
-            let cursor_x = textarea_inner
-                .x
-                .saturating_add(cursor.col as u16)
-                .min(max_x);
-            let cursor_y = textarea_inner
-                .y
-                .saturating_add(cursor.row as u16)
-                .min(max_y);
-            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+        frame.render_widget(&*text_area, chunks[0]);
+        if self.focused_zone == 0 {
+            set_textarea_cursor_position(frame, textarea_inner, &text_area);
         }
+        drop(text_area);
 
         // Button row
         let button_area = chunks[1];
+        // The buttons sit on the middle row of the 3-row slot; on a squashed
+        // dialog the slot can be shorter, so stay inside it (and skip the
+        // row entirely when it has no height).
+        let button_row = Rect {
+            x: button_area.x,
+            y: button_area.y + button_area.height.min(2) / 2,
+            width: button_area.width,
+            height: button_area.height.min(1),
+        };
         let button_layout = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -165,12 +170,7 @@ impl CustomInstructionDialog {
                 Constraint::Length(10),
                 Constraint::Fill(1),
             ])
-            .split(Rect {
-                x: button_area.x,
-                y: button_area.y + 1,
-                width: button_area.width,
-                height: 1,
-            });
+            .split(button_row);
 
         let save_style = if self.focused_zone == 1 && self.focused_button == 0 {
             Style::default()
@@ -361,6 +361,21 @@ mod tests {
         match result {
             DialogResult::Submit(Some(text)) => assert_eq!(text, "custom instruction"),
             _ => panic!("Expected Submit(Some(...))"),
+        }
+    }
+
+    #[test]
+    fn render_tiny_and_wide_viewports_do_not_panic() {
+        use crate::tui::styles::load_theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = load_theme("empire");
+        let dialog = CustomInstructionDialog::new(Some("hello\nworld".to_string()));
+        for (w, h) in [(0, 0), (1, 1), (10, 5), (1000, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| dialog.render(f, f.area(), &theme))
+                .unwrap();
         }
     }
 }

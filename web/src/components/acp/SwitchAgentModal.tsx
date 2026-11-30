@@ -43,7 +43,9 @@ const PREFERRED_FALLBACK = "codex";
 export function SwitchAgentModal({ open, sessionId, currentAgent, onClose, onPrefill, trigger = "manual" }: Props) {
   const [agents, setAgents] = useState<AcpAgentInfo[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  // Seed from `open` so a dialog mounted already-open shows the loading
+  // state on first paint instead of flashing "no agents" / an error.
+  const [loading, setLoading] = useState(open);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -99,6 +101,16 @@ export function SwitchAgentModal({ open, sessionId, currentAgent, onClose, onPre
     };
   }, [open, currentAgent, rateLimited, depKey]);
 
+  // Abort an in-flight handoff when the dialog unmounts or is re-pointed at
+  // another session, so a late switch/primer response can't prefill the
+  // wrong composer or set state on an unmounted component.
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [sessionId]);
+
   // Escape closes; while submitting we don't dismiss so a half-completed
   // switch can finish without leaving the UI in an unknown state.
   useEffect(() => {
@@ -126,16 +138,19 @@ export function SwitchAgentModal({ open, sessionId, currentAgent, onClose, onPre
 
   const handleConfirm = async () => {
     if (!selected) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setSubmitting(true);
     setError(null);
     try {
       const result = await switchAcpAgent(sessionId, selected, null, rateLimited ? "rate_limited" : "manual");
+      // Unmounted / session changed while the switch was in flight.
+      if (controller.signal.aborted) return;
       if (!result) {
         setError("Switch failed: server returned no response.");
         return;
       }
-      const controller = new AbortController();
-      abortRef.current = controller;
       const primer = await fetchContextPrimer(sessionId, result.before_seq, controller.signal);
       if (controller.signal.aborted) return;
       const recap = primer?.primer?.trim() ?? "";
@@ -150,9 +165,11 @@ export function SwitchAgentModal({ open, sessionId, currentAgent, onClose, onPre
       onPrefill(prefill);
       onClose();
     } catch (e) {
+      if (controller.signal.aborted) return;
       setError(e instanceof Error ? e.message : "Switch failed.");
     } finally {
-      setSubmitting(false);
+      if (abortRef.current === controller) abortRef.current = null;
+      if (!controller.signal.aborted) setSubmitting(false);
     }
   };
 

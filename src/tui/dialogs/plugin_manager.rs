@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use tokio::sync::oneshot;
@@ -54,6 +54,10 @@ struct Details {
 struct Progress {
     title: String,
     log_path: PathBuf,
+    /// Cached tail of `log_path`, refreshed by [`PluginManagerDialog::tick`]
+    /// while running and once more on completion so `render_progress` does
+    /// zero disk I/O.
+    log_lines: Vec<String>,
     /// `None` while running; the final outcome line once done.
     done: Option<Result<String, String>>,
 }
@@ -179,6 +183,21 @@ const PROGRESS_TAIL_LINES: usize = 30;
 /// How far back in the log file the tail reads. Build output can grow to
 /// megabytes; only the end is ever shown.
 const PROGRESS_TAIL_BYTES: u64 = 16 * 1024;
+
+/// Horizontal columns consumed by `draw_popup`'s bordered, padded block:
+/// `Borders::ALL` (2 cols) + `Padding::horizontal(1)` (2 cols).
+const POPUP_HORIZONTAL_CHROME: u16 = 4;
+
+/// Join distinct UI slot names in first-seen order, or `None` when empty.
+fn distinct_ui_slots<'a>(slots: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut unique: Vec<&'a str> = Vec::new();
+    for slot in slots {
+        if !unique.contains(&slot) {
+            unique.push(slot);
+        }
+    }
+    (!unique.is_empty()).then(|| unique.join(", "))
+}
 
 /// Append the changelog to a review popup's lines: release notes or commit
 /// subjects, or a single "unavailable" / "none" line. The rendered body is
@@ -687,7 +706,15 @@ impl PluginManagerDialog {
                 KeyCode::Backspace => {
                     self.discover_query.pop();
                 }
-                KeyCode::Char(c) => self.discover_query.push(c),
+                // Only plain text edits the filter; chords like Ctrl+C or Alt+x
+                // must not append their letter to the query.
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.discover_query.push(c);
+                }
                 _ => {}
             }
             return DialogResult::Continue;
@@ -925,6 +952,7 @@ impl PluginManagerDialog {
         self.open_popup(Popup::Progress(Progress {
             title: format!(" Updating {id} "),
             log_path,
+            log_lines: Vec::new(),
             done: None,
         }));
         self.loading = Some("Updating…");
@@ -1013,6 +1041,7 @@ impl PluginManagerDialog {
         self.open_popup(Popup::Progress(Progress {
             title: format!(" Installing {} ", consent.id),
             log_path,
+            log_lines: Vec::new(),
             done: None,
         }));
         self.loading = Some("Installing…");
@@ -1050,7 +1079,12 @@ impl PluginManagerDialog {
             self.reload();
         }
         match &mut self.popup {
-            Some(Popup::Progress(progress)) => progress.done = Some(result),
+            Some(Popup::Progress(progress)) => {
+                // Final tail read before stopping polling so lines flushed just
+                // as the operation completed are shown in the finished popup.
+                progress.log_lines = read_log_tail(&progress.log_path, PROGRESS_TAIL_LINES);
+                progress.done = Some(result);
+            }
             _ => match result {
                 Ok(message) => self.info = Some(message),
                 Err(message) => self.error = Some(message),
@@ -1058,9 +1092,24 @@ impl PluginManagerDialog {
         }
     }
 
-    /// Poll an in-flight task. Returns true when the result landed (the host
-    /// should redraw). Called from the event-loop tick.
+    /// Poll an in-flight task (and, while a progress popup is running, refresh
+    /// its cached log tail). Returns true when visible state changed and the
+    /// host should redraw. Called from the event-loop tick.
     pub fn tick(&mut self) -> bool {
+        let mut changed = self.poll_pending();
+        if let Some(Popup::Progress(progress)) = &mut self.popup {
+            if progress.done.is_none() {
+                let tail = read_log_tail(&progress.log_path, PROGRESS_TAIL_LINES);
+                if tail != progress.log_lines {
+                    progress.log_lines = tail;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn poll_pending(&mut self) -> bool {
         use oneshot::error::TryRecvError;
         let Some(pending) = &mut self.pending else {
             return false;
@@ -1426,15 +1475,9 @@ impl PluginManagerDialog {
                 )));
             }
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
+        if let Some(slots) = distinct_ui_slots(consent.ui.iter().map(|u| u.slot.as_str())) {
             lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
+                format!("UI slots: {slots}"),
                 Style::default().fg(theme.dimmed),
             )));
         }
@@ -1515,15 +1558,9 @@ impl PluginManagerDialog {
                 )));
             }
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
+        if let Some(slots) = distinct_ui_slots(consent.ui.iter().map(|u| u.slot.as_str())) {
             lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
+                format!("UI slots: {slots}"),
                 Style::default().fg(theme.dimmed),
             )));
         }
@@ -1586,15 +1623,9 @@ impl PluginManagerDialog {
                 )));
             }
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
+        if let Some(slots) = distinct_ui_slots(consent.ui.iter().map(|u| u.slot.as_str())) {
             lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
+                format!("UI slots: {slots}"),
                 Style::default().fg(theme.dimmed),
             )));
         }
@@ -1790,13 +1821,16 @@ impl PluginManagerDialog {
     }
 
     fn render_progress(&self, f: &mut Frame, area: Rect, theme: &Theme, progress: &Progress) {
-        let mut lines: Vec<Line> = Vec::new();
-        for line in read_log_tail(&progress.log_path, PROGRESS_TAIL_LINES) {
-            lines.push(Line::from(Span::styled(
-                line,
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+        let lines: Vec<Line> = progress
+            .log_lines
+            .iter()
+            .map(|line| {
+                Line::from(Span::styled(
+                    line.as_str(),
+                    Style::default().fg(theme.dimmed),
+                ))
+            })
+            .collect();
         // Status and keys live in the pinned footer so a long log tail (or a
         // long error) can never push them off screen.
         let mut footer: Vec<Line> = Vec::new();
@@ -1874,7 +1908,7 @@ impl PluginManagerDialog {
             return;
         }
         let width = area.width.clamp(1, 72);
-        let inner_width = width.saturating_sub(2).max(1);
+        let inner_width = width.saturating_sub(POPUP_HORIZONTAL_CHROME).max(1);
         let body_rows = wrapped_rows_total(&body, inner_width);
         // The footer is pinned in full, but a pathological one (a long error
         // chain) may never starve the body of its half of the popup.
@@ -1988,15 +2022,11 @@ impl PluginManagerDialog {
                 // Disclose the dashboard UI slots the plugin renders into, so the
                 // manager shows that a plugin modifies the UI (#2366). Distinct
                 // slot names only; ids are in the details popup (Enter).
-                if !row.ui_contributions.is_empty() {
-                    let mut slots: Vec<&str> = Vec::new();
-                    for u in &row.ui_contributions {
-                        if !slots.contains(&u.slot.as_str()) {
-                            slots.push(u.slot.as_str());
-                        }
-                    }
+                if let Some(slots) =
+                    distinct_ui_slots(row.ui_contributions.iter().map(|u| u.slot.as_str()))
+                {
                     spans.push(Span::styled(
-                        format!("ui: {}", slots.join(", ")),
+                        format!("ui: {slots}"),
                         Style::default().fg(theme.dimmed),
                     ));
                 }
@@ -2194,5 +2224,410 @@ mod wrapped_rows_tests {
     fn totals_sum_per_line() {
         let lines = [line("alpha bravo"), line(""), line("x")];
         assert_eq!(wrapped_rows_total(&lines, 7), 4);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::view::{PluginView, UiContributionView};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn plugin_row(id: &str, builtin: bool, enabled: bool) -> PluginView {
+        PluginView {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "1.0.0".to_string(),
+            description: format!("desc for {id}"),
+            icon: None,
+            icon_asset_url: None,
+            enabled,
+            builtin,
+            validation: if builtin { "builtin" } else { "community" }.to_string(),
+            source: (!builtin).then(|| format!("gh:example/{id}")),
+            capabilities: Vec::new(),
+            ui_contributions: Vec::new(),
+            granted: true,
+            needs_reapproval: false,
+        }
+    }
+
+    fn discovery_row(slug: &str) -> DiscoveryResult {
+        DiscoveryResult {
+            slug: slug.to_string(),
+            html_url: format!("https://github.com/{slug}"),
+            description: Some(format!("plugin {slug}")),
+            stars: 42,
+            badge: DiscoveryBadge::Unvetted,
+            featured: false,
+            install_command: format!("aoe plugin install {slug}"),
+            source_avatar_url: String::new(),
+        }
+    }
+
+    fn test_dialog(rows: Vec<PluginView>) -> PluginManagerDialog {
+        PluginManagerDialog {
+            rows,
+            load_errors: Vec::new(),
+            selected: 0,
+            error: None,
+            info: None,
+            mutated: false,
+            embedded: false,
+            has_settings_pane: false,
+            mode: Mode::Browse,
+            pending: None,
+            loading: None,
+            updates: HashMap::new(),
+            discover_rows: Vec::new(),
+            discover_selected: 0,
+            discover_query: String::new(),
+            query_editing: false,
+            pending_plugin: None,
+            popup: None,
+            popup_scroll: Cell::new(0),
+            popup_user_scrolled: false,
+        }
+    }
+
+    fn render_to_string(dialog: &PluginManagerDialog, w: u16, h: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        terminal
+            .draw(|f| dialog.render(f, f.area(), &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn browse_navigation_and_actions() {
+        let mut dialog = test_dialog(vec![
+            plugin_row("builtin.one", true, true),
+            plugin_row("ext.two", false, false),
+        ]);
+        assert!(!dialog.captures_input());
+        assert_eq!(
+            dialog.selected().map(|r| r.id.as_str()),
+            Some("builtin.one")
+        );
+
+        // Navigation clamps at bounds.
+        dialog.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(dialog.selected, 0);
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(dialog.selected, 1);
+        dialog.handle_key(key(KeyCode::Down));
+        assert_eq!(dialog.selected, 1);
+        dialog.handle_key(key(KeyCode::Up));
+        assert_eq!(dialog.selected, 0);
+
+        // Builtin cannot be uninstalled.
+        dialog.handle_key(key(KeyCode::Char('x')));
+        assert!(dialog.popup.is_none());
+        assert!(dialog
+            .info
+            .as_deref()
+            .is_some_and(|m| m.contains("builtin")));
+
+        // Plugin not needing approval reports info without opening a popup.
+        dialog.handle_key(key(KeyCode::Char('a')));
+        assert!(dialog.popup.is_none());
+        assert!(dialog
+            .info
+            .as_deref()
+            .is_some_and(|m| m.contains("does not need approval")));
+
+        // External plugin opens ConfirmUninstall; popup captures input; `n` closes it.
+        dialog.handle_key(key(KeyCode::Char('j')));
+        dialog.handle_key(key(KeyCode::Char('x')));
+        assert!(matches!(
+            dialog.popup,
+            Some(Popup::ConfirmUninstall { ref id }) if id == "ext.two"
+        ));
+        assert!(dialog.captures_input());
+        dialog.handle_key(key(KeyCode::Char('n')));
+        assert!(dialog.popup.is_none());
+        assert!(!dialog.captures_input());
+
+        // Helper methods for settings integration.
+        dialog.set_row_enabled("ext.two", true);
+        assert!(dialog.rows[1].enabled);
+        assert!(dialog.select_plugin_owning_ident("plugin:builtin.one.enabled"));
+        assert_eq!(dialog.selected, 0);
+        assert!(!dialog.select_plugin_owning_ident("other:key"));
+
+        // Esc / q close the browse dialog.
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancel
+        ));
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Char('q'))),
+            DialogResult::Cancel
+        ));
+    }
+
+    #[test]
+    fn discover_navigation_and_filter_modifier_guard() {
+        let mut dialog = test_dialog(vec![plugin_row("builtin.one", true, true)]);
+        dialog.mode = Mode::Discover;
+        dialog.discover_rows = vec![
+            discovery_row("gh:acme/first"),
+            discovery_row("gh:acme/second"),
+        ];
+        assert!(dialog.captures_input());
+
+        // Discover list navigation.
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(dialog.discover_selected, 1);
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(dialog.discover_selected, 1);
+        dialog.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(dialog.discover_selected, 0);
+
+        // `/` activates filter editing.
+        dialog.handle_key(key(KeyCode::Char('/')));
+        assert!(dialog.query_editing);
+
+        // Plain and Shift characters enter the filter; Ctrl and Alt chords do not.
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        dialog.handle_key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(dialog.discover_query, "");
+
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        dialog.handle_key(key(KeyCode::Char('i')));
+        dialog.handle_key(key(KeyCode::Char('t')));
+        dialog.handle_key(key(KeyCode::Char('z')));
+        dialog.handle_key(key(KeyCode::Backspace));
+        assert_eq!(dialog.discover_query, "Git");
+
+        // Esc exits query editing while staying in Discover mode.
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Esc)),
+            DialogResult::Continue
+        ));
+        assert!(!dialog.query_editing);
+        assert!(dialog.mode == Mode::Discover);
+
+        // Esc / q in Discover mode returns to Browse (Continue, not Cancel).
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Char('q'))),
+            DialogResult::Continue
+        ));
+        assert!(dialog.mode == Mode::Browse);
+    }
+
+    #[test]
+    fn popup_scroll_and_progress_dismissal() {
+        let mut dialog = test_dialog(Vec::new());
+        dialog.open_popup(Popup::Progress(Progress {
+            title: " Updating ext ".into(),
+            log_path: PathBuf::from("/nonexistent/test.log"),
+            log_lines: vec!["line 1".into(), "line 2".into()],
+            done: None,
+        }));
+
+        // j/k scroll and mark popup_user_scrolled.
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(dialog.popup_scroll.get(), 1);
+        assert!(dialog.popup_user_scrolled);
+        dialog.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(dialog.popup_scroll.get(), 0);
+
+        // While running, q and Enter do not dismiss Progress; Esc hides it.
+        dialog.handle_key(key(KeyCode::Char('q')));
+        assert!(dialog.popup.is_some());
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.popup.is_some());
+        dialog.handle_key(key(KeyCode::Esc));
+        assert!(dialog.popup.is_none());
+
+        // Once done, q / Enter / Esc all dismiss Progress.
+        for dismiss_key in [KeyCode::Char('q'), KeyCode::Enter, KeyCode::Esc] {
+            dialog.open_popup(Popup::Progress(Progress {
+                title: " Done ".into(),
+                log_path: PathBuf::from("/nonexistent/test.log"),
+                log_lines: Vec::new(),
+                done: Some(Ok("Updated ext.".into())),
+            }));
+            dialog.handle_key(key(dismiss_key));
+            assert!(dialog.popup.is_none());
+        }
+    }
+
+    #[test]
+    fn progress_log_tail_polls_in_tick_and_caches_for_render() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("job.log");
+        std::fs::write(&log_path, "step 1\n").unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        let mut dialog = test_dialog(Vec::new());
+        dialog.pending = Some(Pending::Apply(rx));
+        dialog.open_popup(Popup::Progress(Progress {
+            title: " Updating demo ".into(),
+            log_path: log_path.clone(),
+            log_lines: Vec::new(),
+            done: None,
+        }));
+
+        // First tick populates cache and signals redraw; unchanged tick is a no-op.
+        assert!(dialog.tick());
+        assert!(!dialog.tick());
+
+        // Mutating the log file without calling tick() does not show in render:
+        // render_progress reads only the cached lines.
+        std::fs::write(&log_path, "step 1\nstep 2 unpolled\n").unwrap();
+        let screen = render_to_string(&dialog, 80, 24);
+        assert!(screen.contains("step 1"));
+        assert!(!screen.contains("step 2 unpolled"));
+
+        // Next tick picks up the new line.
+        assert!(dialog.tick());
+        let screen = render_to_string(&dialog, 80, 24);
+        assert!(screen.contains("step 2 unpolled"));
+
+        // Completing the task triggers a final tail read so the last flushed
+        // lines appear even if no running tick saw them first.
+        std::fs::write(&log_path, "step 1\nstep 2 unpolled\nfinal flush\n").unwrap();
+        tx.send(Err("build failed".into())).unwrap();
+        assert!(dialog.tick());
+        match &dialog.popup {
+            Some(Popup::Progress(p)) => {
+                assert!(p.done.is_some());
+                assert_eq!(
+                    p.log_lines,
+                    vec!["step 1", "step 2 unpolled", "final flush"]
+                );
+            }
+            _ => panic!("expected finished progress popup"),
+        }
+        let screen = render_to_string(&dialog, 80, 24);
+        assert!(screen.contains("final flush"));
+        assert!(screen.contains("build failed"));
+
+        // After completion, further disk writes are never polled by tick().
+        std::fs::write(&log_path, "after done\n").unwrap();
+        assert!(!dialog.tick());
+        match &dialog.popup {
+            Some(Popup::Progress(p)) => {
+                assert_eq!(
+                    p.log_lines,
+                    vec!["step 1", "step 2 unpolled", "final flush"]
+                );
+            }
+            _ => panic!("expected finished progress popup"),
+        }
+    }
+
+    #[test]
+    fn draw_popup_accounts_for_horizontal_padding_in_height() {
+        let dialog = test_dialog(Vec::new());
+        let backend = ratatui::backend::TestBackend::new(20, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+
+        // In a 20-col area: width = 20, Borders::ALL (2) + Padding::horizontal(1) (2)
+        // leave 16 usable inner cols. "abcdefghij klmnop" is 17 cols: it would
+        // fit on 1 row in 18 cols (ignoring padding) but wraps onto 2 rows in 16 cols.
+        terminal
+            .draw(|f| {
+                dialog.draw_popup(
+                    f,
+                    f.area(),
+                    &theme,
+                    PopupContent {
+                        body: vec![Line::from("abcdefghij klmnop")],
+                        footer: vec![Line::from("esc close")],
+                        follow_tail: false,
+                        title: " Test ",
+                    },
+                );
+            })
+            .unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rendered.contains("abcdefghij"),
+            "first wrapped row missing: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("klmnop"),
+            "second wrapped row clipped because padding was omitted from height estimate: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("esc close"),
+            "footer missing: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn distinct_ui_slots_preserves_order_and_dedups() {
+        assert_eq!(distinct_ui_slots(std::iter::empty::<&str>()), None);
+        assert_eq!(
+            distinct_ui_slots(["sidebar", "topbar", "sidebar", "footer"]),
+            Some("sidebar, topbar, footer".to_string())
+        );
+    }
+
+    #[test]
+    fn renders_at_tiny_sizes_without_panicking() {
+        let mut row = plugin_row("ext.demo", false, true);
+        row.ui_contributions = vec![
+            UiContributionView {
+                slot: "sidebar".into(),
+                id: "a".into(),
+            },
+            UiContributionView {
+                slot: "sidebar".into(),
+                id: "b".into(),
+            },
+        ];
+        let mut dialog = test_dialog(vec![row]);
+        dialog.discover_rows = vec![discovery_row("gh:acme/demo")];
+
+        for (w, h) in [(0, 0), (1, 1), (10, 5), (40, 12)] {
+            dialog.mode = Mode::Browse;
+            dialog.popup = None;
+            render_to_string(&dialog, w, h);
+
+            dialog.mode = Mode::Discover;
+            render_to_string(&dialog, w, h);
+
+            dialog.mode = Mode::Browse;
+            dialog.open_popup(Popup::ConfirmUninstall {
+                id: "ext.demo".into(),
+            });
+            render_to_string(&dialog, w, h);
+
+            dialog.open_popup(Popup::Progress(Progress {
+                title: " Installing ext.demo ".into(),
+                log_path: PathBuf::from("/nonexistent/job.log"),
+                log_lines: vec!["building...".into()],
+                done: None,
+            }));
+            render_to_string(&dialog, w, h);
+        }
     }
 }

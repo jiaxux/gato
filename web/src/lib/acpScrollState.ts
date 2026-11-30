@@ -4,11 +4,11 @@
 // when the app was last hidden/closed. Kept separate from the transcript state
 // cache (useAcpSession) because it is component-scroll state, not reducer state.
 
-import { safeGetItem, safeSetItem } from "./safeStorage";
+import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
 const KEY_PREFIX = "aoe:acp-scroll:v1:";
 
-export interface AcpScrollState {
+interface AcpScrollState {
   /** True when the reader was pinned to the bottom (the default). */
   stuck: boolean;
   /** Last scrollTop, used to approximately restore a scrolled-up position. */
@@ -36,5 +36,25 @@ export function loadScrollState(sessionId: string): AcpScrollState | null {
     return { stuck: parsed.stuck, top: parsed.top };
   } catch {
     return null;
+  }
+}
+
+/** Drop saved scroll state for one session (or all sessions when omitted). */
+export function clearScrollState(sessionId?: string): void {
+  if (sessionId !== undefined) {
+    if (!sessionId) return;
+    safeRemoveItem(KEY_PREFIX + sessionId);
+    return;
+  }
+  if (typeof window === "undefined") return;
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(KEY_PREFIX)) toRemove.push(k);
+    }
+    for (const k of toRemove) window.localStorage.removeItem(k);
+  } catch {
+    // ignore
   }
 }

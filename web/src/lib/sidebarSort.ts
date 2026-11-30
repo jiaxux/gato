@@ -254,7 +254,7 @@ const ATTENTION_SINK_RANK = 99;
  *  `compareWorkspacesByAttention`, matching the TUI's `attention_session_key`
  *  where urgent is the primary term and status tier is secondary. */
 export function sessionAttentionRank(s: SessionResponse): number {
-  if (s.archived_at != null || s.snoozed_until != null) {
+  if (s.archived_at != null || s.snoozed_until != null || s.trashed_at != null) {
     return ATTENTION_SINK_RANK;
   }
   switch (s.status) {

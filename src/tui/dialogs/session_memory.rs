@@ -204,10 +204,31 @@ pub enum MemoryTargetResult {
     Selected(String),
 }
 
+/// Most rows the share picker asks for; a shorter terminal gets fewer.
+const MAX_TARGET_ROWS: usize = 10;
+
 pub struct MemoryTargetDialog {
     items: Vec<MemoryTarget>,
     selected: usize,
+    /// Rows the last render actually had room for (at least 1, so paging
+    /// always moves).
     visible_rows: usize,
+    /// First item row shown; kept across frames so moving the selection
+    /// inside the window does not jump the list.
+    offset: usize,
+}
+
+/// Scroll offset that keeps `selected` inside a `visible`-row window,
+/// moving the previous `offset` as little as possible.
+fn keep_visible(offset: usize, selected: usize, visible: usize, len: usize) -> usize {
+    let visible = visible.max(1);
+    let mut offset = offset.min(len.saturating_sub(visible));
+    if selected < offset {
+        offset = selected;
+    } else if selected >= offset + visible {
+        offset = selected + 1 - visible;
+    }
+    offset
 }
 
 impl MemoryTargetDialog {
@@ -216,6 +237,7 @@ impl MemoryTargetDialog {
             items,
             selected: 0,
             visible_rows: 1,
+            offset: 0,
         }
     }
 
@@ -260,10 +282,9 @@ impl MemoryTargetDialog {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let visible = self.items.len().clamp(1, 10);
-        self.visible_rows = visible;
+        let wanted = self.items.len().clamp(1, MAX_TARGET_ROWS);
         let width = area.width.saturating_sub(4).clamp(28, 68);
-        let height = (visible as u16 + 4).min(area.height.max(1));
+        let height = (wanted as u16 + 4).min(area.height.max(1));
         let dialog_area = super::centered_rect(area, width, height);
         frame.render_widget(Clear, dialog_area);
 
@@ -287,6 +308,11 @@ impl MemoryTargetDialog {
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
+        // A short terminal clamps the dialog below its wanted height, so the
+        // row budget is whatever the inner area really has, never the
+        // wanted count (rows past it would be clipped invisibly).
+        let visible = wanted.min(inner.height as usize);
+        self.visible_rows = visible.max(1);
         if self.items.is_empty() {
             frame.render_widget(
                 Paragraph::new("No other session is available.")
@@ -296,11 +322,12 @@ impl MemoryTargetDialog {
             return;
         }
 
-        let offset = if self.selected >= visible {
-            self.selected - visible + 1
-        } else {
-            0
-        };
+        if visible == 0 {
+            return;
+        }
+        self.selected = self.selected.min(self.items.len() - 1);
+        self.offset = keep_visible(self.offset, self.selected, visible, self.items.len());
+        let offset = self.offset;
         let lines: Vec<Line> = self
             .items
             .iter()
@@ -386,5 +413,103 @@ mod tests {
             dialog.handle_key(key(KeyCode::Esc)),
             MemoryTargetResult::Cancel
         ));
+    }
+
+    fn targets(n: usize) -> Vec<MemoryTarget> {
+        (0..n)
+            .map(|i| MemoryTarget {
+                id: format!("id{i}"),
+                title: format!("T{i}"),
+                tool: "claude".into(),
+            })
+            .collect()
+    }
+
+    fn render_target(dialog: &mut MemoryTargetDialog, w: u16, h: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        terminal
+            .draw(|f| dialog.render(f, f.area(), &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        buffer.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    fn render_memory(dialog: &mut SessionMemoryDialog, w: u16, h: u16) {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        terminal
+            .draw(|f| dialog.render(f, f.area(), &theme))
+            .unwrap();
+    }
+
+    #[test]
+    fn renders_at_tiny_sizes_without_panicking() {
+        for (w, h) in [(0, 0), (1, 1), (10, 5), (3, 2), (28, 4), (80, 6), (120, 40)] {
+            for n in [0, 1, 3, 25] {
+                let mut picker = MemoryTargetDialog::new(targets(n));
+                picker.selected = n.saturating_sub(1);
+                render_target(&mut picker, w, h);
+                assert!(picker.visible_rows >= 1);
+            }
+            let mut viewer = SessionMemoryDialog::loading(1, "s".into(), "t".into());
+            render_memory(&mut viewer, w, h);
+            viewer.finish(Err("boom ".repeat(50)));
+            render_memory(&mut viewer, w, h);
+            viewer.handle_key(key(KeyCode::Char('G')));
+            render_memory(&mut viewer, w, h);
+        }
+    }
+
+    #[test]
+    fn visible_rows_follow_the_real_inner_height() {
+        let mut picker = MemoryTargetDialog::new(targets(25));
+        // Tall terminal: the wanted 10 rows fit.
+        render_target(&mut picker, 80, 40);
+        assert_eq!(picker.visible_rows, MAX_TARGET_ROWS);
+        // 8 rows tall: dialog clamps to 8, inner (minus borders) is 6.
+        render_target(&mut picker, 80, 8);
+        assert_eq!(picker.visible_rows, 6);
+        // Few items: rows shrink to the item count.
+        let mut small = MemoryTargetDialog::new(targets(3));
+        render_target(&mut small, 80, 40);
+        assert_eq!(small.visible_rows, 3);
+    }
+
+    #[test]
+    fn selection_stays_visible_on_a_short_terminal() {
+        let mut picker = MemoryTargetDialog::new(targets(25));
+        render_target(&mut picker, 80, 8); // 6 visible rows
+        for _ in 0..9 {
+            picker.handle_key(key(KeyCode::Char('j')));
+        }
+        let screen = render_target(&mut picker, 80, 8);
+        assert!(screen.contains("› T9"), "selected row must be drawn");
+        assert_eq!(picker.offset, 4);
+        // Moving up inside the window keeps the window still.
+        picker.handle_key(key(KeyCode::Char('k')));
+        let screen = render_target(&mut picker, 80, 8);
+        assert!(screen.contains("› T8"));
+        assert_eq!(picker.offset, 4);
+        // Paging uses the real row count.
+        picker.handle_key(key(KeyCode::Char('G')));
+        let screen = render_target(&mut picker, 80, 8);
+        assert!(screen.contains("› T24"));
+        picker.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(picker.selected, 24 - 6);
+        let screen = render_target(&mut picker, 80, 8);
+        assert!(screen.contains("› T18"));
+    }
+
+    #[test]
+    fn keep_visible_moves_minimally() {
+        assert_eq!(keep_visible(0, 0, 5, 10), 0);
+        assert_eq!(keep_visible(0, 7, 5, 10), 3);
+        assert_eq!(keep_visible(3, 4, 5, 10), 3);
+        assert_eq!(keep_visible(3, 1, 5, 10), 1);
+        assert_eq!(keep_visible(9, 2, 5, 3), 0);
+        assert_eq!(keep_visible(0, 0, 0, 0), 0);
     }
 }

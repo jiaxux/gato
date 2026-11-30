@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME, activityToThreadMessages } from "./AcpRuntime";
+import {
+  SUBAGENT_TASK_NAME,
+  TODO_GROUP_NAME,
+  TOOL_GROUP_NAME,
+  activityToThreadMessages,
+  filterSupportedAttachments,
+  type ToolPartArtifact,
+  type ToolPartResult,
+} from "./AcpRuntime";
 import { type ActivityRow, type ToolCall } from "../../lib/acpTypes";
 
 function userRow(text: string, id = "u1"): ActivityRow {
@@ -808,5 +816,172 @@ describe("activityToThreadMessages; conversation summary (#2808)", () => {
     // Each body line is quoted so the whole block renders as one callout.
     expect(text).toContain("> - fixed the login bug");
     expect(text).toContain("> - next: wire the UI");
+  });
+});
+
+describe("activityToThreadMessages; structured diffs (#1721) & output media (#1818)", () => {
+  const sampleDiff = [{ path: "src/app.ts", old_text: "const x = 1;", new_text: "const x = 2;" }];
+  const sampleOutput = [
+    { kind: "image" as const, data: "iVBORw0KGgo=", mime_type: "image/png" },
+  ];
+
+  it("forwards tool.diffs via artifact and row.output via result on top-level tool calls without bloating argsText", () => {
+    const start: ActivityRow = {
+      id: "start-e1",
+      kind: "tool_start",
+      text: "Edit",
+      toolCallId: "e1",
+      tool: {
+        id: "e1",
+        name: "Edit",
+        kind: "edit",
+        args_preview: JSON.stringify({ file_path: "src/app.ts" }),
+        started_at: "2026-05-12T00:00:00Z",
+        diffs: sampleDiff,
+      },
+      at: "2026-05-12T00:00:00Z",
+    };
+    const done: ActivityRow = {
+      id: "done-e1",
+      kind: "tool_complete",
+      text: "ok",
+      toolCallId: "e1",
+      output: sampleOutput,
+      at: "2026-05-12T00:00:01Z",
+    };
+    const messages = activityToThreadMessages([userRow("patch"), start, done], false);
+    const assistant = messages.find((m) => m.role === "assistant")!;
+    const parts = assistant.content as Array<{
+      type: string;
+      argsText?: string;
+      result?: ToolPartResult;
+      artifact?: ToolPartArtifact;
+    }>;
+    const part = parts.find((p) => p.type === "tool-call")!;
+    expect(part.artifact?.diffs).toEqual(sampleDiff);
+    expect(part.result?.output).toEqual(sampleOutput);
+    expect(part.argsText).not.toContain("const x = 2;");
+    expect(part.argsText).not.toContain("iVBORw0KGgo=");
+  });
+
+  it("forwards diffs & output on grouped tool calls via artifact.children without serializing them into argsText", () => {
+    const rows: ActivityRow[] = [
+      userRow("investigate and patch"),
+      toolStart("r1", "read"),
+      { id: "done-r1", kind: "tool_complete", text: "ok", toolCallId: "r1", at: "2026-05-12T00:00:01Z" },
+      toolStart("r2", "read"),
+      { id: "done-r2", kind: "tool_complete", text: "ok", toolCallId: "r2", at: "2026-05-12T00:00:02Z" },
+      {
+        id: "start-e3",
+        kind: "tool_start",
+        text: "Edit",
+        toolCallId: "e3",
+        tool: {
+          id: "e3",
+          name: "Edit",
+          kind: "edit",
+          args_preview: JSON.stringify({ file_path: "src/app.ts" }),
+          started_at: "2026-05-12T00:00:02Z",
+          diffs: sampleDiff,
+        },
+        at: "2026-05-12T00:00:02Z",
+      },
+      {
+        id: "done-e3",
+        kind: "tool_complete",
+        text: "ok",
+        toolCallId: "e3",
+        output: sampleOutput,
+        at: "2026-05-12T00:00:03Z",
+      },
+    ];
+    const messages = activityToThreadMessages(rows, false);
+    const assistant = messages.find((m) => m.role === "assistant")!;
+    const parts = assistant.content as Array<{
+      type: string;
+      toolName?: string;
+      argsText?: string;
+      artifact?: ToolPartArtifact;
+    }>;
+    const group = parts.find((p) => p.type === "tool-call" && p.toolName === TOOL_GROUP_NAME)!;
+    expect(group).toBeTruthy();
+    expect(group.artifact?.children?.e3?.diffs).toEqual(sampleDiff);
+    expect(group.artifact?.children?.e3?.output).toEqual(sampleOutput);
+    expect(group.argsText).not.toContain("const x = 2;");
+    expect(group.argsText).not.toContain("iVBORw0KGgo=");
+  });
+
+  it("forwards diffs & output on subagent children via artifact.children", () => {
+    const parentRow: ActivityRow = {
+      id: "start-p1",
+      kind: "tool_start",
+      text: "Task",
+      toolCallId: "p1",
+      tool: {
+        id: "p1",
+        name: "Task",
+        kind: "think",
+        args_preview: JSON.stringify({ _aoe_title: "Task" }),
+        started_at: "2026-05-12T00:00:00Z",
+      },
+      at: "2026-05-12T00:00:00Z",
+    };
+    const childRow: ActivityRow = {
+      id: "start-c1",
+      kind: "tool_start",
+      text: "Edit",
+      toolCallId: "c1",
+      tool: {
+        id: "c1",
+        name: "Edit",
+        kind: "edit",
+        args_preview: JSON.stringify({ file_path: "src/app.ts" }),
+        started_at: "2026-05-12T00:00:01Z",
+        parent_tool_call_id: "p1",
+        diffs: sampleDiff,
+      },
+      at: "2026-05-12T00:00:01Z",
+    };
+    const childDone: ActivityRow = {
+      id: "done-c1",
+      kind: "tool_complete",
+      text: "ok",
+      toolCallId: "c1",
+      output: sampleOutput,
+      at: "2026-05-12T00:00:02Z",
+    };
+    const messages = activityToThreadMessages([userRow("go"), parentRow, childRow, childDone], false);
+    const assistant = messages.find((m) => m.role === "assistant")!;
+    const parts = assistant.content as Array<{
+      type: string;
+      toolName?: string;
+      argsText?: string;
+      artifact?: ToolPartArtifact;
+    }>;
+    const subagent = parts.find((p) => p.type === "tool-call" && p.toolName === SUBAGENT_TASK_NAME)!;
+    expect(subagent.artifact?.children?.c1?.diffs).toEqual(sampleDiff);
+    expect(subagent.artifact?.children?.c1?.output).toEqual(sampleOutput);
+    expect(subagent.argsText).not.toContain("iVBORw0KGgo=");
+  });
+});
+
+describe("filterSupportedAttachments", () => {
+  const mixed = [
+    { kind: "image" as const, mimeType: "image/png", dataB64: "AA==", name: "a.png" },
+    { kind: "audio" as const, mimeType: "audio/mpeg", dataB64: "BB==", name: "b.mp3" },
+    { kind: "resource" as const, mimeType: "text/plain", dataB64: "CC==", name: "c.txt" },
+  ];
+
+  it("keeps all attachments before capabilities arrive (caps === null)", () => {
+    expect(filterSupportedAttachments(mixed, null)).toEqual(mixed);
+  });
+
+  it("drops attachment kinds the agent does not advertise", () => {
+    expect(
+      filterSupportedAttachments(mixed, { image: true, audio: false, embeddedContext: false, steering: false }),
+    ).toEqual([mixed[0]]);
+    expect(
+      filterSupportedAttachments(mixed, { image: false, audio: true, embeddedContext: true, steering: false }),
+    ).toEqual([mixed[1], mixed[2]]);
   });
 });

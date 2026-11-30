@@ -15,7 +15,7 @@ pub struct InitArgs {
 }
 
 #[tracing::instrument(target = "cli.init", skip_all)]
-pub async fn run(args: InitArgs) -> Result<()> {
+pub fn run(args: InitArgs) -> Result<()> {
     let path = if args.path.as_os_str() == "." {
         std::env::current_dir()?
     } else {

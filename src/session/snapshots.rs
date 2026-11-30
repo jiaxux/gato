@@ -8,7 +8,7 @@
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Maximum persisted size for a single session's ANSI snapshot (32 KiB).
@@ -117,6 +117,29 @@ pub fn has_visible_content(content: &str) -> bool {
                         i += 1;
                     }
                 }
+                // DCS / SOS / PM / APC strings terminated by ST (ESC \)
+                b'P' | b'X' | b'^' | b'_' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // nF sequences (e.g. VT100 charset designation ESC ( B, ESC ) 0,
+                // DEC double-width ESC # 8): intermediate 0x20..=0x2f followed by
+                // final byte 0x30..=0x7e.
+                0x20..=0x2f => {
+                    i += 1;
+                    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x30..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
                 // Two-byte escape sequence
                 _ => {
                     i += 1;
@@ -124,7 +147,8 @@ pub fn has_visible_content(content: &str) -> bool {
             }
             continue;
         }
-        if !b.is_ascii_whitespace() {
+        // Reject C0 controls (0x00..=0x1f), space (0x20), and DEL (0x7f).
+        if b > 0x20 && b != 0x7f {
             return true;
         }
         i += 1;
@@ -193,11 +217,25 @@ pub fn load_session_snapshot(session_id: &str) -> Option<String> {
 /// blank.
 pub fn load_session_snapshot_in_dir(dir: &Path, session_id: &str) -> Option<String> {
     let path = snapshot_path_in_dir(dir, session_id).ok()?;
-    let file = fs::File::open(&path).ok()?;
+    let mut file = fs::File::open(&path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let start = file_len.saturating_sub(MAX_READ_BYTES);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
     let mut buf = Vec::new();
     file.take(MAX_READ_BYTES).read_to_end(&mut buf).ok()?;
-    let raw = String::from_utf8(buf).ok()?;
-    let trimmed = trim_snapshot_tail(&raw, MAX_SNAPSHOT_BYTES);
+    let mut offset = 0;
+    if start > 0 {
+        // Seeking into the middle of a multi-byte UTF-8 character leaves up to
+        // 3 leading continuation bytes (0b10xx_xxxx). Skip them so valid
+        // oversized UTF-8 snapshots are never discarded as invalid UTF-8.
+        while offset < buf.len() && offset < 3 && (buf[offset] & 0b1100_0000) == 0b1000_0000 {
+            offset += 1;
+        }
+    }
+    let raw = std::str::from_utf8(&buf[offset..]).ok()?;
+    let trimmed = trim_snapshot_tail(raw, MAX_SNAPSHOT_BYTES);
     if !has_visible_content(trimmed) {
         return None;
     }
@@ -386,5 +424,40 @@ mod tests {
         assert!(load_session_snapshot_in_dir(dir.path(), "keep-2").is_some());
         assert!(load_session_snapshot_in_dir(dir.path(), "stale-2").is_none());
         assert!(dir.path().join("README.txt").exists());
+    }
+
+    #[test]
+    fn has_visible_content_ignores_vt100_charset_and_c0_controls() {
+        assert!(!has_visible_content("\x1b(B\x1b[m"));
+        assert!(!has_visible_content(
+            "\x1b)0\x1b#8\x1b[2J\x07\x00\x08\x7f  \n"
+        ));
+        assert!(has_visible_content("\x1b(B\x1b[mhello"));
+        assert!(has_visible_content("\x1b(B日本語"));
+    }
+
+    #[test]
+    fn load_reads_tail_and_handles_utf8_boundary_across_max_read_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.ansi");
+        // Write > 128 KiB where the offset `len - MAX_READ_BYTES` lands inside a
+        // 4-byte emoji, followed by distinct marker text at the very tail.
+        let mut content = String::from("HEAD_SHOULD_NOT_WIN\n");
+        while content.len() < (MAX_READ_BYTES as usize) + 129 {
+            content.push('🚀'); // 4 bytes each
+        }
+        content.push_str("\nTAIL_MARKER_VISIBLE\n");
+        // Offset by 1 byte so `len - MAX_READ_BYTES` splits a 4-byte char.
+        let content = format!("x{content}");
+        fs::write(&path, &content).unwrap();
+
+        let loaded = load_session_snapshot_in_dir(dir.path(), "oversized")
+            .expect("oversized UTF-8 snapshot must load its tail cleanly");
+        assert!(loaded.len() <= MAX_SNAPSHOT_BYTES);
+        assert!(
+            loaded.contains("TAIL_MARKER_VISIBLE"),
+            "loader must return the file tail, not the head"
+        );
+        assert!(!loaded.contains("HEAD_SHOULD_NOT_WIN"));
     }
 }

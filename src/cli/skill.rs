@@ -114,13 +114,10 @@ pub fn run(command: SkillCommands) -> Result<()> {
 fn list(args: SkillListArgs) -> Result<()> {
     let skills = skills_model::discover_all()?;
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "skills": skills,
-                "roots": skills_model::skill_roots(),
-            }))?
-        );
+        super::output::print_json(&serde_json::json!({
+            "skills": skills,
+            "roots": skills_model::skill_roots(),
+        }))?;
         return Ok(());
     }
     if skills.is_empty() {
@@ -145,7 +142,7 @@ fn view(args: SkillViewArgs) -> Result<()> {
     let skill = skills_model::read_skill(&home, &app_dir, &provenance, &args.directory)
         .map_err(skill_error)?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&skill)?);
+        super::output::print_json(&skill)?;
     } else {
         print!("{}", skill.content);
     }
@@ -187,9 +184,10 @@ fn edit_with_editor(
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("SKILL.md");
     std::fs::write(&path, skill.content)?;
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".to_string());
+    let editor = resolve_editor(
+        std::env::var("VISUAL").ok().as_deref(),
+        std::env::var("EDITOR").ok().as_deref(),
+    );
     let mut parts = shell_words::split(&editor).context("failed to parse editor command")?;
     if parts.is_empty() {
         bail!("editor command is empty");
@@ -268,7 +266,7 @@ fn sync(args: SkillSyncArgs) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&outcomes)?);
+        super::output::print_json(&outcomes)?;
     } else if outcomes.is_empty() {
         println!("No Gato-managed skills to share.");
     } else {
@@ -333,6 +331,15 @@ fn skill_error(error: SkillError) -> anyhow::Error {
     }
 }
 
+fn resolve_editor(visual: Option<&str>, editor: Option<&str>) -> String {
+    visual
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| editor.map(str::trim).filter(|v| !v.is_empty()))
+        .unwrap_or("vi")
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +357,15 @@ mod tests {
             }
         );
         assert!(parse_source("unknown").is_err());
+    }
+
+    #[test]
+    fn resolve_editor_falls_back_when_visual_or_editor_is_empty() {
+        assert_eq!(resolve_editor(Some("code -w"), Some("nano")), "code -w");
+        assert_eq!(resolve_editor(Some(""), Some("nano")), "nano");
+        assert_eq!(resolve_editor(Some("   "), Some("vim")), "vim");
+        assert_eq!(resolve_editor(Some(""), Some("")), "vi");
+        assert_eq!(resolve_editor(Some("  "), Some(" \t ")), "vi");
+        assert_eq!(resolve_editor(None, None), "vi");
     }
 }

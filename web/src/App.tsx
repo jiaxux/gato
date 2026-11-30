@@ -15,8 +15,8 @@ import { IDLE_DECAY_WINDOW_MS, isSessionActive } from "./lib/session";
 import { diffSelectionStale } from "./lib/diffSelection";
 import { useSessions } from "./hooks/useSessions";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
-import { clearAcpCache } from "./hooks/useAcpSession";
-import { clearDraft, sweepOrphanDrafts } from "./lib/acpDrafts";
+import { clearAcpCache } from "./lib/acpStateCache";
+import { clearDraft, clearDraftAttachments, sweepOrphanDrafts } from "./lib/acpDrafts";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { safeGetItem, safeRemoveItem } from "./lib/safeStorage";
 import { isAutomatedSession } from "./lib/onboarding";
@@ -41,8 +41,11 @@ import { applyWebFontsToDocument } from "./lib/fontConfig";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { clearStoredComments, sweepOrphanComments } from "./components/diff/comments/storage";
-import { SendCommentsDialog } from "./components/diff/comments/SendCommentsDialog";
+const SendCommentsDialog = lazy(() =>
+  import("./components/diff/comments/SendCommentsDialog").then((m) => ({ default: m.SendCommentsDialog })),
+);
 import { useCommandActions, buildConversationActions, type SessionStateAction } from "./hooks/useCommandActions";
+import type { CommandAction } from "./components/command-palette/types";
 import { usePluginCommands } from "./hooks/usePluginCommands";
 import { buildClientFontSettingsCommands, useSettingsCommands } from "./hooks/useSettingsCommands";
 import { useEdgeSwipe } from "./hooks/useEdgeSwipe";
@@ -141,9 +144,11 @@ import { DockGroups, type DockGroupView } from "./components/DockGroups";
 import { BottomDock } from "./components/BottomDock";
 import { PaneDndController } from "./components/PaneDndController";
 import { visibleToFullIndex, type DropTarget } from "./components/paneDnd";
-import { BackgroundAgentsPanel } from "./components/acp/BackgroundAgentsPanel";
+const BackgroundAgentsPanel = lazy(() =>
+  import("./components/acp/BackgroundAgentsPanel").then((m) => ({ default: m.BackgroundAgentsPanel })),
+);
 import { DiffPane } from "./components/DiffPane";
-import { FilesPane } from "./components/FilesPane";
+const FilesPane = lazy(() => import("./components/FilesPane").then((m) => ({ default: m.FilesPane })));
 const FileContentViewer = lazy(() =>
   import("./components/diff/FileContentViewer").then((m) => ({ default: m.FileContentViewer })),
 );
@@ -166,7 +171,7 @@ const SessionWizard = lazy(() =>
   import("./components/session-wizard/SessionWizard").then((m) => ({ default: m.SessionWizard })),
 );
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
-import type { ProjectInfo, RepoGroup, SessionResponse } from "./lib/types";
+import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
@@ -183,6 +188,9 @@ import { DisconnectBanner } from "./components/DisconnectBanner";
 import { ElevationPrompt } from "./components/ElevationPrompt";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { DashboardUpdateBanner } from "./components/DashboardUpdateBanner";
+
+const EMPTY_WORKSPACES: Workspace[] = [];
+const EMPTY_REPO_GROUPS: RepoGroup[] = [];
 
 // Pre-#1832 per-browser tour-seen flag. Read once on load to migrate users who
 // already dismissed the tour to the backend; no longer written.
@@ -235,15 +243,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loginStatus().then(({ required, authenticated }) => {
+    let active = true;
+    void loginStatus().then(({ required, authenticated }) => {
+      if (!active) return;
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
     });
+    return () => {
+      active = false;
+    };
   }, []);
-
-  useEffect(() => {
-    fetchSettings().then(applyAppSettings);
-  }, [applyAppSettings]);
 
   const handleTokenSuccess = () => {
     setTokenExpired(false);
@@ -294,6 +303,7 @@ export default function App() {
               <AppContent
                 loginRequired={loginRequired}
                 onLogout={handleLogout}
+                onApplySettings={applyAppSettings}
                 onSettingsRefresh={refreshAppSettings}
               />
             </PluginUiProvider>
@@ -324,10 +334,12 @@ function isInsideEditable(target: EventTarget | null): boolean {
 function AppContent({
   loginRequired,
   onLogout,
+  onApplySettings,
   onSettingsRefresh,
 }: {
   loginRequired: boolean;
   onLogout: () => void;
+  onApplySettings: (settings: Record<string, unknown> | null | undefined) => void;
   onSettingsRefresh: () => Promise<void> | void;
 }) {
   useDashboardPresence();
@@ -457,13 +469,19 @@ function AppContent({
     updateRepoAppearance,
     reorderRepoGroups,
   } = useRepoGroups(workspaces, workspaceOrdering, sidebarSortMode, projects, pluginSort);
-  const { groups: sessionGroups, toggleGroupCollapsed } = useSessionGroups(workspaces, sidebarSortMode, pluginSort);
+  // Only run the secondary sidebar-axis grouping hooks when their axis is
+  // active; passing an empty array keeps inactive axes O(1) on every 3s poll.
+  const { groups: sessionGroups, toggleGroupCollapsed } = useSessionGroups(
+    sidebarAxis === "group" ? workspaces : EMPTY_WORKSPACES,
+    sidebarSortMode,
+    pluginSort,
+  );
   // The nested `repo+group` axis reuses the already-built repo groups for
   // its top level (so repo collapse, appearance, and ordering are shared
   // with the repo axis) and splits each repo by `group_path` underneath.
   // See #1720.
   const { groups: nestedGroups, toggleSubgroupCollapsed } = useNestedSidebarGroups(
-    repoGroups,
+    sidebarAxis === "repo+group" ? repoGroups : EMPTY_REPO_GROUPS,
     sidebarSortMode,
     pluginSort,
   );
@@ -475,7 +493,7 @@ function AppContent({
     groups: orgGroups,
     toggleOrgCollapsed,
     toggleRepoCollapsed: toggleOrgRepoCollapsed,
-  } = useOrgGroups(repoGroups);
+  } = useOrgGroups(sidebarAxis === "org" ? repoGroups : EMPTY_REPO_GROUPS);
 
   // The sidebar render path consumes one honest model (SidebarGroup): the
   // repo axis maps in via an adapter, the user-group axis is already in
@@ -574,14 +592,18 @@ function AppContent({
     Record<string, { icon?: string; iconAssetUrl?: string }>
   >({});
   useEffect(() => {
+    let active = true;
     void fetchPlugins().then((res) => {
-      if (!res) return;
+      if (!active || !res) return;
       setPluginIdentityById(
         Object.fromEntries(
           res.plugins.map((p) => [p.id, { icon: p.icon ?? undefined, iconAssetUrl: p.icon_asset_url ?? undefined }]),
         ),
       );
     });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const paneDescriptor = useCallback(
@@ -750,10 +772,6 @@ function AppContent({
   // unit-tested directly.
   const tips = useTips();
   const [showPalette, setShowPalette] = useState(false);
-  // Palette content-search query (#2515); declared here so the keyboard
-  // handlers below can clear it on close/toggle. Consumed lower down by
-  // useConversationSearch.
-  const [paletteQuery, setPaletteQuery] = useState("");
   // Session id awaiting a snooze duration from the palette's "Snooze…" action;
   // drives the shared SnoozeModal. Null when no snooze is in flight.
   const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
@@ -859,12 +877,11 @@ function AppContent({
   }, [unreadIndicatorEnabled, activeSessionId, activeSession?.unread]);
 
   // Derive selectedFile/rightPanelView/pickerOpen/pairedMounted resets
-  // during render to satisfy
-  // react-you-might-not-need-an-effect/no-adjust-state-on-prop-change
-  // and react-hooks/set-state-in-effect.
-  const prevActiveSessionIdRef = useRef(activeSessionId);
-  if (activeSessionId !== prevActiveSessionIdRef.current) {
-    prevActiveSessionIdRef.current = activeSessionId;
+  // during render using state (not a ref mutation during render) to satisfy
+  // react-you-might-not-need-an-effect and StrictMode render purity.
+  const [trackedActiveSessionId, setTrackedActiveSessionId] = useState(activeSessionId);
+  if (activeSessionId !== trackedActiveSessionId) {
+    setTrackedActiveSessionId(activeSessionId);
     setRightPanelView("agent");
     setPickerOpen(false);
     setPairedMounted(false);
@@ -965,6 +982,27 @@ function AppContent({
     [isCoarse],
   );
 
+  // iOS does not permit a session's asynchronously mounted terminal input to
+  // inherit a sidebar tap's keyboard authorization. Keep focus on the
+  // persistent keyboard proxy (or close it for non-structured Claude on iOS,
+  // #3285) until the selected surface can receive it.
+  const focusSelectedSession = useCallback(
+    (picked: SessionResponse | undefined) => {
+      if (isCoarse) {
+        if (picked?.tool === "claude" && picked.view !== "structured") {
+          closeKeyboardProxy();
+        } else if (webSettings.autoOpenKeyboard) {
+          focusKeyboardProxy();
+          if (picked?.view === "structured") setPendingTerminalFocus("composer");
+        }
+      } else {
+        focusKeyboardProxy();
+        focusAgentInput(picked);
+      }
+    },
+    [isCoarse, webSettings.autoOpenKeyboard, focusAgentInput],
+  );
+
   const handleSelectSession = useCallback(
     (sessionId: string) => {
       const ws = workspaces.find((w) => w.sessions.some((s) => s.id === sessionId));
@@ -972,30 +1010,11 @@ function AppContent({
         const picked = ws.sessions.find((s) => s.id === sessionId);
         transitionKeyboardProxy(sessionId);
         navigate(`/session/${encodeURIComponent(sessionId)}`);
-        // iOS does not permit a session's asynchronously mounted terminal
-        // input to inherit this sidebar tap's keyboard authorization. The
-        // persistent keyboard input keeps the gesture-authorized focus while
-        // a terminal is starting; the terminal consumes its input directly
-        // rather than attempting a second, unreliable focus transfer.
-        if (isCoarse) {
-          // Claude's alternate-screen startup still loses the first keyboard
-          // input on iOS (#3285). Start it as a monitoring view until that
-          // separate transport race is fixed; other terminal agents remain
-          // safe to auto-open.
-          if (picked?.tool === "claude" && picked.view !== "structured") {
-            closeKeyboardProxy();
-          } else if (webSettings.autoOpenKeyboard) {
-            focusKeyboardProxy();
-            if (picked?.view === "structured") setPendingTerminalFocus("composer");
-          }
-        } else {
-          focusKeyboardProxy();
-          focusAgentInput(picked);
-        }
+        focusSelectedSession(picked);
         if (window.innerWidth < 768) setSidebarOpen(false);
       }
     },
-    [navigate, workspaces, focusAgentInput, isCoarse, transitionKeyboardProxy, webSettings.autoOpenKeyboard],
+    [navigate, workspaces, focusSelectedSession, transitionKeyboardProxy],
   );
 
   const handleSelectWorkspace = useCallback(
@@ -1007,19 +1026,7 @@ function AppContent({
         if (picked) {
           transitionKeyboardProxy(picked.id);
           navigate(`/session/${encodeURIComponent(picked.id)}`);
-          // See handleSelectSession: keep focus on the persistent keyboard input
-          // until the selected surface can receive it.
-          if (isCoarse) {
-            if (picked.tool === "claude" && picked.view !== "structured") {
-              closeKeyboardProxy();
-            } else if (webSettings.autoOpenKeyboard) {
-              focusKeyboardProxy();
-              if (picked.view === "structured") setPendingTerminalFocus("composer");
-            }
-          } else {
-            focusKeyboardProxy();
-            focusAgentInput(picked);
-          }
+          focusSelectedSession(picked);
         } else {
           transitionKeyboardProxy(null);
           navigate("/");
@@ -1029,15 +1036,7 @@ function AppContent({
         setSidebarOpen(false);
       }
     },
-    [
-      workspaces,
-      idleDecayWindowMs,
-      transitionKeyboardProxy,
-      navigate,
-      isCoarse,
-      webSettings.autoOpenKeyboard,
-      focusAgentInput,
-    ],
+    [workspaces, idleDecayWindowMs, transitionKeyboardProxy, navigate, focusSelectedSession],
   );
 
   // In-app toast forwarded from the service worker sets this event when
@@ -1154,6 +1153,7 @@ function AppContent({
       purgeLocal: (id) => {
         clearAcpCache(id);
         clearDraft(id);
+        clearDraftAttachments(id);
         clearStoredComments(id);
       },
       navigateHome: () => navigate("/"),
@@ -1201,6 +1201,7 @@ function AppContent({
             purgeLocal: (id) => {
               clearAcpCache(id);
               clearDraft(id);
+              clearDraftAttachments(id);
               clearStoredComments(id);
             },
             navigateHome: () => navigate("/"),
@@ -1560,9 +1561,10 @@ function AppContent({
   }, [serverAbout?.read_only]);
 
   const handleCloneFromUrl = useCallback(() => {
+    if (serverAbout?.read_only) return;
     setWizardPrefill({ initialTab: "clone" });
     setShowSessionWizard(true);
-  }, []);
+  }, [serverAbout?.read_only]);
 
   const handleToggleTerminalFocus = useCallback(() => {
     if (!activeSessionId) return;
@@ -1634,21 +1636,35 @@ function AppContent({
   }, [activeSessionId, singlePane, paneLayout, openTab, activateTab, selectedFilePath]);
 
   // Flattened, display-ordered session ids plus the subset needing attention,
-  // sourced from the same sidebar model the user sees so jump-to-next follows
-  // the visible order under any sort or axis.
+  // sourced from the active sidebar axis so jump-to-next follows the visible
+  // order under any sort or axis.
   const attentionJump = useMemo(() => {
     const orderedIds: string[] = [];
+    const seen = new Set<string>();
     const attention = new Set<string>();
-    for (const g of sidebarGroups) {
+    const visitGroup = (g: SidebarGroup) => {
       for (const v of g.workspaces) {
         for (const s of v.workspace.sessions) {
+          if (seen.has(s.id)) continue;
+          seen.add(s.id);
           orderedIds.push(s.id);
           if (sessionNeedsAttention(s)) attention.add(s.id);
         }
       }
+    };
+    if (sidebarAxis === "repo+group") {
+      for (const ng of nestedGroups) {
+        for (const sg of ng.subgroups) visitGroup(sg);
+      }
+    } else if (sidebarAxis === "org") {
+      for (const og of orgGroups) {
+        for (const r of og.repos) visitGroup(r);
+      }
+    } else {
+      for (const g of sidebarGroups) visitGroup(g);
     }
     return { orderedIds, attention };
-  }, [sidebarGroups]);
+  }, [sidebarAxis, nestedGroups, orgGroups, sidebarGroups]);
 
   const handleJumpToAttention = useCallback(() => {
     const next = nextAttentionSessionId(attentionJump.orderedIds, attentionJump.attention, activeSessionId);
@@ -1681,6 +1697,22 @@ function AppContent({
             setShowFleet(false);
             return;
           }
+          if (snoozeTargetId) {
+            setSnoozeTargetId(null);
+            return;
+          }
+          if (sendDialogOpen) {
+            setSendDialogOpen(false);
+            return;
+          }
+          if (switchViewTarget) {
+            setSwitchViewTarget(null);
+            return;
+          }
+          if (projectForm) {
+            setProjectForm(null);
+            return;
+          }
           if (deletingWorkspaceId) {
             setDeletingWorkspaceId(null);
             return;
@@ -1691,7 +1723,6 @@ function AppContent({
           }
           if (showPalette) {
             setShowPalette(false);
-            setPaletteQuery("");
             return;
           }
           setShowSessionWizard(false);
@@ -1703,7 +1734,6 @@ function AppContent({
         onHelp: () => setShowHelp((h) => !h),
         onSettings: () => (showSettings ? handleCloseSettings() : navigate("/settings")),
         onPalette: () => {
-          setPaletteQuery("");
           setShowPalette((p) => !p);
         },
         onToggleSidebar: () => setSidebarOpen((o) => !o),
@@ -1717,6 +1747,10 @@ function AppContent({
         showFleet,
         askAgentSeed,
         showAgentChat,
+        snoozeTargetId,
+        sendDialogOpen,
+        switchViewTarget,
+        projectForm,
         deletingWorkspaceId,
         stoppingWorkspaceId,
         showSettings,
@@ -1769,51 +1803,12 @@ function AppContent({
     [caps.cityhall, serverAbout?.read_only],
   );
 
-  const commandActions = useCommandActions({
-    sessions,
-    activeSessionId,
-    activeSession: activeSession ?? null,
-    loginRequired,
-    hasActiveSession: !!activeSession,
-    readOnly: !!serverAbout?.read_only,
-    onNewSession: handleNewSession,
-    onNewScratch: handleNewScratch,
-    onSelectSession: handleSelectSession,
-    onJumpToAttention: handleJumpToAttention,
-    hasAttentionSession: attentionJump.attention.size > 0,
-    onSessionStateAction: handleSessionStateAction,
-    onToggleDiff: toggleDiff,
-    onOpenAgentChat: handleOpenAgentChat,
-    onOpenSettings: handleOpenSettings,
-    onOpenHelp: handleOpenHelp,
-    onOpenAbout: handleOpenAbout,
-    onGoDashboard: handleGoDashboard,
-    onToggleSidebar: handleToggleSidebar,
-    onLogout,
-  });
-
   const openSettingsTab = useCallback((tab: string) => navigate(`/settings/${tab}`), [navigate]);
-  const settingsCommands = useSettingsCommands({
-    open: showPalette,
-    readOnly: !!serverAbout?.read_only,
-    onOpenSettingsTab: openSettingsTab,
-  });
+  // Kept mounted at AppContent level so global plugin command keybinds and
+  // `pluginLinkPicker` stay active even when the CommandPalette is closed.
   const { actions: pluginCommandActions, overlay: pluginLinkPicker } = usePluginCommands(
     pluginUiEntries,
     activeSessionId,
-  );
-
-  // Conversation-content search for the palette (#2515). paletteQuery is
-  // declared above (near showPalette) so the keyboard handlers can clear it
-  // on close/toggle; consumed here.
-  const { results: conversationHits, loading: conversationSearching } = useConversationSearch(paletteQuery);
-  const conversationActions = useMemo(
-    () =>
-      buildConversationActions(conversationHits, sessions, activeSessionId).map(({ sessionId, ...rest }) => ({
-        ...rest,
-        perform: () => handleSelectSession(sessionId),
-      })),
-    [conversationHits, sessions, activeSessionId, handleSelectSession],
   );
 
   const handleBackToAgent = useCallback(() => setRightPanelView("agent"), []);
@@ -1823,23 +1818,14 @@ function AppContent({
   const handleClosePicker = useCallback(() => setPickerOpen(false), []);
   const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
   const handleOpenPalette = useCallback(() => setShowPalette(true), []);
+  const handleClosePalette = useCallback(() => setShowPalette(false), []);
   const handleToggleHeaderCollapsed = useCallback(() => setHeaderCollapsed((v) => !v), []);
   const handleOpenFleet = useMemo(() => (caps.cityhall ? undefined : () => setShowFleet(true)), [caps.cityhall]);
   const handleNewFromSidebar = useCallback(() => {
+    if (serverAbout?.read_only) return;
     setWizardPrefill(undefined);
     setShowSessionWizard(true);
-  }, []);
-  const clientFontSettingsCommands = useMemo(() => buildClientFontSettingsCommands(openSettingsTab), [openSettingsTab]);
-  const paletteActions = useMemo(
-    () => [
-      ...commandActions,
-      ...conversationActions,
-      ...settingsCommands,
-      ...clientFontSettingsCommands,
-      ...pluginCommandActions,
-    ],
-    [commandActions, conversationActions, settingsCommands, clientFontSettingsCommands, pluginCommandActions],
-  );
+  }, [serverAbout?.read_only]);
 
   const renderContent = () => {
     if (showSettings) {
@@ -1945,13 +1931,21 @@ function AppContent({
       const plugin = pluginPaneById.get(id);
       if (plugin) return <PluginPaneBody entry={plugin.entry} />;
       if (id === "agents") {
-        return <BackgroundAgentsPanel sessionId={activeSessionId} />;
+        return (
+          <Suspense fallback={null}>
+            <BackgroundAgentsPanel sessionId={activeSessionId} />
+          </Suspense>
+        );
       }
       if (id === "files") {
         // Remount on session switch so the selected file (and any in-flight
         // read) resets instead of requesting the old path from the new
         // session. See #3088 review.
-        return <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} />;
+        return (
+          <Suspense fallback={null}>
+            <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} />
+          </Suspense>
+        );
       }
       if (id === "diff") {
         return (
@@ -2021,6 +2015,7 @@ function AppContent({
                       sessions={terminalSessions}
                       persistent={webSettings.persistentTerminals}
                       maxPersistentTerminals={webSettings.maxPersistentTerminals}
+                      active={!selectedFilePath}
                     />
                   )}
                 </div>
@@ -2077,37 +2072,39 @@ function AppContent({
           )}
         </PaneDndController>
         {sendDialogOpen && commentsEnabled && activeSessionId && (
-          <SendCommentsDialog
-            sessionId={activeSessionId}
-            comments={diffComments.comments}
-            isMultiRepo={commentsIsMultiRepo}
-            sendEnabled={commentSendEnabled}
-            sendDisabledReason={commentSendDisabledReason}
-            introDraft={diffComments.introDraft}
-            outroDraft={diffComments.outroDraft}
-            clearAfterSend={diffComments.clearAfterSend}
-            onChangeIntro={diffComments.setIntroDraft}
-            onChangeOutro={diffComments.setOutroDraft}
-            onChangeClearAfterSend={diffComments.setClearAfterSend}
-            onClose={() => setSendDialogOpen(false)}
-            onSent={() => {
-              if (diffComments.clearAfterSend) {
-                diffComments.clearComments();
-                diffComments.setIntroDraft("");
-                diffComments.setOutroDraft("");
-              }
-              setSendDialogOpen(false);
-              // Close the diff viewer so the acp transcript is in
-              // view: the user just dispatched feedback and wants to
-              // see the agent's response. They can re-open any file
-              // from the right-panel list afterwards.
-              setSelectedFile(null);
-              toastBus.handler?.info(
-                "Comments sent to agent",
-                activeSession ? { tool: activeSession.tool } : undefined,
-              );
-            }}
-          />
+          <Suspense fallback={null}>
+            <SendCommentsDialog
+              sessionId={activeSessionId}
+              comments={diffComments.comments}
+              isMultiRepo={commentsIsMultiRepo}
+              sendEnabled={commentSendEnabled}
+              sendDisabledReason={commentSendDisabledReason}
+              introDraft={diffComments.introDraft}
+              outroDraft={diffComments.outroDraft}
+              clearAfterSend={diffComments.clearAfterSend}
+              onChangeIntro={diffComments.setIntroDraft}
+              onChangeOutro={diffComments.setOutroDraft}
+              onChangeClearAfterSend={diffComments.setClearAfterSend}
+              onClose={() => setSendDialogOpen(false)}
+              onSent={() => {
+                if (diffComments.clearAfterSend) {
+                  diffComments.clearComments();
+                  diffComments.setIntroDraft("");
+                  diffComments.setOutroDraft("");
+                }
+                setSendDialogOpen(false);
+                // Close the diff viewer so the acp transcript is in
+                // view: the user just dispatched feedback and wants to
+                // see the agent's response. They can re-open any file
+                // from the right-panel list afterwards.
+                setSelectedFile(null);
+                toastBus.handler?.info(
+                  "Comments sent to agent",
+                  activeSession ? { tool: activeSession.tool } : undefined,
+                );
+              }}
+            />
+          </Suspense>
         )}
       </div>
     );
@@ -2122,13 +2119,11 @@ function AppContent({
   const acpPrefs = useMemo(
     () => ({
       showToolDurations: serverAbout?.acp_show_tool_durations ?? true,
-      replayEvents: serverAbout?.acp_replay_events ?? 0,
       compactionReminder: serverAbout?.acp_compaction_reminder ?? false,
       compactionReminderPercent: serverAbout?.acp_compaction_reminder_percent ?? 75,
     }),
     [
       serverAbout?.acp_show_tool_durations,
-      serverAbout?.acp_replay_events,
       serverAbout?.acp_compaction_reminder,
       serverAbout?.acp_compaction_reminder_percent,
     ],
@@ -2151,7 +2146,10 @@ function AppContent({
   const [tourSeenKnown, setTourSeenKnown] = useState(false);
 
   useEffect(() => {
-    fetchSettings().then((settings) => {
+    let active = true;
+    void fetchSettings().then((settings) => {
+      if (!active) return;
+      onApplySettings(settings);
       // Fetch failed: leave the seen state unknown so the tour does not
       // auto-launch over an error/recovery screen. The menu trigger still works.
       if (!settings) return;
@@ -2171,7 +2169,10 @@ function AppContent({
         });
       }
     });
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [onApplySettings]);
 
   // Persist the seen flag when the user finishes or skips the tour. Optimistic:
   // flip local state immediately so a failed POST (e.g. read-only 403) cannot
@@ -2537,18 +2538,30 @@ function AppContent({
         )}
 
         {showPalette && (
-          <Suspense fallback={null}>
-            <CommandPalette
-              open={showPalette}
-              onClose={() => {
-                setShowPalette(false);
-                setPaletteQuery("");
-              }}
-              actions={paletteActions}
-              onSearchChange={setPaletteQuery}
-              searching={conversationSearching}
-            />
-          </Suspense>
+          <ActiveCommandPalette
+            onClose={handleClosePalette}
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            activeSession={activeSession ?? null}
+            loginRequired={loginRequired}
+            readOnly={!!serverAbout?.read_only}
+            hasAttentionSession={attentionJump.attention.size > 0}
+            pluginCommandActions={pluginCommandActions}
+            openSettingsTab={openSettingsTab}
+            onNewSession={handleNewSession}
+            onNewScratch={handleNewScratch}
+            onSelectSession={handleSelectSession}
+            onJumpToAttention={handleJumpToAttention}
+            onSessionStateAction={handleSessionStateAction}
+            onToggleDiff={toggleDiff}
+            onOpenAgentChat={handleOpenAgentChat}
+            onOpenSettings={handleOpenSettings}
+            onOpenHelp={handleOpenHelp}
+            onOpenAbout={handleOpenAbout}
+            onGoDashboard={handleGoDashboard}
+            onToggleSidebar={handleToggleSidebar}
+            onLogout={onLogout}
+          />
         )}
 
         {pluginLinkPicker}
@@ -2596,6 +2609,118 @@ function AppContent({
         />
       </div>
     </AcpPrefsProvider>
+  );
+}
+
+/** Mounted ONLY while the CommandPalette is open, so typing a search query or
+ *  rebuilding palette action lists never triggers re-renders across AppContent
+ *  or runs while the palette is closed. */
+function ActiveCommandPalette({
+  onClose,
+  sessions,
+  activeSessionId,
+  activeSession,
+  loginRequired,
+  readOnly,
+  hasAttentionSession,
+  pluginCommandActions,
+  openSettingsTab,
+  onNewSession,
+  onNewScratch,
+  onSelectSession,
+  onJumpToAttention,
+  onSessionStateAction,
+  onToggleDiff,
+  onOpenAgentChat,
+  onOpenSettings,
+  onOpenHelp,
+  onOpenAbout,
+  onGoDashboard,
+  onToggleSidebar,
+  onLogout,
+}: {
+  onClose: () => void;
+  sessions: SessionResponse[];
+  activeSessionId: string | null;
+  activeSession: SessionResponse | null;
+  loginRequired: boolean;
+  readOnly: boolean;
+  hasAttentionSession: boolean;
+  pluginCommandActions: CommandAction[];
+  openSettingsTab: (tab: string) => void;
+  onNewSession: () => void;
+  onNewScratch: () => void;
+  onSelectSession: (id: string) => void;
+  onJumpToAttention: () => void;
+  onSessionStateAction: (id: string, action: SessionStateAction) => void;
+  onToggleDiff: () => void;
+  onOpenAgentChat: (() => void) | undefined;
+  onOpenSettings: () => void;
+  onOpenHelp: () => void;
+  onOpenAbout: () => void;
+  onGoDashboard: () => void;
+  onToggleSidebar: () => void;
+  onLogout: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const commandActions = useCommandActions({
+    sessions,
+    activeSessionId,
+    activeSession,
+    loginRequired,
+    hasActiveSession: !!activeSession,
+    readOnly,
+    onNewSession,
+    onNewScratch,
+    onSelectSession,
+    onJumpToAttention,
+    hasAttentionSession,
+    onSessionStateAction,
+    onToggleDiff,
+    onOpenAgentChat,
+    onOpenSettings,
+    onOpenHelp,
+    onOpenAbout,
+    onGoDashboard,
+    onToggleSidebar,
+    onLogout,
+  });
+  const settingsCommands = useSettingsCommands({
+    open: true,
+    readOnly,
+    onOpenSettingsTab: openSettingsTab,
+  });
+  const { results: conversationHits, loading: conversationSearching } = useConversationSearch(query);
+  const conversationActions = useMemo(
+    () =>
+      buildConversationActions(conversationHits, sessions, activeSessionId).map(({ sessionId, ...rest }) => ({
+        ...rest,
+        perform: () => onSelectSession(sessionId),
+      })),
+    [conversationHits, sessions, activeSessionId, onSelectSession],
+  );
+  const clientFontSettingsCommands = useMemo(() => buildClientFontSettingsCommands(openSettingsTab), [openSettingsTab]);
+  const actions = useMemo(
+    () => [
+      ...commandActions,
+      ...conversationActions,
+      ...settingsCommands,
+      ...clientFontSettingsCommands,
+      ...pluginCommandActions,
+    ],
+    [commandActions, conversationActions, settingsCommands, clientFontSettingsCommands, pluginCommandActions],
+  );
+
+  return (
+    <Suspense fallback={null}>
+      <CommandPalette
+        open
+        onClose={onClose}
+        actions={actions}
+        onSearchChange={setQuery}
+        searching={conversationSearching}
+      />
+    </Suspense>
   );
 }
 

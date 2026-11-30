@@ -99,12 +99,15 @@ fn set_session_options_batch(session_name: &str, options: &[(&str, &str)]) -> Re
     if options.is_empty() {
         return Ok(());
     }
+    let Some(target) = crate::tmux::utils::exact_session_target(session_name) else {
+        return Ok(());
+    };
     let mut args: Vec<&str> = Vec::with_capacity(options.len() * 6);
     for (idx, &(option, value)) in options.iter().enumerate() {
         if idx > 0 {
             args.push(";");
         }
-        args.extend(["set-option", "-q", "-t", session_name, option, value]);
+        args.extend(["set-option", "-q", "-t", &target, option, value]);
     }
     let output = crate::tmux::tmux_command().args(&args).output()?;
     if !output.status.success() {
@@ -119,12 +122,15 @@ fn unset_session_options_batch(session_name: &str, options: &[&str]) -> Result<(
     if options.is_empty() {
         return Ok(());
     }
+    let Some(target) = crate::tmux::utils::exact_session_target(session_name) else {
+        return Ok(());
+    };
     let mut args: Vec<&str> = Vec::with_capacity(options.len() * 7);
     for (idx, &option) in options.iter().enumerate() {
         if idx > 0 {
             args.push(";");
         }
-        args.extend(["set-option", "-q", "-u", "-t", session_name, option]);
+        args.extend(["set-option", "-q", "-u", "-t", &target, option]);
     }
     let output = crate::tmux::tmux_command().args(&args).output()?;
     if !output.status.success() {
@@ -142,8 +148,11 @@ fn set_session_option_unset(session_name: &str, option: &str) -> Result<()> {
 }
 
 fn set_session_option(session_name: &str, option: &str, value: &str) -> Result<()> {
+    let Some(target) = crate::tmux::utils::exact_session_target(session_name) else {
+        return Ok(());
+    };
     let output = crate::tmux::tmux_command()
-        .args(["set-option", "-t", session_name, option, value])
+        .args(["set-option", "-t", &target, option, value])
         .output()?;
 
     if !output.status.success() {
@@ -246,12 +255,16 @@ pub struct SessionInfo {
     pub sandbox: Option<String>,
 }
 
+/// Field separator for `tmux display-message` session-info queries (ASCII Unit
+/// Separator, 0x1F) so titles or branch names containing `|` are never split.
+const STATUS_INFO_SEP: char = '\x1f';
+
 /// Get session info for the current tmux session (used by `aoe tmux-status` command).
 /// Returns structured session info for use in user's custom tmux status bar.
 pub fn get_session_info_for_current() -> Option<SessionInfo> {
     if crate::mux::is_native() {
         let session_name = crate::tmux::get_current_session_name()?;
-        let line = crate::tmux::with_native_existing(|client| {
+        let (title, branch, sandbox) = crate::tmux::with_native_existing(|client| {
             let title = client
                 .get_option(&session_name, "@aoe_title")
                 .ok()
@@ -267,19 +280,20 @@ pub fn get_session_info_for_current() -> Option<SessionInfo> {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            Ok(format!("{session_name}|{title}|{branch}|{sandbox}"))
+            Ok((title, branch, sandbox))
         })
         .ok()??;
-        return parse_current_session_info(&line);
+        return build_session_info(&session_name, &title, &branch, &sandbox);
     }
 
     // Query session name and all three user options in one `display-message`
-    // fork instead of 4 sequential tmux subprocesses.
+    // fork instead of 4 sequential tmux subprocesses. Uses ASCII US (0x1F) as
+    // delimiter so titles/branches containing `|` stay intact.
     let output = crate::tmux::tmux_command()
         .args([
             "display-message",
             "-p",
-            "#{session_name}|#{@aoe_title}|#{@aoe_branch}|#{@aoe_sandbox}",
+            "#{session_name}\x1f#{@aoe_title}\x1f#{@aoe_branch}\x1f#{@aoe_sandbox}",
         ])
         .output()
         .ok()?;
@@ -289,16 +303,19 @@ pub fn get_session_info_for_current() -> Option<SessionInfo> {
     parse_current_session_info(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn parse_current_session_info(raw: &str) -> Option<SessionInfo> {
-    let line = raw.trim_end_matches(['\r', '\n']);
-    let mut parts = line.splitn(4, '|');
-    let session_name = parts.next()?.trim();
+fn build_session_info(
+    session_name: &str,
+    raw_title: &str,
+    raw_branch: &str,
+    raw_sandbox: &str,
+) -> Option<SessionInfo> {
+    let session_name = session_name.trim();
     if session_name.is_empty() || !session_name.starts_with(crate::tmux::SESSION_PREFIX) {
         return None;
     }
-    let raw_title = parts.next().map(str::trim).unwrap_or("");
-    let raw_branch = parts.next().map(str::trim).unwrap_or("");
-    let raw_sandbox = parts.next().map(str::trim).unwrap_or("");
+    let raw_title = raw_title.trim();
+    let raw_branch = raw_branch.trim();
+    let raw_sandbox = raw_sandbox.trim();
 
     let title = if !raw_title.is_empty() {
         raw_title.to_string()
@@ -322,6 +339,21 @@ fn parse_current_session_info(raw: &str) -> Option<SessionInfo> {
         branch,
         sandbox,
     })
+}
+
+fn parse_current_session_info(raw: &str) -> Option<SessionInfo> {
+    let line = raw.trim_end_matches(['\r', '\n']);
+    let sep = if line.contains(STATUS_INFO_SEP) {
+        STATUS_INFO_SEP
+    } else {
+        '|'
+    };
+    let mut parts = line.splitn(4, sep);
+    let session_name = parts.next()?;
+    let raw_title = parts.next().unwrap_or("");
+    let raw_branch = parts.next().unwrap_or("");
+    let raw_sandbox = parts.next().unwrap_or("");
+    build_session_info(session_name, raw_title, raw_branch, raw_sandbox)
 }
 
 /// Get formatted status string for the current tmux session.
@@ -376,6 +408,26 @@ mod tests {
 
         // Non-aoe sessions are ignored.
         assert!(parse_current_session_info("other_session|T|B|S\n").is_none());
+    }
+
+    #[test]
+    fn test_session_info_preserves_pipe_characters_in_title_and_branch() {
+        let name = format!("{}pipe_12345678", crate::tmux::SESSION_PREFIX);
+
+        // Native mode builds SessionInfo directly without delimiter join/split.
+        let native_info = build_session_info(&name, "Fix A | B", "feat/a|b", "ctr|1")
+            .expect("native session info with pipes");
+        assert_eq!(native_info.title, "Fix A | B");
+        assert_eq!(native_info.branch.as_deref(), Some("feat/a|b"));
+        assert_eq!(native_info.sandbox.as_deref(), Some("ctr|1"));
+
+        // Tmux display-message uses ASCII Unit Separator (0x1F) so `|` is preserved.
+        let tmux_raw = format!("{name}\x1fFix A | B\x1ffeat/a|b\x1fctr|1\n");
+        let tmux_info = parse_current_session_info(&tmux_raw)
+            .expect("tmux session info with US delimiter and pipes");
+        assert_eq!(tmux_info.title, "Fix A | B");
+        assert_eq!(tmux_info.branch.as_deref(), Some("feat/a|b"));
+        assert_eq!(tmux_info.sandbox.as_deref(), Some("ctr|1"));
     }
 
     #[test]

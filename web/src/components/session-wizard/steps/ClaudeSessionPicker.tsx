@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { listClaudeSessions } from "../../../lib/api";
+import { formatRelativeTime } from "../../../lib/relativeTime";
 import type { ClaudeSessionSummary } from "../../../lib/types";
 
 /** Picker for importing an existing Claude Code session into a structured-view
@@ -115,18 +116,7 @@ export function ClaudeSessionPicker({
   );
 }
 
-/** Coarse "x ago" stamp for the last-modified time. Avoids a date library;
- *  the picker only needs rough recency. */
+/** Coarse "x ago" stamp for the last-modified time. */
 function formatRelative(ms: number): string {
-  if (!ms) return "unknown";
-  const diff = Date.now() - ms;
-  const min = Math.floor(diff / 60000);
-  if (min < 1) return "just now";
-  if (min < 60) return `${min}m ago`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ago`;
-  const day = Math.floor(hr / 24);
-  if (day < 30) return `${day}d ago`;
-  const mon = Math.floor(day / 30);
-  return `${mon}mo ago`;
+  return formatRelativeTime(ms, { includeMonths: true, fallback: "unknown" });
 }

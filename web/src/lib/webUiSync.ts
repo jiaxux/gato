@@ -29,8 +29,13 @@ const EXACT_KEYS = new Set<string>([
   "aoe-web-settings", // dashboard prefs (persistent terminals, auto-open keyboard, fonts)
 ]);
 
-// Group-collapse keys are dynamic (one per repo/group), so match by prefix.
-const KEY_PREFIXES = ["aoe-repo-collapsed-", "aoe-nested-group-collapsed-", "aoe-group-collapsed-"];
+// Group-collapse keys are dynamic (one per repo/group/org), so match by prefix.
+const KEY_PREFIXES = [
+  "aoe-repo-collapsed-",
+  "aoe-nested-group-collapsed-",
+  "aoe-group-collapsed-",
+  "aoe-org-group-collapsed-",
+];
 
 export function isSyncedKey(key: string): boolean {
   return EXACT_KEYS.has(key) || KEY_PREFIXES.some((p) => key.startsWith(p));
@@ -42,7 +47,10 @@ let pending: Record<string, string | null> = {};
 let timer: ReturnType<typeof setTimeout> | null = null;
 
 function flush(): void {
-  timer = null;
+  if (timer) {
+    clearTimeout(timer);
+    timer = null;
+  }
   const batch = pending;
   pending = {};
   if (Object.keys(batch).length > 0) void patchWebUiState(batch);
@@ -61,6 +69,14 @@ export function initWebUiSync(): void {
   if (initialized) return;
   initialized = true;
   configureStorageSync(isSyncedKey, scheduleWrite);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flush();
+    });
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", flush);
+  }
 }
 
 function rawSet(key: string, value: string): void {

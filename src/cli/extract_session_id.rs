@@ -18,7 +18,7 @@ const STDIN_BYTE_CAP: u64 = 1 << 20;
 #[derive(Args)]
 pub struct ExtractSessionIdArgs {}
 
-pub async fn run(_args: ExtractSessionIdArgs) -> Result<()> {
+pub fn run(_args: ExtractSessionIdArgs) -> Result<()> {
     let Ok(instance_id) = std::env::var("AOE_INSTANCE_ID") else {
         return Ok(());
     };

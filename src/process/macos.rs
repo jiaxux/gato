@@ -495,11 +495,26 @@ impl CaffeinateInhibitor {
     pub(super) fn new() -> Self {
         Self { child: None }
     }
+
+    fn release_inner(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(feature = "serve")]
+impl Drop for CaffeinateInhibitor {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
 }
 
 #[cfg(feature = "serve")]
 impl super::SleepInhibit for CaffeinateInhibitor {
     fn acquire(&mut self) -> anyhow::Result<()> {
+        self.release_inner();
         if super::sleep_inhibit_unavailable() {
             return Ok(());
         }
@@ -527,10 +542,7 @@ impl super::SleepInhibit for CaffeinateInhibitor {
     }
 
     fn release(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.release_inner();
     }
 
     fn is_held_alive(&mut self) -> bool {

@@ -125,6 +125,7 @@ export function SendCommentsDialog({
 
   return (
     <div
+      data-local-keyboard-scope
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();

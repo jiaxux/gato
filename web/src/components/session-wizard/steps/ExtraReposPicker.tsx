@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ProjectInfo } from "../../../lib/types";
 import { fetchBranches, fetchProjects, type BranchInfo } from "../../../lib/api";
 
@@ -13,6 +13,11 @@ interface Props {
   /** False while attaching to an existing branch, when no branch is created
    *  and a base has nothing to apply to. */
   basesEnabled: boolean;
+  /** Optional pre-fetched registered projects from ProjectStep so this picker
+   *  does not fire a duplicate fetchProjects() request. */
+  projects?: ProjectInfo[];
+  /** True while the parent-supplied `projects` list is still loading. */
+  projectsLoading?: boolean;
 }
 
 /// Base-branch typeahead for one extra repo. The branch list comes from that
@@ -32,6 +37,14 @@ function RepoBaseInput({
 }) {
   const [branches, setBranches] = useState<BranchInfo[] | null>(null);
   const [focused, setFocused] = useState(false);
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (blurTimer.current) clearTimeout(blurTimer.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!focused || branches !== null) return;
@@ -53,8 +66,20 @@ function RepoBaseInput({
         type="text"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setTimeout(() => setFocused(false), 120)}
+        onFocus={() => {
+          if (blurTimer.current) {
+            clearTimeout(blurTimer.current);
+            blurTimer.current = null;
+          }
+          setFocused(true);
+        }}
+        onBlur={() => {
+          if (blurTimer.current) clearTimeout(blurTimer.current);
+          blurTimer.current = setTimeout(() => {
+            blurTimer.current = null;
+            setFocused(false);
+          }, 120);
+        }}
         placeholder="base branch (optional)"
         aria-label={`Base branch for ${label}`}
         autoComplete="off"
@@ -73,6 +98,10 @@ function RepoBaseInput({
               aria-selected={b.name === value}
               onMouseDown={(e) => {
                 e.preventDefault();
+                if (blurTimer.current) {
+                  clearTimeout(blurTimer.current);
+                  blurTimer.current = null;
+                }
                 onChange(b.name);
                 setFocused(false);
               }}
@@ -94,17 +123,29 @@ export function ExtraReposPicker({
   repoBases,
   onRepoBasesChange,
   basesEnabled,
+  projects: externalProjects,
+  projectsLoading = false,
 }: Props) {
-  const [projects, setProjects] = useState<ProjectInfo[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [ownProjects, setOwnProjects] = useState<ProjectInfo[]>([]);
+  const [ownLoading, setOwnLoading] = useState(externalProjects === undefined);
   const [freeText, setFreeText] = useState("");
+  const hasExternal = externalProjects !== undefined;
 
   useEffect(() => {
+    if (hasExternal) return;
+    let cancelled = false;
     fetchProjects().then((p) => {
-      setProjects(p);
-      setLoading(false);
+      if (cancelled) return;
+      setOwnProjects(p);
+      setOwnLoading(false);
     });
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [hasExternal]);
+
+  const projects = externalProjects ?? ownProjects;
+  const loading = hasExternal ? projectsLoading : ownLoading;
 
   const setRepoBase = (path: string, base: string) => {
     const next = { ...repoBases };
@@ -197,7 +238,7 @@ export function ExtraReposPicker({
           <div className="flex flex-wrap gap-1.5">
             {pickable.map((p) => (
               <button
-                key={p.path}
+                key={`${p.scope}:${p.path}`}
                 type="button"
                 onClick={() => toggle(p.path)}
                 className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[12px] cursor-pointer transition-colors ${

@@ -48,8 +48,3 @@ export function useSkillIndex(): SkillIndex {
   }, []);
   return index;
 }
-
-/** Test-only seam: drop the cached skills fetch so each test starts cold. */
-export function __resetSkillIndexCacheForTests(): void {
-  skillsPromise = null;
-}

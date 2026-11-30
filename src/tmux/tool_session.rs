@@ -202,28 +202,9 @@ impl ToolSession {
             return Ok(());
         }
 
-        if std::env::var("TMUX").is_ok() {
-            let status = crate::tmux::tmux_command()
-                .args(["switch-client", "-t", &self.name])
-                .status()?;
-
-            if !status.success() {
-                let status = crate::tmux::tmux_command()
-                    .args(["attach-session", "-t", &self.name])
-                    .status()?;
-
-                if !status.success() {
-                    bail!("Failed to attach to tool session '{}'", self.name);
-                }
-            }
-        } else {
-            let status = crate::tmux::tmux_command()
-                .args(["attach-session", "-t", &self.name])
-                .status()?;
-
-            if !status.success() {
-                bail!("Failed to attach to tool session '{}'", self.name);
-            }
+        let status = super::utils::attach_tmux_session(&self.name)?;
+        if !status.success() {
+            bail!("Failed to attach to tool session '{}'", self.name);
         }
 
         Ok(())
@@ -341,14 +322,7 @@ mod tests {
         );
     }
 
-    /// Helper: check if tmux is available for tests that need it
-    fn tmux_available() -> bool {
-        crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
+    use super::super::test_helpers::tmux_available;
 
     #[test]
     #[serial_test::serial]

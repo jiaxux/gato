@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { dismissUpdate, fetchUpdateStatus } from "../lib/api";
 import type { UpdateStatus } from "../lib/api";
+import { isExternalHttpUrl } from "../lib/pluginCommands";
 
 // Re-poll cadence for `/api/system/update-status`. The server caches the
 // GitHub check for a day, so hourly polls are cheap cache hits that still
@@ -28,27 +29,45 @@ export function UpdateBanner() {
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let inFlight = false;
+
+    const clearPollTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
 
     const poll = async () => {
-      const s = await fetchUpdateStatus();
-      if (cancelled) return;
-      if (s) setStatus(s);
-      timer = setTimeout(poll, POLL_MINUTES * 60_000);
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      clearPollTimer();
+      try {
+        const s = await fetchUpdateStatus();
+        if (cancelled) return;
+        if (s) setStatus(s);
+      } finally {
+        inFlight = false;
+        if (!cancelled) {
+          clearPollTimer();
+          timer = setTimeout(() => void poll(), POLL_MINUTES * 60_000);
+        }
+      }
     };
 
     const initialTimer = setTimeout(() => void poll(), 0);
 
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
-        if (timer) clearTimeout(timer);
-        poll();
+        clearPollTimer();
+        void poll();
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       cancelled = true;
-      if (timer) clearTimeout(timer);
+      clearPollTimer();
       clearTimeout(initialTimer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
@@ -82,7 +101,7 @@ export function UpdateBanner() {
       <span>
         Update available: v{status.current_version} → v{status.latest_version}.
       </span>
-      {status.release_url && (
+      {status.release_url && isExternalHttpUrl(status.release_url) && (
         <a
           href={status.release_url}
           target="_blank"

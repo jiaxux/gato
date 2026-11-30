@@ -17,6 +17,7 @@ import {
 
 import type { DockLocation } from "../lib/panes";
 import type { PaneDisplay } from "./Dock";
+import { PaneIcon } from "./PaneIcon";
 import {
   PaneDndStateContext,
   pointerInsertsAfter,
@@ -58,6 +59,12 @@ interface Props {
   /** Reorder, move across docks/groups, or split into a new group. */
   onPlaceTab: (tabId: string, target: DropTarget) => void;
   children: ReactNode;
+}
+
+function dropTargetEqual(a: DropTarget | null, b: DropTarget | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.dock === b.dock && a.group === b.group && a.index === b.index && Boolean(a.newGroup) === Boolean(b.newGroup);
 }
 
 /** Owns the single DndContext spanning both docks: sensors, the pane-aware
@@ -105,7 +112,13 @@ export function PaneDndController({ groupsByDock, descriptorFor, onPlaceTab, chi
     setDropTarget(null);
   }, []);
 
-  const onDragOver = useCallback((e: DragOverEvent) => setDropTarget(resolveTarget(e)), [resolveTarget]);
+  const onDragOver = useCallback(
+    (e: DragOverEvent) => {
+      const next = resolveTarget(e);
+      setDropTarget((prev) => (dropTargetEqual(prev, next) ? prev : next));
+    },
+    [resolveTarget],
+  );
 
   const reset = useCallback(() => {
     setActiveTab(null);
@@ -150,7 +163,11 @@ export function PaneDndController({ groupsByDock, descriptorFor, onPlaceTab, chi
         <DragOverlay dropAnimation={null}>
           {overlayDesc && (
             <div className="flex items-center gap-1 h-7 px-2 bg-surface-800 text-text-secondary border border-brand-600/60 rounded shadow-lg">
-              <overlayDesc.icon className="size-3.5 shrink-0" aria-hidden />
+              <PaneIcon
+                icon={overlayDesc.icon}
+                iconAssetUrl={overlayDesc.iconAssetUrl}
+                className="size-3.5 shrink-0"
+              />
               <span className="text-[11px] font-medium truncate max-w-[10rem]">{overlayDesc.title}</span>
             </div>
           )}

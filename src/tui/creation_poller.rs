@@ -77,7 +77,13 @@ pub struct CreationPoller {
 }
 
 impl CreationPoller {
-    pub fn new() -> Self {
+    fn spawn_worker() -> (
+        mpsc::Sender<(CreationRequest, mpsc::Sender<HookProgress>)>,
+        mpsc::Receiver<CreationResult>,
+        mpsc::Receiver<HookProgress>,
+        mpsc::Sender<HookProgress>,
+        thread::JoinHandle<()>,
+    ) {
         let (request_tx, request_rx) =
             mpsc::channel::<(CreationRequest, mpsc::Sender<HookProgress>)>();
         let (result_tx, result_rx) = mpsc::channel::<CreationResult>();
@@ -92,6 +98,12 @@ impl CreationPoller {
             }
         });
 
+        (request_tx, result_rx, progress_rx, progress_tx, handle)
+    }
+
+    pub fn new() -> Self {
+        let (request_tx, result_rx, progress_rx, progress_tx, handle) = Self::spawn_worker();
+
         Self {
             request_tx,
             result_rx,
@@ -101,6 +113,15 @@ impl CreationPoller {
             pending: false,
             last_profile: None,
         }
+    }
+
+    fn respawn(&mut self) {
+        let (request_tx, result_rx, progress_rx, progress_tx, handle) = Self::spawn_worker();
+        self.request_tx = request_tx;
+        self.result_rx = result_rx;
+        self.progress_rx = progress_rx;
+        self.progress_tx = progress_tx;
+        self._handle = handle;
     }
 
     fn create_instance(
@@ -345,13 +366,25 @@ impl CreationPoller {
     pub fn request_creation(&mut self, request: CreationRequest) {
         self.pending = true;
         self.last_profile = Some(request.data.profile.clone());
-        if self
-            .request_tx
-            .send((request, self.progress_tx.clone()))
-            .is_err()
+        if let Err(mpsc::SendError((req, _))) =
+            self.request_tx.send((request, self.progress_tx.clone()))
         {
-            tracing::error!(target: "session.create", "Failed to send creation request: receiver thread died");
-            self.pending = false;
+            tracing::warn!(
+                target: "session.create",
+                "Creation worker thread died; respawning and retrying request"
+            );
+            self.respawn();
+            if self
+                .request_tx
+                .send((req, self.progress_tx.clone()))
+                .is_err()
+            {
+                tracing::error!(
+                    target: "session.create",
+                    "Failed to send creation request after respawn"
+                );
+                self.pending = false;
+            }
         }
     }
 
@@ -366,7 +399,19 @@ impl CreationPoller {
                 self.pending = false;
                 Some(result)
             }
-            Err(_) => None,
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let was_pending = self.pending;
+                self.pending = false;
+                tracing::error!(
+                    target: "session.create",
+                    "creation worker disconnected; respawning"
+                );
+                self.respawn();
+                was_pending.then(|| {
+                    CreationResult::Error("Session creation worker exited unexpectedly".to_string())
+                })
+            }
         }
     }
 
@@ -377,7 +422,19 @@ impl CreationPoller {
                 self.pending = false;
                 Some(result)
             }
-            Err(_) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let was_pending = self.pending;
+                self.pending = false;
+                tracing::error!(
+                    target: "session.create",
+                    "creation worker disconnected during shutdown wait; respawning"
+                );
+                self.respawn();
+                was_pending.then(|| {
+                    CreationResult::Error("Session creation worker exited unexpectedly".to_string())
+                })
+            }
         }
     }
 
@@ -520,5 +577,31 @@ mod tests {
                 "expected SSH creation to succeed without running local hooks, got {other:?}"
             ),
         }
+    }
+
+    #[test]
+    fn disconnected_worker_surfaces_error_clears_pending_and_respawns() {
+        let mut poller = CreationPoller::new();
+        // Simulate a worker thread crash/exit while a creation is pending by
+        // replacing result_rx with a disconnected receiver.
+        let (dead_tx, dead_rx) = mpsc::channel::<CreationResult>();
+        drop(dead_tx);
+        poller.result_rx = dead_rx;
+        poller.pending = true;
+
+        let result = poller.try_recv_result();
+        assert!(
+            matches!(result, Some(CreationResult::Error(_))),
+            "disconnected worker while pending must surface CreationResult::Error, got {result:?}"
+        );
+        assert!(
+            !poller.is_pending(),
+            "pending flag must clear after disconnect so UI does not wedge"
+        );
+        // After respawn, the new channel must be connected (Empty, not Disconnected).
+        assert!(
+            matches!(poller.result_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "respawned worker must have a live result channel"
+        );
     }
 }

@@ -8,11 +8,11 @@
 // the row show a count and a "resets at" hint without mounting any
 // structured view hook.
 
-import { useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 import { getRateLimit, subscribeAcpState } from "../lib/acpStateStorage";
 
-export interface SidebarRateLimit {
+interface SidebarRateLimit {
   /** How many of the given sessions are currently rate-limited. */
   count: number;
   /** Soonest `resets_at` across the rate-limited sessions, or null. */
@@ -40,20 +40,22 @@ function snapshotFor(ids: readonly string[]): string {
   return `${count}|${soonest ?? ""}`;
 }
 
+function getServerSnapshot(): string {
+  return "0|";
+}
+
 // Returns the rate-limit aggregate for the given session ids, or null
 // when none are rate-limited. Re-renders the caller only when one of
 // THESE ids' rate-limit state changes.
 export function useRateLimitedForSessions(sessionIds: readonly string[]): SidebarRateLimit | null {
   const ids = sessionIds.join("|");
+  const idList = useMemo(() => (ids ? ids.split("|").filter(Boolean) : []), [ids]);
   const subscribe = useMemo(() => {
-    const filter = new Set(ids ? ids.split("|").filter(Boolean) : []);
+    const filter = new Set(idList);
     return (cb: () => void) => subscribeAcpState(cb, filter);
-  }, [ids]);
-  const snapshot = useSyncExternalStore(
-    subscribe,
-    () => snapshotFor(ids ? ids.split("|") : []),
-    () => "0|",
-  );
+  }, [idList]);
+  const getSnapshot = useCallback(() => snapshotFor(idList), [idList]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   return useMemo(() => {
     const sep = snapshot.indexOf("|");
     const count = Number(snapshot.slice(0, sep));

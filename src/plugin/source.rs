@@ -34,9 +34,7 @@ impl PluginSource {
         if let Some(rest) = input.strip_prefix("gh:") {
             let (slug, reference) = match rest.split_once('@') {
                 Some((slug, reference)) => {
-                    if reference.is_empty() {
-                        bail!("empty ref after '@' in {input:?}");
-                    }
+                    validate_git_ref(reference, input)?;
                     (slug, Some(reference.to_string()))
                 }
                 None => (rest, None),
@@ -45,6 +43,8 @@ impl PluginSource {
                 .split_once('/')
                 .filter(|(o, r)| !o.is_empty() && !r.is_empty() && !r.contains('/'))
                 .ok_or_else(|| anyhow::anyhow!("expected gh:owner/repo, got {input:?}"))?;
+            validate_github_owner(owner, input)?;
+            validate_github_repo(repo, input)?;
             Ok(PluginSource::Github {
                 owner: owner.to_string(),
                 repo: repo.to_string(),
@@ -89,6 +89,56 @@ impl PluginSource {
     }
 }
 
+/// Validate a GitHub owner/org login: 1..=39 ASCII alphanumeric or `-`,
+/// never starting or ending with `-` (rejects `..`, `?`, `#`, leading flags).
+fn validate_github_owner(owner: &str, input: &str) -> Result<()> {
+    let valid = !owner.is_empty()
+        && owner.len() <= 39
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !valid {
+        bail!("invalid GitHub owner {owner:?} in {input:?}");
+    }
+    Ok(())
+}
+
+/// Validate a GitHub repository name: 1..=100 ASCII alphanumeric, `-`, `_`, or
+/// `.`, not `.` or `..`, and never starting with `-`.
+fn validate_github_repo(repo: &str, input: &str) -> Result<()> {
+    let valid = !repo.is_empty()
+        && repo.len() <= 100
+        && repo != "."
+        && repo != ".."
+        && !repo.starts_with('-')
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid {
+        bail!("invalid GitHub repository {repo:?} in {input:?}");
+    }
+    Ok(())
+}
+
+/// Validate an optional `@ref`: non-empty, never starting with `-` (so git
+/// subcommands cannot parse it as a flag), and free of whitespace or controls.
+fn validate_git_ref(reference: &str, input: &str) -> Result<()> {
+    if reference.is_empty() {
+        bail!("empty ref after '@' in {input:?}");
+    }
+    if reference.starts_with('-')
+        || reference.contains("..")
+        || reference
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
+    {
+        bail!("invalid git ref {reference:?} in {input:?}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +175,14 @@ mod tests {
             "gh:/widget",
             "gh:a/b/c",
             "gh:acme/widget@",
+            "gh:../evil",
+            "gh:foo/..",
+            "gh:foo/.",
+            "gh:foo/bar?q=1",
+            "gh:foo/bar#frag",
+            "gh:-flag/repo",
+            "gh:foo/-repo",
+            "gh:foo/bar@--upload-pack=sh",
         ] {
             assert!(
                 PluginSource::parse(bad).is_err(),

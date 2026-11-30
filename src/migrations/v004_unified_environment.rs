@@ -10,32 +10,15 @@
 
 use anyhow::Result;
 use std::fs;
-use std::path::PathBuf;
-use tracing::{debug, info};
+use std::path::Path;
+use tracing::{debug, info, warn};
 
 pub fn run() -> Result<()> {
     let app_dir = crate::session::get_app_dir()?;
-
-    // Migrate global config
-    let global_config = app_dir.join("config.toml");
-    migrate_config_file(&global_config)?;
-
-    // Migrate all profile configs
-    let profiles_dir = app_dir.join("profiles");
-    if profiles_dir.exists() {
-        for entry in fs::read_dir(&profiles_dir)? {
-            let entry = entry?;
-            if entry.path().is_dir() {
-                let profile_config = entry.path().join("config.toml");
-                migrate_config_file(&profile_config)?;
-            }
-        }
-    }
-
-    Ok(())
+    super::helpers::for_each_config_path(&app_dir, migrate_config_file)
 }
 
-fn migrate_config_file(path: &PathBuf) -> Result<()> {
+fn migrate_config_file(path: &Path) -> Result<()> {
     if !path.exists() {
         debug!("Config file {} does not exist, skipping", path.display());
         return Ok(());
@@ -75,6 +58,21 @@ fn migrate_config_file(path: &PathBuf) -> Result<()> {
         return Ok(());
     }
 
+    // Do not drop `environment_values` if `environment` exists with a non-array shape.
+    if doc
+        .get("sandbox")
+        .and_then(|s| s.as_table())
+        .and_then(|t| t.get("environment"))
+        .is_some_and(|e| !e.is_array())
+    {
+        warn!(
+            target: "migrations.v004",
+            path = %path.display(),
+            "v004: [sandbox].environment is not an array; preserving environment_values"
+        );
+        return Ok(());
+    }
+
     info!(
         "Migrating {} environment_values entries into environment list in {}",
         values_table.len(),
@@ -82,21 +80,21 @@ fn migrate_config_file(path: &PathBuf) -> Result<()> {
     );
 
     // Convert each (key, value) to "key=value" and append to environment array
-    let sandbox = doc
-        .get_mut("sandbox")
-        .and_then(|s| s.as_table_mut())
-        .expect("sandbox table should exist");
+    let Some(sandbox) = doc.get_mut("sandbox").and_then(|s| s.as_table_mut()) else {
+        return Ok(());
+    };
 
     // Get or create the environment array
     let env_array = sandbox
         .entry("environment")
         .or_insert_with(|| toml::Value::Array(Vec::new()));
 
-    if let Some(arr) = env_array.as_array_mut() {
-        for (key, val) in &values_table {
-            if let Some(v) = val.as_str() {
-                arr.push(toml::Value::String(format!("{}={}", key, v)));
-            }
+    let Some(arr) = env_array.as_array_mut() else {
+        return Ok(());
+    };
+    for (key, val) in &values_table {
+        if let Some(v) = val.as_str() {
+            arr.push(toml::Value::String(format!("{}={}", key, v)));
         }
     }
 
@@ -238,5 +236,28 @@ default_tool = "claude"
 
         let result: toml::Table = fs::read_to_string(&config_path).unwrap().parse().unwrap();
         assert_eq!(result["session"]["default_tool"].as_str(), Some("claude"));
+    }
+
+    #[test]
+    fn test_migrate_non_array_environment_preserves_environment_values() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        let content = r#"
+[sandbox]
+environment = "TERM"
+
+[sandbox.environment_values]
+TOKEN = "secret"
+"#;
+        fs::write(&config_path, content).unwrap();
+
+        migrate_config_file(&config_path).unwrap();
+
+        let result: toml::Table = fs::read_to_string(&config_path).unwrap().parse().unwrap();
+        assert_eq!(
+            result["sandbox"]["environment_values"]["TOKEN"].as_str(),
+            Some("secret")
+        );
     }
 }

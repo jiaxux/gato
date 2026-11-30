@@ -590,6 +590,11 @@ impl FileWatchService {
             let watcher = inner.watcher.as_mut().expect(
                 "watcher initialized in FileWatchService::new; noop path short-circuits above",
             );
+            // When re-arming on inode drift, unwatch first so notify backends
+            // keyed on `PathBuf` do not treat a second `watch(&dir)` as a no-op.
+            if drift_against_existing && !needs_install {
+                let _ = watcher.unwatch(&dir);
+            }
             if let Err(e) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
                 if needs_install {
                     inner.dirs.remove(&dir);
@@ -822,8 +827,17 @@ async fn run_dispatcher(
             }
             None => return "service_dropped",
         };
+        // If a debounce slot is already due, fire it before polling the
+        // unbounded event channel so continuous write bursts cannot starve
+        // debounce firing or grow `inner.slots` unboundedly.
+        if next_fire.is_some_and(|d| d <= Instant::now()) {
+            let Some(arc) = svc.upgrade() else {
+                return "service_dropped";
+            };
+            fire_due(&arc);
+            continue;
+        }
         tokio::select! {
-            biased;
             msg = rx.recv() => {
                 match msg {
                     Some(DispatchMsg::Kernel(res)) => {
@@ -916,7 +930,9 @@ fn dispatch_path(
         inner
             .subscriptions
             .iter()
-            .filter(|(_, sub)| path.starts_with(&sub.spec.dir) && matcher_matches(&sub.spec, path))
+            .filter(|(_, sub)| {
+                path.parent() == Some(sub.spec.dir.as_path()) && matcher_matches(&sub.spec, path)
+            })
             .map(|(id, sub)| (*id, sub.spec.debounce, sub.sink.clone_sink()))
             .collect()
     };
@@ -1822,5 +1838,48 @@ mod tests {
             .expect("channel open");
         let expected = std::fs::canonicalize(&target).expect("target exists post-write");
         assert_eq!(evt.path, expected);
+    }
+
+    #[tokio::test]
+    async fn subdirectory_file_with_matching_basename_does_not_fire_parent_exact_watch() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("profiles").join("work");
+        std::fs::create_dir_all(&sub).unwrap();
+        let parent_target = dir.path().join("config.toml");
+        let child_file = sub.join("config.toml");
+        std::fs::write(&child_file, "nested").unwrap();
+
+        let svc = FileWatchService::new().expect("init");
+        let (mut rx, _h) = svc
+            .subscribe_channel(
+                WatchSpec {
+                    dir: dir.path().to_path_buf(),
+                    matcher: FileMatcher::Exact(parent_target.clone()),
+                    debounce: None,
+                },
+                4,
+            )
+            .expect("subscribe");
+
+        // Trigger a local change for the nested `profiles/work/config.toml`.
+        // The parent Exact("config.toml") subscription is NonRecursive and must
+        // ignore files whose parent != spec.dir.
+        svc.notify_local_change(&child_file);
+
+        // Follow with a real change to the parent `config.toml` so we don't
+        // wait on a long sleep; the very first delivered event must be the
+        // parent file, never the subdirectory file.
+        std::fs::write(&parent_target, "root").unwrap();
+        svc.notify_local_change(&parent_target);
+
+        let evt = timeout(KERNEL_WAIT, rx.recv())
+            .await
+            .expect("parent event arrives")
+            .expect("channel open");
+        let expected = std::fs::canonicalize(&parent_target).unwrap();
+        assert_eq!(
+            evt.path, expected,
+            "subdirectory file must not leak into NonRecursive parent watch"
+        );
     }
 }

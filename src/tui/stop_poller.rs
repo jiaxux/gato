@@ -52,6 +52,14 @@ impl StopPoller {
     pub fn take_pending(&mut self) -> Vec<String> {
         self.pending.drain().collect()
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test() -> Self {
+        Self {
+            worker: Worker::disconnected_for_test("aoe-stop-poller-disconnected"),
+            pending: HashSet::new(),
+        }
+    }
 }
 
 impl Default for StopPoller {

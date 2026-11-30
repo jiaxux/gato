@@ -27,22 +27,7 @@ use tracing::{debug, info};
 
 pub fn run() -> Result<()> {
     let app_dir = crate::session::get_app_dir()?;
-
-    let global_config = app_dir.join("config.toml");
-    migrate_config_file(&global_config)?;
-
-    let profiles_dir = app_dir.join("profiles");
-    if profiles_dir.exists() {
-        for entry in fs::read_dir(&profiles_dir)? {
-            let entry = entry?;
-            if entry.path().is_dir() {
-                let profile_config = entry.path().join("config.toml");
-                migrate_config_file(&profile_config)?;
-            }
-        }
-    }
-
-    Ok(())
+    super::helpers::for_each_config_path(&app_dir, |p| migrate_config_file(&p.to_path_buf()))
 }
 
 /// Normalize a chord-list string for comparison against the known

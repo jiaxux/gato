@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { fetchProfiles, fetchSettings, getSettingsSchema, updateProfileSettings } from "../lib/api";
+import { fetchProfiles, fetchSettings, getSettingsSchema, updateProfileSettings, updateSettings } from "../lib/api";
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { CommandAction } from "../components/command-palette/types";
+import { SECTION_TO_TAB } from "../components/settings/settingsSearchIndex";
 import type { SettingsFieldDescriptor } from "../lib/types";
 
 interface Args {
@@ -14,36 +15,24 @@ interface Args {
   onOpenSettingsTab: (tab: string) => void;
 }
 
-/** Most schema sections render under a same-named settings tab; these two are
- *  the only exceptions in SettingsView's tab layout. */
-function sectionToTab(section: string): string {
-  if (section === "web") return "notifications";
-  if (section === "acp") return "structured-view";
-  return section;
-}
-
 /**
  * Per-setting command-palette entries (#2108) built from the settings schema
  * (single source of truth, #1692).
  *
  * Writable `toggle` fields flip inline (pessimistic PATCH + toast); every other
  * widget, plus elevation-gated toggles and everything in read-only mode, jumps
- * to its settings tab. `local_only` fields are omitted because the server PATCH
- * rejects them.
+ * to its settings tab. `local_only` fields and sections without a web tab
+ * (including `plugin:*` sections) are omitted so every entry targets a real
+ * tab and write route.
  *
- * Inline writes target the default profile, the same path SettingsView takes
- * when its profile picker sits on the default, so there is no new write
- * behavior. The write scope is named in the subtitle and toast rather than left
- * implicit: a `profile_overridable` flip names the profile, a global-only flip
- * reads "Global".
+ * Inline writes target the default profile for `profile_overridable` fields and
+ * global `PATCH /api/settings` for global-only fields. The write scope is named
+ * in the subtitle and toast rather than left implicit.
  */
 export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args): CommandAction[] {
   const [schema, setSchema] = useState<SettingsFieldDescriptor[]>([]);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [defaultProfile, setDefaultProfile] = useState("default");
-  // Bumped after an inline flip to re-run the load effect, so a toggle's
-  // subtitle reflects the value it was just set to.
-  const [reloadNonce, setReloadNonce] = useState(0);
 
   // The palette stays mounted, so it must (re)fetch each time it becomes
   // visible: this keeps toggle subtitles fresh and, on a login-required
@@ -64,12 +53,15 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
     return () => {
       cancelled = true;
     };
-  }, [open, reloadNonce]);
+  }, [open]);
 
   return useMemo(() => {
     const actions: CommandAction[] = [];
     for (const f of schema) {
       if (f.web_write.policy === "local_only") continue;
+      if (f.section.startsWith("plugin:")) continue;
+      const tab = SECTION_TO_TAB[f.section];
+      if (!tab) continue;
 
       const sectionValues = (values[f.section] ?? {}) as Record<string, unknown>;
       const current = sectionValues[f.field];
@@ -90,14 +82,23 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
           perform: () => {
             const next = !isOn;
             void (async () => {
-              const ok = await updateProfileSettings(defaultProfile, { [f.section]: { [f.field]: next } });
+              const payload = { [f.section]: { [f.field]: next } };
+              const ok = f.profile_overridable
+                ? await updateProfileSettings(defaultProfile, payload)
+                : await updateSettings(payload);
               if (!ok) {
                 reportError(`Failed to update ${f.label}`);
                 return;
               }
               const where = f.profile_overridable ? ` (profile ${defaultProfile})` : "";
               reportInfo(`${f.label} ${next ? "enabled" : "disabled"}${where}`);
-              setReloadNonce((n) => n + 1);
+              setValues((prev) => ({
+                ...prev,
+                [f.section]: {
+                  ...((prev[f.section] ?? {}) as Record<string, unknown>),
+                  [f.field]: next,
+                },
+              }));
             })();
           },
         });
@@ -110,7 +111,7 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
         subtitle: `Opens settings · ${f.category}`,
         group: "Settings",
         keywords,
-        perform: () => onOpenSettingsTab(sectionToTab(f.section)),
+        perform: () => onOpenSettingsTab(tab),
       });
     }
     return actions;

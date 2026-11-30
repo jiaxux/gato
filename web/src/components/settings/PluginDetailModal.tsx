@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { fetchPluginDetails, type PluginDetail } from "../../lib/api";
 import { PluginIdentityIcon } from "./PluginIdentityIcon";
@@ -38,9 +38,27 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
   const [error, setError] = useState<string | null>(null);
   // The screenshot opened full-size in the lightbox, or null when none is.
   const [zoomed, setZoomed] = useState<{ src: string; alt: string } | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const lightboxRef = useRef<HTMLDivElement>(null);
   // Derived, not stored: avoids a synchronous setState in the effect. The modal
   // is remounted per source (keyed at the call site), so this resets each open.
   const loading = isGithub && !detail && !error;
+
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      prev?.focus?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (zoomed) {
+      lightboxRef.current?.focus();
+    } else if (dialogRef.current && !dialogRef.current.contains(document.activeElement)) {
+      dialogRef.current.focus();
+    }
+  }, [zoomed]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -82,7 +100,10 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      data-local-keyboard-scope
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 outline-none"
       role="dialog"
       aria-modal="true"
       aria-label={`${title} details`}
@@ -207,7 +228,10 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
 
       {zoomed && (
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4"
+          ref={lightboxRef}
+          tabIndex={-1}
+          data-local-keyboard-scope
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4 outline-none"
           role="dialog"
           aria-modal="true"
           aria-label={`${zoomed.alt || "Screenshot"} full size`}

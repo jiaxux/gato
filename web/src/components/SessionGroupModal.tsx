@@ -16,6 +16,7 @@ export function SessionGroupModal({ sessionTitle, currentGroup, onSave, onClose 
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const mountedRef = useRef(true);
 
   const handleSave = useCallback(async () => {
     // Trim so a field cleared to blank (or whitespace) ungroups. A
@@ -28,14 +29,22 @@ export function SessionGroupModal({ sessionTitle, currentGroup, onSave, onClose 
     }
     setSaving(true);
     setError(null);
-    const ok = await onSave(next);
-    if (!ok) {
-      setSaving(false);
+    try {
+      const ok = await onSave(next);
+      if (!mountedRef.current) return;
+      if (!ok) {
+        setError(next ? "Failed to update group." : "Failed to clear group.");
+        inputRef.current?.focus();
+        return;
+      }
+      onClose();
+    } catch {
+      if (!mountedRef.current) return;
       setError(next ? "Failed to update group." : "Failed to clear group.");
       inputRef.current?.focus();
-      return;
+    } finally {
+      if (mountedRef.current) setSaving(false);
     }
-    onClose();
   }, [value, currentGroup, onSave, onClose]);
 
   // Capture the previously focused element on mount and restore focus on
@@ -43,13 +52,27 @@ export function SessionGroupModal({ sessionTitle, currentGroup, onSave, onClose 
   // item) instead of losing focus to document.body. Mirrors
   // DeleteSessionDialog.
   useEffect(() => {
+    mountedRef.current = true;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     inputRef.current?.focus();
     inputRef.current?.select();
     return () => {
+      mountedRef.current = false;
       previousFocusRef.current?.focus?.();
     };
   }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!saving) onClose();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [saving, onClose]);
 
   return (
     <div
@@ -57,7 +80,9 @@ export function SessionGroupModal({ sessionTitle, currentGroup, onSave, onClose 
       aria-modal="true"
       aria-labelledby="session-group-modal-title"
       data-testid="session-group-modal"
-      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in"
+      data-local-keyboard-scope
+      tabIndex={-1}
+      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in outline-none"
       onClick={() => !saving && onClose()}
     >
       <div
@@ -89,7 +114,6 @@ export function SessionGroupModal({ sessionTitle, currentGroup, onSave, onClose 
                 e.preventDefault();
                 if (!saving) void handleSave();
               }
-              if (e.key === "Escape" && !saving) onClose();
             }}
             placeholder="Group (blank to ungroup)"
             data-testid="session-group-modal-input"

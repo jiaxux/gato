@@ -42,8 +42,9 @@ use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value, VmS
 use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
 
-use super::config::{Config, SessionConfig};
+use super::config::Config;
 use super::get_app_dir;
+use super::settings_schema::merge_json;
 
 /// Filename of the optional Lua configuration entrypoint inside `<app_dir>`.
 pub const LUA_CONFIG_FILENAME: &str = "init.lua";
@@ -140,6 +141,52 @@ impl FileStamp {
             }
         }
     }
+
+    fn metadata_eq(&self, other: &Self) -> bool {
+        let base =
+            self.exists == other.exists && self.len == other.len && self.modified == other.modified;
+        #[cfg(unix)]
+        {
+            base && self.ino == other.ino
+                && self.ctime_secs == other.ctime_secs
+                && self.ctime_nsec == other.ctime_nsec
+        }
+        #[cfg(not(unix))]
+        {
+            base
+        }
+    }
+
+    /// Compare a previously cached stamp (`self`) against a fresh stamp
+    /// (`current`) for `path` without triggering a spurious cache miss once
+    /// the 2-second racy-clean window expires.
+    ///
+    /// When `self` recorded a `recent_content_hash` (because the file was
+    /// modified within `RACY_CLEAN_WINDOW`) and `current` no longer computes
+    /// one (the file aged past the window), we verify the on-disk content hash
+    /// once: if it still matches, we clear `self.recent_content_hash` so all
+    /// subsequent checks are pure stat-only hits.
+    pub(crate) fn matches_and_upgrade(&mut self, current: &Self, path: &Path) -> bool {
+        if !self.metadata_eq(current) {
+            return false;
+        }
+        match (self.recent_content_hash, current.recent_content_hash) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(cached_hash), None) => {
+                let current_hash: Option<[u8; 32]> = fs::read(path)
+                    .ok()
+                    .map(|bytes| Sha256::digest(&bytes).into());
+                if current_hash == Some(cached_hash) {
+                    self.recent_content_hash = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            (None, Some(_)) => false,
+        }
+    }
 }
 
 /// Fingerprint `<app_dir>/init.lua` and any `*.lua` helper modules under
@@ -172,13 +219,22 @@ pub(crate) fn lua_fingerprint(app_dir: &Path) -> Vec<(PathBuf, FileStamp)> {
     // Neovim-style `<app_dir>/lua/**/*.lua` modules
     let lua_subdir = app_dir.join("lua");
     if lua_subdir.is_dir() {
-        collect_lua_files(&lua_subdir, 0, &mut files);
+        let mut visited = HashSet::new();
+        if let Ok(canon) = fs::canonicalize(&lua_subdir) {
+            visited.insert(canon);
+        }
+        collect_lua_files(&lua_subdir, 0, &mut visited, &mut files);
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files
 }
 
-fn collect_lua_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, FileStamp)>) {
+fn collect_lua_files(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<(PathBuf, FileStamp)>,
+) {
     if depth >= LUA_SCAN_MAX_DEPTH || out.len() >= LUA_SCAN_MAX_FILES {
         return;
     }
@@ -190,13 +246,21 @@ fn collect_lua_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, FileStamp
             break;
         }
         let path = entry.path();
-        if let Ok(ft) = entry.file_type() {
-            if ft.is_dir() {
-                collect_lua_files(&path, depth + 1, out);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
-                let stamp = FileStamp::for_path(&path);
-                out.push((path, stamp));
+        // Follow symlinks via `fs::metadata` (bounded by `visited` canonical
+        // set) so symlinked `<app_dir>/lua/<pkg>` directories invalidate live
+        // reload without risking symlink loops.
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Ok(canon) = fs::canonicalize(&path) {
+                if visited.insert(canon) {
+                    collect_lua_files(&path, depth + 1, visited, out);
+                }
             }
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("lua") {
+            let stamp = FileStamp::for_path(&path);
+            out.push((path, stamp));
         }
     }
 }
@@ -205,6 +269,26 @@ pub(crate) type EnvSnapshot = Vec<(String, Option<OsString>)>;
 
 pub(crate) fn env_snapshot_matches(observed: &[(String, Option<OsString>)]) -> bool {
     observed.iter().all(|(k, v)| std::env::var_os(k) == *v)
+}
+
+/// Compare a cached Lua file-fingerprint slice against a fresh one, upgrading
+/// any stamp whose 2-second racy-clean window has expired (without forcing a
+/// cache miss or Lua VM respawn when file contents are unchanged).
+pub(crate) fn lua_fingerprint_matches_and_upgrade(
+    cached: &mut [(PathBuf, FileStamp)],
+    current: &[(PathBuf, FileStamp)],
+) -> bool {
+    if cached.len() != current.len() {
+        return false;
+    }
+    for ((cached_path, cached_stamp), (cur_path, cur_stamp)) in
+        cached.iter_mut().zip(current.iter())
+    {
+        if cached_path != cur_path || !cached_stamp.matches_and_upgrade(cur_stamp, cur_path) {
+            return false;
+        }
+    }
+    true
 }
 
 struct CachedLuaOverlay {
@@ -259,19 +343,35 @@ pub(crate) fn apply_init_lua_with_env(
     base: Config,
     app_dir: &Path,
 ) -> (Config, Option<String>, EnvSnapshot) {
-    let path = lua_config_path_in(app_dir);
     let files = lua_fingerprint(app_dir);
+    apply_init_lua_with_fingerprint(base, app_dir, files)
+}
+
+/// Like [`apply_init_lua_with_env`], reusing a pre-computed `lua_fingerprint`
+/// so `Config::load_with_generation` does not scan `<app_dir>/lua/` twice on a
+/// global cache miss.
+pub(crate) fn apply_init_lua_with_fingerprint(
+    base: Config,
+    app_dir: &Path,
+    files: Vec<(PathBuf, FileStamp)>,
+) -> (Config, Option<String>, EnvSnapshot) {
+    let path = lua_config_path_in(app_dir);
     if !files.iter().any(|(p, stamp)| p == &path && stamp.exists) {
         return (base, None, Vec::new());
     }
 
     // Fast path: reuse cached overlay when file stamps and observed env match.
     let cached = {
-        let cache = LUA_OVERLAY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        cache
-            .get(app_dir)
-            .filter(|entry| entry.files == files && env_snapshot_matches(&entry.observed_env))
-            .map(|entry| (entry.result.clone(), entry.observed_env.clone()))
+        let mut cache = LUA_OVERLAY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        cache.get_mut(app_dir).and_then(|entry| {
+            if lua_fingerprint_matches_and_upgrade(&mut entry.files, &files)
+                && env_snapshot_matches(&entry.observed_env)
+            {
+                Some((entry.result.clone(), entry.observed_env.clone()))
+            } else {
+                None
+            }
+        })
     };
 
     if let Some((result, observed_env)) = cached {
@@ -331,7 +431,9 @@ pub(crate) fn apply_init_lua_with_env(
 /// surfaces (the TUI startup modal, CLI stderr, `gato settings explain`) can
 /// show a clear diagnostic when `init.lua` fell back to `config.toml`.
 ///
-/// Returns `None` when `init.lua` does not exist or evaluates cleanly.
+/// Reuses [`LUA_OVERLAY_CACHE`] so probing after `Config::load()` does not
+/// spawn a second Lua 5.4 VM. Returns `None` when `init.lua` does not exist or
+/// evaluates cleanly.
 pub fn probe_lua_config() -> Option<String> {
     let app_dir = get_app_dir().ok()?;
     let path = lua_config_path_in(&app_dir);
@@ -339,10 +441,7 @@ pub fn probe_lua_config() -> Option<String> {
         return None;
     }
     let base = Config::load_toml_only().unwrap_or_default();
-    match eval_and_merge(&base, &app_dir, &path) {
-        Ok(_) => None,
-        Err(err) => Some(format_lua_warning(&path, &err)),
-    }
+    apply_init_lua_with_env(base, &app_dir).1
 }
 
 fn format_lua_warning(path: &Path, err: &anyhow::Error) -> String {
@@ -350,13 +449,6 @@ fn format_lua_warning(path: &Path, err: &anyhow::Error) -> String {
         "Failed to load Lua config ({}); falling back to config.toml.\n{err:#}",
         path.display()
     )
-}
-
-fn eval_and_merge(base: &Config, app_dir: &Path, init_path: &Path) -> Result<Config> {
-    let source = fs::read_to_string(init_path)
-        .with_context(|| format!("could not read {}", init_path.display()))?;
-    let overlay = eval_lua_source(&source, app_dir, init_path)?;
-    merge_overlay_onto_config(base, &overlay)
 }
 
 /// Execute `source` in a sandboxed Lua 5.4 VM configured with `require("gato")`
@@ -446,14 +538,18 @@ fn eval_lua_source_tracked(source: &str, app_dir: &Path, chunk_path: &Path) -> T
             .eval()
             .map_err(|e| anyhow!("{e}"))?;
 
-        // Combine `gato.setup(...)` calls (in order) and an optional returned table
-        // (`return { ... }`).
+        // Combine `gato.setup(...)` calls (in order) and an optional returned
+        // table (`return { ... }`). Normalize each call BEFORE merging so a
+        // shorthand like `gato.setup({ theme = "kanagawa" })` followed by
+        // `gato.setup({ theme = { color_mode = "palette" } })` merges cleanly
+        // instead of dropping `"kanagawa"`.
         let mut combined = JsonValue::Object(Map::new());
         let calls = setup_calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for call in calls.iter() {
-            merge_overlay_objects(&mut combined, call);
+            let normalized = normalize_lua_shorthands(call.clone());
+            merge_json(&mut combined, &normalized);
         }
 
         match returned {
@@ -464,7 +560,8 @@ fn eval_lua_source_tracked(source: &str, app_dir: &Path, chunk_path: &Path) -> T
                 // If the user wrote `return gato.setup({...})`, the returned table
                 // equals the last setup call; merging is idempotent either way.
                 if calls.last() != Some(&ret_json) {
-                    merge_overlay_objects(&mut combined, &ret_json);
+                    let normalized = normalize_lua_shorthands(ret_json);
+                    merge_json(&mut combined, &normalized);
                 }
             }
             other => {
@@ -475,7 +572,7 @@ fn eval_lua_source_tracked(source: &str, app_dir: &Path, chunk_path: &Path) -> T
             }
         }
 
-        Ok(normalize_lua_shorthands(combined))
+        Ok(combined)
     })();
 
     let env = snapshot_env(&observed_env);
@@ -664,7 +761,6 @@ fn normalize_lua_shorthands(mut root: JsonValue) -> JsonValue {
 
     // 3. `ui = { ... }` ergonomic shorthand -> routes into `theme` / `session`
     if let Some(JsonValue::Object(ui_obj)) = map.remove("ui") {
-        let session_keys = known_session_keys();
         let mut theme_patch = Map::new();
         let mut session_patch = Map::new();
 
@@ -679,17 +775,18 @@ fn normalize_lua_shorthands(mut root: JsonValue) -> JsonValue {
                             theme_patch.insert(tk, tv);
                         }
                     }
-                    _ => {}
+                    JsonValue::Array(arr) if arr.is_empty() => {}
+                    other => {
+                        // Preserve invalid `ui.theme` types so Config
+                        // deserialization surfaces an error rather than
+                        // silently dropping them.
+                        theme_patch.insert("name".to_string(), other);
+                    }
                 },
                 "color_mode" | "idle_decay_minutes" | "colors" => {
                     theme_patch.insert(k, v);
                 }
-                other if session_keys.contains(other) => {
-                    session_patch.insert(k, v);
-                }
                 _ => {
-                    // Preserve unrecognized `ui.*` keys under `session` so
-                    // type errors or future fields aren't silently eaten.
                     session_patch.insert(k, v);
                 }
             }
@@ -701,7 +798,7 @@ fn normalize_lua_shorthands(mut root: JsonValue) -> JsonValue {
                 .or_insert_with(|| JsonValue::Object(Map::new()));
             // Explicit top-level `theme.*` takes precedence over `ui.*`
             let mut merged = JsonValue::Object(theme_patch);
-            merge_overlay_objects(&mut merged, target);
+            merge_json(&mut merged, target);
             *target = merged;
         }
         if !session_patch.is_empty() {
@@ -710,23 +807,12 @@ fn normalize_lua_shorthands(mut root: JsonValue) -> JsonValue {
                 .or_insert_with(|| JsonValue::Object(Map::new()));
             // Explicit top-level `session.*` takes precedence over `ui.*`
             let mut merged = JsonValue::Object(session_patch);
-            merge_overlay_objects(&mut merged, target);
+            merge_json(&mut merged, target);
             *target = merged;
         }
     }
 
     root
-}
-
-fn known_session_keys() -> &'static HashSet<String> {
-    static KEYS: LazyLock<HashSet<String>> = LazyLock::new(|| {
-        serde_json::to_value(SessionConfig::default())
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default()
-    });
-    &KEYS
 }
 
 /// Deep-merge a Lua overlay object onto `base` and deserialize back into
@@ -737,24 +823,6 @@ pub fn merge_overlay_onto_config(base: &Config, overlay: &JsonValue) -> Result<C
     merge_lua_json(&mut base_json, overlay, None);
     serde_json::from_value::<Config>(base_json)
         .map_err(|e| anyhow!("invalid value in init.lua config: {e}"))
-}
-
-/// Deep-merge two overlay objects before applying them to `Config`.
-fn merge_overlay_objects(base: &mut JsonValue, overlay: &JsonValue) {
-    let (JsonValue::Object(base_map), JsonValue::Object(over_map)) = (&mut *base, overlay) else {
-        *base = overlay.clone();
-        return;
-    };
-    for (k, v) in over_map {
-        match base_map.get_mut(k) {
-            Some(existing) if existing.is_object() && v.is_object() => {
-                merge_overlay_objects(existing, v);
-            }
-            _ => {
-                base_map.insert(k.clone(), v.clone());
-            }
-        }
-    }
 }
 
 /// Keys whose Rust type is a map (`HashMap` / `BTreeMap` / `toml::Table`) that
@@ -783,6 +851,43 @@ fn is_known_map_key(key: &str) -> bool {
     )
 }
 
+/// Map keys whose direct child entries are structs (always JSON objects, never
+/// arrays), so `agents = { claude = {} }` or `plugins = { ["aoe.web"] = {} }`
+/// coerces its empty Lua `{}` (`[]`) entry to `{}`.
+fn is_struct_value_map_key(key: &str) -> bool {
+    matches!(
+        key,
+        "plugins" | "agents" | "acp_defaults" | "tools" | "custom_agents"
+    )
+}
+
+/// Recursively coerce empty Lua tables (`[]`) to `{}` on newly inserted map
+/// subtrees whose parent was absent from `base_json` (`skip_serializing_if`).
+fn normalize_inserted_lua_value(
+    value: &mut JsonValue,
+    key: Option<&str>,
+    parent_is_struct_map: bool,
+) {
+    match value {
+        JsonValue::Array(arr) if arr.is_empty() => {
+            if parent_is_struct_map || key.is_some_and(is_known_map_key) {
+                *value = JsonValue::Object(Map::new());
+            }
+        }
+        JsonValue::Object(map) => {
+            let children_are_structs = key.is_some_and(is_struct_value_map_key);
+            for (child_key, child_val) in map.iter_mut() {
+                normalize_inserted_lua_value(
+                    child_val,
+                    Some(child_key.as_str()),
+                    children_are_structs,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Deep-merge `overlay` into serialized `Config` JSON, resolving Lua's empty
 /// table `{}` ambiguity (`[]` vs `{}`) against the target schema.
 fn merge_lua_json(base: &mut JsonValue, overlay: &JsonValue, current_key: Option<&str>) {
@@ -802,6 +907,7 @@ fn merge_lua_json(base: &mut JsonValue, overlay: &JsonValue, current_key: Option
         return;
     };
 
+    let parent_is_struct_map = current_key.is_some_and(is_struct_value_map_key);
     for (key, over_val) in over_map {
         match base_map.get_mut(key) {
             Some(base_val) if base_val.is_object() && over_val.is_object() => {
@@ -821,7 +927,9 @@ fn merge_lua_json(base: &mut JsonValue, overlay: &JsonValue, current_key: Option
                 // Absent skip_serializing_if map + empty `{}` stays empty default.
             }
             _ => {
-                base_map.insert(key.clone(), over_val.clone());
+                let mut val = over_val.clone();
+                normalize_inserted_lua_value(&mut val, Some(key.as_str()), parent_is_struct_map);
+                base_map.insert(key.clone(), val);
             }
         }
     }
@@ -1271,5 +1379,108 @@ gato.setup({
         assert!(warn3.is_none());
         assert_eq!(cfg3.default_profile, "work");
         assert_eq!(LUA_VM_EVAL_COUNT.load(Ordering::Relaxed), before + 3);
+    }
+
+    #[test]
+    fn nested_empty_tables_in_absent_maps_deserialize_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("init.lua"),
+            r##"
+local gato = require("gato")
+gato.setup({
+    plugins = { ["aoe.web"] = { settings = {} } },
+    agents = { claude = {}, codex = { status_map = {} } },
+    acp = { acp_defaults = { claude = {}, codex = { effort_by_model = {} } } },
+})
+"##,
+        )
+        .unwrap();
+
+        let (cfg, warn) = apply_init_lua(Config::default(), dir.path());
+        assert!(warn.is_none(), "unexpected Lua warning: {warn:?}");
+        assert!(cfg.plugins.contains_key("aoe.web"));
+        assert!(cfg.agents.contains_key("claude"));
+        assert!(cfg.agents.contains_key("codex"));
+        assert!(cfg.acp.acp_defaults.contains_key("claude"));
+        assert!(cfg.acp.acp_defaults.contains_key("codex"));
+    }
+
+    #[test]
+    fn multiple_setup_calls_merge_shorthand_theme_with_table_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("init.lua"),
+            r##"
+local gato = require("gato")
+gato.setup({ theme = "kanagawa-wave" })
+gato.setup({ theme = { color_mode = "palette" } })
+"##,
+        )
+        .unwrap();
+
+        let (cfg, warn) = apply_init_lua(Config::default(), dir.path());
+        assert!(warn.is_none(), "unexpected Lua warning: {warn:?}");
+        assert_eq!(cfg.theme.name, "kanagawa-wave");
+        assert_eq!(cfg.theme.color_mode, ColorMode::Palette);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn symlinked_lua_subdir_invalidates_cache_on_edit() {
+        use std::os::unix::fs::symlink;
+        invalidate_lua_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let external_pkg = dir.path().join("external-pkg");
+        fs::create_dir_all(&external_pkg).unwrap();
+        fs::write(external_pkg.join("init.lua"), r#"return "nord""#).unwrap();
+
+        let lua_dir = dir.path().join("lua");
+        fs::create_dir_all(&lua_dir).unwrap();
+        symlink(&external_pkg, lua_dir.join("mypkg")).unwrap();
+
+        fs::write(
+            dir.path().join("init.lua"),
+            r##"
+local gato = require("gato")
+gato.setup({ theme = require("mypkg") })
+"##,
+        )
+        .unwrap();
+
+        let (cfg1, warn1) = apply_init_lua(Config::default(), dir.path());
+        assert!(warn1.is_none(), "warn1={warn1:?}");
+        assert_eq!(cfg1.theme.name, "nord");
+
+        // Editing a file inside the symlinked lua/ subdir must invalidate cache.
+        fs::write(external_pkg.join("init.lua"), r#"return "gruvbox""#).unwrap();
+        let (cfg2, warn2) = apply_init_lua(Config::default(), dir.path());
+        assert!(warn2.is_none(), "warn2={warn2:?}");
+        assert_eq!(cfg2.theme.name, "gruvbox");
+    }
+
+    #[test]
+    #[serial]
+    fn file_stamp_upgrade_avoids_spurious_cache_miss_after_racy_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.lua");
+        fs::write(&path, "return 1\n").unwrap();
+
+        let mut cached = FileStamp::for_path(&path);
+        assert!(cached.recent_content_hash.is_some());
+
+        // Simulate a fresh stamp captured after the 2s racy-clean window expired.
+        let mut aged_current = cached.clone();
+        aged_current.recent_content_hash = None;
+
+        assert!(
+            cached.matches_and_upgrade(&aged_current, &path),
+            "unchanged file aging past racy window must remain a cache hit"
+        );
+        assert!(
+            cached.recent_content_hash.is_none(),
+            "cached stamp should upgrade to clean (None) once verified"
+        );
     }
 }

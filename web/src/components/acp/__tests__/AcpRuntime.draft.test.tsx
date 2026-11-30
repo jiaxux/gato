@@ -7,16 +7,17 @@
 // 250ms debounced flush, so a remount racing the resume/queue churn re-seeded
 // the just-sent text. `onNew` must drop the draft itself.
 
-import { act, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { useAui } from "@assistant-ui/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { emptyAcpState } from "../../../lib/acpTypes";
+import { emptyAcpState, type PromptCapabilities } from "../../../lib/acpTypes";
 
 // Resolves only when the test releases it, so the assertions can run while the
 // send is still pending: that is the unmount-during-send window where a draft
 // left behind would rehydrate on remount.
 let releaseSend: (() => void) | null = null;
+let mockPromptCapabilities: PromptCapabilities | null = null;
 const sendPrompt = vi.fn(
   () =>
     new Promise<void>((resolve) => {
@@ -28,7 +29,7 @@ const sendPrompt = vi.fn(
 // test exercises the runtime's onNew wiring, not the WS machinery.
 vi.mock("../../../hooks/useAcpSession", () => ({
   useAcpSession: () => ({
-    state: emptyAcpState(),
+    state: { ...emptyAcpState(), promptCapabilities: mockPromptCapabilities },
     status: "open",
     hasEverOpened: true,
     reconnecting: false,
@@ -72,6 +73,14 @@ function Sender({ text }: { text: string }) {
   );
 }
 
+afterEach(() => {
+  cleanup();
+  sendPrompt.mockClear();
+  releaseSend = null;
+  mockPromptCapabilities = null;
+  window.localStorage.clear();
+});
+
 describe("AcpRuntime onNew draft clearing (#3094/#3087)", () => {
   it("clears the persisted text draft and staged attachments before the send resolves", async () => {
     window.localStorage.setItem("acp:draft:sess-onnew", "sent via idle enter");
@@ -98,6 +107,51 @@ describe("AcpRuntime onNew draft clearing (#3094/#3087)", () => {
     await act(async () => {
       releaseSend?.();
     });
-    window.localStorage.clear();
+  });
+
+  it("filters out staged attachments unsupported by promptCapabilities on idle Enter", async () => {
+    mockPromptCapabilities = { image: true, audio: false, embeddedContext: false, steering: false };
+    window.localStorage.setItem(
+      "acp:draft-attachments:sess-caps",
+      JSON.stringify([
+        { kind: "image", mimeType: "image/png", dataB64: "aA==", name: "shot.png" },
+        { kind: "audio", mimeType: "audio/mpeg", dataB64: "bB==", name: "clip.mp3" },
+        { kind: "resource", mimeType: "text/plain", dataB64: "cC==", name: "notes.txt" },
+      ]),
+    );
+
+    const view = render(<AcpRuntime sessionId="sess-caps">{() => <Sender text="look at this" />}</AcpRuntime>);
+
+    await act(async () => {
+      view.getByText("append").click();
+    });
+
+    expect(sendPrompt).toHaveBeenCalledOnce();
+    expect(sendPrompt.mock.calls[0]?.[0]).toBe("look at this");
+    expect(sendPrompt.mock.calls[0]?.[1]).toEqual([
+      { kind: "image", mimeType: "image/png", dataB64: "aA==", name: "shot.png" },
+    ]);
+
+    await act(async () => {
+      releaseSend?.();
+    });
+  });
+
+  it("does not submit an empty prompt when all staged attachments are unsupported", async () => {
+    mockPromptCapabilities = { image: false, audio: false, embeddedContext: false, steering: false };
+    window.localStorage.setItem(
+      "acp:draft-attachments:sess-unsupported-only",
+      JSON.stringify([{ kind: "image", mimeType: "image/png", dataB64: "aA==", name: "shot.png" }]),
+    );
+
+    const view = render(
+      <AcpRuntime sessionId="sess-unsupported-only">{() => <Sender text="   " />}</AcpRuntime>,
+    );
+
+    await act(async () => {
+      view.getByText("append").click();
+    });
+
+    expect(sendPrompt).not.toHaveBeenCalled();
   });
 });

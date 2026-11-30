@@ -404,6 +404,27 @@ pub fn read_skill(
     })
 }
 
+/// True when *any* directory entry exists at `path`, including a dangling
+/// symlink (unlike `Path::exists()`, which follows symlinks and returns `false`
+/// on broken links).
+fn path_entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Remove a directory, regular file, or symlink (including a dangling symlink)
+/// at `path`, ignoring errors.
+fn remove_path_any(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
 /// Create a new managed skill with a scaffolded `SKILL.md` (frontmatter `name`
 /// equal to the directory). Rejects an unsafe name or a collision; never
 /// overwrites. Built in a staging dir and renamed into place.
@@ -414,8 +435,9 @@ pub fn create_skill(
 ) -> Result<(), SkillError> {
     validate_dir_name(directory)?;
     let managed = app_dir.join("skills");
+    recover_abandoned(&managed, ABANDONED_AFTER);
     let final_path = managed.join(directory);
-    if final_path.exists() {
+    if path_entry_exists(&final_path) {
         return Err(SkillError::Collision(directory.to_string()));
     }
     let description = description
@@ -455,15 +477,25 @@ pub fn edit_skill(
 ) -> Result<(), SkillError> {
     validate_dir_name(directory)?;
     let managed_root = app_dir.join("skills");
-    if !managed_root.join(directory).exists() {
+    if !path_entry_exists(&managed_root.join(directory)) {
         return Err(absent_write_target(home, directory));
     }
     // The managed dir exists: confirm it is a real, in-store directory (not a
     // symlink pointing at a host path) before writing SKILL.md into it.
     let managed_dir = resolve_skill_dir(&managed_root, directory)?;
     let managed_md = managed_dir.join("SKILL.md");
-    if !managed_md.is_file() {
-        return Err(absent_write_target(home, directory));
+    match std::fs::symlink_metadata(&managed_md) {
+        Ok(m) if m.file_type().is_file() => {}
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(SkillError::InvalidInput(format!(
+                "skill {directory:?} SKILL.md is a symlink"
+            )));
+        }
+        Ok(_) => return Err(absent_write_target(home, directory)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(absent_write_target(home, directory));
+        }
+        Err(e) => return Err(e.into()),
     }
     if content.len() as u64 > MAX_SKILL_MD_BYTES {
         return Err(SkillError::InvalidInput(
@@ -516,8 +548,9 @@ pub fn adopt_skill(
     let dest_name = dest.unwrap_or(directory);
     validate_dir_name(dest_name)?;
     let managed = app_dir.join("skills");
+    recover_abandoned(&managed, ABANDONED_AFTER);
     let final_path = managed.join(dest_name);
-    if final_path.exists() {
+    if path_entry_exists(&final_path) {
         return Err(SkillError::Collision(dest_name.to_string()));
     }
     std::fs::create_dir_all(&managed)?;
@@ -769,6 +802,46 @@ fn ownership(dest: &Path, root_id: &str, directory: &str) -> Ownership {
 /// a destination AoE does not own is overwritten instead of reported. Nothing
 /// else grants that: a caller that passes an empty set cannot destroy user data,
 /// which is why every automatic path does exactly that.
+struct PreparedManagedSkill {
+    directory: String,
+    src: PathBuf,
+    digest: Result<String, String>,
+}
+
+fn prepare_managed_skills(
+    managed_root: &Path,
+    only: &HashSet<String>,
+) -> (Vec<String>, Vec<PreparedManagedSkill>) {
+    let all_managed = list_managed(managed_root);
+    let scoped = !only.is_empty();
+    let prepared = all_managed
+        .iter()
+        .filter(|dir| !scoped || only.contains(*dir))
+        .map(|directory| {
+            let src_res = resolve_skill_dir(managed_root, directory).and_then(|src| {
+                validate_skill_md_at(&src, directory)?;
+                Ok(src)
+            });
+            match src_res {
+                Ok(src) => {
+                    let digest = package_digest(&src).map_err(describe);
+                    PreparedManagedSkill {
+                        directory: directory.clone(),
+                        src,
+                        digest,
+                    }
+                }
+                Err(e) => PreparedManagedSkill {
+                    directory: directory.clone(),
+                    src: PathBuf::new(),
+                    digest: Err(describe(e)),
+                },
+            }
+        })
+        .collect();
+    (all_managed, prepared)
+}
+
 pub fn sync_skills_into(
     target_dir: &Path,
     app_dir: &Path,
@@ -776,27 +849,33 @@ pub fn sync_skills_into(
     options: &SyncOptions,
 ) -> Vec<SyncOutcome> {
     let managed_root = app_dir.join("skills");
+    recover_abandoned(&managed_root, ABANDONED_AFTER);
+    let (all_managed, prepared) = prepare_managed_skills(&managed_root, &options.only);
+    sync_skills_into_prepared(target_dir, root_id, &all_managed, &prepared, options)
+}
+
+fn sync_skills_into_prepared(
+    target_dir: &Path,
+    root_id: &str,
+    all_managed: &[String],
+    prepared: &[PreparedManagedSkill],
+    options: &SyncOptions,
+) -> Vec<SyncOutcome> {
     recover_abandoned(target_dir, ABANDONED_AFTER);
     let scoped = !options.only.is_empty();
     let mut out = Vec::new();
-    let mut managed = Vec::new();
-    for skill in list_managed(&managed_root) {
-        managed.push(skill.clone());
-        if scoped && !options.only.contains(&skill) {
-            continue;
-        }
-        out.push(sync_one(
-            &managed_root,
+    for skill in prepared {
+        out.push(sync_one_prepared(
+            skill,
             target_dir,
             root_id,
-            &skill,
-            options.replace.contains(&skill),
+            options.replace.contains(&skill.directory),
         ));
     }
     // A scoped sync must not withdraw another skill's copies: the user asked
     // about one skill, so the rest of the root is none of its business.
     if !scoped {
-        out.extend(remove_orphans(target_dir, root_id, &managed));
+        out.extend(remove_orphans(target_dir, root_id, all_managed));
     }
     out.sort_by(|a, b| a.directory.cmp(&b.directory));
     out
@@ -839,34 +918,31 @@ fn list_managed(managed_root: &Path) -> Vec<String> {
     discovered.into_iter().map(|s| s.directory).collect()
 }
 
-fn sync_one(
-    managed_root: &Path,
+fn sync_one_prepared(
+    skill: &PreparedManagedSkill,
     target_dir: &Path,
     root_id: &str,
-    directory: &str,
     replace: bool,
 ) -> SyncOutcome {
+    let directory = &skill.directory;
     let outcome = |status, message: Option<String>| SyncOutcome {
         root: root_id.to_string(),
-        directory: directory.to_string(),
+        directory: directory.clone(),
         status,
         message,
     };
-    let src = match resolve_skill_dir(managed_root, directory) {
-        Ok(path) => path,
-        Err(e) => return outcome(SyncStatus::Error, Some(describe(e))),
+    let src_digest = match &skill.digest {
+        Ok(d) => d.as_str(),
+        Err(msg) => return outcome(SyncStatus::Error, Some(msg.clone())),
     };
-    let src_digest = match package_digest(&src) {
-        Ok(d) => d,
-        Err(e) => return outcome(SyncStatus::Error, Some(describe(e))),
-    };
+    let src = &skill.src;
     let dest = target_dir.join(directory);
     let owned = ownership(&dest, root_id, directory);
     // The user asked for this one by name, so take it over. Installing renames
     // the existing entry aside first, which for a symlink moves the link and
     // leaves whatever it pointed at intact.
     if replace && matches!(owned, Ownership::Foreign | Ownership::Drifted) {
-        return match install(&src, &dest, target_dir, root_id, directory, &src_digest) {
+        return match install(src, &dest, target_dir, root_id, directory, src_digest) {
             Ok(()) => outcome(SyncStatus::Updated, Some("replaced on request".to_string())),
             Err(e) => outcome(SyncStatus::Error, Some(describe(e))),
         };
@@ -882,13 +958,13 @@ fn sync_one(
         ),
         Ownership::Clean { digest } if digest == src_digest => outcome(SyncStatus::Unchanged, None),
         Ownership::Clean { .. } => {
-            match install(&src, &dest, target_dir, root_id, directory, &src_digest) {
+            match install(src, &dest, target_dir, root_id, directory, src_digest) {
                 Ok(()) => outcome(SyncStatus::Updated, None),
                 Err(e) => outcome(SyncStatus::Error, Some(describe(e))),
             }
         }
         Ownership::Absent => {
-            match install(&src, &dest, target_dir, root_id, directory, &src_digest) {
+            match install(src, &dest, target_dir, root_id, directory, src_digest) {
                 Ok(()) => outcome(SyncStatus::Created, None),
                 Err(e) => outcome(SyncStatus::Error, Some(describe(e))),
             }
@@ -897,8 +973,9 @@ fn sync_one(
 }
 
 /// Stage a copy of `src` beside `dest`, stamp the marker, then swap it in. An
-/// existing `dest` is moved aside first and restored if the swap fails, so a
-/// failure mid-update never leaves the root without the skill.
+/// existing `dest` (including a dangling symlink) is moved aside first and
+/// restored if the swap fails, so a failure mid-update never leaves the root
+/// without the skill.
 fn install(
     src: &Path,
     dest: &Path,
@@ -907,7 +984,6 @@ fn install(
     directory: &str,
     digest: &str,
 ) -> Result<(), SkillError> {
-    validate_skill_md_at(src, directory)?;
     std::fs::create_dir_all(target_dir)?;
     let staging = new_staging_dir(target_dir)?;
     let build = (|| -> Result<(), SkillError> {
@@ -928,8 +1004,7 @@ fn install(
         return Err(e);
     }
 
-    let backup = dest
-        .exists()
+    let backup = path_entry_exists(dest)
         .then(|| target_dir.join(format!("{BACKUP_PREFIX}{}.{directory}", Uuid::new_v4())));
     if let Some(backup) = &backup {
         if let Err(e) = std::fs::rename(dest, backup) {
@@ -940,7 +1015,7 @@ fn install(
     match std::fs::rename(&staging, dest) {
         Ok(()) => {
             if let Some(backup) = &backup {
-                let _ = std::fs::remove_dir_all(backup);
+                remove_path_any(backup);
             }
             Ok(())
         }
@@ -1048,11 +1123,23 @@ pub fn sync_root(
 
 /// Reconcile the managed store into every host root, so a skill authored once
 /// is present for every agent AoE knows a skills location for.
+///
+/// Pre-lists and pre-hashes managed skills once across all roots rather than
+/// walking and SHA-256 hashing every managed package once per root.
 pub fn sync_all_roots(home: &Path, app_dir: &Path, options: &SyncOptions) -> Vec<SyncOutcome> {
+    let managed_root = app_dir.join("skills");
+    recover_abandoned(&managed_root, ABANDONED_AFTER);
+    let (all_managed, prepared) = prepare_managed_skills(&managed_root, &options.only);
     SKILL_ROOTS
         .iter()
         .flat_map(|root| {
-            sync_skills_into(&home.join(root.relative_path), app_dir, root.id, options)
+            sync_skills_into_prepared(
+                &home.join(root.relative_path),
+                root.id,
+                &all_managed,
+                &prepared,
+                options,
+            )
         })
         .collect()
 }
@@ -1227,8 +1314,7 @@ fn recover_abandoned(target_dir: &Path, abandoned_after: std::time::Duration) {
         if !is_stage && !is_backup {
             continue;
         }
-        let recent = entry
-            .metadata()
+        let recent = std::fs::symlink_metadata(entry.path())
             .and_then(|m| m.modified())
             .and_then(|t| t.elapsed().map_err(std::io::Error::other))
             .map(|age| age < abandoned_after)
@@ -1237,7 +1323,7 @@ fn recover_abandoned(target_dir: &Path, abandoned_after: std::time::Duration) {
             continue;
         }
         if is_stage {
-            let _ = std::fs::remove_dir_all(entry.path());
+            remove_path_any(&entry.path());
             continue;
         }
         // `.tmp-backup-<uuid>.<directory>`: recover the name it was moved from.
@@ -1251,9 +1337,9 @@ fn recover_abandoned(target_dir: &Path, abandoned_after: std::time::Duration) {
             continue;
         };
         let dest = target_dir.join(directory);
-        if dest.exists() {
+        if path_entry_exists(&dest) {
             // The swap landed and only the cleanup was lost.
-            let _ = std::fs::remove_dir_all(entry.path());
+            remove_path_any(&entry.path());
         } else if std::fs::rename(entry.path(), &dest).is_ok() {
             warn!(
                 target: "session.skills",
@@ -2281,5 +2367,87 @@ mod tests {
             read_skill(&home, &app, &SkillProvenance::AoeManaged, "target"),
             Err(SkillError::InvalidInput(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_with_replace_replaces_dangling_symlink_without_enotdir() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        let target = tmp.path().join("target-root");
+        std::fs::create_dir_all(&target).unwrap();
+
+        create_skill(&app, "deploy", Some("Deploy skill")).unwrap();
+        // Dangling symlink occupying the destination slot.
+        symlink(tmp.path().join("nonexistent-target"), target.join("deploy")).unwrap();
+        assert!(!target.join("deploy").exists());
+        assert!(path_entry_exists(&target.join("deploy")));
+
+        let mut opts = SyncOptions::default();
+        opts.replace.insert("deploy".to_string());
+        let outcomes = sync_skills_into(&target, &app, "claude-user", &opts);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0].status,
+            SyncStatus::Updated,
+            "expected Updated replacing dangling symlink, got {:?}",
+            outcomes[0]
+        );
+        assert!(target.join("deploy").join("SKILL.md").is_file());
+        // No leftover `.tmp-backup-*` entries remain.
+        let leftovers: Vec<_> = std::fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(BACKUP_PREFIX))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover backups: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_skill_rejects_symlinked_skill_md() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app = tmp.path().join("app");
+
+        let outside_md = tmp.path().join("outside-SKILL.md");
+        std::fs::write(&outside_md, "---\nname: out\ndescription: d\n---\n").unwrap();
+
+        let skill_dir = app.join("skills").join("tricky");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        symlink(&outside_md, skill_dir.join("SKILL.md")).unwrap();
+
+        let err = edit_skill(
+            &home,
+            &app,
+            "tricky",
+            "---\nname: tricky\ndescription: edited\n---\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SkillError::InvalidInput(_)),
+            "expected InvalidInput rejecting symlinked SKILL.md, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_md).unwrap(),
+            "---\nname: out\ndescription: d\n---\n"
+        );
+    }
+
+    #[test]
+    fn recover_abandoned_cleans_managed_store_staging_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let managed = tmp.path().join("app").join("skills");
+        let stale_stage = managed.join(format!("{STAGING_PREFIX}stale-test"));
+        std::fs::create_dir_all(&stale_stage).unwrap();
+        std::fs::write(stale_stage.join("SKILL.md"), "partial").unwrap();
+
+        recover_abandoned(&managed, std::time::Duration::ZERO);
+        assert!(
+            !stale_stage.exists(),
+            "abandoned managed-store staging dir must be swept"
+        );
     }
 }

@@ -247,8 +247,9 @@ pub use serve::{should_trigger_summary, try_conversation_summary, SummaryTrigger
 mod serve {
     use super::*;
     use crate::server::AppState;
+    use crate::session::smart_rename::InflightGuard;
     use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// Longer than smart-rename's 60s: a summary reads the whole (capped)
@@ -280,35 +281,6 @@ mod serve {
             && !inflight.contains(session_id)
     }
 
-    /// Marks a session as having an in-flight summary so the auto trigger and a
-    /// concurrent manual request cannot both run (and race on the last-summary
-    /// seq). Removed on drop.
-    struct InflightGuard<'a> {
-        set: &'a Mutex<HashSet<String>>,
-        id: String,
-    }
-
-    impl<'a> InflightGuard<'a> {
-        fn acquire(set: &'a Mutex<HashSet<String>>, id: &str) -> Option<Self> {
-            let mut guard = set.lock().expect("summary_inflight poisoned");
-            if !guard.insert(id.to_string()) {
-                return None;
-            }
-            Some(Self {
-                set,
-                id: id.to_string(),
-            })
-        }
-    }
-
-    impl Drop for InflightGuard<'_> {
-        fn drop(&mut self) {
-            if let Ok(mut guard) = self.set.lock() {
-                guard.remove(&self.id);
-            }
-        }
-    }
-
     /// Best-effort conversation summary for a structured-view session. Spawn it
     /// detached: it never returns an error and never touches the prompt flow.
     /// `Auto` honours the `conversation_summary` setting and the delta
@@ -334,10 +306,18 @@ mod serve {
             return;
         };
 
-        let resolved = crate::session::repo_config::resolve_config_with_repo_or_warn(
-            &profile,
-            std::path::Path::new(&project_path),
-        );
+        let profile_for_cfg = profile.clone();
+        let project_for_cfg = project_path.clone();
+        let Ok(resolved) = tokio::task::spawn_blocking(move || {
+            crate::session::repo_config::resolve_config_with_repo_or_warn(
+                &profile_for_cfg,
+                std::path::Path::new(&project_for_cfg),
+            )
+        })
+        .await
+        else {
+            return;
+        };
         if trigger == SummaryTrigger::Auto && !resolved.session.conversation_summary {
             return;
         }
@@ -362,7 +342,13 @@ mod serve {
             return;
         };
 
-        let events = state.acp_event_store.replay_from(&session_id, 0);
+        let event_store = state.acp_event_store.clone();
+        let sid_for_replay = session_id.clone();
+        let Ok(events) =
+            tokio::task::spawn_blocking(move || event_store.replay_from(&sid_for_replay, 0)).await
+        else {
+            return;
+        };
         let (previous, last_seq) = last_summary(&events);
         let (delta, snapshot_seq, new_turns) = extract_transcript_delta(&events, last_seq);
         if delta.trim().is_empty() {

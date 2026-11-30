@@ -37,10 +37,16 @@ export interface FindMatch {
 export interface FindOptions {
   caseSensitive?: boolean;
   regex?: boolean;
+  /** Cap total returned matches so pathological queries (e.g. `a*` / `^`)
+   *  cannot allocate unbounded match objects on large diffs. */
+  maxMatches?: number;
 }
 
+export const DEFAULT_MAX_FIND_MATCHES = 2_000;
+
 /**
- * Find every non-overlapping occurrence of `query` across `lines`, preserving
+ * Find non-overlapping occurrences of `query` across `lines` (up to
+ * `maxMatches`, defaulting to {@link DEFAULT_MAX_FIND_MATCHES}), preserving
  * the order of `lines` (callers pass them in rendered/diff order so next/prev
  * steps top-to-bottom).
  *
@@ -50,6 +56,8 @@ export interface FindOptions {
  */
 export function findMatches(lines: SearchableLine[], query: string, opts: FindOptions = {}): FindMatch[] {
   if (query.length === 0) return [];
+  const limit = opts.maxMatches ?? DEFAULT_MAX_FIND_MATCHES;
+  if (limit <= 0) return [];
 
   const matcher = opts.regex
     ? regexMatcher(query, opts.caseSensitive ?? false)
@@ -58,7 +66,9 @@ export function findMatches(lines: SearchableLine[], query: string, opts: FindOp
   const matches: FindMatch[] = [];
   let index = 0;
   for (const line of lines) {
-    for (const [startCol, endCol] of matcher(line.text)) {
+    const remaining = limit - matches.length;
+    if (remaining <= 0) break;
+    for (const [startCol, endCol] of matcher(line.text, remaining)) {
       matches.push({
         side: line.side,
         lineNumber: line.lineNumber,
@@ -66,20 +76,22 @@ export function findMatches(lines: SearchableLine[], query: string, opts: FindOp
         endCol,
         index: index++,
       });
+      if (matches.length >= limit) break;
     }
+    if (matches.length >= limit) break;
   }
   return matches;
 }
 
-type LineMatcher = (line: string) => Array<[number, number]>;
+type LineMatcher = (line: string, limit: number) => Array<[number, number]>;
 
 function literalMatcher(query: string, caseSensitive: boolean): LineMatcher {
   const needle = caseSensitive ? query : query.toLowerCase();
-  return (line) => {
+  return (line, limit) => {
     const hay = caseSensitive ? line : line.toLowerCase();
     const out: Array<[number, number]> = [];
     let from = 0;
-    for (;;) {
+    while (out.length < limit) {
       const at = hay.indexOf(needle, from);
       if (at === -1) break;
       out.push([at, at + needle.length]);
@@ -92,11 +104,11 @@ function literalMatcher(query: string, caseSensitive: boolean): LineMatcher {
 function regexMatcher(query: string, caseSensitive: boolean): LineMatcher {
   const flags = caseSensitive ? "g" : "gi";
   const re = new RegExp(query, flags);
-  return (line) => {
+  return (line, limit) => {
     const out: Array<[number, number]> = [];
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(line)) !== null) {
+    while (out.length < limit && (m = re.exec(line)) !== null) {
       const start = m.index;
       const end = start + m[0].length;
       out.push([start, end]);

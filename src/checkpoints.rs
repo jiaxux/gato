@@ -5,7 +5,7 @@
 //! on a background worker. Git inspection, patch materialization, redaction,
 //! hashing, and atomic persistence stay behind that boundary.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -38,6 +38,12 @@ const MAX_UNTRACKED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_UNTRACKED_ARCHIVE_BYTES: u64 = 80 * 1024 * 1024;
 const MAX_UNTRACKED_FILES: usize = 131_072;
 const MAX_BUNDLE_BYTES: u64 = 160 * 1024 * 1024;
+/// Upper bound on total decompressed tar bytes read from a bundle gzip stream
+/// (160 MiB payload limit + 1 MiB headroom for tar headers/padding blocks).
+const MAX_BUNDLE_DECOMPRESSED_BYTES: u64 = MAX_BUNDLE_BYTES + 1024 * 1024;
+/// Cap upfront `Vec::with_capacity` when reading an untrusted tar entry so a
+/// forged header size cannot trigger an immediate multi-MiB allocation.
+const MAX_INITIAL_ENTRY_ALLOC: usize = 1024 * 1024;
 const MAX_BUNDLE_ENTRIES: usize = 32;
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -455,8 +461,11 @@ impl CheckpointStore {
     /// Persist an initial materializing manifest, capture every repository,
     /// then atomically replace it with the completed or explicitly incomplete
     /// result. The source worktree is never mutated or paused.
+    ///
+    /// Exclusive store locking is scoped to manifest and object publication so
+    /// slow git diff / tar capture work does not block concurrent readers or
+    /// unrelated checkpoint operations.
     pub fn capture(&self, request: CaptureRequest) -> Result<CheckpointSummary> {
-        let _lock = self.exclusive_lock()?;
         validate_checkpoint_id(&request.checkpoint_id)?;
         let mut manifest = CheckpointManifest {
             schema_version: CHECKPOINT_SCHEMA_VERSION,
@@ -495,22 +504,55 @@ impl CheckpointStore {
                     .to_string(),
             );
         }
-        self.write_manifest(&manifest)?;
+        {
+            let _lock = self.exclusive_lock()?;
+            self.write_manifest(&manifest)?;
+        }
 
-        manifest.repositories.clear();
+        // Capture git diffs and untracked archives outside the store lock so
+        // concurrent reads/deletes are not stalled behind slow repository I/O.
+        let mut staged: Vec<(RepositoryManifest, Vec<u8>, Vec<u8>)> =
+            Vec::with_capacity(request.repositories.len());
         if request.repositories.is_empty() {
             manifest
                 .incomplete_reasons
                 .push("session has no repository to capture".to_string());
         }
         for repository in &request.repositories {
-            let captured = match self.capture_repository(repository) {
-                Ok(captured) => captured,
-                Err(error) => RepositoryManifest {
-                    error: Some(error.to_string()),
-                    ..empty_repository_manifest(repository)
-                },
+            let entry = match capture_repository_staged(repository) {
+                Ok(entry) => entry,
+                Err(error) => (
+                    RepositoryManifest {
+                        error: Some(error.to_string()),
+                        ..empty_repository_manifest(repository)
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ),
             };
+            staged.push(entry);
+        }
+
+        // Re-acquire the store lock to publish objects and the final manifest
+        // atomically so a concurrent `delete` cannot remove a freshly stored
+        // shared object before the manifest references it.
+        let _lock = self.exclusive_lock()?;
+        manifest.repositories.clear();
+        for (mut captured, patch_bytes, untracked_bytes) in staged {
+            if captured.error.is_none() {
+                if !patch_bytes.is_empty() {
+                    match self.store_object(&patch_bytes, "text/x-diff") {
+                        Ok(artifact) => captured.patch = Some(artifact),
+                        Err(error) => captured.error = Some(error.to_string()),
+                    }
+                }
+                if captured.error.is_none() && !untracked_bytes.is_empty() {
+                    match self.store_object(&untracked_bytes, "application/x-tar") {
+                        Ok(artifact) => captured.untracked_archive = Some(artifact),
+                        Err(error) => captured.error = Some(error.to_string()),
+                    }
+                }
+            }
             if let Some(error) = &captured.error {
                 manifest
                     .incomplete_reasons
@@ -702,7 +744,14 @@ impl CheckpointStore {
     /// published. Re-importing identical content is idempotent.
     pub fn import_from(&self, input: impl AsRef<Path>) -> Result<CheckpointImportResult> {
         let _lock = self.exclusive_lock()?;
-        let bytes = fs::read(input.as_ref())?;
+        let input_path = input.as_ref();
+        let file = fs::File::open(input_path)?;
+        let meta = file.metadata()?;
+        if meta.len() > MAX_BUNDLE_BYTES {
+            bail!("checkpoint bundle exceeds the 160 MiB limit");
+        }
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_INITIAL_ENTRY_ALLOC as u64) as usize);
+        file.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_BUNDLE_BYTES {
             bail!("checkpoint bundle exceeds the 160 MiB limit");
         }
@@ -768,6 +817,17 @@ impl CheckpointStore {
                     "checkpoint bundle artifact {} exceeds its limit",
                     artifact.sha256
                 );
+            }
+        }
+        // Validate every repository's imported patch against its declared
+        // `changed_path_names` and reject symlink creation before storing.
+        for repository in &manifest.repositories {
+            if let Some(patch) = &repository.patch {
+                let path = format!("objects/sha256/{}", patch.sha256);
+                let object = entries
+                    .get(&path)
+                    .with_context(|| format!("checkpoint bundle is missing {path}"))?;
+                validate_patch(object, &repository.changed_path_names)?;
             }
         }
 
@@ -1070,7 +1130,13 @@ impl CheckpointStore {
             .context("checkpoint repository has no recorded HEAD")?;
         run_git_checked(
             &plan.target,
-            ["reset", "--hard", restored_head],
+            [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "reset",
+                "--hard",
+                restored_head,
+            ],
             "move target to checkpoint HEAD",
         )?;
 
@@ -1159,6 +1225,8 @@ impl CheckpointStore {
         preflight_archive_targets(target, &archive_files, patch_path.is_some())?;
 
         if let Some(patch_path) = &patch_path {
+            let patch_bytes = fs::read(patch_path)?;
+            validate_patch(&patch_bytes, &repository.changed_path_names)?;
             run_git_apply(target, patch_path, true)?;
             run_git_apply(target, patch_path, false)?;
         }
@@ -1189,128 +1257,6 @@ impl CheckpointStore {
         Ok(())
     }
 
-    fn capture_repository(&self, request: &RepositoryCapture) -> Result<RepositoryManifest> {
-        if !crate::git::GitWorktree::is_git_repo(&request.path) {
-            bail!("not a git repository");
-        }
-        let repository = crate::git::open_repo_at(&request.path)
-            .with_context(|| format!("failed to open {}", request.path.display()))?;
-        let head_before = repository
-            .head()
-            .and_then(|head| head.peel_to_commit())
-            .map(|commit| commit.id().to_string())
-            .context("repository has no commit at HEAD")?;
-        let identity =
-            crate::git::get_remote_slug(&request.path).unwrap_or_else(|| request.name.clone());
-        let base_ref = request
-            .base_ref
-            .clone()
-            .or_else(|| crate::git::diff::get_default_base_ref(&request.path).ok());
-        let mut metadata_warnings = Vec::new();
-        let base_commit = match base_ref.as_deref() {
-            Some(base) => match repository
-                .revparse_single(base)
-                .and_then(|object| object.peel_to_commit())
-            {
-                Ok(commit) => Some(commit.id().to_string()),
-                Err(error) => {
-                    metadata_warnings.push(format!("failed to resolve base ref {base}: {error}"));
-                    None
-                }
-            },
-            None => {
-                metadata_warnings.push("no base ref is available".to_string());
-                None
-            }
-        };
-
-        let before = changed_paths(&repository)?;
-        let mut excluded_paths: Vec<String> = before
-            .tracked
-            .iter()
-            .chain(before.untracked.iter())
-            .filter(|path| is_sensitive_path(path) || !is_safe_relative_path(path))
-            .cloned()
-            .collect();
-        excluded_paths.sort();
-        excluded_paths.dedup();
-        let safe_tracked: Vec<String> = before
-            .tracked
-            .iter()
-            .filter(|path| !excluded_paths.contains(path))
-            .cloned()
-            .collect();
-        let mut safe_untracked: Vec<String> = before
-            .untracked
-            .iter()
-            .filter(|path| !excluded_paths.contains(path))
-            .cloned()
-            .collect();
-        safe_untracked.retain(|path| {
-            let supported = fs::symlink_metadata(request.path.join(path))
-                .is_ok_and(|metadata| metadata.file_type().is_file());
-            if !supported {
-                excluded_paths.push(path.clone());
-            }
-            supported
-        });
-        excluded_paths.sort();
-        excluded_paths.dedup();
-
-        let stamp_before =
-            worktree_stamp(&repository, &request.path, &safe_tracked, &safe_untracked);
-        let patch_bytes = tracked_patch(&request.path, &head_before, &safe_tracked)?;
-        let untracked_bytes = untracked_archive(&request.path, &safe_untracked)?;
-        let after = changed_paths(&repository)?;
-        let head_after = repository
-            .head()
-            .and_then(|head| head.peel_to_commit())
-            .map(|commit| commit.id().to_string())
-            .context("repository lost HEAD during capture")?;
-        let stamp_after =
-            worktree_stamp(&repository, &request.path, &safe_tracked, &safe_untracked);
-        if head_before != head_after || before != after || stamp_before != stamp_after {
-            bail!("worktree changed during capture; retry when the current write finishes");
-        }
-
-        let patch = if patch_bytes.is_empty() {
-            None
-        } else {
-            Some(self.store_object(&patch_bytes, "text/x-diff")?)
-        };
-        let untracked_archive = if untracked_bytes.is_empty() {
-            None
-        } else {
-            Some(self.store_object(&untracked_bytes, "application/x-tar")?)
-        };
-        Ok(RepositoryManifest {
-            name: request.name.clone(),
-            identity,
-            base_ref,
-            base_commit,
-            head: Some(head_before),
-            changed_paths: before
-                .tracked
-                .iter()
-                .chain(before.untracked.iter())
-                .collect::<BTreeSet<_>>()
-                .len(),
-            changed_path_names: before
-                .tracked
-                .iter()
-                .chain(before.untracked.iter())
-                .filter(|path| !excluded_paths.contains(path))
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-            patch,
-            untracked_archive,
-            excluded_paths,
-            error: (!metadata_warnings.is_empty()).then(|| metadata_warnings.join("; ")),
-        })
-    }
-
     fn store_object(&self, bytes: &[u8], media_type: &str) -> Result<ArtifactRef> {
         let sha256 = sha256_hex(bytes);
         let shard = &sha256[..2];
@@ -1319,8 +1265,7 @@ impl CheckpointStore {
         let path = dir.join(&sha256);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_file() => {
-                let existing = fs::read(&path)?;
-                if Sha256::digest(&existing) != Sha256::digest(bytes) {
+                if metadata.len() != bytes.len() as u64 || sha256_file(&path)? != sha256 {
                     bail!(
                         "checkpoint object {} does not match its content hash",
                         sha256
@@ -1515,8 +1460,119 @@ fn append_bundle_file<W: Write>(
     append_bundle_bytes(archive, path, &bytes)
 }
 
+fn capture_repository_staged(
+    request: &RepositoryCapture,
+) -> Result<(RepositoryManifest, Vec<u8>, Vec<u8>)> {
+    if !crate::git::GitWorktree::is_git_repo(&request.path) {
+        bail!("not a git repository");
+    }
+    let repository = crate::git::open_repo_at(&request.path)
+        .with_context(|| format!("failed to open {}", request.path.display()))?;
+    let head_before = repository
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .map(|commit| commit.id().to_string())
+        .context("repository has no commit at HEAD")?;
+    let identity =
+        crate::git::get_remote_slug(&request.path).unwrap_or_else(|| request.name.clone());
+    let base_ref = request
+        .base_ref
+        .clone()
+        .or_else(|| crate::git::diff::get_default_base_ref(&request.path).ok());
+    let mut metadata_warnings = Vec::new();
+    let base_commit = match base_ref.as_deref() {
+        Some(base) => match repository
+            .revparse_single(base)
+            .and_then(|object| object.peel_to_commit())
+        {
+            Ok(commit) => Some(commit.id().to_string()),
+            Err(error) => {
+                metadata_warnings.push(format!("failed to resolve base ref {base}: {error}"));
+                None
+            }
+        },
+        None => {
+            metadata_warnings.push("no base ref is available".to_string());
+            None
+        }
+    };
+
+    let before = changed_paths(&repository)?;
+    let mut excluded_set: HashSet<String> = before
+        .tracked
+        .iter()
+        .chain(before.untracked.iter())
+        .filter(|path| is_sensitive_path(path) || !is_safe_relative_path(path))
+        .cloned()
+        .collect();
+    let safe_tracked: Vec<String> = before
+        .tracked
+        .iter()
+        .filter(|path| !excluded_set.contains(path.as_str()))
+        .cloned()
+        .collect();
+    let mut safe_untracked: Vec<String> = before
+        .untracked
+        .iter()
+        .filter(|path| !excluded_set.contains(path.as_str()))
+        .cloned()
+        .collect();
+    safe_untracked.retain(|path| {
+        let supported = fs::symlink_metadata(request.path.join(path))
+            .is_ok_and(|metadata| metadata.file_type().is_file());
+        if !supported {
+            excluded_set.insert(path.clone());
+        }
+        supported
+    });
+    let mut excluded_paths: Vec<String> = excluded_set.iter().cloned().collect();
+    excluded_paths.sort();
+
+    let stamp_before = worktree_stamp(&repository, &request.path, &safe_tracked, &safe_untracked);
+    let patch_bytes = tracked_patch(&request.path, &head_before, &safe_tracked)?;
+    let untracked_bytes = untracked_archive(&request.path, &safe_untracked)?;
+    let after = changed_paths(&repository)?;
+    let head_after = repository
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .map(|commit| commit.id().to_string())
+        .context("repository lost HEAD during capture")?;
+    let stamp_after = worktree_stamp(&repository, &request.path, &safe_tracked, &safe_untracked);
+    if head_before != head_after || before != after || stamp_before != stamp_after {
+        bail!("worktree changed during capture; retry when the current write finishes");
+    }
+
+    let manifest = RepositoryManifest {
+        name: request.name.clone(),
+        identity,
+        base_ref,
+        base_commit,
+        head: Some(head_before),
+        changed_paths: before
+            .tracked
+            .iter()
+            .chain(before.untracked.iter())
+            .collect::<BTreeSet<_>>()
+            .len(),
+        changed_path_names: before
+            .tracked
+            .iter()
+            .chain(before.untracked.iter())
+            .filter(|path| !excluded_set.contains(path.as_str()))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        patch: None,
+        untracked_archive: None,
+        excluded_paths,
+        error: (!metadata_warnings.is_empty()).then(|| metadata_warnings.join("; ")),
+    };
+    Ok((manifest, patch_bytes, untracked_bytes))
+}
+
 fn read_bundle_entries(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
-    let decoder = GzDecoder::new(bytes);
+    let decoder = GzDecoder::new(bytes).take(MAX_BUNDLE_DECOMPRESSED_BYTES + 1);
     let mut archive = tar::Archive::new(decoder);
     let mut entries = std::collections::BTreeMap::new();
     let mut total = 0_u64;
@@ -1527,7 +1583,7 @@ fn read_bundle_entries(bytes: &[u8]) -> Result<std::collections::BTreeMap<String
         if entries.len() >= MAX_BUNDLE_ENTRIES {
             bail!("checkpoint bundle has too many entries");
         }
-        let mut entry = entry?;
+        let entry = entry?;
         if !entry.header().entry_type().is_file() {
             bail!("checkpoint bundle contains a non-regular entry");
         }
@@ -1542,11 +1598,29 @@ fn read_bundle_entries(bytes: &[u8]) -> Result<std::collections::BTreeMap<String
         if total > MAX_BUNDLE_BYTES {
             bail!("checkpoint bundle expands beyond the 160 MiB limit");
         }
-        let mut contents = Vec::with_capacity(declared.min(usize::MAX as u64) as usize);
-        entry.read_to_end(&mut contents)?;
+        let mut contents =
+            Vec::with_capacity(declared.min(MAX_INITIAL_ENTRY_ALLOC as u64) as usize);
+        entry
+            .take(declared.saturating_add(1))
+            .read_to_end(&mut contents)?;
         if contents.len() as u64 != declared || entries.insert(path.clone(), contents).is_some() {
             bail!("checkpoint bundle contains an invalid or duplicate entry {path}");
         }
+    }
+    let mut limited = archive.into_inner();
+    // Drain any trailing bytes beyond the tar EOF marker (bounded by the Take
+    // cap) so a gzip bomb padded with zeroes or trailing garbage trips the
+    // decompressed byte limit deterministically.
+    let mut drain = [0u8; 8192];
+    while limited.limit() > 0 {
+        match limited.read(&mut drain) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if limited.limit() == 0 {
+        bail!("checkpoint bundle expands beyond the 160 MiB limit");
     }
     Ok(entries)
 }
@@ -1654,7 +1728,13 @@ where
 fn rollback_restore(target: &Path, original_head: &str, expected_paths: &[String]) -> Result<()> {
     run_git_checked(
         target,
-        ["reset", "--hard", original_head],
+        [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "reset",
+            "--hard",
+            original_head,
+        ],
         "restore original HEAD",
     )?;
     let repo = crate::git::open_repo_at(target)?;
@@ -1730,11 +1810,19 @@ fn validate_sha256(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+/// Format arbitrary digest bytes as lowercase hexadecimal.
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Compute lowercase hex SHA-256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    encode_hex(&Sha256::digest(bytes))
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -1748,11 +1836,7 @@ fn sha256_file(path: &Path) -> Result<String> {
         }
         digest.update(&buffer[..read]);
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(encode_hex(&digest.finalize()))
 }
 
 fn run_git_apply(target: &Path, patch: &Path, check_only: bool) -> Result<()> {
@@ -1791,7 +1875,7 @@ fn parse_archive(bytes: &[u8]) -> Result<Vec<ArchiveFile>> {
         .entries()
         .context("checkpoint archive is unreadable")?
     {
-        let mut entry = entry.context("checkpoint archive entry is unreadable")?;
+        let entry = entry.context("checkpoint archive entry is unreadable")?;
         if files.len() >= MAX_UNTRACKED_FILES {
             bail!(
                 "checkpoint archive exceeds the {} file limit",
@@ -1821,8 +1905,11 @@ fn parse_archive(bytes: &[u8]) -> Result<Vec<ArchiveFile>> {
             .header()
             .mode()
             .context("checkpoint archive entry mode is invalid")?;
-        let mut contents = Vec::with_capacity(declared.min(usize::MAX as u64) as usize);
-        entry.read_to_end(&mut contents)?;
+        let mut contents =
+            Vec::with_capacity(declared.min(MAX_INITIAL_ENTRY_ALLOC as u64) as usize);
+        entry
+            .take(declared.saturating_add(1))
+            .read_to_end(&mut contents)?;
         if contents.len() as u64 != declared {
             bail!("checkpoint archive entry size does not match its header");
         }
@@ -1982,7 +2069,7 @@ fn normalize_label(label: &str) -> String {
 fn validate_checkpoint_id(checkpoint_id: &str) -> Result<()> {
     let parsed = uuid::Uuid::parse_str(checkpoint_id)
         .with_context(|| format!("invalid checkpoint id {checkpoint_id}"))?;
-    if parsed.to_string() != checkpoint_id.to_ascii_lowercase() {
+    if parsed.to_string() != checkpoint_id {
         bail!("checkpoint id is not canonical");
     }
     Ok(())
@@ -2021,6 +2108,10 @@ fn changed_paths(repository: &git2::Repository) -> Result<ChangedPaths> {
             .path()
             .context("repository contains a changed path that is not valid UTF-8")?;
         let status = entry.status();
+        // A path that is `INDEX_DELETED | WT_NEW` (e.g. `git rm --cached`) is
+        // emitted as a deletion by `git diff HEAD`, so it must be classified
+        // in both `tracked` (for the deletion patch) and `untracked` (for the
+        // replacement file archived in `untracked_archive`).
         if status.contains(git2::Status::WT_NEW) {
             untracked.insert(path.to_string());
         }
@@ -2049,10 +2140,226 @@ fn changed_paths(repository: &git2::Repository) -> Result<ChangedPaths> {
     })
 }
 
+/// Validate a checkpoint git patch before importing or applying it:
+/// - Must consist strictly of `diff --git` sections (no bare unified diffs)
+/// - Must not create, delete, or modify symlinks (`120000`) or gitlinks (`160000`)
+/// - Every touched path must pass `is_safe_relative_path` and appear in
+///   the repository manifest's `allowed_paths` (`changed_path_names`).
+fn validate_patch(patch_bytes: &[u8], allowed_paths: &[String]) -> Result<()> {
+    if patch_bytes.is_empty() {
+        return Ok(());
+    }
+    let allowed: HashSet<&str> = allowed_paths.iter().map(String::as_str).collect();
+    let check_path = |raw: &str| -> Result<()> {
+        if !is_safe_relative_path(raw) {
+            bail!("checkpoint patch touches unsafe path {raw}");
+        }
+        if !allowed.contains(raw) {
+            bail!("checkpoint patch touches undeclared path {raw}");
+        }
+        Ok(())
+    };
+
+    enum PatchState {
+        ExpectDiff,
+        Header,
+        Hunk { old_rem: usize, new_rem: usize },
+        BinaryBody,
+    }
+
+    let mut state = PatchState::ExpectDiff;
+    let mut saw_diff = false;
+
+    for raw_line in patch_bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        match state {
+            PatchState::Hunk {
+                mut old_rem,
+                mut new_rem,
+            } => {
+                if old_rem == 0 && new_rem == 0 {
+                    // Hunk ended; inspect this line outside hunk context.
+                    state = PatchState::ExpectDiff;
+                } else {
+                    match line.first().copied() {
+                        Some(b' ') => {
+                            old_rem = old_rem.saturating_sub(1);
+                            new_rem = new_rem.saturating_sub(1);
+                        }
+                        Some(b'-') => {
+                            old_rem = old_rem.saturating_sub(1);
+                        }
+                        Some(b'+') => {
+                            new_rem = new_rem.saturating_sub(1);
+                        }
+                        Some(b'\\') => {}
+                        _ => {
+                            // Tolerate empty line only at EOF; otherwise treat as unexpected.
+                            if !line.is_empty() {
+                                bail!("checkpoint patch contains malformed hunk line");
+                            }
+                        }
+                    }
+                    state = PatchState::Hunk { old_rem, new_rem };
+                    continue;
+                }
+            }
+            PatchState::BinaryBody => {
+                if line.starts_with(b"diff --git ") {
+                    state = PatchState::ExpectDiff;
+                } else {
+                    continue;
+                }
+            }
+            PatchState::ExpectDiff | PatchState::Header => {}
+        }
+
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(b"diff --git ") {
+            saw_diff = true;
+            state = PatchState::Header;
+            let header = std::str::from_utf8(line)
+                .context("checkpoint patch diff header is not valid UTF-8")?;
+            let rest = header.strip_prefix("diff --git ").unwrap_or("");
+            validate_diff_git_header_paths(rest, &check_path)?;
+            continue;
+        }
+
+        match state {
+            PatchState::ExpectDiff => {
+                if line.starts_with(b"@@ ") && saw_diff {
+                    let (old_rem, new_rem) = parse_hunk_counts(line)?;
+                    state = PatchState::Hunk { old_rem, new_rem };
+                } else if line.starts_with(b"\\ ") && saw_diff {
+                    // `\ No newline at end of file` immediately following the last hunk line.
+                } else {
+                    bail!("checkpoint patch contains unexpected content outside git diff section");
+                }
+            }
+            PatchState::Header => {
+                if line.starts_with(b"@@ ") {
+                    let (old_rem, new_rem) = parse_hunk_counts(line)?;
+                    state = PatchState::Hunk { old_rem, new_rem };
+                    continue;
+                }
+                if line == b"GIT binary patch" || line.starts_with(b"Binary files ") {
+                    state = PatchState::BinaryBody;
+                    continue;
+                }
+                let text = std::str::from_utf8(line)
+                    .context("checkpoint patch header line is not valid UTF-8")?;
+                for mode_prefix in [
+                    "new file mode ",
+                    "deleted file mode ",
+                    "old mode ",
+                    "new mode ",
+                ] {
+                    if let Some(mode) = text.strip_prefix(mode_prefix) {
+                        let mode = mode.trim();
+                        if mode.starts_with("120") || mode.starts_with("160") {
+                            bail!("checkpoint patch cannot modify symlink or gitlink mode {mode}");
+                        }
+                    }
+                }
+                if let Some(rest) = text.strip_prefix("--- ") {
+                    if rest != "/dev/null" {
+                        let path = rest
+                            .strip_prefix("a/")
+                            .ok_or_else(|| anyhow!("checkpoint patch has invalid --- path"))?;
+                        check_path(path)?;
+                    }
+                } else if let Some(rest) = text.strip_prefix("+++ ") {
+                    if rest != "/dev/null" {
+                        let path = rest
+                            .strip_prefix("b/")
+                            .ok_or_else(|| anyhow!("checkpoint patch has invalid +++ path"))?;
+                        check_path(path)?;
+                    }
+                } else if let Some(path) = text
+                    .strip_prefix("rename from ")
+                    .or_else(|| text.strip_prefix("rename to "))
+                    .or_else(|| text.strip_prefix("copy from "))
+                    .or_else(|| text.strip_prefix("copy to "))
+                {
+                    check_path(path)?;
+                }
+            }
+            PatchState::Hunk { .. } | PatchState::BinaryBody => unreachable!(),
+        }
+    }
+
+    if !saw_diff {
+        bail!("checkpoint patch is missing git diff headers");
+    }
+    Ok(())
+}
+
+fn validate_diff_git_header_paths(
+    rest: &str,
+    check_path: &impl Fn(&str) -> Result<()>,
+) -> Result<()> {
+    // Reject C-quoted paths so obfuscated escapes cannot bypass path validation.
+    if rest.starts_with('"') {
+        bail!("checkpoint patch contains quoted diff path");
+    }
+    // Fast symmetric split for identical paths (including paths with spaces):
+    // `"a/<p> b/<p>"` has odd length `2 * (2 + p.len()) + 1` with `' '` in the middle.
+    if rest.len() >= 5 && rest.len() % 2 == 1 {
+        let mid = rest.len() / 2;
+        if rest.as_bytes()[mid] == b' ' {
+            if let (Some(lhs), Some(rhs)) = (
+                rest[..mid].strip_prefix("a/"),
+                rest[mid + 1..].strip_prefix("b/"),
+            ) {
+                if lhs == rhs {
+                    return check_path(lhs);
+                }
+            }
+        }
+    }
+    // Fallback for asymmetric headers (e.g. renames): split on `" b/"`.
+    if let Some((lhs_raw, rhs)) = rest.split_once(" b/") {
+        if let Some(lhs) = lhs_raw.strip_prefix("a/") {
+            check_path(lhs)?;
+            check_path(rhs)?;
+            return Ok(());
+        }
+    }
+    bail!("checkpoint patch has malformed diff --git header");
+}
+
+fn parse_hunk_counts(line: &[u8]) -> Result<(usize, usize)> {
+    let text = std::str::from_utf8(line).context("hunk header is not valid UTF-8")?;
+    let body = text
+        .strip_prefix("@@ ")
+        .and_then(|s| s.split(" @@").next())
+        .ok_or_else(|| anyhow!("malformed hunk header"))?;
+    let mut parts = body.split_whitespace();
+    let old_part = parts
+        .next()
+        .and_then(|s| s.strip_prefix('-'))
+        .ok_or_else(|| anyhow!("malformed hunk old range"))?;
+    let new_part = parts
+        .next()
+        .and_then(|s| s.strip_prefix('+'))
+        .ok_or_else(|| anyhow!("malformed hunk new range"))?;
+    let parse_count = |spec: &str| -> Result<usize> {
+        match spec.split_once(',') {
+            Some((_, count)) => count.parse::<usize>().context("invalid hunk line count"),
+            None => Ok(1),
+        }
+    };
+    Ok((parse_count(old_part)?, parse_count(new_part)?))
+}
+
 fn tracked_patch(repo_path: &Path, head: &str, paths: &[String]) -> Result<Vec<u8>> {
     let mut patch = Vec::new();
     for chunk in paths.chunks(128) {
         let mut args = vec![
+            OsString::from("-c"),
+            OsString::from("core.quotepath=false"),
             OsString::from("diff"),
             OsString::from("--binary"),
             OsString::from("--full-index"),
@@ -2577,5 +2884,149 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(recovery, later);
+    }
+
+    #[test]
+    fn validate_checkpoint_id_rejects_uppercase_uuid() {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(validate_checkpoint_id(&id).is_ok());
+        assert!(validate_checkpoint_id(&id.to_ascii_uppercase()).is_err());
+    }
+
+    #[test]
+    fn import_rejects_oversized_bundle_before_reading_and_rejects_gzip_bomb() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::at_root(store_dir.path().join("checkpoints")).unwrap();
+
+        // 1. Sparse file > MAX_BUNDLE_BYTES is rejected via metadata before reading body.
+        let oversized = store_dir.path().join("oversized.tar.gz");
+        {
+            let file = fs::File::create(&oversized).unwrap();
+            file.set_len(MAX_BUNDLE_BYTES + 1).unwrap();
+        }
+        let err = store.import_from(&oversized).unwrap_err();
+        assert!(
+            err.to_string().contains("160 MiB"),
+            "unexpected oversized error: {err}"
+        );
+
+        // 2. Gzip bomb expanding past MAX_BUNDLE_DECOMPRESSED_BYTES (compressing zeroes
+        // takes ~160 KiB on disk but expands > 161 MiB).
+        let mut gz_bytes = Vec::new();
+        {
+            let mut enc = GzBuilder::new()
+                .mtime(0)
+                .write(&mut gz_bytes, Compression::fast());
+            let zeroes = vec![0u8; 1024 * 1024];
+            for _ in 0..165 {
+                enc.write_all(&zeroes).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        assert!((gz_bytes.len() as u64) < 2 * 1024 * 1024);
+        let err = read_bundle_entries(&gz_bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("160 MiB") || err.to_string().contains("unreadable"),
+            "gzip bomb must be rejected, got: {err}"
+        );
+    }
+
+    #[test]
+    fn forged_tar_header_size_rejected_without_upfront_oom() {
+        // Craft a raw tar header declaring 60 MiB of payload followed by only 5 bytes.
+        let mut header = tar::Header::new_gnu();
+        header.set_path("tiny.txt").unwrap();
+        header.set_size(60 * 1024 * 1024);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+
+        let mut raw_tar = Vec::new();
+        raw_tar.extend_from_slice(header.as_bytes());
+        raw_tar.extend_from_slice(b"hello");
+
+        assert!(
+            parse_archive(&raw_tar).is_err(),
+            "forged tar header size must be rejected cleanly"
+        );
+    }
+
+    #[test]
+    fn validate_patch_rejects_symlinks_and_undeclared_paths() {
+        let symlink_patch = b"diff --git a/link b/link\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/etc/passwd\n";
+        assert!(
+            validate_patch(symlink_patch, &["link".to_string()]).is_err(),
+            "symlink creation in patch must be rejected"
+        );
+
+        let undeclared_patch = b"diff --git a/secret.txt b/secret.txt\nindex 1111111..2222222 100644\n--- a/secret.txt\n+++ b/secret.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        assert!(
+            validate_patch(undeclared_patch, &["tracked.txt".to_string()]).is_err(),
+            "patch modifying undeclared path must be rejected"
+        );
+
+        // Legitimate patch containing markdown `---` inside a hunk must pass.
+        let valid_patch = b"diff --git a/doc.md b/doc.md\nindex 1111111..2222222 100644\n--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,2 @@\n--- old rule\n+++ new rule\n same\n";
+        validate_patch(valid_patch, &["doc.md".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn index_deleted_plus_wt_new_file_round_trips_cleanly() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let _repository = committed_repo(repo_dir.path());
+        // `git rm --cached tracked.txt` + edit leaves `tracked.txt` as INDEX_DELETED | WT_NEW.
+        run_git_checked(
+            repo_dir.path(),
+            ["rm", "--cached", "tracked.txt"],
+            "unstage tracked file",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.path().join("tracked.txt"),
+            "edited after rm --cached\n",
+        )
+        .unwrap();
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::at_root(store_dir.path().join("checkpoints")).unwrap();
+        let summary = store
+            .capture(request(repo_dir.path(), "index-deleted-wt-new"))
+            .unwrap();
+        let manifest = store.inspect(&summary.id).unwrap();
+        let repo_manifest = &manifest.repositories[0];
+        assert!(
+            repo_manifest.untracked_archive.is_some(),
+            "INDEX_DELETED|WT_NEW file must be archived in untracked_archive so materialization restores the working-tree replacement after the deletion patch"
+        );
+        assert!(repo_manifest.patch.is_some());
+
+        // Materialize into a clean disposable worktree at the same HEAD.
+        let fork_dir = tempfile::tempdir().unwrap();
+        let fork_wt = fork_dir.path().join("fork");
+        let head = repo_manifest.head.as_deref().unwrap();
+        run_git_checked(
+            repo_dir.path(),
+            [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--detach",
+                fork_wt.to_str().unwrap(),
+                head,
+            ],
+            "create fork worktree",
+        )
+        .unwrap();
+        let plan = store
+            .prepare_fork(&summary.id, "session-1", repo_dir.path())
+            .unwrap();
+        store
+            .materialize_new_worktree(&plan.seed, &fork_wt)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(fork_wt.join("tracked.txt")).unwrap(),
+            "edited after rm --cached\n"
+        );
     }
 }

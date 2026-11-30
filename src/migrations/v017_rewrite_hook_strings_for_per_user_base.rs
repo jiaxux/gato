@@ -39,14 +39,10 @@
 //! isolation already gates the multi-tenant threat we are addressing.
 
 use anyhow::Result;
-use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
-use crate::hooks::{
-    has_aoe_marker, install_codex_hooks_with_preserved_state, install_hooks, iter_hook_targets_in,
-    snapshot_codex_hooks_state, HookInstallTarget, HookTarget, HookTargetKind,
-};
+use crate::hooks::HookTarget;
 
 /// Path of the legacy world-known hook directory swept by this migration.
 /// Production callers always reach `/tmp/aoe-hooks`; tests substitute a
@@ -97,50 +93,20 @@ pub fn run() -> Result<()> {
 }
 
 pub(crate) fn run_in(home: &Path, app_dir: &Path) -> Result<()> {
-    let env_lists = collect_env_lists(app_dir);
-    debug!(
-        target: "migrations.v017",
-        home = %home.display(),
-        app_dir = %app_dir.display(),
-        env_lists = env_lists.len(),
-        "v017: scanning hook targets"
+    let summary = super::helpers::rewrite_all_hooks_in(
+        home,
+        app_dir,
+        "v017",
+        "v017: rewrote AoE hook entries to per-user-base canonical form",
+        rewrite_one,
     );
-
-    let mut rewritten = 0usize;
-    let mut any_failure = false;
-    for target in iter_hook_targets_in(home, &env_lists) {
-        if !has_aoe_marker(&target) {
-            continue;
-        }
-        match rewrite_one(&target) {
-            Ok(()) => {
-                rewritten += 1;
-                info!(
-                    target: "migrations.v017",
-                    agent = target.agent_name,
-                    path = %target.path.display(),
-                    "v017: rewrote AoE hook entries to per-user-base canonical form"
-                );
-            }
-            Err(e) => {
-                any_failure = true;
-                warn!(
-                    target: "migrations.v017",
-                    agent = target.agent_name,
-                    path = %target.path.display(),
-                    error = %e,
-                    "v017: skipped (rewrite failed)"
-                );
-            }
-        }
-    }
 
     // Gate the legacy sweep on full rewrite success: if any target's hook
     // bytes still point at `/tmp/aoe-hooks/<id>` (because its rewrite
     // failed), the agent will recreate that path on its next hook fire.
     // Sweeping it now strands the user with no recoverable diagnostic
     // state for the failed targets.
-    if any_failure {
+    if summary.any_failure {
         info!(
             target: "migrations.v017",
             "skipped legacy /tmp/aoe-hooks sweep: at least one rewrite failed; \
@@ -150,7 +116,7 @@ pub(crate) fn run_in(home: &Path, app_dir: &Path) -> Result<()> {
         sweep_legacy_base_in(&legacy_path());
     }
 
-    info!(target: "migrations.v017", count = rewritten, "v017: done");
+    info!(target: "migrations.v017", count = summary.rewritten, "v017: done");
     Ok(())
 }
 
@@ -159,23 +125,7 @@ fn rewrite_one(target: &HookTarget) -> Result<()> {
     if FORCE_REWRITE_FAILURE_FOR.with(|c| c.borrow().as_deref() == Some(target.agent_name)) {
         anyhow::bail!("test-injected rewrite failure for {}", target.agent_name);
     }
-    match target.kind {
-        HookTargetKind::JsonSettings | HookTargetKind::CodexJson => {
-            install_hooks(&target.path, &target.events, HookInstallTarget::Host)
-        }
-        HookTargetKind::CodexToml => {
-            let preserved = snapshot_codex_hooks_state(&target.path)?;
-            install_codex_hooks_with_preserved_state(
-                &target.path,
-                &target.events,
-                preserved,
-                HookInstallTarget::Host,
-            )
-        }
-        HookTargetKind::Sidecar(sidecar) => {
-            (sidecar.install)(&target.path, HookInstallTarget::Host, &target.events)
-        }
-    }
+    super::helpers::rewrite_hook_target(target)
 }
 
 /// Best-effort removal of the legacy world-known hook directory.
@@ -196,7 +146,6 @@ fn sweep_legacy_base_in(legacy: &Path) {
     use nix::fcntl::{open, AtFlags, OFlag};
     use nix::sys::stat::{fstat, fstatat, Mode};
     use nix::unistd::geteuid;
-    use std::ffi::CString;
     use std::os::fd::AsFd;
 
     let euid = geteuid().as_raw();
@@ -278,20 +227,16 @@ fn sweep_legacy_base_in(legacy: &Path) {
 
     if parent_is_ours {
         drop(dir_fd);
-        let legacy_str = legacy
-            .to_str()
-            .expect("legacy path must be UTF-8 for libc::rmdir");
-        let legacy_c = CString::new(legacy_str).expect("legacy path must not contain NUL");
-        let rc = unsafe { nix::libc::rmdir(legacy_c.as_ptr()) };
-        if rc == 0 {
-            info!(target: "migrations.v017", "v017: removed legacy {}", legacy.display());
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(nix::libc::ENOTEMPTY) {
+        match std::fs::remove_dir(legacy) {
+            Ok(()) => {
+                info!(target: "migrations.v017", "v017: removed legacy {}", legacy.display());
+            }
+            Err(err) if err.raw_os_error() == Some(nix::libc::ENOTEMPTY) => {
                 debug!(target: "migrations.v017",
                     "v017: legacy {} non-empty (other-user entries remain)",
                     legacy.display());
-            } else {
+            }
+            Err(err) => {
                 debug!(target: "migrations.v017",
                     "v017: rmdir legacy {}: {}", legacy.display(), err);
             }
@@ -403,11 +348,15 @@ fn unlink_subtree(
                         Ok(s) => s,
                         Err(_) => continue,
                     };
-                    let cst = nix::sys::stat::fstatat(
+                    let cst = match nix::sys::stat::fstatat(
                         child_fd.as_fd(),
                         en_str,
                         AtFlags::AT_SYMLINK_NOFOLLOW,
-                    )?;
+                    ) {
+                        Ok(st) => st,
+                        Err(nix::errno::Errno::ENOENT) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if cst.st_uid != euid {
                         continue;
                     }
@@ -421,8 +370,17 @@ fn unlink_subtree(
                             depth: frame.depth + 1,
                             phase: Phase::Enter,
                         });
-                    } else {
-                        unlinkat(child_fd.as_fd(), en_str, UnlinkatFlags::NoRemoveDir)?;
+                    } else if let Err(e) =
+                        unlinkat(child_fd.as_fd(), en_str, UnlinkatFlags::NoRemoveDir)
+                    {
+                        if e != nix::errno::Errno::ENOENT {
+                            warn!(
+                                target: "migrations.v017",
+                                name = en_str,
+                                error = %e,
+                                "v017: unlink failed in subtree, continuing"
+                            );
+                        }
                     }
                 }
                 drop(child_fd);
@@ -432,44 +390,30 @@ fn unlink_subtree(
                     Ok(s) => s,
                     Err(_) => continue,
                 };
-                unlinkat(frame.parent.as_fd(), name_str, UnlinkatFlags::RemoveDir)?;
+                match unlinkat(frame.parent.as_fd(), name_str, UnlinkatFlags::RemoveDir) {
+                    Ok(()) => {}
+                    Err(nix::errno::Errno::ENOTEMPTY)
+                    | Err(nix::errno::Errno::EEXIST)
+                    | Err(nix::errno::Errno::ENOENT) => {
+                        debug!(
+                            target: "migrations.v017",
+                            name = name_str,
+                            "v017: dir non-empty (foreign-owned or depth-capped entries remain); continuing sweep"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            target: "migrations.v017",
+                            name = name_str,
+                            error = %e,
+                            "v017: rmdir failed in subtree, continuing"
+                        );
+                    }
+                }
             }
         }
     }
     Ok(())
-}
-
-/// Read `environment` arrays from raw TOML (global config + each profile).
-/// Mirror of v015's helper of the same shape; kept duplicated rather than
-/// shared so v015 cannot pull a regression in v017 and vice versa.
-fn collect_env_lists(app_dir: &Path) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    if let Some(env) = read_environment_from_toml(&app_dir.join("config.toml")) {
-        out.push(env);
-    }
-    let profiles_dir = app_dir.join("profiles");
-    let Ok(entries) = fs::read_dir(&profiles_dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if let Some(env) = read_environment_from_toml(&entry.path().join("config.toml")) {
-                out.push(env);
-            }
-        }
-    }
-    out
-}
-
-fn read_environment_from_toml(path: &Path) -> Option<Vec<String>> {
-    let content = fs::read_to_string(path).ok()?;
-    let table: toml::Value = toml::from_str(&content).ok()?;
-    let env = table.get("environment")?.as_array()?;
-    Some(
-        env.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-    )
 }
 
 #[cfg(test)]
@@ -791,6 +735,46 @@ mod tests {
         assert_eq!(
             sandbox_before, sandbox_after,
             "v017 must not touch settings under .claude/sandbox/ (baked into image)"
+        );
+    }
+
+    #[test]
+    fn unlink_subtree_continues_cleaning_siblings_when_branch_hits_depth_cap() {
+        let tmp = TempDir::new().unwrap();
+        let legacy = tmp.path().join("legacy");
+        let root_entry = legacy.join("inst-a");
+
+        // Create a deep branch exceeding MAX_DEPTH (32) so its parent dirs stay
+        // non-empty and return ENOTEMPTY on rmdir.
+        let mut deep = root_entry.join("deep");
+        for i in 0..34 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf"), b"too-deep").unwrap();
+
+        // Sibling directories and files alongside `deep` inside `inst-a` must
+        // STILL be removed rather than abandoned on ENOTEMPTY.
+        let sibling_a = root_entry.join("aaa_sibling");
+        let sibling_z = root_entry.join("zzz_sibling");
+        fs::create_dir_all(&sibling_a).unwrap();
+        fs::create_dir_all(&sibling_z).unwrap();
+        fs::write(sibling_a.join("status"), b"idle").unwrap();
+        fs::write(sibling_z.join("status"), b"running").unwrap();
+
+        sweep_legacy_base_in(&legacy);
+
+        assert!(
+            !sibling_a.exists(),
+            "aaa_sibling must be cleaned up even when deep branch leaves ENOTEMPTY"
+        );
+        assert!(
+            !sibling_z.exists(),
+            "zzz_sibling must be cleaned up even when deep branch leaves ENOTEMPTY"
+        );
+        assert!(
+            deep.join("leaf").exists(),
+            "depth-capped leaf remains untouched"
         );
     }
 }

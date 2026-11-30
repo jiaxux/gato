@@ -348,7 +348,7 @@ pub fn add(
                     p.name,
                 )));
             }
-            if canonical_key(&p.path) == canonical_key(&project.path) {
+            if canonical_key(&p.path) == project.path {
                 return Err(RegistryError::Conflict(format!(
                     "Path '{}' already registered as '{}' in {} scope",
                     project.path,
@@ -368,7 +368,7 @@ pub fn add(
                 ProjectScope::Profile => load_profile(profile).unwrap_or_default(),
             };
             for p in &other {
-                if canonical_key(&p.path) == canonical_key(&project.path) {
+                if canonical_key(&p.path) == project.path {
                     return Err(RegistryError::Conflict(format!(
                         "Path '{}' is already registered as '{}' in {} scope.\n\
                          Tip: remove it first with `aoe project remove {} --scope {}`,\n\
@@ -414,79 +414,61 @@ pub fn remove(
     })
 }
 
+/// Read-modify-write a single matching entry under the scope's file lock.
+fn locked_mutate_entry(
+    profile: &str,
+    scope: ProjectScope,
+    name_or_path: &str,
+    mutate: impl FnOnce(&mut Project),
+) -> std::result::Result<Project, RegistryError> {
+    let canonical_target = canonical_key(name_or_path);
+    locked_update_scope(profile, scope, |existing| {
+        let idx = existing
+            .iter()
+            .position(|p| {
+                p.name.eq_ignore_ascii_case(name_or_path)
+                    || canonical_key(&p.path) == canonical_target
+            })
+            .ok_or_else(|| {
+                RegistryError::NotFound(format!(
+                    "No project '{}' in {} scope",
+                    name_or_path,
+                    scope.as_str()
+                ))
+            })?;
+        mutate(&mut existing[idx]);
+        Ok(existing[idx].clone())
+    })
+}
+
 /// Set or clear the default base branch on the entry matching `name_or_path`
 /// in the given scope. `base` is normalized via `Project::with_base_branch`
 /// (trimmed; empty becomes unset). Returns the updated project, or `NotFound`
 /// if no entry matches.
-///
-/// This is a read-modify-write over the scope's registry file. There is no
-/// optimistic-concurrency guard; for a single-user local tool last-writer-wins
-/// across racing `aoe` processes is acceptable.
 pub fn update_base_branch(
     profile: &str,
     scope: ProjectScope,
     name_or_path: &str,
     base: Option<String>,
 ) -> std::result::Result<Project, RegistryError> {
-    let mut existing = match scope {
-        ProjectScope::Global => load_global().map_err(RegistryError::Other)?,
-        ProjectScope::Profile => load_profile(profile).map_err(RegistryError::Other)?,
-    };
-
-    let canonical_target = canonical_key(name_or_path);
-    let idx = existing
-        .iter()
-        .position(|p| {
-            p.name.eq_ignore_ascii_case(name_or_path) || canonical_key(&p.path) == canonical_target
-        })
-        .ok_or_else(|| {
-            RegistryError::NotFound(format!(
-                "No project '{}' in {} scope",
-                name_or_path,
-                scope.as_str()
-            ))
-        })?;
-
-    existing[idx] = existing[idx].clone().with_base_branch(base);
-    let updated = existing[idx].clone();
-    save_scope(profile, scope, &existing).map_err(RegistryError::Other)?;
-    Ok(updated)
+    locked_mutate_entry(profile, scope, name_or_path, |p| {
+        *p = p.clone().with_base_branch(base);
+    })
 }
 
 /// Set the pin flag on the entry matching `name_or_path` in the given scope.
 /// Unpinning (`pinned = false`) keeps the registry entry, so the project stays
 /// in the Projects view and the new-session wizard; only [`remove`] deletes it.
-/// Returns the updated project, or `NotFound` if no entry matches. Same
-/// read-modify-write, last-writer-wins semantics as [`update_base_branch`].
+/// Returns the updated project, or `NotFound` if no entry matches.
 pub fn set_pinned(
     profile: &str,
     scope: ProjectScope,
     name_or_path: &str,
     pinned: bool,
 ) -> std::result::Result<Project, RegistryError> {
-    let mut existing = match scope {
-        ProjectScope::Global => load_global().map_err(RegistryError::Other)?,
-        ProjectScope::Profile => load_profile(profile).map_err(RegistryError::Other)?,
-    };
-
-    let canonical_target = canonical_key(name_or_path);
-    let idx = existing
-        .iter()
-        .position(|p| {
-            p.name.eq_ignore_ascii_case(name_or_path) || canonical_key(&p.path) == canonical_target
-        })
-        .ok_or_else(|| {
-            RegistryError::NotFound(format!(
-                "No project '{}' in {} scope",
-                name_or_path,
-                scope.as_str()
-            ))
-        })?;
-
-    existing[idx].pinned = pinned;
-    let updated = existing[idx].clone();
-    save_scope(profile, scope, &existing).map_err(RegistryError::Other)?;
-    Ok(updated)
+    locked_mutate_entry(profile, scope, name_or_path, |p| {
+        p.pinned = pinned;
+    })
 }
 
 /// Resolve a list of project names against the merged registry. Errors on the
@@ -933,6 +915,88 @@ mod tests {
         assert_eq!(removed.name, "repoR");
         let loaded = load_global()?;
         assert!(loaded.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn concurrent_add_set_pinned_and_update_base_branch_lose_no_mutations() -> Result<()> {
+        let temp = tempdir()?;
+        setup(temp.path());
+
+        let seed_repo = temp.path().join("seed");
+        std::fs::create_dir_all(&seed_repo)?;
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new("seed", seed_repo.to_string_lossy(), ProjectScope::Global),
+            false,
+        )?;
+
+        let added_repos: Vec<PathBuf> = (0..12)
+            .map(|i| {
+                let dir = temp.path().join(format!("repo-{i}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            })
+            .collect();
+
+        std::thread::scope(|s| {
+            for (i, dir) in added_repos.iter().enumerate() {
+                s.spawn(move || {
+                    add(
+                        "default",
+                        ProjectScope::Global,
+                        Project::new(
+                            format!("repo-{i}"),
+                            dir.to_string_lossy(),
+                            ProjectScope::Global,
+                        ),
+                        false,
+                    )
+                    .unwrap();
+                });
+            }
+            let h_pin = s.spawn(|| {
+                for i in 0..8 {
+                    set_pinned("default", ProjectScope::Global, "seed", i % 2 == 0).unwrap();
+                }
+                set_pinned("default", ProjectScope::Global, "seed", true).unwrap();
+            });
+            let h_base = s.spawn(|| {
+                for i in 0..8 {
+                    update_base_branch(
+                        "default",
+                        ProjectScope::Global,
+                        "seed",
+                        Some(format!("branch-{i}")),
+                    )
+                    .unwrap();
+                }
+                update_base_branch(
+                    "default",
+                    ProjectScope::Global,
+                    "seed",
+                    Some("release/main".to_string()),
+                )
+                .unwrap();
+            });
+            h_pin.join().unwrap();
+            h_base.join().unwrap();
+        });
+
+        let loaded = load_global()?;
+        assert_eq!(
+            loaded.len(),
+            1 + added_repos.len(),
+            "concurrent adds and metadata mutations must not drop entries"
+        );
+        let seed = loaded
+            .iter()
+            .find(|p| p.name == "seed")
+            .expect("seed entry must remain");
+        assert!(seed.pinned);
+        assert_eq!(seed.default_base_branch.as_deref(), Some("release/main"));
         Ok(())
     }
 }

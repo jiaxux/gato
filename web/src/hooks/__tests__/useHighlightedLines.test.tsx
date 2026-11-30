@@ -54,8 +54,9 @@ describe("useHighlightedLines", () => {
   it("returns tokens=null when the file extension has no grammar", async () => {
     useShikiTheme.mockReturnValue({ theme: "github-dark", appearance: "dark" });
     langImportForPath.mockReturnValue(null);
+    const hunks = [hunkOf("some text\n")];
 
-    const { result } = renderHook(() => useHighlightedLines([hunkOf("some text\n")], "README.unknown"));
+    const { result } = renderHook(() => useHighlightedLines(hunks, "README.unknown"));
 
     expect(result.current.tokens).toBeNull();
     expect(ensureThemeLoaded).not.toHaveBeenCalled();
@@ -75,8 +76,9 @@ describe("useHighlightedLines", () => {
       loadLanguage: vi.fn().mockResolvedValue(undefined),
       codeToTokens,
     });
+    const hunks = [hunkOf("x\n")];
 
-    const { result } = renderHook(() => useHighlightedLines([hunkOf("x\n")], "src/example.tsx"));
+    const { result } = renderHook(() => useHighlightedLines(hunks, "src/example.tsx"));
 
     await waitFor(() => {
       expect(result.current.tokens).not.toBeNull();
@@ -94,8 +96,9 @@ describe("useHighlightedLines", () => {
     // and settle state instead of leaving loading=true forever.
     getHighlighter.mockRejectedValue(new Error("call to WebAssembly.instantiate() blocked by CSP"));
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const hunks = [hunkOf("x\n")];
 
-    const { result } = renderHook(() => useHighlightedLines([hunkOf("x\n")], "src/example.tsx"));
+    const { result } = renderHook(() => useHighlightedLines(hunks, "src/example.tsx"));
 
     await waitFor(() => {
       expect(result.current.tokens).toEqual([]);
@@ -116,8 +119,9 @@ describe("useHighlightedLines", () => {
       loadLanguage: vi.fn().mockResolvedValue(undefined),
       codeToTokens: vi.fn(),
     });
+    const hunks = [hunkOf("x\n")];
 
-    const { result } = renderHook(() => useHighlightedLines([hunkOf("x\n")], "src/example.tsx"));
+    const { result } = renderHook(() => useHighlightedLines(hunks, "src/example.tsx"));
 
     await waitFor(() => {
       expect(result.current.tokens).toEqual([]);
@@ -135,11 +139,11 @@ describe("useHighlightedLines", () => {
         tokens: [[{ content: "x", color: "#222222" }]],
       })),
     });
+    const hunks = [hunkOf("x\n")];
 
-    const { result, rerender } = renderHook(
-      ({ path }: { path: string }) => useHighlightedLines([hunkOf("x\n")], path),
-      { initialProps: { path: "first.tsx" } },
-    );
+    const { result, rerender } = renderHook(({ path }: { path: string }) => useHighlightedLines(hunks, path), {
+      initialProps: { path: "first.tsx" },
+    });
 
     await waitFor(() => {
       expect(result.current.tokens).not.toBeNull();
@@ -152,6 +156,47 @@ describe("useHighlightedLines", () => {
 
     await waitFor(() => {
       expect(result.current.tokens).not.toBeNull();
+    });
+  });
+
+  it("drops mismatched tokens immediately when hunks changes for the same filePath", async () => {
+    useShikiTheme.mockReturnValue({ theme: "github-dark", appearance: "dark" });
+    langImportForPath.mockReturnValue(() => Promise.resolve({ default: [{ name: "tsx" }] }));
+    let resolveSecondTheme: ((v: string) => void) | null = null;
+    ensureThemeLoaded.mockResolvedValueOnce("github-dark").mockImplementationOnce(
+      () =>
+        new Promise<string>((r) => {
+          resolveSecondTheme = r;
+        }),
+    );
+    getHighlighter.mockResolvedValue({
+      getLoadedLanguages: () => [],
+      loadLanguage: vi.fn().mockResolvedValue(undefined),
+      codeToTokens: vi.fn((code: string) => ({
+        tokens: [[{ content: code, color: "#222222" }]],
+      })),
+    });
+
+    const firstHunks = [hunkOf("oldLine\n")];
+    const secondHunks = [hunkOf("newLine\n")];
+
+    const { result, rerender } = renderHook(
+      ({ h }: { h: RichDiffHunk[] }) => useHighlightedLines(h, "same.tsx"),
+      { initialProps: { h: firstHunks } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.tokens).toEqual([[[{ content: "oldLine", color: "#222222" }]]]);
+    });
+
+    // Update hunks for the SAME filePath while async highlight is pending:
+    // tokens must immediately drop to null so DiffLine never paints stale tok.content.
+    rerender({ h: secondHunks });
+    expect(result.current.tokens).toBeNull();
+
+    resolveSecondTheme!("github-dark");
+    await waitFor(() => {
+      expect(result.current.tokens).toEqual([[[{ content: "newLine", color: "#222222" }]]]);
     });
   });
 });

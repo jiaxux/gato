@@ -667,32 +667,46 @@ pub async fn reconcile_acp_workers(
             attempted.insert(id);
             continue;
         }
-        // Rate-limit park: if the most recent lifecycle event for this
-        // session is `Stopped { reason: "rate_limited" }`, the previous
-        // worker exited because the adapter hit a quota. Auto-resuming
-        // would `session/load` and immediately fail the next prompt the
-        // same way; on daemon restart that would undo the entire #1281
-        // fix. Hold the session parked until the user explicitly retries
-        // via `/acp/spawn` or hands off via `/acp/switch-agent`.
-        // SQLite call wrapped in spawn_blocking to match the
-        // has_in_flight_turn pattern below; the reconciler runs on the
-        // tokio runtime and these queries can stall under load.
+        // Rate-limit park + in-flight turn probe combined into a single
+        // `spawn_blocking` SQLite hop so each unattempted target only touches
+        // the blocking pool once instead of twice (#1281).
         let store = Arc::clone(&state.acp_event_store);
-        let id_for_status = id.clone();
-        let latest_status =
-            tokio::task::spawn_blocking(move || store.latest_status_event(&id_for_status))
-                .await
-                .unwrap_or(None);
-        if let Some(crate::acp::Event::Stopped { reason }) = latest_status {
-            if reason == "rate_limited" {
-                tracing::debug!(
-                    target: "acp.supervisor",
-                    session = %id,
-                    "skipping auto-resume: latest lifecycle event is Stopped{{rate_limited}}"
-                );
-                attempted.insert(id);
-                continue;
+        let id_for_probe = id.clone();
+        let (is_rate_limited, in_flight_turn) = match tokio::task::spawn_blocking(move || {
+            let rate_limited = matches!(
+                store.latest_status_event(&id_for_probe),
+                Some(crate::acp::Event::Stopped { reason }) if reason == "rate_limited"
+            );
+            if rate_limited {
+                return (true, false);
             }
+            (false, store.has_in_flight_turn(&id_for_probe))
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                // `attempted.insert` below runs unconditionally, so a swallowed
+                // panic does not produce a retry storm; the only consequence is
+                // the synthetic Stopped fanout is skipped this tick and the UI
+                // may stay "thinking" until the next live event.
+                tracing::warn!(
+                    target: "acp.supervisor",
+                    session_id = %id,
+                    error = %e,
+                    "resume probe blocking task failed; assuming not rate-limited and no in-flight turn"
+                );
+                (false, false)
+            }
+        };
+        if is_rate_limited {
+            tracing::debug!(
+                target: "acp.supervisor",
+                session = %id,
+                "skipping auto-resume: latest lifecycle event is Stopped{{rate_limited}}"
+            );
+            attempted.insert(id);
+            continue;
         }
         // Respawn-budget gate (#1945). Count this resume decision before we
         // know its outcome: that catches both the reattach-timeout loop and
@@ -717,25 +731,6 @@ pub async fn reconcile_acp_workers(
             attempted.insert(id);
             continue;
         }
-        let store = Arc::clone(&state.acp_event_store);
-        let id_owned = id.clone();
-        let in_flight_turn =
-            match tokio::task::spawn_blocking(move || store.has_in_flight_turn(&id_owned)).await {
-                Ok(v) => v,
-                Err(e) => {
-                    // `attempted.insert` below runs unconditionally, so a swallowed
-                    // panic does not produce a retry storm; the only consequence is
-                    // the synthetic Stopped fanout is skipped this tick and the UI
-                    // may stay "thinking" until the next live event.
-                    tracing::warn!(
-                        target: "acp.supervisor",
-                        session_id = %id,
-                        error = %e,
-                        "in-flight turn probe blocking task failed; assuming no in-flight turn"
-                    );
-                    false
-                }
-            };
         // Mark before spawning so the next 2s tick doesn't double-poke
         // while the parallel resume task is still in flight. A task
         // that returns RetryAfterAttachTimeout will clear itself when
@@ -1073,21 +1068,21 @@ async fn reap_idle_workers(state: &Arc<AppState>) {
         .unwrap_or_default();
     // Keep only sessions whose profile enables idle auto-stop and that
     // have a live worker; nothing to reap otherwise.
-    let mut live: Vec<(String, String, u32)> = Vec::new();
+    let mut live: Vec<(String, u32)> = Vec::new();
     for (id, profile) in candidates {
         let idle_secs = idle_by_profile.get(&profile).copied().unwrap_or(0);
         if idle_secs == 0 {
             continue;
         }
         if state.acp_supervisor.is_running(&id).await {
-            live.push((id, profile, idle_secs));
+            live.push((id, idle_secs));
         }
     }
     if live.is_empty() {
         return;
     }
     // One batched query for the latest event timestamp per candidate.
-    let ids: Vec<String> = live.iter().map(|(id, _, _)| id.clone()).collect();
+    let ids: Vec<String> = live.iter().map(|(id, _)| id.clone()).collect();
     let store = Arc::clone(&state.acp_event_store);
     let latest = match tokio::task::spawn_blocking(move || store.last_event_at_for_sessions(&ids))
         .await
@@ -1099,7 +1094,7 @@ async fn reap_idle_workers(state: &Arc<AppState>) {
         }
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    for (id, profile, idle_secs) in live {
+    for (id, idle_secs) in live {
         // Cheap pre-check (no in-flight probe yet): skips sessions with no
         // history or still within the idle window. Sessions with no events
         // are never reaped, so a freshly-spawned worker is safe.
@@ -1118,47 +1113,26 @@ async fn reap_idle_workers(state: &Arc<AppState>) {
         if !should_auto_stop(now_ms, last_ms, idle_secs, in_flight) {
             continue;
         }
-        // Mark dormant in-memory so this tick's resume snapshot skips it.
+        // Mark dormant in-memory and persist BEFORE shutdown under
+        // `SessionService`'s per-session `persist_lock`, re-checking under
+        // `instances.write()` that no queued prompt or pending initial turn
+        // landed concurrently (so we never overwrite a queue wake back to
+        // dormant on disk).
+        match state
+            .session_service
+            .mark_idle_dormant_if_no_queue(&id)
+            .await
         {
-            let mut instances = state.instances.write().await;
-            match instances.iter_mut().find(|i| i.id == id) {
-                Some(inst) => inst.mark_idle_dormant(),
-                None => continue,
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(()) => {
+                tracing::warn!(
+                    target: "acp.supervisor",
+                    session = %id,
+                    "idle-reap persist failed; leaving worker alive"
+                );
+                continue;
             }
-        }
-        // Persist BEFORE shutdown: a daemon restart must keep the worker
-        // stopped, and if persistence fails we must not orphan a killed
-        // worker that the next tick would respawn.
-        let persisted =
-            if let Ok(storage) = crate::session::Storage::new(&profile, state.file_watch.clone()) {
-                let id_persist = id.clone();
-                tokio::task::spawn_blocking(move || {
-                    storage.update(|instances, _groups| {
-                        if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
-                            inst.mark_idle_dormant();
-                        }
-                        Ok(())
-                    })
-                })
-                .await
-                .map(|r| r.is_ok())
-                .unwrap_or(false)
-            } else {
-                false
-            };
-        if !persisted {
-            // Roll back the in-memory mark and leave the worker alive; retry
-            // on the next interval.
-            let mut instances = state.instances.write().await;
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                inst.idle_dormant_since = None;
-            }
-            tracing::warn!(
-                target: "acp.supervisor",
-                session = %id,
-                "idle-reap persist failed; leaving worker alive"
-            );
-            continue;
         }
         match state.acp_supervisor.shutdown_idle(&id).await {
             Ok(()) | Err(crate::acp::supervisor::SupervisorError::UnknownSession(_)) => {
@@ -1171,30 +1145,10 @@ async fn reap_idle_workers(state: &Arc<AppState>) {
             }
             Err(e) => {
                 // Shutdown failed and the worker may still be running. Clear
-                // the dormant marker (in-memory + on disk) so future reap and
-                // respawn passes are not permanently blocked for this session
-                // by the resume snapshot's `!is_idle_dormant()` filter. Only
-                // UnknownSession (handled above) means the worker is truly gone.
-                {
-                    let mut instances = state.instances.write().await;
-                    if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                        inst.idle_dormant_since = None;
-                    }
-                }
-                if let Ok(storage) =
-                    crate::session::Storage::new(&profile, state.file_watch.clone())
-                {
-                    let id_clear = id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        storage.update(|instances, _groups| {
-                            if let Some(inst) = instances.iter_mut().find(|i| i.id == id_clear) {
-                                inst.idle_dormant_since = None;
-                            }
-                            Ok(())
-                        })
-                    })
-                    .await;
-                }
+                // the dormant marker (in-memory + on disk) via `SessionService`
+                // so future reap/respawn passes are not blocked and disk writes
+                // remain serialized by `persist_lock`.
+                state.session_service.clear_idle_dormant(&id).await;
                 tracing::warn!(
                     target: "acp.supervisor",
                     session = %id,

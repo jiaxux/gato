@@ -214,7 +214,6 @@ impl TelemetryConsentDialog {
         let enable_label = "[Enable]";
         let decline_label = "[Not now]";
         let gap = "    ";
-        let row_width = (enable_label.len() + gap.len() + decline_label.len()) as u16;
 
         // A side lights up in its active color when it's the keyboard-focused
         // choice OR the mouse is hovering it; otherwise it stays dimmed. With
@@ -240,16 +239,17 @@ impl TelemetryConsentDialog {
         ]);
         frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), area);
 
-        if area.width < row_width || area.height == 0 {
-            self.enable_button_area = Rect::default();
-            self.decline_button_area = Rect::default();
+        let [enable_rect, decline_rect] = crate::tui::components::buttons::centered_button_rects(
+            area,
+            0,
+            [enable_label.len() as u16, decline_label.len() as u16],
+            gap.len() as u16,
+        );
+        self.enable_button_area = enable_rect;
+        self.decline_button_area = decline_rect;
+        if enable_rect.width == 0 {
             return;
         }
-        let left_pad = (area.width - row_width) / 2;
-        let enable_x = area.x + left_pad;
-        let decline_x = enable_x + (enable_label.len() + gap.len()) as u16;
-        self.enable_button_area = Rect::new(enable_x, area.y, enable_label.len() as u16, 1);
-        self.decline_button_area = Rect::new(decline_x, area.y, decline_label.len() as u16, 1);
 
         if let Some(idx) = self.hovered {
             let rect = if idx == 0 {
@@ -384,5 +384,41 @@ mod tests {
             d.handle_key(k(KeyCode::Enter)),
             DialogResult::Submit(false)
         ));
+    }
+
+    #[test]
+    #[serial]
+    fn button_hit_rects_align_with_rendered_labels_odd_and_even() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        unsafe { std::env::remove_var("DO_NOT_TRACK") };
+        let theme = crate::tui::styles::load_theme("zinc");
+        for width in [60u16, 61, 80, 81, 100, 101] {
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let mut d = TelemetryConsentDialog::new();
+            term.draw(|f| d.render(f, f.area(), &theme)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let read = |r: Rect| -> String {
+                (r.x..r.x + r.width)
+                    .map(|x| buf[(x, r.y)].symbol())
+                    .collect()
+            };
+            assert_eq!(read(d.enable_button_area), "[Enable]", "width={width}");
+            assert_eq!(read(d.decline_button_area), "[Not now]", "width={width}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn render_tiny_viewports_do_not_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        unsafe { std::env::remove_var("DO_NOT_TRACK") };
+        let theme = crate::tui::styles::load_theme("zinc");
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut d = TelemetryConsentDialog::new();
+            term.draw(|f| d.render(f, f.area(), &theme)).unwrap();
+        }
     }
 }

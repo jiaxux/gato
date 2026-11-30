@@ -4,9 +4,13 @@
 // for any of its sessions. Backed by the acp-state storage pub/sub;
 // re-renders the caller only when the relevant counts change.
 
-import { useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 import { getQueuedCount, subscribeAcpState } from "../lib/acpStateStorage";
+
+function getServerQueuedCount(): number {
+  return 0;
+}
 
 // Returns the total number of queued structured view follow-up prompts across the
 // given session ids. Re-renders the caller only when one of THESE ids'
@@ -16,19 +20,15 @@ export function useQueuedCountForSessions(sessionIds: readonly string[]): number
   // renders unless the relevant counts actually change; otherwise
   // useSyncExternalStore would tear under React 18's strict checks.
   const ids = sessionIds.join("|");
+  const idList = useMemo(() => (ids ? ids.split("|").filter(Boolean) : []), [ids]);
   const subscribe = useMemo(() => {
-    const filter = new Set(ids ? ids.split("|").filter(Boolean) : []);
+    const filter = new Set(idList);
     return (cb: () => void) => subscribeAcpState(cb, filter);
-  }, [ids]);
-  return useSyncExternalStore(
-    subscribe,
-    () => {
-      let total = 0;
-      for (const id of ids ? ids.split("|") : []) {
-        if (id) total += getQueuedCount(id);
-      }
-      return total;
-    },
-    () => 0,
-  );
+  }, [idList]);
+  const getSnapshot = useCallback(() => {
+    let total = 0;
+    for (const id of idList) total += getQueuedCount(id);
+    return total;
+  }, [idList]);
+  return useSyncExternalStore(subscribe, getSnapshot, getServerQueuedCount);
 }

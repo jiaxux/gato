@@ -237,4 +237,28 @@ describe("ConnectedDevices", () => {
     // The stale device (2h old) renders an "h ago" relative time.
     expect(screen.getByText(/last seen: 2h ago/)).toBeTruthy();
   });
+
+  it("pauses polling while hidden and renders 'unknown' instead of NaN on invalid timestamps", async () => {
+    mockFetchDevices.mockResolvedValue([device({ session_id: "bad-ts", current: true, last_seen: "not-a-date" })]);
+    await renderAndLoad();
+    expect(screen.getByText("last seen: unknown")).toBeTruthy();
+    expect(screen.queryByText(/NaN/)).toBeNull();
+    expect(mockFetchDevices).toHaveBeenCalledTimes(1);
+
+    // Hide the tab: advancing 30s must NOT poll.
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    fireEvent(document, new Event("visibilitychange"));
+    await flush(30_000);
+    expect(mockFetchDevices).toHaveBeenCalledTimes(1);
+
+    // Return to visible: immediately refreshes and resumes 10s interval.
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(mockFetchDevices).toHaveBeenCalledTimes(2);
+    await flush(10_000);
+    expect(mockFetchDevices).toHaveBeenCalledTimes(3);
+  });
 });

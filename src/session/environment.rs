@@ -541,8 +541,9 @@ pub(crate) fn collect_environment(
 
     // Always ensure the terminal defaults are present (pass-through from host)
     for &key in DEFAULT_TERMINAL_ENV_VARS {
-        if seen_keys.insert(key.to_string()) {
+        if !seen_keys.contains(key) {
             if let Ok(val) = std::env::var(key) {
+                seen_keys.insert(key.to_string());
                 result.push(EnvEntry::Inherit {
                     key: key.to_string(),
                     value: val,
@@ -555,8 +556,9 @@ pub(crate) fn collect_environment(
     // Gating on the host flag keeps non-Vertex users' sandboxes unchanged.
     if host_vertex_enabled() {
         for &key in AUTO_FORWARD_VERTEX_ENV_VARS {
-            if seen_keys.insert(key.to_string()) {
+            if !seen_keys.contains(key) {
                 if let Ok(val) = std::env::var(key) {
+                    seen_keys.insert(key.to_string());
                     result.push(EnvEntry::Inherit {
                         key: key.to_string(),
                         value: val,
@@ -589,47 +591,50 @@ pub(crate) fn collect_environment(
             tracing::warn!(target: "session.create", "invalid sandbox environment key '{}'; skipping", key);
             continue;
         }
+        if seen_keys.contains(key) {
+            continue;
+        }
         if let Some((key, value)) = entry.split_once('=') {
-            if seen_keys.insert(key.to_string()) {
-                if let Some(rest) = value.strip_prefix("$$") {
-                    // Escaped literal $, e.g. KEY=$$FOO -> KEY=$FOO
-                    let literal = format!("${}", rest);
-                    result.push(EnvEntry::Literal {
+            if let Some(rest) = value.strip_prefix("$$") {
+                // Escaped literal $, e.g. KEY=$$FOO -> KEY=$FOO
+                let literal = format!("${}", rest);
+                seen_keys.insert(key.to_string());
+                result.push(EnvEntry::Literal {
+                    key: key.to_string(),
+                    value: literal,
+                });
+            } else if value.starts_with('$') {
+                // Host env reference, e.g. GH_TOKEN=$GH_TOKEN
+                if let Some(resolved) = resolve_env_value(value) {
+                    seen_keys.insert(key.to_string());
+                    result.push(EnvEntry::Inherit {
                         key: key.to_string(),
-                        value: literal,
-                    });
-                } else if value.starts_with('$') {
-                    // Host env reference, e.g. GH_TOKEN=$GH_TOKEN
-                    if let Some(resolved) = resolve_env_value(value) {
-                        result.push(EnvEntry::Inherit {
-                            key: key.to_string(),
-                            value: resolved,
-                        });
-                    }
-                } else {
-                    // Literal value, e.g. TERM=xterm-256color
-                    result.push(EnvEntry::Literal {
-                        key: key.to_string(),
-                        value: value.to_string(),
+                        value: resolved,
                     });
                 }
+            } else {
+                // Literal value, e.g. TERM=xterm-256color
+                seen_keys.insert(key.to_string());
+                result.push(EnvEntry::Literal {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
             }
         } else {
             // Bare key -- pass through from host
-            if seen_keys.insert(entry.clone()) {
-                match std::env::var(entry) {
-                    Ok(val) => {
-                        result.push(EnvEntry::Inherit {
-                            key: entry.clone(),
-                            value: val,
-                        });
-                    }
-                    Err(_) => {
-                        tracing::warn!(target: "session.create",
-                            "Environment variable {} is not set on host, skipping",
-                            entry
-                        );
-                    }
+            match std::env::var(entry) {
+                Ok(val) => {
+                    seen_keys.insert(entry.clone());
+                    result.push(EnvEntry::Inherit {
+                        key: entry.clone(),
+                        value: val,
+                    });
+                }
+                Err(_) => {
+                    tracing::warn!(target: "session.create",
+                        "Environment variable {} is not set on host, skipping",
+                        entry
+                    );
                 }
             }
         }
@@ -2109,5 +2114,96 @@ environment = ["GH_TOKEN=write_token"]
 
         std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
         std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_collect_environment_honors_explicit_values_when_host_unset_and_fallbacks() {
+        let saved_term = std::env::var("TERM").ok();
+        let saved_no_color = std::env::var("NO_COLOR").ok();
+        let saved_force_color = std::env::var("FORCE_COLOR").ok();
+        let saved_vertex = std::env::var("CLAUDE_CODE_USE_VERTEX").ok();
+        let saved_region = std::env::var("CLOUD_ML_REGION").ok();
+
+        std::env::remove_var("TERM");
+        std::env::remove_var("NO_COLOR");
+        std::env::remove_var("FORCE_COLOR");
+        std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
+        std::env::remove_var("CLOUD_ML_REGION");
+        std::env::remove_var("AOE_TEST_UNSET_ENV_KEY_XYZ");
+        std::env::remove_var("AOE_TEST_UNSET_BARE_KEY_XYZ");
+
+        let config = SandboxConfig {
+            environment: vec![
+                "TERM=xterm-256color".to_string(),
+                "NO_COLOR=1".to_string(),
+                "FORCE_COLOR=1".to_string(),
+                "CLOUD_ML_REGION=us-east5".to_string(),
+                "FALLBACK_TOK=$AOE_TEST_UNSET_ENV_KEY_XYZ".to_string(),
+                "FALLBACK_TOK=literal-fallback".to_string(),
+                "AOE_TEST_UNSET_BARE_KEY_XYZ".to_string(),
+                "AOE_TEST_UNSET_BARE_KEY_XYZ=after-bare".to_string(),
+            ],
+            ..Default::default()
+        };
+        let info = SandboxInfo {
+            enabled: true,
+            container_id: None,
+            image: "test".to_string(),
+            container_name: "test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            container_workdir: None,
+        };
+
+        let result = collect_environment(&config, &info);
+
+        // Restore host env before assertions so panics don't pollute later tests.
+        match saved_term {
+            Some(v) => std::env::set_var("TERM", v),
+            None => std::env::remove_var("TERM"),
+        }
+        match saved_no_color {
+            Some(v) => std::env::set_var("NO_COLOR", v),
+            None => std::env::remove_var("NO_COLOR"),
+        }
+        match saved_force_color {
+            Some(v) => std::env::set_var("FORCE_COLOR", v),
+            None => std::env::remove_var("FORCE_COLOR"),
+        }
+        match saved_vertex {
+            Some(v) => std::env::set_var("CLAUDE_CODE_USE_VERTEX", v),
+            None => std::env::remove_var("CLAUDE_CODE_USE_VERTEX"),
+        }
+        match saved_region {
+            Some(v) => std::env::set_var("CLOUD_ML_REGION", v),
+            None => std::env::remove_var("CLOUD_ML_REGION"),
+        }
+
+        assert_eq!(
+            find_entry(&result, "TERM").map(EnvEntry::value),
+            Some("xterm-256color")
+        );
+        assert_eq!(
+            find_entry(&result, "NO_COLOR").map(EnvEntry::value),
+            Some("1")
+        );
+        assert_eq!(
+            find_entry(&result, "FORCE_COLOR").map(EnvEntry::value),
+            Some("1")
+        );
+        assert_eq!(
+            find_entry(&result, "CLOUD_ML_REGION").map(EnvEntry::value),
+            Some("us-east5")
+        );
+        assert_eq!(
+            find_entry(&result, "FALLBACK_TOK").map(EnvEntry::value),
+            Some("literal-fallback")
+        );
+        assert_eq!(
+            find_entry(&result, "AOE_TEST_UNSET_BARE_KEY_XYZ").map(EnvEntry::value),
+            Some("after-bare")
+        );
     }
 }

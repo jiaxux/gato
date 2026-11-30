@@ -70,10 +70,21 @@ impl ConflictRadar {
     }
 
     pub fn conflicts_for(&self, session: &SessionKey) -> Vec<FileConflict> {
-        self.conflicts()
-            .into_iter()
-            .filter(|conflict| conflict.sessions.contains(session))
-            .collect()
+        let Some(paths) = self.by_session.get(session) else {
+            return Vec::new();
+        };
+        let mut conflicts = Vec::new();
+        for path in paths {
+            if let Some(sessions) = self.by_path.get(path) {
+                if sessions.len() > 1 {
+                    conflicts.push(FileConflict {
+                        path: path.clone(),
+                        sessions: sessions.iter().cloned().collect(),
+                    });
+                }
+            }
+        }
+        conflicts
     }
 
     pub fn overlap_count(&self, left: &SessionKey, right: &SessionKey) -> usize {
@@ -98,6 +109,8 @@ mod tests {
 
         assert_eq!(radar.overlap_count(&alpha, &beta), 1);
         assert_eq!(radar.conflicts()[0].path, PathBuf::from("src/shared.rs"));
+        assert_eq!(radar.conflicts_for(&alpha), radar.conflicts());
+        assert!(radar.conflicts_for(&SessionKey::from("gamma")).is_empty());
 
         radar.replace_paths(beta.clone(), ["src/b.rs"]);
         assert!(radar.conflicts().is_empty());

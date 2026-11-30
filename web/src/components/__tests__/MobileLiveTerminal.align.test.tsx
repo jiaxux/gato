@@ -7,14 +7,24 @@
 // floating at the bottom. `bottomAlign` toggles that.
 
 import { createRef } from "react";
-import { describe, expect, it, vi, beforeAll } from "vitest";
-import { render } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { MobileLiveTerminal } from "../MobileLiveTerminal";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 
-vi.mock("../../hooks/useWebSettings", () => ({
-  useWebSettings: () => ({ settings: { mobileFontSize: 14 }, update: vi.fn() }),
+const webSettingsState = vi.hoisted(() => ({
+  settings: { mobileFontSize: 14, desktopFontSize: 14, terminalLineHeight: 1.2 },
 }));
+
+vi.mock("../../hooks/useWebSettings", () => ({
+  useWebSettings: () => ({ settings: webSettingsState.settings, update: vi.fn() }),
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  webSettingsState.settings = { mobileFontSize: 14, desktopFontSize: 14, terminalLineHeight: 1.2 };
+});
 
 beforeAll(() => {
   globalThis.ResizeObserver = class {
@@ -67,5 +77,116 @@ describe("MobileLiveTerminal screen alignment", () => {
 
   it("top-aligns a paired shell like a normal terminal (no mt-auto)", () => {
     expect(renderTerm(false).className).not.toContain("mt-auto");
+  });
+});
+
+function frameWithLastNonBlank(lastNonBlankIdx: number, totalRows = 35): LiveFrame {
+  const rows: string[] = [];
+  for (let i = 0; i < totalRows; i++) {
+    rows.push(i <= lastNonBlankIdx ? `row-${i}` : "");
+  }
+  return {
+    content: rows.join("\n") + "\n",
+    rows: totalRows,
+    history: 0,
+    cursor: null,
+    altScreen: false,
+    mouse: false,
+    mouseSgr: false,
+  };
+}
+
+describe("MobileLiveTerminal shrink debounce & reading mode stability", () => {
+  it("does not clip regrown rows when lastNonBlankRow drops 30 -> 19 -> 25 before SHRINK_DELAY_MS", () => {
+    vi.useFakeTimers();
+    const baseProps = {
+      connected: true,
+      active: true,
+      reading: false,
+      sendResize: vi.fn(),
+      setWindow: vi.fn(),
+      setCadence: vi.fn(),
+      enterReading: vi.fn(),
+      returnToLive: vi.fn(),
+      sendData: vi.fn(),
+      uploadPastedImage: vi.fn().mockResolvedValue(null),
+      forwardWheel: vi.fn(),
+      forwardButton: vi.fn(),
+      ctrlActiveRef: createRef<boolean>() as React.RefObject<boolean>,
+      clearCtrl: vi.fn(),
+      inputRef: createRef<HTMLTextAreaElement>(),
+      onInputFocusChange: vi.fn(),
+      bottomAlign: true,
+      keyboardOpen: false,
+    };
+
+    const { container, rerender } = render(<MobileLiveTerminal {...baseProps} frame={frameWithLastNonBlank(30)} />);
+    expect(container.querySelector("[data-live-content]")?.textContent).toContain("row-30");
+
+    // Drop to row 19 (schedules shrink debounce).
+    rerender(<MobileLiveTerminal {...baseProps} frame={frameWithLastNonBlank(19)} />);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+
+    // Regrow to row 25 before the 1500ms shrink timer fires.
+    rerender(<MobileLiveTerminal {...baseProps} frame={frameWithLastNonBlank(25)} />);
+
+    // Let the shrink timer finish: all 26 rows (0..25) must stay rendered.
+    act(() => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    const content = container.querySelector("[data-live-content]")?.textContent ?? "";
+    expect(content).toContain("row-25");
+    expect(content).toContain("row-20");
+    expect(content).not.toContain("row-26");
+  });
+
+  it("stays in reading mode on desktop when lineHeight changes while focused", () => {
+    vi.useFakeTimers();
+    const returnToLive = vi.fn();
+    const inputRef = createRef<HTMLTextAreaElement>();
+    const baseProps = {
+      frame: frameWithLastNonBlank(10, 12),
+      connected: true,
+      active: true,
+      reading: false,
+      sendResize: vi.fn(),
+      setWindow: vi.fn(),
+      setCadence: vi.fn(),
+      enterReading: vi.fn(),
+      returnToLive,
+      sendData: vi.fn(),
+      uploadPastedImage: vi.fn().mockResolvedValue(null),
+      forwardWheel: vi.fn(),
+      forwardButton: vi.fn(),
+      ctrlActiveRef: createRef<boolean>() as React.RefObject<boolean>,
+      clearCtrl: vi.fn(),
+      inputRef,
+      onInputFocusChange: vi.fn(),
+      bottomAlign: true,
+      keyboardOpen: false,
+    };
+
+    const { rerender } = render(<MobileLiveTerminal {...baseProps} />);
+
+    // Focus the hidden textarea (desktop typing session) and flush its initial rAF.
+    fireEvent.focus(inputRef.current!);
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    returnToLive.mockClear();
+
+    // User enters reading mode while staying focused, then changes terminalLineHeight.
+    rerender(<MobileLiveTerminal {...baseProps} reading={true} />);
+    webSettingsState.settings = { mobileFontSize: 14, desktopFontSize: 14, terminalLineHeight: 1.5 };
+    rerender(<MobileLiveTerminal {...baseProps} reading={true} />);
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+
+    // Changing lineHeight must NOT yank the desktop reader out of reading mode.
+    expect(returnToLive).not.toHaveBeenCalled();
   });
 });

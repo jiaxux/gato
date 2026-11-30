@@ -308,14 +308,32 @@ struct BackgroundResumeProbe {
     profile: String,
     sid: String,
     expected_generation: u64,
+    pinned_fresh: bool,
 }
 
 impl Instance {
+    #[cfg(test)]
     fn handle_background_resume_probe_dead(
+        probe_inst: Instance,
+        profile: &str,
+        sid: &str,
+        expected_generation: u64,
+    ) {
+        Self::handle_background_resume_probe_dead_inner(
+            probe_inst,
+            profile,
+            sid,
+            expected_generation,
+            false,
+        );
+    }
+
+    fn handle_background_resume_probe_dead_inner(
         mut probe_inst: Instance,
         profile: &str,
         sid: &str,
         expected_generation: u64,
+        pinned_fresh: bool,
     ) {
         let Ok(storage) = super::storage::Storage::new(profile, probe_inst.resolve_file_watch())
         else {
@@ -341,32 +359,42 @@ impl Instance {
         {
             return;
         }
-        tracing::warn!(
-            target: "session.store",
-            "interactive resume with sid {} for session {} crashed pane within probe; \
-             preserving sid and marking resume failure",
-            sid,
-            probe_inst.id,
-        );
+        if pinned_fresh {
+            let detail = probe_inst.dead_pane_detail();
+            tracing::warn!(
+                target: "session.store",
+                "interactive fresh launch pinned to sid {} for session {} crashed pane within probe{}",
+                sid,
+                probe_inst.id,
+                detail,
+            );
+        } else {
+            tracing::warn!(
+                target: "session.store",
+                "interactive resume with sid {} for session {} crashed pane within probe; \
+                 preserving sid and marking resume failure",
+                sid,
+                probe_inst.id,
+            );
+        }
         probe_inst.stop_poller();
         probe_inst.session_id_poller = None;
         let _ = probe_inst.kill_clean_locked();
         let target_id = probe_inst.id.clone();
         let sid_owned = sid.to_string();
-        let err_msg = format!(
-            "resume failed for sid {}; preserved for explicit retry",
-            sid_owned
-        );
+        // `last_error` is `#[serde(skip)]`, so only durable fields (`status`,
+        // `resume_probe_failed_sid`) persist here; `merge_runtime_from_reload`
+        // reconstructs the human-readable `last_error` text when it observes a
+        // newly persisted `resume_probe_failed_sid`.
         let _ = storage.update(|instances, _groups| {
             if let Some(disk) = instances.iter_mut().find(|i| i.id == target_id) {
                 if disk.lifecycle_generation != expected_generation {
                     return Ok(());
                 }
-                if disk.agent_session_id.as_deref() == Some(sid_owned.as_str()) {
+                if !pinned_fresh && disk.agent_session_id.as_deref() == Some(sid_owned.as_str()) {
                     disk.resume_probe_failed_sid = Some(sid_owned.clone());
                 }
                 disk.status = Status::Error;
-                disk.last_error = Some(err_msg.clone());
             }
             Ok(())
         });
@@ -1677,6 +1705,7 @@ fn foreign_sid_holder<'a>(
 /// - the sid is already owned by another instance on disk;
 /// - the target row carries an on-disk `set-session-id` pin
 ///   (`ResumeIntent::Use`) that the sid contradicts.
+#[allow(dead_code)]
 pub(crate) fn persist_session_to_storage(
     profile: &str,
     instance_id: &str,
@@ -1695,6 +1724,7 @@ pub(crate) fn persist_session_to_storage(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn persist_omp_session_to_storage(
     profile: &str,
     instance_id: &str,
@@ -1712,6 +1742,65 @@ pub(crate) fn persist_omp_session_to_storage(
         expected_generation,
         file_watch,
     )
+}
+
+pub(crate) fn apply_session_id_update_in_instances(
+    instances: &mut [Instance],
+    instance_id: &str,
+    session_id: &str,
+    expected_prior: Option<&str>,
+    guard_generation: bool,
+    expected_generation: Option<&str>,
+) -> SidWrite {
+    if !instances.iter().any(|i| i.id == instance_id) {
+        return SidWrite::Failed;
+    }
+    if let Some(holder) = foreign_sid_holder(instances, instance_id, session_id) {
+        tracing::warn!(target: "session.store",
+            instance_id = %instance_id,
+            sid = %session_id,
+            holder = %holder.id,
+            "sid write rejected under flock: already owned by another instance"
+        );
+        return SidWrite::Skipped;
+    }
+    if let Some(inst) = instances.iter_mut().find(|i| i.id == instance_id) {
+        if let ResumeIntent::Use(pinned) = &inst.resume_intent {
+            if pinned != session_id {
+                tracing::warn!(target: "session.store",
+                    instance_id = %instance_id,
+                    sid = %session_id,
+                    pinned = %pinned,
+                    "sid write rejected under flock: contradicts on-disk set-session-id pin"
+                );
+                return SidWrite::Skipped;
+            }
+        }
+        if guard_generation && inst.omp_capture_generation.as_deref() != expected_generation {
+            tracing::warn!(target: "session.store",
+                instance_id = %instance_id,
+                expected_generation = ?expected_generation,
+                disk_generation = ?inst.omp_capture_generation,
+                "OMP generation CAS mismatch; skipping sid persist"
+            );
+            return SidWrite::Skipped;
+        }
+        if inst.agent_session_id.as_deref() != expected_prior {
+            tracing::warn!(target: "session.store",
+                instance_id = %instance_id,
+                expected = ?expected_prior,
+                disk = ?inst.agent_session_id,
+                target = session_id,
+                "sid CAS mismatch; skipping persist"
+            );
+            return SidWrite::Skipped;
+        }
+        inst.agent_session_id = Some(session_id.to_string());
+        inst.resume_probe_failed_sid = None;
+        SidWrite::Applied
+    } else {
+        SidWrite::Failed
+    }
 }
 
 fn persist_session_to_storage_guarded(
@@ -1741,55 +1830,14 @@ fn persist_session_to_storage_guarded(
     };
 
     let outcome = storage.update(|instances, _groups| {
-        if !instances.iter().any(|i| i.id == instance_id) {
-            return Ok(SidWrite::Failed);
-        }
-        if let Some(holder) = foreign_sid_holder(instances, instance_id, session_id) {
-            tracing::warn!(target: "session.store",
-                instance_id = %instance_id,
-                sid = %session_id,
-                holder = %holder.id,
-                "sid write rejected under flock: already owned by another instance"
-            );
-            return Ok(SidWrite::Skipped);
-        }
-        if let Some(inst) = instances.iter_mut().find(|i| i.id == instance_id) {
-            if let ResumeIntent::Use(pinned) = &inst.resume_intent {
-                if pinned != session_id {
-                    tracing::warn!(target: "session.store",
-                        instance_id = %instance_id,
-                        sid = %session_id,
-                        pinned = %pinned,
-                        "sid write rejected under flock: contradicts on-disk set-session-id pin"
-                    );
-                    return Ok(SidWrite::Skipped);
-                }
-            }
-            if guard_generation && inst.omp_capture_generation.as_deref() != expected_generation {
-                tracing::warn!(target: "session.store",
-                    instance_id = %instance_id,
-                    expected_generation = ?expected_generation,
-                    disk_generation = ?inst.omp_capture_generation,
-                    "OMP generation CAS mismatch; skipping sid persist"
-                );
-                return Ok(SidWrite::Skipped);
-            }
-            if inst.agent_session_id.as_deref() != expected_prior {
-                tracing::warn!(target: "session.store",
-                    instance_id = %instance_id,
-                    expected = ?expected_prior,
-                    disk = ?inst.agent_session_id,
-                    target = session_id,
-                    "sid CAS mismatch; skipping persist"
-                );
-                return Ok(SidWrite::Skipped);
-            }
-            inst.agent_session_id = Some(session_id.to_string());
-            inst.resume_probe_failed_sid = None;
-            Ok(SidWrite::Applied)
-        } else {
-            Ok(SidWrite::Failed)
-        }
+        Ok(apply_session_id_update_in_instances(
+            instances,
+            instance_id,
+            session_id,
+            expected_prior,
+            guard_generation,
+            expected_generation,
+        ))
     });
 
     match outcome {
@@ -1815,23 +1863,42 @@ fn override_if_distinct(stored: Option<&str>, fresh: String) -> Option<String> {
     }
 }
 
-fn tmux_env_session_name_for_instance_id(instance_id: &str) -> Option<String> {
+pub(crate) fn snapshot_live_tmux_names() -> Option<Vec<String>> {
+    if crate::mux::is_native() {
+        return crate::mux::client::with_pooled_existing(|client| client.list_sessions())
+            .ok()
+            .flatten();
+    }
+    let output = crate::tmux::tmux_command()
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(stdout.lines().map(str::to_string).collect())
+}
+
+pub(crate) fn tmux_env_session_name_for_instance_id_in(
+    instance_id: &str,
+    live_names: &[String],
+) -> Option<String> {
+    if let Some(matched) =
+        crate::tmux::live_any_kind_name_for_id(live_names.iter().map(String::as_str), instance_id)
+    {
+        return Some(matched);
+    }
     if crate::mux::is_native() {
         return crate::mux::client::with_pooled_existing(|client| {
-            let names = client.list_sessions()?;
-            if let Some(matched) = crate::tmux::live_any_kind_name_for_id(
-                names.iter().map(String::as_str),
-                instance_id,
-            ) {
-                return Ok(Some(matched));
-            }
-            for name in &names {
+            for name in live_names {
                 if client
                     .get_env(name, crate::tmux::env::AOE_INSTANCE_ID_KEY)
                     .ok()
                     .flatten()
                     .as_deref()
                     == Some(instance_id)
+                    && !crate::tmux::utils::is_pane_dead(name)
                 {
                     return Ok(Some(name.clone()));
                 }
@@ -1842,15 +1909,12 @@ fn tmux_env_session_name_for_instance_id(instance_id: &str) -> Option<String> {
         .flatten()
         .flatten();
     }
-    let output = crate::tmux::tmux_command()
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    crate::tmux::live_any_kind_name_for_id(stdout.lines(), instance_id)
+    None
+}
+
+fn tmux_env_session_name_for_instance_id(instance_id: &str) -> Option<String> {
+    let live_names = snapshot_live_tmux_names()?;
+    tmux_env_session_name_for_instance_id_in(instance_id, &live_names)
 }
 
 /// A passively-detected status transition, queued for a batched disk write.
@@ -2334,16 +2398,33 @@ impl Instance {
                 LifecycleOperation::Purge,
                 self.lifecycle_generation,
             );
-        if self.lifecycle_generation <= previous.lifecycle_generation || purge_in_flight {
+        let fresh_bg_resume_failure = self.status == Status::Error
+            && self.resume_probe_failed_sid.is_some()
+            && self.resume_probe_failed_sid != previous.resume_probe_failed_sid;
+        if (self.lifecycle_generation <= previous.lifecycle_generation || purge_in_flight)
+            && !fresh_bg_resume_failure
+        {
             self.status = previous.status;
             self.idle_entered_at = previous.idle_entered_at;
         }
-        // Reachability sentinels are runtime-only just like poller errors. A
-        // lifecycle generation bump does not make serde-skipped defaults from
-        // disk authoritative.
+        // Reachability sentinels, live status baseline, and idle-hook
+        // reconciliation cache are runtime-only (`#[serde(skip)]`) just like
+        // poller errors. Preserving them across TUI reloads avoids redundant
+        // `capture_pane` reconciliations and keeps transition-gated hooks intact.
+        self.live_status_baseline = previous.live_status_baseline;
+        self.idle_hook_reconciliation = previous.idle_hook_reconciliation;
         self.ever_confirmed_present = previous.ever_confirmed_present;
         self.unknown_since = previous.unknown_since;
-        self.last_error = previous.last_error.clone();
+        self.last_error = if fresh_bg_resume_failure {
+            self.resume_probe_failed_sid.as_deref().map(|sid| {
+                format!(
+                    "resume failed for sid {}; preserved for explicit retry",
+                    sid
+                )
+            })
+        } else {
+            previous.last_error.clone()
+        };
         self.last_error_check = previous.last_error_check;
         self.last_start_time = previous.last_start_time;
         self.session_id_poller = previous.session_id_poller.clone();
@@ -4601,7 +4682,7 @@ impl Instance {
         operation: LifecycleOperation,
     ) -> Result<bool> {
         let generation = self.lifecycle_generation;
-        storage.update(|instances, _groups| {
+        storage.read_locked(|instances, _groups| {
             Ok(instances
                 .iter()
                 .find(|instance| instance.id == self.id)
@@ -5355,67 +5436,49 @@ impl Instance {
         let profile = self.effective_profile();
         let env_prefix = status_hook_env_prefix(&profile, &self.id, agent);
 
-        if self.command.is_empty() {
-            match crate::agents::get_agent(&self.tool) {
-                Some(a) => {
-                    let mut cmd = a.launch_base_command();
-                    if !self.extra_args.is_empty() {
-                        // A model id carrying shell metacharacters (a
-                        // context-window suffix such as `[1m]`) would abort the
-                        // launch line before the agent starts.
-                        cmd = format!(
-                            "{} {}",
-                            cmd,
-                            super::config::quote_model_value_in_args(&self.extra_args)
-                        );
-                    }
-                    if self.is_yolo_mode() {
-                        if let Some(ref yolo) = a.yolo {
-                            apply_yolo_mode(&mut cmd, yolo, false);
-                        }
-                    }
-                    let is_existing = self.apply_session_flags(&mut cmd, "host agent");
-                    apply_agent_launch_env(&mut cmd, agent);
-                    let raw_command = format!("{}{}", env_prefix, cmd);
-                    let command = if let Some(plan) = omp_capture_plan.as_ref() {
-                        let marked_command = wrap_omp_host_launch(&env_prefix, &cmd, plan);
-                        gate_omp_launch(&raw_command, &marked_command, plan)
-                    } else {
-                        raw_command
-                    };
-                    Ok((
-                        Some(wrap_command_ignore_suspend(&command, &self.project_path)),
-                        is_existing,
-                        omp_capture_plan,
-                    ))
-                }
-                None => Ok((None, false, omp_capture_plan)),
+        let (mut cmd, yolo, flag_context) = if self.command.is_empty() {
+            let Some(a) = crate::agents::get_agent(&self.tool) else {
+                return Ok((None, false, omp_capture_plan));
+            };
+            let mut cmd = a.launch_base_command();
+            if !self.extra_args.is_empty() {
+                // A model id carrying shell metacharacters (a context-window
+                // suffix such as `[1m]`) would abort the launch line before
+                // the agent starts.
+                cmd = format!(
+                    "{} {}",
+                    cmd,
+                    super::config::quote_model_value_in_args(&self.extra_args)
+                );
             }
+            (cmd, a.yolo.as_ref(), "host agent")
         } else {
             let mut cmd = self.command.clone();
             if !self.extra_args.is_empty() {
                 cmd = format!("{} {}", cmd, self.extra_args);
             }
-            if self.is_yolo_mode() {
-                if let Some(yolo) = agent.and_then(|a| a.yolo.as_ref()) {
-                    apply_yolo_mode(&mut cmd, yolo, false);
-                }
+            (cmd, agent.and_then(|a| a.yolo.as_ref()), "host custom")
+        };
+
+        if self.is_yolo_mode() {
+            if let Some(yolo) = yolo {
+                apply_yolo_mode(&mut cmd, yolo, false);
             }
-            let is_existing = self.apply_session_flags(&mut cmd, "host custom");
-            apply_agent_launch_env(&mut cmd, agent);
-            let raw_command = format!("{}{}", env_prefix, cmd);
-            let command = if let Some(plan) = omp_capture_plan.as_ref() {
-                let marked_command = wrap_omp_host_launch(&env_prefix, &cmd, plan);
-                gate_omp_launch(&raw_command, &marked_command, plan)
-            } else {
-                raw_command
-            };
-            Ok((
-                Some(wrap_command_ignore_suspend(&command, &self.project_path)),
-                is_existing,
-                omp_capture_plan,
-            ))
         }
+        let is_existing = self.apply_session_flags(&mut cmd, flag_context);
+        apply_agent_launch_env(&mut cmd, agent);
+        let raw_command = format!("{}{}", env_prefix, cmd);
+        let command = if let Some(plan) = omp_capture_plan.as_ref() {
+            let marked_command = wrap_omp_host_launch(&env_prefix, &cmd, plan);
+            gate_omp_launch(&raw_command, &marked_command, plan)
+        } else {
+            raw_command
+        };
+        Ok((
+            Some(wrap_command_ignore_suspend(&command, &self.project_path)),
+            is_existing,
+            omp_capture_plan,
+        ))
     }
 
     /// Post-launch setup: persist state, start pollers, and apply tmux options.
@@ -5504,7 +5567,11 @@ impl Instance {
         let session_name = session_name.to_string();
         let instance_id_for_log = self.id.clone();
         let title = self.title.clone();
-        let branch = self.worktree_info.as_ref().map(|w| w.branch.clone());
+        let branch = self
+            .worktree_info
+            .as_ref()
+            .map(|w| w.branch.clone())
+            .or_else(|| self.workspace_info.as_ref().map(|w| w.branch.clone()));
         let sandbox = self.sandbox_display();
         let options_profile = profile.to_string();
         match std::thread::Builder::new()
@@ -6810,9 +6877,22 @@ impl Instance {
         if self.is_structured() {
             return Ok(StartOutcome::Fresh);
         }
-        if !restart && self.tmux_session()?.exists() {
-            return Ok(StartOutcome::Fresh);
-        }
+        // Mirror `start_with_size_opts` (#3399): a dead `remain-on-exit` pane
+        // still owns the tmux name, so treat it as a corpse to tear down and
+        // recreate rather than returning early as if the session were live.
+        let corpse_pane = if !restart {
+            let session = self.tmux_session()?;
+            if session.exists() {
+                if !session.is_pane_dead() {
+                    return Ok(StartOutcome::Fresh);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if self.status == Status::Error {
             self.status = Status::Idle;
             self.last_error = None;
@@ -6850,7 +6930,7 @@ impl Instance {
             }
         };
         let result = (|| {
-            if restart {
+            if restart || corpse_pane {
                 self.kill_clean_locked()?;
             }
             let launch_outcome = self.spawn_prepared_launch(size, &profile, prepared)?;
@@ -6877,11 +6957,12 @@ impl Instance {
                             match probe_inst.probe_settle(RESUME_PROBE_MAX, RESUME_PROBE_POLL) {
                                 Ok(ProbeResult::Alive) => {}
                                 Ok(ProbeResult::Dead) => {
-                                    Self::handle_background_resume_probe_dead(
+                                    Self::handle_background_resume_probe_dead_inner(
                                         probe_inst,
                                         &probe.profile,
                                         &probe.sid,
                                         probe.expected_generation,
+                                        probe.pinned_fresh,
                                     );
                                 }
                                 Err(error) => {
@@ -6997,13 +7078,24 @@ impl Instance {
             _ => (None, None),
         };
         let Some(stale_sid) = attempted_sid else {
-            if let Some(sid) = pinned_prior_sid {
-                self.probe_pinned_fresh_launch(&sid)?;
-            }
             let outcome = match skipped_failed_resume_sid {
                 Some(sid) => StartOutcome::FreshAfterFailedResume { sid },
                 None => StartOutcome::Fresh,
             };
+            if let Some(sid) = pinned_prior_sid {
+                if probe_mode == ResumeProbeMode::Background {
+                    return Ok((
+                        outcome,
+                        Some(BackgroundResumeProbe {
+                            profile: profile.to_string(),
+                            sid,
+                            expected_generation: self.lifecycle_generation,
+                            pinned_fresh: true,
+                        }),
+                    ));
+                }
+                self.probe_pinned_fresh_launch(&sid)?;
+            }
             return Ok((outcome, None));
         };
 
@@ -7014,6 +7106,7 @@ impl Instance {
                     profile: profile.to_string(),
                     sid: stale_sid,
                     expected_generation: self.lifecycle_generation,
+                    pinned_fresh: false,
                 }),
             ));
         }
@@ -7543,6 +7636,9 @@ impl Instance {
             let fingerprint = observed_pane
                 .map(tmux::claude_pane_marker_fingerprint)
                 .or_else(|| {
+                    if matches!(self.status, Status::Error | Status::Stopped) {
+                        return None;
+                    }
                     self.tmux_session()
                         .ok()
                         .and_then(|s| s.capture_pane(50).ok())
@@ -8391,17 +8487,17 @@ fn resolve_detected_status(
 }
 
 fn resolve_shell_stale_status(pane_content: &str, tool: &str) -> Status {
-    if pane_has_agent_content(pane_content, tool) {
+    let clean = crate::tmux::utils::strip_ansi(pane_content);
+    if pane_has_agent_content_clean(&clean, tool) {
         Status::Idle
-    } else if pane_looks_like_bare_shell_prompt(pane_content) {
+    } else if pane_looks_like_bare_shell_prompt_clean(&clean) {
         Status::Error
     } else {
         Status::Unknown
     }
 }
 
-fn pane_looks_like_bare_shell_prompt(raw_content: &str) -> bool {
-    let clean = crate::tmux::utils::strip_ansi(raw_content);
+fn pane_looks_like_bare_shell_prompt_clean(clean: &str) -> bool {
     let Some(last) = clean.lines().rev().find(|l| !l.trim().is_empty()) else {
         return false;
     };
@@ -8415,6 +8511,10 @@ fn pane_looks_like_bare_shell_prompt(raw_content: &str) -> bool {
 /// persistent child shell processes.
 fn pane_has_agent_content(raw_content: &str, tool: &str) -> bool {
     let clean = crate::tmux::utils::strip_ansi(raw_content);
+    pane_has_agent_content_clean(&clean, tool)
+}
+
+fn pane_has_agent_content_clean(clean: &str, tool: &str) -> bool {
     let non_empty: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
 
     if non_empty.is_empty() {
@@ -8424,7 +8524,7 @@ fn pane_has_agent_content(raw_content: &str, tool: &str) -> bool {
     // If the last visible line looks like a shell prompt, the agent likely
     // exited and the shell took over. This catches servers with verbose MOTD
     // that would otherwise exceed the line-count threshold.
-    if pane_looks_like_bare_shell_prompt(raw_content) {
+    if pane_looks_like_bare_shell_prompt_clean(clean) {
         return false;
     }
 
@@ -17887,5 +17987,67 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             Some("sid-live"),
             "durable agent_session_id must be preserved for explicit retry"
         );
+    }
+
+    #[test]
+    fn merge_runtime_from_reload_preserves_baseline_reconciliation_and_bg_failure() {
+        let mut previous = Instance::new("reload-test", "/tmp/reload");
+        previous.status = Status::Starting;
+        previous.lifecycle_generation = 5;
+        previous.live_status_baseline = Some(Status::Running);
+        let cached = IdleHookReconciliation {
+            modified: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1234),
+            status: Status::Waiting,
+        };
+        previous.idle_hook_reconciliation = Some(cached);
+
+        // Routine reload preserves both runtime-only fields.
+        let mut reloaded = Instance::new("reload-test", "/tmp/reload");
+        reloaded.lifecycle_generation = 5;
+        reloaded.status = Status::Idle;
+        reloaded.merge_runtime_from_reload(&previous);
+        assert_eq!(reloaded.live_status_baseline, Some(Status::Running));
+        assert_eq!(reloaded.idle_hook_reconciliation, Some(cached));
+        assert_eq!(reloaded.status, Status::Starting);
+
+        // A background resume probe failure persisted at the same generation
+        // surfaces Status::Error and reconstructs last_error on reload.
+        let mut failed_disk = Instance::new("reload-test", "/tmp/reload");
+        failed_disk.lifecycle_generation = 5;
+        failed_disk.status = Status::Error;
+        failed_disk.resume_probe_failed_sid = Some("sid-dead".to_string());
+        failed_disk.merge_runtime_from_reload(&previous);
+        assert_eq!(failed_disk.status, Status::Error);
+        assert!(
+            failed_disk
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("sid-dead")),
+            "expected reconstructed resume failure message, got {:?}",
+            failed_disk.last_error
+        );
+    }
+
+    #[test]
+    fn finish_resume_launch_defers_pinned_fresh_probe_in_background_mode() {
+        let mut inst = Instance::new("bg-pinned-fresh", "/tmp/bg-fresh");
+        inst.tool = "claude".to_string();
+        inst.lifecycle_generation = 7;
+
+        let (outcome, bg_probe) = inst
+            .finish_resume_launch(
+                LaunchSidOutcome::Fresh {
+                    pinned_prior_sid: Some("sid-pinned".to_string()),
+                },
+                None,
+                "default",
+                ResumeProbeMode::Background,
+            )
+            .expect("background mode must return immediately without blocking on probe_settle");
+        assert!(matches!(outcome, StartOutcome::Fresh));
+        let probe = bg_probe.expect("must schedule a background probe for pinned fresh launch");
+        assert_eq!(probe.sid, "sid-pinned");
+        assert_eq!(probe.expected_generation, 7);
+        assert!(probe.pinned_fresh);
     }
 }

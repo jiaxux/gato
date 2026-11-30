@@ -176,20 +176,16 @@ impl NoAgentsDialog {
         let recheck_label = "[Re-check]";
         let quit_label = "[Quit]";
         let gap: u16 = 4;
-        let total_width =
-            recheck_label.chars().count() as u16 + gap + quit_label.chars().count() as u16;
-        if button_area.width >= total_width {
-            let left_pad = (button_area.width - total_width) / 2;
-            let recheck_x = button_area.x + left_pad;
-            let recheck_w = recheck_label.chars().count() as u16;
-            let quit_x = recheck_x + recheck_w + gap;
-            let quit_w = quit_label.chars().count() as u16;
-            self.recheck_button_area = Rect::new(recheck_x, button_area.y, recheck_w, 1);
-            self.quit_button_area = Rect::new(quit_x, button_area.y, quit_w, 1);
-        } else {
-            self.recheck_button_area = Rect::default();
-            self.quit_button_area = Rect::default();
-        }
+        [self.recheck_button_area, self.quit_button_area] =
+            crate::tui::components::buttons::centered_button_rects(
+                button_area,
+                0,
+                [
+                    recheck_label.chars().count() as u16,
+                    quit_label.chars().count() as u16,
+                ],
+                gap,
+            );
 
         frame.render_widget(
             Paragraph::new(vec![
@@ -295,5 +291,41 @@ mod tests {
         let mut dialog = NoAgentsDialog::new();
         let result = dialog.handle_key(key(KeyCode::Char('x')));
         assert!(matches!(result, DialogResult::Continue));
+    }
+
+    #[test]
+    fn button_hit_rects_align_with_rendered_labels_odd_and_even() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("zinc");
+        for width in [57u16, 58, 80, 81] {
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let mut dialog = NoAgentsDialog::new();
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let read = |r: Rect| -> String {
+                (r.x..r.x + r.width)
+                    .map(|x| buf[(x, r.y)].symbol())
+                    .collect()
+            };
+            assert_eq!(
+                read(dialog.recheck_button_area),
+                "[Re-check]",
+                "width={width}"
+            );
+            assert_eq!(read(dialog.quit_button_area), "[Quit]", "width={width}");
+        }
+    }
+
+    #[test]
+    fn render_tiny_viewports_do_not_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("zinc");
+        for (w, h) in [(0, 0), (1, 1), (10, 5)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut dialog = NoAgentsDialog::new();
+            term.draw(|f| dialog.render(f, f.area(), &theme)).unwrap();
+        }
     }
 }

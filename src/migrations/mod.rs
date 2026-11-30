@@ -8,6 +8,7 @@
 //! 2. Implement the migration function
 //! 3. Add it to the `MIGRATIONS` array below
 
+mod helpers;
 mod v001_xdg_linux;
 mod v002_seed_sandbox_from_volumes;
 mod v003_yolo_mode_config;
@@ -43,6 +44,7 @@ use tracing::{debug, info};
 
 const CURRENT_VERSION: u32 = 27;
 const VERSION_FILE: &str = ".schema_version";
+const MIGRATIONS_LOCK_FILE: &str = ".migrations.lock";
 
 struct Migration {
     version: u32,
@@ -202,10 +204,23 @@ pub fn has_pending_migrations() -> bool {
 }
 
 /// Run all pending migrations. Call this early in app startup.
+///
+/// Serialized across processes via `<app_dir>/.migrations.lock` so concurrent
+/// startups during an upgrade never race across migrations or `.schema_version`.
 pub fn run_migrations() -> Result<()> {
-    let current = get_current_version();
-    debug!("Current schema version: {}", current);
+    // Fast unlocked path when already on CURRENT_VERSION.
+    let initial = get_current_version();
+    debug!("Current schema version: {}", initial);
+    if initial >= CURRENT_VERSION {
+        return Ok(());
+    }
 
+    let app_dir = crate::session::get_app_dir()?;
+    let _lock = crate::util::exclusive_lock(&app_dir.join(MIGRATIONS_LOCK_FILE))?;
+
+    // Re-check under the lock in case a concurrent process just completed them.
+    let current = get_current_version();
+    debug!("Current schema version (locked): {}", current);
     if current >= CURRENT_VERSION {
         return Ok(());
     }

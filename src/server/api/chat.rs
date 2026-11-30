@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::AppState;
+use super::{error_response, AppState};
 use crate::session::chat::{
     self, BroadcastRecipientResult, ChatActor, ChatKind, ChatMessage, DeliveryMode,
     DeliveryOutcome, MessageQuery, PeerSummary, ReplyTarget,
@@ -28,19 +28,21 @@ fn default_true() -> bool {
 }
 
 /// Deserialize an optional integer query param, treating an empty string
-/// (`?since_seq=`) as `None` rather than failing query deserialization.
-fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+/// (`?since_seq=`, `?limit=`) as `None` rather than failing query deserialization.
+fn deserialize_optional_int<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
+    T: Deserialize<'de> + std::str::FromStr,
+    T::Err: std::fmt::Display,
     D: Deserializer<'de>,
 {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Value {
-        Num(u64),
+    enum Value<T> {
+        Num(T),
         Str(String),
     }
 
-    match Option::<Value>::deserialize(deserializer)? {
+    match Option::<Value<T>>::deserialize(deserializer)? {
         None => Ok(None),
         Some(Value::Num(n)) => Ok(Some(n)),
         Some(Value::Str(s)) => {
@@ -49,51 +51,12 @@ where
                 Ok(None)
             } else {
                 trimmed
-                    .parse::<u64>()
+                    .parse::<T>()
                     .map(Some)
                     .map_err(serde::de::Error::custom)
             }
         }
     }
-}
-
-fn deserialize_optional_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Num(usize),
-        Str(String),
-    }
-
-    match Option::<Value>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(Value::Num(n)) => Ok(Some(n)),
-        Some(Value::Str(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                trimmed
-                    .parse::<usize>()
-                    .map(Some)
-                    .map_err(serde::de::Error::custom)
-            }
-        }
-    }
-}
-
-fn error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(serde_json::json!({
-            "error": code,
-            "message": message.into(),
-        })),
-    )
-        .into_response()
 }
 
 #[allow(clippy::result_large_err)]
@@ -131,9 +94,9 @@ pub struct ChatPeersResponse {
 pub struct ChatMessagesQuery {
     #[serde(default)]
     pub peer_id: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    #[serde(default, deserialize_with = "deserialize_optional_int")]
     pub since_seq: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_optional_usize")]
+    #[serde(default, deserialize_with = "deserialize_optional_int")]
     pub limit: Option<usize>,
     #[serde(default = "default_true")]
     pub include_broadcasts: bool,

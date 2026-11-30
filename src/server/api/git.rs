@@ -21,30 +21,106 @@ pub struct CloneRepoBody {
 
 /// Returns true if `url` looks like a git clone URL accepted by this
 /// endpoint. Recognised forms: https, http, git, ssh, file schemes, and
-/// scp-style (`user@host:path`). Anything else is rejected with a 400
-/// before reaching `git clone`.
+/// scp-style (`user@host:path`). Anything starting with `-` (git option
+/// injection) or containing whitespace/control characters is rejected with a
+/// 400 before reaching `git clone`.
 fn looks_like_git_url(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://")
-        || url.starts_with("git://")
-        || url.starts_with("ssh://")
-        || url.starts_with("file://")
-        || (url.contains('@') && url.contains(':') && !url.contains(' '))
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    for scheme in ["https://", "http://", "git://", "ssh://", "file://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            return !rest.is_empty();
+        }
+    }
+    // Strict scp-style: `user@host:path` where user and host are non-empty,
+    // neither starts with `-` (preventing ssh option injection), neither
+    // contains `/` or `@`, and path is non-empty and not scheme-like.
+    if let Some((user_host, path)) = url.split_once(':') {
+        if path.is_empty() || path.starts_with("//") {
+            return false;
+        }
+        if let Some((user, host)) = user_host.split_once('@') {
+            return !user.is_empty()
+                && !host.is_empty()
+                && !user.starts_with('-')
+                && !host.starts_with('-')
+                && !user.contains('/')
+                && !host.contains('/')
+                && !host.contains('@');
+        }
+    }
+    false
 }
 
-/// Expand a leading `~` or `~/` to the user's home directory.
-/// Leaves the path unchanged when no home dir is available.
-fn expand_tilde(path: &str) -> std::path::PathBuf {
+/// Expand a leading `~` or `~/` to `home`.
+fn expand_tilde_with_home(path: &str, home: Option<&std::path::Path>) -> std::path::PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = home {
             return home.join(rest);
         }
     } else if path == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
+        if let Some(home) = home {
+            return home.to_path_buf();
         }
     }
     std::path::PathBuf::from(path)
+}
+
+#[cfg(test)]
+fn expand_tilde(path: &str) -> std::path::PathBuf {
+    expand_tilde_with_home(path, dirs::home_dir().as_deref())
+}
+
+/// Validate that `destination` resolves strictly inside `home`, even when
+/// `destination` or multiple intermediate parent directories do not exist yet.
+///
+/// Walks up from `destination` to the deepest existing ancestor (treating a
+/// dangling symlink as a hard error rather than skipping past it),
+/// canonicalizes both `home` and that ancestor, rejects any `..` (`ParentDir`)
+/// component in the remaining non-existent suffix, and confirms the joined
+/// target starts with the canonical `home`.
+fn validate_destination_within_home(
+    destination: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<std::path::PathBuf, &'static str> {
+    use std::path::Component;
+
+    if !destination.is_absolute() {
+        return Err("Destination must be within the home directory");
+    }
+    let canonical_home = home
+        .canonicalize()
+        .map_err(|_| "Cannot resolve home directory")?;
+
+    let components: Vec<Component<'_>> = destination.components().collect();
+    for k in (1..=components.len()).rev() {
+        let candidate: std::path::PathBuf = components[..k].iter().collect();
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            let canonical_ancestor = candidate
+                .canonicalize()
+                .map_err(|_| "Destination must be within the home directory")?;
+            let mut resolved = canonical_ancestor;
+            for comp in &components[k..] {
+                match comp {
+                    Component::Normal(part) => resolved.push(part),
+                    Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err("Destination must be within the home directory");
+                    }
+                }
+            }
+            if !resolved.starts_with(&canonical_home) {
+                return Err("Destination must be within the home directory");
+            }
+            return Ok(resolved);
+        }
+    }
+
+    Err("Destination must be within the home directory")
 }
 
 /// Extract a repository name from a git URL.
@@ -73,18 +149,19 @@ fn repo_name_from_url(url: &str) -> Option<String> {
     }
 }
 
+enum CloneOutcome {
+    Created(String),
+    ValidationFailed(&'static str),
+    DestinationExists { name: String, path: String },
+    CloneFailed { dest: String, msg: String },
+}
+
 pub async fn clone_repo(
     State(state): State<Arc<AppState>>,
     body: Result<Json<CloneRepoBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     // Cloning writes to $HOME and fetches from the network; the CityHall "Clone
     // URL" action is hidden in the UI, so close the endpoint too.
@@ -123,87 +200,88 @@ pub async fn clone_repo(
             .into_response();
     }
 
-    // Resolve destination path
-    let destination = if let Some(ref dest) = body.destination {
-        let dest = dest.trim();
-        if dest.is_empty() {
+    let raw_destination = body.destination.and_then(|d| {
+        let trimmed = d.trim();
+        if trimmed.is_empty() {
             None
         } else {
-            Some(expand_tilde(dest))
+            Some(trimmed.to_string())
         }
-    } else {
-        None
-    };
-
-    let destination = match destination {
-        Some(d) => d,
-        None => {
-            let repo_name = repo_name_from_url(&url).unwrap_or_else(|| "cloned-repo".to_string());
-            let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-            home.join(&repo_name)
-        }
-    };
-
-    // Security: destination must be within the home directory
-    if let Some(home) = dirs::home_dir() {
-        let canonical_home = home.canonicalize().unwrap_or(home);
-        // For new paths that don't exist yet, check the parent
-        let check_path = if destination.exists() {
-            destination.canonicalize().unwrap_or(destination.clone())
-        } else {
-            destination
-                .parent()
-                .and_then(|p| p.canonicalize().ok())
-                .map(|p| p.join(destination.file_name().unwrap_or_default()))
-                .unwrap_or(destination.clone())
-        };
-        if !check_path.starts_with(&canonical_home) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "validation_failed", "message": "Destination must be within the home directory"})),
-            )
-                .into_response();
-        }
-    }
-
-    let dest_display = destination.display().to_string();
-
-    // Return an actionable error if the destination already exists, before
-    // spawning the blocking task, so the user knows to pick a different name.
-    if destination.exists() {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "destination_exists",
-                "message": format!(
-                    "Directory '{}' already exists. Choose a different destination or delete it first.",
-                    destination.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                "path": dest_display,
-            })),
-        )
-            .into_response();
-    }
-
+    });
     let shallow = body.shallow;
     let bare = body.bare;
+
     let result = tokio::task::spawn_blocking(move || {
-        if bare {
-            crate::git::clone_bare_repo(&url, &destination)
+        // Fail closed when the home directory cannot be resolved; never fall
+        // back to /tmp or skip containment validation.
+        let Some(home) = dirs::home_dir() else {
+            return CloneOutcome::ValidationFailed("Cannot resolve home directory");
+        };
+
+        let destination = match raw_destination.as_deref() {
+            Some(d) => expand_tilde_with_home(d, Some(&home)),
+            None => {
+                let repo_name =
+                    repo_name_from_url(&url).unwrap_or_else(|| "cloned-repo".to_string());
+                home.join(&repo_name)
+            }
+        };
+
+        let resolved = match validate_destination_within_home(&destination, &home) {
+            Ok(p) => p,
+            Err(msg) => return CloneOutcome::ValidationFailed(msg),
+        };
+
+        let dest_display = resolved.display().to_string();
+        if resolved.exists() {
+            return CloneOutcome::DestinationExists {
+                name: resolved
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                path: dest_display,
+            };
+        }
+
+        let clone_res = if bare {
+            crate::git::clone_bare_repo(&url, &resolved)
         } else {
-            crate::git::clone_repo(&url, &destination, shallow)?;
-            Ok(destination.display().to_string())
+            crate::git::clone_repo(&url, &resolved, shallow).map(|_| resolved.display().to_string())
+        };
+        match clone_res {
+            Ok(path) => CloneOutcome::Created(path),
+            Err(e) => CloneOutcome::CloneFailed {
+                dest: dest_display,
+                msg: e.to_string(),
+            },
         }
     })
     .await;
 
     match result {
-        Ok(Ok(path)) => {
+        Ok(CloneOutcome::Created(path)) => {
             (StatusCode::CREATED, Json(serde_json::json!({"path": path}))).into_response()
         }
-        Ok(Err(e)) => {
-            let msg = e.to_string();
-            tracing::warn!(target: "http.api.git", "Clone failed for {dest_display}: {msg}");
+        Ok(CloneOutcome::ValidationFailed(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "validation_failed", "message": msg})),
+        )
+            .into_response(),
+        Ok(CloneOutcome::DestinationExists { name, path }) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "destination_exists",
+                "message": format!(
+                    "Directory '{}' already exists. Choose a different destination or delete it first.",
+                    name
+                ),
+                "path": path,
+            })),
+        )
+            .into_response(),
+        Ok(CloneOutcome::CloneFailed { dest, msg }) => {
+            tracing::warn!(target: "http.api.git", "Clone failed for {dest}: {msg}");
             (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({"error": "clone_failed", "message": msg})),
@@ -297,11 +375,7 @@ pub async fn list_branches(
     .await;
 
     match result {
-        Ok(Ok(branches)) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(branches).unwrap()),
-        )
-            .into_response(),
+        Ok(Ok(branches)) => (StatusCode::OK, Json(branches)).into_response(),
         Ok(Err(msg)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "not_a_repo", "message": msg})),
@@ -460,5 +534,138 @@ mod tests {
             std::path::PathBuf::from("/tmp/foo")
         );
         assert_eq!(expand_tilde("foo/bar"), std::path::PathBuf::from("foo/bar"));
+    }
+
+    // ── P0 security regressions ───────────────────────────────────────────────
+
+    #[test]
+    fn looks_like_git_url_rejects_option_injection_and_malformed_scp() {
+        for bad in [
+            "--upload-pack=x@y:z",
+            "-oProxyCommand=touch /tmp/pwned@host:repo",
+            "-u@host:repo.git",
+            "git@-oProxyCommand=evil:repo.git",
+            "@github.com:user/repo.git",
+            "git@:user/repo.git",
+            "git@github.com:",
+            "git@github.com://user/repo.git",
+            "a/b@github.com:user/repo.git",
+            "git@a/b:user/repo.git",
+            "git@a@b:user/repo.git",
+            "https://",
+            "https://example.com/repo\n--upload-pack=evil",
+            "git@host:path\tflag",
+        ] {
+            assert!(
+                !looks_like_git_url(bad),
+                "looks_like_git_url must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_destination_within_home_rejects_traversal_through_nonexistent_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Deep nonexistent intermediate dir followed by `..` escaping $HOME.
+        let escape = home.join("nonexistent/../../tmp/escape");
+        assert!(
+            validate_destination_within_home(&escape, &home).is_err(),
+            "must reject traversal through nonexistent intermediate dir"
+        );
+
+        // Direct parent escape.
+        let direct_escape = home.join("../outside");
+        assert!(validate_destination_within_home(&direct_escape, &home).is_err());
+
+        // Relative paths must never be accepted.
+        assert!(validate_destination_within_home(std::path::Path::new("rel/repo"), &home).is_err());
+
+        // Legitimate nested non-existent directory inside home is accepted.
+        let ok_nested = home.join("projects/nested/my-repo");
+        let resolved = validate_destination_within_home(&ok_nested, &home)
+            .expect("nested path inside home should be accepted");
+        assert!(resolved.starts_with(home.canonicalize().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_destination_within_home_rejects_symlink_and_dangling_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let escape_link = home.join("link-out");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+        assert!(
+            validate_destination_within_home(&escape_link.join("repo"), &home).is_err(),
+            "symlink to outside dir must be rejected"
+        );
+
+        let dangling = home.join("dangling");
+        std::os::unix::fs::symlink(outside.join("does-not-exist"), &dangling).unwrap();
+        assert!(
+            validate_destination_within_home(&dangling.join("repo"), &home).is_err(),
+            "dangling symlink must fail closed"
+        );
+
+        // Symlinked $HOME itself must still allow children inside it.
+        let home_link = tmp.path().join("home-link");
+        std::os::unix::fs::symlink(&home, &home_link).unwrap();
+        let child = home_link.join("new-dir/repo");
+        let resolved = validate_destination_within_home(&child, &home_link)
+            .expect("child under symlinked home should be allowed");
+        assert!(resolved.starts_with(home.canonicalize().unwrap()));
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn clone_repo_handler_rejects_option_injection_and_home_escape() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::routing::post;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let app = Router::new()
+            .route("/api/git/clone", post(clone_repo))
+            .with_state(state);
+
+        // 1. Git option injection URL must be rejected with 400.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/git/clone")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "url": "--upload-pack=x@y:z",
+                    "destination": "~/safe-dest"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Traversal through a nonexistent intermediate directory under ~ must be rejected with 400.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/git/clone")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "url": "https://example.com/user/repo.git",
+                    "destination": "~/nonexistent/../../tmp/escape"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

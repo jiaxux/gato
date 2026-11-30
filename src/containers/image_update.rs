@@ -62,11 +62,20 @@ impl RegistryRef {
 
         // Split host from the remaining path. Only the first segment can be a
         // registry host, and only if it carries a `.`/`:` or is `localhost`.
+        // Normalize Docker Hub aliases (`docker.io`, `index.docker.io`) to
+        // `registry-1.docker.io` so `/v2/` queries and `library/` expansion work.
         let (host, remainder) = match name_and_tag.split_once('/') {
             Some((first, rest))
                 if first == "localhost" || first.contains('.') || first.contains(':') =>
             {
-                (first.to_string(), rest.to_string())
+                let normalized = if first.eq_ignore_ascii_case("docker.io")
+                    || first.eq_ignore_ascii_case("index.docker.io")
+                {
+                    "registry-1.docker.io".to_string()
+                } else {
+                    first.to_string()
+                };
+                (normalized, rest.to_string())
             }
             _ => ("registry-1.docker.io".to_string(), name_and_tag.to_string()),
         };
@@ -107,20 +116,58 @@ impl RegistryRef {
         )
     }
 
-    /// Fetch the registry digest for this reference, performing the standard
-    /// token handshake when the registry answers the first request with a
-    /// `401 WWW-Authenticate: Bearer` challenge (ghcr.io and Docker Hub both
-    /// do for anonymous pulls of public images).
+    /// Fetch the registry digest for this reference using `HEAD` (with `GET`
+    /// fallback when a registry rejects `HEAD` or omits `Docker-Content-Digest`),
+    /// performing the standard `401 WWW-Authenticate: Bearer` token handshake
+    /// when needed. Using `HEAD` avoids downloading manifest bodies and avoids
+    /// burning Docker Hub's anonymous pull rate limit.
     async fn fetch_remote_digest(&self, client: &reqwest::Client) -> Result<String> {
         let url = self.manifest_url();
-        let resp = client
-            .get(&url)
+        let mut cached_token: Option<String> = None;
+
+        // First try HEAD (cheap, does not count against Docker Hub pull quota).
+        let head_resp = client
+            .head(&url)
             .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT)
             .send()
             .await?;
 
-        let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            let token = self.obtain_token(client, &resp).await?;
+        let head_resp = if head_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let token = self.obtain_token(client, &head_resp).await?;
+            let resp = client
+                .head(&url)
+                .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT)
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            cached_token = Some(token);
+            resp
+        } else {
+            head_resp
+        };
+
+        if head_resp.status().is_success() {
+            if let Some(digest) = extract_content_digest(&head_resp) {
+                return Ok(digest);
+            }
+            // Fall through to GET if HEAD succeeded without Docker-Content-Digest.
+        } else if !matches!(
+            head_resp.status(),
+            reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            head_resp.error_for_status()?;
+        }
+
+        // Fallback to GET for registries that reject HEAD or omit the header on HEAD.
+        let mut get_req = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT);
+        if let Some(token) = &cached_token {
+            get_req = get_req.bearer_auth(token);
+        }
+        let get_resp = get_req.send().await?;
+        let get_resp = if get_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let token = self.obtain_token(client, &get_resp).await?;
             client
                 .get(&url)
                 .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT)
@@ -128,15 +175,11 @@ impl RegistryRef {
                 .send()
                 .await?
         } else {
-            resp
+            get_resp
         };
 
-        let resp = resp.error_for_status()?;
-        resp.headers()
-            .get("docker-content-digest")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let get_resp = get_resp.error_for_status()?;
+        extract_content_digest(&get_resp)
             .ok_or_else(|| anyhow!("registry response missing Docker-Content-Digest header"))
     }
 
@@ -156,7 +199,7 @@ impl RegistryRef {
         let params = parse_bearer_challenge(header)
             .ok_or_else(|| anyhow!("unsupported WWW-Authenticate challenge: {header}"))?;
 
-        let mut url = reqwest::Url::parse(&params.realm)?;
+        let mut url = validate_realm_url(&params.realm)?;
         {
             let mut qp = url.query_pairs_mut();
             if let Some(service) = &params.service {
@@ -182,6 +225,42 @@ impl RegistryRef {
     }
 }
 
+fn extract_content_digest(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Validate that a `WWW-Authenticate` `realm` URL uses `https` (or `http` only
+/// for loopback hosts like `localhost`/`127.0.0.1`/`::1`) so a malicious
+/// registry challenge cannot redirect token requests to arbitrary schemes or
+/// plaintext remote endpoints.
+fn validate_realm_url(realm: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(realm)?;
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" => {
+            let is_loopback = matches!(
+                url.host_str(),
+                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+            );
+            if is_loopback {
+                Ok(url)
+            } else {
+                Err(anyhow!(
+                    "refusing non-HTTPS registry token realm for non-localhost host: {}",
+                    url.host_str().unwrap_or("<none>")
+                ))
+            }
+        }
+        other => Err(anyhow!(
+            "refusing unsupported registry token realm scheme: {other}"
+        )),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct TokenResponse {
     token: Option<String>,
@@ -192,6 +271,52 @@ struct BearerChallenge {
     realm: String,
     service: Option<String>,
     scope: Option<String>,
+}
+
+/// Split a comma-separated `key=value` auth-param list while respecting quoted
+/// values (so commas inside `"..."`, such as `scope="repository:org/img:pull,push"`,
+/// do not split the parameter). A quote only terminates a quoted value when
+/// followed by end-of-string or optional whitespace plus `,`, preserving any
+/// literal quotes inside a value.
+fn split_auth_params(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                // Only treat as closing quote if followed by optional whitespace
+                // and either end-of-input or a comma separator.
+                let mut look = i + 1;
+                while look < len && bytes[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                if look == len || bytes[look] == b',' {
+                    in_quotes = false;
+                }
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b',' {
+            parts.push(&input[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start <= len {
+        parts.push(&input[start..]);
+    }
+    parts
 }
 
 /// Parse a `Bearer realm="...",service="...",scope="..."` challenge into its
@@ -206,7 +331,7 @@ fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let mut realm = None;
     let mut service = None;
     let mut scope = None;
-    for part in rest.split(',') {
+    for part in split_auth_params(rest) {
         let Some((key, value)) = part.split_once('=') else {
             continue;
         };
@@ -431,5 +556,37 @@ docker.io/library/ubuntu@sha256:bbb\n";
         assert_eq!(c.realm, "https://r.example/token");
         assert_eq!(c.service.as_deref(), Some("svc"));
         assert_eq!(c.scope.as_deref(), Some("a\"b"));
+    }
+
+    #[test]
+    fn normalizes_docker_io_and_index_docker_io_aliases() {
+        for input in ["docker.io/ubuntu:22.04", "index.docker.io/ubuntu:22.04"] {
+            let r = RegistryRef::parse(input).unwrap();
+            assert_eq!(r.host, "registry-1.docker.io", "input={input}");
+            assert_eq!(r.repository, "library/ubuntu", "input={input}");
+            assert_eq!(r.reference, "22.04", "input={input}");
+        }
+        let r = RegistryRef::parse("docker.io/org/app:v1").unwrap();
+        assert_eq!(r.host, "registry-1.docker.io");
+        assert_eq!(r.repository, "org/app");
+        assert_eq!(r.reference, "v1");
+    }
+
+    #[test]
+    fn parses_bearer_challenge_with_commas_in_quoted_scope() {
+        let header = "Bearer realm=\"https://auth.docker.io/token\",scope=\"repository:org/img:pull,push\",service=\"registry.docker.io\"";
+        let c = parse_bearer_challenge(header).unwrap();
+        assert_eq!(c.realm, "https://auth.docker.io/token");
+        assert_eq!(c.service.as_deref(), Some("registry.docker.io"));
+        assert_eq!(c.scope.as_deref(), Some("repository:org/img:pull,push"));
+    }
+
+    #[test]
+    fn validate_realm_url_enforces_https_or_localhost_http() {
+        assert!(validate_realm_url("https://auth.docker.io/token").is_ok());
+        assert!(validate_realm_url("http://localhost:5000/token").is_ok());
+        assert!(validate_realm_url("http://127.0.0.1:5000/token").is_ok());
+        assert!(validate_realm_url("http://evil.example/token").is_err());
+        assert!(validate_realm_url("file:///etc/passwd").is_err());
     }
 }

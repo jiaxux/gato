@@ -21,18 +21,43 @@ const TOAST_LIFETIME_MS = 6000;
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextId = useRef(1);
+  const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
 
   const dismiss = useCallback((id: number) => {
+    const timer = timersRef.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timersRef.current.delete(id);
+    }
     setToasts((t) => t.filter((toast) => toast.id !== id));
   }, []);
 
-  const push = useCallback(
-    (message: string, kind: ToastKind = "info", options?: ToastOptions) => {
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  const enqueueToast = useCallback(
+    (toast: Omit<Toast, "id">) => {
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind, message, tool: options?.tool, icon: options?.icon }]);
-      setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
+      setToasts((t) => [...t, { id, ...toast }]);
+      const timer = setTimeout(() => {
+        timersRef.current.delete(id);
+        dismiss(id);
+      }, TOAST_LIFETIME_MS);
+      timersRef.current.set(id, timer);
     },
     [dismiss],
+  );
+
+  const push = useCallback(
+    (message: string, kind: ToastKind = "info", options?: ToastOptions) => {
+      enqueueToast({ kind, message, tool: options?.tool, icon: options?.icon });
+    },
+    [enqueueToast],
   );
 
   // Pushes a toast with an associated session so tapping it jumps to
@@ -40,22 +65,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // handler uses it.
   const pushWithSession = useCallback(
     (message: string, sessionId: string, options?: ToastOptions) => {
-      const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind: "info", message, sessionId, tool: options?.tool, icon: options?.icon }]);
-      setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
+      enqueueToast({ kind: "info", message, sessionId, tool: options?.tool, icon: options?.icon });
     },
-    [dismiss],
+    [enqueueToast],
   );
 
   // A click-to-open toast (worker `ui.open_url`): a browser blocks `window.open`
   // from an async push, so opening waits for the tap.
   const pushWithHref = useCallback(
     (message: string, href: string, options?: ToastOptions) => {
-      const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind: "info", message, href, tool: options?.tool, icon: options?.icon }]);
-      setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
+      enqueueToast({ kind: "info", message, href, tool: options?.tool, icon: options?.icon });
     },
-    [dismiss],
+    [enqueueToast],
   );
 
   const api = useMemo<ToastApi>(

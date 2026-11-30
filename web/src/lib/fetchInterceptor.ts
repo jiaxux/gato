@@ -94,18 +94,23 @@ export function installFetchErrorToasts(): void {
   window.fetch = async (input, init) => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const path = toPath(rawUrl);
-    const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
+    const isApi = sameOrigin && path.startsWith("/api/");
+
+    // Preserve Request headers when `init?.headers` is omitted; per Fetch spec,
+    // supplying `init.headers` replaces `request.headers`, so copying them here
+    // ensures injecting auth or X-Request-Id never strips caller headers.
+    const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
 
     // Generate a per-request id and inject as X-Request-Id so the backend
     // `http.request` middleware echoes the same id on its span. With it,
     // a network entry seen in devtools can be grep-correlated against the
     // backend log via `request_id=...`.
-    let patchedInit = attachAuthHeader(sameOrigin, init);
+    let patchedInit = attachAuthHeader(sameOrigin, baseHeaders, init);
     if (sameOrigin && isApi) {
       try {
         const requestId = crypto.randomUUID();
-        const h = new Headers(patchedInit?.headers ?? init?.headers);
+        const h = new Headers(patchedInit?.headers ?? baseHeaders);
         if (!h.has("X-Request-Id")) {
           h.set("X-Request-Id", requestId);
         }
@@ -234,7 +239,11 @@ export function resetTokenExpired(): void {
 // Inject Authorization + device-binding headers without clobbering
 // anything the caller set. Skips cross-origin URLs so we never leak
 // either credential off-site.
-function attachAuthHeader(sameOrigin: boolean, init: RequestInit | undefined): RequestInit | undefined {
+function attachAuthHeader(
+  sameOrigin: boolean,
+  baseHeaders: HeadersInit | undefined,
+  init: RequestInit | undefined,
+): RequestInit | undefined {
   if (!sameOrigin) return init;
   const token = getToken();
   let bindingSecret: string | null = null;
@@ -247,7 +256,7 @@ function attachAuthHeader(sameOrigin: boolean, init: RequestInit | undefined): R
   }
   if (!token && !bindingSecret) return init;
 
-  const headers = new Headers(init?.headers);
+  const headers = new Headers(baseHeaders);
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
@@ -257,8 +266,7 @@ function attachAuthHeader(sameOrigin: boolean, init: RequestInit | undefined): R
   return { ...(init ?? {}), headers };
 }
 
-function isSameOrigin(url: string): boolean {
-  if (url.startsWith("/")) return true;
+export function isSameOrigin(url: string): boolean {
   try {
     return new URL(url, window.location.origin).origin === window.location.origin;
   } catch {
@@ -266,13 +274,13 @@ function isSameOrigin(url: string): boolean {
   }
 }
 
-/** Normalize any fetch input to a pathname so `/api/` checks work regardless
- *  of whether the caller passed a string, URL, or Request. */
-function toPath(url: string): string {
-  if (url.startsWith("/")) return url;
+/** Normalize any fetch input to a pathname (stripping query/hash) so `/api/`
+ *  checks work regardless of whether the caller passed a string, URL, or
+ *  Request, and query params never leak into error toasts. */
+export function toPath(url: string): string {
   try {
     return new URL(url, window.location.origin).pathname;
   } catch {
-    return url;
+    return url.split(/[?#]/, 1)[0] ?? url;
   }
 }

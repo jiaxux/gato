@@ -1607,6 +1607,15 @@ impl AcpState {
                 // new backend will publish its own snapshot.
                 self.config_options = Vec::new();
                 self.config_option_switch_failed = None;
+                // Turn, capability, and runtime-scoped state belong to the
+                // previous backend process and must not leak onto the new one.
+                self.turn_active = false;
+                self.cancelling = false;
+                self.compacting = false;
+                self.steering = false;
+                self.startup_error = None;
+                self.todos = Vec::new();
+                self.background_agents = Vec::new();
                 self.last_agent_switch = Some(AgentSwitchInfo {
                     from,
                     to,
@@ -2363,6 +2372,77 @@ mod tests {
         .unwrap();
         assert!(s.config_options.is_empty());
         assert!(s.config_option_switch_failed.is_none());
+    }
+
+    #[test]
+    fn agent_switched_resets_turn_capability_and_runtime_flags() {
+        let mut s = fresh_state();
+        s.apply_event(Event::PromptCapabilities {
+            image: true,
+            audio: false,
+            embedded_context: true,
+            steering: true,
+        })
+        .unwrap();
+        s.apply_event(Event::UserPromptSent {
+            text: "hi".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+        })
+        .unwrap();
+        s.apply_event(Event::CancelRequested {
+            escalates_at: Utc::now(),
+        })
+        .unwrap();
+        s.apply_event(Event::ConversationCompactionStarted).unwrap();
+        s.apply_event(Event::IncompatibleAgent {
+            detail: StartupErrorDetail::UnsupportedProtocolVersion {
+                expected: "V1".into(),
+                received: "V0".into(),
+            },
+        })
+        .unwrap();
+        s.apply_event(Event::TodoListUpdated {
+            todos: vec![Todo {
+                id: "t1".into(),
+                text: "work".into(),
+                completed: false,
+            }],
+        })
+        .unwrap();
+        s.apply_event(Event::BackgroundAgentLaunched {
+            agent_id: "bg1".into(),
+            tool_call_id: "tc1".into(),
+            description: "sub".into(),
+            prompt: "do".into(),
+            model: String::new(),
+            output_file: "/tmp/out".into(),
+            started_at: Utc::now(),
+        })
+        .unwrap();
+
+        assert!(s.turn_active);
+        assert!(s.cancelling);
+        assert!(s.compacting);
+        assert!(s.steering);
+        assert!(s.startup_error.is_some());
+        assert!(!s.todos.is_empty());
+        assert!(!s.background_agents.is_empty());
+
+        s.apply_event(Event::AgentSwitched {
+            from: "claude".into(),
+            to: "codex".into(),
+            reason: "manual".into(),
+        })
+        .unwrap();
+
+        assert!(!s.turn_active);
+        assert!(!s.cancelling);
+        assert!(!s.compacting);
+        assert!(!s.steering);
+        assert!(s.startup_error.is_none());
+        assert!(s.todos.is_empty());
+        assert!(s.background_agents.is_empty());
     }
 
     /// Three phase clears the web reducer had and this one did not, each from
