@@ -231,12 +231,24 @@ gato chat history -f                                  # Live-tail the conversati
 
 ## Quick Install
 
-### Terminal TUI & CLI
+### Prebuilt Downloads (macOS & Linux)
+
+- **Native Desktop App (`Gato.app` / Linux)**: Download the latest macOS `.dmg` (Apple Silicon & Intel) or Linux `.AppImage` / `.deb` directly from [**GitHub Releases**](https://github.com/jiaxux/gato/releases/latest).
+  - **macOS note:** Release builds are ad-hoc signed. If Gatekeeper warns that Gato cannot be opened after dragging it to `/Applications`, clear the quarantine attribute once:
+    ```bash
+    xattr -cr /Applications/Gato.app
+    ```
+- **Terminal TUI, CLI & Web Dashboard** (installs prebuilt `gato` to `~/.local/bin/gato`):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/jiaxux/gato/main/scripts/install.sh | bash
+  ```
+
+### Build from Source
 
 One command builds and installs `gato` to `~/.local/bin/gato`, initializes your config directory, installs the bundled `gato-media` and `gato-chat` agent skills, and wires up `yazi` if present. On macOS, missing prerequisites (`tmux`, Node.js, Rust) are installed automatically via Homebrew.
 
 ```bash
-git clone git@github.com:jiaxux/gato.git
+git clone https://github.com/jiaxux/gato.git
 cd gato
 ./install.sh
 ```
@@ -249,9 +261,7 @@ cd gato
 | `./install.sh --dist` | Fat-LTO distribution build (smallest binary) |
 | `INSTALL_DIR=~/bin ./install.sh` | Install into a custom directory |
 
-### Native Desktop App (`Gato.app` / Linux)
-
-Build the signed native macOS `.app` bundle or Linux AppImage / `.deb` directly from the same repository:
+Build the signed native macOS `.app` bundle or Linux AppImage / `.deb` from source:
 
 ```bash
 # macOS (builds & signs desktop/src-tauri/target/release/bundle/macos/Gato.app)
