@@ -2,7 +2,7 @@
 
 [package]
 name = "gato-desktop"
-version = "1.15.0"
+version = "0.1.0"
 description = "Gato Desktop — Cross-platform Liquid Glass command center for parallel AI coding agents"
 authors = ["Gato Contributors"]
 edition = "2021"

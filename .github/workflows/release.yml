@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v1.15.0; defaults to Cargo.toml version)'
+        description: 'Release tag to publish (e.g. v0.1.0; defaults to Cargo.toml version)'
         required: false
         type: string
 
