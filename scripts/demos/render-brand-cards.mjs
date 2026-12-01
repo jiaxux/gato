@@ -210,9 +210,9 @@ function socialPreviewHtml() {
     }
     .emblem img {
       position: relative;
-      width: 276px; height: 276px;
-      border-radius: 56px;
-      box-shadow: 0 32px 76px rgba(0,0,0,0.68), 0 0 0 1.5px rgba(230,195,132,0.34);
+      width: 284px; height: 284px;
+      display: block;
+      filter: drop-shadow(0 28px 42px rgba(0,0,0,0.68));
     }
     .copy { flex: 1; }
     .eyebrow {
