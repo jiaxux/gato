@@ -206,6 +206,12 @@ pub struct Ctx {
 }
 
 fn chord_matches(c: &Chord, key: &KeyEvent) -> bool {
+    // Some legacy terminals / SSH hops deliver `Ctrl+G` as raw ASCII BEL
+    // (`\x07`) with no CONTROL modifier; match it to `ctrl('g')` unless ALT
+    // is held so sidebar dispatch stays consistent with live-send and modals.
+    if c.ctrl && c.code == KeyCode::Char('g') {
+        return crate::tui::lazygit_popup::is_ctrl_g_key(*key);
+    }
     // Match the Ctrl modifier exactly: a non-ctrl chord must NOT fire when
     // Ctrl is held. Otherwise `k('q')` would also match Ctrl+Q (reserved for
     // exiting live-send mode, #1569) and `k('d')` would match Ctrl+D, letting
@@ -965,7 +971,7 @@ pub static BINDINGS: &[Binding] = &[
     Binding {
         id: ActionId::Lazygit,
         non_strict: &[ctrl('g')],
-        strict: &[],
+        strict: &[ctrl('g')],
         context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Views,
@@ -1184,7 +1190,7 @@ pub static BINDINGS: &[Binding] = &[
     Binding {
         id: ActionId::GroupBy,
         non_strict: &[k('g')],
-        strict: &[ctrl('g')],
+        strict: &[],
         context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Views,
@@ -1603,7 +1609,7 @@ mod tests {
             ('t', ActionId::AttachTerminal),
             ('n', ActionId::NewFromSelection),
             ('p', ActionId::Profiles),
-            ('g', ActionId::GroupBy),
+            ('g', ActionId::Lazygit),
             ('u', ActionId::Update),
         ];
         for (ch, want) in ctrled {
@@ -1801,8 +1807,44 @@ mod tests {
         assert_eq!(palette_id(ActionId::Lazygit), "lazygit");
         assert_eq!(action_id_from_name("lazygit"), Some(ActionId::Lazygit));
 
-        // Strict mode still keeps Ctrl+G on GroupBy.
-        assert_eq!(resolve(&ctrl_key('g'), true, &c), Some(ActionId::GroupBy));
+        // Strict mode also uses Ctrl+G for Lazygit (previous strict GroupBy Ctrl+G removed).
+        assert_eq!(resolve(&ctrl_key('g'), true, &c), Some(ActionId::Lazygit));
+        assert_eq!(label(ActionId::Lazygit, true), "Ctrl+G");
+
+        // Raw ASCII BEL (`\x07`) without Alt also resolves to Lazygit in both modes,
+        // while `Alt+Ctrl+G` and `Alt+\x07` do not.
+        let raw_bel = KeyEvent::new(KeyCode::Char('\x07'), KeyModifiers::NONE);
+        let alt_ctrl_g = KeyEvent::new(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let alt_bel = KeyEvent::new(KeyCode::Char('\x07'), KeyModifiers::ALT);
+        for strict in [false, true] {
+            assert_eq!(
+                resolve(&raw_bel, strict, &c),
+                Some(ActionId::Lazygit),
+                "raw 0x07 should open Lazygit on sidebar (strict={strict})"
+            );
+            assert_eq!(
+                resolve(&alt_ctrl_g, strict, &c),
+                None,
+                "Alt+Ctrl+G must not trigger Lazygit (strict={strict})"
+            );
+            assert_eq!(
+                resolve(&alt_bel, strict, &c),
+                None,
+                "Alt+0x07 must not trigger Lazygit (strict={strict})"
+            );
+        }
+
+        // Verify no other binding claims Ctrl+G in either mode.
+        let ctrl_g = ctrl('g');
+        let claimants: Vec<ActionId> = BINDINGS
+            .iter()
+            .filter(|b| b.non_strict.contains(&ctrl_g) || b.strict.contains(&ctrl_g))
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(claimants, vec![ActionId::Lazygit]);
 
         // Custom init.lua override (`keys = { lazygit = "Ctrl+L" }`) works.
         let mut overrides = BTreeMap::new();

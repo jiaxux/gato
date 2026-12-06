@@ -227,17 +227,10 @@ impl LazygitPopup {
     /// (`Ctrl+G`, or plain `q` outside active text inputs), otherwise forwards
     /// the encoded VT bytes to the PTY.
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('g' | 'G'))
-        {
+        let seen_output = self.seen_output.load(Ordering::Acquire);
+        let cursor_hidden = self.cursor_hidden.load(Ordering::Acquire);
+        if should_close_on_key(key, seen_output, cursor_hidden) {
             return true;
-        }
-        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('q')) {
-            let seen_output = self.seen_output.load(Ordering::Acquire);
-            let cursor_hidden = self.cursor_hidden.load(Ordering::Acquire);
-            if should_close_on_key(key, seen_output, cursor_hidden) {
-                return true;
-            }
         }
         if let Some(bytes) = encode_key_event(key) {
             if let Ok(mut w) = self.writer.lock() {
@@ -591,16 +584,24 @@ fn close_button_rect(outer: Rect) -> Rect {
     Rect::new(x, outer.y, btn_w, 1)
 }
 
+/// Returns `true` when `key` represents `Ctrl+G` (including raw ASCII BEL
+/// `0x07` sent by some legacy terminals/SSH hops) without `Alt`.
+pub(crate) fn is_ctrl_g_key(key: KeyEvent) -> bool {
+    !key.modifiers.contains(KeyModifiers::ALT)
+        && (matches!(key.code, KeyCode::Char('\x07'))
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('g' | 'G'))))
+}
+
 /// Whether `key` should close the popup directly on the host side.
 ///
-/// - `Ctrl+G` always closes the popup.
+/// - `Ctrl+G` (including raw ASCII BEL `0x07`, without `Alt`) always closes the popup.
 /// - Plain `q` closes when either no PTY output has arrived yet or `lazygit`
 ///   currently has the terminal cursor hidden (`\x1b[?25l`), which is true on
 ///   every panel/diff/staging/non-git-prompt view and false whenever a text
 ///   input (commit message, search `/`, rename, `$EDITOR`) is active.
 fn should_close_on_key(key: KeyEvent, seen_output: bool, cursor_hidden: bool) -> bool {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('g' | 'G'))
-    {
+    if is_ctrl_g_key(key) {
         return true;
     }
     if key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('q')) {
@@ -1238,11 +1239,23 @@ mod tests {
             assert!(!should_close_on_key(k, true, false));
         }
 
-        // Ctrl+G always closes regardless of output or cursor visibility.
-        for k in [ctrl_g, ctrl_upper_g] {
+        // Ctrl+G (and raw ASCII BEL `\x07` without Alt) always closes regardless
+        // of output or cursor visibility; Alt+Ctrl+G and Alt+\x07 do not.
+        let raw_bel = key(KeyCode::Char('\x07'), KeyModifiers::NONE);
+        let alt_ctrl_g = key(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let alt_bel = key(KeyCode::Char('\x07'), KeyModifiers::ALT);
+        for k in [ctrl_g, ctrl_upper_g, raw_bel] {
             assert!(should_close_on_key(k, false, false));
             assert!(should_close_on_key(k, true, true));
             assert!(should_close_on_key(k, true, false));
+        }
+        for k in [alt_ctrl_g, alt_bel] {
+            assert!(!should_close_on_key(k, false, false));
+            assert!(!should_close_on_key(k, true, true));
+            assert!(!should_close_on_key(k, true, false));
         }
     }
 }

@@ -1326,6 +1326,16 @@ impl HomeView {
     }
 
     pub fn handle_dialog_click(&mut self, col: u16, row: u16) -> bool {
+        // Info alerts render on top of every other modal (including Agent Chat),
+        // so clicks must dismiss them before reaching any underlying dialog.
+        if let Some(dialog) = &self.info_dialog {
+            if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
+                if let Some(action) = self.dismiss_info_dialog() {
+                    self.pending_dialog_click_action = Some(action);
+                }
+            }
+            return true;
+        }
         if let Some(dialog) = &mut self.ask_agent_dialog {
             match dialog.handle_click(col, row) {
                 AskAgentAction::Continue => {}
@@ -1356,6 +1366,7 @@ impl HomeView {
             match dialog.handle_click(col, row) {
                 AgentChatAction::Continue => {}
                 AgentChatAction::Close => self.agent_chat_dialog = None,
+                AgentChatAction::OpenLazygit => self.open_lazygit_for_selected(),
                 AgentChatAction::Refresh => self.request_agent_chat_load(),
                 AgentChatAction::Send {
                     target,
@@ -1523,14 +1534,6 @@ impl HomeView {
             // focus / scope / selection on hits and returns None on
             // misses, but we still swallow the click either way.
             let _ = view.handle_click(col, row);
-            return true;
-        }
-        if let Some(dialog) = &self.info_dialog {
-            if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
-                if let Some(action) = self.dismiss_info_dialog() {
-                    self.pending_dialog_click_action = Some(action);
-                }
-            }
             return true;
         }
         if let Some(dialog) = &self.update_confirm_dialog {
@@ -1967,6 +1970,21 @@ impl HomeView {
             }
         }
 
+        // Info alerts render on top of every other modal (including Agent Chat
+        // and Fleet Ops, below `context_menu` and `lazygit_popup`), so route
+        // keys to them first unless a context menu is open above them.
+        if self.context_menu.is_none() {
+            if let Some(dialog) = &mut self.info_dialog {
+                match dialog.handle_key(key) {
+                    DialogResult::Continue => {}
+                    DialogResult::Cancel | DialogResult::Submit(_) => {
+                        return self.dismiss_info_dialog();
+                    }
+                }
+                return None;
+            }
+        }
+
         // Quick single-view "Chat with agent..." modal.
         if let Some(dialog) = &mut self.ask_agent_dialog {
             match dialog.handle_key(key) {
@@ -2000,6 +2018,7 @@ impl HomeView {
             match dialog.handle_key(key) {
                 AgentChatAction::Continue => {}
                 AgentChatAction::Close => self.agent_chat_dialog = None,
+                AgentChatAction::OpenLazygit => self.open_lazygit_for_selected(),
                 AgentChatAction::Refresh => self.request_agent_chat_load(),
                 AgentChatAction::Send {
                     target,
@@ -2263,16 +2282,6 @@ impl HomeView {
                 DialogResult::Submit(outcome) => {
                     self.tips_dialog = None;
                     self.persist_tips_outcome(outcome);
-                }
-            }
-            return None;
-        }
-
-        if let Some(dialog) = &mut self.info_dialog {
-            match dialog.handle_key(key) {
-                DialogResult::Continue => {}
-                DialogResult::Cancel | DialogResult::Submit(_) => {
-                    return self.dismiss_info_dialog();
                 }
             }
             return None;
@@ -4000,8 +4009,13 @@ impl HomeView {
     /// Open the floating interactive `lazygit` popup for the currently selected
     /// session's repository. Falls back to an `InfoDialog` if no session is
     /// selected or if `lazygit` is unavailable / fails to spawn.
-    pub(super) fn open_lazygit_for_selected(&mut self) {
-        let Some(session_id) = self.selected_session.clone() else {
+    pub(in crate::tui) fn open_lazygit_for_selected(&mut self) {
+        let Some(session_id) = self
+            .live_send
+            .as_ref()
+            .map(|s| s.session_id.clone())
+            .or_else(|| self.selected_session.clone())
+        else {
             self.info_dialog = Some(InfoDialog::new(
                 "Lazygit",
                 "Select a session to open lazygit.",
@@ -4991,7 +5005,11 @@ impl HomeView {
             GroupByMode::Project => "Project",
             GroupByMode::Org => "Org",
         };
-        let toggle = if self.strict_hotkeys { "Ctrl+G" } else { "'g'" };
+        let toggle = if self.strict_hotkeys {
+            "Ctrl+K and pick Group by"
+        } else {
+            "'g'"
+        };
         Some((
             format!("Cannot Modify {mode_label} Groups"),
             format!(
@@ -7224,6 +7242,16 @@ impl HomeView {
         // focus to the session list, regardless of the configured exit chords.
         if key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.exit_live_send_and_restore_sizing(&state);
+            return;
+        }
+        // Ctrl+G (including raw ASCII BEL 0x07 on legacy terminals/SSH) opens
+        // the floating interactive lazygit popup directly from the right-hand
+        // live-send dialogue pane and is NEVER forwarded to the agent PTY
+        // (disabling the agent's Ctrl+G external-editor `.txt` trigger).
+        // Pressing Ctrl+G again while the popup is open closes it right back
+        // into live-send.
+        if crate::tui::lazygit_popup::is_ctrl_g_key(key) {
+            self.open_lazygit_for_selected();
             return;
         }
         if live_send::chord_list_matches(&state.exit_chords, key) {

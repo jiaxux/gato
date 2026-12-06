@@ -206,7 +206,13 @@ impl TipsDialog {
         let mut out = body.to_string();
         for (placeholder, action) in PLACEHOLDERS {
             if out.contains(placeholder) {
-                out = out.replace(placeholder, &bindings::label(*action, self.strict));
+                let key = bindings::label(*action, self.strict);
+                let replacement = if key.is_empty() {
+                    "Ctrl+K"
+                } else {
+                    key.as_str()
+                };
+                out = out.replace(placeholder, replacement);
             }
         }
         out
@@ -605,6 +611,24 @@ mod tests {
         );
         assert!(resolved.contains(&bindings::label(ActionId::Diff, false)));
         assert!(resolved.contains(&bindings::label(ActionId::ToggleArchive, false)));
+
+        // In strict mode, palette-only actions (e.g. GroupBy after Ctrl+G moved
+        // to Lazygit) must substitute "Ctrl+K" rather than an empty string.
+        let strict_dialog = TipsDialog::new(all_tips(), vec![], false, true);
+        let strict_group = strict_dialog
+            .resolve_body("Cycle the sort with {sort} and grouping with {group}, then archive.");
+        assert!(
+            !strict_group.contains('{'),
+            "every placeholder filled in strict mode: {strict_group}"
+        );
+        assert!(
+            !strict_group.contains("with ,"),
+            "empty label must not leave a dangling separator: {strict_group}"
+        );
+        assert!(
+            strict_group.contains("grouping with Ctrl+K"),
+            "strict-unbound GroupBy should fall back to Ctrl+K: {strict_group}"
+        );
     }
 
     fn rendered_dialog(seen: Vec<String>) -> TipsDialog {

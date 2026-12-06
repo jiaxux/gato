@@ -4871,10 +4871,11 @@ fn test_non_strict_w_on_collapsed_project_group_reveals_idle_in_attention_sort()
 
 #[test]
 #[serial]
-fn test_strict_mode_ctrl_g_opens_group_picker() {
-    // Regression guard: the GroupBy binding is Ctrl+G in strict mode. It must
-    // open the group picker, while bare 'g' continues to fall into the
-    // typing-guard catch-all (it lands in pending_paste).
+fn test_strict_mode_ctrl_g_opens_lazygit_not_group_picker() {
+    // Regression guard: Ctrl+G opens Lazygit in strict mode too (previous
+    // GroupBy strict binding removed), and must not open the group picker or
+    // leak into the typing-guard catch-all, while bare 'g' still falls into
+    // pending_paste.
     use crate::session::config::GroupByMode;
 
     let mut env = create_test_env_with_sessions(3);
@@ -4886,17 +4887,19 @@ fn test_strict_mode_ctrl_g_opens_group_picker() {
         None,
     );
     assert!(
-        env.view.group_picker_dialog.is_some(),
-        "Ctrl+G in strict mode should open the group picker"
+        env.view.group_picker_dialog.is_none(),
+        "Ctrl+G in strict mode must NOT open the group picker anymore"
+    );
+    assert!(
+        env.view.lazygit_popup.is_some() || env.view.info_dialog.is_some(),
+        "Ctrl+G in strict mode should attempt to open the lazygit popup"
     );
     assert!(
         env.view.pending_paste.is_none(),
         "Ctrl+G must not leak into the typing-guard catch-all"
     );
-    // Down + Enter switches to Project.
-    env.view.handle_key(key(KeyCode::Down), None);
-    env.view.handle_key(key(KeyCode::Enter), None);
-    assert_eq!(env.view.group_by, GroupByMode::Project);
+    env.view.close_lazygit_popup();
+    env.view.info_dialog = None;
 
     env.view.handle_key(key(KeyCode::Char('g')), None);
     assert!(
@@ -4905,13 +4908,160 @@ fn test_strict_mode_ctrl_g_opens_group_picker() {
     );
     assert_eq!(
         env.view.group_by,
-        GroupByMode::Project,
+        GroupByMode::Manual,
         "bare 'g' in strict mode must NOT change group-by (typing-guard contract)"
     );
     assert_eq!(
         env.view.pending_paste.as_deref(),
         Some("g"),
         "bare 'g' in strict mode falls through to the typing-guard catch-all"
+    );
+}
+
+#[test]
+#[serial]
+fn test_live_send_ctrl_g_opens_lazygit_without_forwarding_to_agent() {
+    let mut env = create_test_env_with_sessions(1);
+    let session_id = env.view.instances[0].id.clone();
+    let tmux_name = crate::tmux::Session::resolve_name(&session_id, &env.view.instances[0].title);
+    env.view.live_send = Some(super::live_send::LiveSendState {
+        session_id,
+        title: env.view.instances[0].title.clone(),
+        tmux_name,
+        target: super::live_send::LiveSendTarget::Agent,
+        exit_chords: vec![],
+        leader: None,
+    });
+
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        None,
+    );
+
+    assert!(
+        env.view.lazygit_popup.is_some() || env.view.info_dialog.is_some(),
+        "Ctrl+G inside live-send dialogue must open the lazygit popup (or info fallback if lazygit is absent)"
+    );
+    assert!(
+        env.view.live_send.is_some(),
+        "opening lazygit via Ctrl+G should preserve live-send underneath so closing returns to dialogue"
+    );
+    // Pressing Ctrl+G again while the popup is open closes it right back into live-send.
+    if env.view.has_lazygit_popup() {
+        env.view.handle_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            None,
+        );
+        assert!(
+            !env.view.has_lazygit_popup(),
+            "second Ctrl+G must close the lazygit popup"
+        );
+        assert!(
+            env.view.live_send.is_some(),
+            "closing lazygit popup must drop straight back into live-send dialogue"
+        );
+    }
+    env.view.close_lazygit_popup();
+    env.view.info_dialog = None;
+
+    // Raw ASCII BEL (\x07) sent by some terminals/SSH hops for Ctrl+G must also
+    // open lazygit instead of forwarding to the agent.
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('\x07'), KeyModifiers::NONE),
+        None,
+    );
+    assert!(
+        env.view.lazygit_popup.is_some() || env.view.info_dialog.is_some(),
+        "raw 0x07 Ctrl+G inside live-send dialogue must also open lazygit"
+    );
+    env.view.close_lazygit_popup();
+}
+
+#[test]
+#[serial]
+fn test_agent_chat_ctrl_g_info_dialog_renders_above_and_dismisses_cleanly() {
+    use crate::tui::dialogs::AgentChatDialog;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut env = create_test_env_with_sessions(1);
+    // Clear selected session so Ctrl+G from Agent Chat triggers the InfoDialog fallback.
+    env.view.selected_session = None;
+    env.view.agent_chat_dialog = Some(AgentChatDialog::new(
+        "default".to_string(),
+        None,
+        false,
+        vec![],
+    ));
+
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        None,
+    );
+    assert!(
+        env.view.info_dialog.is_some(),
+        "Ctrl+G from Agent Chat with no selected session must raise the Lazygit InfoDialog"
+    );
+    assert!(
+        env.view.agent_chat_dialog.is_some(),
+        "Agent Chat must stay open underneath the InfoDialog"
+    );
+
+    // Render into a buffer and verify the InfoDialog text is painted ON TOP of Agent Chat.
+    let backend = TestBackend::new(100, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let theme = crate::tui::styles::Theme::default();
+    terminal
+        .draw(|f| env.view.render(f, f.area(), &theme, None, None, None))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let mut rendered = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(
+        rendered.contains("Select a session to open lazygit."),
+        "InfoDialog must render above Agent Chat so its message is visible:\n{rendered}"
+    );
+
+    // Pressing Esc must dismiss the InfoDialog first while keeping Agent Chat open.
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert!(
+        env.view.info_dialog.is_none(),
+        "Esc must dismiss the InfoDialog raised over Agent Chat"
+    );
+    assert!(
+        env.view.agent_chat_dialog.is_some(),
+        "dismissing InfoDialog must leave Agent Chat open underneath"
+    );
+
+    // Trigger again with raw ASCII BEL (\x07) and verify click dismissal hits InfoDialog first.
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('\x07'), KeyModifiers::NONE),
+        None,
+    );
+    assert!(env.view.info_dialog.is_some());
+    terminal
+        .draw(|f| env.view.render(f, f.area(), &theme, None, None, None))
+        .unwrap();
+    // Clicking outside the centered InfoDialog is swallowed (does not close Agent Chat),
+    // and clicking inside InfoDialog dismisses it while keeping Agent Chat open.
+    assert!(env.view.handle_dialog_click(1, 1));
+    assert!(
+        env.view.info_dialog.is_some() && env.view.agent_chat_dialog.is_some(),
+        "outside click must be swallowed by InfoDialog without leaking to Agent Chat"
+    );
+    assert!(env.view.handle_dialog_click(50, 16));
+    assert!(
+        env.view.info_dialog.is_none(),
+        "clicking inside InfoDialog over Agent Chat must dismiss InfoDialog"
+    );
+    assert!(
+        env.view.agent_chat_dialog.is_some(),
+        "clicking to dismiss InfoDialog must not close Agent Chat"
     );
 }
 

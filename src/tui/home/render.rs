@@ -2049,7 +2049,6 @@ impl HomeView {
             changelog_dialog,
             telemetry_consent_dialog,
             tips_dialog,
-            info_dialog,
             snooze_duration_dialog,
             profile_picker_dialog,
             group_picker_dialog,
@@ -2079,6 +2078,13 @@ impl HomeView {
             dialog.render(frame, area, theme);
         }
         if let Some(dialog) = &mut self.ask_agent_dialog {
+            modal_open = true;
+            dialog.render(frame, area, theme);
+        }
+        // Info alerts (e.g. a Lazygit spawn/SSH notice raised from Agent Chat or
+        // an active structured view) render on top of other modals so they are
+        // never obscured, while staying below `context_menu` and `lazygit_popup`.
+        if let Some(dialog) = &mut self.info_dialog {
             modal_open = true;
             dialog.render(frame, area, theme);
         }

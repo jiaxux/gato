@@ -1673,10 +1673,12 @@ impl App {
                                     }
                                     #[cfg(feature = "serve")]
                                     {
-                                        let in_pane = matches!(
-                                            self.home.view_mode,
-                                            crate::tui::home::ViewMode::Structured
-                                        ) && self.home.structured_preview.is_some()
+                                        let in_pane = self.home.info_dialog.is_none()
+                                            && matches!(
+                                                self.home.view_mode,
+                                                crate::tui::home::ViewMode::Structured
+                                            )
+                                            && self.home.structured_preview.is_some()
                                             && self.home.preview_pane_area.contains(
                                                 ratatui::layout::Position::from((
                                                     ev.column, ev.row,
@@ -1784,10 +1786,11 @@ impl App {
                             // to preview so sidebar clicks keep selecting.
                             #[cfg(feature = "serve")]
                             {
-                                let structured_visible = matches!(
-                                    self.home.view_mode,
-                                    crate::tui::home::ViewMode::Structured
-                                );
+                                let structured_visible = self.home.info_dialog.is_none()
+                                    && matches!(
+                                        self.home.view_mode,
+                                        crate::tui::home::ViewMode::Structured
+                                    );
                                 let in_pane = structured_visible
                                     && self.home.structured_preview.is_some()
                                     && self.home.preview_pane_area.contains(
@@ -3721,12 +3724,17 @@ impl App {
         // navigation keeps working, and Enter enters it. Ctrl+Q leaves
         // interactive mode back to the read-only preview.
         #[cfg(feature = "serve")]
-        if self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_some_and(|v| v.is_active())
+        if self.home.info_dialog.is_none()
+            && self
+                .home
+                .structured_preview
+                .as_ref()
+                .is_some_and(|v| v.is_active())
         {
+            if crate::tui::lazygit_popup::is_ctrl_g_key(key) {
+                self.home.open_lazygit_for_selected();
+                return Ok(());
+            }
             let result = self
                 .home
                 .structured_preview
@@ -5350,6 +5358,73 @@ mod tests {
             app.home.pending_paste_for_structured_view.get("s-2"),
             Some(&"other target".to_string()),
             "another target's unsent draft must survive the drain"
+        );
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_preview_ctrl_g_info_dialog_is_dismissable_by_esc() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let mut app = App::new(
+            "test",
+            crate::tmux::AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .expect("app");
+        let mut view = crate::tui::structured_view::embedded::EmbeddedView::for_test("s-1");
+        view.activate();
+        app.home.structured_preview = Some(view);
+        // No selected session -> Ctrl+G falls back to InfoDialog.
+        app.home.selected_session = None;
+
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 30)),
+            },
+        )
+        .expect("fixed viewport terminal");
+
+        // Ctrl+G while structured preview is active opens the Lazygit fallback InfoDialog.
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            &mut terminal,
+        )
+        .await
+        .expect("ctrl+g handled");
+        assert!(
+            app.home.info_dialog.is_some(),
+            "Ctrl+G with no selected session must raise the Lazygit InfoDialog"
+        );
+        assert!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .is_some_and(|v| v.is_active()),
+            "structured preview must stay active underneath the InfoDialog"
+        );
+
+        // Esc must reach InfoDialog and dismiss it instead of being swallowed by structured_preview.
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut terminal,
+        )
+        .await
+        .expect("esc handled");
+        assert!(
+            app.home.info_dialog.is_none(),
+            "Esc must dismiss the InfoDialog over an active structured view"
+        );
+        assert!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .is_some_and(|v| v.is_active()),
+            "dismissing InfoDialog must leave the structured preview active"
         );
     }
 

@@ -56,6 +56,7 @@ impl AgentChatTarget {
 pub enum AgentChatAction {
     Continue,
     Close,
+    OpenLazygit,
     Refresh,
     Send {
         target: AgentChatTarget,
@@ -548,9 +549,15 @@ impl AgentChatDialog {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> AgentChatAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         // Ctrl+Y acts as a crisp open/close toggle (mirroring Ctrl+K on the palette).
-        if ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) {
+        if ctrl && !alt && matches!(key.code, KeyCode::Char('y' | 'Y')) {
             return AgentChatAction::Close;
+        }
+        // Ctrl+G (or raw ASCII BEL 0x07) opens the floating interactive lazygit
+        // popup right over Agent Chat (works in both feed browsing and compose mode).
+        if crate::tui::lazygit_popup::is_ctrl_g_key(key) {
+            return AgentChatAction::OpenLazygit;
         }
 
         if self.compose_focused {
@@ -2056,11 +2063,32 @@ mod tests {
         assert_eq!(dialog.scroll, bottom);
         assert_eq!(dialog.focused_msg_seq(), Some(20));
 
-        // `r` requests refresh, `Esc` / `Ctrl+Y` close.
+        // `r` requests refresh, `Esc` / `Ctrl+Y` close, `Ctrl+G` opens lazygit.
         assert_eq!(
             dialog.handle_key(key(KeyCode::Char('r'))),
             AgentChatAction::Refresh
         );
+        assert_eq!(
+            dialog.handle_key(ctrl_key('g')),
+            AgentChatAction::OpenLazygit
+        );
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Char('\x07'))),
+            AgentChatAction::OpenLazygit
+        );
+        assert_eq!(
+            dialog.handle_key(KeyEvent::new(
+                KeyCode::Char('g'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            AgentChatAction::Continue
+        );
+        dialog.compose_focused = true;
+        assert_eq!(
+            dialog.handle_key(ctrl_key('g')),
+            AgentChatAction::OpenLazygit
+        );
+        dialog.compose_focused = false;
         assert_eq!(dialog.handle_key(key(KeyCode::Esc)), AgentChatAction::Close);
         assert_eq!(dialog.handle_key(ctrl_key('y')), AgentChatAction::Close);
     }

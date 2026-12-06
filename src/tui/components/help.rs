@@ -42,8 +42,8 @@ fn shortcuts(strict: bool, live_on_enter: bool) -> Vec<(&'static str, Vec<(Strin
     // Action rows are generated from the shared keybinding registry, bucketed
     // by section in table order, so the help labels can never drift from the
     // actual bindings. `label` formats each chord for the active mode; an
-    // action with no binding in this mode (only NextWaiting, in strict) falls
-    // back to its non-strict label so it stays discoverable.
+    // action with no keybinding in strict mode (e.g. GroupBy, NextWaiting) is
+    // labeled `Ctrl+K` so the overlay never advertises an unbound bare letter.
     let mut actions: Vec<(String, String)> = Vec::new();
     let mut attention: Vec<(String, String)> = Vec::new();
     let mut views: Vec<(String, String)> = Vec::new();
@@ -59,10 +59,11 @@ fn shortcuts(strict: bool, live_on_enter: bool) -> Vec<(&'static str, Vec<(Strin
         }
         let mut label = bindings::label(b.id, strict);
         if label.is_empty() {
-            label = bindings::label(b.id, false);
-        }
-        if label.is_empty() {
-            continue;
+            if strict && b.palette.is_some() {
+                label = "Ctrl+K".to_string();
+            } else {
+                continue;
+            }
         }
         let row = (label, help.desc.to_string());
         match help.section {
@@ -427,6 +428,9 @@ mod tests {
             ("New from selection", "N", "Ctrl+N"),
             ("Projects", "p", "P"),
             ("Profiles", "P", "Ctrl+P"),
+            ("Lazygit", "Ctrl+G", "Ctrl+G"),
+            ("Group by", "g", "Ctrl+K"),
+            ("waiting/idle", "w", "Ctrl+K"),
         ];
         for (desc_sub, non_strict_key, strict_key) in cases {
             for (strict, expected_key) in [(false, non_strict_key), (true, strict_key)] {
