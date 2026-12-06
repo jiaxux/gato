@@ -942,7 +942,8 @@ impl App {
             if !skip_hide {
                 crossterm::queue!(terminal.backend_mut(), crossterm::cursor::Hide)?;
             }
-            terminal.draw(|f| self.render(f))?;
+            let area = terminal.draw(|f| self.render(f))?.area;
+            self.icon_renderer.frame_drawn(area);
             self.icon_renderer
                 .sync(terminal.backend_mut(), self.home.agent_icon_slots())?;
             self.icon_renderer
@@ -2166,9 +2167,10 @@ impl App {
                             // Redraw now so viewport-driven layout
                             // (responsive::dialog_width, STACKED_BREAKPOINT,
                             // etc.) re-evaluates; ratatui's draw() autoresizes
-                            // internally before rendering. Reposition Kitty
-                            // placements without re-uploading cached PNG data.
-                            self.icon_renderer.invalidate_placements();
+                            // internally before rendering. The terminal may
+                            // have dropped images even if the size has already
+                            // changed back, which `frame_drawn` cannot see.
+                            self.icon_renderer.invalidate();
                             self.draw(terminal)?;
                             continue;
                         }

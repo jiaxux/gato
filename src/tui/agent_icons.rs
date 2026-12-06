@@ -12,6 +12,8 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use ratatui::layout::Rect;
+
 /// Dedicated high Kitty image ID range so sidebar icons never collide with
 /// other graphics clients (e.g. yazi previews).
 const ICON_ID_BASE: u32 = 0x00A0_E001;
@@ -1049,6 +1051,7 @@ pub(crate) struct KittyIconRenderer {
     /// clears any prior placements even if the new slot slice happens to match
     /// `last_slots` or is empty.
     force_resync: bool,
+    last_frame_area: Option<Rect>,
 }
 
 impl KittyIconRenderer {
@@ -1062,6 +1065,7 @@ impl KittyIconRenderer {
             uploaded_media_key: None,
             last_media_sig: None,
             force_resync: false,
+            last_frame_area: None,
         }
     }
 
@@ -1083,6 +1087,7 @@ impl KittyIconRenderer {
             uploaded_media_key: None,
             last_media_sig: None,
             force_resync: false,
+            last_frame_area: None,
         }
     }
 
@@ -1101,13 +1106,18 @@ impl KittyIconRenderer {
         self.force_resync = true;
     }
 
-    /// Force re-placement on the next frame without discarding cached uploaded
-    /// PNGs (used on `Event::Resize` so dragging a terminal window border
-    /// repositions icons and media cleanly without re-uploading PNG payloads
-    /// over SSH).
-    pub(crate) fn invalidate_placements(&mut self) {
-        self.last_media_sig = None;
-        self.force_resync = true;
+    /// Report the area of the frame just drawn, before syncing its graphics.
+    ///
+    /// When the size changes, ratatui clears the screen (`CSI 2 J`) as part of
+    /// the draw. Kitty and Ghostty then free the uploaded images as well as
+    /// their placements, and `q=2` hides the error from placing a freed image,
+    /// so everything has to be uploaded again. Checking the frame itself covers
+    /// draws that pick up the new size before its resize event is handled.
+    pub(crate) fn frame_drawn(&mut self, area: Rect) {
+        let previous = self.last_frame_area.replace(area);
+        if previous.is_some_and(|previous| previous != area) {
+            self.invalidate();
+        }
     }
 
     /// Reconcile on-screen Kitty placements against `slots`.
@@ -1877,6 +1887,7 @@ mod tests {
             uploaded_media_key: None,
             last_media_sig: None,
             force_resync: false,
+            last_frame_area: None,
         }
     }
 
@@ -2068,7 +2079,7 @@ mod tests {
     }
 
     #[test]
-    fn invalidate_placements_repositions_without_reuploading_pngs() {
+    fn resized_frame_reuploads_images_the_screen_clear_freed() {
         let mut renderer = test_renderer();
         let slots = vec![AgentIconSlot {
             x: 4,
@@ -2076,7 +2087,7 @@ mod tests {
             icon_id: ICON_CLAUDE_ID,
             highlight: 0,
         }];
-        let frame = MediaGraphic {
+        let media = MediaGraphic {
             key: 42,
             x: 36,
             y: 3,
@@ -2084,25 +2095,33 @@ mod tests {
             rows: 20,
             png_b64: Arc::from(ICON_CLAUDE_PNG_B64),
         };
-        let mut init = Vec::new();
-        renderer.sync(&mut init, &slots).unwrap();
-        renderer.sync_media(&mut init, Some(&frame)).unwrap();
+        let mut draw = |area| {
+            let mut out = Vec::new();
+            renderer.frame_drawn(area);
+            renderer.sync(&mut out, &slots).unwrap();
+            renderer.sync_media(&mut out, Some(&media)).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let wide = Rect::new(0, 0, 160, 45);
+        let narrow = Rect::new(0, 0, 150, 45);
 
-        // Resize: invalidate placements only -> must re-place both icons and
-        // media without emitting any `a=t,` re-upload bytes.
-        renderer.invalidate_placements();
-        let mut after = Vec::new();
-        renderer.sync(&mut after, &slots).unwrap();
-        renderer.sync_media(&mut after, Some(&frame)).unwrap();
-        let out = String::from_utf8(after).unwrap();
-        assert!(
-            !out.contains("a=t,"),
-            "invalidate_placements must reuse terminal-cached PNG uploads"
-        );
-        assert!(out.contains(&format!("a=d,d=i,i={ICON_CLAUDE_ID},q=2")));
-        assert!(out.contains(&format!("a=p,i={ICON_CLAUDE_ID},p=1,c=2,r=1,C=1,q=2")));
-        assert!(out.contains(&format!("a=d,d=i,i={MEDIA_IMAGE_ID},q=2")));
-        assert!(out.contains(&format!("a=p,i={MEDIA_IMAGE_ID},p=1,c=40,r=20,C=1,q=2")));
+        assert!(draw(wide).contains("a=t,"));
+        assert_eq!(draw(wide), "", "an unchanged frame sends nothing");
+
+        // Neither the icon nor the media preview moved, but both are gone.
+        for area in [narrow, wide] {
+            let out = draw(area);
+            for id in [ICON_CLAUDE_ID, MEDIA_IMAGE_ID] {
+                let upload = out.find(&format!("a=t,f=100,i={id},"));
+                let place = out.find(&format!("a=p,i={id},p=1,"));
+                assert!(upload.is_some(), "image {id:#x} must be uploaded again");
+                assert!(
+                    upload < place,
+                    "image {id:#x} must be uploaded, then placed"
+                );
+            }
+            assert_eq!(draw(area), "", "and only once per resize");
+        }
     }
 
     #[test]
