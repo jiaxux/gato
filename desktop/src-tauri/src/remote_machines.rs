@@ -1,0 +1,3479 @@
+//! Automatic remote SSH machine connection & `gato` session discovery/sync.
+//!
+//! Enables Gato Desktop (`Gato.app`) to auto-connect to configured remote SSH
+//! machines on startup (or on demand), bootstrap or adopt the remote machine's
+//! loopback `gato serve` daemon over a managed SSH local port-forward tunnel,
+//! and automatically discover & sync every `gato` TUI session running on that
+//! machine into the Desktop sidebar — with live Chat, Raw PTY (`gato session
+//! attach`), Diff Review, Files, and Lazygit (`Ctrl+G`) seamlessly bridged.
+//!
+//! Persistence lives strictly under `<app_dir>/desktop-state/remote-machines.json`
+//! (ignored by `watcher.rs`, atomic `0600` write).
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
+
+use crate::bridge::DaemonEndpoint;
+use crate::models::{
+    GatoSession, RemoteMachineConfig, RemoteMachineStatus, SessionOutputResponse, SessionsEnvelope,
+};
+use crate::session_snapshots::DESKTOP_STATE_DIR;
+
+pub const REMOTE_MACHINES_FILENAME: &str = "remote-machines.json";
+pub const REMOTE_SESSION_ID_PREFIX: &str = "remote::";
+const REMOTE_MACHINES_VERSION: u32 = 1;
+const REMOTE_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(25);
+const REMOTE_CLI_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(12);
+const TUNNEL_PING_TIMEOUT: Duration = Duration::from_millis(1200);
+const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const CLI_MODE_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const CONTROL_MASTER_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_CONSECUTIVE_DAEMON_FAILURES: u32 = 3;
+const INITIAL_RECONNECT_BACKOFF_SECS: u64 = 20;
+const MAX_RECONNECT_BACKOFF_SECS: u64 = 300;
+const DEFAULT_SSH_STDOUT_CAP: usize = 2 * 1024 * 1024;
+const TRANSCRIPT_SSH_STDOUT_CAP: usize = 4 * 1024 * 1024;
+const SSH_STDERR_CAP: usize = 64 * 1024;
+const MAX_INFLIGHT_TRANSCRIPT_LOCKS: usize = 256;
+
+const TRANSCRIPT_SENTINEL_NONE: &str = "GATO_TR_NONE";
+const TRANSCRIPT_SENTINEL_UNCHANGED: &str = "GATO_TR_UNCHANGED";
+const TRANSCRIPT_SENTINEL_DATA: &str = "GATO_TR_DATA";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const REMOTE_PATH_EXPORT: &str =
+    r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH""#;
+
+/// Resolve a safe, owner-verified `0700` per-user directory for SSH ControlMaster
+/// sockets (`/tmp/gato-cm-<euid>/%C`, ~62 bytes total, well under macOS's 104B
+/// `sun_path` limit). Returns `None` on non-Unix or if the path is unsafe (e.g.
+/// symlink or foreign-owned), cleanly falling back to `ControlMaster=no`.
+#[cfg(unix)]
+fn ssh_control_path() -> Option<String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let euid = unsafe { libc::geteuid() };
+    let dir = PathBuf::from(format!("/tmp/gato-cm-{euid}"));
+    if !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        if builder.create(&dir).is_err() && !dir.exists() {
+            return None;
+        }
+    }
+    let meta = fs::symlink_metadata(&dir).ok()?;
+    if !meta.file_type().is_dir() || meta.uid() != euid {
+        return None;
+    }
+    if (meta.mode() & 0o777) != 0o700 {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Some(format!("/tmp/gato-cm-{euid}/%C"))
+}
+
+#[cfg(not(unix))]
+fn ssh_control_path() -> Option<String> {
+    None
+}
+
+/// Remote native JSONL transcript discovery & tail-streaming probe.
+/// Invoked via single-line base64 loader (`build_remote_transcript_probe_command`)
+/// so it works cleanly across bash, zsh, sh, fish, and tcsh.
+/// Reads JSON request from stdin and emits a sentinel-prefixed header:
+/// - `GATO_TR_NONE\t<hook_status>`
+/// - `GATO_TR_UNCHANGED\t<fp>\t<path>\t<artifact_dir>\t<hook_status>`
+/// - `GATO_TR_DATA\t<format>\t<fp>\t<path>\t<artifact_dir>\t<hook_status>\n<tail_utf8>`
+const REMOTE_TRANSCRIPT_PROBE_PY: &str = r#"
+import glob, hashlib, json, os, re, stat, sys, time
+
+req = json.loads(sys.stdin.read() or "{}")
+remote_id = (req.get("remote_id") or "").strip()
+tool = (req.get("tool") or "").strip().lower()
+project_path = (req.get("project_path") or "").strip()
+acp_sid = (req.get("acp_session_id") or "").strip()
+req_artifact = (req.get("artifact_dir") or "").strip()
+prev_fp = (req.get("prev_fp_base") or "").strip()
+max_bytes = int(req.get("max_bytes") or 2097152)
+
+def safe_id(s):
+    return bool(s) and len(s) <= 128 and ".." not in s and re.fullmatch(r"[A-Za-z0-9_-]+", s) is not None
+
+def clean_field(s):
+    return re.sub(r"[\t\r\n]+", " ", str(s or "")).strip()
+
+my_uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+
+def owned_dir(p):
+    try:
+        st = os.lstat(p)
+        return stat.S_ISDIR(st.st_mode) and st.st_uid == my_uid
+    except OSError:
+        return False
+
+def owned_reg(p):
+    try:
+        st = os.lstat(p)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == my_uid:
+            return st
+    except OSError:
+        pass
+    return None
+
+home = os.path.expanduser("~")
+xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+
+hook_sid = ""
+hook_status = ""
+if safe_id(remote_id):
+    hbase = os.path.join("/tmp", "aoe-hooks-" + str(my_uid))
+    hdir = os.path.join(hbase, remote_id)
+    if owned_dir(hbase) and owned_dir(hdir):
+        sid_p = os.path.join(hdir, "session_id")
+        if owned_reg(sid_p) is not None:
+            try:
+                with open(sid_p, "r", encoding="utf-8", errors="ignore") as f:
+                    v = f.read(256).strip()
+                if safe_id(v):
+                    hook_sid = v
+            except OSError:
+                pass
+        st_p = os.path.join(hdir, "status")
+        st_meta = owned_reg(st_p)
+        if st_meta is not None:
+            try:
+                age = time.time() - st_meta.st_mtime
+                with open(st_p, "r", encoding="utf-8", errors="ignore") as f:
+                    v = f.read(128).strip().lower()
+                if v:
+                    line0 = v.splitlines()[0].strip()
+                    if line0 in ("running", "thinking", "working", "starting"):
+                        if age <= 90:
+                            hook_status = line0
+                    elif age <= 600:
+                        hook_status = line0
+            except OSError:
+                pass
+
+disk_sid = ""
+disk_artifact = ""
+app_dirs = [
+    os.environ.get("GATO_APP_DIR") or "",
+    os.path.join(xdg, "gato"),
+    os.path.join(home, ".gato"),
+    os.path.join(xdg, "armada"),
+    os.path.join(home, ".armada"),
+    os.path.join(xdg, "agent-of-empires"),
+    os.path.join(home, ".agent-of-empires"),
+]
+for ad in app_dirs:
+    if not ad or not os.path.isdir(ad):
+        continue
+    for sp in glob.glob(os.path.join(ad, "profiles", "*", "sessions.json")):
+        try:
+            with open(sp, "r", encoding="utf-8", errors="ignore") as f:
+                items = json.load(f)
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                if isinstance(it, dict) and it.get("id") == remote_id:
+                    for k in ("agent_session_id", "acp_session_id", "claude_session_id"):
+                        v = (it.get(k) or "").strip() if isinstance(it.get(k), str) else ""
+                        if safe_id(v):
+                            disk_sid = v
+                            break
+                    av = (it.get("artifact_dir") or "").strip() if isinstance(it.get("artifact_dir"), str) else ""
+                    if av:
+                        disk_artifact = av
+                    break
+        except Exception:
+            pass
+        if disk_sid or disk_artifact:
+            break
+    if disk_sid or disk_artifact:
+        break
+
+sids = []
+for cand in (hook_sid, disk_sid, acp_sid):
+    if safe_id(cand) and cand not in sids:
+        sids.append(cand)
+
+def resolve_agy_root(agy_home, sid):
+    cur = sid
+    for _ in range(3):
+        tp = os.path.join(agy_home, "brain", cur, ".system_generated", "logs", "transcript.jsonl")
+        if not os.path.isfile(tp):
+            break
+        try:
+            with open(tp, "rb") as f:
+                head = f.read(4096).decode("utf-8", errors="ignore")
+        except OSError:
+            break
+        if "sender=" not in head or not ("SYSTEM_MESSAGE" in head or "[Message]" in head or "You have just started" in head):
+            break
+        m = re.search(r"sender=([A-Za-z0-9_-]+)", head)
+        if not m:
+            break
+        parent = m.group(1)
+        if not safe_id(parent) or parent == cur:
+            break
+        ptp = os.path.join(agy_home, "brain", parent, ".system_generated", "logs", "transcript.jsonl")
+        if not os.path.isfile(ptp):
+            break
+        cur = parent
+    return cur
+
+found_fmt = ""
+found_path = ""
+found_art = ""
+
+if tool == "antigravity" or tool == "agy" or tool.startswith("antigravity-"):
+    agy_homes = []
+    for ev in ("ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR"):
+        v = (os.environ.get(ev) or "").strip()
+        if v and v not in agy_homes:
+            agy_homes.append(v)
+    for d in (os.path.join(home, ".gemini", "antigravity-cli"), os.path.join(home, ".gemini", "antigravity")):
+        if d not in agy_homes:
+            agy_homes.append(d)
+    for sid in sids:
+        for ah in agy_homes:
+            root_sid = resolve_agy_root(ah, sid)
+            for csid in (root_sid, sid):
+                bdir = os.path.join(ah, "brain", csid)
+                tp = os.path.join(bdir, ".system_generated", "logs", "transcript.jsonl")
+                if os.path.isfile(tp):
+                    found_fmt = "antigravity"
+                    found_path = tp
+                    found_art = bdir
+                    break
+            if found_path:
+                break
+        if found_path:
+            break
+    if not found_path:
+        for adir in (disk_artifact, req_artifact):
+            if adir:
+                tp = os.path.join(adir, ".system_generated", "logs", "transcript.jsonl")
+                if os.path.isfile(tp):
+                    found_fmt = "antigravity"
+                    found_path = tp
+                    found_art = adir
+                    break
+elif tool.startswith("claude"):
+    cp = os.path.join(home, ".claude", "projects")
+    pdirs = []
+    if project_path:
+        try:
+            rp = os.path.realpath(project_path)
+        except OSError:
+            rp = project_path
+        for p in (project_path, rp):
+            enc = re.sub(r"[^A-Za-z0-9-]", "-", p)
+            d = os.path.join(cp, enc)
+            if d not in pdirs:
+                pdirs.append(d)
+    for sid in sids:
+        fn = sid + ".jsonl"
+        for d in pdirs:
+            tp = os.path.join(d, fn)
+            if os.path.isfile(tp):
+                found_fmt = "claude"
+                found_path = tp
+                break
+        if not found_path and os.path.isdir(cp):
+            try:
+                entries = os.listdir(cp)
+            except OSError:
+                entries = []
+            for entry in entries:
+                tp = os.path.join(cp, entry, fn)
+                if os.path.isfile(tp):
+                    found_fmt = "claude"
+                    found_path = tp
+                    break
+        if found_path:
+            break
+    if not found_path:
+        best = None
+        for d in pdirs:
+            if not os.path.isdir(d):
+                continue
+            try:
+                fns = os.listdir(d)
+            except OSError:
+                continue
+            for fn in fns:
+                if not fn.endswith(".jsonl") or fn.startswith("agent-"):
+                    continue
+                tp = os.path.join(d, fn)
+                try:
+                    if os.path.isfile(tp):
+                        mt = os.path.getmtime(tp)
+                        if best is None or mt > best[0]:
+                            best = (mt, tp)
+                except OSError:
+                    pass
+        if best:
+            found_fmt = "claude"
+            found_path = best[1]
+elif tool.startswith("codex"):
+    cdir = os.path.join(home, ".codex", "sessions")
+    if os.path.isdir(cdir):
+        best = None
+        for sid in sids:
+            for root, _, files in os.walk(cdir):
+                for fn in files:
+                    if fn.endswith(".jsonl") and sid in fn:
+                        tp = os.path.join(root, fn)
+                        try:
+                            mt = os.path.getmtime(tp)
+                            if best is None or mt > best[0]:
+                                best = (mt, tp)
+                        except OSError:
+                            pass
+            if best:
+                break
+        if best:
+            found_fmt = "codex"
+            found_path = best[1]
+elif tool.startswith("gemini"):
+    gdir = os.path.join(home, ".gemini", "tmp")
+    if os.path.isdir(gdir):
+        best = None
+        for sid in sids:
+            for tp in glob.glob(os.path.join(gdir, "*", "chats", "*" + sid + "*.json")):
+                try:
+                    if os.path.isfile(tp):
+                        mt = os.path.getmtime(tp)
+                        if best is None or mt > best[0]:
+                            best = (mt, tp)
+                except OSError:
+                    pass
+            if best:
+                break
+        if best:
+            found_fmt = "gemini"
+            found_path = best[1]
+
+clean_hook = clean_field(hook_status)
+if not found_path:
+    sys.stdout.write("GATO_TR_NONE\t" + clean_hook + "\n")
+    sys.exit(0)
+
+try:
+    st = os.stat(found_path)
+except OSError:
+    sys.stdout.write("GATO_TR_NONE\t" + clean_hook + "\n")
+    sys.exit(0)
+
+ph = hashlib.sha256(found_path.encode("utf-8")).hexdigest()[:16]
+fp = "rjsonl:" + ph + ":" + str(st.st_mtime_ns) + ":" + str(st.st_size)
+clean_path = clean_field(found_path)
+clean_art = clean_field(found_art)
+
+if prev_fp and prev_fp == fp:
+    sys.stdout.write("GATO_TR_UNCHANGED\t" + fp + "\t" + clean_path + "\t" + clean_art + "\t" + clean_hook + "\n")
+    sys.exit(0)
+
+try:
+    with open(found_path, "rb") as f:
+        truncated = st.st_size > max_bytes
+        if truncated:
+            f.seek(st.st_size - max_bytes)
+        raw = f.read(max_bytes)
+except OSError:
+    sys.stdout.write("GATO_TR_NONE\t" + clean_hook + "\n")
+    sys.exit(0)
+
+text = raw.decode("utf-8", errors="replace")
+if truncated:
+    nl = text.find("\n")
+    if nl >= 0:
+        text = text[nl + 1:]
+
+sys.stdout.write("GATO_TR_DATA\t" + found_fmt + "\t" + fp + "\t" + clean_path + "\t" + clean_art + "\t" + clean_hook + "\n")
+sys.stdout.write(text)
+"#;
+
+/// Single-round-trip remote shell bootstrap:
+/// 1. Finds `gato` (or `aoe`) binary on remote host.
+/// 2. Reuses an already-running loopback `gato serve` daemon across ALL Linux/macOS
+///    app dirs (`gato`, `armada`, `agent-of-empires`), or starts one on a real free port.
+/// 3. Emits `GATO_REMOTE_DAEMON\t<port>\t<token>\t<bin>\t<hostname>`.
+/// 4. Falls back cleanly to `GATO_REMOTE_CLI_ONLY\t<bin>\t<hostname>` + `list --all --json`.
+const REMOTE_BOOTSTRAP_SCRIPT: &str = r#"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+BIN="$(command -v gato 2>/dev/null || command -v aoe 2>/dev/null || true)"
+if [ -z "$BIN" ]; then
+  printf 'GATO_REMOTE_ERR\tgato CLI not found on remote machine PATH\n'
+  exit 0
+fi
+HNAME="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo remote)"
+XDG="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+extract_token_from_url() {
+  printf '%s' "$1" | sed -nE 's|.*[?&]token=([^&#[:space:]]+).*|\1|p'
+}
+
+find_daemon() {
+  for d in "${GATO_APP_DIR:-}" "$XDG/gato" "$HOME/.gato" "$XDG/armada" "$HOME/.armada" "$XDG/agent-of-empires" "$HOME/.agent-of-empires"; do
+    [ -n "$d" ] || continue
+    if [ -f "$d/serve.pid" ] && [ -f "$d/serve.url" ]; then
+      pid="$(tr -d '[:space:]' < "$d/serve.pid" 2>/dev/null || true)"
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        url="$(grep -E '^(localhost|local)	' "$d/serve.url" 2>/dev/null | head -n1 | cut -f2 || true)"
+        if [ -z "$url" ]; then
+          url="$(head -n1 "$d/serve.url" 2>/dev/null | tr -d '[:space:]' || true)"
+        fi
+        port="$(printf '%s' "$url" | sed -nE 's|^https?://[^/:]+:([0-9]+).*|\1|p')"
+        if [ -n "$port" ] && [ "$port" -gt 0 ] 2>/dev/null; then
+          tok=""
+          if [ -f "$d/serve.token" ]; then
+            tok="$(tr -d '[:space:]' < "$d/serve.token" 2>/dev/null || true)"
+          fi
+          if [ -z "$tok" ]; then
+            tok="$(extract_token_from_url "$url")"
+          fi
+          printf '%s\t%s\n' "$port" "$tok"
+          return 0
+        elif [ "$port" = "0" ]; then
+          # Stop stale daemon bound with invalid `:0` URL from an older client.
+          "$BIN" serve --stop >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+          sleep 0.2
+        fi
+      fi
+    fi
+  done
+  return 1
+}
+
+pick_free_port() {
+  if command -v python3 >/dev/null 2>&1; then
+    p="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || true)"
+    if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then
+      printf '%s' "$p"
+      return 0
+    fi
+  fi
+  printf '%s' "18080"
+}
+
+FOUND="$(find_daemon || true)"
+if [ -z "$FOUND" ]; then
+  TARGET_PORT="$(pick_free_port)"
+  "$BIN" serve --daemon --host 127.0.0.1 --port "$TARGET_PORT" >/dev/null 2>&1 </dev/null &
+  i=0
+  while [ "$i" -lt 60 ]; do
+    FOUND="$(find_daemon || true)"
+    if [ -n "$FOUND" ]; then
+      break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+fi
+if [ -n "$FOUND" ]; then
+  PORT="$(printf '%s' "$FOUND" | cut -f1)"
+  TOK="$(printf '%s' "$FOUND" | cut -f2)"
+  printf 'GATO_REMOTE_DAEMON\t%s\t%s\t%s\t%s\n' "$PORT" "$TOK" "$BIN" "$HNAME"
+  exit 0
+fi
+printf 'GATO_REMOTE_CLI_ONLY\t%s\t%s\n' "$BIN" "$HNAME"
+printf 'GATO_REMOTE_LIST_BEGIN\n'
+"$BIN" list --all --json 2>/dev/null || echo '[]'
+printf '\nGATO_REMOTE_LIST_END\n'
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RemoteMachinesDiskFile {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    machines: Vec<RemoteMachineConfig>,
+}
+
+fn default_version() -> u32 {
+    REMOTE_MACHINES_VERSION
+}
+
+impl Default for RemoteMachinesDiskFile {
+    fn default() -> Self {
+        Self {
+            version: REMOTE_MACHINES_VERSION,
+            machines: Vec::new(),
+        }
+    }
+}
+
+/// Build the composite Desktop session ID for a session synced from a remote machine.
+pub fn make_remote_session_id(host: &str, remote_id: &str) -> String {
+    format!("{REMOTE_SESSION_ID_PREFIX}{host}::{remote_id}")
+}
+
+/// Validate that a raw remote session ID cannot perform URL/path traversal,
+/// CLI flag injection (leading `-`), or control-character injection.
+pub fn is_safe_remote_session_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Parse a composite Desktop session ID (`remote::<host>::<remote_id>`).
+/// Uses `rsplit_once("::")` so IPv6 hosts like `[::1]:2222` parse unambiguously.
+/// Rejects path-traversal, leading-`-`, whitespace, and control-character IDs.
+pub fn parse_remote_session_id(id: &str) -> Option<(String, String)> {
+    let rest = id.strip_prefix(REMOTE_SESSION_ID_PREFIX)?;
+    let (host, remote_id) = rest.rsplit_once("::")?;
+    let host = host.trim();
+    let remote_id = remote_id.trim();
+    if host.is_empty()
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !is_safe_remote_session_id(remote_id)
+    {
+        return None;
+    }
+    Some((host.to_string(), remote_id.to_string()))
+}
+
+fn percent_encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            let hi = (byte >> 4) & 0x0f;
+            let lo = byte & 0x0f;
+            out.push(
+                char::from_digit(u32::from(hi), 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit(u32::from(lo), 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+        }
+    }
+    out
+}
+
+fn percent_decode_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Inspect a `GatoBridge` HTTP API path (e.g. `/api/sessions/<encoded_id>/...`).
+/// If the session segment encodes a remote session ID, returns `(host, rewritten_path)`
+/// with the segment replaced by the raw remote session ID.
+pub fn rewrite_remote_session_api_path(path: &str) -> Option<(String, String)> {
+    let after_prefix = path.strip_prefix("/api/sessions/")?;
+    let seg_end = after_prefix.find(['/', '?']).unwrap_or(after_prefix.len());
+    let raw_segment = &after_prefix[..seg_end];
+    let tail = &after_prefix[seg_end..];
+    if raw_segment.is_empty() {
+        return None;
+    }
+
+    let decoded = percent_decode_segment(raw_segment)?;
+    let (host, remote_id) = parse_remote_session_id(&decoded)?;
+    let encoded_remote_id = percent_encode_segment(&remote_id);
+    Some((host, format!("/api/sessions/{encoded_remote_id}{tail}")))
+}
+
+/// Derive a crisp automatic group/display label for a remote machine.
+///
+/// - If the user supplied an explicit custom label distinct from the raw `host`,
+///   that label wins (e.g. `"Metagross GPU"`).
+/// - Otherwise strips `user@` and `:port` and uses the short hostname for FQDNs
+///   (e.g. `jixing@metagross.ifi.uzh.ch` -> `"metagross"`, `gpu-box` -> `"gpu-box"`,
+///   `10.0.0.42` -> `"10.0.0.42"`).
+pub fn default_machine_group_label(host: &str, custom_label: Option<&str>) -> String {
+    let trimmed_host = host.trim();
+    if let Some(lbl) = custom_label.map(str::trim).filter(|s| !s.is_empty()) {
+        if lbl != trimmed_host {
+            return lbl.to_string();
+        }
+    }
+    let without_user = match trimmed_host.rsplit_once('@') {
+        Some((_, rest)) => rest,
+        None => trimmed_host,
+    };
+    let bare_host = if let Some(after_open) = without_user.strip_prefix('[') {
+        after_open
+            .split_once(']')
+            .map(|(h, _)| h)
+            .unwrap_or(without_user)
+    } else if without_user.matches(':').count() == 1 {
+        without_user
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(without_user)
+    } else {
+        without_user
+    };
+
+    let is_ipv4 =
+        !bare_host.is_empty() && bare_host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !is_ipv4 && bare_host.contains('.') {
+        if let Some((short, _)) = bare_host.split_once('.') {
+            if !short.is_empty() {
+                return short.to_string();
+            }
+        }
+    }
+    if !bare_host.is_empty() {
+        bare_host.to_string()
+    } else {
+        trimmed_host.to_string()
+    }
+}
+
+/// Tag a remote `GatoSession` returned by a remote machine so it merges cleanly
+/// into Gato Desktop with collision-free composite ID, machine metadata, and an
+/// automatic sidebar group matching the remote machine.
+pub fn tag_remote_session(host: &str, session: GatoSession) -> GatoSession {
+    tag_remote_session_with_group(host, None, session)
+}
+
+pub fn tag_remote_session_with_group(
+    host: &str,
+    group_label: Option<&str>,
+    mut session: GatoSession,
+) -> GatoSession {
+    let raw_id = session
+        .remote_session_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            parse_remote_session_id(&session.id)
+                .map(|(_, rid)| rid)
+                .unwrap_or_else(|| session.id.clone())
+        });
+    let group_name = default_machine_group_label(host, group_label);
+    session.id = make_remote_session_id(host, &raw_id);
+    session.ssh_host = Some(host.to_string());
+    session.ssh_remote_tmux = false;
+    session.remote_machine_host = Some(host.to_string());
+    session.remote_session_id = Some(raw_id);
+    session.group_path = group_name;
+    session
+}
+
+/// Validate an SSH destination (`alias`, `user@host`, `user@host:port`, `[::1]:2222`),
+/// rejecting leading `-`, whitespace, and control characters to block OpenSSH option injection.
+pub fn parse_ssh_destination(raw: &str) -> Result<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("SSH host cannot be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("Invalid SSH host '{trimmed}': cannot start with '-'");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("Invalid SSH host '{trimmed}': contains whitespace or control characters");
+    }
+
+    let (user_prefix, host_and_port) = match trimmed.rsplit_once('@') {
+        Some((user, rest)) => {
+            if user.is_empty() || user.starts_with('-') {
+                bail!("Invalid SSH username in '{trimmed}'");
+            }
+            (Some(user), rest)
+        }
+        None => (None, trimmed),
+    };
+
+    let (host, port) = if let Some(after_open) = host_and_port.strip_prefix('[') {
+        let Some((addr, tail)) = after_open.split_once(']') else {
+            bail!("Invalid bracketed SSH host '{trimmed}'");
+        };
+        if addr.is_empty() || addr.starts_with('-') {
+            bail!("Invalid SSH host '{trimmed}'");
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            let p = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| anyhow!("Invalid SSH port '{port_str}' in '{trimmed}'"))?;
+            Some(p)
+        } else {
+            bail!("Invalid SSH host suffix '{tail}' in '{trimmed}'");
+        };
+        (addr, port)
+    } else if host_and_port.matches(':').count() == 1 {
+        let (h, port_str) = host_and_port.split_once(':').unwrap();
+        if h.is_empty() || h.starts_with('-') {
+            bail!("Invalid SSH host '{trimmed}'");
+        }
+        let p = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| anyhow!("Invalid SSH port '{port_str}' in '{trimmed}'"))?;
+        (h, Some(p))
+    } else {
+        if host_and_port.is_empty() || host_and_port.starts_with('-') {
+            bail!("Invalid SSH host '{trimmed}'");
+        }
+        (host_and_port, None)
+    };
+
+    let dest = match user_prefix {
+        Some(u) => format!("{u}@{host}"),
+        None => host.to_string(),
+    };
+    Ok((dest, port))
+}
+
+fn shell_quote(raw: &str) -> String {
+    if raw.is_empty() {
+        return "''".to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\"'\"'");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Wrap a single-line POSIX `sh` snippet in `/bin/sh -c <quoted>` so it executes
+/// identically even when the remote user's login shell is `fish` or `tcsh`/`csh`.
+fn wrap_posix_sh(script: &str) -> String {
+    format!("/bin/sh -c {}", shell_quote(script))
+}
+
+fn clean_remote_bin(remote_bin: Option<&str>) -> &str {
+    remote_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        .unwrap_or("gato")
+}
+
+fn clean_remote_profile(profile: Option<&str>) -> Option<&str> {
+    profile.map(str::trim).filter(|s| {
+        !s.is_empty() && !s.eq_ignore_ascii_case("all") && !s.chars().any(|c| c.is_control())
+    })
+}
+
+/// Build the single-line, shell-agnostic Python command (safe across `sh`, `bash`,
+/// `zsh`, `fish`, and `tcsh` — no newlines, backslashes, `$`, or `!`).
+pub fn build_remote_transcript_probe_command() -> String {
+    let b64 = BASE64.encode(REMOTE_TRANSCRIPT_PROBE_PY.as_bytes());
+    format!("python3 -c 'import base64;exec(base64.b64decode(\"{b64}\"))'")
+}
+
+fn build_remote_cli_list_command(remote_bin: Option<&str>) -> String {
+    let bin = clean_remote_bin(remote_bin);
+    let inner = format!(
+        "{REMOTE_PATH_EXPORT}; {} list --all --json 2>/dev/null || echo '[]'",
+        shell_quote(bin)
+    );
+    wrap_posix_sh(&inner)
+}
+
+/// Build the remote shell command executed inside `ssh -t` when attaching to a
+/// synced remote `gato` session's Agent PTY, Shell, or Lazygit.
+pub fn build_remote_pty_command(
+    pane_kind: crate::models::PtyPaneKind,
+    remote_bin: Option<&str>,
+    remote_session_id: &str,
+    working_dir: &str,
+    profile: Option<&str>,
+) -> String {
+    let bin = clean_remote_bin(remote_bin);
+    let dir = working_dir.trim();
+    let safe_dir =
+        (!dir.is_empty() && dir != "~" && !dir.chars().any(|c| c.is_control())).then_some(dir);
+
+    let inner = match pane_kind {
+        crate::models::PtyPaneKind::Agent => {
+            let mut attach = String::new();
+            attach.push_str(&shell_quote(bin));
+            if let Some(p) = clean_remote_profile(profile) {
+                attach.push_str(" -p ");
+                attach.push_str(&shell_quote(p));
+            }
+            let rid = shell_quote(remote_session_id);
+            format!(
+                "{REMOTE_PATH_EXPORT}; ({attach} session attach {rid} || ({attach} session start {rid} && exec {attach} session attach {rid}))"
+            )
+        }
+        crate::models::PtyPaneKind::Lazygit => {
+            if let Some(d) = safe_dir {
+                format!(
+                    "{REMOTE_PATH_EXPORT}; cd {} && exec lazygit",
+                    shell_quote(d)
+                )
+            } else {
+                format!("{REMOTE_PATH_EXPORT}; exec lazygit")
+            }
+        }
+        crate::models::PtyPaneKind::Terminal | crate::models::PtyPaneKind::ContainerTerminal => {
+            if let Some(d) = safe_dir {
+                format!(
+                    "{REMOTE_PATH_EXPORT}; cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+                    shell_quote(d)
+                )
+            } else {
+                format!("{REMOTE_PATH_EXPORT}; exec \"${{SHELL:-/bin/sh}}\" -l")
+            }
+        }
+    };
+    wrap_posix_sh(&inner)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BootstrapOutcome {
+    Daemon {
+        remote_port: u16,
+        token: Option<String>,
+        remote_bin: String,
+        remote_hostname: String,
+    },
+    CliOnly {
+        remote_bin: String,
+        remote_hostname: String,
+        sessions_json: String,
+    },
+}
+
+fn parse_bootstrap_output(stdout: &str) -> Result<BootstrapOutcome> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("GATO_REMOTE_ERR\t") {
+            bail!("{}", rest.trim());
+        }
+        if let Some(rest) = trimmed.strip_prefix("GATO_REMOTE_DAEMON\t") {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            if parts.len() >= 4 {
+                let remote_port = parts[0]
+                    .trim()
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid remote daemon port '{}'", parts[0]))?;
+                let token = Some(parts[1].trim().to_string()).filter(|s| !s.is_empty());
+                let remote_bin = parts[2].trim().to_string();
+                let remote_hostname = parts[3].trim().to_string();
+                return Ok(BootstrapOutcome::Daemon {
+                    remote_port,
+                    token,
+                    remote_bin,
+                    remote_hostname,
+                });
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("GATO_REMOTE_CLI_ONLY\t") {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            if parts.len() >= 2 {
+                let remote_bin = parts[0].trim().to_string();
+                let remote_hostname = parts[1].trim().to_string();
+                let sessions_json =
+                    extract_between(stdout, "GATO_REMOTE_LIST_BEGIN", "GATO_REMOTE_LIST_END")
+                        .unwrap_or_else(|| "[]".to_string());
+                return Ok(BootstrapOutcome::CliOnly {
+                    remote_bin,
+                    remote_hostname,
+                    sessions_json,
+                });
+            }
+        }
+    }
+    bail!("Unexpected response from remote host while probing gato")
+}
+
+fn extract_between(haystack: &str, start_marker: &str, end_marker: &str) -> Option<String> {
+    let start = haystack.find(start_marker)? + start_marker.len();
+    let tail = &haystack[start..];
+    let end = tail.find(end_marker)?;
+    Some(tail[..end].trim().to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct CliListSessionRow {
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    profile: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    trashed_at: Option<String>,
+    #[serde(default)]
+    archived_at: Option<String>,
+}
+
+fn parse_cli_sessions_json(
+    host: &str,
+    group_label: Option<&str>,
+    raw_json: &str,
+) -> Vec<GatoSession> {
+    let Ok(rows) = serde_json::from_str::<Vec<CliListSessionRow>>(raw_json) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter(|r| !r.id.trim().is_empty())
+        .map(|r| {
+            let status = match r.state.as_str() {
+                "live" => "Idle".to_string(),
+                "archived" | "trashed" => "Stopped".to_string(),
+                _ => "Unknown".to_string(),
+            };
+            let sess = GatoSession {
+                id: r.id,
+                title: r.title,
+                project_path: r.path,
+                group_path: r.group,
+                tool: r.tool,
+                status,
+                created_at: r.created_at,
+                profile: if r.profile.is_empty() {
+                    "default".to_string()
+                } else {
+                    r.profile
+                },
+                trashed_at: r.trashed_at,
+                archived_at: r.archived_at,
+                view: "terminal".to_string(),
+                ..Default::default()
+            };
+            tag_remote_session_with_group(host, group_label, sess)
+        })
+        .collect()
+}
+
+pub fn build_remote_cli_send_command(
+    remote_bin: Option<&str>,
+    remote_session_id: &str,
+    profile: Option<&str>,
+    revive: bool,
+) -> String {
+    let bin = clean_remote_bin(remote_bin);
+    let mut cmd = format!("{REMOTE_PATH_EXPORT}; {}", shell_quote(bin));
+    if let Some(p) = clean_remote_profile(profile) {
+        cmd.push_str(" -p ");
+        cmd.push_str(&shell_quote(p));
+    }
+    cmd.push_str(" send");
+    if !revive {
+        cmd.push_str(" --no-revive");
+    }
+    cmd.push(' ');
+    cmd.push_str(&shell_quote(remote_session_id));
+    cmd.push_str(" -");
+    wrap_posix_sh(&cmd)
+}
+
+pub fn build_remote_cli_capture_command(
+    remote_bin: Option<&str>,
+    remote_session_id: &str,
+    profile: Option<&str>,
+    lines: usize,
+    strip_ansi: bool,
+) -> String {
+    let bin = clean_remote_bin(remote_bin);
+    let mut cmd = format!("{REMOTE_PATH_EXPORT}; {}", shell_quote(bin));
+    if let Some(p) = clean_remote_profile(profile) {
+        cmd.push_str(" -p ");
+        cmd.push_str(&shell_quote(p));
+    }
+    cmd.push_str(&format!(
+        " session capture {} -n {} --json",
+        shell_quote(remote_session_id),
+        lines.clamp(1, 2000)
+    ));
+    if strip_ansi {
+        cmd.push_str(" --strip-ansi");
+    }
+    wrap_posix_sh(&cmd)
+}
+
+pub fn build_remote_cli_session_action_command(
+    remote_bin: Option<&str>,
+    remote_session_id: &str,
+    profile: Option<&str>,
+    action: &str,
+) -> Result<String> {
+    let safe_action = match action.trim() {
+        "start" => "start",
+        "stop" => "stop",
+        other => bail!("Unsupported remote session action '{other}'"),
+    };
+    if !is_safe_remote_session_id(remote_session_id) {
+        bail!("Invalid remote session ID '{remote_session_id}'");
+    }
+    let bin = clean_remote_bin(remote_bin);
+    let mut cmd = format!("{REMOTE_PATH_EXPORT}; {}", shell_quote(bin));
+    if let Some(p) = clean_remote_profile(profile) {
+        cmd.push_str(" -p ");
+        cmd.push_str(&shell_quote(p));
+    }
+    cmd.push_str(" session ");
+    cmd.push_str(safe_action);
+    cmd.push(' ');
+    cmd.push_str(&shell_quote(remote_session_id.trim()));
+    Ok(wrap_posix_sh(&cmd))
+}
+
+fn reserve_ephemeral_loopback_port() -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .context("failed to bind ephemeral loopback port for SSH tunnel")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
+}
+
+/// Format Unix epoch seconds as an RFC-3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
+/// using Howard Hinnant's civil calendar algorithm (zero external date crates).
+pub fn format_unix_secs_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn now_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_secs_iso8601(secs)
+}
+
+fn kill_child_sync(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn kill_child_bg(child: Child) {
+    drop(tokio::task::spawn_blocking(move || kill_child_sync(child)));
+}
+
+/// Kill-on-drop guard ensuring an SSH tunnel `Child` is never leaked on early
+/// error return or async future cancellation.
+struct TunnelChildGuard(Option<Child>);
+
+impl TunnelChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn disarm(mut self) -> Child {
+        self.0.take().expect("TunnelChildGuard already disarmed")
+    }
+}
+
+impl Drop for TunnelChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            kill_child_sync(child);
+        }
+    }
+}
+
+struct MachineRuntime {
+    config: RemoteMachineConfig,
+    status: String,
+    mode: String,
+    remote_hostname: Option<String>,
+    last_synced_at: Option<String>,
+    last_cli_poll: Option<Instant>,
+    error: Option<String>,
+    endpoint: Option<DaemonEndpoint>,
+    tunnel_child: Option<Child>,
+    cached_sessions: Vec<GatoSession>,
+    /// Monotonic generation bumped on connect/disconnect/teardown to fence off stale completions.
+    connect_gen: u64,
+    /// Set when the user explicitly clicked Disconnect; prevents the 20s auto-connect loop
+    /// from reconnecting until the user reconnects or restarts the app.
+    manually_disconnected: bool,
+    /// Consecutive HTTP daemon session-poll failures for detecting dead/rotated daemons
+    /// behind an otherwise-alive SSH tunnel process.
+    consecutive_poll_failures: u32,
+    /// Exponential backoff gate for failed background auto-connect attempts.
+    next_reconnect_after: Option<Instant>,
+    reconnect_backoff_secs: u64,
+}
+
+impl MachineRuntime {
+    fn from_config(config: RemoteMachineConfig) -> Self {
+        Self {
+            config,
+            status: "disconnected".to_string(),
+            mode: "none".to_string(),
+            remote_hostname: None,
+            last_synced_at: None,
+            last_cli_poll: None,
+            error: None,
+            endpoint: None,
+            tunnel_child: None,
+            cached_sessions: Vec::new(),
+            connect_gen: 0,
+            manually_disconnected: false,
+            consecutive_poll_failures: 0,
+            next_reconnect_after: None,
+            reconnect_backoff_secs: 0,
+        }
+    }
+
+    fn effective_group_label(&self) -> String {
+        default_machine_group_label(&self.config.host, Some(&self.config.label))
+    }
+
+    /// Take the tunnel child out of the runtime so it can be killed/reaped outside any lock.
+    fn take_tunnel(&mut self) -> Option<Child> {
+        self.endpoint = None;
+        self.tunnel_child.take()
+    }
+
+    fn record_error_backoff(&mut self) {
+        let next = if self.reconnect_backoff_secs == 0 {
+            INITIAL_RECONNECT_BACKOFF_SECS
+        } else {
+            (self.reconnect_backoff_secs.saturating_mul(2)).min(MAX_RECONNECT_BACKOFF_SECS)
+        };
+        self.reconnect_backoff_secs = next;
+        self.next_reconnect_after = Some(Instant::now() + Duration::from_secs(next));
+    }
+
+    fn reset_error_backoff(&mut self) {
+        self.reconnect_backoff_secs = 0;
+        self.next_reconnect_after = None;
+        self.consecutive_poll_failures = 0;
+    }
+
+    fn is_tunnel_process_alive(&mut self) -> bool {
+        let Some(ref mut child) = self.tunnel_child else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            _ => {
+                self.tunnel_child = None;
+                self.endpoint = None;
+                false
+            }
+        }
+    }
+
+    fn to_status(&self) -> RemoteMachineStatus {
+        RemoteMachineStatus {
+            host: self.config.host.clone(),
+            label: self.effective_group_label(),
+            auto_connect: self.config.auto_connect,
+            status: self.status.clone(),
+            mode: self.mode.clone(),
+            session_count: self.cached_sessions.len(),
+            remote_hostname: self.remote_hostname.clone(),
+            remote_bin: self.config.remote_bin.clone(),
+            last_connected_at: self.config.last_connected_at.clone(),
+            last_synced_at: self.last_synced_at.clone(),
+            error: self.error.clone(),
+        }
+    }
+}
+
+impl Drop for MachineRuntime {
+    fn drop(&mut self) {
+        if let Some(child) = self.take_tunnel() {
+            kill_child_sync(child);
+        }
+    }
+}
+
+type TranscriptInflightMap = HashMap<(String, String), Arc<AsyncMutex<()>>>;
+
+pub struct RemoteMachineManager {
+    app_dir: PathBuf,
+    client: Client,
+    machines: RwLock<HashMap<String, MachineRuntime>>,
+    /// Order of configured machines for deterministic sidebar/modal presentation.
+    order: RwLock<Vec<String>>,
+    /// Serializes snapshot + atomic write to `remote-machines.json` to prevent out-of-order renames.
+    persist_lock: AsyncMutex<()>,
+    /// Fast synchronous lookup cache for `lookup_cached_session`.
+    sync_cache: Mutex<HashMap<String, GatoSession>>,
+    /// Fast synchronous host -> sidebar group label cache.
+    group_labels: Mutex<HashMap<String, String>>,
+    /// Per-`(host, remote_id)` singleflight locks preventing overlapping SSH transcript probes.
+    transcript_inflight: Mutex<TranscriptInflightMap>,
+}
+
+impl RemoteMachineManager {
+    pub fn new(app_dir: PathBuf) -> Self {
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(REMOTE_FETCH_TIMEOUT)
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .expect("reqwest client build for remote machines");
+
+        let configs = load_remote_machines_config(&app_dir);
+        let mut map = HashMap::new();
+        let mut order = Vec::new();
+        let mut labels = HashMap::new();
+        for mut cfg in configs {
+            if !map.contains_key(&cfg.host) {
+                cfg.label = default_machine_group_label(&cfg.host, Some(&cfg.label));
+                labels.insert(cfg.host.clone(), cfg.label.clone());
+                order.push(cfg.host.clone());
+                map.insert(cfg.host.clone(), MachineRuntime::from_config(cfg));
+            }
+        }
+
+        Self {
+            app_dir,
+            client,
+            machines: RwLock::new(map),
+            order: RwLock::new(order),
+            persist_lock: AsyncMutex::new(()),
+            sync_cache: Mutex::new(HashMap::new()),
+            group_labels: Mutex::new(labels),
+            transcript_inflight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn group_label_for_host(&self, host: &str) -> String {
+        if let Ok(labels) = self.group_labels.lock() {
+            if let Some(lbl) = labels.get(host) {
+                if !lbl.trim().is_empty() {
+                    return lbl.clone();
+                }
+            }
+        }
+        default_machine_group_label(host, None)
+    }
+
+    fn set_group_label_cache(&self, host: &str, label: &str) {
+        if let Ok(mut labels) = self.group_labels.lock() {
+            labels.insert(host.to_string(), label.to_string());
+        }
+    }
+
+    fn remove_group_label_cache(&self, host: &str) {
+        if let Ok(mut labels) = self.group_labels.lock() {
+            labels.remove(host);
+        }
+    }
+
+    fn clear_transcript_locks_for_host(&self, host: &str) {
+        if let Ok(mut locks) = self.transcript_inflight.lock() {
+            locks.retain(|(h, _), _| h != host);
+        }
+    }
+
+    fn get_or_create_transcript_lock(&self, host: &str, remote_id: &str) -> Arc<AsyncMutex<()>> {
+        let key = (host.to_string(), remote_id.to_string());
+        let mut locks = self
+            .transcript_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if locks.len() >= MAX_INFLIGHT_TRANSCRIPT_LOCKS {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    pub async fn list_statuses(&self) -> Vec<RemoteMachineStatus> {
+        let order = self.order.read().await.clone();
+        let map = self.machines.read().await;
+        order
+            .iter()
+            .filter_map(|h| map.get(h).map(MachineRuntime::to_status))
+            .collect()
+    }
+
+    pub async fn is_host_registered(&self, host: &str) -> bool {
+        self.machines.read().await.contains_key(host.trim())
+    }
+
+    pub async fn is_host_connected(&self, host: &str) -> bool {
+        let map = self.machines.read().await;
+        let Some(rt) = map.get(host.trim()) else {
+            return false;
+        };
+        rt.status == "connected"
+            && (rt.mode == "cli" || (rt.mode == "daemon" && rt.endpoint.is_some()))
+    }
+
+    pub async fn is_connected_cli_host(&self, host: &str) -> bool {
+        let map = self.machines.read().await;
+        map.get(host.trim())
+            .is_some_and(|rt| rt.status == "connected" && rt.mode == "cli")
+    }
+
+    pub async fn get_endpoint_for_host(&self, host: &str) -> Option<DaemonEndpoint> {
+        let mut map = self.machines.write().await;
+        let rt = map.get_mut(host)?;
+        if rt.status != "connected" || rt.mode != "daemon" {
+            return None;
+        }
+        if !rt.is_tunnel_process_alive() {
+            rt.connect_gen = rt.connect_gen.wrapping_add(1);
+            rt.status = "error".to_string();
+            rt.mode = "none".to_string();
+            rt.error = Some("SSH tunnel closed; will reconnect".to_string());
+            rt.cached_sessions.clear();
+            self.update_sync_cache_for_host(host, &[]);
+            return None;
+        }
+        rt.endpoint.clone()
+    }
+
+    pub async fn get_remote_bin_for_host(&self, host: &str) -> Option<String> {
+        let map = self.machines.read().await;
+        map.get(host).and_then(|rt| rt.config.remote_bin.clone())
+    }
+
+    pub fn lookup_cached_session(&self, composite_id: &str) -> Option<GatoSession> {
+        self.sync_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(composite_id).cloned())
+    }
+
+    fn update_sync_cache_for_host(&self, host: &str, sessions: &[GatoSession]) {
+        if let Ok(mut cache) = self.sync_cache.lock() {
+            cache.retain(|_, s| s.remote_machine_host.as_deref() != Some(host));
+            for s in sessions {
+                cache.insert(s.id.clone(), s.clone());
+            }
+        }
+    }
+
+    async fn persist_configs(&self) {
+        let _guard = self.persist_lock.lock().await;
+        let order = self.order.read().await.clone();
+        let configs: Vec<RemoteMachineConfig> = {
+            let map = self.machines.read().await;
+            order
+                .iter()
+                .filter_map(|h| map.get(h).map(|rt| rt.config.clone()))
+                .collect()
+        };
+        let app_dir = self.app_dir.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || save_remote_machines_config(&app_dir, &configs))
+                .await;
+    }
+
+    /// Connect to a remote SSH machine, bootstrap/adopt its `gato serve` daemon
+    /// over a managed local SSH tunnel, and immediately sync all its sessions.
+    pub async fn connect_machine(
+        &self,
+        raw_host: &str,
+        label: Option<String>,
+        auto_connect: Option<bool>,
+    ) -> Result<RemoteMachineStatus> {
+        let host = raw_host.trim().to_string();
+        let (dest, port) = parse_ssh_destination(&host)?;
+
+        // Register or update machine entry, bump generation, and mark as `connecting`.
+        let (effective_label, my_gen, old_tunnel) = {
+            let mut map = self.machines.write().await;
+            let mut order = self.order.write().await;
+            let resolved_new_label = default_machine_group_label(&host, label.as_deref());
+            let entry = map.entry(host.clone()).or_insert_with(|| {
+                order.push(host.clone());
+                MachineRuntime::from_config(RemoteMachineConfig {
+                    host: host.clone(),
+                    label: resolved_new_label.clone(),
+                    auto_connect: auto_connect.unwrap_or(true),
+                    remote_bin: None,
+                    last_connected_at: None,
+                })
+            });
+            if let Some(lbl) = label.filter(|s| !s.trim().is_empty()) {
+                entry.config.label = default_machine_group_label(&host, Some(&lbl));
+            } else {
+                entry.config.label = entry.effective_group_label();
+            }
+            if let Some(ac) = auto_connect {
+                entry.config.auto_connect = ac;
+            }
+            entry.connect_gen = entry.connect_gen.wrapping_add(1);
+            let gen = entry.connect_gen;
+            entry.manually_disconnected = false;
+            entry.consecutive_poll_failures = 0;
+            entry.next_reconnect_after = None;
+            let old = entry.take_tunnel();
+            entry.status = "connecting".to_string();
+            entry.error = None;
+            (entry.effective_group_label(), gen, old)
+        };
+        if let Some(old) = old_tunnel {
+            kill_child_bg(old);
+        }
+        self.set_group_label_cache(&host, &effective_label);
+        self.persist_configs().await;
+
+        // 1. Run single-shot SSH bootstrap to discover/start remote `gato`.
+        let bootstrap_res = run_remote_bootstrap(&dest, port).await;
+        let outcome = match bootstrap_res {
+            Ok(out) => out,
+            Err(err) => {
+                let msg = err.to_string();
+                let status = {
+                    let mut map = self.machines.write().await;
+                    if let Some(rt) = map.get_mut(&host) {
+                        if rt.connect_gen == my_gen {
+                            rt.status = "error".to_string();
+                            rt.mode = "none".to_string();
+                            rt.error = Some(msg.clone());
+                            rt.record_error_backoff();
+                        }
+                        rt.to_status()
+                    } else {
+                        bail!("{msg}");
+                    }
+                };
+                return Ok(status);
+            }
+        };
+
+        // 2. Establish SSH tunnel (daemon mode) or fall back cleanly to SSH CLI mode.
+        match outcome {
+            BootstrapOutcome::Daemon {
+                remote_port,
+                token,
+                remote_bin,
+                remote_hostname,
+            } => {
+                let local_port = reserve_ephemeral_loopback_port()?;
+                let tunnel_res = spawn_and_verify_ssh_tunnel(
+                    &self.client,
+                    &dest,
+                    port,
+                    local_port,
+                    remote_port,
+                    token.as_deref(),
+                )
+                .await;
+                match tunnel_res {
+                    Ok(tunnel_guard) => {
+                        let endpoint = DaemonEndpoint {
+                            base_url: format!("http://127.0.0.1:{local_port}"),
+                            token,
+                        };
+                        let sessions = fetch_remote_daemon_sessions(
+                            &self.client,
+                            &host,
+                            Some(&effective_label),
+                            &endpoint,
+                        )
+                        .await
+                        .unwrap_or_default();
+                        let now = now_iso8601();
+                        let (status, displaced_tunnel, stale_tunnel) = {
+                            let mut map = self.machines.write().await;
+                            match map.get_mut(&host) {
+                                Some(rt) if rt.connect_gen == my_gen => {
+                                    let prev = rt.take_tunnel();
+                                    rt.config.remote_bin = Some(remote_bin);
+                                    rt.config.last_connected_at = Some(now.clone());
+                                    rt.remote_hostname = Some(remote_hostname);
+                                    rt.last_synced_at = Some(now);
+                                    rt.status = "connected".to_string();
+                                    rt.mode = "daemon".to_string();
+                                    rt.error = None;
+                                    rt.reset_error_backoff();
+                                    rt.endpoint = Some(endpoint);
+                                    rt.tunnel_child = Some(tunnel_guard.disarm());
+                                    rt.cached_sessions = sessions.clone();
+                                    self.update_sync_cache_for_host(&host, &sessions);
+                                    (Ok(rt.to_status()), prev, None)
+                                }
+                                Some(rt) => (Ok(rt.to_status()), None, Some(tunnel_guard.disarm())),
+                                None => (
+                                    Err(anyhow!("machine '{host}' removed during connect")),
+                                    None,
+                                    Some(tunnel_guard.disarm()),
+                                ),
+                            }
+                        };
+                        if let Some(c) = displaced_tunnel {
+                            kill_child_bg(c);
+                        }
+                        if let Some(c) = stale_tunnel {
+                            kill_child_bg(c);
+                            return status;
+                        }
+                        self.persist_configs().await;
+                        status
+                    }
+                    Err(tunnel_err) => {
+                        // If TCP forwarding is disallowed or timed out on the SSH server,
+                        // degrade smoothly to SSH CLI mode so sessions & chat still work!
+                        tracing::warn!(
+                            host = %host,
+                            error = %tunnel_err,
+                            "SSH tunnel verification failed; falling back to SSH CLI sync mode"
+                        );
+                        let list_cmd = build_remote_cli_list_command(Some(&remote_bin));
+                        let sessions_json = run_remote_ssh_command(
+                            &dest,
+                            port,
+                            &list_cmd,
+                            None,
+                            REMOTE_CLI_CMD_TIMEOUT,
+                            DEFAULT_SSH_STDOUT_CAP,
+                        )
+                        .await
+                        .unwrap_or_else(|_| "[]".to_string());
+                        let sessions =
+                            parse_cli_sessions_json(&host, Some(&effective_label), &sessions_json);
+                        let now = now_iso8601();
+                        let (status, displaced_tunnel, updated) = {
+                            let mut map = self.machines.write().await;
+                            match map.get_mut(&host) {
+                                Some(rt) if rt.connect_gen == my_gen => {
+                                    let prev = rt.take_tunnel();
+                                    rt.config.remote_bin = Some(remote_bin);
+                                    rt.config.last_connected_at = Some(now.clone());
+                                    rt.remote_hostname = Some(remote_hostname);
+                                    rt.last_synced_at = Some(now);
+                                    rt.last_cli_poll = Some(Instant::now());
+                                    rt.status = "connected".to_string();
+                                    rt.mode = "cli".to_string();
+                                    rt.error = None;
+                                    rt.reset_error_backoff();
+                                    rt.cached_sessions = sessions.clone();
+                                    self.update_sync_cache_for_host(&host, &sessions);
+                                    (Ok(rt.to_status()), prev, true)
+                                }
+                                Some(rt) => (Ok(rt.to_status()), None, false),
+                                None => (
+                                    Err(anyhow!("machine '{host}' removed during connect")),
+                                    None,
+                                    false,
+                                ),
+                            }
+                        };
+                        if let Some(c) = displaced_tunnel {
+                            kill_child_bg(c);
+                        }
+                        if updated {
+                            self.persist_configs().await;
+                        }
+                        status
+                    }
+                }
+            }
+            BootstrapOutcome::CliOnly {
+                remote_bin,
+                remote_hostname,
+                sessions_json,
+            } => {
+                let sessions =
+                    parse_cli_sessions_json(&host, Some(&effective_label), &sessions_json);
+                let now = now_iso8601();
+                let (status, displaced_tunnel, updated) = {
+                    let mut map = self.machines.write().await;
+                    match map.get_mut(&host) {
+                        Some(rt) if rt.connect_gen == my_gen => {
+                            let prev = rt.take_tunnel();
+                            rt.config.remote_bin = Some(remote_bin);
+                            rt.config.last_connected_at = Some(now.clone());
+                            rt.remote_hostname = Some(remote_hostname);
+                            rt.last_synced_at = Some(now);
+                            rt.last_cli_poll = Some(Instant::now());
+                            rt.status = "connected".to_string();
+                            rt.mode = "cli".to_string();
+                            rt.error = None;
+                            rt.reset_error_backoff();
+                            rt.cached_sessions = sessions.clone();
+                            self.update_sync_cache_for_host(&host, &sessions);
+                            (Ok(rt.to_status()), prev, true)
+                        }
+                        Some(rt) => (Ok(rt.to_status()), None, false),
+                        None => (
+                            Err(anyhow!("machine '{host}' removed during connect")),
+                            None,
+                            false,
+                        ),
+                    }
+                };
+                if let Some(c) = displaced_tunnel {
+                    kill_child_bg(c);
+                }
+                if updated {
+                    self.persist_configs().await;
+                }
+                status
+            }
+        }
+    }
+
+    pub async fn disconnect_machine(&self, raw_host: &str) -> Result<RemoteMachineStatus> {
+        let host = raw_host.trim();
+        let (status, old_tunnel) = {
+            let mut map = self.machines.write().await;
+            let rt = map
+                .get_mut(host)
+                .ok_or_else(|| anyhow!("Unknown remote machine '{host}'"))?;
+            rt.connect_gen = rt.connect_gen.wrapping_add(1);
+            rt.manually_disconnected = true;
+            rt.reset_error_backoff();
+            let old = rt.take_tunnel();
+            rt.status = "disconnected".to_string();
+            rt.mode = "none".to_string();
+            rt.error = None;
+            rt.cached_sessions.clear();
+            self.update_sync_cache_for_host(host, &[]);
+            (rt.to_status(), old)
+        };
+        self.clear_transcript_locks_for_host(host);
+        if let Some(c) = old_tunnel {
+            let _ = tokio::task::spawn_blocking(move || kill_child_sync(c)).await;
+        }
+        if let Ok((dest, port)) = parse_ssh_destination(host) {
+            close_ssh_control_master(&dest, port).await;
+        }
+        Ok(status)
+    }
+
+    pub async fn remove_machine(&self, raw_host: &str) -> Vec<RemoteMachineStatus> {
+        let host = raw_host.trim();
+        let old_tunnel = {
+            let mut map = self.machines.write().await;
+            let mut order = self.order.write().await;
+            let old = map.remove(host).and_then(|mut rt| rt.take_tunnel());
+            order.retain(|h| h != host);
+            self.update_sync_cache_for_host(host, &[]);
+            self.remove_group_label_cache(host);
+            old
+        };
+        self.clear_transcript_locks_for_host(host);
+        if let Some(c) = old_tunnel {
+            let _ = tokio::task::spawn_blocking(move || kill_child_sync(c)).await;
+        }
+        if let Ok((dest, port)) = parse_ssh_destination(host) {
+            close_ssh_control_master(&dest, port).await;
+        }
+        self.persist_configs().await;
+        self.list_statuses().await
+    }
+
+    pub async fn set_auto_connect(
+        &self,
+        raw_host: &str,
+        auto_connect: bool,
+    ) -> Result<RemoteMachineStatus> {
+        let host = raw_host.trim();
+        let status = {
+            let mut map = self.machines.write().await;
+            let rt = map
+                .get_mut(host)
+                .ok_or_else(|| anyhow!("Unknown remote machine '{host}'"))?;
+            rt.config.auto_connect = auto_connect;
+            if auto_connect {
+                rt.reset_error_backoff();
+            }
+            rt.to_status()
+        };
+        self.persist_configs().await;
+        Ok(status)
+    }
+
+    /// Refresh live sessions from every currently connected machine in parallel.
+    pub async fn fetch_all_connected_sessions(&self) -> Vec<GatoSession> {
+        enum PollTarget {
+            Daemon {
+                host: String,
+                connect_gen: u64,
+                group_label: String,
+                endpoint: DaemonEndpoint,
+                fallback: Vec<GatoSession>,
+            },
+            CliRefresh {
+                host: String,
+                connect_gen: u64,
+                group_label: String,
+                remote_bin: Option<String>,
+                fallback: Vec<GatoSession>,
+            },
+            Cached {
+                host: String,
+                connect_gen: u64,
+                sessions: Vec<GatoSession>,
+            },
+        }
+
+        enum PollOutcome {
+            Fresh(Vec<GatoSession>),
+            Cached(Vec<GatoSession>),
+            Failed {
+                unauthorized: bool,
+                err_msg: String,
+                fallback: Vec<GatoSession>,
+            },
+        }
+
+        let targets: Vec<PollTarget> = {
+            let order = self.order.read().await.clone();
+            let mut map = self.machines.write().await;
+            let now_inst = Instant::now();
+            let mut out = Vec::new();
+            for h in order {
+                if let Some(rt) = map.get_mut(&h) {
+                    if rt.status != "connected" {
+                        continue;
+                    }
+                    let group_label = rt.effective_group_label();
+                    let connect_gen = rt.connect_gen;
+                    if rt.mode == "daemon" {
+                        if rt.is_tunnel_process_alive() {
+                            if let Some(ep) = rt.endpoint.clone() {
+                                out.push(PollTarget::Daemon {
+                                    host: h,
+                                    connect_gen,
+                                    group_label,
+                                    endpoint: ep,
+                                    fallback: rt.cached_sessions.clone(),
+                                });
+                            }
+                        } else {
+                            rt.connect_gen = rt.connect_gen.wrapping_add(1);
+                            rt.status = "error".to_string();
+                            rt.mode = "none".to_string();
+                            rt.error = Some("SSH tunnel closed; will reconnect".to_string());
+                            rt.cached_sessions.clear();
+                            self.update_sync_cache_for_host(&h, &[]);
+                        }
+                    } else if rt.mode == "cli" {
+                        let due = rt
+                            .last_cli_poll
+                            .map(|t| now_inst.duration_since(t) >= CLI_MODE_POLL_INTERVAL)
+                            .unwrap_or(true);
+                        if due {
+                            rt.last_cli_poll = Some(now_inst);
+                            out.push(PollTarget::CliRefresh {
+                                host: h,
+                                connect_gen,
+                                group_label,
+                                remote_bin: rt.config.remote_bin.clone(),
+                                fallback: rt.cached_sessions.clone(),
+                            });
+                        } else {
+                            out.push(PollTarget::Cached {
+                                host: h,
+                                connect_gen,
+                                sessions: rt.cached_sessions.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let mut handles = Vec::with_capacity(targets.len());
+        for target in targets {
+            let client = self.client.clone();
+            handles.push(tokio::spawn(async move {
+                match target {
+                    PollTarget::Daemon {
+                        host,
+                        connect_gen,
+                        group_label,
+                        endpoint,
+                        fallback,
+                    } => {
+                        match fetch_remote_daemon_sessions(
+                            &client,
+                            &host,
+                            Some(&group_label),
+                            &endpoint,
+                        )
+                        .await
+                        {
+                            Ok(list) => (host, connect_gen, PollOutcome::Fresh(list)),
+                            Err(DaemonFetchError::Unauthorized) => (
+                                host,
+                                connect_gen,
+                                PollOutcome::Failed {
+                                    unauthorized: true,
+                                    err_msg: "HTTP 401 Unauthorized".to_string(),
+                                    fallback,
+                                },
+                            ),
+                            Err(DaemonFetchError::Other(err)) => (
+                                host,
+                                connect_gen,
+                                PollOutcome::Failed {
+                                    unauthorized: false,
+                                    err_msg: err.to_string(),
+                                    fallback,
+                                },
+                            ),
+                        }
+                    }
+                    PollTarget::CliRefresh {
+                        host,
+                        connect_gen,
+                        group_label,
+                        remote_bin,
+                        fallback,
+                    } => match parse_ssh_destination(&host) {
+                        Ok((dest, port)) => {
+                            let cmd = build_remote_cli_list_command(remote_bin.as_deref());
+                            match run_remote_ssh_command(
+                                &dest,
+                                port,
+                                &cmd,
+                                None,
+                                REMOTE_CLI_CMD_TIMEOUT,
+                                DEFAULT_SSH_STDOUT_CAP,
+                            )
+                            .await
+                            {
+                                Ok(raw) => (
+                                    host.clone(),
+                                    connect_gen,
+                                    PollOutcome::Fresh(parse_cli_sessions_json(
+                                        &host,
+                                        Some(&group_label),
+                                        &raw,
+                                    )),
+                                ),
+                                Err(err) => (
+                                    host,
+                                    connect_gen,
+                                    PollOutcome::Failed {
+                                        unauthorized: false,
+                                        err_msg: err.to_string(),
+                                        fallback,
+                                    },
+                                ),
+                            }
+                        }
+                        Err(err) => (
+                            host,
+                            connect_gen,
+                            PollOutcome::Failed {
+                                unauthorized: false,
+                                err_msg: err.to_string(),
+                                fallback,
+                            },
+                        ),
+                    },
+                    PollTarget::Cached {
+                        host,
+                        connect_gen,
+                        sessions,
+                    } => (host, connect_gen, PollOutcome::Cached(sessions)),
+                }
+            }));
+        }
+
+        let mut all_sessions = Vec::new();
+        let now = now_iso8601();
+        for handle in handles {
+            let Ok((host, poll_gen, outcome)) = handle.await else {
+                continue;
+            };
+            match outcome {
+                PollOutcome::Fresh(list) => {
+                    let accepted = {
+                        let mut map = self.machines.write().await;
+                        match map.get_mut(&host) {
+                            Some(rt) if rt.connect_gen == poll_gen && rt.status == "connected" => {
+                                rt.consecutive_poll_failures = 0;
+                                rt.cached_sessions = list.clone();
+                                rt.last_synced_at = Some(now.clone());
+                                rt.error = None;
+                                self.update_sync_cache_for_host(&host, &list);
+                                true
+                            }
+                            _ => false,
+                        }
+                    };
+                    if accepted {
+                        all_sessions.extend(list);
+                    }
+                }
+                PollOutcome::Cached(sessions) => {
+                    let still_valid = {
+                        let map = self.machines.read().await;
+                        map.get(&host).is_some_and(|rt| {
+                            rt.connect_gen == poll_gen && rt.status == "connected"
+                        })
+                    };
+                    if still_valid {
+                        all_sessions.extend(sessions);
+                    }
+                }
+                PollOutcome::Failed {
+                    unauthorized,
+                    err_msg,
+                    fallback,
+                } => {
+                    let (dead_tunnel, keep_fallback) = {
+                        let mut map = self.machines.write().await;
+                        match map.get_mut(&host) {
+                            Some(rt) if rt.connect_gen == poll_gen && rt.status == "connected" => {
+                                rt.consecutive_poll_failures =
+                                    rt.consecutive_poll_failures.saturating_add(1);
+                                if rt.mode == "daemon"
+                                    && (unauthorized
+                                        || rt.consecutive_poll_failures
+                                            >= MAX_CONSECUTIVE_DAEMON_FAILURES)
+                                {
+                                    let dead = rt.take_tunnel();
+                                    rt.connect_gen = rt.connect_gen.wrapping_add(1);
+                                    rt.status = "error".to_string();
+                                    rt.mode = "none".to_string();
+                                    rt.error = Some(if unauthorized {
+                                        "Remote daemon auth token rotated; will reconnect"
+                                            .to_string()
+                                    } else {
+                                        format!(
+                                            "Remote daemon unreachable ({err_msg}); will reconnect"
+                                        )
+                                    });
+                                    rt.cached_sessions.clear();
+                                    self.update_sync_cache_for_host(&host, &[]);
+                                    (dead, false)
+                                } else {
+                                    (None, true)
+                                }
+                            }
+                            _ => (None, false),
+                        }
+                    };
+                    if let Some(dead) = dead_tunnel {
+                        tracing::warn!(
+                            host = %host,
+                            unauthorized,
+                            error = %err_msg,
+                            "Marking dead remote daemon tunnel for automatic reconnect"
+                        );
+                        kill_child_bg(dead);
+                    }
+                    if keep_fallback {
+                        tracing::debug!(
+                            host = %host,
+                            error = %err_msg,
+                            "Remote machine session poll failed; using cached snapshot"
+                        );
+                        all_sessions.extend(fallback);
+                    }
+                }
+            }
+        }
+        all_sessions
+    }
+
+    /// SSH CLI fallback: send a chat/prompt message directly via remote `gato send <id> -`
+    /// (stdin-piped so quotes, newlines, and markdown are preserved verbatim).
+    pub async fn cli_send_session_input(
+        &self,
+        host: &str,
+        remote_id: &str,
+        profile: Option<&str>,
+        message: &str,
+        revive: bool,
+    ) -> Result<serde_json::Value> {
+        let (dest, port) = parse_ssh_destination(host)?;
+        let remote_bin = self.get_remote_bin_for_host(host).await;
+        let remote_cmd =
+            build_remote_cli_send_command(remote_bin.as_deref(), remote_id, profile, revive);
+        run_remote_ssh_command(
+            &dest,
+            port,
+            &remote_cmd,
+            Some(message.as_bytes()),
+            REMOTE_CLI_CMD_TIMEOUT,
+            DEFAULT_SSH_STDOUT_CAP,
+        )
+        .await
+        .with_context(|| format!("Failed to send message via SSH CLI to '{host}'"))?;
+        Ok(serde_json::json!({ "ok": true, "mode": "cli" }))
+    }
+
+    /// SSH CLI fallback: capture live session pane output via `gato session capture`.
+    pub async fn cli_get_session_output(
+        &self,
+        host: &str,
+        remote_id: &str,
+        profile: Option<&str>,
+        lines: usize,
+        format: &str,
+    ) -> Result<SessionOutputResponse> {
+        let (dest, port) = parse_ssh_destination(host)?;
+        let remote_bin = self.get_remote_bin_for_host(host).await;
+        let strip_ansi = !format.eq_ignore_ascii_case("ansi");
+        let remote_cmd = build_remote_cli_capture_command(
+            remote_bin.as_deref(),
+            remote_id,
+            profile,
+            lines,
+            strip_ansi,
+        );
+        let stdout = run_remote_ssh_command(
+            &dest,
+            port,
+            &remote_cmd,
+            None,
+            REMOTE_CLI_CMD_TIMEOUT,
+            DEFAULT_SSH_STDOUT_CAP,
+        )
+        .await
+        .with_context(|| format!("Failed to capture output via SSH CLI on '{host}'"))?;
+
+        #[derive(Deserialize)]
+        struct CaptureJson {
+            #[serde(default)]
+            content: String,
+            #[serde(default)]
+            lines: usize,
+        }
+
+        if let Ok(parsed) = serde_json::from_str::<CaptureJson>(stdout.trim()) {
+            let line_count = if parsed.lines > 0 {
+                parsed.lines
+            } else {
+                parsed.content.lines().count()
+            };
+            return Ok(SessionOutputResponse {
+                lines: line_count,
+                format: format.to_string(),
+                content: parsed.content,
+            });
+        }
+
+        let line_count = stdout.lines().count();
+        Ok(SessionOutputResponse {
+            lines: line_count,
+            format: format.to_string(),
+            content: stdout,
+        })
+    }
+
+    /// SSH CLI fallback: run `gato session start|stop <id>` over SSH.
+    pub async fn cli_session_action(
+        &self,
+        host: &str,
+        remote_id: &str,
+        profile: Option<&str>,
+        action: &str,
+    ) -> Result<()> {
+        let (dest, port) = parse_ssh_destination(host)?;
+        let remote_bin = self.get_remote_bin_for_host(host).await;
+        let remote_cmd = build_remote_cli_session_action_command(
+            remote_bin.as_deref(),
+            remote_id,
+            profile,
+            action,
+        )?;
+        run_remote_ssh_command(
+            &dest,
+            port,
+            &remote_cmd,
+            None,
+            REMOTE_CLI_CMD_TIMEOUT,
+            DEFAULT_SSH_STDOUT_CAP,
+        )
+        .await
+        .with_context(|| format!("Failed to run 'gato session {action}' on '{host}'"))?;
+        Ok(())
+    }
+
+    /// Fetch the native agent JSONL transcript tail from a connected remote machine
+    /// over multiplexed SSH with per-session singleflight deduplication and
+    /// zero-byte unchanged short-circuit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_remote_transcript(
+        &self,
+        host: &str,
+        remote_id: &str,
+        tool: &str,
+        project_path: &str,
+        acp_session_id: Option<&str>,
+        artifact_dir: Option<&str>,
+        since_fp_base: Option<&str>,
+        max_bytes: u64,
+    ) -> Option<RemoteTranscriptResult> {
+        if !self.is_host_connected(host).await {
+            return None;
+        }
+        let (dest, port) = parse_ssh_destination(host).ok()?;
+
+        // Prevent overlapping SSH probes for the same `(host, remote_id)`:
+        // - If a poll with a prior fingerprint arrives while one is in flight,
+        //   short-circuit as `InFlight` (no extra SSH, no fallback flicker).
+        // - First loads without a prior fingerprint serialize cleanly behind the active probe.
+        let lock = self.get_or_create_transcript_lock(host, remote_id);
+        let _inflight_guard = if since_fp_base.is_some() {
+            match lock.try_lock_owned() {
+                Ok(guard) => guard,
+                Err(_) => return Some(RemoteTranscriptResult::InFlight),
+            }
+        } else {
+            lock.lock_owned().await
+        };
+
+        if !self.is_host_connected(host).await {
+            return None;
+        }
+
+        let payload = serde_json::json!({
+            "remote_id": remote_id,
+            "tool": tool,
+            "project_path": project_path,
+            "acp_session_id": acp_session_id.unwrap_or(""),
+            "artifact_dir": artifact_dir.unwrap_or(""),
+            "prev_fp_base": since_fp_base.unwrap_or(""),
+            "max_bytes": max_bytes,
+        });
+        let payload_bytes = serde_json::to_vec(&payload).ok()?;
+        let remote_cmd = build_remote_transcript_probe_command();
+        let stdout_cap = (max_bytes as usize)
+            .saturating_add(64 * 1024)
+            .min(TRANSCRIPT_SSH_STDOUT_CAP);
+        let stdout = run_remote_ssh_command(
+            &dest,
+            port,
+            &remote_cmd,
+            Some(&payload_bytes),
+            REMOTE_CLI_CMD_TIMEOUT,
+            stdout_cap,
+        )
+        .await
+        .ok()?;
+        parse_remote_transcript_response(&stdout)
+    }
+
+    /// Auto-connect all configured machines with `auto_connect: true` that are
+    /// currently disconnected (and not manually disconnected) or in error state
+    /// (respecting per-host backoff unless `ignore_backoff` is true).
+    /// Returns `true` only when at least one machine's connection status/mode transitioned.
+    pub async fn auto_connect_enabled_machines(self: &Arc<Self>) -> bool {
+        self.auto_connect_enabled_machines_with_options(false).await
+    }
+
+    pub async fn auto_connect_enabled_machines_with_options(
+        self: &Arc<Self>,
+        ignore_backoff: bool,
+    ) -> bool {
+        let now = Instant::now();
+        let candidates: Vec<(String, String, String)> = {
+            let order = self.order.read().await.clone();
+            let mut map = self.machines.write().await;
+            let mut to_connect = Vec::new();
+            for h in order {
+                if let Some(rt) = map.get_mut(&h) {
+                    if !rt.config.auto_connect || rt.manually_disconnected {
+                        continue;
+                    }
+                    let alive = rt.status == "connected"
+                        && (rt.mode == "cli" || rt.is_tunnel_process_alive());
+                    if alive || rt.status == "connecting" {
+                        continue;
+                    }
+                    if !ignore_backoff && rt.next_reconnect_after.is_some_and(|due| now < due) {
+                        continue;
+                    }
+                    to_connect.push((h, rt.status.clone(), rt.mode.clone()));
+                }
+            }
+            to_connect
+        };
+
+        if candidates.is_empty() {
+            return false;
+        }
+
+        // Connect candidates concurrently so one unreachable host never head-of-line blocks others.
+        let mut handles = Vec::with_capacity(candidates.len());
+        for (host, prev_status, prev_mode) in candidates {
+            let mgr = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                match mgr.connect_machine(&host, None, None).await {
+                    Ok(st) => st.status != prev_status || st.mode != prev_mode,
+                    Err(_) => false,
+                }
+            }));
+        }
+
+        let mut any_changed = false;
+        for handle in handles {
+            if let Ok(true) = handle.await {
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+
+    /// Synchronously terminate and reap all SSH tunnel children and close active
+    /// SSH ControlMaster sockets on app exit.
+    pub fn disconnect_all_sync(&self) {
+        let mut tunnels = Vec::new();
+        let mut hosts = Vec::new();
+
+        let drain_map = |map: &mut HashMap<String, MachineRuntime>,
+                         tunnels: &mut Vec<Child>,
+                         hosts: &mut Vec<String>| {
+            for (host, rt) in map.iter_mut() {
+                rt.connect_gen = rt.connect_gen.wrapping_add(1);
+                if let Some(child) = rt.take_tunnel() {
+                    tunnels.push(child);
+                }
+                hosts.push(host.clone());
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut drained = false;
+        loop {
+            if let Ok(mut map) = self.machines.try_write() {
+                drain_map(&mut map, &mut tunnels, &mut hosts);
+                drained = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !drained && tokio::runtime::Handle::try_current().is_err() {
+            let mut map = self.machines.blocking_write();
+            drain_map(&mut map, &mut tunnels, &mut hosts);
+        }
+
+        for child in tunnels {
+            kill_child_sync(child);
+        }
+        for host in hosts {
+            if let Ok((dest, port)) = parse_ssh_destination(&host) {
+                close_ssh_control_master_sync(&dest, port);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteTranscriptResult {
+    /// Another transcript probe for the same `(host, remote_id)` is already in flight.
+    InFlight,
+    None {
+        hook_status: Option<String>,
+    },
+    Unchanged {
+        fingerprint: String,
+        transcript_path: String,
+        artifact_dir: Option<String>,
+        hook_status: Option<String>,
+    },
+    Data {
+        format: String,
+        fingerprint: String,
+        transcript_path: String,
+        artifact_dir: Option<String>,
+        hook_status: Option<String>,
+        raw_text: String,
+    },
+}
+
+/// Parse stdout emitted by `REMOTE_TRANSCRIPT_PROBE_PY`, scanning across lines
+/// for the `GATO_TR_*` sentinel so leading `.bashrc`/`.zshenv`/MOTD banners are ignored.
+pub fn parse_remote_transcript_response(stdout: &str) -> Option<RemoteTranscriptResult> {
+    let mut offset = 0usize;
+    while offset <= stdout.len() {
+        let slice = &stdout[offset..];
+        let (line_raw, next_offset, rest) = match slice.find('\n') {
+            Some(rel_nl) => {
+                let line = &slice[..rel_nl];
+                let after = offset + rel_nl + 1;
+                (line, after, &stdout[after..])
+            }
+            None => (slice, stdout.len() + 1, ""),
+        };
+        let header = line_raw.trim_end_matches('\r');
+        let mut parts = header.split('\t');
+        if let Some(tag) = parts.next().map(str::trim) {
+            match tag {
+                TRANSCRIPT_SENTINEL_NONE => {
+                    let hook = parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    return Some(RemoteTranscriptResult::None { hook_status: hook });
+                }
+                TRANSCRIPT_SENTINEL_UNCHANGED => {
+                    let fp = parts.next()?.trim().to_string();
+                    let path = parts.next().unwrap_or("").trim().to_string();
+                    let art = parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let hook = parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    return Some(RemoteTranscriptResult::Unchanged {
+                        fingerprint: fp,
+                        transcript_path: path,
+                        artifact_dir: art,
+                        hook_status: hook,
+                    });
+                }
+                TRANSCRIPT_SENTINEL_DATA => {
+                    let format = parts.next()?.trim().to_string();
+                    let fp = parts.next()?.trim().to_string();
+                    let path = parts.next().unwrap_or("").trim().to_string();
+                    let art = parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let hook = parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    return Some(RemoteTranscriptResult::Data {
+                        format,
+                        fingerprint: fp,
+                        transcript_path: path,
+                        artifact_dir: art,
+                        hook_status: hook,
+                        raw_text: rest.to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        offset = next_offset;
+    }
+    None
+}
+
+async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut limited = (&mut reader).take(cap as u64);
+    let _ = limited.read_to_end(&mut buf).await;
+    // Drain excess bytes to sink so the child never stalls on a full pipe while
+    // keeping memory strictly capped at `cap` (bounded in time by timeout).
+    let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    buf
+}
+
+struct CommandCapture {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Leak-free async command runner using `tokio::process::Command::kill_on_drop(true)`,
+/// concurrent stdin writing (zero >64 KiB pipe deadlock), bounded stdout/stderr
+/// capture, and explicit `kill().await` + reaping on timeout.
+async fn run_tokio_command_bounded(
+    program: &str,
+    args: &[String],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<CommandCapture> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    cmd.kill_on_drop(true);
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn '{program}'"))?;
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let run_fut = async {
+        let write_stdin = async move {
+            if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+                let _ = pipe.write_all(bytes).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let read_out = async move {
+            match stdout_pipe {
+                Some(pipe) => read_bounded(pipe, max_stdout).await,
+                None => Vec::new(),
+            }
+        };
+        let read_err = async move {
+            match stderr_pipe {
+                Some(pipe) => read_bounded(pipe, SSH_STDERR_CAP).await,
+                None => Vec::new(),
+            }
+        };
+        let (_, stdout, stderr, status_res) =
+            tokio::join!(write_stdin, read_out, read_err, child.wait());
+        Ok::<_, std::io::Error>(CommandCapture {
+            status: status_res?,
+            stdout,
+            stderr,
+        })
+    };
+
+    match tokio::time::timeout(timeout, run_fut).await {
+        Ok(Ok(cap)) => Ok(cap),
+        Ok(Err(e)) => Err(e).with_context(|| format!("failed waiting for '{program}'")),
+        Err(_) => {
+            let _ = child.kill().await;
+            bail!(
+                "Timed out after {}ms running '{program}'",
+                timeout.as_millis()
+            )
+        }
+    }
+}
+
+async fn run_remote_ssh_command(
+    dest: &str,
+    port: Option<u16>,
+    remote_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<String> {
+    let mut args: Vec<String> = vec![
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        "ServerAliveInterval=10".into(),
+        "-o".into(),
+        "ServerAliveCountMax=2".into(),
+    ];
+    if let Some(cp) = ssh_control_path() {
+        args.extend([
+            "-o".into(),
+            "ControlMaster=auto".into(),
+            "-o".into(),
+            format!("ControlPath={cp}"),
+            "-o".into(),
+            "ControlPersist=120".into(),
+        ]);
+    } else {
+        args.extend([
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "ControlPath=none".into(),
+        ]);
+    }
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    args.push("--".into());
+    args.push(dest.to_string());
+    args.push(remote_cmd.to_string());
+
+    let cap = run_tokio_command_bounded("ssh", &args, stdin_bytes, timeout, max_stdout)
+        .await
+        .with_context(|| format!("remote ssh command on '{dest}' failed"))?;
+    let stdout = String::from_utf8_lossy(&cap.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&cap.stderr).trim().to_string();
+    if !cap.status.success() {
+        bail!(
+            "remote command on '{dest}' failed: {}",
+            if stderr.is_empty() {
+                format!("exit status {}", cap.status)
+            } else {
+                stderr
+            }
+        );
+    }
+    Ok(stdout)
+}
+
+async fn run_remote_bootstrap(dest: &str, port: Option<u16>) -> Result<BootstrapOutcome> {
+    let mut args: Vec<String> = vec![
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        "ServerAliveInterval=10".into(),
+        "-o".into(),
+        "ServerAliveCountMax=2".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+    ];
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    // Pipe POSIX bootstrap script on stdin to `/bin/sh -s` so the remote login
+    // shell (`fish`, `tcsh`, `zsh`, `bash`, `sh`) never has to parse POSIX syntax.
+    args.push("--".into());
+    args.push(dest.to_string());
+    args.push("/bin/sh -s".into());
+
+    let cap = run_tokio_command_bounded(
+        "ssh",
+        &args,
+        Some(REMOTE_BOOTSTRAP_SCRIPT.as_bytes()),
+        REMOTE_BOOTSTRAP_TIMEOUT,
+        DEFAULT_SSH_STDOUT_CAP,
+    )
+    .await
+    .with_context(|| format!("Timed out or failed connecting to '{dest}' via SSH"))?;
+
+    let stdout = String::from_utf8_lossy(&cap.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&cap.stderr).trim().to_string();
+    if !cap.status.success() && stdout.trim().is_empty() {
+        bail!(
+            "SSH connection to '{dest}' failed: {}",
+            if stderr.is_empty() {
+                format!("exit status {}", cap.status)
+            } else {
+                stderr
+            }
+        );
+    }
+    parse_bootstrap_output(&stdout).with_context(|| {
+        if stderr.is_empty() {
+            format!("remote bootstrap on '{dest}' failed")
+        } else {
+            format!("remote bootstrap on '{dest}' failed: {stderr}")
+        }
+    })
+}
+
+fn build_control_exit_args(cp: &str, dest: &str, port: Option<u16>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-O".into(),
+        "exit".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        format!("ControlPath={cp}"),
+    ];
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.to_string());
+    }
+    args.push("--".into());
+    args.push(dest.to_string());
+    args
+}
+
+async fn close_ssh_control_master(dest: &str, port: Option<u16>) {
+    let Some(cp) = ssh_control_path() else {
+        return;
+    };
+    let args = build_control_exit_args(&cp, dest, port);
+    let _ = run_tokio_command_bounded("ssh", &args, None, CONTROL_MASTER_EXIT_TIMEOUT, 4096).await;
+}
+
+fn close_ssh_control_master_sync(dest: &str, port: Option<u16>) {
+    let Some(cp) = ssh_control_path() else {
+        return;
+    };
+    let args = build_control_exit_args(&cp, dest, port);
+    let mut cmd = Command::new("ssh");
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                kill_child_sync(child);
+                return;
+            }
+        }
+    }
+}
+
+async fn spawn_and_verify_ssh_tunnel(
+    client: &Client,
+    dest: &str,
+    ssh_port: Option<u16>,
+    local_port: u16,
+    remote_port: u16,
+    token: Option<&str>,
+) -> Result<TunnelChildGuard> {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-N",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+    ]);
+    if let Some(p) = ssh_port {
+        cmd.arg("-p").arg(p.to_string());
+    }
+    cmd.arg("-L")
+        .arg(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"))
+        .arg("--")
+        .arg(dest);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to start SSH port-forward tunnel to '{dest}'"))?;
+    let mut guard = TunnelChildGuard::new(child);
+
+    let ping_url = format!("http://127.0.0.1:{local_port}/api/about");
+    let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(ch) = guard.child_mut() {
+            if let Ok(Some(exit)) = ch.try_wait() {
+                bail!("SSH tunnel to '{dest}' exited unexpectedly ({exit})");
+            }
+        }
+        let mut req = client.get(&ping_url).timeout(TUNNEL_PING_TIMEOUT);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                return Ok(guard);
+            }
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                // Tunnel reached the daemon, but token was rejected; guard drops & kills child.
+                bail!("Remote daemon on '{dest}' rejected auth token (HTTP 401)");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    bail!("Timed out waiting for SSH tunnel to '{dest}' (127.0.0.1:{local_port} -> :{remote_port})")
+}
+
+enum DaemonFetchError {
+    Unauthorized,
+    Other(anyhow::Error),
+}
+
+async fn fetch_remote_daemon_sessions(
+    client: &Client,
+    host: &str,
+    group_label: Option<&str>,
+    ep: &DaemonEndpoint,
+) -> std::result::Result<Vec<GatoSession>, DaemonFetchError> {
+    let url = format!("{}/api/sessions?profile=all&state=all", ep.base_url);
+    let mut req = client.get(&url).timeout(REMOTE_FETCH_TIMEOUT);
+    if let Some(ref tok) = ep.token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch sessions from remote '{host}'"))
+        .map_err(DaemonFetchError::Other)?;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        return Err(DaemonFetchError::Unauthorized);
+    }
+    if !resp.status().is_success() {
+        return Err(DaemonFetchError::Other(anyhow!(
+            "remote '{host}' returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let text = resp.text().await.unwrap_or_default();
+    let envelope: SessionsEnvelope = serde_json::from_str(&text)
+        .with_context(|| format!("invalid sessions JSON from '{host}'"))
+        .map_err(DaemonFetchError::Other)?;
+    Ok(envelope
+        .sessions
+        .into_iter()
+        .map(|s| tag_remote_session_with_group(host, group_label, s))
+        .collect())
+}
+
+pub fn remote_machines_path(app_dir: &Path) -> PathBuf {
+    app_dir
+        .join(DESKTOP_STATE_DIR)
+        .join(REMOTE_MACHINES_FILENAME)
+}
+
+pub fn load_remote_machines_config(app_dir: &Path) -> Vec<RemoteMachineConfig> {
+    let path = remote_machines_path(app_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<RemoteMachinesDiskFile>(&raw) else {
+        return Vec::new();
+    };
+    parsed
+        .machines
+        .into_iter()
+        .filter(|m| parse_ssh_destination(&m.host).is_ok())
+        .collect()
+}
+
+pub fn save_remote_machines_config(app_dir: &Path, machines: &[RemoteMachineConfig]) -> Result<()> {
+    let dir = app_dir.join(DESKTOP_STATE_DIR);
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(REMOTE_MACHINES_FILENAME);
+    let payload = serde_json::to_string_pretty(&RemoteMachinesDiskFile {
+        version: REMOTE_MACHINES_VERSION,
+        machines: machines.to_vec(),
+    })?;
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(
+        ".{REMOTE_MACHINES_FILENAME}.{}.{}.tmp",
+        std::process::id(),
+        seq
+    ));
+
+    let write_res: Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PtyPaneKind;
+    use tempfile::TempDir;
+
+    #[test]
+    fn composite_remote_session_id_round_trips_including_ipv6_hosts() {
+        let id = make_remote_session_id("gpu-box", "abc12345");
+        assert_eq!(id, "remote::gpu-box::abc12345");
+        assert_eq!(
+            parse_remote_session_id(&id),
+            Some(("gpu-box".to_string(), "abc12345".to_string()))
+        );
+
+        let ipv6 = make_remote_session_id("ubuntu@[::1]:2222", "deadbeef");
+        assert_eq!(
+            parse_remote_session_id(&ipv6),
+            Some(("ubuntu@[::1]:2222".to_string(), "deadbeef".to_string()))
+        );
+
+        assert_eq!(parse_remote_session_id("plain-local-id"), None);
+        assert_eq!(parse_remote_session_id("remote::missing-id::"), None);
+        assert_eq!(parse_remote_session_id("remote::::abc"), None);
+        // Reject path traversal, leading `-`, slashes, whitespace, and control chars.
+        assert_eq!(parse_remote_session_id("remote::gpu-box::.."), None);
+        assert_eq!(parse_remote_session_id("remote::gpu-box::."), None);
+        assert_eq!(parse_remote_session_id("remote::gpu-box::../secret"), None);
+        assert_eq!(parse_remote_session_id("remote::gpu-box::a/b"), None);
+        assert_eq!(parse_remote_session_id("remote::gpu-box::a\\b"), None);
+        assert_eq!(parse_remote_session_id("remote::gpu-box::-rf"), None);
+        assert_eq!(parse_remote_session_id("remote::gpu-box::a b"), None);
+        assert_eq!(parse_remote_session_id("remote::gpu-box::a\nb"), None);
+        assert_eq!(parse_remote_session_id("remote::bad host::abc"), None);
+    }
+
+    #[test]
+    fn rewrites_percent_encoded_and_raw_remote_api_paths() {
+        let encoded = format!(
+            "/api/sessions/{}/output?lines=200",
+            percent_encode_segment("remote::gpu-box::sess-42")
+        );
+        assert_eq!(
+            rewrite_remote_session_api_path(&encoded),
+            Some((
+                "gpu-box".to_string(),
+                "/api/sessions/sess-42/output?lines=200".to_string()
+            ))
+        );
+
+        assert_eq!(
+            rewrite_remote_session_api_path("/api/sessions/remote::gpu-box::sess-42/send"),
+            Some((
+                "gpu-box".to_string(),
+                "/api/sessions/sess-42/send".to_string()
+            ))
+        );
+
+        assert_eq!(
+            rewrite_remote_session_api_path("/api/sessions/local-123/send"),
+            None
+        );
+        assert_eq!(rewrite_remote_session_api_path("/api/about"), None);
+        // Block URL segment traversal out of `/api/sessions/`.
+        assert_eq!(
+            rewrite_remote_session_api_path("/api/sessions/remote::gpu-box::../output"),
+            None
+        );
+        let enc_dotdot = format!(
+            "/api/sessions/{}/output",
+            percent_encode_segment("remote::gpu-box::..")
+        );
+        assert_eq!(rewrite_remote_session_api_path(&enc_dotdot), None);
+    }
+
+    #[test]
+    fn parses_daemon_and_cli_bootstrap_outputs_and_errors() {
+        let daemon_out =
+            "welcome banner\nGATO_REMOTE_DAEMON\t41234\tsecret-tok\t/home/u/.local/bin/gato\tgpu01\n";
+        assert_eq!(
+            parse_bootstrap_output(daemon_out).unwrap(),
+            BootstrapOutcome::Daemon {
+                remote_port: 41234,
+                token: Some("secret-tok".to_string()),
+                remote_bin: "/home/u/.local/bin/gato".to_string(),
+                remote_hostname: "gpu01".to_string(),
+            }
+        );
+
+        let cli_out = "GATO_REMOTE_CLI_ONLY\t/usr/local/bin/gato\tbox2\nGATO_REMOTE_LIST_BEGIN\n[{\"id\":\"s1\",\"title\":\"train\",\"path\":\"/repo\",\"tool\":\"claude\",\"profile\":\"main\",\"state\":\"live\",\"created_at\":\"2026-12-01T00:00:00Z\"}]\nGATO_REMOTE_LIST_END\n";
+        let cli = parse_bootstrap_output(cli_out).unwrap();
+        match cli {
+            BootstrapOutcome::CliOnly {
+                remote_bin,
+                remote_hostname,
+                sessions_json,
+            } => {
+                assert_eq!(remote_bin, "/usr/local/bin/gato");
+                assert_eq!(remote_hostname, "box2");
+                let parsed = parse_cli_sessions_json("box2", None, &sessions_json);
+                assert_eq!(parsed.len(), 1);
+                assert_eq!(parsed[0].id, "remote::box2::s1");
+                assert_eq!(parsed[0].ssh_host.as_deref(), Some("box2"));
+                assert_eq!(parsed[0].remote_machine_host.as_deref(), Some("box2"));
+                assert_eq!(parsed[0].remote_session_id.as_deref(), Some("s1"));
+                assert_eq!(parsed[0].group_path, "box2");
+                assert_eq!(parsed[0].status, "Idle");
+            }
+            _ => panic!("expected CliOnly"),
+        }
+
+        let err_out = "GATO_REMOTE_ERR\tgato CLI not found on remote machine PATH\n";
+        assert!(parse_bootstrap_output(err_out)
+            .unwrap_err()
+            .to_string()
+            .contains("gato CLI not found"));
+    }
+
+    #[test]
+    fn builds_safe_remote_pty_commands_for_agent_shell_and_lazygit() {
+        let agent = build_remote_pty_command(
+            PtyPaneKind::Agent,
+            Some("/home/j/.local/bin/gato"),
+            "sess-1",
+            "/home/j/repo",
+            Some("work"),
+        );
+        assert!(agent.starts_with("/bin/sh -c "));
+        assert!(!agent.contains('\n'));
+        assert!(agent.contains("/home/j/.local/bin/gato"));
+        assert!(agent.contains("session attach"));
+        assert!(agent.contains("session start"));
+        assert!(agent.contains("sess-1"));
+
+        let lg = build_remote_pty_command(
+            PtyPaneKind::Lazygit,
+            None,
+            "sess-1",
+            "/home/j/my repo",
+            None,
+        );
+        assert!(lg.starts_with("/bin/sh -c "));
+        assert!(lg.contains("/home/j/my repo"));
+        assert!(lg.contains("exec lazygit"));
+
+        let sh =
+            build_remote_pty_command(PtyPaneKind::Terminal, None, "sess-1", "/home/j/repo", None);
+        assert!(sh.starts_with("/bin/sh -c "));
+        assert!(sh.contains("/home/j/repo"));
+        assert!(sh.contains("${SHELL:-/bin/sh}"));
+    }
+
+    #[test]
+    fn persists_and_loads_remote_machines_config_atomically() {
+        let tmp = TempDir::new().unwrap();
+        let configs = vec![
+            RemoteMachineConfig {
+                host: "gpu-box".to_string(),
+                label: "GPU Box".to_string(),
+                auto_connect: true,
+                remote_bin: Some("/home/u/.local/bin/gato".to_string()),
+                last_connected_at: Some("2026-12-06T12:00:00Z".to_string()),
+            },
+            RemoteMachineConfig {
+                host: "ubuntu@10.0.0.8:2222".to_string(),
+                label: "Cluster".to_string(),
+                auto_connect: false,
+                remote_bin: None,
+                last_connected_at: None,
+            },
+        ];
+        save_remote_machines_config(tmp.path(), &configs).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(tmp.path().join(DESKTOP_STATE_DIR))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(remote_machines_path(tmp.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let loaded = load_remote_machines_config(tmp.path());
+        assert_eq!(loaded, configs);
+    }
+
+    #[test]
+    fn ssh_destination_validation_blocks_option_injection() {
+        assert!(parse_ssh_destination("-oProxyCommand=id").is_err());
+        assert!(parse_ssh_destination("host with space").is_err());
+        assert!(parse_ssh_destination("user@-bad").is_err());
+        assert_eq!(
+            parse_ssh_destination("ubuntu@gpu-box:2222").unwrap(),
+            ("ubuntu@gpu-box".to_string(), Some(2222))
+        );
+    }
+
+    #[test]
+    fn derives_clean_automatic_machine_group_labels() {
+        assert_eq!(
+            default_machine_group_label("jixing@metagross.ifi.uzh.ch", None),
+            "metagross"
+        );
+        assert_eq!(
+            default_machine_group_label(
+                "jixing@metagross.ifi.uzh.ch",
+                Some("jixing@metagross.ifi.uzh.ch")
+            ),
+            "metagross"
+        );
+        assert_eq!(
+            default_machine_group_label("jixing@metagross.ifi.uzh.ch", Some("UZH GPU")),
+            "UZH GPU"
+        );
+        assert_eq!(default_machine_group_label("gpu-box", None), "gpu-box");
+        assert_eq!(
+            default_machine_group_label("ubuntu@10.0.0.42:2222", None),
+            "10.0.0.42"
+        );
+        assert_eq!(
+            default_machine_group_label("ubuntu@[::1]:2222", None),
+            "::1"
+        );
+    }
+
+    #[test]
+    fn builds_safe_remote_cli_chat_capture_and_action_commands() {
+        let send_cmd = build_remote_cli_send_command(
+            Some("/home/j/.local/bin/gato"),
+            "sess-9",
+            Some("main"),
+            true,
+        );
+        assert!(send_cmd.starts_with("/bin/sh -c "));
+        assert!(send_cmd.contains("/home/j/.local/bin/gato"));
+        assert!(send_cmd.contains(" -p "));
+        assert!(send_cmd.contains("send"));
+        assert!(send_cmd.contains("sess-9"));
+        assert!(!send_cmd.contains("--no-revive"));
+
+        let send_no_revive = build_remote_cli_send_command(None, "sess-9", None, false);
+        assert!(send_no_revive.starts_with("/bin/sh -c "));
+        assert!(send_no_revive.contains("--no-revive"));
+
+        let cap = build_remote_cli_capture_command(None, "sess-9", Some("work"), 150, true);
+        assert!(cap.starts_with("/bin/sh -c "));
+        assert!(cap.contains("session capture"));
+        assert!(cap.contains("-n 150 --json --strip-ansi"));
+
+        let act = build_remote_cli_session_action_command(None, "sess-9", None, "start").unwrap();
+        assert!(act.starts_with("/bin/sh -c "));
+        assert!(act.contains("session start"));
+        assert!(build_remote_cli_session_action_command(None, "sess-9", None, "stop").is_ok());
+
+        // Action allowlist & session ID validation block injection.
+        assert!(
+            build_remote_cli_session_action_command(None, "sess-9", None, "start; rm -rf /")
+                .is_err()
+        );
+        assert!(build_remote_cli_session_action_command(None, "sess-9", None, "delete").is_err());
+        assert!(build_remote_cli_session_action_command(None, "-flag", None, "start").is_err());
+        assert!(build_remote_cli_session_action_command(None, "..", None, "start").is_err());
+    }
+
+    #[test]
+    fn formats_real_iso8601_utc_timestamps() {
+        assert_eq!(format_unix_secs_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_secs_iso8601(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            format_unix_secs_iso8601(1_796_558_400),
+            "2026-12-06T12:00:00Z"
+        );
+        let now = now_iso8601();
+        assert_eq!(now.len(), 20);
+        assert!(now.ends_with('Z'));
+        assert_eq!(&now[10..11], "T");
+    }
+
+    #[test]
+    fn parses_sentinel_transcript_responses_ignoring_bashrc_noise() {
+        let noisy_data = "Welcome to GPU Cluster!\nLoading module cuda/12.4...\nGATO_TR_DATA\tantigravity\trjsonl:abc:1:20\t/home/u/t.jsonl\t/home/u/brain\trunning\n{\"line\":1}\n{\"line\":2}\n";
+        assert_eq!(
+            parse_remote_transcript_response(noisy_data),
+            Some(RemoteTranscriptResult::Data {
+                format: "antigravity".to_string(),
+                fingerprint: "rjsonl:abc:1:20".to_string(),
+                transcript_path: "/home/u/t.jsonl".to_string(),
+                artifact_dir: Some("/home/u/brain".to_string()),
+                hook_status: Some("running".to_string()),
+                raw_text: "{\"line\":1}\n{\"line\":2}\n".to_string(),
+            })
+        );
+
+        let noisy_unchanged =
+            "MOTD line\nGATO_TR_UNCHANGED\trjsonl:abc:1:20\t/home/u/t.jsonl\t\tidle\n";
+        assert_eq!(
+            parse_remote_transcript_response(noisy_unchanged),
+            Some(RemoteTranscriptResult::Unchanged {
+                fingerprint: "rjsonl:abc:1:20".to_string(),
+                transcript_path: "/home/u/t.jsonl".to_string(),
+                artifact_dir: None,
+                hook_status: Some("idle".to_string()),
+            })
+        );
+
+        let noisy_none = "banner\nGATO_TR_NONE\twaiting\n";
+        assert_eq!(
+            parse_remote_transcript_response(noisy_none),
+            Some(RemoteTranscriptResult::None {
+                hook_status: Some("waiting".to_string()),
+            })
+        );
+
+        assert_eq!(
+            parse_remote_transcript_response("just random output\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn bootstrap_script_searches_linux_xdg_dirs_and_never_uses_port_zero() {
+        assert!(REMOTE_BOOTSTRAP_SCRIPT.contains("$XDG/agent-of-empires"));
+        assert!(REMOTE_BOOTSTRAP_SCRIPT.contains("$XDG/armada"));
+        assert!(REMOTE_BOOTSTRAP_SCRIPT.contains("$XDG/gato"));
+        assert!(!REMOTE_BOOTSTRAP_SCRIPT.contains("--port 0"));
+        assert!(REMOTE_BOOTSTRAP_SCRIPT.contains("extract_token_from_url"));
+    }
+
+    #[test]
+    fn single_line_remote_transcript_probe_executes_cleanly_in_posix_and_tcsh() {
+        let probe_cmd = build_remote_transcript_probe_command();
+        assert!(!probe_cmd.contains('\n'));
+        assert!(!probe_cmd.contains('$'));
+        assert!(!probe_cmd.contains('!'));
+        assert!(!probe_cmd.contains('\\'));
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let agy_brain = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-abc-123");
+        let logs = agy_brain.join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let sample_line = r#"{"type":"USER_INPUT","content":"hello remote"}"#;
+        fs::write(logs.join("transcript.jsonl"), format!("{sample_line}\n")).unwrap();
+
+        let sess_dir = home
+            .join(".config")
+            .join("agent-of-empires")
+            .join("profiles")
+            .join("default");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::write(
+            sess_dir.join("sessions.json"),
+            r#"[{"id":"sess-rem-1","agent_session_id":"conv-abc-123"}]"#,
+        )
+        .unwrap();
+
+        // Run the single-line base64 probe through `/bin/sh -c` (and `tcsh -c` if installed).
+        let run_probe_via = |shell: &str, prev_fp: &str| -> RemoteTranscriptResult {
+            let req = serde_json::json!({
+                "remote_id": "sess-rem-1",
+                "tool": "antigravity",
+                "project_path": "/tmp/repo",
+                "acp_session_id": "",
+                "artifact_dir": "",
+                "prev_fp_base": prev_fp,
+                "max_bytes": 1024 * 1024,
+            });
+            let mut child = Command::new(shell)
+                .arg("-c")
+                .arg(&probe_cmd)
+                .env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env_remove("GATO_APP_DIR")
+                .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+                .env_remove("ANTIGRAVITY_GEMINI_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| panic!("spawn {shell}: {e}"));
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(&req).unwrap())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "python probe via {shell} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_remote_transcript_response(&stdout)
+                .unwrap_or_else(|| panic!("unexpected probe output via {shell}: {stdout}"))
+        };
+
+        let first = run_probe_via("/bin/sh", "");
+        let fp = match first {
+            RemoteTranscriptResult::Data {
+                format,
+                fingerprint,
+                artifact_dir,
+                raw_text,
+                ..
+            } => {
+                assert_eq!(format, "antigravity");
+                assert!(fingerprint.starts_with("rjsonl:"));
+                assert!(artifact_dir.unwrap_or_default().ends_with("conv-abc-123"));
+                assert!(raw_text.contains("hello remote"));
+                fingerprint
+            }
+            other => panic!("expected Data, got {other:?}"),
+        };
+
+        // Second call with matching fingerprint must short-circuit with zero body bytes!
+        let second = run_probe_via("/bin/sh", &fp);
+        match second {
+            RemoteTranscriptResult::Unchanged { fingerprint, .. } => {
+                assert_eq!(fingerprint, fp);
+            }
+            other => panic!("expected Unchanged, got {other:?}"),
+        }
+
+        // Verify non-POSIX `tcsh` executes the single-line base64 probe cleanly too.
+        if Path::new("/bin/tcsh").exists() {
+            let tcsh_res = run_probe_via("/bin/tcsh", &fp);
+            assert!(matches!(tcsh_res, RemoteTranscriptResult::Unchanged { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_disconnect_prevents_auto_reconnect_and_fences_connect_gen() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = RemoteMachineConfig {
+            host: "gpu-box".to_string(),
+            label: "GPU Box".to_string(),
+            auto_connect: true,
+            remote_bin: None,
+            last_connected_at: None,
+        };
+        save_remote_machines_config(tmp.path(), &[cfg]).unwrap();
+        let mgr = Arc::new(RemoteMachineManager::new(tmp.path().to_path_buf()));
+
+        assert!(mgr.is_host_registered("gpu-box").await);
+        assert!(!mgr.is_host_registered("unconfigured-host").await);
+        assert!(!mgr.is_host_connected("gpu-box").await);
+        assert!(!mgr.is_connected_cli_host("gpu-box").await);
+
+        // Simulate connected CLI state and verify disconnect bumps `connect_gen`
+        // and sets `manually_disconnected`, preventing auto-connect from undoing it.
+        let gen_before = {
+            let mut map = mgr.machines.write().await;
+            let rt = map.get_mut("gpu-box").unwrap();
+            rt.status = "connected".to_string();
+            rt.mode = "cli".to_string();
+            rt.connect_gen
+        };
+        assert!(mgr.is_host_connected("gpu-box").await);
+        assert!(mgr.is_connected_cli_host("gpu-box").await);
+
+        let st = mgr.disconnect_machine("gpu-box").await.unwrap();
+        assert_eq!(st.status, "disconnected");
+        assert!(!mgr.is_host_connected("gpu-box").await);
+        assert!(!mgr.is_connected_cli_host("gpu-box").await);
+
+        {
+            let map = mgr.machines.read().await;
+            let rt = map.get("gpu-box").unwrap();
+            assert!(rt.manually_disconnected);
+            assert_eq!(rt.connect_gen, gen_before + 1);
+        }
+
+        // Background auto-connect must skip manually disconnected machines.
+        assert!(!mgr.auto_connect_enabled_machines().await);
+        assert_eq!(mgr.list_statuses().await[0].status, "disconnected");
+
+        // Removing clears registration and group_labels cache.
+        mgr.remove_machine("gpu-box").await;
+        assert!(!mgr.is_host_registered("gpu-box").await);
+        assert!(mgr.group_labels.lock().unwrap().get("gpu-box").is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_tokio_runner_kills_on_timeout_and_streams_large_stdin() {
+        // 1. Timeout kills hanging child promptly without leaking.
+        let started = Instant::now();
+        let timeout_res = run_tokio_command_bounded(
+            "/bin/sh",
+            &["-c".into(), "sleep 30".into()],
+            None,
+            Duration::from_millis(120),
+            4096,
+        )
+        .await;
+        assert!(timeout_res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // 2. Large >64 KiB stdin never deadlocks and stdout cap strictly bounds memory.
+        let big_stdin = vec![b'x'; 128 * 1024];
+        let cap = run_tokio_command_bounded(
+            "/bin/cat",
+            &[],
+            Some(&big_stdin),
+            Duration::from_secs(5),
+            16 * 1024,
+        )
+        .await
+        .expect("cat with 128 KiB stdin");
+        assert!(cap.status.success());
+        assert_eq!(cap.stdout.len(), 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn transcript_probe_guards_disconnected_hosts_and_singleflight_inflight() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = RemoteMachineConfig {
+            host: "gpu-box".to_string(),
+            label: "GPU Box".to_string(),
+            auto_connect: true,
+            remote_bin: None,
+            last_connected_at: None,
+        };
+        save_remote_machines_config(tmp.path(), &[cfg]).unwrap();
+        let mgr = RemoteMachineManager::new(tmp.path().to_path_buf());
+
+        // Disconnected and unregistered hosts never spawn SSH.
+        assert!(mgr
+            .fetch_remote_transcript(
+                "gpu-box", "sess-1", "claude", "/repo", None, None, None, 65536
+            )
+            .await
+            .is_none());
+        assert!(mgr
+            .fetch_remote_transcript(
+                "unknown-host",
+                "sess-1",
+                "claude",
+                "/repo",
+                None,
+                None,
+                None,
+                65536
+            )
+            .await
+            .is_none());
+
+        // When connected and a probe lock is already held, a subsequent poll with
+        // `since_fp_base` short-circuits immediately as `InFlight` without spawning SSH.
+        {
+            let mut map = mgr.machines.write().await;
+            let rt = map.get_mut("gpu-box").unwrap();
+            rt.status = "connected".to_string();
+            rt.mode = "cli".to_string();
+        }
+        let lock = mgr.get_or_create_transcript_lock("gpu-box", "sess-1");
+        let _held = lock.lock_owned().await;
+        let res = mgr
+            .fetch_remote_transcript(
+                "gpu-box",
+                "sess-1",
+                "claude",
+                "/repo",
+                None,
+                None,
+                Some("rjsonl:prev:1:10"),
+                65536,
+            )
+            .await;
+        assert_eq!(res, Some(RemoteTranscriptResult::InFlight));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_path_uses_owner_verified_0700_dir_under_macos_sun_path_limit() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let cp = ssh_control_path().expect("unix control path");
+        assert!(cp.ends_with("/%C"));
+        // `%C` expands to 40 hex chars; total path must stay well under macOS 104B limit.
+        let expanded_len = cp.len() - 2 + 40;
+        assert!(expanded_len < 104, "expanded path too long: {expanded_len}");
+        let dir = Path::new(&cp).parent().unwrap();
+        let meta = fs::symlink_metadata(dir).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    }
+}

@@ -2432,9 +2432,25 @@ pub async fn load_session_chat_timeline(
     let app_dir = bridge.app_dir().to_path_buf();
 
     // Resolve live session metadata from daemon, falling back to disk cache.
-    let (session_meta, from_disk_fallback) = match bridge.list_sessions(Some("all")).await {
-        Ok(env) => (env.sessions.into_iter().find(|s| s.id == session_id), false),
-        Err(_) => (bridge.lookup_session_from_disk(session_id), true),
+    // - For synced remote-machine sessions, prefer the in-memory cached snapshot
+    //   (kept fresh by `list_sessions`).
+    // - For local sessions, query ONLY the local daemon (`list_local_sessions`)
+    //   so local chat polling never fans out across remote SSH hosts!
+    let is_remote_synced = crate::remote_machines::parse_remote_session_id(session_id).is_some();
+    let (session_meta, from_disk_fallback) = if is_remote_synced {
+        if let Some(cached) = bridge.lookup_session_from_disk(session_id) {
+            (Some(cached), false)
+        } else {
+            match bridge.list_sessions(Some("all")).await {
+                Ok(env) => (env.sessions.into_iter().find(|s| s.id == session_id), false),
+                Err(_) => (None, true),
+            }
+        }
+    } else {
+        match bridge.list_local_sessions(Some("all")).await {
+            Ok(env) => (env.sessions.into_iter().find(|s| s.id == session_id), false),
+            Err(_) => (bridge.lookup_session_from_disk(session_id), true),
+        }
     };
 
     let view_mode = session_meta
@@ -2442,7 +2458,7 @@ pub async fn load_session_chat_timeline(
         .map(|s| s.view.clone())
         .unwrap_or_else(|| "terminal".to_string());
     let is_structured = view_mode.eq_ignore_ascii_case("structured");
-    let is_ssh = session_meta.as_ref().is_some_and(|s| s.ssh_host.is_some());
+    let is_ssh = is_remote_synced || session_meta.as_ref().is_some_and(|s| s.ssh_host.is_some());
     let meta_status = session_meta.as_ref().map(|s| s.status.as_str());
     let session_blocked_or_stopped = is_blocked_or_stopped_status(meta_status);
     let live_hook = if !is_ssh {
@@ -2588,6 +2604,139 @@ pub async fn load_session_chat_timeline(
                     timeline.clone(),
                 );
                 return timeline;
+            }
+        }
+    } else if is_remote_synced {
+        // 2b. Synced remote-machine session -> fetch native on-disk JSONL
+        // transcript over multiplexed SSH with zero-byte unchanged short-circuit
+        // so Antigravity / Claude / Codex / Gemini render rich chat cards!
+        let tool = session_meta
+            .as_ref()
+            .map(|s| s.tool.clone())
+            .unwrap_or_default();
+        let project_path = session_meta
+            .as_ref()
+            .map(|s| s.project_path.clone())
+            .unwrap_or_default();
+        let acp_sid = session_meta.as_ref().and_then(|s| s.acp_session_id.clone());
+        let prev_fp_pair = since_fingerprint.map(strip_in_progress_fp_suffix);
+        let prev_fp_base = prev_fp_pair.map(|(base, _)| base);
+        let prev_in_progress = prev_fp_pair.map(|(_, p)| p).unwrap_or(false);
+
+        if let Some(remote_res) = bridge
+            .fetch_remote_transcript(
+                session_id,
+                &tool,
+                &project_path,
+                acp_sid.as_deref(),
+                session_artifact_dir.as_deref(),
+                prev_fp_base,
+                MAX_TRANSCRIPT_TAIL_BYTES,
+            )
+            .await
+        {
+            let hook_flag = |st: Option<&str>| -> (bool, bool) {
+                match st.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                    Some("running" | "thinking" | "working" | "starting") => (true, false),
+                    Some("waiting" | "idle" | "stopped" | "error") => (false, true),
+                    _ => (false, false),
+                }
+            };
+
+            match remote_res {
+                crate::remote_machines::RemoteTranscriptResult::InFlight => {
+                    let effective_running =
+                        !session_blocked_or_stopped && (agent_running || prev_in_progress);
+                    let fp_out = since_fingerprint.unwrap_or_default().to_string();
+                    return SessionChatTimeline {
+                        session_id: session_id.to_string(),
+                        source: "jsonl".to_string(),
+                        view_mode,
+                        fingerprint: fp_out,
+                        unchanged: true,
+                        items: Vec::new(),
+                        can_send_acp: false,
+                        can_cancel: false,
+                        agent_running: effective_running,
+                        artifact_dir: session_artifact_dir,
+                        transcript_path: None,
+                        saved_at_ms: None,
+                    };
+                }
+                crate::remote_machines::RemoteTranscriptResult::Unchanged {
+                    fingerprint,
+                    transcript_path,
+                    artifact_dir,
+                    hook_status,
+                } => {
+                    let (hook_running, hook_not_running) = hook_flag(hook_status.as_deref());
+                    let effective_running = !session_blocked_or_stopped
+                        && !hook_not_running
+                        && (agent_running || hook_running || prev_in_progress);
+                    let fp_out = since_fingerprint.map(str::to_string).unwrap_or_else(|| {
+                        format!("{fingerprint}:p{}", if prev_in_progress { 1 } else { 0 })
+                    });
+                    return SessionChatTimeline {
+                        session_id: session_id.to_string(),
+                        source: "jsonl".to_string(),
+                        view_mode,
+                        fingerprint: fp_out,
+                        unchanged: true,
+                        items: Vec::new(),
+                        can_send_acp: false,
+                        can_cancel: false,
+                        agent_running: effective_running,
+                        artifact_dir: artifact_dir.or(session_artifact_dir),
+                        transcript_path: Some(transcript_path).filter(|s| !s.is_empty()),
+                        saved_at_ms: None,
+                    };
+                }
+                crate::remote_machines::RemoteTranscriptResult::Data {
+                    format,
+                    fingerprint,
+                    transcript_path,
+                    artifact_dir,
+                    hook_status,
+                    raw_text,
+                } => {
+                    let items = match format.as_str() {
+                        "antigravity" => parse_antigravity_jsonl(&raw_text, eff_limit),
+                        "claude" => parse_claude_jsonl(&raw_text, eff_limit),
+                        "codex" => parse_codex_jsonl(&raw_text, eff_limit),
+                        "gemini" => parse_gemini_json(&raw_text, eff_limit),
+                        _ => Vec::new(),
+                    };
+                    if !items.is_empty() {
+                        let has_in_progress = timeline_has_in_progress_step(&items);
+                        let (hook_running, hook_not_running) = hook_flag(hook_status.as_deref());
+                        let effective_running = !session_blocked_or_stopped
+                            && !hook_not_running
+                            && (agent_running || hook_running || has_in_progress);
+                        let fp_out =
+                            format!("{fingerprint}:p{}", if has_in_progress { 1 } else { 0 });
+                        let timeline = SessionChatTimeline {
+                            session_id: session_id.to_string(),
+                            source: "jsonl".to_string(),
+                            view_mode,
+                            fingerprint: fp_out,
+                            unchanged: false,
+                            items,
+                            can_send_acp: false,
+                            can_cancel: false,
+                            agent_running: effective_running,
+                            artifact_dir: artifact_dir.or(session_artifact_dir),
+                            transcript_path: Some(transcript_path).filter(|s| !s.is_empty()),
+                            saved_at_ms: None,
+                        };
+                        resume_state::save_cached_chat_history_async(
+                            app_dir.clone(),
+                            session_id.to_string(),
+                            timeline.clone(),
+                        );
+                        return timeline;
+                    }
+                }
+                crate::remote_machines::RemoteTranscriptResult::None { .. } => {}
             }
         }
     }

@@ -28,6 +28,10 @@ use crate::models::{
 };
 use crate::mux_native::PaneStatusMeta;
 use crate::pty_pool::{CONTAINER_TERMINAL_PREFIX, SESSION_PREFIX, TERMINAL_PREFIX, TOOL_PREFIX};
+use crate::remote_machines::{
+    parse_remote_session_id, rewrite_remote_session_api_path, tag_remote_session_with_group,
+    RemoteMachineManager, RemoteTranscriptResult,
+};
 
 const DEFAULT_DAEMON_PORT: u16 = 8080;
 const LOOPBACK_PING_TIMEOUT: Duration = Duration::from_millis(450);
@@ -52,10 +56,22 @@ pub struct GatoBridge {
     endpoint: RwLock<Option<DaemonEndpoint>>,
     daemon_start_lock: AsyncMutex<()>,
     last_spawn_failure: RwLock<Option<(Instant, String)>>,
+    remote_machines: Option<Arc<RemoteMachineManager>>,
 }
 
 impl GatoBridge {
     pub fn new(app_dir: PathBuf) -> Self {
+        Self::new_inner(app_dir, None)
+    }
+
+    pub fn with_remote_machines(
+        app_dir: PathBuf,
+        remote_machines: Arc<RemoteMachineManager>,
+    ) -> Self {
+        Self::new_inner(app_dir, Some(remote_machines))
+    }
+
+    fn new_inner(app_dir: PathBuf, remote_machines: Option<Arc<RemoteMachineManager>>) -> Self {
         let client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(20))
@@ -69,7 +85,28 @@ impl GatoBridge {
             endpoint: RwLock::new(None),
             daemon_start_lock: AsyncMutex::new(()),
             last_spawn_failure: RwLock::new(None),
+            remote_machines,
         }
+    }
+
+    fn maybe_tag_remote_session(&self, requested_id: &str, session: GatoSession) -> GatoSession {
+        if let Some((host, _)) = parse_remote_session_id(requested_id) {
+            let group_label = self
+                .remote_machines
+                .as_ref()
+                .map(|m| m.group_label_for_host(&host));
+            tag_remote_session_with_group(&host, group_label.as_deref(), session)
+        } else {
+            session
+        }
+    }
+
+    fn remote_cached_profile(&self, composite_id: &str) -> Option<String> {
+        self.remote_machines
+            .as_ref()
+            .and_then(|m| m.lookup_cached_session(composite_id))
+            .map(|s| s.profile)
+            .filter(|p| !p.trim().is_empty())
     }
 
     pub fn app_dir(&self) -> &Path {
@@ -362,6 +399,31 @@ impl GatoBridge {
         path: &str,
         body: Option<&B>,
     ) -> Result<Response> {
+        // Transparently route remote-synced session calls (`/api/sessions/remote::<host>::<id>/...`)
+        // through the connected remote machine's SSH-tunneled `gato serve` daemon!
+        if let Some((host, remote_path)) = rewrite_remote_session_api_path(path) {
+            let mgr = self
+                .remote_machines
+                .as_ref()
+                .ok_or_else(|| anyhow!("Remote machine manager unavailable for host '{host}'"))?;
+            let ep = mgr.get_endpoint_for_host(&host).await.ok_or_else(|| {
+                anyhow!(
+                    "Remote machine '{host}' is not connected via daemon tunnel; reconnect in Remote Machines"
+                )
+            })?;
+            let url = format!("{}{}", ep.base_url, remote_path);
+            let mut req = self.client.request(method.clone(), &url);
+            if let Some(ref tok) = ep.token {
+                req = req.bearer_auth(tok);
+            }
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            return req.send().await.with_context(|| {
+                format!("Remote HTTP request to '{host}' failed: {method} {remote_path}")
+            });
+        }
+
         // Fast path: reuse cached daemon endpoint directly with ZERO extra
         // `GET /api/about` round-trip. Transport errors clear cache and reconnect below.
         let ep = match self.endpoint.read().await.clone() {
@@ -473,15 +535,81 @@ impl GatoBridge {
     // Session Operations
     // ========================================================================
 
-    pub async fn list_sessions(&self, state: Option<&str>) -> Result<SessionsEnvelope> {
-        let path = match state.map(str::trim).filter(|s| !s.is_empty()) {
+    /// Fetch sessions from ONLY the local `gato serve` daemon (zero remote SSH/tunnel fan-out).
+    pub async fn list_local_sessions(&self, state: Option<&str>) -> Result<SessionsEnvelope> {
+        let normalized_state = state.map(str::trim).filter(|s| !s.is_empty());
+        let path = match normalized_state {
             Some(st) => format!("/api/sessions?state={}", url_encode(st)),
             None => "/api/sessions?state=all".to_string(),
         };
         self.get_json(&path).await
     }
 
+    pub async fn list_sessions(&self, state: Option<&str>) -> Result<SessionsEnvelope> {
+        let normalized_state = state.map(str::trim).filter(|s| !s.is_empty());
+        let mut env: SessionsEnvelope = self.list_local_sessions(normalized_state).await?;
+        if let Some(ref mgr) = self.remote_machines {
+            let remote_sessions = mgr.fetch_all_connected_sessions().await;
+            for sess in remote_sessions {
+                let keep = match normalized_state {
+                    Some("live") => sess.trashed_at.is_none() && sess.archived_at.is_none(),
+                    Some("trashed") => sess.trashed_at.is_some(),
+                    _ => true,
+                };
+                if keep && !env.sessions.iter().any(|s| s.id == sess.id) {
+                    env.sessions.push(sess);
+                }
+            }
+        }
+        Ok(env)
+    }
+
     pub async fn create_session(&self, payload: &CreateSessionPayload) -> Result<GatoSession> {
+        // If the user targets a connected remote machine, create a native `gato`
+        // session directly on that remote machine so it appears seamlessly in
+        // both remote TUI and local Desktop GUI!
+        if let (Some(ref mgr), Some(host)) = (
+            &self.remote_machines,
+            payload
+                .ssh_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            if let Some(ep) = mgr.get_endpoint_for_host(host).await {
+                let mut remote_payload = payload.clone();
+                remote_payload.ssh_host = None;
+                remote_payload.ssh_remote_tmux = false;
+                let url = format!("{}/api/sessions", ep.base_url);
+                let mut req = self.client.post(&url).json(&remote_payload);
+                if let Some(ref tok) = ep.token {
+                    req = req.bearer_auth(tok);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .with_context(|| format!("Remote create_session on '{host}' failed"))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    let (_, msg) = extract_error_code_and_message(&text);
+                    bail!(
+                        "Remote '{host}' POST /api/sessions failed ({status}): {}",
+                        msg.unwrap_or(text)
+                    );
+                }
+                let created: GatoSession = serde_json::from_str(&text).with_context(|| {
+                    format!("Invalid JSON from remote '{host}' POST /api/sessions")
+                })?;
+                let group_label = mgr.group_label_for_host(host);
+                return Ok(tag_remote_session_with_group(
+                    host,
+                    Some(&group_label),
+                    created,
+                ));
+            }
+        }
+
         self.request_json(Method::POST, "/api/sessions", Some(payload))
             .await
     }
@@ -510,16 +638,67 @@ impl GatoBridge {
     }
 
     pub async fn start_session(&self, id: &str) -> Result<GatoSession> {
-        self.post_empty_json(&format!("/api/sessions/{}/start", url_encode(id)))
-            .await
+        if let (Some(ref mgr), Some((host, remote_id))) =
+            (&self.remote_machines, parse_remote_session_id(id))
+        {
+            if mgr.is_connected_cli_host(&host).await {
+                let profile = self.remote_cached_profile(id);
+                mgr.cli_session_action(&host, &remote_id, profile.as_deref(), "start")
+                    .await?;
+                if let Some(mut cached) = mgr.lookup_cached_session(id) {
+                    cached.status = "Running".to_string();
+                    return Ok(cached);
+                }
+                return Ok(GatoSession {
+                    id: id.to_string(),
+                    status: "Running".to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+        let s = self
+            .post_empty_json(&format!("/api/sessions/{}/start", url_encode(id)))
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn stop_session(&self, id: &str) -> Result<GatoSession> {
-        self.post_empty_json(&format!("/api/sessions/{}/stop", url_encode(id)))
-            .await
+        if let (Some(ref mgr), Some((host, remote_id))) =
+            (&self.remote_machines, parse_remote_session_id(id))
+        {
+            if mgr.is_connected_cli_host(&host).await {
+                let profile = self.remote_cached_profile(id);
+                mgr.cli_session_action(&host, &remote_id, profile.as_deref(), "stop")
+                    .await?;
+                if let Some(mut cached) = mgr.lookup_cached_session(id) {
+                    cached.status = "Stopped".to_string();
+                    return Ok(cached);
+                }
+                return Ok(GatoSession {
+                    id: id.to_string(),
+                    status: "Stopped".to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+        let s = self
+            .post_empty_json(&format!("/api/sessions/{}/stop", url_encode(id)))
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn ensure_session(&self, id: &str) -> Result<serde_json::Value> {
+        if let (Some(ref mgr), Some((host, remote_id))) =
+            (&self.remote_machines, parse_remote_session_id(id))
+        {
+            if mgr.is_connected_cli_host(&host).await {
+                let profile = self.remote_cached_profile(id);
+                let _ = mgr
+                    .cli_session_action(&host, &remote_id, profile.as_deref(), "start")
+                    .await;
+                return Ok(serde_json::json!({ "ok": true, "mode": "cli" }));
+            }
+        }
         self.post_empty_json(&format!("/api/sessions/{}/ensure", url_encode(id)))
             .await
     }
@@ -534,12 +713,14 @@ impl GatoBridge {
             "title": title,
             "rename_branch": rename_branch,
         });
-        self.request_json(
-            Method::PATCH,
-            &format!("/api/sessions/{}", url_encode(id)),
-            Some(&body),
-        )
-        .await
+        let s = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/sessions/{}", url_encode(id)),
+                Some(&body),
+            )
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn delete_session(
@@ -557,17 +738,21 @@ impl GatoBridge {
 
     pub async fn trash_session(&self, id: &str, kill_pane: bool) -> Result<GatoSession> {
         let body = serde_json::json!({ "kill_pane": kill_pane });
-        self.request_json(
-            Method::POST,
-            &format!("/api/sessions/{}/trash", url_encode(id)),
-            Some(&body),
-        )
-        .await
+        let s = self
+            .request_json(
+                Method::POST,
+                &format!("/api/sessions/{}/trash", url_encode(id)),
+                Some(&body),
+            )
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn restore_session(&self, id: &str) -> Result<GatoSession> {
-        self.post_empty_json(&format!("/api/sessions/{}/restore", url_encode(id)))
-            .await
+        let s = self
+            .post_empty_json(&format!("/api/sessions/{}/restore", url_encode(id)))
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn archive_session(
@@ -580,52 +765,62 @@ impl GatoBridge {
             "archived": archived,
             "kill_pane": kill_pane,
         });
-        self.request_json(
-            Method::PATCH,
-            &format!("/api/sessions/{}/archive", url_encode(id)),
-            Some(&body),
-        )
-        .await
+        let s = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/sessions/{}/archive", url_encode(id)),
+                Some(&body),
+            )
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn snooze_session(&self, id: &str, minutes: Option<u32>) -> Result<GatoSession> {
         let body = serde_json::json!({ "minutes": minutes });
-        self.request_json(
-            Method::PATCH,
-            &format!("/api/sessions/{}/snooze", url_encode(id)),
-            Some(&body),
-        )
-        .await
+        let s = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/sessions/{}/snooze", url_encode(id)),
+                Some(&body),
+            )
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn toggle_unread(&self, id: &str, unread: bool) -> Result<GatoSession> {
         let body = serde_json::json!({ "unread": unread });
-        self.request_json(
-            Method::PATCH,
-            &format!("/api/sessions/{}/unread", url_encode(id)),
-            Some(&body),
-        )
-        .await
+        let s = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/sessions/{}/unread", url_encode(id)),
+                Some(&body),
+            )
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn pin_session(&self, id: &str, pinned: bool) -> Result<GatoSession> {
         let body = serde_json::json!({ "pinned": pinned });
-        self.request_json(
-            Method::PATCH,
-            &format!("/api/sessions/{}/pin", url_encode(id)),
-            Some(&body),
-        )
-        .await
+        let s = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/sessions/{}/pin", url_encode(id)),
+                Some(&body),
+            )
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn set_session_color(&self, id: &str, color: Option<&str>) -> Result<GatoSession> {
         let body = serde_json::json!({ "color": color });
-        self.request_json(
-            Method::PATCH,
-            &format!("/api/sessions/{}/color", url_encode(id)),
-            Some(&body),
-        )
-        .await
+        let s = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/sessions/{}/color", url_encode(id)),
+                Some(&body),
+            )
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn send_session_input(
@@ -634,6 +829,16 @@ impl GatoBridge {
         message: &str,
         revive: bool,
     ) -> Result<serde_json::Value> {
+        if let (Some(ref mgr), Some((host, remote_id))) =
+            (&self.remote_machines, parse_remote_session_id(id))
+        {
+            if mgr.is_connected_cli_host(&host).await {
+                let profile = self.remote_cached_profile(id);
+                return mgr
+                    .cli_send_session_input(&host, &remote_id, profile.as_deref(), message, revive)
+                    .await;
+            }
+        }
         let body = serde_json::json!({
             "message": message,
             "revive": revive,
@@ -692,12 +897,14 @@ impl GatoBridge {
             "base_branch": base,
             "repo": repo,
         });
-        self.request_json(
-            Method::PATCH,
-            &format!("/api/sessions/{}/diff-base", url_encode(id)),
-            Some(&body),
-        )
-        .await
+        let s = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/sessions/{}/diff-base", url_encode(id)),
+                Some(&body),
+            )
+            .await?;
+        Ok(self.maybe_tag_remote_session(id, s))
     }
 
     pub async fn fork_session(
@@ -705,8 +912,11 @@ impl GatoBridge {
         source_id: &str,
         title: Option<String>,
     ) -> Result<GatoSession> {
-        // Look up the source session to determine eligibility and fork mode.
-        let envelope = self.list_sessions(Some("all")).await?;
+        if parse_remote_session_id(source_id).is_some() {
+            bail!("Cannot fork Remote SSH session '{source_id}'. Forking is only supported for local sessions.");
+        }
+        // Look up the source session locally without fanning out to remote SSH hosts.
+        let envelope = self.list_local_sessions(Some("all")).await?;
         let source = envelope
             .sessions
             .iter()
@@ -822,10 +1032,10 @@ impl GatoBridge {
             );
         }
 
-        // Poll daemon list up to 5s (25 × 200ms) for the newly forked session
-        // to appear after `gato serve`'s disk reload.
+        // Poll local daemon list up to 5s (25 × 200ms) for the newly forked session
+        // to appear after `gato serve`'s disk reload (zero remote SSH fan-out).
         for _ in 0..25 {
-            if let Ok(updated) = self.list_sessions(Some("all")).await {
+            if let Ok(updated) = self.list_local_sessions(Some("all")).await {
                 if let Some(created) = pick_newly_forked_session(
                     updated.sessions,
                     existing_ids,
@@ -916,6 +1126,16 @@ impl GatoBridge {
     ) -> Result<SessionOutputResponse> {
         let lines = lines.unwrap_or(200).clamp(1, 2000);
         let fmt = format.unwrap_or("text");
+        if let (Some(ref mgr), Some((host, remote_id))) =
+            (&self.remote_machines, parse_remote_session_id(id))
+        {
+            if mgr.is_connected_cli_host(&host).await {
+                let profile = self.remote_cached_profile(id);
+                return mgr
+                    .cli_get_session_output(&host, &remote_id, profile.as_deref(), lines, fmt)
+                    .await;
+            }
+        }
         self.get_json(&format!(
             "/api/sessions/{}/output?lines={lines}&format={}",
             url_encode(id),
@@ -1220,6 +1440,16 @@ impl GatoBridge {
         prompt: &str,
         images: Option<&[AcpPromptImage]>,
     ) -> Result<serde_json::Value> {
+        if let (Some(ref mgr), Some((host, remote_id))) =
+            (&self.remote_machines, parse_remote_session_id(id))
+        {
+            if mgr.is_connected_cli_host(&host).await {
+                let profile = self.remote_cached_profile(id);
+                return mgr
+                    .cli_send_session_input(&host, &remote_id, profile.as_deref(), prompt, true)
+                    .await;
+            }
+        }
         let attachments: Vec<serde_json::Value> = images
             .unwrap_or(&[])
             .iter()
@@ -1330,10 +1560,42 @@ impl GatoBridge {
     /// Look up a single session's metadata from disk (`<app_dir>/profiles/*/sessions.json`),
     /// used as a fallback by `DirectPty` when launching an agent without daemon/tmux.
     pub fn lookup_session_from_disk(&self, session_id: &str) -> Option<GatoSession> {
+        if parse_remote_session_id(session_id).is_some() {
+            if let Some(ref mgr) = self.remote_machines {
+                return mgr.lookup_cached_session(session_id);
+            }
+            return None;
+        }
         read_sessions_from_disk(&self.app_dir)
             .sessions
             .into_iter()
             .find(|s| s.id == session_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_remote_transcript(
+        &self,
+        session_id: &str,
+        tool: &str,
+        project_path: &str,
+        acp_session_id: Option<&str>,
+        artifact_dir: Option<&str>,
+        since_fp_base: Option<&str>,
+        max_bytes: u64,
+    ) -> Option<RemoteTranscriptResult> {
+        let (host, remote_id) = parse_remote_session_id(session_id)?;
+        let mgr = self.remote_machines.as_ref()?;
+        mgr.fetch_remote_transcript(
+            &host,
+            &remote_id,
+            tool,
+            project_path,
+            acp_session_id,
+            artifact_dir,
+            since_fp_base,
+            max_bytes,
+        )
+        .await
     }
 }
 

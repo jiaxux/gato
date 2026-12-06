@@ -15,6 +15,7 @@ pub mod models;
 pub mod mux_native;
 pub mod notif_icons;
 pub mod pty_pool;
+pub mod remote_machines;
 pub mod resume_state;
 pub mod session_snapshots;
 pub mod slash_commands;
@@ -25,23 +26,27 @@ pub mod workspace_ops;
 use std::sync::Arc;
 
 use tauri::ipc::Channel;
-use tauri::{Manager, RunEvent, State};
+use tauri::{Emitter, Manager, RunEvent, State};
 
 use crate::bridge::{GatoBridge, SharedBridge};
 use crate::models::{
     AcpPromptImage, AgentInfo, AppBootstrapInfo, ChatMessagesResponse, ChatPeersResponse,
     CreateSessionPayload, DeleteSessionOptions, DiffFileContent, DiffFilesResponse, GatoSession,
     InstructChatPayload, InstructChatResponse, LocalMediaInfo, ProfileInfo, PtyAttachResult,
-    PtyEvent, PtyPaneKind, SendChatPayload, SendChatResponse, SessionChatTimeline,
-    SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse, SessionsEnvelope,
-    SshHostEntry, ThemePalette, ThemeSummary, WorkspaceMediaEntry,
+    PtyEvent, PtyPaneKind, RemoteMachineStatus, SendChatPayload, SendChatResponse,
+    SessionChatTimeline, SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse,
+    SessionsEnvelope, SshHostEntry, ThemePalette, ThemeSummary, WorkspaceMediaEntry,
 };
 use crate::pty_pool::{AttachMode, AttachRequest, PtyPool, SharedPtyPool};
+use crate::remote_machines::{
+    build_remote_pty_command, parse_remote_session_id, RemoteMachineManager,
+};
 use crate::workspace_ops::{GitQuickStatus, ProjectAction};
 
 pub struct DesktopState {
     pub bridge: SharedBridge,
     pub pty_pool: SharedPtyPool,
+    pub remote_machines: Arc<RemoteMachineManager>,
     pub media_server: Option<media_protocol::MediaServerInfo>,
     _watcher: std::sync::Mutex<Option<watcher::WatcherGuard>>,
 }
@@ -200,6 +205,113 @@ async fn list_ssh_hosts(state: State<'_, DesktopState>) -> Result<Vec<SshHostEnt
 }
 
 // ============================================================================
+// Remote Machines (Auto-Connect & Auto-Sync Remote Gato Sessions over SSH)
+// ============================================================================
+
+#[tauri::command]
+async fn list_remote_machines(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<RemoteMachineStatus>, String> {
+    Ok(state.remote_machines.list_statuses().await)
+}
+
+#[tauri::command]
+async fn connect_remote_machine(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    host: String,
+    label: Option<String>,
+    auto_connect: Option<bool>,
+) -> Result<RemoteMachineStatus, String> {
+    let res = state
+        .remote_machines
+        .connect_machine(&host, label, auto_connect)
+        .await;
+    let statuses = state.remote_machines.list_statuses().await;
+    let _ = app.emit("gato:remote-machines-changed", &statuses);
+    let _ = app.emit(
+        "gato:sessions-changed",
+        serde_json::json!({ "reason": "remote-connect" }),
+    );
+    res.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn disconnect_remote_machine(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    host: String,
+) -> Result<RemoteMachineStatus, String> {
+    let trimmed = host.trim().to_string();
+    let res = state.remote_machines.disconnect_machine(&trimmed).await;
+    let prefix = format!("remote::{trimmed}::");
+    let pool = Arc::clone(&state.pty_pool);
+    let _ = tokio::task::spawn_blocking(move || pool.terminate_direct_for_prefix(&prefix)).await;
+    let statuses = state.remote_machines.list_statuses().await;
+    let _ = app.emit("gato:remote-machines-changed", &statuses);
+    let _ = app.emit(
+        "gato:sessions-changed",
+        serde_json::json!({ "reason": "remote-disconnect" }),
+    );
+    res.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remove_remote_machine(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    host: String,
+) -> Result<Vec<RemoteMachineStatus>, String> {
+    let trimmed = host.trim().to_string();
+    let statuses = state.remote_machines.remove_machine(&trimmed).await;
+    let prefix = format!("remote::{trimmed}::");
+    let pool = Arc::clone(&state.pty_pool);
+    let _ = tokio::task::spawn_blocking(move || pool.terminate_direct_for_prefix(&prefix)).await;
+    let _ = app.emit("gato:remote-machines-changed", &statuses);
+    let _ = app.emit(
+        "gato:sessions-changed",
+        serde_json::json!({ "reason": "remote-remove" }),
+    );
+    Ok(statuses)
+}
+
+#[tauri::command]
+async fn set_remote_machine_auto_connect(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    host: String,
+    auto_connect: bool,
+) -> Result<RemoteMachineStatus, String> {
+    let status = state
+        .remote_machines
+        .set_auto_connect(&host, auto_connect)
+        .await
+        .map_err(|e| e.to_string())?;
+    let statuses = state.remote_machines.list_statuses().await;
+    let _ = app.emit("gato:remote-machines-changed", &statuses);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn sync_remote_machines(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<RemoteMachineStatus>, String> {
+    let _ = state
+        .remote_machines
+        .auto_connect_enabled_machines_with_options(true)
+        .await;
+    let _ = state.remote_machines.fetch_all_connected_sessions().await;
+    let statuses = state.remote_machines.list_statuses().await;
+    let _ = app.emit("gato:remote-machines-changed", &statuses);
+    let _ = app.emit(
+        "gato:sessions-changed",
+        serde_json::json!({ "reason": "remote-sync" }),
+    );
+    Ok(statuses)
+}
+
+// ============================================================================
 // Sessions CRUD & Lifecycle
 // ============================================================================
 
@@ -218,10 +330,21 @@ async fn list_sessions(
                     .await
                     .ok()
                     .flatten();
-            let fallback = state
+            let mut fallback = state
                 .bridge
                 .fallback_read_sessions_from_disk_async(mux_panes)
                 .await;
+            let normalized_scope = scope.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            for sess in state.remote_machines.fetch_all_connected_sessions().await {
+                let keep = match normalized_scope {
+                    Some("live") => sess.trashed_at.is_none() && sess.archived_at.is_none(),
+                    Some("trashed") => sess.trashed_at.is_some(),
+                    _ => true,
+                };
+                if keep && !fallback.sessions.iter().any(|s| s.id == sess.id) {
+                    fallback.sessions.push(sess);
+                }
+            }
             if !fallback.sessions.is_empty() {
                 Ok(fallback)
             } else {
@@ -959,7 +1082,7 @@ async fn pty_attach(
 
     // Avoid spawning a blocking task just to construct `AttachRequest` when the
     // frontend already supplied `tool` (the 99% common case) or the slot is warm.
-    let req = if !already_warm && kind == PtyPaneKind::Agent && tool.is_none() {
+    let mut req = if !already_warm && kind == PtyPaneKind::Agent && tool.is_none() {
         let bridge_for_req = Arc::clone(&state.bridge);
         let sid_for_req = session_id.clone();
         tokio::task::spawn_blocking(move || {
@@ -1007,6 +1130,7 @@ async fn pty_attach(
                 ssh_host: resolved_ssh_host,
                 ssh_remote_tmux: resolved_ssh_remote_tmux,
                 profile: resolved_profile,
+                remote_attach_cmd: None,
             }
         })
         .await
@@ -1024,8 +1148,53 @@ async fn pty_attach(
             ssh_host,
             ssh_remote_tmux: ssh_remote_tmux.unwrap_or(false),
             profile,
+            remote_attach_cmd: None,
         }
     };
+
+    // Synced remote-machine sessions (`remote::<host>::<remote_id>`): attach
+    // directly over SSH PTY to the live `gato` session on that host (and support
+    // remote Shell and remote Lazygit panes in that session's working dir).
+    if let Some((remote_host, remote_id)) = parse_remote_session_id(&session_id) {
+        if !state.remote_machines.is_host_registered(&remote_host).await {
+            return Err(format!(
+                "Remote machine '{remote_host}' is not configured; connect it in Remote Machines"
+            ));
+        }
+        // Only run daemon `ensure_session` when connected in daemon mode (fast loopback HTTP);
+        // in CLI mode `build_remote_pty_command` already falls back to `gato session start`,
+        // avoiding a redundant blocking SSH round-trip before spawning the interactive PTY.
+        if !already_warm
+            && kind == PtyPaneKind::Agent
+            && state
+                .remote_machines
+                .get_endpoint_for_host(&remote_host)
+                .await
+                .is_some()
+        {
+            let _ = state.bridge.ensure_session(&session_id).await;
+        }
+        if let Some(cached) = state.remote_machines.lookup_cached_session(&session_id) {
+            if req.working_dir.trim().is_empty() {
+                req.working_dir = cached.project_path;
+            }
+            if req.profile.is_none() && !cached.profile.trim().is_empty() {
+                req.profile = Some(cached.profile);
+            }
+        }
+        let remote_bin = state
+            .remote_machines
+            .get_remote_bin_for_host(&remote_host)
+            .await;
+        req.ssh_host = Some(remote_host);
+        req.remote_attach_cmd = Some(build_remote_pty_command(
+            kind,
+            remote_bin.as_deref(),
+            &remote_id,
+            &req.working_dir,
+            req.profile.as_deref(),
+        ));
+    }
 
     // Single-pass live fast path: attach directly to warm pool OR any already-live
     // `gato __muxd` / `tmux` pane using cached single-round-trip `Metadata(all)`
@@ -1295,7 +1464,14 @@ pub fn run() {
             .join(".gato")
     });
 
-    let bridge = Arc::new(GatoBridge::new(app_dir.clone()));
+    let remote_machines = Arc::new(RemoteMachineManager::new(app_dir.clone()));
+    let remote_machines_for_boot = Arc::clone(&remote_machines);
+    let remote_machines_for_exit = Arc::clone(&remote_machines);
+
+    let bridge = Arc::new(GatoBridge::with_remote_machines(
+        app_dir.clone(),
+        Arc::clone(&remote_machines),
+    ));
     let bridge_for_warmup = Arc::clone(&bridge);
     let pty_pool = Arc::new(PtyPool::new(app_dir.clone()));
     let pty_pool_for_watcher = Arc::clone(&pty_pool);
@@ -1318,6 +1494,7 @@ pub fn run() {
     let state = DesktopState {
         bridge,
         pty_pool,
+        remote_machines,
         media_server: media_server_info,
         _watcher: std::sync::Mutex::new(None),
     };
@@ -1337,6 +1514,39 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let _ = bridge_for_warmup.ensure_daemon().await;
             });
+            // Non-blocking remote machine auto-connect on launch + periodic
+            // reconnect loop (recovers tunnels cleanly after laptop sleep).
+            let app_for_remote = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if remote_machines_for_boot
+                    .auto_connect_enabled_machines()
+                    .await
+                {
+                    let statuses = remote_machines_for_boot.list_statuses().await;
+                    let _ = app_for_remote.emit("gato:remote-machines-changed", &statuses);
+                    let _ = app_for_remote.emit(
+                        "gato:sessions-changed",
+                        serde_json::json!({ "reason": "remote-auto-connect" }),
+                    );
+                }
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if remote_machines_for_boot
+                        .auto_connect_enabled_machines()
+                        .await
+                    {
+                        let statuses = remote_machines_for_boot.list_statuses().await;
+                        let _ = app_for_remote.emit("gato:remote-machines-changed", &statuses);
+                        let _ = app_for_remote.emit(
+                            "gato:sessions-changed",
+                            serde_json::json!({ "reason": "remote-reconnect" }),
+                        );
+                    }
+                }
+            });
             let guard =
                 watcher::start_watcher(app.handle().clone(), app_dir.clone(), pty_pool_for_watcher);
             if let Ok(mut slot) = app.state::<DesktopState>()._watcher.lock() {
@@ -1352,6 +1562,12 @@ pub fn run() {
             list_available_themes,
             set_theme_preview,
             list_ssh_hosts,
+            list_remote_machines,
+            connect_remote_machine,
+            disconnect_remote_machine,
+            remove_remote_machine,
+            set_remote_machine_auto_connect,
+            sync_remote_machines,
             list_sessions,
             create_session,
             start_session,
@@ -1424,6 +1640,7 @@ pub fn run() {
                 std::time::Duration::from_millis(200),
             );
             pty_pool_for_exit.detach_all();
+            remote_machines_for_exit.disconnect_all_sync();
         }
         _ => {}
     });

@@ -92,6 +92,13 @@ pub struct GatoSession {
     pub ssh_host: Option<String>,
     #[serde(default)]
     pub ssh_remote_tmux: bool,
+    /// When populated, this session is live-synced from a connected remote
+    /// machine's `gato` instance (composite ID `remote::<host>::<remote_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_machine_host: Option<String>,
+    /// Raw session ID on the remote machine when synced via `RemoteMachineManager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_session_id: Option<String>,
     #[serde(default)]
     pub scratch: bool,
     #[serde(default)]
@@ -160,6 +167,44 @@ pub struct SessionsEnvelope {
     pub sessions: Vec<GatoSession>,
     #[serde(default)]
     pub workspace_ordering: Vec<String>,
+}
+
+/// Persisted configuration for a remote machine whose `gato` sessions can be
+/// auto-connected and auto-synced into Gato Desktop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteMachineConfig {
+    pub host: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected_at: Option<String>,
+}
+
+/// Live connection & sync status of a configured remote machine surfaced to the UI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteMachineStatus {
+    pub host: String,
+    pub label: String,
+    pub auto_connect: bool,
+    /// `"disconnected" | "connecting" | "connected" | "error"`
+    pub status: String,
+    /// `"daemon" | "cli" | "none"`
+    pub mode: String,
+    pub session_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Request payload for `POST /api/sessions` (Local, Worktree, Sandbox, Scratch,

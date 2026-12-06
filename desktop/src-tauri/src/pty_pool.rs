@@ -171,6 +171,9 @@ pub struct AttachRequest {
     pub ssh_host: Option<String>,
     pub ssh_remote_tmux: bool,
     pub profile: Option<String>,
+    /// Pre-built remote command for synced remote-machine sessions (executed via
+    /// `ssh -t ... -- <dest> <remote_attach_cmd>` in direct PTY mode).
+    pub remote_attach_cmd: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1476,7 +1479,7 @@ impl PtyPool {
         let pref = resolve_mux_preference(&cfg);
         let native_sock = mux_native::resolve_native_mux_socket(&self.app_dir);
 
-        if pref == MuxPreference::Direct {
+        if req.remote_attach_cmd.is_some() || pref == MuxPreference::Direct {
             return self.spawn_direct_pty(&req, &key, cols, rows, on_event, rt_handle);
         }
 
@@ -2584,6 +2587,49 @@ impl PtyPool {
         session_snapshots::load_snapshot(&self.app_dir, session_id, pane_kind.as_str())
     }
 
+    /// Explicitly detach/terminate all warm entries whose session ID begins
+    /// with `session_prefix` (used when disconnecting a remote machine so its
+    /// SSH PTY attach clients exit cleanly without affecting remote sessions).
+    pub fn terminate_direct_for_prefix(&self, session_prefix: &str) {
+        if session_prefix.is_empty() {
+            return;
+        }
+        let mut attach_targets = Vec::new();
+        let mut direct_targets = Vec::new();
+        {
+            let mut pool = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let attach_keys: Vec<String> = pool
+                .entries
+                .keys()
+                .filter(|k| k.starts_with(session_prefix))
+                .cloned()
+                .collect();
+            for k in attach_keys {
+                pool.lru.retain(|x| x != &k);
+                if let Some(p) = pool.entries.remove(&k) {
+                    attach_targets.push(p);
+                }
+            }
+            let direct_keys: Vec<String> = pool
+                .direct_entries
+                .keys()
+                .filter(|k| k.starts_with(session_prefix))
+                .cloned()
+                .collect();
+            for k in direct_keys {
+                if let Some(p) = pool.direct_entries.remove(&k) {
+                    direct_targets.push(p);
+                }
+            }
+        }
+        for p in attach_targets {
+            thread::spawn(move || p.detach_client());
+        }
+        for p in direct_targets {
+            thread::spawn(move || p.terminate_owned());
+        }
+    }
+
     /// Detach ALL attach clients (never touching `muxd` / `tmux` sessions) and
     /// cleanly terminate Desktop-owned `DirectPty` children synchronously on exit.
     pub fn detach_all(&self) {
@@ -2685,75 +2731,8 @@ fn shell_quote(val: &str) -> String {
     format!("'{}'", val.replace('\'', "'\\''"))
 }
 
-/// Validate and parse an SSH destination string (`host`, `user@host`,
-/// `user@host:2222`, `[::1]:2222`) into `(destination, optional_port)`.
-/// Rejects leading `-`, whitespace, and control characters to block OpenSSH
-/// option injection (`-oProxyCommand=...`).
 fn parse_ssh_destination(raw: &str) -> Result<(String, Option<u16>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("SSH host cannot be empty");
-    }
-    if trimmed.starts_with('-') {
-        bail!("Invalid SSH host '{trimmed}': cannot start with '-'");
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("Invalid SSH host '{trimmed}': contains whitespace or control characters");
-    }
-
-    let (user_prefix, host_and_port) = match trimmed.rsplit_once('@') {
-        Some((user, rest)) => {
-            if user.is_empty() || user.starts_with('-') {
-                bail!("Invalid SSH username in '{trimmed}'");
-            }
-            (Some(user), rest)
-        }
-        None => (None, trimmed),
-    };
-
-    let (host, port) = if let Some(after_open) = host_and_port.strip_prefix('[') {
-        let Some((addr, tail)) = after_open.split_once(']') else {
-            bail!("Invalid bracketed SSH host '{trimmed}'");
-        };
-        if addr.is_empty() || addr.starts_with('-') {
-            bail!("Invalid SSH host '{trimmed}'");
-        }
-        let port = if tail.is_empty() {
-            None
-        } else if let Some(port_str) = tail.strip_prefix(':') {
-            let p = port_str
-                .parse::<u16>()
-                .ok()
-                .filter(|&p| p > 0)
-                .ok_or_else(|| anyhow!("Invalid SSH port '{port_str}' in '{trimmed}'"))?;
-            Some(p)
-        } else {
-            bail!("Invalid SSH host suffix '{tail}' in '{trimmed}'");
-        };
-        (addr, port)
-    } else if host_and_port.matches(':').count() == 1 {
-        let (h, port_str) = host_and_port.split_once(':').unwrap();
-        if h.is_empty() || h.starts_with('-') {
-            bail!("Invalid SSH host '{trimmed}'");
-        }
-        let p = port_str
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| anyhow!("Invalid SSH port '{port_str}' in '{trimmed}'"))?;
-        (h, Some(p))
-    } else {
-        if host_and_port.is_empty() || host_and_port.starts_with('-') {
-            bail!("Invalid SSH host '{trimmed}'");
-        }
-        (host_and_port, None)
-    };
-
-    let dest = match user_prefix {
-        Some(u) => format!("{u}@{host}"),
-        None => host.to_string(),
-    };
-    Ok((dest, port))
+    crate::remote_machines::parse_ssh_destination(raw)
 }
 
 fn ensure_utf8_locale(cmd: &mut CommandBuilder) {
@@ -2772,6 +2751,45 @@ fn resolve_cmd_program(name: &str) -> String {
 }
 
 fn build_direct_command(req: &AttachRequest) -> Result<CommandBuilder> {
+    // Synced remote-machine sessions always attach over SSH PTY directly
+    // (Agent -> `gato session attach`, Terminal -> remote shell, Lazygit -> remote lazygit).
+    if let (Some(host), Some(remote_cmd)) = (
+        req.ssh_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        req.remote_attach_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let (dest, port) = parse_ssh_destination(host)?;
+        let mut b = CommandBuilder::new("ssh");
+        b.arg("-t");
+        b.arg("-o");
+        b.arg("ServerAliveInterval=15");
+        b.arg("-o");
+        b.arg("ServerAliveCountMax=3");
+        b.arg("-o");
+        b.arg("ControlMaster=no");
+        b.arg("-o");
+        b.arg("ControlPath=none");
+        if let Some(p) = port {
+            b.arg("-p");
+            b.arg(p.to_string());
+        }
+        b.arg("--");
+        b.arg(dest);
+        b.arg(remote_cmd);
+        b.env("PATH", env_path::enriched_path_os());
+        ensure_utf8_locale(&mut b);
+        b.env_remove("TMUX");
+        b.env_remove("TMUX_PANE");
+        b.env("TERM", "xterm-256color");
+        b.env("COLORTERM", "truecolor");
+        return Ok(b);
+    }
+
     let local_cwd = resolve_local_working_dir(&req.working_dir);
     let mut cmd = match req.pane_kind {
         PtyPaneKind::Lazygit => CommandBuilder::new(resolve_cmd_program("lazygit")),
@@ -3011,6 +3029,7 @@ mod tests {
             ssh_host: None,
             ssh_remote_tmux: false,
             profile: None,
+            remote_attach_cmd: None,
         };
         let key = make_pty_key(&req.session_id, req.pane_kind);
 
@@ -3157,6 +3176,7 @@ mod tests {
             ssh_host: Some("ubuntu@gpu-box:2222".into()),
             ssh_remote_tmux: false,
             profile: None,
+            remote_attach_cmd: None,
         };
         let cmd = build_direct_command(&req).expect("valid ssh request");
         let argv: Vec<String> = cmd
@@ -3175,9 +3195,35 @@ mod tests {
         // Option injection fails `build_direct_command`.
         let bad = AttachRequest {
             ssh_host: Some("-oProxyCommand=id".into()),
-            ..req
+            ..req.clone()
         };
         assert!(build_direct_command(&bad).is_err());
+
+        // Synced remote-machine attach uses `remote_attach_cmd` across Agent/Terminal/Lazygit.
+        let remote_lg = AttachRequest {
+            pane_kind: PtyPaneKind::Lazygit,
+            remote_attach_cmd: Some("exec lazygit".into()),
+            ..req
+        };
+        let remote_cmd = build_direct_command(&remote_lg).expect("remote lazygit ssh cmd");
+        let remote_argv: Vec<String> = remote_cmd
+            .get_argv()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remote_argv[0], "ssh");
+        assert!(remote_argv.contains(&"-t".to_string()));
+        assert!(remote_argv.contains(&"ServerAliveInterval=15".to_string()));
+        assert!(remote_argv.contains(&"2222".to_string()));
+        assert_eq!(remote_argv[remote_argv.len() - 3], "--");
+        assert_eq!(remote_argv[remote_argv.len() - 2], "ubuntu@gpu-box");
+        assert_eq!(remote_argv[remote_argv.len() - 1], "exec lazygit");
+
+        let bad_remote = AttachRequest {
+            ssh_host: Some("-oProxyCommand=id".into()),
+            ..remote_lg
+        };
+        assert!(build_direct_command(&bad_remote).is_err());
     }
 
     #[cfg(unix)]
@@ -3198,6 +3244,7 @@ mod tests {
             ssh_host: None,
             ssh_remote_tmux: false,
             profile: None,
+            remote_attach_cmd: None,
         };
         let key = make_pty_key(&req.session_id, req.pane_kind);
         pool.spawn_direct_pty(&req, &key, 80, 24, ch, None)
@@ -3306,6 +3353,7 @@ mod tests {
             ssh_host: None,
             ssh_remote_tmux: false,
             profile: None,
+            remote_attach_cmd: None,
         };
         let cmd = build_direct_command(&req).expect("direct command");
         let path_val = cmd
@@ -3491,6 +3539,7 @@ mod tests {
             ssh_host: None,
             ssh_remote_tmux: false,
             profile: None,
+            remote_attach_cmd: None,
         };
         let reattached = pool.attach(warm_req, ch2, None).expect("warm re-attach");
         assert!(reattached.reused_warm);
@@ -3587,6 +3636,7 @@ mod tests {
             ssh_host: None,
             ssh_remote_tmux: false,
             profile: None,
+            remote_attach_cmd: None,
         };
         let attached = direct_pool
             .attach(direct_req, Channel::new(|_| Ok(())), None)
@@ -3611,6 +3661,7 @@ mod tests {
                 ssh_host: None,
                 ssh_remote_tmux: false,
                 profile: None,
+                remote_attach_cmd: None,
             };
             let err = auto_pool
                 .attach(missing_req, Channel::new(|_| Ok(())), None)
