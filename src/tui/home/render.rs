@@ -937,9 +937,19 @@ fn capture_is_exhausted(cache_captured_lines: usize, requested_lines: usize) -> 
 ///
 /// Live-follow (`!frozen`) keeps `scroll_exceeds_cache`'s `CAPTURE_BUFFER`
 /// headroom so a few notches of scroll pre-fetch instead of re-capturing each
-/// tick. While frozen we already hold a full-scrollback snapshot, so the
-/// headroom is dropped and the test is exact: only a viewport that genuinely
-/// runs past the captured content (`visible_rows + offset`) forces a refresh.
+/// tick.
+///
+/// Reading starts frozen on the small live-edge capture. The offset is clamped
+/// to the lines already captured, so it can never run past them to ask for
+/// more: coming within the headroom of the top has to load the history
+/// instead. That stops once a capture returns fewer lines than it asked for
+/// (`cache_requested_lines`), because the pane then has no more. It never
+/// happens at offset 0, where a selection alone holds the snapshot and must not
+/// have newer output pulled in under it.
+///
+/// Otherwise the headroom is dropped while frozen and the test is exact: only a
+/// viewport that genuinely runs past the captured content (`visible_rows +
+/// offset`) forces a refresh.
 /// Keeping the headroom while frozen re-forks `capture-pane` every frame at the
 /// physical top of history, where the offset is clamped to
 /// `captured_lines - visible_rows` and the extra buffer lines can never exist.
@@ -955,12 +965,17 @@ fn capture_is_exhausted(cache_captured_lines: usize, requested_lines: usize) -> 
 fn capture_window_stale(
     frozen: bool,
     cache_captured_lines: usize,
+    cache_requested_lines: usize,
     height: u16,
     visible_rows: usize,
     scroll_offset: u16,
 ) -> bool {
     if frozen {
-        visible_rows.saturating_add(scroll_offset as usize) > cache_captured_lines
+        let near_top_of_partial_history = scroll_offset > 0
+            && scroll_exceeds_cache(cache_captured_lines, height, scroll_offset)
+            && !capture_is_exhausted(cache_captured_lines, cache_requested_lines);
+        near_top_of_partial_history
+            || visible_rows.saturating_add(scroll_offset as usize) > cache_captured_lines
     } else {
         scroll_exceeds_cache(cache_captured_lines, height, scroll_offset)
             && !capture_is_exhausted(
@@ -3993,7 +4008,7 @@ impl HomeView {
         alive
     }
 
-    fn refresh_preview_cache_core(
+    pub(super) fn refresh_preview_cache_core(
         &mut self,
         width: u16,
         height: u16,
@@ -4028,6 +4043,7 @@ impl HomeView {
                     || capture_window_stale(
                         frozen,
                         cache.captured_lines,
+                        cache.requested_lines,
                         height,
                         visible_rows,
                         scroll_offset,
@@ -4038,11 +4054,16 @@ impl HomeView {
         }
 
         let capture_lines = capture_lines_for(height, scroll_offset);
+        // Recorded before the capture too, so that a failed history read is not
+        // retried on every frame.
+        cache.requested_lines = capture_lines;
         let Some(content) = capture(self, id.as_str(), capture_lines) else {
             return;
         };
 
-        let captured_lines = select(self).store_capture(content, id, (width, height));
+        let cache = select(self);
+        let captured_lines = cache.store_capture(content, id, (width, height));
+        cache.requested_lines = capture_lines;
 
         self.preview_scroll_offset = clamp_scroll_to_capture(
             self.preview_scroll_offset,
@@ -6845,22 +6866,54 @@ mod tests {
         // the offset is clamped to captured - visible_rows, so the viewport is
         // exactly covered and no re-capture fires (the per-frame capture-pane
         // fork loop). Uses visible_rows, not the raw pane height.
-        assert!(!capture_window_stale(true, 100, /*height*/ 999, 20, 80));
+        let full = capture_lines_for(20, 80);
+        assert!(!capture_window_stale(
+            true, 100, full, /*height*/ 999, 20, 80
+        ));
         // A viewport that genuinely runs past the captured content still
         // refreshes so a deeper read can grow the window.
-        assert!(capture_window_stale(true, 100, 999, 20, 90));
+        assert!(capture_window_stale(true, 100, full, 999, 20, 90));
         // Not frozen (the live edge, scroll 0): a cold cache still forces the
         // first capture, but a warm one is covered even when it is shorter than
         // height + CAPTURE_BUFFER, because an exhausted pane has no more lines to
         // give. This is the live-view counterpart of the frozen fix above.
         let height = 30u16; // capture_lines_for(30, 0) = 50
                             // Cold cache: nothing captured yet, so the first capture must fire.
-        assert!(capture_window_stale(false, 0, height, 20, 0));
+        assert!(capture_window_stale(false, 0, 0, height, 20, 0));
         // Alternate-screen agent: capture is exactly `height` (no scrollback),
         // always short of the 50-line request. Must read as covered, not stale.
-        assert!(!capture_window_stale(false, height as usize, height, 20, 0));
+        assert!(!capture_window_stale(
+            false,
+            height as usize,
+            0,
+            height,
+            20,
+            0
+        ));
         // Main-screen pane with scrollback: full height + BUFFER, covered.
-        assert!(!capture_window_stale(false, 50, height, 20, 0));
+        assert!(!capture_window_stale(false, 50, 0, height, 20, 0));
+    }
+
+    #[test]
+    fn capture_window_stale_loads_history_once_reading_starts() {
+        let height = 30u16;
+        let live_edge = capture_lines_for(height, 0); // 50
+        let history = capture_lines_for(height, 3);
+
+        // The first notch off a full live-edge capture loads the history,
+        // whether that capture was synchronous or came from the worker.
+        for requested in [live_edge, 0] {
+            assert!(capture_window_stale(true, 50, requested, height, 30, 3));
+        }
+        // Fewer lines than requested: that was all of it, even at the top.
+        assert!(!capture_window_stale(true, 45, live_edge, height, 30, 15));
+        assert!(!capture_window_stale(true, 304, history, height, 30, 274));
+        // History already held with room to spare.
+        assert!(!capture_window_stale(
+            true, history, history, height, 30, 100
+        ));
+        // A selection at the live edge keeps its snapshot.
+        assert!(!capture_window_stale(true, 30, 0, height, 30, 0));
     }
 
     #[test]

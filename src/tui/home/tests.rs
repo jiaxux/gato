@@ -13793,6 +13793,80 @@ mod scroll_pane_isolation {
         );
     }
 
+    /// The wheel cannot move past the lines already captured, so nearing the
+    /// top of them has to load more, until the pane has no more to give.
+    #[test]
+    #[serial]
+    fn scrolling_up_loads_history_until_the_pane_has_no_more() {
+        const PANE_LINES: usize = 304;
+        const ROWS: u16 = 20;
+
+        let mut env = create_test_env_with_sessions(1);
+        setup_panes(&mut env);
+        env.view.preview_visible_rows = usize::from(ROWS);
+        let captures = std::cell::Cell::new(0);
+        let refresh = |view: &mut HomeView| {
+            view.refresh_preview_cache_core(
+                80,
+                ROWS,
+                false,
+                |view| &mut view.preview_cache,
+                |_, _, lines| {
+                    captures.set(captures.get() + 1);
+                    Some("line\n".repeat(lines.min(PANE_LINES)))
+                },
+            );
+        };
+
+        refresh(&mut env.view);
+        assert!(env.view.preview_cache.captured_lines < PANE_LINES);
+        for _ in 0..PANE_LINES {
+            env.view.handle_scroll_up(50, 10);
+            refresh(&mut env.view);
+        }
+        assert_eq!(
+            usize::from(env.view.preview_scroll_offset),
+            PANE_LINES - usize::from(ROWS),
+            "every line of history must be reachable"
+        );
+        assert_eq!(
+            captures.get(),
+            2,
+            "one capture at the live edge and one for the history, however long the read"
+        );
+    }
+
+    /// A capture that fails while reading history must not be retried on every
+    /// frame: each attempt blocks the render thread.
+    #[test]
+    #[serial]
+    fn failed_history_capture_is_not_retried_every_frame() {
+        let mut env = create_test_env_with_sessions(1);
+        setup_panes(&mut env);
+        env.view.preview_visible_rows = 20;
+        let id = env.view.selected_session.clone().unwrap();
+        env.view
+            .preview_cache
+            .store_capture("line\n".repeat(40), id, (80, 20));
+        env.view.preview_scroll_offset = 20;
+
+        let mut attempts = 0;
+        for _ in 0..5 {
+            env.view.refresh_preview_cache_core(
+                80,
+                20,
+                false,
+                |view| &mut view.preview_cache,
+                |_, _, _| {
+                    attempts += 1;
+                    None
+                },
+            );
+        }
+        assert_eq!(attempts, 1);
+        assert_eq!(env.view.preview_cache.captured_lines, 40);
+    }
+
     /// Wheel over the list pane still moves the list cursor (regression
     /// guard so the fix above doesn't accidentally kill list scrolling).
     #[test]

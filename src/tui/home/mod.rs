@@ -439,6 +439,10 @@ pub(super) struct PreviewCache {
     /// `tmux capture-pane` subprocess while the cached window still covers
     /// the requested scroll.
     pub(super) captured_lines: usize,
+    /// Number of lines the last synchronous capture asked for, or 0 when
+    /// `content` came from elsewhere. Getting back fewer than this means the
+    /// pane has no more history to load.
+    pub(super) requested_lines: usize,
     /// Monotonic counter incremented each time `store_capture` writes fresh
     /// content, used by `paint_clickable_media_links` to avoid re-statting the
     /// filesystem on every frame during animations or cursor moves.
@@ -469,6 +473,7 @@ impl Default for PreviewCache {
             last_refresh: Instant::now(),
             dimensions: (0, 0),
             captured_lines: 0,
+            requested_lines: 0,
             generation: 0,
             parsed_text: None,
             is_snapshot: false,
@@ -509,6 +514,7 @@ impl PreviewCache {
         dimensions: (u16, u16),
     ) -> usize {
         self.captured_lines = content.lines().count();
+        self.requested_lines = 0;
         self.content = content;
         self.generation = self.generation.wrapping_add(1);
         // Invalidate the cached parse; the next `ensure_parsed` re-runs
@@ -531,6 +537,7 @@ impl PreviewCache {
         dimensions: (u16, u16),
     ) -> usize {
         self.captured_lines = content.lines().count();
+        self.requested_lines = 0;
         self.content = content;
         self.generation = self.generation.wrapping_add(1);
         self.parsed_text = None;
