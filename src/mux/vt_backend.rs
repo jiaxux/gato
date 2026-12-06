@@ -224,7 +224,7 @@ pub fn active_vt_backend_name(mode: VtEngineMode) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Shared streaming scanners (OSC 52 clipboard & DEC 2026 synchronized update)
+// Shared streaming scanner (OSC 52 clipboard)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -355,46 +355,6 @@ fn is_osc52_payload_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'?')
 }
 
-const SYNC_UPDATE_PREFIX: &[u8] = b"\x1b[?2026";
-
-/// Streaming recognizer for DEC synchronized-update markers
-/// (`CSI ? 2026 h` / `CSI ? 2026 l`), carrying prefix state across chunk splits.
-#[derive(Debug, Default)]
-pub(crate) struct SyncUpdateScanner {
-    prefix_len: usize,
-    active: bool,
-}
-
-impl SyncUpdateScanner {
-    pub(crate) fn feed(&mut self, bytes: &[u8]) {
-        if self.prefix_len == 0 && !bytes.contains(&0x1b) {
-            return;
-        }
-        for &byte in bytes {
-            if self.prefix_len < SYNC_UPDATE_PREFIX.len() {
-                if byte == SYNC_UPDATE_PREFIX[self.prefix_len] {
-                    self.prefix_len += 1;
-                } else {
-                    self.prefix_len = usize::from(byte == SYNC_UPDATE_PREFIX[0]);
-                }
-                continue;
-            }
-            self.prefix_len = 0;
-            match byte {
-                b'h' => self.active = true,
-                b'l' => self.active = false,
-                _ => {
-                    self.prefix_len = usize::from(byte == SYNC_UPDATE_PREFIX[0]);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn is_active(&self) -> bool {
-        self.active
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Vt100Backend
 // ---------------------------------------------------------------------------
@@ -436,18 +396,41 @@ impl vt100::Callbacks for Vt100Callbacks {
         match (i1, i2, c) {
             // DSR (Device Status Report):
             //   CSI 5 n -> terminal OK (`ESC [ 0 n`)
-            //   CSI 6 n -> Cursor Position Report (`ESC [ row ; col R`, 1-based)
+            //   CSI 6 n -> Cursor Position Report (`ESC [ row ; col R`, 1-based,
+            //              clamped to screen bounds so pending-wrap never reports cols+1)
             (None, None, 'n') => {
                 let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
                 match first {
                     5 => self.pending.write_pty.push(b"\x1b[0n".to_vec()),
                     6 => {
                         let (row, col) = screen.cursor_position();
-                        let reply =
-                            format!("\x1b[{};{}R", row.saturating_add(1), col.saturating_add(1));
+                        let (rows, cols) = screen.size();
+                        let clamped_row = row.min(rows.saturating_sub(1));
+                        let clamped_col = col.min(cols.saturating_sub(1));
+                        let reply = format!(
+                            "\x1b[{};{}R",
+                            clamped_row.saturating_add(1),
+                            clamped_col.saturating_add(1)
+                        );
                         self.pending.write_pty.push(reply.into_bytes());
                     }
                     _ => {}
+                }
+            }
+            // DECXCPR (Extended Cursor Position Report): CSI ? 6 n -> `ESC [ ? row ; col R`
+            (Some(b'?'), None, 'n') => {
+                let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+                if first == 6 {
+                    let (row, col) = screen.cursor_position();
+                    let (rows, cols) = screen.size();
+                    let clamped_row = row.min(rows.saturating_sub(1));
+                    let clamped_col = col.min(cols.saturating_sub(1));
+                    let reply = format!(
+                        "\x1b[?{};{}R",
+                        clamped_row.saturating_add(1),
+                        clamped_col.saturating_add(1)
+                    );
+                    self.pending.write_pty.push(reply.into_bytes());
                 }
             }
             // DA1 (Primary Device Attributes): CSI c or CSI 0 c
@@ -524,6 +507,19 @@ pub(crate) fn cbt_target_col(col: u16, cols: u16, count: u16) -> u16 {
     first_stop.saturating_sub(steps.saturating_sub(1).saturating_mul(8))
 }
 
+/// Target column for CSI Ps I (CHT, Cursor Forward Tabulation) matching xterm
+/// / tmux 3.x: clamps a pending-wrap column (`col == cols`) to `cols - 1`,
+/// advances `count.max(1)` 8-column tab stops forward, and clamps to `cols - 1`.
+pub(crate) fn cht_target_col(col: u16, cols: u16, count: u16) -> u16 {
+    let max_col = cols.saturating_sub(1);
+    let clamped = col.min(max_col);
+    let steps = count.max(1);
+    (clamped / 8)
+        .saturating_add(steps)
+        .saturating_mul(8)
+        .min(max_col)
+}
+
 /// Parse up to two decimal `;`-separated CSI parameters (defaulting empty or
 /// `0` entries to `1`). Returns `(p1, p2, is_empty)`.
 fn parse_csi_params(params: &[u8]) -> (u16, u16, bool) {
@@ -566,13 +562,38 @@ fn parse_csi_param_raw(params: &[u8]) -> Option<u16> {
     Some(val)
 }
 
+/// Check whether a `;`-separated CSI parameter list contains an exact parameter value.
+fn csi_params_contain(params: &[u8], target: u16) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    params
+        .split(|&b| b == b';')
+        .any(|part| parse_csi_param_raw(part) == Some(target))
+}
+
+/// Check whether a `CSI ? ... h/l` private parameter list includes a mode that
+/// `vt100 0.16` drops (1047 alternate screen, 1048 save/restore cursor).
+fn private_params_need_translation(params: &[u8]) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    params
+        .split(|&b| b == b';')
+        .any(|part| matches!(parse_csi_param_raw(part), Some(1047 | 1048)))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum NormState {
     #[default]
     Normal,
     Esc,
+    EscIntermediate,
     Csi,
+    CsiPrivate,
+    CsiBang,
     CsiPassthrough,
+    OscPayload,
     StringPayload,
     StringEsc,
 }
@@ -610,15 +631,24 @@ fn clear_vt100_scrollback<CB: vt100::Callbacks + Default>(
 
 /// Streaming adapter sitting in front of `vt100::Parser::process`.
 ///
-/// `vt100` omits several cursor and edit sequences that tmux executes and
-/// terminfo-driven TUIs emit, most notably `CSI Ps Z` (CBT, cursor backward
-/// tabulation, which Antigravity CLI emits mid-typing whenever moving left
-/// across 8-column tab stops is shorter than `CSI Ps D`), `CSI Ps b` (REP),
-/// `CSI Ps \`` (HPA), `CSI Ps a` (HPR), `CSI Ps e` (VPR), `CSI Ps ; Ps f`
-/// (HVP), `CSI s` / `CSI u` (SCOSC/SCORC), `CSI 3 J` (erase scrollback),
-/// `ESC D` (IND), and `ESC E` (NEL). Dropping a single `CSI Ps Z` in an app
-/// that uses relative cursor positioning permanently shifts every subsequent
-/// typed character and cursor position to the wrong column.
+/// `vt100 0.16` omits several ECMA-48 / xterm / terminfo cursor, edit, and
+/// mode sequences that tmux and modern TUIs execute:
+/// - `CSI Ps I` (CHT — cursor forward tabulation)
+/// - `CSI Ps Z` (CBT — cursor backward tabulation)
+/// - `CSI Ps b` (REP — repeat preceding graphic character)
+/// - `CSI Ps \`` (HPA — character position absolute)
+/// - `CSI Ps a` (HPR — character position relative)
+/// - `CSI Ps e` (VPR — line position relative)
+/// - `CSI Ps ; Ps f` (HVP — horizontal and vertical position)
+/// - `CSI Ps j` (HPB — character position backward)
+/// - `CSI Ps k` (VPB — line position backward)
+/// - `CSI s` / `CSI u` (SCOSC / SCORC — save / restore cursor)
+/// - `CSI 3 J` (ED 3 — erase scrollback)
+/// - `CSI 4 h` / `CSI 4 l` (SM/RM IRM — insert / replace mode)
+/// - `CSI ? 1047 h/l` (alternate screen buffer, clearing on exit)
+/// - `CSI ? 1048 h/l` (save / restore cursor)
+/// - `CSI ! p` (DECSTR — soft terminal reset preserving screen and cursor)
+/// - `ESC D` (IND) and `ESC E` (NEL)
 ///
 /// Fast path: chunks containing none of these sequences pass straight through
 /// to `vt100::Parser::process` as a single slice with zero allocations.
@@ -629,6 +659,7 @@ pub(crate) struct VtSequenceNormalizer {
     last_graphic: Option<char>,
     utf8_buf: [u8; 4],
     utf8_len: u8,
+    insert_mode: bool,
 }
 
 impl VtSequenceNormalizer {
@@ -637,6 +668,7 @@ impl VtSequenceNormalizer {
         self.pending.clear();
         self.last_graphic = None;
         self.utf8_len = 0;
+        self.insert_mode = false;
     }
 
     fn record_normal_byte(&mut self, b: u8) {
@@ -645,27 +677,181 @@ impl VtSequenceNormalizer {
             self.last_graphic = Some(b as char);
         } else if b >= 0x80 {
             let len = usize::from(self.utf8_len);
-            if len < self.utf8_buf.len() {
-                self.utf8_buf[len] = b;
-                self.utf8_len += 1;
-                if let Ok(s) = std::str::from_utf8(&self.utf8_buf[..usize::from(self.utf8_len)]) {
+            if len >= self.utf8_buf.len() {
+                self.utf8_len = 0;
+            }
+            let idx = usize::from(self.utf8_len);
+            self.utf8_buf[idx] = b;
+            self.utf8_len += 1;
+            let cur_len = usize::from(self.utf8_len);
+            match std::str::from_utf8(&self.utf8_buf[..cur_len]) {
+                Ok(s) => {
                     if let Some(ch) = s.chars().next() {
-                        self.last_graphic = Some(ch);
+                        if ch != '\u{fffd}'
+                            && !('\u{80}'..'\u{a0}').contains(&ch)
+                            && unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) > 0
+                        {
+                            self.last_graphic = Some(ch);
+                        }
                     }
                     self.utf8_len = 0;
-                } else if self.utf8_len == 4 {
-                    self.utf8_len = 0;
                 }
-            } else {
-                self.utf8_len = 0;
+                Err(e) if e.error_len().is_none() => {}
+                Err(_) => {
+                    if cur_len > 1 && b >= 0xc0 {
+                        self.utf8_buf[0] = b;
+                        self.utf8_len = 1;
+                    } else {
+                        self.utf8_len = 0;
+                    }
+                }
             }
         } else {
             self.utf8_len = 0;
         }
     }
 
+    fn flush_incomplete_utf8<CB: vt100::Callbacks + Default>(
+        &mut self,
+        parser: &mut vt100::Parser<CB>,
+    ) {
+        if self.utf8_len > 0 {
+            let len = usize::from(self.utf8_len);
+            parser.process(&self.utf8_buf[..len]);
+            self.utf8_len = 0;
+        }
+    }
+
+    fn emit_insert_cells<CB: vt100::Callbacks + Default>(
+        parser: &mut vt100::Parser<CB>,
+        width: usize,
+    ) {
+        if width == 0 {
+            return;
+        }
+        let (_, col) = parser.screen().cursor_position();
+        let (_, cols) = parser.screen().size();
+        if cols == 0 {
+            return;
+        }
+        let w = u16::try_from(width).unwrap_or(u16::MAX);
+        if col.saturating_add(w) > cols {
+            if w > cols {
+                return;
+            }
+            // Match vt100's `col_wrap`: move to column 0 of the next row
+            // (scrolling if at scroll_bottom) before inserting so wrapped
+            // characters shift existing cells on the destination row instead
+            // of overwriting them.
+            parser.process(b"\r\n");
+        }
+        if w == 1 {
+            parser.process(b"\x1b[@");
+        } else {
+            let seq = format!("\x1b[{w}@");
+            parser.process(seq.as_bytes());
+        }
+    }
+
+    fn process_insert_mode_byte<CB: vt100::Callbacks + Default>(
+        &mut self,
+        parser: &mut vt100::Parser<CB>,
+        b: u8,
+    ) {
+        if (0x20..=0x7e).contains(&b) {
+            self.flush_incomplete_utf8(parser);
+            Self::emit_insert_cells(parser, 1);
+            parser.process(&[b]);
+            self.last_graphic = Some(b as char);
+        } else if b >= 0x80 {
+            if usize::from(self.utf8_len) >= self.utf8_buf.len() {
+                self.flush_incomplete_utf8(parser);
+            }
+            let idx = usize::from(self.utf8_len);
+            self.utf8_buf[idx] = b;
+            self.utf8_len += 1;
+            let cur_len = usize::from(self.utf8_len);
+            match std::str::from_utf8(&self.utf8_buf[..cur_len]) {
+                Ok(s) => {
+                    if let Some(ch) = s.chars().next() {
+                        if ch != '\u{fffd}' && !('\u{80}'..'\u{a0}').contains(&ch) {
+                            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+                            Self::emit_insert_cells(parser, w);
+                            if w > 0 {
+                                self.last_graphic = Some(ch);
+                            }
+                        }
+                    }
+                    parser.process(&self.utf8_buf[..cur_len]);
+                    self.utf8_len = 0;
+                }
+                Err(e) if e.error_len().is_none() => {}
+                Err(_) => {
+                    if cur_len > 1 && b >= 0xc0 {
+                        parser.process(&self.utf8_buf[..cur_len - 1]);
+                        self.utf8_buf[0] = b;
+                        self.utf8_len = 1;
+                    } else {
+                        parser.process(&self.utf8_buf[..cur_len]);
+                        self.utf8_len = 0;
+                    }
+                }
+            }
+        } else {
+            self.flush_incomplete_utf8(parser);
+            parser.process(&[b]);
+        }
+    }
+
+    fn emit_decstr<CB: vt100::Callbacks + Default>(&mut self, parser: &mut vt100::Parser<CB>) {
+        self.last_graphic = None;
+        self.insert_mode = false;
+        let (row, col) = parser.screen().cursor_position();
+        let (_, cols) = parser.screen().size();
+        let clamped_col = col.min(cols.saturating_sub(1));
+        // Reset DECOM, DECSTBM, SGR, saved cursor (to 0,0), DECTCEM, DECCKM,
+        // and DECKPNM while keeping existing screen contents and cursor position.
+        let seq = format!(
+            "\x1b[?6l\x1b[r\x1b[0m\x1b7\x1b[?25h\x1b[?1l\x1b>\x1b[{};{}H",
+            row.saturating_add(1),
+            clamped_col.saturating_add(1),
+        );
+        parser.process(seq.as_bytes());
+    }
+
+    fn emit_private_csi_translation<CB: vt100::Callbacks + Default>(
+        parser: &mut vt100::Parser<CB>,
+        final_byte: u8,
+        params: &[u8],
+    ) {
+        let is_set = final_byte == b'h';
+        for part in params.split(|&b| b == b';') {
+            let Some(code) = parse_csi_param_raw(part) else {
+                continue;
+            };
+            match (code, is_set) {
+                (1047, true) => parser.process(b"\x1b[?47h"),
+                (1047, false) => {
+                    if parser.screen().alternate_screen() {
+                        parser.process(b"\x1b[2J\x1b[H\x1b[?47l");
+                    }
+                }
+                (1048, true) => parser.process(b"\x1b7"),
+                (1048, false) => parser.process(b"\x1b8"),
+                (other, true) => {
+                    let seq = format!("\x1b[?{other}h");
+                    parser.process(seq.as_bytes());
+                }
+                (other, false) => {
+                    let seq = format!("\x1b[?{other}l");
+                    parser.process(seq.as_bytes());
+                }
+            }
+        }
+    }
+
     fn emit_csi_translation<CB: vt100::Callbacks + Default>(
-        &self,
+        &mut self,
         parser: &mut vt100::Parser<CB>,
         scrollback_lines: Option<usize>,
         final_byte: u8,
@@ -679,27 +865,82 @@ impl VtSequenceNormalizer {
             }
             return;
         }
+        if matches!(final_byte, b'h' | b'l') {
+            if csi_params_contain(params, 4) {
+                self.insert_mode = final_byte == b'h';
+            }
+            return;
+        }
         let (p1, p2, empty) = parse_csi_params(params);
         match final_byte {
+            b'I' => {
+                let (_, col) = parser.screen().cursor_position();
+                let (_, cols) = parser.screen().size();
+                let target_col = cht_target_col(col, cols, p1);
+                let seq = format!("\x1b[{}G", target_col.saturating_add(1));
+                parser.process(seq.as_bytes());
+            }
             b'Z' => {
                 let (_, col) = parser.screen().cursor_position();
                 let (_, cols) = parser.screen().size();
                 let target_col = cbt_target_col(col, cols, p1);
-                let seq = format!("\x1b[{}G", target_col + 1);
+                let seq = format!("\x1b[{}G", target_col.saturating_add(1));
                 parser.process(seq.as_bytes());
             }
             b'b' => {
                 if let Some(ch) = self.last_graphic {
-                    let (_, cols) = parser.screen().size();
-                    let count = usize::from(p1.min(cols));
+                    let (rows, cols) = parser.screen().size();
+                    let max_cells = usize::from(rows)
+                        .saturating_mul(usize::from(cols))
+                        .max(usize::from(cols))
+                        .min(usize::from(u16::MAX));
+                    let count = usize::from(p1).min(max_cells);
                     if count > 0 {
                         let mut encoded = [0u8; 4];
                         let s = ch.encode_utf8(&mut encoded);
-                        let mut repeated = Vec::with_capacity(s.len() * count);
-                        for _ in 0..count {
-                            repeated.extend_from_slice(s.as_bytes());
+                        if self.insert_mode {
+                            let char_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+                            if char_w == 0 {
+                                let mut repeated = Vec::with_capacity(s.len() * count);
+                                for _ in 0..count {
+                                    repeated.extend_from_slice(s.as_bytes());
+                                }
+                                parser.process(&repeated);
+                            } else if let Ok(char_w_u16) = u16::try_from(char_w) {
+                                let mut remaining = count;
+                                let mut row_buf = Vec::new();
+                                while remaining > 0 {
+                                    let (_, mut col) = parser.screen().cursor_position();
+                                    if col.saturating_add(char_w_u16) > cols {
+                                        if char_w_u16 > cols {
+                                            break;
+                                        }
+                                        parser.process(b"\r\n");
+                                        col = 0;
+                                    }
+                                    let avail_chars =
+                                        usize::from(cols.saturating_sub(col)) / char_w;
+                                    if avail_chars == 0 {
+                                        break;
+                                    }
+                                    let chunk_chars = remaining.min(avail_chars);
+                                    Self::emit_insert_cells(parser, chunk_chars * char_w);
+                                    row_buf.clear();
+                                    row_buf.reserve(s.len() * chunk_chars);
+                                    for _ in 0..chunk_chars {
+                                        row_buf.extend_from_slice(s.as_bytes());
+                                    }
+                                    parser.process(&row_buf);
+                                    remaining -= chunk_chars;
+                                }
+                            }
+                        } else {
+                            let mut repeated = Vec::with_capacity(s.len() * count);
+                            for _ in 0..count {
+                                repeated.extend_from_slice(s.as_bytes());
+                            }
+                            parser.process(&repeated);
                         }
-                        parser.process(&repeated);
                     }
                 }
             }
@@ -717,6 +958,14 @@ impl VtSequenceNormalizer {
             }
             b'f' => {
                 let seq = format!("\x1b[{p1};{p2}H");
+                parser.process(seq.as_bytes());
+            }
+            b'j' => {
+                let seq = format!("\x1b[{p1}D");
+                parser.process(seq.as_bytes());
+            }
+            b'k' => {
+                let seq = format!("\x1b[{p1}A");
                 parser.process(seq.as_bytes());
             }
             b's' if empty => parser.process(b"\x1b7"),
@@ -750,54 +999,142 @@ impl VtSequenceNormalizer {
             match self.state {
                 NormState::Normal => {
                     if b == 0x1b {
-                        self.utf8_len = 0;
+                        if self.insert_mode {
+                            if i > flush_from {
+                                parser.process(&bytes[flush_from..i]);
+                                flush_from = i;
+                            }
+                            self.flush_incomplete_utf8(parser);
+                        } else {
+                            self.utf8_len = 0;
+                        }
                         esc_start = Some(i);
                         self.state = NormState::Esc;
+                    } else if self.insert_mode {
+                        if i > flush_from {
+                            parser.process(&bytes[flush_from..i]);
+                        }
+                        self.process_insert_mode_byte(parser, b);
+                        flush_from = i + 1;
                     } else {
                         self.record_normal_byte(b);
                     }
                 }
+                NormState::EscIntermediate => {
+                    if b == 0x1b {
+                        // Reset `vt100` back to ground via silent ST before
+                        // starting the interrupting escape so a no-op or plain
+                        // translation never gets swallowed by the aborted ESC.
+                        if i > flush_from {
+                            parser.process(&bytes[flush_from..i]);
+                        }
+                        parser.process(b"\x1b\\");
+                        flush_from = i;
+                        esc_start = Some(i);
+                        self.state = NormState::Esc;
+                    } else if (0x20..=0x2f).contains(&b) {
+                        // Stay in EscIntermediate for multi-byte intermediates.
+                    } else {
+                        // Final byte (0x30..=0x7e) or control abort; do not record as graphic.
+                        self.state = NormState::Normal;
+                    }
+                }
                 NormState::CsiPassthrough => {
                     if b == 0x1b {
+                        if i > flush_from {
+                            parser.process(&bytes[flush_from..i]);
+                        }
+                        parser.process(b"\x1b\\");
+                        flush_from = i;
                         esc_start = Some(i);
                         self.state = NormState::Esc;
                     } else if (0x40..=0x7e).contains(&b) || b < 0x20 {
                         self.state = NormState::Normal;
                     }
                 }
-                NormState::StringPayload => {
+                NormState::OscPayload => {
                     if b == 0x07 || b == 0x18 || b == 0x1a {
                         self.state = NormState::Normal;
                     } else if b == 0x1b {
+                        esc_start = Some(i);
+                        self.state = NormState::StringEsc;
+                    }
+                }
+                NormState::StringPayload => {
+                    if b == 0x18 || b == 0x1a {
+                        self.state = NormState::Normal;
+                    } else if b == 0x1b {
+                        esc_start = Some(i);
                         self.state = NormState::StringEsc;
                     }
                 }
                 NormState::StringEsc => {
                     if b == b'\\' {
+                        if esc_start.is_none() {
+                            self.pending.push(b);
+                            parser.process(&self.pending);
+                            self.pending.clear();
+                            flush_from = i + 1;
+                        } else {
+                            esc_start = None;
+                        }
                         self.state = NormState::Normal;
                     } else if b == 0x1b {
-                        self.state = NormState::StringEsc;
-                    } else if matches!(b, b'D' | b'E') {
-                        let seq_start = i.saturating_sub(1);
-                        if seq_start > flush_from {
-                            parser.process(&bytes[flush_from..seq_start]);
-                        }
-                        if b == b'D' {
-                            parser.process(b"\n");
-                        } else {
-                            parser.process(b"\r\n");
-                        }
-                        flush_from = i + 1;
-                        self.state = NormState::Normal;
-                    } else if b == b'[' {
-                        esc_start = i.checked_sub(1);
                         if esc_start.is_none() {
-                            self.state = NormState::CsiPassthrough;
-                        } else {
-                            self.state = NormState::Csi;
+                            parser.process(&self.pending);
+                            self.pending.clear();
+                            flush_from = i;
                         }
+                        esc_start = Some(i);
                     } else {
-                        self.state = NormState::Normal;
+                        // An ESC sequence interrupted an unterminated OSC/DCS/APC/PM/SOS
+                        // string. Close the string cleanly in `vt100` with ST before
+                        // dispatching the new ESC sequence.
+                        if let Some(s) = esc_start.take() {
+                            if s > flush_from {
+                                parser.process(&bytes[flush_from..s]);
+                            }
+                        } else {
+                            self.pending.clear();
+                        }
+                        parser.process(b"\x1b\\");
+                        flush_from = i + 1;
+                        match b {
+                            b'[' => {
+                                self.pending.extend_from_slice(b"\x1b[");
+                                self.state = NormState::Csi;
+                            }
+                            b'D' => {
+                                parser.process(b"\n");
+                                self.state = NormState::Normal;
+                            }
+                            b'E' => {
+                                parser.process(b"\r\n");
+                                self.state = NormState::Normal;
+                            }
+                            b']' => {
+                                parser.process(b"\x1b]");
+                                self.state = NormState::OscPayload;
+                            }
+                            b'P' | b'_' | b'^' | b'X' => {
+                                parser.process(&[0x1b, b]);
+                                self.state = NormState::StringPayload;
+                            }
+                            0x20..=0x2f => {
+                                parser.process(&[0x1b, b]);
+                                self.state = NormState::EscIntermediate;
+                            }
+                            b'c' => {
+                                self.last_graphic = None;
+                                self.insert_mode = false;
+                                parser.process(b"\x1bc");
+                                self.state = NormState::Normal;
+                            }
+                            _ => {
+                                parser.process(&[0x1b, b]);
+                                self.state = NormState::Normal;
+                            }
+                        }
                     }
                 }
                 NormState::Esc => match b {
@@ -824,14 +1161,31 @@ impl VtSequenceNormalizer {
                         self.state = NormState::Normal;
                     }
                     0x1b => {
-                        if esc_start.is_none() {
-                            parser.process(&self.pending);
+                        // Discard the aborted ESC prefix instead of forwarding
+                        // it to `vt100` so an interrupting silent/plain
+                        // translation cannot leave `vte` in Escape state.
+                        if let Some(s) = esc_start.take() {
+                            if s > flush_from {
+                                parser.process(&bytes[flush_from..s]);
+                            }
+                        } else {
                             self.pending.clear();
-                            flush_from = i;
                         }
+                        flush_from = i;
                         esc_start = Some(i);
                     }
-                    b']' | b'P' | b'_' | b'^' | b'X' => {
+                    b']' => {
+                        if esc_start.is_none() {
+                            self.pending.push(b);
+                            parser.process(&self.pending);
+                            self.pending.clear();
+                            flush_from = i + 1;
+                        } else {
+                            esc_start = None;
+                        }
+                        self.state = NormState::OscPayload;
+                    }
+                    b'P' | b'_' | b'^' | b'X' => {
                         if esc_start.is_none() {
                             self.pending.push(b);
                             parser.process(&self.pending);
@@ -841,6 +1195,30 @@ impl VtSequenceNormalizer {
                             esc_start = None;
                         }
                         self.state = NormState::StringPayload;
+                    }
+                    0x20..=0x2f => {
+                        if esc_start.is_none() {
+                            self.pending.push(b);
+                            parser.process(&self.pending);
+                            self.pending.clear();
+                            flush_from = i + 1;
+                        } else {
+                            esc_start = None;
+                        }
+                        self.state = NormState::EscIntermediate;
+                    }
+                    b'c' => {
+                        self.last_graphic = None;
+                        self.insert_mode = false;
+                        if esc_start.is_none() {
+                            self.pending.push(b);
+                            parser.process(&self.pending);
+                            self.pending.clear();
+                            flush_from = i + 1;
+                        } else {
+                            esc_start = None;
+                        }
+                        self.state = NormState::Normal;
                     }
                     _ => {
                         if esc_start.is_none() {
@@ -871,11 +1249,14 @@ impl VtSequenceNormalizer {
                             }
                         }
                     } else if b == 0x1b {
-                        if esc_start.is_none() {
-                            parser.process(&self.pending);
+                        if let Some(s) = esc_start.take() {
+                            if s > flush_from {
+                                parser.process(&bytes[flush_from..s]);
+                            }
+                        } else {
                             self.pending.clear();
-                            flush_from = i;
                         }
+                        flush_from = i;
                         esc_start = Some(i);
                         self.state = NormState::Esc;
                     } else {
@@ -884,31 +1265,110 @@ impl VtSequenceNormalizer {
                             None => &self.pending[2..],
                         };
                         let params_empty = params_slice.is_empty();
-                        let is_ed3 = b == b'J'
-                            && scrollback_lines.is_some()
-                            && parse_csi_param_raw(params_slice) == Some(3);
-                        let should_translate = matches!(b, b'Z' | b'b' | b'`' | b'a' | b'e' | b'f')
-                            || (matches!(b, b's' | b'u') && params_empty)
-                            || is_ed3;
-                        if should_translate {
+                        if params_empty && b == b'?' {
+                            if esc_start.is_none() {
+                                self.pending.push(b);
+                            }
+                            self.state = NormState::CsiPrivate;
+                        } else if params_empty && b == b'!' {
+                            if esc_start.is_none() {
+                                self.pending.push(b);
+                            }
+                            self.state = NormState::CsiBang;
+                        } else {
+                            let is_ed3 = b == b'J'
+                                && scrollback_lines.is_some()
+                                && parse_csi_param_raw(params_slice) == Some(3);
+                            let is_irm =
+                                matches!(b, b'h' | b'l') && csi_params_contain(params_slice, 4);
+                            let should_translate = matches!(
+                                b,
+                                b'I' | b'Z' | b'b' | b'`' | b'a' | b'e' | b'f' | b'j' | b'k'
+                            ) || (matches!(b, b's' | b'u') && params_empty)
+                                || is_ed3
+                                || is_irm;
+                            if should_translate {
+                                if let Some(s) = esc_start.take() {
+                                    if s > flush_from {
+                                        parser.process(&bytes[flush_from..s]);
+                                    }
+                                    self.emit_csi_translation(
+                                        parser,
+                                        scrollback_lines,
+                                        b,
+                                        &bytes[s + 2..i],
+                                    );
+                                } else {
+                                    let params = std::mem::take(&mut self.pending);
+                                    self.emit_csi_translation(
+                                        parser,
+                                        scrollback_lines,
+                                        b,
+                                        &params[2..],
+                                    );
+                                }
+                                flush_from = i + 1;
+                                self.state = NormState::Normal;
+                            } else {
+                                if esc_start.is_none() {
+                                    self.pending.push(b);
+                                    parser.process(&self.pending);
+                                    self.pending.clear();
+                                    flush_from = i + 1;
+                                } else {
+                                    esc_start = None;
+                                }
+                                self.state = if (0x40..=0x7e).contains(&b) || b < 0x20 {
+                                    NormState::Normal
+                                } else {
+                                    NormState::CsiPassthrough
+                                };
+                            }
+                        }
+                    }
+                }
+                NormState::CsiPrivate => {
+                    if b.is_ascii_digit() || b == b';' {
+                        if esc_start.is_none() {
+                            self.pending.push(b);
+                            if self.pending.len() >= NORM_MAX_PENDING {
+                                parser.process(&self.pending);
+                                self.pending.clear();
+                                flush_from = i + 1;
+                                self.state = NormState::CsiPassthrough;
+                            }
+                        } else if let Some(s) = esc_start {
+                            if i - s >= NORM_MAX_PENDING {
+                                esc_start = None;
+                                self.state = NormState::CsiPassthrough;
+                            }
+                        }
+                    } else if b == 0x1b {
+                        if let Some(s) = esc_start.take() {
+                            if s > flush_from {
+                                parser.process(&bytes[flush_from..s]);
+                            }
+                        } else {
+                            self.pending.clear();
+                        }
+                        flush_from = i;
+                        esc_start = Some(i);
+                        self.state = NormState::Esc;
+                    } else {
+                        let params_slice = match esc_start {
+                            Some(s) => &bytes[s + 3..i],
+                            None => &self.pending[3..],
+                        };
+                        if matches!(b, b'h' | b'l') && private_params_need_translation(params_slice)
+                        {
                             if let Some(s) = esc_start.take() {
                                 if s > flush_from {
                                     parser.process(&bytes[flush_from..s]);
                                 }
-                                self.emit_csi_translation(
-                                    parser,
-                                    scrollback_lines,
-                                    b,
-                                    &bytes[s + 2..i],
-                                );
+                                Self::emit_private_csi_translation(parser, b, &bytes[s + 3..i]);
                             } else {
                                 let params = std::mem::take(&mut self.pending);
-                                self.emit_csi_translation(
-                                    parser,
-                                    scrollback_lines,
-                                    b,
-                                    &params[2..],
-                                );
+                                Self::emit_private_csi_translation(parser, b, &params[3..]);
                             }
                             flush_from = i + 1;
                             self.state = NormState::Normal;
@@ -927,6 +1387,45 @@ impl VtSequenceNormalizer {
                                 NormState::CsiPassthrough
                             };
                         }
+                    }
+                }
+                NormState::CsiBang => {
+                    if b == b'p' {
+                        if let Some(s) = esc_start.take() {
+                            if s > flush_from {
+                                parser.process(&bytes[flush_from..s]);
+                            }
+                        } else {
+                            self.pending.clear();
+                        }
+                        self.emit_decstr(parser);
+                        flush_from = i + 1;
+                        self.state = NormState::Normal;
+                    } else if b == 0x1b {
+                        if let Some(s) = esc_start.take() {
+                            if s > flush_from {
+                                parser.process(&bytes[flush_from..s]);
+                            }
+                        } else {
+                            self.pending.clear();
+                        }
+                        flush_from = i;
+                        esc_start = Some(i);
+                        self.state = NormState::Esc;
+                    } else {
+                        if esc_start.is_none() {
+                            self.pending.push(b);
+                            parser.process(&self.pending);
+                            self.pending.clear();
+                            flush_from = i + 1;
+                        } else {
+                            esc_start = None;
+                        }
+                        self.state = if (0x40..=0x7e).contains(&b) || b < 0x20 {
+                            NormState::Normal
+                        } else {
+                            NormState::CsiPassthrough
+                        };
                     }
                 }
             }
@@ -951,7 +1450,6 @@ pub struct Vt100Backend {
     scrollback_lines: usize,
     normalizer: VtSequenceNormalizer,
     osc52: Osc52Scanner,
-    sync_update: SyncUpdateScanner,
 }
 
 impl Vt100Backend {
@@ -976,7 +1474,6 @@ impl Vt100Backend {
             scrollback_lines,
             normalizer: VtSequenceNormalizer::default(),
             osc52: Osc52Scanner::new(),
-            sync_update: SyncUpdateScanner::default(),
         }
     }
 }
@@ -987,7 +1484,6 @@ impl VtBackend for Vt100Backend {
             return VtEffects::default();
         }
         let clipboard = self.osc52.feed(bytes);
-        self.sync_update.feed(bytes);
 
         self.normalizer.process_with_scrollback(
             &mut self.parser,
@@ -1036,7 +1532,7 @@ impl VtBackend for Vt100Backend {
             mouse_any: screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
             mouse_all: screen.mouse_protocol_mode() == vt100::MouseProtocolMode::AnyMotion,
             mouse_sgr: screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr,
-            synchronized_update: self.sync_update.is_active() || cb.synchronized_update,
+            synchronized_update: cb.synchronized_update,
             cursor_visible: !screen.hide_cursor(),
         }
     }
@@ -1348,6 +1844,14 @@ fn append_row_ansi(out: &mut String, screen: &vt100::Screen, row: u16, cols: u16
             write_cell_sgr(out, style);
             cur_style = Some(style);
         }
+        if cell.is_wide() && col.saturating_add(1) >= last {
+            // vt100's `Row::resize` can leave an orphaned wide lead cell on the
+            // last column after narrowing; emit a single space so the row never
+            // overflows `cols` display columns in ratatui or rehydration.
+            out.push(' ');
+            col += 1;
+            continue;
+        }
         if cell.has_contents() {
             out.push_str(cell.contents());
         } else {
@@ -1372,6 +1876,11 @@ fn append_row_plain(out: &mut String, screen: &vt100::Screen, row: u16, cols: u1
             continue;
         };
         if cell.is_wide_continuation() {
+            col += 1;
+            continue;
+        }
+        if cell.is_wide() && col.saturating_add(1) >= last {
+            out.push(' ');
             col += 1;
             continue;
         }
@@ -1703,5 +2212,398 @@ mod tests {
         assert!(vt.history_size() > 0);
         let (window, _) = vt.render_ansi_rows(Some(14));
         assert_eq!(window.lines().count(), 14, "window={window:?}");
+    }
+
+    #[test]
+    fn cht_target_col_matches_xterm_and_tmux_tab_stops() {
+        let cases = [
+            // (col, cols, count, expected)
+            (0, 40, 1, 8),
+            (0, 40, 0, 8),
+            (1, 40, 1, 8),
+            (7, 40, 1, 8),
+            (8, 40, 1, 16),
+            (8, 40, 2, 24),
+            (15, 40, 2, 24),
+            (31, 40, 1, 32),
+            (32, 40, 1, 39),
+            (39, 40, 1, 39),
+            // Pending wrap (`col == cols`) clamps to `cols - 1` cleanly.
+            (40, 40, 1, 39),
+            (40, 40, 2, 39),
+            (41, 41, 1, 40),
+            // Overshoot and extreme counts saturate safely at `cols - 1`.
+            (0, 40, 10, 39),
+            (5, 40, u16::MAX, 39),
+            // Degenerate narrow widths never underflow or overflow.
+            (0, 1, 1, 0),
+            (1, 1, 1, 0),
+            (0, 0, 1, 0),
+        ];
+        for (col, cols, count, expected) in cases {
+            assert_eq!(
+                cht_target_col(col, cols, count),
+                expected,
+                "col={col} cols={cols} count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizer_handles_cht_hpb_vpb_zero_and_missing_params_across_split_chunks() {
+        let stream = concat!(
+            // CHT: empty param (default 1) -> col 8, `0` param (default 1) -> col 16, `2` -> col 32
+            "A\x1b[IB\x1b[0IC\x1b[2ID",
+            // HVP with missing first param (`;5f` -> row 0, col 4) and `0;0f` -> row 0, col 0
+            "\x1b[;5fE",
+            // Jump to row 4 (1-based 5), col 10 (1-based 11), then HPB (`j`) and VPB (`k`)
+            "\x1b[5;11H",
+            "\x1b[3j", // col 10 -> 7
+            "\x1b[0j", // col 7 -> 6 (0 defaults to 1)
+            "\x1b[2k", // row 4 -> 2
+            "\x1b[0k", // row 2 -> 1 (0 defaults to 1)
+            "X",       // writes 'X' at (1, 6), cursor -> (1, 7)
+            // CBT with `0` param (default 1) from col 7 -> col 0
+            "\x1b[0ZY", // writes 'Y' at (1, 0), cursor -> (1, 1)
+        )
+        .as_bytes();
+
+        for chunk_size in [stream.len(), 5, 2, 1] {
+            let mut vt = Vt100Backend::new(40, 6, 0);
+            for chunk in stream.chunks(chunk_size) {
+                vt.process(chunk);
+            }
+            let screen = vt.parser.screen();
+            assert_eq!(
+                screen.cell(0, 0).map(|c| c.contents()),
+                Some("A"),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                screen.cell(0, 4).map(|c| c.contents()),
+                Some("E"),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                screen.cell(0, 8).map(|c| c.contents()),
+                Some("B"),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                screen.cell(0, 16).map(|c| c.contents()),
+                Some("C"),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                screen.cell(0, 32).map(|c| c.contents()),
+                Some("D"),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                screen.cell(1, 6).map(|c| c.contents()),
+                Some("X"),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                screen.cell(1, 0).map(|c| c.contents()),
+                Some("Y"),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                (vt.cursor().row, vt.cursor().col),
+                (1, 1),
+                "chunk_size={chunk_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizer_pending_wrap_cht_cbt_hpb_and_dsr_clamp() {
+        // Fill entire 10-column row to enter pending-wrap (`raw pos.col == 10`).
+        let mut vt = Vt100Backend::new(10, 4, 0);
+        vt.process(b"0123456789");
+        assert_eq!(vt.parser.screen().cursor_position(), (0, 10));
+
+        // DSR 6n and DECXCPR ?6n at pending wrap must clamp to 1-based col 10, never 11.
+        let eff = vt.process(b"\x1b[6n\x1b[?6n");
+        assert_eq!(
+            eff.write_pty,
+            vec![b"\x1b[1;10R".to_vec(), b"\x1b[?1;10R".to_vec()]
+        );
+
+        // CHT from pending wrap stays on right margin (col 9) and clears pending wrap.
+        vt.process(b"\x1b[I");
+        assert_eq!(vt.parser.screen().cursor_position(), (0, 9));
+        vt.process(b"Z");
+        assert_eq!(
+            vt.parser.screen().cell(0, 9).map(|c| c.contents()),
+            Some("Z")
+        );
+        // Writing 'Z' at col 9 re-enters pending wrap without wrapping to row 1.
+        assert_eq!(vt.parser.screen().cursor_position(), (0, 10));
+
+        // HPB 1 from pending wrap clears pending wrap onto col 9 (matches CUB 1 / tmux).
+        vt.process(b"\x1b[1j");
+        assert_eq!(vt.parser.screen().cursor_position(), (0, 9));
+
+        // Re-enter pending wrap and step back with CBT 1 -> col 8.
+        vt.process(b"W\x1b[Z");
+        assert_eq!(vt.parser.screen().cursor_position(), (0, 8));
+    }
+
+    #[test]
+    fn normalizer_handles_irm_decstr_alt1047_save1048_esc_intermediates_and_sync_update() {
+        // 1. IRM (`CSI 4 h` / `CSI 4 l`): mid-line insertion for ASCII, split UTF-8 CJK, and REP.
+        let irm_stream = "hello world\x1b[1;6H\x1b[4h\x1b[32m!\x1b[2b中\x1b[4l".as_bytes();
+        for chunk_size in [irm_stream.len(), 3, 1] {
+            let mut vt = Vt100Backend::new(24, 4, 0);
+            for chunk in irm_stream.chunks(chunk_size) {
+                vt.process(chunk);
+            }
+            let row0 = vt.render_plain(Some(4));
+            assert_eq!(
+                row0.lines().next().unwrap_or_default(),
+                "hello!!!中 world",
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(vt.cursor().col, 10, "chunk_size={chunk_size}");
+        }
+
+        // 2. `ESC ( B` (`sgr0` / `rmacs`) must NOT overwrite `last_graphic` for REP.
+        for chunk_size in [16, 2, 1] {
+            let mut vt = Vt100Backend::new(20, 4, 0);
+            let s = b"=\x1b(B\x1b[m\x1b[3b";
+            for chunk in s.chunks(chunk_size) {
+                vt.process(chunk);
+            }
+            assert_eq!(
+                vt.render_plain(Some(4)).lines().next().unwrap_or_default(),
+                "====",
+                "chunk_size={chunk_size}"
+            );
+        }
+
+        // 3. `CSI ? 1048 ; 1047 h` and `CSI ? 1047 ; 1048 l` (save+alt / clear-alt+restore)
+        //    plus `CSI ? 1047 l` no-op when already on normal screen.
+        let mut vt = Vt100Backend::new(30, 4, 0);
+        vt.process(b"normal\x1b[?1047l"); // must NOT wipe normal screen
+        assert!(vt.render_plain(Some(4)).contains("normal"));
+        assert!(!vt.modes().alternate_screen);
+        assert_eq!((vt.cursor().row, vt.cursor().col), (0, 6));
+
+        for chunk in b"\x1b[?1048;1047hALT\x1b[2;5H".chunks(2) {
+            vt.process(chunk);
+        }
+        assert!(vt.modes().alternate_screen);
+        assert!(vt.render_plain(Some(4)).contains("ALT"));
+        for chunk in b"\x1b[?1047;1048l".chunks(2) {
+            vt.process(chunk);
+        }
+        assert!(!vt.modes().alternate_screen);
+        assert_eq!((vt.cursor().row, vt.cursor().col), (0, 6));
+        assert!(vt.render_plain(Some(4)).contains("normal"));
+        // Re-entering alt screen with ?47h confirms ?1047l cleared the previous alt buffer.
+        vt.process(b"\x1b[?47h");
+        assert!(!vt.render_plain(Some(4)).contains("ALT"));
+        vt.process(b"\x1b[?47l");
+
+        // 4. Combined `CSI ? 25 ; 2026 l` properly closes synchronized update opened by `CSI ? 2026 h`.
+        vt.process(b"\x1b[?2026h");
+        assert!(vt.modes().synchronized_update);
+        vt.process(b"\x1b[?25;2026l");
+        assert!(!vt.modes().synchronized_update);
+        assert!(!vt.modes().cursor_visible);
+
+        // 5. `CSI ! p` (DECSTR) resets hidden cursor, app-cursor, scroll region, origin mode, and IRM
+        //    while preserving screen contents and exact cursor position.
+        vt.process(b"\x1b[2;3r\x1b[?6h\x1b[?1h\x1b[?25l\x1b[4h\x1b[2;4H");
+        // With scroll_top=1 (1-based 2) and DECOM on, CUP(2,4) lands at absolute (2,3).
+        assert_eq!((vt.cursor().row, vt.cursor().col), (2, 3));
+        for chunk in b"\x1b[!p".chunks(1) {
+            vt.process(chunk);
+        }
+        assert_eq!((vt.cursor().row, vt.cursor().col), (2, 3));
+        assert!(vt.modes().cursor_visible);
+        assert!(!vt.modes().application_cursor);
+        assert!(vt.render_plain(Some(4)).contains("normal"));
+        // Verify IRM was cleared (next char overwrites instead of inserting) and DECOM cleared.
+        vt.process(b"\x1b[1;1HZ");
+        assert!(vt.render_plain(Some(4)).starts_with("Zormal"));
+
+        // 6. Unterminated OSC interrupted by CSI CBT across split chunks still translates cleanly.
+        let mut vt2 = Vt100Backend::new(40, 4, 0);
+        vt2.process(b"0123456789abcdef\x1b]0;unterminated\x1b");
+        vt2.process(b"[2ZQ");
+        assert_eq!(vt2.cursor().col, 1);
+        assert!(vt2.render_plain(Some(4)).starts_with("Q123456789abcdef"));
+    }
+
+    #[test]
+    fn append_row_ansi_handles_wide_chars_and_narrow_resize_without_overflow() {
+        use unicode_width::UnicodeWidthStr as _;
+
+        // Strip CSI SGR sequences to verify rendered visual column width matches vt100 columns.
+        fn strip_sgr(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.peek() == Some(&'[') {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == 'm' {
+                            break;
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+
+        // Row with mixed ASCII, CJK wide chars, styled wide char, and trailing wide char.
+        let mut vt = Vt100Backend::new(10, 4, 0);
+        vt.process("ab\x1b[31m中文\x1b[0mcd界".as_bytes());
+        assert_eq!(vt.parser.screen().cursor_position(), (0, 10));
+
+        let mut row_ansi = String::new();
+        let last = append_row_ansi(&mut row_ansi, vt.parser.screen(), 0, 10);
+        assert_eq!(last, 10);
+        let stripped = strip_sgr(&row_ansi);
+        assert_eq!(stripped, "ab中文cd界");
+        assert_eq!(
+            stripped.width(),
+            10,
+            "wide continuation cells must not double-count"
+        );
+        assert_eq!(vt.render_plain(Some(4)).lines().next(), Some("ab中文cd界"));
+
+        // Narrowing from 10 cols to 9 cols splits the trailing wide char '界' at col 8.
+        // `append_row_ansi` and `append_row_plain` must stay <= 9 display columns.
+        vt.resize(9, 4);
+        let mut narrowed_ansi = String::new();
+        let narrowed_last = append_row_ansi(&mut narrowed_ansi, vt.parser.screen(), 0, 9);
+        assert_eq!(narrowed_last, 9);
+        let narrowed_stripped = strip_sgr(&narrowed_ansi);
+        assert_eq!(
+            narrowed_stripped.width(),
+            9,
+            "narrowed={narrowed_stripped:?}"
+        );
+        assert_eq!(narrowed_stripped, "ab中文cd ");
+
+        let mut narrowed_plain = String::new();
+        append_row_plain(&mut narrowed_plain, vt.parser.screen(), 0, 9);
+        assert!(narrowed_plain.width() <= 9, "plain={narrowed_plain:?}");
+        assert_eq!(narrowed_plain, "ab中文cd");
+    }
+
+    #[test]
+    fn normalizer_discards_aborted_escape_prefixes_before_silent_and_plain_translations() {
+        let cases: &[(&[u8], &str)] = &[
+            // Aborted bare ESC before silent IRM reset (CSI 4 l)
+            (b"hello\x1b\x1b[4lworld", "helloworld"),
+            // Aborted CSI params before silent IRM reset
+            (b"hello\x1b[31\x1b[4lworld", "helloworld"),
+            // Aborted CsiPrivate before no-op CSI ? 1047 l on normal screen
+            (b"hello\x1b[?25\x1b[?1047lworld", "helloworld"),
+            // Aborted CsiBang before silent IRM reset
+            (b"hello\x1b[!\x1b[4lworld", "helloworld"),
+            // Aborted bare ESC before plain-byte REP translation
+            (b"A\x1b\x1b[2bX", "AAAX"),
+            // Aborted EscIntermediate before silent IRM reset
+            (b"A\x1b(\x1b[4lworld", "Aworld"),
+            // Aborted CsiPassthrough (private prefix `>`) before silent IRM reset
+            (b"A\x1b[>0\x1b[4lworld", "Aworld"),
+        ];
+
+        for &(stream, expected) in cases {
+            for chunk_size in [stream.len(), 3, 2, 1] {
+                let mut vt = Vt100Backend::new(40, 4, 0);
+                for chunk in stream.chunks(chunk_size) {
+                    vt.process(chunk);
+                }
+                let row0 = vt.render_plain(Some(4));
+                assert_eq!(
+                    row0.lines().next().unwrap_or_default(),
+                    expected,
+                    "stream={stream:?} chunk_size={chunk_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalizer_irm_wraps_and_shifts_next_row_for_chars_wide_and_multiline_rep() {
+        // 1. Pending-wrap ASCII insertion in IRM shifts existing cells on row 1.
+        let s1 = b"0123456789abcdefghij\x1b[1;10H9\x1b[4hX\x1b[4l";
+        for chunk_size in [s1.len(), 3, 1] {
+            let mut vt = Vt100Backend::new(10, 4, 0);
+            for chunk in s1.chunks(chunk_size) {
+                vt.process(chunk);
+            }
+            let plain = vt.render_plain(Some(4));
+            let lines: Vec<&str> = plain.lines().collect();
+            assert_eq!(lines.first().copied(), Some("0123456789"));
+            assert_eq!(
+                lines.get(1).copied(),
+                Some("Xabcdefghi"),
+                "pending-wrap IRM must insert on row 1 (chunk_size={chunk_size})"
+            );
+            assert_eq!((vt.cursor().row, vt.cursor().col), (1, 1));
+        }
+
+        // 2. Wide char at right margin (`col = 9`) in IRM wraps and shifts row 1 by 2 cells.
+        let s2 = "0123456789abcdefghij\x1b[1;10H\x1b[4h中\x1b[4l".as_bytes();
+        for chunk_size in [s2.len(), 3, 1] {
+            let mut vt = Vt100Backend::new(10, 4, 0);
+            for chunk in s2.chunks(chunk_size) {
+                vt.process(chunk);
+            }
+            let plain = vt.render_plain(Some(4));
+            let lines: Vec<&str> = plain.lines().collect();
+            assert_eq!(lines.first().copied(), Some("0123456789"));
+            assert_eq!(
+                lines.get(1).copied(),
+                Some("中abcdefgh"),
+                "wide char wrapping in IRM must insert 2 cells on row 1 (chunk_size={chunk_size})"
+            );
+            assert_eq!((vt.cursor().row, vt.cursor().col), (1, 2));
+        }
+
+        // 3. Multi-line REP in IRM fills remainder of row 0 and inserts wrapped tail on row 1.
+        let s3 = b"0123456789abcdefghij\x1b[1;8H!\x1b[4h\x1b[4b\x1b[4l";
+        for chunk_size in [s3.len(), 3, 1] {
+            let mut vt = Vt100Backend::new(10, 4, 0);
+            for chunk in s3.chunks(chunk_size) {
+                vt.process(chunk);
+            }
+            let plain = vt.render_plain(Some(4));
+            let lines: Vec<&str> = plain.lines().collect();
+            assert_eq!(lines.first().copied(), Some("0123456!!!"));
+            assert_eq!(
+                lines.get(1).copied(),
+                Some("!!abcdefgh"),
+                "wrapped REP tail in IRM must insert on row 1 (chunk_size={chunk_size})"
+            );
+            assert_eq!((vt.cursor().row, vt.cursor().col), (1, 2));
+        }
+
+        // 4. Multi-line wide REP in IRM at right margin wraps cleanly and shifts row 1 by 4 cells.
+        let s4 = "0123456789abcdefghij\x1b[1;8H中\x1b[1;10H\x1b[4h\x1b[2b\x1b[4l".as_bytes();
+        for chunk_size in [s4.len(), 3, 1] {
+            let mut vt = Vt100Backend::new(10, 4, 0);
+            for chunk in s4.chunks(chunk_size) {
+                vt.process(chunk);
+            }
+            let plain = vt.render_plain(Some(4));
+            let lines: Vec<&str> = plain.lines().collect();
+            assert_eq!(
+                lines.get(1).copied(),
+                Some("中中abcdef"),
+                "wrapped wide REP in IRM must insert 4 cells on row 1 (chunk_size={chunk_size})"
+            );
+            assert_eq!((vt.cursor().row, vt.cursor().col), (1, 4));
+        }
     }
 }
