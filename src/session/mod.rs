@@ -54,6 +54,7 @@ pub(crate) mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod trash;
+pub(crate) mod usage;
 pub mod worktree_edit;
 
 pub use crate::sound::SoundConfig;

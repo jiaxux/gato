@@ -1044,6 +1044,17 @@ pub struct HomeView {
     pub(super) metrics_poller: super::metrics_poller::MetricsPoller,
     pub(super) pending_metrics_refresh: bool,
     pub(super) metrics: crate::process::metrics::MetricsSnapshot,
+
+    // Token totals for the label on the preview card's bottom border. Only the
+    // selected chat is read; earlier results are kept so that switching back
+    // shows its label at once.
+    pub(super) usage_poller: super::usage_poller::UsagePoller,
+    pub(super) pending_usage_refresh: bool,
+    /// Instance last requested, and when.
+    pub(super) usage_requested: Option<(String, Instant)>,
+    /// Agent session ID and its totals, by instance ID.
+    pub(super) chat_usage: HashMap<String, (String, crate::session::usage::ChatUsage)>,
+
     pub(super) system_health_open: bool,
     pub(super) system_health_scroll: usize,
     pub(super) diagnostics_area: Rect,
@@ -2757,6 +2768,10 @@ impl HomeView {
             metrics_poller: super::metrics_poller::MetricsPoller::new(),
             pending_metrics_refresh: false,
             metrics: crate::process::metrics::MetricsSnapshot::default(),
+            usage_poller: super::usage_poller::UsagePoller::new(),
+            pending_usage_refresh: false,
+            usage_requested: None,
+            chat_usage: HashMap::new(),
             system_health_open: false,
             system_health_scroll: 0,
             diagnostics_area: Rect::default(),
@@ -3499,6 +3514,64 @@ impl HomeView {
                 );
                 self.metrics_poller = super::metrics_poller::MetricsPoller::new();
                 self.pending_metrics_refresh = false;
+                false
+            }
+        }
+    }
+
+    /// Request the selected chat's token totals when they are due: right after
+    /// the selection changes, then every few seconds.
+    pub fn request_usage_refresh(&mut self) {
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
+        if self.pending_usage_refresh {
+            return;
+        }
+        let Some(inst) = self
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
+        else {
+            return;
+        };
+        let due = self
+            .usage_requested
+            .as_ref()
+            .is_none_or(|(id, at)| *id != inst.id || at.elapsed() >= REFRESH_INTERVAL);
+        if !due {
+            return;
+        }
+        let inst = inst.clone();
+        self.usage_requested = Some((inst.id.clone(), Instant::now()));
+        self.pending_usage_refresh = true;
+        self.usage_poller.request_refresh(inst);
+    }
+
+    /// Apply any completed usage read. Returns true if the totals changed, so
+    /// an idle chat never causes a repaint.
+    pub fn apply_usage_updates(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+
+        match self.usage_poller.try_recv_updates() {
+            Ok(update) => {
+                self.pending_usage_refresh = false;
+                match update.agent_session_id.zip(update.usage) {
+                    Some(latest) => {
+                        let changed = self.chat_usage.get(&update.instance_id) != Some(&latest);
+                        self.chat_usage.insert(update.instance_id, latest);
+                        changed
+                    }
+                    None => self.chat_usage.remove(&update.instance_id).is_some(),
+                }
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                tracing::error!(
+                    target: "tui.home",
+                    "usage poller worker gone; respawning a fresh poller",
+                );
+                self.usage_poller = super::usage_poller::UsagePoller::new();
+                self.pending_usage_refresh = false;
                 false
             }
         }

@@ -21533,6 +21533,97 @@ mod cards_and_animation_tests {
 
     #[test]
     #[serial]
+    fn usage_label_sits_on_the_chats_bottom_border() {
+        use crate::session::usage::ChatUsage;
+
+        fn bottom_border(view: &mut HomeView, width: u16) -> String {
+            let buf = render_buf(view, width, 40);
+            let card = view.preview_outer_area;
+            (card.x..card.right())
+                .map(|x| buf[(x, card.bottom() - 1)].symbol())
+                .collect()
+        }
+
+        const LABEL: &str = " 198k ctx · 3.17M used ╯";
+        let mut env = create_test_env_with_sessions(2);
+        let id = env.view.selected_session.clone().unwrap();
+        env.view
+            .mutate_instance(&id, |inst| inst.agent_session_id = Some("sid-1".into()));
+        assert!(!bottom_border(&mut env.view, 140).contains("used"));
+
+        let usage = ChatUsage {
+            context: 198_000,
+            used: 3_170_000,
+        };
+        env.view
+            .chat_usage
+            .insert(id.clone(), ("sid-1".into(), usage));
+        let border = bottom_border(&mut env.view, 140);
+        assert!(border.ends_with(LABEL), "{border}");
+        assert!(border.starts_with('╰'), "{border}");
+
+        // Never squeezed into a card too narrow to keep its frame.
+        for width in 20..140 {
+            let border = bottom_border(&mut env.view, width);
+            assert!(
+                !border.contains("used")
+                    || (border.ends_with(LABEL) && border.starts_with("╰────")),
+                "width {width}: {border}"
+            );
+        }
+
+        // Other panes are not the chat.
+        env.view.view_mode = ViewMode::Terminal;
+        assert!(!bottom_border(&mut env.view, 140).contains("used"));
+        env.view.view_mode = ViewMode::Structured;
+        assert!(bottom_border(&mut env.view, 140).contains("used"));
+
+        // After `/clear` the old conversation's totals no longer apply.
+        env.view
+            .mutate_instance(&id, |inst| inst.agent_session_id = Some("sid-2".into()));
+        assert!(!bottom_border(&mut env.view, 140).contains("used"));
+    }
+
+    #[test]
+    #[serial]
+    fn usage_is_requested_once_per_selection_and_repaints_only_on_change() {
+        use crate::session::usage::ChatUsage;
+        use crate::tui::usage_poller::{UsagePoller, UsageUpdate};
+
+        let mut env = create_test_env_with_sessions(2);
+        let id = env.view.selected_session.clone().unwrap();
+        let update = |used| UsageUpdate {
+            instance_id: id.clone(),
+            agent_session_id: Some("sid-1".into()),
+            usage: (used > 0).then_some(ChatUsage { context: 1, used }),
+        };
+        for (used, changed) in [(5, true), (5, false), (6, true), (0, true), (0, false)] {
+            env.view.usage_poller = UsagePoller::seeded_for_test(update(used));
+            env.view.pending_usage_refresh = true;
+            assert_eq!(env.view.apply_usage_updates(), changed, "used {used}");
+            assert!(!env.view.pending_usage_refresh);
+        }
+
+        env.view.request_usage_refresh();
+        assert!(env.view.pending_usage_refresh);
+        env.view.pending_usage_refresh = false;
+        env.view.request_usage_refresh();
+        assert!(!env.view.pending_usage_refresh, "asked again too soon");
+
+        let other = (0..2)
+            .map(|i| env.view.instance_at(i).id.clone())
+            .find(|other| *other != id)
+            .unwrap();
+        env.view.selected_session = Some(other);
+        env.view.request_usage_refresh();
+        assert!(
+            env.view.pending_usage_refresh,
+            "a newly selected chat is read at once"
+        );
+    }
+
+    #[test]
+    #[serial]
     fn new_session_dialog_hides_only_the_kitty_icons_it_covers() {
         let mut env = create_test_env_with_sessions(10);
         env.view.set_kitty_icons_enabled(true);

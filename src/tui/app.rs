@@ -2519,6 +2519,11 @@ impl App {
                 refresh_needed = true;
             }
 
+            self.home.request_usage_refresh();
+            if self.home.apply_usage_updates() {
+                refresh_needed = true;
+            }
+
             #[cfg(feature = "serve")]
             {
                 if last_daemon_status_refresh.elapsed() >= DAEMON_STATUS_REFRESH_INTERVAL {

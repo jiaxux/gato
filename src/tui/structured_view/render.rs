@@ -30,6 +30,7 @@ use super::state::{FileIndex, StructuredViewState, ViewLayout};
 use crate::acp::session_paths::{relative_display_path, SessionPathRoots};
 use crate::acp::state::{AvailableCommand, SessionUsage, ToolOutputBlock};
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
+use crate::session::usage::format_tokens;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
 
@@ -1602,20 +1603,6 @@ fn format_usage(usage: &SessionUsage) -> String {
         }
     }
     out
-}
-
-/// Compact token count: `842`, `12.3k`, `1.25M`. Mirrors the web
-/// `formatTokens` thresholds.
-fn format_tokens(n: u64) -> String {
-    if n < 1_000 {
-        n.to_string()
-    } else if n < 1_000_000 {
-        let precision = usize::from(n < 10_000);
-        format!("{:.precision$}k", n as f64 / 1_000.0)
-    } else {
-        let precision = if n < 10_000_000 { 2 } else { 1 };
-        format!("{:.precision$}M", n as f64 / 1_000_000.0)
-    }
 }
 
 fn render_composer(

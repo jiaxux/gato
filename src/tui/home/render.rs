@@ -15,7 +15,8 @@ use super::{
 };
 use crate::containers::image_update::ImageUpdate;
 use crate::session::config::{GroupByMode, RowTagMode, SortOrder};
-use crate::session::{Item, Status};
+use crate::session::usage::format_tokens;
+use crate::session::{Instance, Item, Status};
 use crate::tui::components::preview::{self, CachedPreview};
 use crate::tui::components::{
     format_scroll_indicator, set_prefixed_input_cursor_position, truncate_to_width, HelpOverlay,
@@ -4565,6 +4566,30 @@ impl HomeView {
         }
     }
 
+    /// ` 198k ctx · 3.17M used ` for the preview card's bottom border, or
+    /// `None` when there is nothing to show or too little room to show it.
+    fn chat_usage_label(&self, inst: &Instance, card_width: u16) -> Option<String> {
+        /// Border that must stay visible beside the label, so that it reads as
+        /// part of the frame.
+        const MIN_BORDER: usize = 10;
+
+        // Terminal and tool panes are not the chat, and the structured view
+        // has a usage meter of its own.
+        if self.view_mode != ViewMode::Structured || inst.is_structured() {
+            return None;
+        }
+        let (session_id, usage) = self.chat_usage.get(&inst.id)?;
+        if inst.agent_session_id.as_ref() != Some(session_id) {
+            return None;
+        }
+        let label = format!(
+            " {} ctx · {} used ",
+            format_tokens(usage.context),
+            format_tokens(usage.used)
+        );
+        (label.chars().count() + MIN_BORDER <= usize::from(card_width)).then_some(label)
+    }
+
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: PaneLayout) {
         // Auto-close a docked media split when the user switches to a different
         // session so Session A's PDF never lingers beside Session B's chat.
@@ -4852,6 +4877,13 @@ impl HomeView {
             if !right_spans.is_empty() {
                 block = block.title_top(Line::from(right_spans).right_aligned());
             }
+        }
+
+        if let Some(label) = selected_inst.and_then(|inst| self.chat_usage_label(inst, area.width))
+        {
+            block = block.title_bottom(
+                Line::styled(label, Style::default().fg(theme.dimmed)).right_aligned(),
+            );
         }
 
         // Compute `inner` and render `block` before mutating `self` so title

@@ -40,6 +40,7 @@ pub(crate) mod structured_view;
 pub(crate) mod styles;
 mod trash_poller;
 mod trial_poller;
+mod usage_poller;
 mod worker;
 
 pub use app::*;
