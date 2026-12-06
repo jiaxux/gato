@@ -1145,9 +1145,9 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         // Local mode: print URLs and a crisp QR code for the best phone-reachable URL.
         let make_url = |h: &str| {
             if let Some(ref token) = auth_token {
-                format!("http://{}:{}/?token={}", h, port, token)
+                format!("http://{}:{}/?token={}", h, local_port, token)
             } else {
-                format!("http://{}:{}/", h, port)
+                format!("http://{}:{}/", h, local_port)
             }
         };
 
