@@ -10,6 +10,7 @@ import { CommandPalette } from "./modals/CommandPalette";
 import { FontSettingsModal } from "./modals/FontSettingsModal";
 import { NewSessionModal } from "./modals/NewSessionModal";
 import { QuickFileOpenModal } from "./modals/QuickFileOpenModal";
+import { RemoteMachinesModal } from "./modals/RemoteMachinesModal";
 import { RenameSessionModal } from "./modals/RenameSessionModal";
 import { SessionContextModal } from "./modals/SessionContextModal";
 
@@ -20,6 +21,7 @@ export {
   FontSettingsModal,
   NewSessionModal,
   QuickFileOpenModal,
+  RemoteMachinesModal,
   RenameSessionModal,
   SessionContextModal,
 };
@@ -33,6 +35,7 @@ export function Modals({
   renameSession,
   sessionContext,
   fontSettings,
+  remoteMachines,
 }: ModalProps) {
   return (
     <>
@@ -44,6 +47,7 @@ export function Modals({
       <RenameSessionModal {...renameSession} />
       <SessionContextModal {...sessionContext} />
       {fontSettings && <FontSettingsModal {...fontSettings} />}
+      {remoteMachines && <RemoteMachinesModal {...remoteMachines} />}
     </>
   );
 }

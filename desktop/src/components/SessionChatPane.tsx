@@ -103,6 +103,7 @@ import {
 } from "./InlineMediaCard";
 import { RichMessageContent } from "./RichMessageContent";
 import { RicoWalkOverlay } from "./RicoWalkOverlay";
+import { RicoCompanionOverlay } from "./RicoCompanionOverlay";
 import {
   SessionMediaDrawer,
   canonicalizeMediaPath,
@@ -464,6 +465,10 @@ export interface SessionChatPaneProps {
   onOpenFile?: (path: string) => void;
   /** Notify parent shell when session view mode or state changes. */
   onRefreshSessions?: () => void;
+  /** Summon persistent mouse-tracking Rico across the whole desktop window (`/gato-forever`). */
+  onRicoForever?: () => void;
+  /** Send persistent mouse-tracking Rico back home off-screen (`/gato-home`). */
+  onRicoHome?: () => void;
   /** Toast notification callback. */
   onNotify: NotifyFn;
   /** Optional local media resolver override (primarily for tests). */
@@ -2097,6 +2102,8 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   onForkSession,
   onOpenFile,
   onRefreshSessions,
+  onRicoForever,
+  onRicoHome,
   onNotify,
   resolveMedia,
 }) => {
@@ -2173,6 +2180,8 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [slashOutputCards, setSlashOutputCards] = useState<SlashTerminalOutputEntry[]>([]);
   const [ricoTriggerId, setRicoTriggerId] = useState(0);
+  const [localRicoForever, setLocalRicoForever] = useState(false);
+  const [localRicoForeverPulse, setLocalRicoForeverPulse] = useState(0);
 
   // Refs for stable polling & bottom-pinning
   const mountedRef = useRef(true);
@@ -3696,11 +3705,34 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         }
       };
 
-      // 1. Built-in local Easter Egg: `/gato` summons Rico locally (NEVER sent to agent!)
+      // 1. Built-in local Easter Eggs: `/gato`, `/gato-forever`, `/gato-home` (NEVER sent to agent!)
       if (slash?.isSlash && slash.localAction === "gato_rico") {
         clearComposerNow();
         recordPromptHistory();
         setRicoTriggerId((prev) => prev + 1);
+        return;
+      }
+
+      if (slash?.isSlash && slash.localAction === "gato_forever") {
+        clearComposerNow();
+        recordPromptHistory();
+        if (onRicoForever) {
+          onRicoForever();
+        } else {
+          setLocalRicoForever(true);
+          setLocalRicoForeverPulse((prev) => prev + 1);
+        }
+        return;
+      }
+
+      if (slash?.isSlash && slash.localAction === "gato_home") {
+        clearComposerNow();
+        recordPromptHistory();
+        if (onRicoHome) {
+          onRicoHome();
+        } else {
+          setLocalRicoForever(false);
+        }
         return;
       }
 
@@ -4042,6 +4074,8 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       onNotify,
       onOpenTerminalForSlash,
       onRefreshSessions,
+      onRicoForever,
+      onRicoHome,
       onSwitchToTerminal,
       safeGetSessionOutput,
       sending,
@@ -4883,7 +4917,10 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                     idx === Math.min(slashActiveIdx, slashMatches.length - 1);
                   const isInteractive = cmd.behavior === "interactive";
                   const isTerminalOutput = cmd.behavior === "terminal_output";
-                  const isRico = cmd.command === "/gato";
+                  const isRico =
+                    cmd.command === "/gato" ||
+                    cmd.command === "/gato-forever" ||
+                    cmd.command === "/gato-home";
                   const isCustom =
                     cmd.source === "project" ||
                     cmd.source === "user" ||
@@ -5168,6 +5205,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
       {/* `/gato` Golden Shell NY12 Rico Easter Egg Overlay */}
       <RicoWalkOverlay triggerId={ricoTriggerId} />
+      {/* Standalone fallback when SessionChatPane is mounted without App-level companion */}
+      {!onRicoForever && !onRicoHome && (
+        <RicoCompanionOverlay
+          active={localRicoForever}
+          summonPulse={localRicoForeverPulse}
+        />
+      )}
 
       {/* Slide-over Session Media Drawer (Cmd/Ctrl+Shift+M) */}
       <SessionMediaDrawer

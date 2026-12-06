@@ -49,7 +49,11 @@ export interface SlashSelectionResult {
   submitImmediately: boolean;
 }
 
-export type LocalSlashAction = "gato_rico" | "fork_session";
+export type LocalSlashAction =
+  | "gato_rico"
+  | "gato_forever"
+  | "gato_home"
+  | "fork_session";
 
 export interface ClassifiedSlashInput {
   isSlash: boolean;
@@ -200,6 +204,28 @@ const LOCAL_GATO_COMMANDS: ReadonlyArray<AgentSlashCommand> = [
     command: "/gato",
     label: "Summon Rico",
     description: "Summon Rico (NY12 Golden Shell British Shorthair)",
+    category: "custom",
+    behavior: "local_action",
+    takesArgs: false,
+    argHint: null,
+    agents: ["*"],
+    source: "builtin",
+  },
+  {
+    command: "/gato-forever",
+    label: "Rico Forever",
+    description: "Keep Rico on screen to playfully follow your mouse cursor",
+    category: "custom",
+    behavior: "local_action",
+    takesArgs: false,
+    argHint: null,
+    agents: ["*"],
+    source: "builtin",
+  },
+  {
+    command: "/gato-home",
+    label: "Send Rico Home",
+    description: "Send Rico happily back home off-screen",
     category: "custom",
     behavior: "local_action",
     takesArgs: false,
@@ -575,20 +601,30 @@ export function classifySlashInput(
   const lowerRaw = raw.toLowerCase();
   const lowerFirst = firstToken.toLowerCase();
 
-  // 1. Built-in local Easter Egg `/gato` always works across all agents.
-  if (lowerFirst === "/gato") {
+  // 1. Built-in local Easter Eggs `/gato`, `/gato-forever`, `/gato-home` always work across all agents.
+  if (
+    lowerFirst === "/gato" ||
+    lowerFirst === "/gato-forever" ||
+    lowerFirst === "/gato-home"
+  ) {
+    const localAction: LocalSlashAction =
+      lowerFirst === "/gato-forever"
+        ? "gato_forever"
+        : lowerFirst === "/gato-home"
+          ? "gato_home"
+          : "gato_rico";
     const matched =
-      catalog.find((c) => c.command.toLowerCase() === "/gato") ??
-      LOCAL_GATO_COMMANDS.find((c) => c.command === "/gato") ??
+      catalog.find((c) => c.command.toLowerCase() === lowerFirst) ??
+      LOCAL_GATO_COMMANDS.find((c) => c.command === lowerFirst) ??
       null;
     return {
       isSlash: true,
-      command: "/gato",
+      command: lowerFirst,
       args: firstTokenEnd < 0 ? "" : raw.slice(firstTokenEnd).trim(),
       raw,
       matched,
       behavior: "local_action",
-      localAction: "gato_rico",
+      localAction,
       clearsConversation: false,
       captureTerminalConfirmation: false,
     };

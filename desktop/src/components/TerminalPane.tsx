@@ -333,12 +333,16 @@ export function classifyTerminalShortcut(
   if (classifyVimNavShortcut(ev, isMac) !== null) {
     return "passthrough";
   }
+  const k = ev.key.toLowerCase();
+  // Global Ctrl+G toggles Lazygit on both macOS and Linux/Windows (including inside Lazygit/Raw PTY).
+  if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && k === "g") {
+    return "passthrough";
+  }
   const mod = isMac
     ? ev.metaKey && !ev.ctrlKey && !ev.altKey
     : ev.ctrlKey && !ev.metaKey && !ev.altKey;
   if (!mod) return null;
 
-  const k = ev.key.toLowerCase();
   if (k === "=" || k === "+") return "zoom-in";
   if (k === "-") return "zoom-out";
   if (k === "0") return "zoom-reset";
@@ -350,7 +354,6 @@ export function classifyTerminalShortcut(
     k === "n" ||
     k === "y" ||
     (!ev.shiftKey && k === "b") ||
-    (!ev.shiftKey && k === "g") ||
     (!ev.shiftKey && k === ",") ||
     (ev.shiftKey && k === "u")
   ) {

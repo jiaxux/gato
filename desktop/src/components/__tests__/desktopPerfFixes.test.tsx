@@ -143,8 +143,8 @@ function makeSession(overrides: Partial<GatoSession> = {}): GatoSession {
 }
 
 describe("TerminalPane shortcut classification & chunk coalescing", () => {
-  it("allows macOS Ctrl+* terminal control keys through while intercepting Cmd+* app & Ctrl+H/J/K/L Vim shortcuts", () => {
-    const ctrlKeys = ["p", "n", "b", "y", "\\", "g", "-", "=", "0"];
+  it("allows macOS Ctrl+* terminal control keys through while intercepting Cmd+* app, Ctrl+G Lazygit & Ctrl+H/J/K/L Vim shortcuts", () => {
+    const ctrlKeys = ["p", "n", "b", "y", "\\", "-", "=", "0"];
     for (const key of ctrlKeys) {
       expect(
         classifyTerminalShortcut(
@@ -153,7 +153,7 @@ describe("TerminalPane shortcut classification & chunk coalescing", () => {
         )
       ).toBeNull();
     }
-    for (const key of ["h", "j", "k", "l"]) {
+    for (const key of ["h", "j", "k", "l", "g"]) {
       expect(
         classifyTerminalShortcut(
           { type: "keydown", key, metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
@@ -168,12 +168,13 @@ describe("TerminalPane shortcut classification & chunk coalescing", () => {
         true
       )
     ).toBe("passthrough");
+    // Previous Cmd+G (Diff Review) shortcut is removed in favor of global Ctrl+G (Lazygit)
     expect(
       classifyTerminalShortcut(
         { type: "keydown", key: "g", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
         true
       )
-    ).toBe("passthrough");
+    ).toBeNull();
     expect(
       classifyTerminalShortcut(
         { type: "keydown", key: "U", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true },

@@ -175,6 +175,24 @@ const UNIVERSAL_LOCAL_SPECS: &[BuiltinSpec] = &[
         takes_args: false,
         arg_hint: None,
     },
+    BuiltinSpec {
+        command: "/gato-forever",
+        label: "Rico Forever",
+        description: "Keep Rico on screen to playfully follow your mouse cursor",
+        category: "custom",
+        behavior: "local_action",
+        takes_args: false,
+        arg_hint: None,
+    },
+    BuiltinSpec {
+        command: "/gato-home",
+        label: "Send Rico Home",
+        description: "Send Rico happily back home off-screen",
+        category: "custom",
+        behavior: "local_action",
+        takes_args: false,
+        arg_hint: None,
+    },
 ];
 
 const ANTIGRAVITY_SPECS: &[BuiltinSpec] = &[
@@ -1715,6 +1733,14 @@ mod tests {
         let gato = find("/gato").expect("/gato missing");
         assert_eq!(gato.behavior, "local_action");
         assert_eq!(gato.agents, vec!["*"]);
+
+        let gato_forever = find("/gato-forever").expect("/gato-forever missing");
+        assert_eq!(gato_forever.behavior, "local_action");
+        assert_eq!(gato_forever.agents, vec!["*"]);
+
+        let gato_home = find("/gato-home").expect("/gato-home missing");
+        assert_eq!(gato_home.behavior, "local_action");
+        assert_eq!(gato_home.agents, vec!["*"]);
 
         let fork = find("/fork").expect("/fork missing");
         assert_eq!(fork.behavior, "local_action");

@@ -17,6 +17,7 @@ import {
   type GatoSession,
   type GitQuickStatus,
   type ProfileInfo,
+  type RemoteMachineStatus,
   type SessionStatus,
   type SshHostEntry,
   type ThemePalette,
@@ -250,7 +251,9 @@ export function sessionEqual(a: GatoSession, b: GatoSession): boolean {
     a.claude_fullscreen !== b.claude_fullscreen ||
     a.chat_unread !== b.chat_unread ||
     a.chat_active !== b.chat_active ||
-    Boolean(a.swarm_active) !== Boolean(b.swarm_active)
+    Boolean(a.swarm_active) !== Boolean(b.swarm_active) ||
+    (a.remote_machine_host ?? null) !== (b.remote_machine_host ?? null) ||
+    (a.remote_session_id ?? null) !== (b.remote_session_id ?? null)
   ) {
     return false;
   }
@@ -336,6 +339,35 @@ function gitQuickStatusEqual(a: GitQuickStatus, b: GitQuickStatus): boolean {
   );
 }
 
+export function remoteMachinesEqual(
+  a: readonly RemoteMachineStatus[],
+  b: readonly RemoteMachineStatus[]
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ma = a[i];
+    const mb = b[i];
+    if (
+      ma !== mb &&
+      (ma.host !== mb.host ||
+        ma.label !== mb.label ||
+        ma.auto_connect !== mb.auto_connect ||
+        ma.status !== mb.status ||
+        ma.mode !== mb.mode ||
+        ma.session_count !== mb.session_count ||
+        (ma.remote_hostname ?? null) !== (mb.remote_hostname ?? null) ||
+        (ma.remote_bin ?? null) !== (mb.remote_bin ?? null) ||
+        (ma.last_connected_at ?? null) !== (mb.last_connected_at ?? null) ||
+        (ma.last_synced_at ?? null) !== (mb.last_synced_at ?? null) ||
+        (ma.error ?? null) !== (mb.error ?? null))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 interface GitCacheEntry {
   status: GitQuickStatus;
   fetchedAt: number;
@@ -358,6 +390,7 @@ export interface GatoStore {
   agents: AgentInfo[];
   sshHosts: SshHostEntry[];
   remoteSshTools: string[];
+  remoteMachines: RemoteMachineStatus[];
 
   // Sessions & selection
   sessions: GatoSession[];
@@ -395,6 +428,16 @@ export interface GatoStore {
   ensureCreationMetadata: () => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshSshHosts: () => Promise<void>;
+  refreshRemoteMachines: () => Promise<void>;
+  connectRemoteMachine: (
+    host: string,
+    label?: string,
+    autoConnect?: boolean
+  ) => Promise<RemoteMachineStatus | null>;
+  disconnectRemoteMachine: (host: string) => Promise<void>;
+  removeRemoteMachine: (host: string) => Promise<void>;
+  setRemoteMachineAutoConnect: (host: string, autoConnect: boolean) => Promise<void>;
+  syncRemoteMachines: () => Promise<void>;
   createSession: (payload: CreateSessionPayload) => Promise<GatoSession | null>;
   startSession: (id: string) => Promise<void>;
   stopSession: (id: string) => Promise<void>;
@@ -446,6 +489,9 @@ export function useGatoStore(): GatoStore {
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([]);
+  const [remoteMachines, setRemoteMachines] = useState<RemoteMachineStatus[]>([]);
+  const remoteMachinesRef = useRef<RemoteMachineStatus[]>(remoteMachines);
+  remoteMachinesRef.current = remoteMachines;
   const [remoteSshTools, setRemoteSshTools] = useState<string[]>([
     "claude",
     "codex",
@@ -756,6 +802,25 @@ export function useGatoStore(): GatoStore {
     }
   }, [tauri]);
 
+  const applyRemoteMachines = useCallback((next: RemoteMachineStatus[]) => {
+    setRemoteMachines((prev) => (remoteMachinesEqual(prev, next) ? prev : next));
+  }, []);
+
+  const refreshRemoteMachinesInternal = useCallback(async (): Promise<boolean> => {
+    if (!tauri) return false;
+    try {
+      const list = await gatoIpc.listRemoteMachines();
+      applyRemoteMachines(list);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [applyRemoteMachines, tauri]);
+
+  const refreshRemoteMachines = useCallback(async () => {
+    await refreshRemoteMachinesInternal();
+  }, [refreshRemoteMachinesInternal]);
+
   /** Lazily load agents + SSH hosts on first NewSessionModal open (out of cold boot). */
   const ensureCreationMetadata = useCallback(async () => {
     if (!tauri || creationMetadataLoadedRef.current) return;
@@ -850,12 +915,18 @@ export function useGatoStore(): GatoStore {
           setLoading(false);
         }
 
-        // Reconcile against live `gato serve` in parallel without blocking first paint.
-        const [sessionsRes, profilesRes] = await Promise.allSettled([
+        // Reconcile against live `gato serve` + configured remote machines in
+        // parallel without blocking first paint.
+        const [sessionsRes, profilesRes, machinesRes] = await Promise.allSettled([
           gatoIpc.listSessions("all"),
           gatoIpc.listProfiles(),
+          gatoIpc.listRemoteMachines(),
         ]);
         if (cancelled) return;
+
+        if (machinesRes.status === "fulfilled") {
+          applyRemoteMachines(machinesRes.value);
+        }
 
         if (sessionsRes.status === "fulfilled") {
           const liveSessions = sessionsRes.value.sessions ?? [];
@@ -893,7 +964,7 @@ export function useGatoStore(): GatoStore {
     return () => {
       cancelled = true;
     };
-  }, [ingestSessions, tauri]);
+  }, [applyRemoteMachines, ingestSessions, tauri]);
 
   // Live Tauri push events + calm 2.5s visible fallback poll
   useEffect(() => {
@@ -903,7 +974,7 @@ export function useGatoStore(): GatoStore {
 
     const setupListeners = async () => {
       try {
-        const [uSessions, uChat, uConfig] = await Promise.all([
+        const [uSessions, uChat, uConfig, uRemoteMachines] = await Promise.all([
           gatoIpc.onSessionsChanged(() => {
             void refreshSessions();
           }),
@@ -916,14 +987,22 @@ export function useGatoStore(): GatoStore {
               setTheme(ev.theme);
             }
           }),
+          gatoIpc.onRemoteMachinesChanged((machines) => {
+            if (Array.isArray(machines)) {
+              applyRemoteMachines(machines);
+            } else {
+              void refreshRemoteMachines();
+            }
+          }),
         ]);
         if (disposed) {
           uSessions();
           uChat();
           uConfig();
+          uRemoteMachines();
           return;
         }
-        unlisteners.push(uSessions, uChat, uConfig);
+        unlisteners.push(uSessions, uChat, uConfig, uRemoteMachines);
       } catch {
         // Gracefully fall back to timer polling if Tauri event bridge is unavailable
       }
@@ -956,7 +1035,7 @@ export function useGatoStore(): GatoStore {
         }
       }
     };
-  }, [refreshSessions, tauri]);
+  }, [applyRemoteMachines, refreshRemoteMachines, refreshSessions, tauri]);
 
   // Filter sessions by selected profile ("all" shows every profile)
   const profileSessions = useMemo(() => {
@@ -1491,6 +1570,173 @@ export function useGatoStore(): GatoStore {
     [notify, toolForSessionId]
   );
 
+  const connectRemoteMachine = useCallback(
+    async (
+      host: string,
+      label?: string,
+      autoConnect?: boolean
+    ): Promise<RemoteMachineStatus | null> => {
+      const trimmed = host.trim();
+      if (!trimmed) return null;
+      if (!tauri) {
+        notify("Remote machines require the Gato Desktop app runtime", "error");
+        return null;
+      }
+
+      const previousEntry =
+        remoteMachinesRef.current.find((m) => m.host === trimmed) ?? null;
+
+      // Optimistically show connecting indicator while SSH tunnel bootstraps
+      setRemoteMachines((prev) => {
+        const idx = prev.findIndex((m) => m.host === trimmed);
+        if (idx >= 0) {
+          const next = prev.slice();
+          next[idx] = { ...next[idx], status: "connecting", error: null };
+          return remoteMachinesEqual(prev, next) ? prev : next;
+        }
+        return [
+          ...prev,
+          {
+            host: trimmed,
+            label: label?.trim() || trimmed,
+            auto_connect: autoConnect ?? true,
+            status: "connecting",
+            mode: "none",
+            session_count: 0,
+            error: null,
+          },
+        ];
+      });
+      try {
+        const status = await gatoIpc.connectRemoteMachine(
+          trimmed,
+          label,
+          autoConnect
+        );
+        const [refreshed] = await Promise.all([
+          refreshRemoteMachinesInternal(),
+          refreshSessions(),
+        ]);
+        if (!refreshed) {
+          setRemoteMachines((prev) => {
+            const idx = prev.findIndex((m) => m.host === status.host);
+            const next =
+              idx >= 0
+                ? prev.map((m, i) => (i === idx ? status : m))
+                : [...prev, status];
+            return remoteMachinesEqual(prev, next) ? prev : next;
+          });
+        }
+        if (status.status === "connected") {
+          const countLabel =
+            status.session_count === 1
+              ? "1 session"
+              : `${status.session_count} sessions`;
+          notify(
+            `Connected to ${status.label || status.host} (${countLabel} synced)`,
+            "success"
+          );
+        } else {
+          notify(
+            `Failed to connect to ${status.label || status.host}: ${status.error || "Connection failed"}`,
+            "error"
+          );
+        }
+        return status;
+      } catch (err) {
+        const errMsg = formatError(err);
+        const refreshed = await refreshRemoteMachinesInternal();
+        if (!refreshed) {
+          setRemoteMachines((prev) => {
+            if (!previousEntry) {
+              const next = prev.filter((m) => m.host !== trimmed);
+              return remoteMachinesEqual(prev, next) ? prev : next;
+            }
+            const next = prev.map((m) =>
+              m.host === trimmed
+                ? {
+                    ...previousEntry,
+                    status: "error",
+                    error: errMsg,
+                  }
+                : m
+            );
+            return remoteMachinesEqual(prev, next) ? prev : next;
+          });
+        }
+        notify(`Failed to connect to ${trimmed}: ${errMsg}`, "error");
+        return null;
+      }
+    },
+    [notify, refreshRemoteMachinesInternal, refreshSessions, tauri]
+  );
+
+  const disconnectRemoteMachine = useCallback(
+    async (host: string) => {
+      try {
+        const status = await gatoIpc.disconnectRemoteMachine(host);
+        await Promise.all([refreshRemoteMachinesInternal(), refreshSessions()]);
+        notify(`Disconnected from ${status.label || host}`, "info");
+      } catch (err) {
+        notify(`Failed to disconnect ${host}: ${formatError(err)}`, "error");
+      }
+    },
+    [notify, refreshRemoteMachinesInternal, refreshSessions]
+  );
+
+  const removeRemoteMachine = useCallback(
+    async (host: string) => {
+      try {
+        const next = await gatoIpc.removeRemoteMachine(host);
+        applyRemoteMachines(next);
+        await refreshSessions();
+        notify(`Removed remote machine ${host}`, "info");
+      } catch (err) {
+        notify(`Failed to remove ${host}: ${formatError(err)}`, "error");
+      }
+    },
+    [applyRemoteMachines, notify, refreshSessions]
+  );
+
+  const setRemoteMachineAutoConnect = useCallback(
+    async (host: string, autoConnect: boolean) => {
+      try {
+        const status = await gatoIpc.setRemoteMachineAutoConnect(
+          host,
+          autoConnect
+        );
+        setRemoteMachines((prev) => {
+          const next = prev.map((m) => (m.host === status.host ? status : m));
+          return remoteMachinesEqual(prev, next) ? prev : next;
+        });
+      } catch (err) {
+        notify(
+          `Failed to update auto-connect for ${host}: ${formatError(err)}`,
+          "error"
+        );
+      }
+    },
+    [notify]
+  );
+
+  const syncRemoteMachines = useCallback(async () => {
+    try {
+      const next = await gatoIpc.syncRemoteMachines();
+      applyRemoteMachines(next);
+      await refreshSessions();
+      const connected = next.filter((m) => m.status === "connected");
+      const total = connected.reduce((acc, m) => acc + m.session_count, 0);
+      notify(
+        connected.length > 0
+          ? `Synced ${total} session${total === 1 ? "" : "s"} from ${connected.length} machine${connected.length === 1 ? "" : "s"}`
+          : "Remote machines synced",
+        "info"
+      );
+    } catch (err) {
+      notify(`Failed to sync remote machines: ${formatError(err)}`, "error");
+    }
+  }, [applyRemoteMachines, notify, refreshSessions]);
+
   const openTerminal = useCallback(
     async (id: string) => {
       try {
@@ -1519,6 +1765,7 @@ export function useGatoStore(): GatoStore {
     agents,
     sshHosts,
     remoteSshTools,
+    remoteMachines,
     sessions,
     profileSessions,
     workspaceOrdering,
@@ -1542,6 +1789,12 @@ export function useGatoStore(): GatoStore {
     ensureCreationMetadata,
     refreshSessions,
     refreshSshHosts,
+    refreshRemoteMachines,
+    connectRemoteMachine,
+    disconnectRemoteMachine,
+    removeRemoteMachine,
+    setRemoteMachineAutoConnect,
+    syncRemoteMachines,
     createSession,
     startSession,
     stopSession,

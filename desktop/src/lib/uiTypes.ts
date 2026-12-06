@@ -9,6 +9,7 @@ import type {
   GatoSession,
   GitQuickStatus,
   ProfileInfo,
+  RemoteMachineStatus,
   SshHostEntry,
   ThemePalette,
   ThemeSummary,
@@ -203,8 +204,11 @@ export interface MainStageProps {
   onOpenQuickFile: () => void;
   onOpenCommandPalette: () => void;
   onOpenFontSettings?: () => void;
+  onOpenRemoteMachines?: () => void;
   onOpenNewSession: (remote?: boolean) => void;
   onRefreshSessions: () => void;
+  onRicoForever?: () => void;
+  onRicoHome?: () => void;
   onNotify: NotifyFn;
 }
 
@@ -216,6 +220,23 @@ export interface FontSettingsModalProps {
   open: boolean;
   isMac?: boolean;
   onClose: () => void;
+}
+
+export interface RemoteMachinesModalProps {
+  open: boolean;
+  machines: RemoteMachineStatus[];
+  sshHosts: SshHostEntry[];
+  onClose: () => void;
+  onConnect: (
+    host: string,
+    label?: string,
+    autoConnect?: boolean
+  ) => Promise<RemoteMachineStatus | null>;
+  onDisconnect: (host: string) => Promise<void>;
+  onRemove: (host: string) => Promise<void>;
+  onSetAutoConnect: (host: string, autoConnect: boolean) => Promise<void>;
+  onSyncAll: () => Promise<void>;
+  onRefreshSshHosts?: () => Promise<void>;
 }
 
 export interface NewSessionModalProps {
@@ -257,9 +278,11 @@ export interface CommandPaletteProps {
   onOpenStageTab: (tab: StageTab) => void;
   onOpenSplitTab?: (tab: SplitRightTab) => void;
   onToggleRawTerminal?: () => void;
+  onToggleLazygit?: () => void;
   onOpenQuickFile: () => void;
   onOpenChat: () => void;
   onOpenFontSettings?: () => void;
+  onOpenRemoteMachines?: () => void;
   onOpenExternal: (pathOrUrl: string, target: ExternalOpenTarget) => void;
 }
 
@@ -319,4 +342,5 @@ export interface ModalProps {
   renameSession: RenameSessionModalProps;
   sessionContext: SessionContextModalProps;
   fontSettings?: FontSettingsModalProps;
+  remoteMachines?: RemoteMachinesModalProps;
 }

@@ -39,6 +39,11 @@ import {
 import { useGatoStore } from "./state/useGatoStore";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { MainStage } from "./components/MainStage";
+import {
+  RicoCompanionOverlay,
+  loadSavedRicoForever,
+  saveRicoForever,
+} from "./components/RicoCompanionOverlay";
 
 // Lazy-load all modals directly (bypassing eager Modals.tsx barrel) for fast cold paint
 const NewSessionModal = lazy(() =>
@@ -79,6 +84,11 @@ const SessionContextModal = lazy(() =>
 const FontSettingsModal = lazy(() =>
   import("./components/modals/FontSettingsModal").then((m) => ({
     default: m.FontSettingsModal,
+  }))
+);
+const RemoteMachinesModal = lazy(() =>
+  import("./components/modals/RemoteMachinesModal").then((m) => ({
+    default: m.RemoteMachinesModal,
   }))
 );
 
@@ -145,6 +155,7 @@ export default function App() {
     agents,
     sshHosts,
     remoteSshTools,
+    remoteMachines,
     sessions,
     profileSessions,
     workspaceOrdering,
@@ -168,6 +179,11 @@ export default function App() {
     ensureCreationMetadata,
     refreshSessions,
     refreshSshHosts,
+    connectRemoteMachine,
+    disconnectRemoteMachine,
+    removeRemoteMachine,
+    setRemoteMachineAutoConnect,
+    syncRemoteMachines,
     startSession,
     stopSession,
     renameSession,
@@ -248,6 +264,7 @@ export default function App() {
   const [contextSessionTarget, setContextSessionTarget] =
     useState<GatoSession | null>(null);
   const [fontSettingsOpen, setFontSettingsOpen] = useState(false);
+  const [remoteMachinesOpen, setRemoteMachinesOpen] = useState(false);
 
   const dragStartRef = useRef<{ x: number; width: number } | null>(null);
   const latestSidebarWidthRef = useRef<number>(sidebarWidth);
@@ -269,16 +286,20 @@ export default function App() {
   sidebarCollapsedRef.current = sidebarCollapsed;
   const profileSessionsRef = useRef<GatoSession[]>(profileSessions);
   profileSessionsRef.current = profileSessions;
-  const anyModalOpenRef = useRef(false);
-  anyModalOpenRef.current =
+  const chatOpenRef = useRef(chatOpen);
+  chatOpenRef.current = chatOpen;
+  const blockingModalOpenRef = useRef(false);
+  blockingModalOpenRef.current =
     newSessionOpen ||
     paletteOpen ||
     quickFileOpen ||
-    chatOpen ||
     askAgentSession !== null ||
     renameSessionTarget !== null ||
     contextSessionTarget !== null ||
-    fontSettingsOpen;
+    fontSettingsOpen ||
+    remoteMachinesOpen;
+  const anyModalOpenRef = useRef(false);
+  anyModalOpenRef.current = blockingModalOpenRef.current || chatOpen;
 
   const handleFocusPrimaryPane = useCallback(() => {
     focusGatoPane("primary", selectedSessionIdRef.current);
@@ -624,6 +645,58 @@ export default function App() {
     [commitSessionView, selectSession]
   );
 
+  const handleToggleLazygit = useCallback(() => {
+    const sess = selectedSessionRef.current;
+    if (!sess) return;
+
+    if (splitOpenRef.current && rightTabRef.current === "lazygit") {
+      setSplitOpenState(false);
+      if (activeTabRef.current === "lazygit") {
+        setActiveTabState("chat");
+        commitSessionView(sess.id, { splitOpen: false, primaryTab: "chat" });
+      } else {
+        commitSessionView(sess.id, { splitOpen: false });
+      }
+      return;
+    }
+    if (!splitOpenRef.current && activeTabRef.current === "lazygit") {
+      setActiveTab("chat");
+      return;
+    }
+
+    if (sess.ssh_host && !sess.remote_machine_host) {
+      notify(
+        "Lazygit is only available for local or synced remote Gato sessions",
+        "info",
+        sess.tool
+      );
+      return;
+    }
+
+    if (splitOpenRef.current) {
+      setRightTab("lazygit");
+    } else if (
+      activeTabRef.current === "chat" ||
+      activeTabRef.current === "agent"
+    ) {
+      setRightTabState("lazygit");
+      setSplitOpenState(true);
+      commitSessionView(sess.id, {
+        splitOpen: true,
+        secondaryTab: "lazygit",
+      });
+    } else {
+      setRightTabState("lazygit");
+      setSplitOpenState(true);
+      setActiveTabState("chat");
+      commitSessionView(sess.id, {
+        primaryTab: "chat",
+        secondaryTab: "lazygit",
+        splitOpen: true,
+      });
+    }
+  }, [commitSessionView, notify, setActiveTab, setRightTab]);
+
   const handleOpenFileInSplit = useCallback(
     (path: string) => {
       setSelectedFilePathState(path);
@@ -665,10 +738,28 @@ export default function App() {
   );
 
   // Stable void-returning wrappers so memo(WorkspaceSidebar) & memo(MainStage) never invalidate
+  const [ricoForever, setRicoForever] = useState<boolean>(() => loadSavedRicoForever());
+  const [ricoForeverPulse, setRicoForeverPulse] = useState(0);
+  const handleRicoForever = useCallback(() => {
+    setRicoForever(true);
+    setRicoForeverPulse((prev) => prev + 1);
+    saveRicoForever(true);
+  }, []);
+  const handleRicoHome = useCallback(() => {
+    setRicoForever(false);
+    saveRicoForever(false);
+  }, []);
+
   const handleOpenChat = useCallback(() => setChatOpen(true), [setChatOpen]);
   const handleOpenQuickFile = useCallback(() => setQuickFileOpen(true), []);
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
   const handleOpenFontSettings = useCallback(() => setFontSettingsOpen(true), []);
+  const handleOpenRemoteMachines = useCallback(() => {
+    setRemoteMachinesOpen(true);
+  }, []);
+  const handleCloseRemoteMachines = useCallback(() => {
+    setRemoteMachinesOpen(false);
+  }, []);
   const handleRefreshAll = useCallback(() => {
     void refreshSessions();
     void refreshGitStatusForSelected(true);
@@ -823,6 +914,33 @@ export default function App() {
         return;
       }
 
+      // Global `Ctrl+G` opens/toggles Lazygit alongside the active dialogue on both
+      // macOS and Linux/Windows (works inside Chat, Agent Chat Drawer, Sidebar, and Terminal).
+      if (
+        !e.isComposing &&
+        e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "g" &&
+        !blockingModalOpenRef.current
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const sess = selectedSessionRef.current;
+        if (!sess) return;
+        const canToggleLazygit =
+          !sess.ssh_host ||
+          Boolean(sess.remote_machine_host) ||
+          (splitOpenRef.current && rightTabRef.current === "lazygit") ||
+          (!splitOpenRef.current && activeTabRef.current === "lazygit");
+        if (chatOpenRef.current && canToggleLazygit) {
+          setChatOpen(false);
+        }
+        handleToggleLazygit();
+        return;
+      }
+
       const mod = isMac
         ? e.metaKey && !e.ctrlKey && !e.altKey
         : e.ctrlKey && !e.metaKey && !e.altKey;
@@ -876,15 +994,6 @@ export default function App() {
         handleToggleRawTerminal();
         return;
       }
-      if (key === "g" && !e.shiftKey) {
-        e.preventDefault();
-        if (splitOpenRef.current) {
-          setRightTab("diff");
-        } else {
-          setActiveTab((cur) => (cur === "diff" ? "chat" : "diff"));
-        }
-        return;
-      }
       if (key === "u" && e.shiftKey) {
         e.preventDefault();
         handleJumpToNextAttention();
@@ -907,13 +1016,12 @@ export default function App() {
     commitSessionView,
     handleJumpToNextAttention,
     handleSelectSession,
+    handleToggleLazygit,
     handleToggleRawTerminal,
     handleToggleSplit,
     isMac,
     openNewSession,
-    setActiveTab,
     setChatOpen,
-    setRightTab,
     toggleSidebar,
   ]);
 
@@ -979,6 +1087,8 @@ export default function App() {
             onToggleSidebar={toggleSidebar}
             onFocusPrimaryPane={handleFocusPrimaryPane}
             onOpenNewSession={openNewSession}
+            remoteMachines={remoteMachines}
+            onOpenRemoteMachines={handleOpenRemoteMachines}
             onOpenRename={setRenameSessionTarget}
             onOpenAskAgent={setAskAgentSession}
             onOpenChatDrawer={handleOpenChat}
@@ -1083,8 +1193,11 @@ export default function App() {
             onOpenQuickFile={handleOpenQuickFile}
             onOpenCommandPalette={handleOpenCommandPalette}
             onOpenFontSettings={handleOpenFontSettings}
+            onOpenRemoteMachines={handleOpenRemoteMachines}
             onOpenNewSession={openNewSession}
             onRefreshSessions={handleRefreshAll}
+            onRicoForever={handleRicoForever}
+            onRicoHome={handleRicoHome}
             onNotify={notify}
           />
         </div>
@@ -1142,9 +1255,11 @@ export default function App() {
             onOpenStageTab={handleOpenStageTab}
             onOpenSplitTab={handleOpenSplitTab}
             onToggleRawTerminal={handleToggleRawTerminal}
+            onToggleLazygit={handleToggleLazygit}
             onOpenQuickFile={handleOpenQuickFile}
             onOpenChat={handleOpenChat}
             onOpenFontSettings={handleOpenFontSettings}
+            onOpenRemoteMachines={handleOpenRemoteMachines}
             onOpenExternal={handleOpenExternal}
           />
         </Suspense>
@@ -1232,6 +1347,29 @@ export default function App() {
           />
         </Suspense>
       )}
+
+      {remoteMachinesOpen && (
+        <Suspense fallback={null}>
+          <RemoteMachinesModal
+            open={remoteMachinesOpen}
+            machines={remoteMachines}
+            sshHosts={sshHosts}
+            onClose={handleCloseRemoteMachines}
+            onConnect={connectRemoteMachine}
+            onDisconnect={disconnectRemoteMachine}
+            onRemove={removeRemoteMachine}
+            onSetAutoConnect={setRemoteMachineAutoConnect}
+            onSyncAll={syncRemoteMachines}
+            onRefreshSshHosts={refreshSshHosts}
+          />
+        </Suspense>
+      )}
+
+      {/* `/gato-forever` Persistent Mouse-Tracking Rico Desktop Companion */}
+      <RicoCompanionOverlay
+        active={ricoForever}
+        summonPulse={ricoForeverPulse}
+      />
 
       {/* Floating Liquid Glass Toast Stack */}
       {toasts.length > 0 && (

@@ -64,6 +64,7 @@ import type {
   GatoSession,
   GitQuickStatus,
   ProfileInfo,
+  RemoteMachineStatus,
 } from "../lib/ipc";
 import {
   canForkSession,
@@ -81,6 +82,14 @@ import {
   stepSessionId,
 } from "../lib/vimNavigation";
 import {
+  computeDraggedDestinationTop,
+  computeDragTargetIndex,
+  computeEdgeScrollVelocity,
+  computeRubberBandX,
+  computeVariableSiblingOffsets,
+  type DragSlotMetric,
+} from "../lib/sidebarDragPhysics";
+import {
   formatRelativeLeftAge,
   formatSessionBookmarkTooltip,
   getSessionBookmarkSnapshot,
@@ -96,6 +105,19 @@ import { isSessionSnoozed } from "../state/useGatoStore";
 
 const GROUP_MODE_STORAGE_KEY = "gato.desktop.sidebarGroupMode";
 const SORT_MODE_STORAGE_KEY = "gato.desktop.sidebarSortMode.v2";
+
+const DRAG_ACTIVATION_PX = 5;
+const DROP_SETTLE_MS = 150;
+const EDGE_SCROLL_ZONE_PX = 40;
+const EDGE_SCROLL_MAX_PX_PER_FRAME = 12;
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 // ============================================================================
 // Leaf-Isolated Shared Clocks (useSyncExternalStore)
@@ -223,6 +245,8 @@ export interface WorkspaceSidebarProps {
   onFocusPrimaryPane?: () => void;
   // Actions
   onOpenNewSession: (remote?: boolean) => void;
+  remoteMachines?: RemoteMachineStatus[];
+  onOpenRemoteMachines?: () => void;
   onOpenRename: (session: GatoSession) => void;
   onOpenAskAgent: (session: GatoSession) => void;
   onOpenChatDrawer: () => void;
@@ -597,7 +621,10 @@ interface SessionCardProps {
   shelfVariant?: ShelfVariant;
   dragGroupKey?: string;
   isDragging?: boolean;
-  dropIndicator?: "before" | "after" | null;
+  isDragSibling?: boolean;
+  dragOffsetY?: number;
+  isGhost?: boolean;
+  isEmbeddedInGroupGhost?: boolean;
   onDragPointerDown?: (
     e: React.PointerEvent<HTMLDivElement>,
     sessionId: string,
@@ -623,7 +650,10 @@ const SessionCard = memo(function SessionCard({
   shelfVariant,
   dragGroupKey,
   isDragging = false,
-  dropIndicator = null,
+  isDragSibling = false,
+  dragOffsetY = 0,
+  isGhost = false,
+  isEmbeddedInGroupGhost = false,
   onDragPointerDown,
   onSelect,
   onActivate,
@@ -651,70 +681,89 @@ const SessionCard = memo(function SessionCard({
   const activityIso =
     session.last_accessed_at ?? session.idle_entered_at ?? session.created_at;
 
+  const cardStyle = useMemo<React.CSSProperties | undefined>(() => {
+    let base: React.CSSProperties | undefined;
+    if (selected && !isDragging && !isGhost) {
+      base = {
+        background:
+          "linear-gradient(180deg, rgb(var(--gato-accent-rgb) / 0.16) 0%, rgb(var(--gato-selection-rgb) / 0.3) 100%)",
+        boxShadow:
+          "inset 0 1px 0 var(--glass-rim-subtle), inset 0 0 0 1px rgb(var(--gato-accent-rgb) / 0.3)",
+      };
+    } else if (selected && isGhost && !isEmbeddedInGroupGhost) {
+      base = {
+        background:
+          "linear-gradient(180deg, rgb(var(--gato-accent-rgb) / 0.24) 0%, rgb(var(--gato-surface-rgb) / 0.96) 100%)",
+      };
+    } else if (selected && isEmbeddedInGroupGhost) {
+      base = {
+        background:
+          "linear-gradient(180deg, rgb(var(--gato-accent-rgb) / 0.16) 0%, rgb(var(--gato-selection-rgb) / 0.28) 100%)",
+      };
+    }
+
+    if (isDragSibling && !isGhost) {
+      return {
+        ...base,
+        transform: `translate3d(0, ${dragOffsetY}px, 0)`,
+      };
+    }
+    return base;
+  }, [dragOffsetY, isDragSibling, isDragging, isEmbeddedInGroupGhost, isGhost, selected]);
+
   return (
     <div
-      role="button"
-      tabIndex={0}
-      data-session-id={session.id}
-      data-drag-group={dragGroupKey}
+      role={isGhost ? undefined : "button"}
+      tabIndex={isGhost ? undefined : 0}
+      data-session-id={isGhost ? undefined : session.id}
+      data-drag-group={isGhost ? undefined : dragGroupKey}
       onPointerDown={
-        dragGroupKey && onDragPointerDown
+        !isGhost && dragGroupKey && onDragPointerDown
           ? (e) => onDragPointerDown(e, session.id, dragGroupKey)
           : undefined
       }
-      onClick={() => onSelect(session.id)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          if (onActivate) {
-            onActivate(session.id);
-          } else {
-            onSelect(session.id);
-          }
-        } else if (e.key === " ") {
-          e.preventDefault();
-          onSelect(session.id);
-        }
-      }}
-      onContextMenu={(e) => onContextMenu(e, session)}
-      className={`group relative mx-1.5 my-[2px] flex cursor-pointer items-center gap-2.5 rounded-[11px] px-2.5 py-[7px] text-left outline-none transition-[background-color,opacity,transform] duration-100 focus:ring-1 focus:ring-inset focus:ring-[rgb(var(--gato-accent-rgb)/0.65)] ${
-        selected ? "" : "hover:bg-[var(--glass-hover)]"
-      } ${shelfVariant ? "opacity-75 hover:opacity-100" : ""} ${
-        isDragging ? "opacity-45 scale-[0.985]" : ""
-      }`}
-      style={
-        selected
-          ? {
-              background:
-                "linear-gradient(180deg, rgb(var(--gato-accent-rgb) / 0.16) 0%, rgb(var(--gato-selection-rgb) / 0.3) 100%)",
-              boxShadow:
-                "inset 0 1px 0 var(--glass-rim-subtle), inset 0 0 0 1px rgb(var(--gato-accent-rgb) / 0.3)",
+      onClick={isGhost ? undefined : () => onSelect(session.id)}
+      onKeyDown={
+        isGhost
+          ? undefined
+          : (e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (onActivate) {
+                  onActivate(session.id);
+                } else {
+                  onSelect(session.id);
+                }
+              } else if (e.key === " ") {
+                e.preventDefault();
+                onSelect(session.id);
+              }
             }
-          : undefined
       }
+      onContextMenu={isGhost ? undefined : (e) => onContextMenu(e, session)}
+      className={`group relative flex items-center gap-2.5 rounded-[11px] px-2.5 py-[7px] text-left outline-none ${
+        isGhost
+          ? isEmbeddedInGroupGhost
+            ? ""
+            : "gato-sidebar-drag-ghost-surface"
+          : `mx-1.5 my-[2px] cursor-pointer transition-[background-color,opacity] duration-100 focus:ring-1 focus:ring-inset focus:ring-[rgb(var(--gato-accent-rgb)/0.65)] ${
+              selected || isDragging ? "" : "hover:bg-[var(--glass-hover)]"
+            } ${shelfVariant && !isDragging ? "opacity-75 hover:opacity-100" : ""} ${
+              isDragSibling ? "gato-sidebar-drag-sibling" : ""
+            }`
+      }`}
+      style={cardStyle}
     >
-      {/* Crisp drag-and-drop insertion indicator (zero backdrop-filter) */}
-      {dropIndicator && (
+      {/* Calm recessed drop slot gliding to exact landing position */}
+      {isDragging && !isGhost && (
         <span
           aria-hidden
-          data-testid="sidebar-drop-indicator"
-          data-drop-position={dropIndicator}
-          className={`pointer-events-none absolute right-2 left-2 z-20 h-[2px] rounded-full ${
-            dropIndicator === "before" ? "-top-[2px]" : "-bottom-[2px]"
-          }`}
-          style={{
-            backgroundColor: "var(--gato-accent)",
-            boxShadow: "0 0 8px rgb(var(--gato-accent-rgb) / 0.7)",
-          }}
-        >
-          <span
-            className="absolute -top-[2px] -left-[1px] h-[6px] w-[6px] rounded-full"
-            style={{ backgroundColor: "var(--gato-accent)" }}
-          />
-        </span>
+          data-testid="sidebar-drop-slot"
+          className="gato-sidebar-drag-slot pointer-events-none absolute inset-0 z-10 rounded-[11px]"
+        />
       )}
       {/* Inset luminous left selection bar */}
-      {selected && (
+      {selected && !isDragging && (
         <span
           aria-hidden
           className="pointer-events-none absolute top-[7px] bottom-[7px] left-[3px] w-[3px] rounded-full"
@@ -727,7 +776,9 @@ const SessionCard = memo(function SessionCard({
 
       {/* Left Column: 26x26 tinted glass squircle icon well */}
       <div
-        className="relative flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[8px] border transition-colors"
+        className={`relative flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[8px] border transition-colors ${
+          isDragging ? "pointer-events-none opacity-35" : ""
+        }`}
         style={{
           backgroundColor: selected
             ? "rgb(var(--gato-accent-rgb) / 0.14)"
@@ -749,11 +800,15 @@ const SessionCard = memo(function SessionCard({
       </div>
 
       {/* Right Column: 2-line hierarchy (Title + Status / Quiet Metadata + Diff + Age) */}
-      <div className="flex min-w-0 flex-1 flex-col gap-[3px]">
+      <div
+        className={`flex min-w-0 flex-1 flex-col gap-[3px] ${
+          isDragging ? "pointer-events-none opacity-35" : ""
+        }`}
+      >
         {/* Line 1: Title + Pin/Unread/Chat + Status */}
         <div className="flex min-w-0 items-center gap-1.5">
           <span
-            data-testid={`session-title-${session.id}`}
+            data-testid={isGhost ? undefined : `session-title-${session.id}`}
             className={`min-w-0 flex-1 truncate text-[12.5px] leading-tight ${
               selected || session.unread ? "font-semibold" : "font-medium"
             }`}
@@ -950,6 +1005,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onToggleSidebar,
   onFocusPrimaryPane,
   onOpenNewSession,
+  remoteMachines,
+  onOpenRemoteMachines,
   onOpenRename,
   onOpenAskAgent,
   onOpenChatDrawer,
@@ -1005,27 +1062,118 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     getSidebarOrderSnapshot
   );
 
-  // Pointer-event drag-and-drop state (macOS WKWebView safe, 5px drag threshold)
+  // Smooth 120fps pointer-event drag-and-drop state (macOS WKWebView safe, 5px threshold)
   const [activeDrag, setActiveDrag] = useState<{
     kind: "session" | "group";
     id: string;
     groupKey: string;
+    fromIndex: number;
+    targetIndex: number;
+    slots: DragSlotMetric[];
+    originRect: {
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+    };
+    promotedSingleSession: boolean;
+    settling: boolean;
   } | null>(null);
-  const [dropTarget, setDropTarget] = useState<{
-    kind: "session" | "group";
-    id: string;
-    groupKey: string;
-    position: "before" | "after";
-  } | null>(null);
+  const activeDragRef = useRef(activeDrag);
+  activeDragRef.current = activeDrag;
+  const isSettlingDragRef = useRef(false);
   const suppressNextClickRef = useRef(false);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const clickSuppressCleanupRef = useRef<(() => void) | null>(null);
+  const dragCleanupRef = useRef<
+    ((reason?: "unmount" | "restart" | "escape" | "cancel") => void) | null
+  >(null);
+  const scrollListRef = useRef<HTMLDivElement | null>(null);
+  const shelfScrollRef = useRef<HTMLDivElement | null>(null);
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  const ghostTransformRef = useRef<{ x: number; y: number; scale: number }>({
+    x: 0,
+    y: 0,
+    scale: 1.02,
+  });
+
+  const clearClickSuppression = useCallback(() => {
+    clickSuppressCleanupRef.current?.();
+    clickSuppressCleanupRef.current = null;
+    suppressNextClickRef.current = false;
+  }, []);
+
+  const armClickSuppression = useCallback((waitForPointerUp: boolean) => {
+    clickSuppressCleanupRef.current?.();
+    clickSuppressCleanupRef.current = null;
+    suppressNextClickRef.current = true;
+
+    if (!waitForPointerUp) {
+      const timer = window.setTimeout(() => {
+        suppressNextClickRef.current = false;
+        clickSuppressCleanupRef.current = null;
+      }, 0);
+      clickSuppressCleanupRef.current = () => {
+        window.clearTimeout(timer);
+      };
+      return;
+    }
+
+    // Cancelled while pointer button is still down (e.g., Escape): keep click
+    // suppressed until the user releases the button so mouse-up won't trigger
+    // a trailing card select or group collapse toggle.
+    let postUpTimer: number | null = null;
+    const teardown = () => {
+      window.removeEventListener("pointerup", onPostCancelPointerUp, true);
+      window.removeEventListener("pointercancel", onPostCancelPointerUp, true);
+      window.removeEventListener("pointerdown", onFreshPointerDown, true);
+      window.clearTimeout(fallbackTimer);
+      if (postUpTimer !== null) {
+        window.clearTimeout(postUpTimer);
+        postUpTimer = null;
+      }
+      clickSuppressCleanupRef.current = null;
+    };
+    const onPostCancelPointerUp = () => {
+      window.removeEventListener("pointerup", onPostCancelPointerUp, true);
+      window.removeEventListener("pointercancel", onPostCancelPointerUp, true);
+      window.removeEventListener("pointerdown", onFreshPointerDown, true);
+      window.clearTimeout(fallbackTimer);
+      postUpTimer = window.setTimeout(() => {
+        postUpTimer = null;
+        suppressNextClickRef.current = false;
+        clickSuppressCleanupRef.current = null;
+      }, 0);
+    };
+    const onFreshPointerDown = () => {
+      teardown();
+      suppressNextClickRef.current = false;
+    };
+    const fallbackTimer = window.setTimeout(() => {
+      teardown();
+      suppressNextClickRef.current = false;
+    }, 10_000);
+
+    window.addEventListener("pointerup", onPostCancelPointerUp, true);
+    window.addEventListener("pointercancel", onPostCancelPointerUp, true);
+    window.addEventListener("pointerdown", onFreshPointerDown, true);
+    clickSuppressCleanupRef.current = teardown;
+  }, []);
+
+  // Mount ghost at exact pointer pickup coordinates before paint (zero frame-1 jump)
+  useLayoutEffect(() => {
+    if (!activeDrag || activeDrag.settling || !ghostRef.current) return;
+    const { x, y, scale } = ghostTransformRef.current;
+    ghostRef.current.style.transition = "";
+    ghostRef.current.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${scale})`;
+  }, [activeDrag?.id, activeDrag?.kind, activeDrag?.groupKey]);
 
   useEffect(() => {
     return () => {
-      dragCleanupRef.current?.();
+      dragCleanupRef.current?.("unmount");
       dragCleanupRef.current = null;
+      clearClickSuppression();
     };
-  }, []);
+  }, [clearClickSuppression]);
 
   const [collapsedGroups, setCollapsedGroups] = useState<
     Record<string, boolean>
@@ -1219,54 +1367,74 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   // Group active sessions according to `groupMode`
   const activeGroups = useMemo(() => {
-    const map = new Map<string, GatoSession[]>();
+    const map = new Map<
+      string,
+      { label: string; remoteHost: string | null; items: GatoSession[] }
+    >();
 
     for (const s of activeList) {
       let key: string;
-      if (groupMode === "manual") {
-        key = s.group_path?.trim() || "Ungrouped";
+      let label: string;
+      let remoteHost: string | null = null;
+      if (s.remote_machine_host) {
+        // Automatically place all sessions synced from a remote machine into one
+        // dedicated collision-free group across every sidebar grouping mode so
+        // local groups or other machines sharing a short name never merge.
+        remoteHost = s.remote_machine_host;
+        key = `remote:${s.remote_machine_host}`;
+        label = s.group_path?.trim() || s.remote_machine_host;
+      } else if (groupMode === "manual") {
+        label = s.group_path?.trim() || "Ungrouped";
+        key = label;
       } else if (groupMode === "org") {
         if (s.ssh_host) {
-          key = "Remote SSH";
+          label = "Remote SSH";
         } else if (s.scratch) {
-          key = "Scratch";
+          label = "Scratch";
         } else {
-          key = parentDirName(s.main_repo_path || s.project_path);
+          label = parentDirName(s.main_repo_path || s.project_path);
         }
+        key = label;
       } else {
         if (s.ssh_host) {
-          key = `ssh:${s.ssh_host}`;
+          label = `ssh:${s.ssh_host}`;
         } else {
-          key = basename(s.main_repo_path || s.project_path);
+          label = basename(s.main_repo_path || s.project_path);
         }
+        key = label;
       }
-      const list = map.get(key);
-      if (list) list.push(s);
-      else map.set(key, [s]);
+      const existing = map.get(key);
+      if (existing) existing.items.push(s);
+      else map.set(key, { label, remoteHost, items: [s] });
     }
 
     const savedGroupOrder = sidebarOrder.groupOrder[groupMode] ?? [];
     const savedGroupIndex = new Map<string, number>();
     savedGroupOrder.forEach((name, idx) => savedGroupIndex.set(name, idx));
 
-    const entries = Array.from(map.entries()).map(([name, items]) => ({
-      name,
-      items,
-      topPriority: Math.min(...items.map(statusAttentionPriority)),
-      latestTs: Math.max(...items.map(activityTimestamp)),
-      earliestCreatedTs: Math.min(...items.map(createdTimestamp)),
+    const entries = Array.from(map.entries()).map(([key, entry]) => ({
+      key,
+      label: entry.label,
+      remoteHost: entry.remoteHost,
+      items: entry.items,
+      topPriority: Math.min(...entry.items.map(statusAttentionPriority)),
+      latestTs: Math.max(...entry.items.map(activityTimestamp)),
+      earliestCreatedTs: Math.min(...entry.items.map(createdTimestamp)),
     }));
 
     entries.sort((a, b) => {
       if (sortMode === "manual") {
         // Strict user-controlled group order: NEVER shifts on status or activity changes.
-        const ga = savedGroupIndex.get(a.name) ?? Number.MAX_SAFE_INTEGER;
-        const gb = savedGroupIndex.get(b.name) ?? Number.MAX_SAFE_INTEGER;
+        const ga = savedGroupIndex.get(a.key) ?? Number.MAX_SAFE_INTEGER;
+        const gb = savedGroupIndex.get(b.key) ?? Number.MAX_SAFE_INTEGER;
         if (ga !== gb) return ga - gb;
         if (a.earliestCreatedTs !== b.earliestCreatedTs) {
           return a.earliestCreatedTs - b.earliestCreatedTs;
         }
-        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+        const byLabel = a.label.localeCompare(b.label, undefined, {
+          sensitivity: "base",
+        });
+        return byLabel !== 0 ? byLabel : a.key.localeCompare(b.key);
       }
       if (sortMode === "attention") {
         if (a.topPriority !== b.topPriority) {
@@ -1277,7 +1445,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       if (sortMode === "newest") {
         return b.latestTs - a.latestTs;
       }
-      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      const byLabel = a.label.localeCompare(b.label, undefined, {
+        sensitivity: "base",
+      });
+      return byLabel !== 0 ? byLabel : a.key.localeCompare(b.key);
     });
 
     return entries;
@@ -1399,202 +1570,511 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       const targetEl = e.target as HTMLElement | null;
       if (kind === "session" && targetEl?.closest("button")) return;
 
-      const ctx = dragContextRef.current;
-      // If dragging a lone session inside a 1-item active group (with >=2 groups),
-      // seamlessly reorder its workspace group so single-session projects drag naturally too!
+      // Flush any previous drag still mid-settle before starting a fresh drag.
+      const restartedFromSettle = isSettlingDragRef.current;
+      dragCleanupRef.current?.("restart");
+
+      const root = sidebarRef.current;
+      if (!root) return;
+
       let effectiveKind = kind;
       let effectiveId = id;
       let effectiveGroupKey = groupKey;
-      if (kind === "session" && groupKey !== "__inactive__") {
-        const grp = ctx.activeGroups.find((g) => g.name === groupKey);
-        if (!grp) return;
-        if (grp.items.length < 2) {
-          if (ctx.activeGroups.length < 2) return;
-          effectiveKind = "group";
-          effectiveId = grp.name;
-          effectiveGroupKey = "__groups__";
-        }
-      } else if (kind === "session" && groupKey === "__inactive__") {
-        if (ctx.inactiveList.length < 2) return;
-      } else if (kind === "group") {
-        if (ctx.activeGroups.length < 2) return;
-      }
+      let promotedSingleSession = false;
 
-      dragCleanupRef.current?.();
-
-      const startX = e.clientX;
-      const startY = e.clientY;
-      let dragging = false;
-      let currentTarget: {
-        kind: "session" | "group";
-        id: string;
-        groupKey: string;
-        position: "before" | "after";
-      } | null = null;
-      const prevCursor = document.body.style.cursor;
-
-      const computeTarget = (clientY: number) => {
-        const root = sidebarRef.current;
-        if (!root) return null;
-        const nodes =
-          effectiveKind === "group"
-            ? Array.from(root.querySelectorAll<HTMLElement>("[data-sidebar-group]"))
-            : Array.from(
-                root.querySelectorAll<HTMLElement>("[data-session-id][data-drag-group]")
-              ).filter(
-                (el) => el.getAttribute("data-drag-group") === effectiveGroupKey
-              );
-
-        const candidates: Array<{ id: string; top: number; bottom: number; mid: number }> = [];
-        for (const el of nodes) {
-          const itemId =
-            effectiveKind === "group"
-              ? el.getAttribute("data-sidebar-group")
-              : el.getAttribute("data-session-id");
-          if (!itemId || itemId === effectiveId) continue;
-          const rect = el.getBoundingClientRect();
-          candidates.push({
-            id: itemId,
-            top: rect.top,
-            bottom: rect.bottom,
-            mid: rect.top + rect.height / 2,
-          });
-        }
-        if (candidates.length === 0) return null;
-
-        // First check direct hit or nearest vertical sibling
-        let chosen = candidates[0]!;
-        let bestDist = Infinity;
-        for (const c of candidates) {
-          const dist =
-            clientY < c.top
-              ? c.top - clientY
-              : clientY > c.bottom
-                ? clientY - c.bottom
-                : 0;
-          if (dist < bestDist) {
-            bestDist = dist;
-            chosen = c;
+      const resolveDragIdentity = (): boolean => {
+        const ctx = dragContextRef.current;
+        effectiveKind = kind;
+        effectiveId = id;
+        effectiveGroupKey = groupKey;
+        promotedSingleSession = false;
+        // If dragging a lone session inside a 1-item active group (with >=2 groups),
+        // seamlessly reorder its workspace group so single-session projects drag naturally too!
+        if (kind === "session" && groupKey !== "__inactive__") {
+          const grp = ctx.activeGroups.find((g) => g.key === groupKey);
+          if (!grp) return false;
+          if (grp.items.length < 2) {
+            if (ctx.activeGroups.length < 2) return false;
+            effectiveKind = "group";
+            effectiveId = grp.key;
+            effectiveGroupKey = "__groups__";
+            promotedSingleSession = true;
           }
+        } else if (kind === "session" && groupKey === "__inactive__") {
+          if (ctx.inactiveList.length < 2) return false;
+        } else if (kind === "group") {
+          if (ctx.activeGroups.length < 2) return false;
         }
-        const position: "before" | "after" = clientY < chosen.mid ? "before" : "after";
-        return {
-          kind: effectiveKind,
-          id: chosen.id,
-          groupKey: effectiveGroupKey,
-          position,
-        };
+        return true;
       };
 
-      const finish = (commit: boolean) => {
-        window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", onPointerUp);
-        window.removeEventListener("pointercancel", onPointerCancel);
-        window.removeEventListener("keydown", onKeyDown);
-        dragCleanupRef.current = null;
+      if (!restartedFromSettle && !resolveDragIdentity()) return;
+
+      const findDragElements = (): HTMLElement[] =>
+        effectiveKind === "group"
+          ? Array.from(root.querySelectorAll<HTMLElement>("[data-sidebar-group]"))
+          : Array.from(
+              root.querySelectorAll<HTMLElement>("[data-session-id][data-drag-group]")
+            ).filter((el) => el.getAttribute("data-drag-group") === effectiveGroupKey);
+
+      const getElementId = (el: HTMLElement): string | null =>
+        effectiveKind === "group"
+          ? el.getAttribute("data-sidebar-group")
+          : el.getAttribute("data-session-id");
+
+      const activePointerId = e.pointerId;
+      const pointerCaptureEl = e.currentTarget as HTMLElement | null;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let latestClientX = startX;
+      let latestClientY = startY;
+      let originRect = { left: 0, top: 0, width: 0, height: 0 };
+      let grabOffsetY = 0;
+
+      let dragging = false;
+      let settling = false;
+      let disposed = false;
+      let hasPointerCapture = false;
+      let slots: DragSlotMetric[] = [];
+      let fromIndex = -1;
+      let currentTargetIndex = -1;
+      let scrollEl: HTMLDivElement | null = null;
+      let initialScrollTop = 0;
+
+      let rafId: number | null = null;
+      let lastFrameMs = 0;
+      let pointerDirty = false;
+      let settleTimerId: number | null = null;
+      let settleGhostEl: HTMLDivElement | null = null;
+      let settleTransitionHandler: ((ev: TransitionEvent) => void) | null = null;
+
+      const prevCursor = document.body.style.cursor;
+
+      const isMatchingPointer = (ev: PointerEvent): boolean =>
+        typeof activePointerId !== "number" ||
+        typeof ev.pointerId !== "number" ||
+        ev.pointerId === activePointerId;
+
+      const releasePointerCaptureSafe = () => {
+        if (!hasPointerCapture) return;
+        hasPointerCapture = false;
+        if (typeof activePointerId !== "number") return;
+        try {
+          if (
+            !pointerCaptureEl?.hasPointerCapture ||
+            pointerCaptureEl.hasPointerCapture(activePointerId)
+          ) {
+            pointerCaptureEl?.releasePointerCapture?.(activePointerId);
+          }
+        } catch {
+          // Element already unmounted or capture already released
+        }
+      };
+
+      const stopRaf = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        lastFrameMs = 0;
+      };
+
+      const clearSettleWatchers = () => {
+        if (settleTimerId !== null) {
+          window.clearTimeout(settleTimerId);
+          settleTimerId = null;
+        }
+        if (settleGhostEl && settleTransitionHandler) {
+          settleGhostEl.removeEventListener("transitionend", settleTransitionHandler);
+          settleGhostEl = null;
+          settleTransitionHandler = null;
+        }
+      };
+
+      const restoreBodyDragStyle = () => {
         document.body.style.cursor = prevCursor;
+        document.body.classList.remove("gato-sidebar-dragging");
+      };
 
-        if (dragging) {
-          suppressNextClickRef.current = true;
-          window.setTimeout(() => {
-            suppressNextClickRef.current = false;
-          }, 0);
+      const applyGhostTransform = () => {
+        const rubberX = computeRubberBandX(latestClientX - startX, 10);
+        const ghostX = originRect.left + rubberX;
+        const ghostY = latestClientY - grabOffsetY;
+        ghostTransformRef.current = { x: ghostX, y: ghostY, scale: 1.02 };
+        if (ghostRef.current) {
+          ghostRef.current.style.transform = `translate3d(${ghostX}px, ${ghostY}px, 0) scale(1.02)`;
+        }
+      };
 
-          if (commit && currentTarget) {
-            const latest = dragContextRef.current;
-            if (effectiveKind === "group") {
-              const visibleGroups = latest.activeGroups.map((g) => g.name);
-              const nextGroupOrder = reorderStringList(
-                visibleGroups,
-                effectiveId,
-                currentTarget.id,
-                currentTarget.position,
-                latest.sidebarOrder.groupOrder[latest.groupMode] ?? []
-              );
-              setSidebarGroupOrder(latest.groupMode, nextGroupOrder);
-              if (latest.sortMode !== "manual") {
-                const allVisibleSessions = [
-                  ...latest.activeGroups.flatMap((g) => g.items.map((s) => s.id)),
-                  ...latest.inactiveList.map((s) => s.id),
-                ];
-                if (latest.sidebarOrder.sessionOrder.length === 0 && allVisibleSessions.length > 0) {
-                  setSidebarSessionOrder(allVisibleSessions);
-                }
-                latest.handleSortModeChange("manual");
-              }
-            } else {
-              const visibleSessionIds =
-                effectiveGroupKey === "__inactive__"
-                  ? latest.inactiveList.map((s) => s.id)
-                  : (latest.activeGroups.find((g) => g.name === effectiveGroupKey)?.items.map(
-                      (s) => s.id
-                    ) ?? []);
-              if (visibleSessionIds.length >= 2) {
-                const baseOrder =
-                  latest.sidebarOrder.sessionOrder.length > 0
-                    ? latest.sidebarOrder.sessionOrder
-                    : [
-                        ...latest.activeGroups.flatMap((g) => g.items.map((s) => s.id)),
-                        ...latest.inactiveList.map((s) => s.id),
-                      ];
-                const nextSessionOrder = reorderStringList(
-                  visibleSessionIds,
-                  effectiveId,
-                  currentTarget.id,
-                  currentTarget.position,
-                  baseOrder
-                );
-                setSidebarSessionOrder(nextSessionOrder);
-                if (latest.sortMode !== "manual") {
-                  const visibleGroups = latest.activeGroups.map((g) => g.name);
-                  if (
-                    (latest.sidebarOrder.groupOrder[latest.groupMode]?.length ?? 0) === 0 &&
-                    visibleGroups.length > 0
-                  ) {
-                    setSidebarGroupOrder(latest.groupMode, visibleGroups);
-                  }
-                  latest.handleSortModeChange("manual");
-                }
-              }
+      const updateTargetIndex = () => {
+        if (slots.length < 2 || fromIndex < 0) return;
+        const scrollDeltaY = scrollEl ? scrollEl.scrollTop - initialScrollTop : 0;
+        const ghostTop = latestClientY - grabOffsetY;
+        const ghostCenterY = ghostTop + originRect.height / 2;
+        const nextTargetIndex = computeDragTargetIndex({
+          slots,
+          fromIndex,
+          currentIndex: currentTargetIndex,
+          ghostCenterY,
+          scrollDeltaY,
+          hysteresisPx: 4,
+        });
+        if (nextTargetIndex !== currentTargetIndex) {
+          currentTargetIndex = nextTargetIndex;
+          setActiveDrag((prev) =>
+            prev && !prev.settling ? { ...prev, targetIndex: nextTargetIndex } : prev
+          );
+        }
+      };
+
+      const tick = (now: number) => {
+        rafId = null;
+        if (!dragging || settling || disposed) return;
+
+        const dtScale =
+          lastFrameMs > 0
+            ? Math.min(2.5, Math.max(0.25, (now - lastFrameMs) / 16.667))
+            : 1;
+        lastFrameMs = now;
+
+        let scrolled = false;
+        let inEdgeZone = false;
+        if (scrollEl) {
+          const cRect = scrollEl.getBoundingClientRect();
+          const vel = computeEdgeScrollVelocity(
+            latestClientY,
+            cRect.top,
+            cRect.bottom,
+            EDGE_SCROLL_ZONE_PX,
+            EDGE_SCROLL_MAX_PX_PER_FRAME
+          );
+          if (vel !== 0) {
+            inEdgeZone = true;
+            const prevTop = scrollEl.scrollTop;
+            const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+            const nextTop = Math.min(maxScroll, Math.max(0, prevTop + vel * dtScale));
+            if (Math.abs(nextTop - prevTop) > 0.01) {
+              scrollEl.scrollTop = nextTop;
+              scrolled = true;
             }
           }
         }
 
-        setActiveDrag(null);
-        setDropTarget(null);
+        if (pointerDirty || scrolled) {
+          pointerDirty = false;
+          applyGhostTransform();
+          updateTargetIndex();
+        }
+
+        if (inEdgeZone && scrolled) {
+          rafId = window.requestAnimationFrame(tick);
+        } else {
+          lastFrameMs = 0;
+        }
+      };
+
+      const scheduleFrame = () => {
+        if (rafId === null && dragging && !settling && !disposed) {
+          rafId = window.requestAnimationFrame(tick);
+        }
+      };
+
+      const onScrollDuringDrag = () => {
+        if (!dragging || settling || disposed) return;
+        updateTargetIndex();
+      };
+
+      const commitOrder = () => {
+        if (currentTargetIndex < 0 || currentTargetIndex === fromIndex) return;
+        const targetSlotId = slots[currentTargetIndex]?.id;
+        if (!targetSlotId || targetSlotId === effectiveId) return;
+        const position: "before" | "after" =
+          currentTargetIndex < fromIndex ? "before" : "after";
+
+        const latest = dragContextRef.current;
+        if (effectiveKind === "group") {
+          const visibleGroups = latest.activeGroups.map((g) => g.key);
+          const nextGroupOrder = reorderStringList(
+            visibleGroups,
+            effectiveId,
+            targetSlotId,
+            position,
+            latest.sidebarOrder.groupOrder[latest.groupMode] ?? []
+          );
+          setSidebarGroupOrder(latest.groupMode, nextGroupOrder);
+          if (latest.sortMode !== "manual") {
+            const allVisibleSessions = [
+              ...latest.activeGroups.flatMap((g) => g.items.map((s) => s.id)),
+              ...latest.inactiveList.map((s) => s.id),
+            ];
+            if (
+              latest.sidebarOrder.sessionOrder.length === 0 &&
+              allVisibleSessions.length > 0
+            ) {
+              setSidebarSessionOrder(allVisibleSessions);
+            }
+            latest.handleSortModeChange("manual");
+          }
+        } else {
+          const visibleSessionIds =
+            effectiveGroupKey === "__inactive__"
+              ? latest.inactiveList.map((s) => s.id)
+              : (latest.activeGroups
+                  .find((g) => g.key === effectiveGroupKey)
+                  ?.items.map((s) => s.id) ?? []);
+          if (visibleSessionIds.length >= 2) {
+            const baseOrder =
+              latest.sidebarOrder.sessionOrder.length > 0
+                ? latest.sidebarOrder.sessionOrder
+                : [
+                    ...latest.activeGroups.flatMap((g) => g.items.map((s) => s.id)),
+                    ...latest.inactiveList.map((s) => s.id),
+                  ];
+            const nextSessionOrder = reorderStringList(
+              visibleSessionIds,
+              effectiveId,
+              targetSlotId,
+              position,
+              baseOrder
+            );
+            setSidebarSessionOrder(nextSessionOrder);
+            if (latest.sortMode !== "manual") {
+              const visibleGroups = latest.activeGroups.map((g) => g.key);
+              if (
+                (latest.sidebarOrder.groupOrder[latest.groupMode]?.length ?? 0) === 0 &&
+                visibleGroups.length > 0
+              ) {
+                setSidebarGroupOrder(latest.groupMode, visibleGroups);
+              }
+              latest.handleSortModeChange("manual");
+            }
+          }
+        }
+      };
+
+      const detachPointerListeners = () => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerUp);
+        window.removeEventListener("pointercancel", onPointerCancel);
+        window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("blur", onWindowBlur);
+        scrollEl?.removeEventListener("scroll", onScrollDuringDrag);
+        releasePointerCaptureSafe();
+        stopRaf();
+      };
+
+      const finish = (
+        commit: boolean,
+        reason?: "unmount" | "restart" | "escape" | "cancel"
+      ) => {
+        if (disposed) return;
+
+        if (settling) {
+          disposed = true;
+          settling = false;
+          isSettlingDragRef.current = false;
+          clearSettleWatchers();
+          dragCleanupRef.current = null;
+          restoreBodyDragStyle();
+          if (reason === "restart") {
+            commitOrder();
+            setActiveDrag(null);
+          } else if (reason === "cancel") {
+            setActiveDrag(null);
+          }
+          return;
+        }
+
+        detachPointerListeners();
+        restoreBodyDragStyle();
+
+        if (!dragging) {
+          disposed = true;
+          dragCleanupRef.current = null;
+          return;
+        }
+
+        if (reason !== "unmount") {
+          armClickSuppression(reason === "escape");
+        }
+
+        if (!commit || reason === "unmount") {
+          disposed = true;
+          dragCleanupRef.current = null;
+          if (reason !== "unmount") {
+            setActiveDrag(null);
+          }
+          return;
+        }
+
+        const finalizeCommit = () => {
+          if (disposed) return;
+          disposed = true;
+          settling = false;
+          isSettlingDragRef.current = false;
+          clearSettleWatchers();
+          dragCleanupRef.current = null;
+          commitOrder();
+          setActiveDrag(null);
+        };
+
+        // Compute exact landing viewport Y accounting for any edge auto-scroll
+        const scrollDeltaY = scrollEl ? scrollEl.scrollTop - initialScrollTop : 0;
+        const initialDestTop = computeDraggedDestinationTop(
+          slots,
+          fromIndex,
+          currentTargetIndex
+        );
+        const destX = originRect.left;
+        const destY = initialDestTop - scrollDeltaY;
+        const currentX = originRect.left + computeRubberBandX(latestClientX - startX, 10);
+        const currentY = latestClientY - grabOffsetY;
+        const distance = Math.hypot(destX - currentX, destY - currentY);
+        const ghostEl = ghostRef.current;
+
+        if (prefersReducedMotion() || distance < 1 || !ghostEl) {
+          finalizeCommit();
+          return;
+        }
+
+        // Silky 150ms drop settle to exact landing pixel, then commit + clear in same frame
+        settling = true;
+        isSettlingDragRef.current = true;
+        setActiveDrag((prev) => (prev ? { ...prev, settling: true } : null));
+
+        ghostEl.style.transform = `translate3d(${currentX}px, ${currentY}px, 0) scale(1.02)`;
+        void ghostEl.offsetWidth;
+        ghostTransformRef.current = { x: destX, y: destY, scale: 1 };
+        ghostEl.style.transition = `transform ${DROP_SETTLE_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+        ghostEl.style.transform = `translate3d(${destX}px, ${destY}px, 0) scale(1)`;
+
+        const onTransitionEnd = (ev: TransitionEvent) => {
+          if (ev.target === ghostEl && ev.propertyName === "transform") {
+            finalizeCommit();
+          }
+        };
+        settleGhostEl = ghostEl;
+        settleTransitionHandler = onTransitionEnd;
+        ghostEl.addEventListener("transitionend", onTransitionEnd);
+        settleTimerId = window.setTimeout(finalizeCommit, DROP_SETTLE_MS + 16);
       };
 
       const onPointerMove = (ev: PointerEvent) => {
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
+        if (!isMatchingPointer(ev)) return;
+        latestClientX = ev.clientX;
+        latestClientY = ev.clientY;
+        const dx = latestClientX - startX;
+        const dy = latestClientY - startY;
+
         if (!dragging) {
-          if (Math.hypot(dx, dy) < 5) return;
+          if (Math.hypot(dx, dy) < DRAG_ACTIVATION_PX) return;
+          // If a previous drag's commit hasn't flushed yet, wait for unshifted DOM.
+          if (activeDragRef.current !== null) return;
+          if (!resolveDragIdentity()) {
+            finish(false, "cancel");
+            return;
+          }
+
+          // Measure all sibling slots + origin rect ONCE from the unshifted DOM
+          const nodes = findDragElements();
+          const measured: DragSlotMetric[] = [];
+          const rects: DOMRect[] = [];
+          for (const el of nodes) {
+            const itemId = getElementId(el);
+            if (!itemId) continue;
+            const r = el.getBoundingClientRect();
+            measured.push({
+              id: itemId,
+              top: r.top,
+              height: r.height,
+              bottom: r.bottom,
+              centerY: r.top + r.height / 2,
+            });
+            rects.push(r);
+          }
+          const idx = measured.findIndex((s) => s.id === effectiveId);
+          if (idx < 0 || measured.length < 2) {
+            finish(false, "cancel");
+            return;
+          }
+
+          const rawOriginRect = rects[idx]!;
+          originRect = {
+            left: rawOriginRect.left,
+            top: rawOriginRect.top,
+            width: rawOriginRect.width,
+            height: rawOriginRect.height,
+          };
+          grabOffsetY = Math.max(0, Math.min(originRect.height, startY - originRect.top));
+
+          slots = measured;
+          fromIndex = idx;
+          scrollEl =
+            effectiveGroupKey === "__inactive__"
+              ? shelfScrollRef.current
+              : scrollListRef.current;
+          initialScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+          scrollEl?.addEventListener("scroll", onScrollDuringDrag, { passive: true });
+
+          if (typeof activePointerId === "number") {
+            try {
+              pointerCaptureEl?.setPointerCapture?.(activePointerId);
+              hasPointerCapture = true;
+            } catch {
+              // Ignore in JSDOM or if target cannot capture pointer
+            }
+          }
+
+          const ghostX = originRect.left + computeRubberBandX(dx, 10);
+          const ghostY = latestClientY - grabOffsetY;
+          ghostTransformRef.current = { x: ghostX, y: ghostY, scale: 1.02 };
+
+          const ghostCenterY = ghostY + originRect.height / 2;
+          currentTargetIndex = computeDragTargetIndex({
+            slots,
+            fromIndex,
+            currentIndex: fromIndex,
+            ghostCenterY,
+            scrollDeltaY: 0,
+            hysteresisPx: 4,
+          });
+
           dragging = true;
           document.body.style.cursor = "grabbing";
+          document.body.classList.add("gato-sidebar-dragging");
+
           setActiveDrag({
             kind: effectiveKind,
             id: effectiveId,
             groupKey: effectiveGroupKey,
+            fromIndex,
+            targetIndex: currentTargetIndex,
+            slots,
+            originRect,
+            promotedSingleSession,
+            settling: false,
           });
         }
+
         ev.preventDefault();
-        const nextTarget = computeTarget(ev.clientY);
-        if (
-          nextTarget?.id !== currentTarget?.id ||
-          nextTarget?.position !== currentTarget?.position ||
-          nextTarget?.kind !== currentTarget?.kind
-        ) {
-          currentTarget = nextTarget;
-          setDropTarget(nextTarget);
-        }
+        pointerDirty = true;
+        updateTargetIndex();
+        scheduleFrame();
       };
 
-      const onPointerUp = () => finish(true);
-      const onPointerCancel = () => finish(false);
+      const onPointerUp = (ev: PointerEvent) => {
+        if (!isMatchingPointer(ev)) return;
+        finish(true);
+      };
+      const onPointerCancel = (ev: PointerEvent) => {
+        if (!isMatchingPointer(ev)) return;
+        finish(false, "cancel");
+      };
+      const onWindowBlur = () => finish(false, "cancel");
       const onKeyDown = (ev: KeyboardEvent) => {
         if (ev.key === "Escape") {
           ev.preventDefault();
-          finish(false);
+          finish(false, "escape");
         }
       };
 
@@ -1602,10 +2082,64 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       window.addEventListener("pointerup", onPointerUp);
       window.addEventListener("pointercancel", onPointerCancel);
       window.addEventListener("keydown", onKeyDown);
-      dragCleanupRef.current = () => finish(false);
+      window.addEventListener("blur", onWindowBlur);
+      dragCleanupRef.current = (reason) => finish(false, reason);
     },
-    []
+    [armClickSuppression]
   );
+
+  // Precompute sibling & recessed-slot translateY offsets only when discrete targetIndex changes
+  const dragOffsetsById = useMemo(() => {
+    if (!activeDrag) return null;
+    const offsets = computeVariableSiblingOffsets(
+      activeDrag.slots,
+      activeDrag.fromIndex,
+      activeDrag.targetIndex
+    );
+    const map = new Map<string, number>();
+    for (let i = 0; i < activeDrag.slots.length; i += 1) {
+      map.set(activeDrag.slots[i]!.id, offsets[i] ?? 0);
+    }
+    return map;
+  }, [activeDrag]);
+
+  const draggedSession = useMemo(() => {
+    if (!activeDrag || activeDrag.kind !== "session") return null;
+    if (activeDrag.groupKey === "__inactive__") {
+      return inactiveList.find((s) => s.id === activeDrag.id) ?? null;
+    }
+    const grp = activeGroups.find((g) => g.key === activeDrag.groupKey);
+    return grp?.items.find((s) => s.id === activeDrag.id) ?? null;
+  }, [activeDrag, activeGroups, inactiveList]);
+
+  const draggedGroup = useMemo(() => {
+    if (!activeDrag || activeDrag.kind !== "group") return null;
+    return activeGroups.find((g) => g.key === activeDrag.id) ?? null;
+  }, [activeDrag, activeGroups]);
+
+  // Cancel active drag cleanly if the dragged item disappears mid-drag (e.g., background poll)
+  useEffect(() => {
+    if (!activeDrag) return;
+    const stillPresent =
+      activeDrag.kind === "session"
+        ? draggedSession !== null
+        : draggedGroup !== null;
+    if (!stillPresent) {
+      dragCleanupRef.current?.("cancel");
+    }
+  }, [activeDrag, draggedGroup, draggedSession]);
+
+  // Cancel active drag if sidebar grouping or search filter changes mid-drag
+  const prevDragContextKeyRef = useRef(`${groupMode}::${search}`);
+  useEffect(() => {
+    const nextKey = `${groupMode}::${search}`;
+    if (prevDragContextKeyRef.current !== nextKey) {
+      prevDragContextKeyRef.current = nextKey;
+      if (activeDragRef.current) {
+        dragCleanupRef.current?.("cancel");
+      }
+    }
+  }, [groupMode, search]);
 
   const handleSessionPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>, sessionId: string, groupKey: string) => {
@@ -1728,14 +2262,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     const snoozed = isSessionSnoozed(s);
     const effectiveDragGroup =
       dragGroupKey ?? (shelfVariant === "inactive" ? "__inactive__" : undefined);
-    const isDragging =
-      activeDrag?.kind === "session" && activeDrag.id === s.id;
-    const dropIndicator =
-      dropTarget?.kind === "session" &&
-      dropTarget.id === s.id &&
-      dropTarget.groupKey === effectiveDragGroup
-        ? dropTarget.position
-        : null;
+    const isSessionDragInGroup =
+      activeDrag?.kind === "session" && activeDrag.groupKey === effectiveDragGroup;
+    const isDragging = isSessionDragInGroup && activeDrag.id === s.id;
+    const dragOffsetY = isSessionDragInGroup
+      ? (dragOffsetsById?.get(s.id) ?? 0)
+      : 0;
 
     return (
       <SessionCard
@@ -1748,7 +2280,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         shelfVariant={shelfVariant}
         dragGroupKey={effectiveDragGroup}
         isDragging={isDragging}
-        dropIndicator={dropIndicator}
+        isDragSibling={isSessionDragInGroup}
+        dragOffsetY={dragOffsetY}
         onDragPointerDown={effectiveDragGroup ? handleSessionPointerDown : undefined}
         onSelect={handleSelectSessionCard}
         onActivate={handleActivateSession}
@@ -1796,7 +2329,51 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           )}
         </div>
 
-        {/* New Session + Collapse Sidebar Controls */}
+        {/* Remote Machines + New Session + Collapse Sidebar Controls */}
+        {onOpenRemoteMachines && (() => {
+          const connectedMachines = (remoteMachines ?? []).filter(
+            (m) => m.status === "connected"
+          );
+          const connectingMachines = (remoteMachines ?? []).filter(
+            (m) => m.status === "connecting"
+          );
+          const titleText =
+            connectedMachines.length > 0
+              ? `Remote Machines — ${connectedMachines.length} connected (${connectedMachines.reduce((acc, m) => acc + m.session_count, 0)} sessions synced)`
+              : "Remote Machines — Auto-connect & sync remote Gato sessions";
+          return (
+            <button
+              type="button"
+              data-no-drag
+              onClick={onOpenRemoteMachines}
+              className={`liquid-glass-pill relative inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-lg px-1.5 text-[var(--gato-dimmed)] transition-colors hover:text-[var(--gato-accent)] cursor-pointer ${
+                connectedMachines.length > 0
+                  ? "border-[rgb(var(--gato-running-rgb)/0.38)] text-[var(--gato-text)]"
+                  : ""
+              }`}
+              title={titleText}
+              aria-label="Remote Machines"
+            >
+              <Server className="h-3.5 w-3.5" />
+              {connectedMachines.length > 0 && (
+                <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold text-[var(--gato-running)]">
+                  <span
+                    aria-hidden
+                    className="h-1.5 w-1.5 rounded-full bg-[var(--gato-running)]"
+                  />
+                  {connectedMachines.length}
+                </span>
+              )}
+              {connectedMachines.length === 0 && connectingMachines.length > 0 && (
+                <span
+                  aria-hidden
+                  className="h-1.5 w-1.5 rounded-full bg-[var(--gato-waiting)] animate-pulse"
+                />
+              )}
+            </button>
+          );
+        })()}
+
         <button
           type="button"
           data-no-drag
@@ -2014,7 +2591,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       </div>
 
       {/* Scrollable Active Sessions List */}
-      <div className="min-h-0 flex-1 overflow-y-auto pb-2">
+      <div ref={scrollListRef} className="min-h-0 flex-1 overflow-y-auto pb-2">
         {activeGroups.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 px-5 py-10 text-center">
             <Layers className="h-5 w-5 text-[var(--gato-hint)] opacity-55" />
@@ -2033,69 +2610,91 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           </div>
         ) : (
           activeGroups.map((group) => {
-            const isCollapsed = Boolean(collapsedGroups[group.name]);
+            const isCollapsed = Boolean(collapsedGroups[group.key]);
+            const isGroupDragActive = activeDrag?.kind === "group";
             const isDraggingGroup =
-              activeDrag?.kind === "group" && activeDrag.id === group.name;
-            const groupDropIndicator =
-              dropTarget?.kind === "group" && dropTarget.id === group.name
-                ? dropTarget.position
-                : null;
+              isGroupDragActive && activeDrag.id === group.key;
+            const groupDragOffsetY = isGroupDragActive
+              ? (dragOffsetsById?.get(group.key) ?? 0)
+              : 0;
+            const remoteHost = group.remoteHost;
+            const isRemoteConnected =
+              remoteHost !== null &&
+              (remoteMachines ?? []).some(
+                (m) => m.host === remoteHost && m.status === "connected"
+              );
+            const groupTitleBase = remoteHost
+              ? `${group.label} (${remoteHost})`
+              : group.label;
             return (
               <div
-                key={group.name}
-                data-sidebar-group={group.name}
+                key={group.key}
+                data-sidebar-group={group.key}
                 className={`relative mt-2 first:mt-0.5 transition-opacity duration-100 ${
-                  isDraggingGroup ? "opacity-45" : ""
+                  isGroupDragActive ? "gato-sidebar-drag-sibling" : ""
                 }`}
+                style={
+                  isGroupDragActive
+                    ? { transform: `translate3d(0, ${groupDragOffsetY}px, 0)` }
+                    : undefined
+                }
               >
-                {groupDropIndicator && (
-                  <span
+                {isDraggingGroup && (
+                  <div
                     aria-hidden
-                    data-testid="sidebar-drop-indicator"
-                    data-drop-position={groupDropIndicator}
-                    className={`pointer-events-none absolute right-2 left-2 z-20 h-[2px] rounded-full ${
-                      groupDropIndicator === "before" ? "-top-[2px]" : "-bottom-[2px]"
-                    }`}
-                    style={{
-                      backgroundColor: "var(--gato-accent)",
-                      boxShadow: "0 0 8px rgb(var(--gato-accent-rgb) / 0.7)",
-                    }}
-                  >
-                    <span
-                      className="absolute -top-[2px] -left-[1px] h-[6px] w-[6px] rounded-full"
-                      style={{ backgroundColor: "var(--gato-accent)" }}
-                    />
-                  </span>
+                    data-testid="sidebar-drop-slot"
+                    className="gato-sidebar-drag-slot pointer-events-none absolute inset-x-1.5 inset-y-0 z-10 rounded-[12px]"
+                  />
                 )}
-                <button
-                  type="button"
-                  onPointerDown={(e) => handleGroupPointerDown(e, group.name)}
-                  onClick={() => toggleGroup(group.name)}
-                  className="group/hdr flex w-full items-center gap-1.5 px-3 py-1 text-left text-[10.5px] font-medium tracking-[0.04em] uppercase text-[var(--gato-dimmed)]/85 transition-colors hover:text-[var(--gato-text)] cursor-pointer"
-                  title={
-                    activeGroups.length >= 2
-                      ? `${group.name} — drag to reorder`
-                      : group.name
+                <div
+                  className={
+                    isDraggingGroup ? "pointer-events-none opacity-35" : undefined
                   }
                 >
-                  {isCollapsed ? (
-                    <ChevronRight className="h-3 w-3 shrink-0 opacity-65" />
-                  ) : (
-                    <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
+                  <button
+                    type="button"
+                    onPointerDown={(e) => handleGroupPointerDown(e, group.key)}
+                    onClick={() => toggleGroup(group.key)}
+                    className="group/hdr flex w-full items-center gap-1.5 px-3 py-1 text-left text-[10.5px] font-medium tracking-[0.04em] uppercase text-[var(--gato-dimmed)]/85 transition-colors hover:text-[var(--gato-text)] cursor-pointer"
+                    title={
+                      activeGroups.length >= 2
+                        ? `${groupTitleBase} — drag to reorder`
+                        : groupTitleBase
+                    }
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight className="h-3 w-3 shrink-0 opacity-65" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
+                    )}
+                    {remoteHost && (
+                      <span
+                        className="inline-flex shrink-0 items-center gap-1"
+                        title={`Remote machine group (${remoteHost})`}
+                      >
+                        <Server className="h-2.5 w-2.5 text-[var(--gato-accent)]" />
+                        {isRemoteConnected && (
+                          <span
+                            aria-hidden
+                            className="h-1.5 w-1.5 rounded-full bg-[var(--gato-running)]"
+                          />
+                        )}
+                      </span>
+                    )}
+                    <span className="truncate">{group.label}</span>
+                    {activeGroups.length >= 2 && (
+                      <GripVertical className="h-2.5 w-2.5 shrink-0 opacity-0 transition-opacity group-hover/hdr:opacity-45" />
+                    )}
+                    <span className="ml-auto font-mono text-[10px] font-normal text-[var(--gato-hint)]">
+                      {group.items.length}
+                    </span>
+                  </button>
+                  {!isCollapsed && (
+                    <div>
+                      {group.items.map((s) => renderCard(s, undefined, group.key))}
+                    </div>
                   )}
-                  <span className="truncate">{group.name}</span>
-                  {activeGroups.length >= 2 && (
-                    <GripVertical className="h-2.5 w-2.5 shrink-0 opacity-0 transition-opacity group-hover/hdr:opacity-45" />
-                  )}
-                  <span className="ml-auto font-mono text-[10px] font-normal text-[var(--gato-hint)]">
-                    {group.items.length}
-                  </span>
-                </button>
-                {!isCollapsed && (
-                  <div>
-                    {group.items.map((s) => renderCard(s, undefined, group.name))}
-                  </div>
-                )}
+                </div>
               </div>
             );
           })
@@ -2103,7 +2702,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       </div>
 
       {/* Pinned Collapsible Bottom Shelf: Inactive / Archived / Trash (crisp Lucide icons) */}
-      <div className="max-h-[38%] shrink-0 overflow-y-auto border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.18)] py-1">
+      <div
+        ref={shelfScrollRef}
+        className="max-h-[38%] shrink-0 overflow-y-auto border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.18)] py-1"
+      >
         <ShelfSection
           icon={<PauseCircle className="h-[13px] w-[13px]" strokeWidth={1.75} />}
           label="Inactive"
@@ -2360,7 +2962,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   }}
                 />
 
-                {!ctxMenu.session.ssh_host && (
+                {(!ctxMenu.session.ssh_host ||
+                  Boolean(ctxMenu.session.remote_machine_host)) && (
                   <MenuItem
                     icon={<Terminal className="h-3.5 w-3.5" />}
                     label="Lazygit"
@@ -2469,6 +3072,99 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 onOpenChatDrawer();
               }}
             />
+          </div>,
+          document.body
+        )}
+
+      {/* 120fps GPU-Driven Floating Drag Ghost (zero backdrop-filter) */}
+      {activeDrag &&
+        (draggedSession || draggedGroup) &&
+        createPortal(
+          <div
+            ref={ghostRef}
+            aria-hidden
+            data-testid="sidebar-drag-ghost"
+            data-drag-kind={activeDrag.kind}
+            data-drag-settling={activeDrag.settling ? "true" : "false"}
+            className={`gato-sidebar-drag-ghost pointer-events-none fixed top-0 left-0 z-50 select-none ${
+              activeDrag.settling ? "gato-sidebar-drag-ghost-settling" : ""
+            }`}
+            style={{ width: activeDrag.originRect.width }}
+          >
+            {draggedSession ? (
+              <SessionCard
+                session={draggedSession}
+                selected={draggedSession.id === selectedSessionId}
+                runningSince={
+                  draggedSession.status === "Running"
+                    ? runningSinceById[draggedSession.id]
+                    : undefined
+                }
+                gitStatus={gitStatusBySessionId[draggedSession.id]}
+                snoozed={isSessionSnoozed(draggedSession)}
+                shelfVariant={
+                  activeDrag.groupKey === "__inactive__" ? "inactive" : undefined
+                }
+                isGhost
+                onSelect={handleSelectSessionCard}
+                onContextMenu={openContextMenu}
+                onOpenChat={onOpenChatDrawer}
+                onShelfQuickAction={handleShelfQuickAction}
+              />
+            ) : draggedGroup ? (
+              activeDrag.promotedSingleSession && draggedGroup.items[0] ? (
+                <div className="gato-sidebar-drag-ghost-surface mx-1.5 rounded-[12px] py-0.5">
+                  <div className="flex w-full items-center gap-1.5 px-2.5 py-1 text-left text-[10.5px] font-medium tracking-[0.04em] uppercase text-[var(--gato-text)]">
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                    <span className="truncate">{draggedGroup.label}</span>
+                    <GripVertical className="h-2.5 w-2.5 shrink-0 opacity-55" />
+                    <span className="ml-auto font-mono text-[10px] font-normal text-[var(--gato-dimmed)]">
+                      {draggedGroup.items.length}
+                    </span>
+                  </div>
+                  <div className="px-0.5 pb-0.5">
+                    <SessionCard
+                      session={draggedGroup.items[0]}
+                      selected={draggedGroup.items[0].id === selectedSessionId}
+                      runningSince={
+                        draggedGroup.items[0].status === "Running"
+                          ? runningSinceById[draggedGroup.items[0].id]
+                          : undefined
+                      }
+                      gitStatus={gitStatusBySessionId[draggedGroup.items[0].id]}
+                      snoozed={isSessionSnoozed(draggedGroup.items[0])}
+                      isGhost
+                      isEmbeddedInGroupGhost
+                      onSelect={handleSelectSessionCard}
+                      onContextMenu={openContextMenu}
+                      onOpenChat={onOpenChatDrawer}
+                      onShelfQuickAction={handleShelfQuickAction}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="relative mx-1.5">
+                  {draggedGroup.items.length > 1 && (
+                    <div
+                      aria-hidden
+                      className="pointer-events-none absolute inset-x-2 -bottom-[4px] h-2 rounded-b-[10px] border border-t-0 border-[rgb(var(--gato-accent-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.72)]"
+                    />
+                  )}
+                  <div className="gato-sidebar-drag-ghost-surface relative flex w-full items-center gap-1.5 rounded-[11px] px-2.5 py-1.5 text-left text-[11px] font-medium tracking-[0.04em] uppercase text-[var(--gato-text)]">
+                    {collapsedGroups[draggedGroup.key] ? (
+                      <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                    )}
+                    <span className="truncate">{draggedGroup.label}</span>
+                    <GripVertical className="h-2.5 w-2.5 shrink-0 text-[var(--gato-accent)] opacity-75" />
+                    <span className="ml-auto rounded-full bg-[rgb(var(--gato-accent-rgb)/0.18)] px-1.5 py-[1px] font-mono text-[10px] font-medium text-[var(--gato-accent)]">
+                      {draggedGroup.items.length}
+                    </span>
+                  </div>
+                </div>
+              )
+            ) : null}
           </div>,
           document.body
         )}

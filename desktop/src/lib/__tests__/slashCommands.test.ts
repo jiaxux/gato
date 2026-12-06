@@ -50,6 +50,11 @@ describe("slashCommands", () => {
 
       const gatoRes = rankSlashCommands(catalog, "gat");
       expect(gatoRes[0]?.command).toBe("/gato");
+      expect(gatoRes.some((c) => c.command === "/gato-forever")).toBe(true);
+      expect(gatoRes.some((c) => c.command === "/gato-home")).toBe(true);
+
+      expect(rankSlashCommands(catalog, "gato-f")[0]?.command).toBe("/gato-forever");
+      expect(rankSlashCommands(catalog, "gato-h")[0]?.command).toBe("/gato-home");
 
       const resumeRes = rankSlashCommands(catalog, "res");
       expect(resumeRes[0]?.command).toBe("/resume");
@@ -119,13 +124,27 @@ describe("slashCommands", () => {
     const agyCatalog = getFallbackSlashCommands("agy");
     const claudeCatalog = getFallbackSlashCommands("claude");
 
-    it("classifies `/gato` as a universal local Rico cameo across all agents", () => {
+    it("classifies `/gato`, `/gato-forever`, and `/gato-home` as universal local Rico actions across all agents", () => {
       for (const tool of ["agy", "claude", "codex", "gemini", "opencode"]) {
-        const res = classifySlashInput("/gato", getFallbackSlashCommands(tool));
+        const catalog = getFallbackSlashCommands(tool);
+
+        const res = classifySlashInput("/gato", catalog);
         expect(res.isSlash).toBe(true);
         expect(res.command).toBe("/gato");
         expect(res.behavior).toBe("local_action");
         expect(res.localAction).toBe("gato_rico");
+
+        const forever = classifySlashInput("/gato-forever", catalog);
+        expect(forever.isSlash).toBe(true);
+        expect(forever.command).toBe("/gato-forever");
+        expect(forever.behavior).toBe("local_action");
+        expect(forever.localAction).toBe("gato_forever");
+
+        const home = classifySlashInput("/gato-home", catalog);
+        expect(home.isSlash).toBe(true);
+        expect(home.command).toBe("/gato-home");
+        expect(home.behavior).toBe("local_action");
+        expect(home.localAction).toBe("gato_home");
       }
     });
 

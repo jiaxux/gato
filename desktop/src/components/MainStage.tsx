@@ -38,6 +38,7 @@ import {
   Play,
   Plus,
   Search,
+  Server,
   Sparkles,
   Terminal as TerminalIcon,
   Type,
@@ -191,8 +192,11 @@ export const MainStage: React.FC<MainStageProps> = memo(({
   onOpenQuickFile,
   onOpenCommandPalette,
   onOpenFontSettings,
+  onOpenRemoteMachines,
   onOpenNewSession,
   onRefreshSessions,
+  onRicoForever,
+  onRicoHome,
   onNotify,
 }) => {
   const [splitRatio, setSplitRatio] = useState<number>(() =>
@@ -898,6 +902,21 @@ export const MainStage: React.FC<MainStageProps> = memo(({
               <kbd className="gato-kbd ml-0.5">{mod}K</kbd>
             </button>
 
+            {onOpenRemoteMachines && (
+              <button
+                type="button"
+                onClick={onOpenRemoteMachines}
+                className="liquid-glass-pill inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                style={{ color: "var(--gato-text)" }}
+              >
+                <Server
+                  className="h-3.5 w-3.5"
+                  style={{ color: "var(--gato-accent)" }}
+                />
+                <span>Remote Machines</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onOpenNewSession(true)}
@@ -965,7 +984,10 @@ export const MainStage: React.FC<MainStageProps> = memo(({
     gitStatus !== null &&
     (gitStatus.insertions > 0 || gitStatus.deletions > 0 || gitStatus.dirty_count > 0);
   const activeSecondaryTab = !splitOpen && isSecondaryTab(activeTab) ? activeTab : null;
-  const visibleRightTabs = RIGHT_TABS.filter((t) => t.id !== leftPaneTab);
+  const canUseLazygit = !session.ssh_host || Boolean(session.remote_machine_host);
+  const visibleRightTabs = RIGHT_TABS.filter(
+    (t) => t.id !== leftPaneTab && (t.id !== "lazygit" || canUseLazygit)
+  );
 
   const pr = gitStatus?.pr ?? null;
   const prChecksColor =
@@ -1049,9 +1071,20 @@ export const MainStage: React.FC<MainStageProps> = memo(({
           {/* Quiet inline SSH pill OR Git branch + diff stats + PR/CI */}
           {session.ssh_host ? (
             <span
-              className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-0.5 text-[11px] font-mono"
+              className="hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-0.5 text-[11px] font-mono"
               style={{ color: "var(--gato-sandbox)" }}
+              title={
+                session.remote_machine_host
+                  ? `Synced remote Gato session on ${session.remote_machine_host}`
+                  : `Remote SSH session on ${session.ssh_host}`
+              }
             >
+              {session.remote_machine_host && (
+                <span
+                  aria-hidden
+                  className="h-1.5 w-1.5 rounded-full bg-[var(--gato-running)]"
+                />
+              )}
               <span>ssh:{session.ssh_host}</span>
               {session.ssh_remote_tmux && (
                 <span className="opacity-65 text-[10px]">·tmux</span>
@@ -1168,7 +1201,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                     ? `Agent Raw Terminal · Click for Chat (${mod}1)`
                     : `Agent Chat (${mod}1)`
                   : tab.id === "diff"
-                    ? `Git Diff Review (${mod}G)`
+                    ? "Git Diff Review"
                     : "Auxiliary Shell";
               return (
                 <button
@@ -1335,7 +1368,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                   </span>
                 </button>
 
-                {!session.ssh_host && (
+                {canUseLazygit && (
                   <button
                     type="button"
                     role="menuitem"
@@ -1346,11 +1379,14 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                       <TerminalIcon className="w-3.5 h-3.5 text-[var(--gato-branch)]" />
                       <span>Lazygit</span>
                     </span>
-                    {(splitOpen
-                      ? effectiveRightTab === "lazygit"
-                      : activeTab === "lazygit") && (
-                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--gato-accent)]" />
-                    )}
+                    <span className="inline-flex items-center gap-1.5">
+                      {(splitOpen
+                        ? effectiveRightTab === "lazygit"
+                        : activeTab === "lazygit") && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--gato-accent)]" />
+                      )}
+                      <kbd className="gato-kbd">{isMac ? "⌃G" : "Ctrl+G"}</kbd>
+                    </span>
                   </button>
                 )}
 
@@ -1535,24 +1571,42 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                   </>
                 )}
 
-                {onOpenFontSettings && (
+                {(onOpenRemoteMachines || onOpenFontSettings) && (
                   <>
                     <div className="my-1.5 border-t border-[var(--glass-edge)]" />
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        onOpenFontSettings();
-                      }}
-                      className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
-                    >
-                      <span className="inline-flex items-center gap-2">
-                        <Type className="w-3.5 h-3.5 text-[var(--gato-accent)]" />
-                        <span>Fonts &amp; Typography…</span>
-                      </span>
-                      <kbd className="gato-kbd">{mod},</kbd>
-                    </button>
+                    {onOpenRemoteMachines && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onOpenRemoteMachines();
+                        }}
+                        className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Server className="w-3.5 h-3.5 text-[var(--gato-accent)]" />
+                          <span>Remote Machines…</span>
+                        </span>
+                      </button>
+                    )}
+                    {onOpenFontSettings && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onOpenFontSettings();
+                        }}
+                        className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Type className="w-3.5 h-3.5 text-[var(--gato-accent)]" />
+                          <span>Fonts &amp; Typography…</span>
+                        </span>
+                        <kbd className="gato-kbd">{mod},</kbd>
+                      </button>
+                    )}
                   </>
                 )}
               </div>
@@ -1663,6 +1717,8 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                 }
                 onOpenFile={handleOpenFileFromChat}
                 onRefreshSessions={onRefreshSessions}
+                onRicoForever={onRicoForever}
+                onRicoHome={onRicoHome}
                 onNotify={onNotify}
               />
             </Suspense>
@@ -1850,6 +1906,8 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                       }
                       onOpenFile={handleOpenFileFromChat}
                       onRefreshSessions={onRefreshSessions}
+                      onRicoForever={onRicoForever}
+                      onRicoHome={onRicoHome}
                       onNotify={onNotify}
                     />
                   </Suspense>

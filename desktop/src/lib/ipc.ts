@@ -92,6 +92,22 @@ export interface GatoSession {
   chat_unread: number;
   chat_active: boolean;
   swarm_active?: boolean;
+  remote_machine_host?: string | null;
+  remote_session_id?: string | null;
+}
+
+export interface RemoteMachineStatus {
+  host: string;
+  label: string;
+  auto_connect: boolean;
+  status: "disconnected" | "connecting" | "connected" | "error" | string;
+  mode: "daemon" | "cli" | "none" | string;
+  session_count: number;
+  remote_hostname?: string | null;
+  remote_bin?: string | null;
+  last_connected_at?: string | null;
+  last_synced_at?: string | null;
+  error?: string | null;
 }
 
 export interface SessionsEnvelope {
@@ -547,6 +563,23 @@ export const gatoIpc = {
   setThemePreview: (name: string, persist = false) =>
     invoke<ThemePalette>("set_theme_preview", { name, persist }),
   listSshHosts: () => invoke<SshHostEntry[]>("list_ssh_hosts"),
+  listRemoteMachines: () => invoke<RemoteMachineStatus[]>("list_remote_machines"),
+  connectRemoteMachine: (host: string, label?: string, autoConnect?: boolean) =>
+    invoke<RemoteMachineStatus>("connect_remote_machine", {
+      host,
+      label: label ?? null,
+      autoConnect: autoConnect ?? null,
+    }),
+  disconnectRemoteMachine: (host: string) =>
+    invoke<RemoteMachineStatus>("disconnect_remote_machine", { host }),
+  removeRemoteMachine: (host: string) =>
+    invoke<RemoteMachineStatus[]>("remove_remote_machine", { host }),
+  setRemoteMachineAutoConnect: (host: string, autoConnect: boolean) =>
+    invoke<RemoteMachineStatus>("set_remote_machine_auto_connect", {
+      host,
+      autoConnect,
+    }),
+  syncRemoteMachines: () => invoke<RemoteMachineStatus[]>("sync_remote_machines"),
 
   listSessions: (scope?: "live" | "trashed" | "all") =>
     invoke<SessionsEnvelope>("list_sessions", { scope }),
@@ -720,4 +753,10 @@ export const gatoIpc = {
     listen<ChatChangedEvent>("gato:chat-changed", (e) => cb(e.payload)),
   onConfigChanged: (cb: (ev: ConfigChangedEvent) => void): Promise<UnlistenFn> =>
     listen<ConfigChangedEvent>("gato:config-changed", (e) => cb(e.payload)),
+  onRemoteMachinesChanged: (
+    cb: (machines: RemoteMachineStatus[]) => void
+  ): Promise<UnlistenFn> =>
+    listen<RemoteMachineStatus[]>("gato:remote-machines-changed", (e) =>
+      cb(e.payload)
+    ),
 };

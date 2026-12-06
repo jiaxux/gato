@@ -1653,6 +1653,100 @@ describe("SessionChatPane", () => {
     expect(sendAcpSpy).not.toHaveBeenCalled();
   });
 
+  it("executes `/gato-forever` and `/gato-home` locally without forwarding to the agent", async () => {
+    vi.spyOn(gatoIpc, "getSessionChatTimeline").mockResolvedValue(
+      makeTimeline({ canSendAcp: false, items: [] }),
+    );
+    vi.spyOn(gatoIpc, "listAgentSlashCommands").mockResolvedValue([]);
+    const sendSlashSpy = vi
+      .spyOn(gatoIpc, "sendSlashCommand")
+      .mockResolvedValue({ sent: true, mode: "literal" });
+    const sendInputSpy = vi
+      .spyOn(gatoIpc, "sendSessionInput")
+      .mockResolvedValue({ sent: true });
+    const sendAcpSpy = vi
+      .spyOn(gatoIpc, "sendAcpPrompt")
+      .mockResolvedValue({ sent: true, mode: "acp" });
+
+    // 1. Standalone mode (uses local fallback RicoCompanionOverlay)
+    const { unmount } = render(
+      <SessionChatPane
+        session={makeSession({ tool: "claude" })}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("session-chat-empty")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("rico-companion-overlay")).toBeNull();
+
+    const input = screen.getByLabelText("Message agent") as HTMLTextAreaElement;
+    fireEvent.change(input, {
+      target: { value: "/gato-forever", selectionStart: 13 },
+    });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: false });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("rico-companion-overlay")).toBeTruthy();
+    });
+    expect(input.value).toBe("");
+
+    fireEvent.change(input, {
+      target: { value: "/gato-home", selectionStart: 10 },
+    });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: false });
+
+    await waitFor(() => {
+      const overlay = screen.queryByTestId("rico-companion-overlay");
+      expect(overlay === null || overlay.getAttribute("data-state") === "exiting").toBe(
+        true,
+      );
+    });
+    expect(input.value).toBe("");
+    expect(sendSlashSpy).not.toHaveBeenCalled();
+    expect(sendInputSpy).not.toHaveBeenCalled();
+    expect(sendAcpSpy).not.toHaveBeenCalled();
+    unmount();
+
+    // 2. App-wired mode (delegates to global callbacks without duplicate local overlay)
+    const onRicoForever = vi.fn();
+    const onRicoHome = vi.fn();
+    render(
+      <SessionChatPane
+        session={makeSession({ tool: "claude" })}
+        onRicoForever={onRicoForever}
+        onRicoHome={onRicoHome}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("session-chat-empty")).toBeTruthy();
+    });
+
+    const input2 = screen.getByLabelText("Message agent") as HTMLTextAreaElement;
+    fireEvent.change(input2, {
+      target: { value: "/gato-forever", selectionStart: 13 },
+    });
+    fireEvent.keyDown(input2, { key: "Enter", shiftKey: false });
+    await waitFor(() => {
+      expect(onRicoForever).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByTestId("rico-companion-overlay")).toBeNull();
+
+    fireEvent.change(input2, {
+      target: { value: "/gato-home", selectionStart: 10 },
+    });
+    fireEvent.keyDown(input2, { key: "Enter", shiftKey: false });
+    await waitFor(() => {
+      expect(onRicoHome).toHaveBeenCalledTimes(1);
+    });
+    expect(sendSlashSpy).not.toHaveBeenCalled();
+    expect(sendInputSpy).not.toHaveBeenCalled();
+    expect(sendAcpSpy).not.toHaveBeenCalled();
+  });
+
   it("dispatches interactive slash commands (`/resume`) via sendSlashCommand and reveals live terminal", async () => {
     vi.spyOn(gatoIpc, "getSessionChatTimeline").mockResolvedValue(
       makeTimeline({ canSendAcp: false, items: [] }),

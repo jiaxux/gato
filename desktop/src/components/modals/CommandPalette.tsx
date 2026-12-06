@@ -117,9 +117,11 @@ function CommandPaletteInner({
   onOpenStageTab,
   onOpenSplitTab,
   onToggleRawTerminal,
+  onToggleLazygit,
   onOpenQuickFile,
   onOpenChat,
   onOpenFontSettings,
+  onOpenRemoteMachines,
   onOpenExternal,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -301,6 +303,23 @@ function CommandPaletteInner({
           onOpenNewSession(true);
         },
       },
+      ...(onOpenRemoteMachines
+        ? [
+            {
+              id: "action:remote-machines",
+              label: "Remote Machines — Connect & Auto-Sync Gato",
+              subtitle:
+                "Auto-connect over SSH and mirror every remote Gato TUI session",
+              keywords:
+                "remote machine host ssh auto connect sync daemon tui seamless server",
+              icon: <Server className="h-4 w-4 text-[var(--gato-running)]" />,
+              onSelect: () => {
+                onClose();
+                onOpenRemoteMachines();
+              },
+            },
+          ]
+        : []),
       ...(activeSession && onForkSession && canForkSession(activeSession)
         ? [
             {
@@ -418,7 +437,6 @@ function CommandPaletteInner({
         label: "Open Diff Review",
         subtitle: "Inspect git changes and click lines to send feedback",
         keywords: "git diff review comments patch",
-        shortcut: "⌘G",
         icon: <GitCompareArrows className="h-4 w-4 text-[var(--gato-diff-add)]" />,
         onSelect: () => {
           onOpenStageTab("diff");
@@ -449,17 +467,27 @@ function CommandPaletteInner({
           onOpenChat();
         },
       },
-      {
-        id: "action:lazygit",
-        label: "Open Lazygit",
-        subtitle: "Launch interactive Lazygit TUI for the active session",
-        keywords: "git lazygit stage commit",
-        icon: <GitBranch className="h-4 w-4 text-[var(--gato-branch)]" />,
-        onSelect: () => {
-          onOpenStageTab("lazygit");
-          onClose();
-        },
-      },
+      ...(activeSession &&
+      (!activeSession.ssh_host || Boolean(activeSession.remote_machine_host))
+        ? [
+            {
+              id: "action:lazygit",
+              label: "Open Lazygit",
+              subtitle: "Launch interactive Lazygit TUI for the active session",
+              keywords: "git lazygit stage commit",
+              shortcut: isMac ? "⌃G" : "Ctrl+G",
+              icon: <GitBranch className="h-4 w-4 text-[var(--gato-branch)]" />,
+              onSelect: () => {
+                if (onToggleLazygit) {
+                  onToggleLazygit();
+                } else {
+                  onOpenStageTab("lazygit");
+                }
+                onClose();
+              },
+            },
+          ]
+        : []),
       {
         id: "action:switch-theme",
         label: "Switch Theme",
@@ -613,9 +641,11 @@ function CommandPaletteInner({
     onOpenStageTab,
     onOpenSplitTab,
     onToggleRawTerminal,
+    onToggleLazygit,
     onOpenQuickFile,
     onOpenChat,
     onOpenFontSettings,
+    onOpenRemoteMachines,
     onOpenExternal,
   ]);
 
