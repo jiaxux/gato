@@ -357,7 +357,7 @@ function QuickFileOpenModalInner({
                       }}
                       title={`Insert @${item.path} into active agent (⌥↵)`}
                       aria-label={`Insert @${item.path} into agent`}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.65)] px-2 py-0.5 font-mono text-[10px] text-[var(--gato-dimmed)] opacity-80 transition-opacity hover:border-[var(--gato-accent)] hover:text-[var(--gato-accent)] group-hover:opacity-100 cursor-pointer"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2 py-0.5 font-mono text-[10px] text-[var(--gato-dimmed)] opacity-80 transition-opacity hover:border-[var(--gato-accent)] hover:text-[var(--gato-accent)] group-hover:opacity-100 cursor-pointer"
                     >
                       <AtSign className="h-2.5 w-2.5" />
                       <span>mention</span>
@@ -370,7 +370,7 @@ function QuickFileOpenModalInner({
         </div>
 
         {/* Footer */}
-        <footer className="flex shrink-0 items-center justify-between border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-4 py-2 font-mono text-[10px] text-[var(--gato-hint)]">
+        <footer className="flex shrink-0 items-center justify-between border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2 font-mono text-[10px] text-[var(--gato-hint)]">
           <span className="inline-flex items-center gap-1.5">
             <kbd className="gato-kbd">↵</kbd>
             <span>preview in split</span>

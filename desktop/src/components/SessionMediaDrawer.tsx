@@ -257,7 +257,7 @@ function sourcePillClass(source: ResolvedDrawerItem["sourceLabel"]): string {
       return "border-[rgb(var(--gato-waiting-rgb)/0.36)] bg-[rgb(var(--gato-waiting-rgb)/0.14)] text-[var(--gato-waiting)]";
     case "Workspace":
     default:
-      return "border-[rgb(var(--gato-border-rgb)/0.3)] bg-[rgb(var(--gato-surface-rgb)/0.55)] text-[var(--gato-dimmed)]";
+      return "border-[rgb(var(--gato-border-rgb)/0.3)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)]";
   }
 }
 
@@ -328,7 +328,7 @@ const MediaDrawerCard = memo(function MediaDrawerCard({
         onClick={() => {
           if (!isRemoteSsh) onInspect(item);
         }}
-        className={`group/mcard overflow-hidden rounded-xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.36)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.44)] ${
+        className={`group/mcard overflow-hidden rounded-xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.44)] ${
           isRemoteSsh ? "" : "cursor-pointer"
         }`}
       >
@@ -346,7 +346,7 @@ const MediaDrawerCard = memo(function MediaDrawerCard({
             <div className="flex flex-col items-center gap-1 text-[var(--gato-dimmed)]">
               <ImageIcon className="h-5 w-5 opacity-70" />
               {isRemoteSsh && sshHost && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-accent-rgb)/0.35)] bg-[rgb(var(--gato-bg-rgb)/0.85)] px-2 py-0.5 font-mono text-[9.5px] font-medium text-[var(--gato-accent)]">
+                <span className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-accent-rgb)/0.35)] bg-[var(--gato-bg)] px-2 py-0.5 font-mono text-[9.5px] font-medium text-[var(--gato-accent)]">
                   <Server className="h-2.5 w-2.5" />
                   SSH · {sshHost}
                 </span>
@@ -356,11 +356,11 @@ const MediaDrawerCard = memo(function MediaDrawerCard({
 
           {/* Subtle Kind + Source Overlay Pills */}
           <div className="pointer-events-none absolute top-1.5 left-1.5 flex items-center gap-1">
-            <span className="inline-flex items-center gap-1 rounded-md border border-[rgb(var(--gato-border-rgb)/0.34)] bg-[rgb(var(--gato-bg-rgb)/0.84)] px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-[var(--gato-fresh-idle)]">
+            <span className="inline-flex items-center gap-1 rounded-md border border-[rgb(var(--gato-border-rgb)/0.34)] bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-[var(--gato-fresh-idle)]">
               IMG
             </span>
             <span
-              className={`inline-flex items-center rounded-md border bg-[rgb(var(--gato-bg-rgb)/0.84)] px-1.5 py-0.5 font-mono text-[9px] font-medium ${sourcePillClass(
+              className={`inline-flex items-center rounded-md border bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[9px] font-medium ${sourcePillClass(
                 item.sourceLabel,
               )}`}
             >
@@ -462,7 +462,7 @@ const MediaDrawerCard = memo(function MediaDrawerCard({
       onClick={() => {
         if (!isRemoteSsh) onInspect(item);
       }}
-      className={`group/mcard flex items-center gap-2.5 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.36)] px-2.5 py-2 transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.44)] ${
+      className={`group/mcard flex items-center gap-2.5 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)] px-2.5 py-2 transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.44)] ${
         isRemoteSsh ? "" : "cursor-pointer"
       }`}
     >
@@ -873,12 +873,12 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
         role="region"
         aria-label="Session media"
         data-testid="session-media-drawer"
-        className={`absolute inset-y-0 right-0 z-40 flex flex-col border-l border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.97)] shadow-[-20px_0_44px_-16px_rgba(0,0,0,0.58)] ${
+        className={`absolute inset-y-0 right-0 z-40 flex flex-col border-l border-[var(--glass-edge)] bg-[var(--gato-bg)] shadow-[-20px_0_44px_-16px_rgba(0,0,0,0.58)] ${
           compact ? "w-[min(94%,340px)]" : "w-[min(92%,392px)]"
         }`}
       >
         {/* Drawer Header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.45)] px-3.5 py-2.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)] px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <Images className="h-4 w-4 shrink-0 text-[var(--gato-accent)]" />
             <h2 className="truncate text-[13px] font-semibold tracking-tight text-[var(--gato-text)]">
@@ -886,7 +886,7 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
             </h2>
             <span
               data-testid="media-drawer-total-count"
-              className="shrink-0 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-bg-rgb)/0.65)] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[var(--gato-dimmed)]"
+              className="shrink-0 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[var(--gato-dimmed)]"
             >
               {totalCount}
             </span>
@@ -921,7 +921,7 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
         </div>
 
         {/* Search Input + Filter Tabs */}
-        <div className="shrink-0 space-y-2 border-b border-[rgb(var(--gato-border-rgb)/0.2)] bg-[rgb(var(--gato-surface-rgb)/0.22)] px-3.5 py-2.5">
+        <div className="shrink-0 space-y-2 border-b border-[rgb(var(--gato-border-rgb)/0.2)] bg-[var(--gato-surface)] px-3.5 py-2.5">
           {/* Quick Search */}
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--gato-hint)]" />
@@ -942,7 +942,7 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
               }}
               placeholder="Filter by filename or path…"
               aria-label="Filter session media"
-              className="h-8 w-full rounded-xl border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-bg-rgb)/0.65)] pl-8 pr-7 font-mono text-[11.5px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] focus:border-[rgb(var(--gato-accent-rgb)/0.55)] focus:outline-none"
+              className="h-8 w-full rounded-xl border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-bg)] pl-8 pr-7 font-mono text-[11.5px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] focus:border-[rgb(var(--gato-accent-rgb)/0.55)] focus:outline-none"
             />
             {query && (
               <button
@@ -960,7 +960,7 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
           <div
             role="tablist"
             aria-label="Filter media by kind"
-            className="grid grid-cols-4 gap-1 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-bg-rgb)/0.55)] p-0.5"
+            className="grid grid-cols-4 gap-1 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[var(--gato-bg)] p-0.5"
           >
             {FILTER_TABS.map((tab) => {
               const active = filterKind === tab.id;
@@ -1000,7 +1000,7 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
               data-testid="media-drawer-empty"
               className="flex flex-col items-center justify-center py-12 text-center"
             >
-              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-surface-rgb)/0.45)]">
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-surface)]">
                 <Images className="h-5 w-5 text-[var(--gato-dimmed)]" />
               </div>
               <p className="text-[13px] font-medium text-[var(--gato-text)]">
@@ -1079,7 +1079,7 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
                       In Workspace
                     </h3>
                     {!isRemoteSsh && (
-                      <span className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-0 font-mono text-[10px] font-medium tabular-nums text-[var(--gato-dimmed)]">
+                      <span className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-surface)] px-1.5 py-0 font-mono text-[10px] font-medium tabular-nums text-[var(--gato-dimmed)]">
                         {visibleWorkspaceItems.length}
                       </span>
                     )}
@@ -1092,7 +1092,7 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
                 {isRemoteSsh ? (
                   <div
                     data-testid="media-workspace-ssh-note"
-                    className="flex items-start gap-2.5 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-surface-rgb)/0.34)] p-3 text-[11.5px] leading-relaxed text-[var(--gato-dimmed)]"
+                    className="flex items-start gap-2.5 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-surface)] p-3 text-[11.5px] leading-relaxed text-[var(--gato-dimmed)]"
                   >
                     <Server className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gato-accent)]" />
                     <div>
@@ -1106,7 +1106,7 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
                     </div>
                   </div>
                 ) : loadingWorkspace && workspaceMedia.length === 0 ? (
-                  <div className="flex items-center gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[rgb(var(--gato-surface-rgb)/0.24)] px-3 py-4 text-xs text-[var(--gato-dimmed)]">
+                  <div className="flex items-center gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[var(--gato-surface)] px-3 py-4 text-xs text-[var(--gato-dimmed)]">
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--gato-accent)]" />
                     <span>Scanning workspace &amp; artifacts…</span>
                   </div>
@@ -1144,11 +1144,11 @@ export const SessionMediaDrawer = memo(function SessionMediaDrawer({
                 ) : resolvedChatItems.length > 0 &&
                   workspaceMedia.length > 0 &&
                   !hasActiveFilter ? (
-                  <p className="rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[rgb(var(--gato-surface-rgb)/0.2)] px-3 py-2.5 text-[11px] text-[var(--gato-hint)]">
+                  <p className="rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[var(--gato-surface)] px-3 py-2.5 text-[11px] text-[var(--gato-hint)]">
                     All workspace media is already pinned in Chat above.
                   </p>
                 ) : (
-                  <p className="rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[rgb(var(--gato-surface-rgb)/0.2)] px-3 py-2.5 text-[11px] text-[var(--gato-hint)]">
+                  <p className="rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[var(--gato-surface)] px-3 py-2.5 text-[11px] text-[var(--gato-hint)]">
                     {hasActiveFilter
                       ? "No matching workspace media."
                       : "No additional media files found in workspace or artifacts."}

@@ -53,7 +53,8 @@ export type LocalSlashAction =
   | "gato_rico"
   | "gato_forever"
   | "gato_home"
-  | "fork_session";
+  | "fork_session"
+  | "side_question";
 
 export interface ClassifiedSlashInput {
   isSlash: boolean;
@@ -189,6 +190,17 @@ export function canonicalAgentKey(rawTool: string): string {
 }
 
 const LOCAL_GATO_COMMANDS: ReadonlyArray<AgentSlashCommand> = [
+  {
+    command: "/btw",
+    label: "Side Question",
+    description: "Ask a quick side question without interrupting the main chat",
+    category: "session",
+    behavior: "local_action",
+    takesArgs: true,
+    argHint: "[question]",
+    agents: ["*"],
+    source: "builtin",
+  },
   {
     command: "/fork",
     label: "Fork Session",
@@ -678,6 +690,24 @@ export function classifySlashInput(
     : firstTokenEnd < 0
       ? ""
       : raw.slice(firstTokenEnd).trim();
+
+  // Local `/btw` handling (opens/asks out-of-band Antigravity-style Side Question panel).
+  if (matchedLower === "/btw") {
+    return {
+      isSlash: true,
+      command: "/btw",
+      args,
+      raw,
+      matched:
+        bestMatch ??
+        LOCAL_GATO_COMMANDS.find((c) => c.command === "/btw") ??
+        null,
+      behavior: "local_action",
+      localAction: "side_question",
+      clearsConversation: false,
+      captureTerminalConfirmation: false,
+    };
+  }
 
   // Local `/fork` handling (native Gato fork with PTY fallback in SessionChatPane).
   if (matchedLower === "/fork") {

@@ -1,7 +1,7 @@
 //! Gato Desktop Tauri v2 entry library.
 //!
-//! Registers all cross-platform IPC commands, sets up native macOS Sidebar
-//! vibrancy / Linux transparent window chrome, starts the shared-config
+//! Registers all cross-platform IPC commands, configures solid opaque native
+//! window chrome matched to the active theme, starts the shared-config
 //! filesystem watcher, and cleanly detaches attach clients (without touching
 //! `gato __muxd` / `tmux` sessions) while reaping owned direct PTYs on exit.
 
@@ -18,6 +18,7 @@ pub mod pty_pool;
 pub mod remote_machines;
 pub mod resume_state;
 pub mod session_snapshots;
+pub mod side_question;
 pub mod slash_commands;
 pub mod transcript_reader;
 pub mod watcher;
@@ -35,18 +36,21 @@ use crate::models::{
     InstructChatPayload, InstructChatResponse, LocalMediaInfo, ProfileInfo, PtyAttachResult,
     PtyEvent, PtyPaneKind, RemoteMachineStatus, SendChatPayload, SendChatResponse,
     SessionChatTimeline, SessionFileContentResponse, SessionFilesResponse, SessionOutputResponse,
-    SessionsEnvelope, SshHostEntry, ThemePalette, ThemeSummary, WorkspaceMediaEntry,
+    SessionsEnvelope, SideQuestionEvent, SideQuestionRequest, SshHostEntry, ThemePalette,
+    ThemeSummary, WorkspaceMediaEntry,
 };
 use crate::pty_pool::{AttachMode, AttachRequest, PtyPool, SharedPtyPool};
 use crate::remote_machines::{
     build_remote_pty_command, parse_remote_session_id, RemoteMachineManager,
 };
+use crate::side_question::SideQuestionManager;
 use crate::workspace_ops::{GitQuickStatus, ProjectAction};
 
 pub struct DesktopState {
     pub bridge: SharedBridge,
     pub pty_pool: SharedPtyPool,
     pub remote_machines: Arc<RemoteMachineManager>,
+    pub side_questions: Arc<SideQuestionManager>,
     pub media_server: Option<media_protocol::MediaServerInfo>,
     _watcher: std::sync::Mutex<Option<watcher::WatcherGuard>>,
 }
@@ -183,6 +187,7 @@ async fn list_available_themes(
 
 #[tauri::command]
 async fn set_theme_preview(
+    app: tauri::AppHandle,
     state: State<'_, DesktopState>,
     name: String,
     persist: Option<bool>,
@@ -191,9 +196,14 @@ async fn set_theme_preview(
         let _ = state.bridge.persist_theme(&name).await;
     }
     let app_dir = state.bridge.app_dir().to_path_buf();
-    tokio::task::spawn_blocking(move || config_reader::load_theme(&app_dir, &name, None))
-        .await
-        .map_err(|e| e.to_string())
+    let palette =
+        tokio::task::spawn_blocking(move || config_reader::load_theme(&app_dir, &name, None))
+            .await
+            .map_err(|e| e.to_string())?;
+    if let Some(window) = app.get_webview_window("main") {
+        apply_opaque_window_background(&window, &palette.background);
+    }
+    Ok(palette)
 }
 
 #[tauri::command]
@@ -1415,33 +1425,58 @@ async fn send_slash_command(
     }
 }
 
+#[tauri::command]
+async fn ask_side_question(
+    state: State<'_, DesktopState>,
+    request: SideQuestionRequest,
+    on_event: Channel<SideQuestionEvent>,
+) -> Result<(), String> {
+    let manager = Arc::clone(&state.side_questions);
+    side_question::run_side_question(manager, request, on_event).await
+}
+
+#[tauri::command]
+async fn cancel_side_question(
+    state: State<'_, DesktopState>,
+    request_id: String,
+) -> Result<bool, String> {
+    Ok(state.side_questions.cancel(&request_id))
+}
+
 // ============================================================================
 // Window Chrome & App Entrypoint
 // ============================================================================
 
-#[cfg(target_os = "macos")]
-fn apply_platform_window_effects(window: &tauri::WebviewWindow) {
-    use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-    if let Err(e) = apply_vibrancy(
-        window,
-        NSVisualEffectMaterial::Sidebar,
-        Some(NSVisualEffectState::FollowsWindowActiveState),
-        None,
-    ) {
-        tracing::warn!(error = %e, "Sidebar vibrancy failed; trying UnderWindowBackground");
-        let _ = apply_vibrancy(
-            window,
-            NSVisualEffectMaterial::UnderWindowBackground,
-            Some(NSVisualEffectState::FollowsWindowActiveState),
-            None,
-        );
-    }
+/// Parse a `#rgb` or `#rrggbb` theme background hex string into an opaque
+/// native window color (`alpha = 255`), falling back to Kanagawa Wave (`#1f1f28`).
+fn parse_opaque_window_color(hex: &str) -> tauri::window::Color {
+    let clean = hex.trim().trim_start_matches('#');
+    let parsed = match clean.len() {
+        3 => {
+            let r = u8::from_str_radix(&clean[0..1], 16).ok().map(|v| v * 17);
+            let g = u8::from_str_radix(&clean[1..2], 16).ok().map(|v| v * 17);
+            let b = u8::from_str_radix(&clean[2..3], 16).ok().map(|v| v * 17);
+            r.zip(g).zip(b).map(|((r, g), b)| (r, g, b))
+        }
+        6 => {
+            let r = u8::from_str_radix(&clean[0..2], 16).ok();
+            let g = u8::from_str_radix(&clean[2..4], 16).ok();
+            let b = u8::from_str_radix(&clean[4..6], 16).ok();
+            r.zip(g).zip(b).map(|((r, g), b)| (r, g, b))
+        }
+        _ => None,
+    };
+    let (r, g, b) = parsed.unwrap_or((31, 31, 40));
+    tauri::window::Color(r, g, b, 255)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn apply_platform_window_effects(_window: &tauri::WebviewWindow) {
-    // On Linux (Wayland/X11), `transparent: true` in `tauri.conf.json` lets the
-    // compositor blend our translucent Kanagawa Liquid Glass surfaces cleanly.
+/// Paint a crisp, 100% opaque native window background matching the active theme
+/// (zero macOS vibrancy or translucent window chrome).
+fn apply_opaque_window_background(window: &tauri::WebviewWindow, background_hex: &str) {
+    let color = parse_opaque_window_color(background_hex);
+    if let Err(e) = window.set_background_color(Some(color)) {
+        tracing::debug!(error = %e, "Could not set native opaque window background color");
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1476,6 +1511,8 @@ pub fn run() {
     let pty_pool = Arc::new(PtyPool::new(app_dir.clone()));
     let pty_pool_for_watcher = Arc::clone(&pty_pool);
     let pty_pool_for_exit = Arc::clone(&pty_pool);
+    let side_questions = Arc::new(SideQuestionManager::new());
+    let side_questions_for_exit = Arc::clone(&side_questions);
 
     // Bind the authenticated loopback HTTP/1.1 Range media server synchronously
     // BEFORE `setup()` so `bootstrap()` always returns url+token with zero race.
@@ -1495,6 +1532,7 @@ pub fn run() {
         bridge,
         pty_pool,
         remote_machines,
+        side_questions,
         media_server: media_server_info,
         _watcher: std::sync::Mutex::new(None),
     };
@@ -1504,7 +1542,8 @@ pub fn run() {
         .register_uri_scheme_protocol("gato-media", media_protocol::handle_request)
         .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
-                apply_platform_window_effects(&window);
+                let initial_theme = config_reader::load_active_theme(&app_dir);
+                apply_opaque_window_background(&window, &initial_theme.background);
             }
             if let Some(media_srv) = prepared_media_server {
                 media_srv.spawn();
@@ -1621,6 +1660,8 @@ pub fn run() {
             load_font_face_bytes,
             list_agent_slash_commands,
             send_slash_command,
+            ask_side_question,
+            cancel_side_question,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Gato Desktop");
@@ -1641,6 +1682,7 @@ pub fn run() {
             );
             pty_pool_for_exit.detach_all();
             remote_machines_for_exit.disconnect_all_sync();
+            side_questions_for_exit.cancel_all_sync();
         }
         _ => {}
     });
@@ -1673,5 +1715,21 @@ mod tests {
         assert_eq!(ansi_out.format, "ansi");
         assert_eq!(ansi_out.lines, 3);
         assert!(ansi_out.content.contains("\x1b[32m"));
+    }
+
+    #[test]
+    fn parse_opaque_window_color_always_sets_full_alpha() {
+        assert_eq!(
+            parse_opaque_window_color("#1f1f28"),
+            tauri::window::Color(31, 31, 40, 255)
+        );
+        assert_eq!(
+            parse_opaque_window_color("#fff"),
+            tauri::window::Color(255, 255, 255, 255)
+        );
+        assert_eq!(
+            parse_opaque_window_color("invalid"),
+            tauri::window::Color(31, 31, 40, 255)
+        );
     }
 }

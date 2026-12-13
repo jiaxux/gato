@@ -857,6 +857,68 @@ pub struct AcpPromptImage {
     pub name: Option<String>,
 }
 
+// ============================================================================
+// Out-of-band Side Question (`⌘E` / `/btw`)
+// ============================================================================
+
+/// Single prior turn inside a session's side-question thread.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SideQuestionHistoryTurn {
+    /// `"user"` | `"assistant"`
+    pub role: String,
+    pub content: String,
+}
+
+/// Request payload for `ask_side_question`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SideQuestionRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool: String,
+    pub project_path: String,
+    pub question: String,
+    #[serde(default)]
+    pub quoted_text: Option<String>,
+    #[serde(default)]
+    pub context_summary: Option<String>,
+    #[serde(default)]
+    pub side_history: Vec<SideQuestionHistoryTurn>,
+}
+
+/// Streaming events emitted over Tauri v2 `Channel<SideQuestionEvent>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum SideQuestionEvent {
+    Started {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        agent: String,
+    },
+    Delta {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        text: String,
+    },
+    Done {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        agent: String,
+        #[serde(rename = "fullText")]
+        full_text: String,
+    },
+    Error {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        message: String,
+    },
+    Cancelled {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

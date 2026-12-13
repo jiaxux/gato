@@ -398,7 +398,7 @@ function AskAgentModalInner({
         </header>
 
         {/* Colored directional flow pill + Tab / ⇄ Flip */}
-        <div className="flex items-center gap-2 border-b border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-4 py-2.5">
+        <div className="flex items-center gap-2 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2.5">
           <div
             data-testid="ask-agent-direction"
             className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-xs"
@@ -492,7 +492,7 @@ function AskAgentModalInner({
             {loading ? (
               <div
                 data-testid="ask-agent-peers-loading"
-                className="rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-3 py-3 text-center text-xs text-[var(--gato-dimmed)]"
+                className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-3 text-center text-xs text-[var(--gato-dimmed)]"
               >
                 Loading active peers…
               </div>
@@ -515,7 +515,7 @@ function AskAgentModalInner({
             ) : otherPeers.length === 0 ? (
               <div
                 data-testid="ask-agent-no-peers"
-                className="rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-3 py-3 text-center text-xs text-[var(--gato-dimmed)]"
+                className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-3 text-center text-xs text-[var(--gato-dimmed)]"
               >
                 No other active sessions found in this profile.
               </div>
@@ -526,7 +526,7 @@ function AskAgentModalInner({
                   flipped ? "Select session that will ask" : "Select peer to ask"
                 }
                 data-testid="ask-agent-peer-list"
-                className="max-h-44 space-y-0.5 overflow-y-auto rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.45)] p-1"
+                className="max-h-44 space-y-0.5 overflow-y-auto rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] p-1"
               >
                 {otherPeers.map((peer, index) => {
                   const isSelected = selectedPeer?.id === peer.id;
@@ -547,7 +547,7 @@ function AskAgentModalInner({
                       className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer disabled:opacity-60 ${
                         isSelected
                           ? "bg-[rgb(var(--gato-accent-rgb)/0.2)] text-[var(--gato-text)] ring-1 ring-inset ring-[rgb(var(--gato-accent-rgb)/0.45)]"
-                          : "text-[var(--gato-dimmed)] hover:bg-[rgb(var(--gato-surface-rgb)/0.65)] hover:text-[var(--gato-text)]"
+                          : "text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
                       }`}
                     >
                       {index < 9 && (
@@ -578,7 +578,7 @@ function AskAgentModalInner({
                       <span className="min-w-0 flex-1 truncate font-medium">
                         {peer.title}
                       </span>
-                      <span className="shrink-0 rounded-md border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gato-hint)]">
+                      <span className="shrink-0 rounded-md border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gato-hint)]">
                         {peer.tool}
                       </span>
                       <span className="flex w-3.5 shrink-0 items-center justify-center text-[var(--gato-accent)]">
@@ -635,7 +635,7 @@ function AskAgentModalInner({
               placeholder="e.g. ask this chat to learn how the auth flow works"
               disabled={sending}
               data-testid="ask-agent-input"
-              className="min-h-[56px] max-h-36 w-full resize-y rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-3 py-2 text-sm text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[var(--gato-accent)] disabled:opacity-60"
+              className="min-h-[56px] max-h-36 w-full resize-y rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-2 text-sm text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[var(--gato-accent)] disabled:opacity-60"
             />
             {submitError && (
               <p
@@ -650,7 +650,7 @@ function AskAgentModalInner({
         </div>
 
         {/* Footer */}
-        <footer className="flex items-center justify-between gap-2 border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.4)] px-4 py-2.5">
+        <footer className="flex items-center justify-between gap-2 border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"

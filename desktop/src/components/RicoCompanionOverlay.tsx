@@ -248,13 +248,10 @@ const RicoPuffBadge = memo(
         aria-hidden="true"
         className="rico-companion-puff-pill absolute left-1/2 -top-5 flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10.5px] font-medium tracking-tight"
         style={{
-          background: "var(--glass-menu-bg, rgba(42, 42, 54, 0.86))",
-          border: "1px solid var(--glass-rim-top, rgba(255, 255, 255, 0.22))",
+          background: "var(--gato-elevated, #2a2a36)",
+          border: "1px solid var(--glass-edge, #363646)",
           color: "var(--gato-text, #f4ebd8)",
-          boxShadow:
-            "0 8px 20px -6px rgba(0, 0, 0, 0.3), inset 0 1px 0 var(--glass-rim-top, rgba(255, 255, 255, 0.22))",
-          backdropFilter: "blur(12px) saturate(140%)",
-          WebkitBackdropFilter: "blur(12px) saturate(140%)",
+          boxShadow: "0 8px 20px -6px rgba(0, 0, 0, 0.3)",
         }}
       >
         <span>{puff.text}</span>

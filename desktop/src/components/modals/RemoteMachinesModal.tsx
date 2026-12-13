@@ -219,7 +219,7 @@ function RemoteMachinesModalInner({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--glass-backdrop)] p-4"
       onMouseDown={onClose}
     >
       <div
@@ -301,7 +301,7 @@ function RemoteMachinesModalInner({
                 onChange={(e) => setHostInput(e.target.value)}
                 placeholder="SSH host (e.g. gpu-box or user@host:2222)"
                 aria-label="SSH host"
-                className="h-9 w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-3 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[rgb(var(--gato-accent-rgb)/0.6)]"
+                className="h-9 w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[rgb(var(--gato-accent-rgb)/0.6)]"
               />
               <input
                 type="text"
@@ -309,7 +309,7 @@ function RemoteMachinesModalInner({
                 onChange={(e) => setLabelInput(e.target.value)}
                 placeholder="Group name / label (optional)"
                 aria-label="Machine label"
-                className="h-9 w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-3 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[rgb(var(--gato-accent-rgb)/0.6)]"
+                className="h-9 w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[rgb(var(--gato-accent-rgb)/0.6)]"
               />
             </div>
 
@@ -386,7 +386,7 @@ function RemoteMachinesModalInner({
             </div>
 
             {machines.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.32)] px-4 py-5 text-center">
+              <div className="rounded-xl border border-dashed border-[var(--glass-edge)] bg-[var(--gato-bg)] px-4 py-5 text-center">
                 <p className="text-xs font-medium text-[var(--gato-text)]">
                   No remote machines connected yet
                 </p>
@@ -410,7 +410,7 @@ function RemoteMachinesModalInner({
                     <div
                       key={machine.host}
                       data-testid={`remote-machine-row-${machine.host}`}
-                      className="rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.42)] px-3.5 py-3 transition-colors"
+                      className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-3.5 py-3 transition-colors"
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
@@ -426,7 +426,7 @@ function RemoteMachinesModalInner({
                               {machine.label || machine.host}
                             </span>
                             {machine.label && machine.label !== machine.host && (
-                              <span className="rounded-md border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gato-dimmed)]">
+                              <span className="rounded-md border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gato-dimmed)]">
                                 ssh:{machine.host}
                               </span>
                             )}

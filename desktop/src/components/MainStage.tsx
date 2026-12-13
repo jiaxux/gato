@@ -1071,7 +1071,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
           {/* Quiet inline SSH pill OR Git branch + diff stats + PR/CI */}
           {session.ssh_host ? (
             <span
-              className="hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-0.5 text-[11px] font-mono"
+              className="hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-1.5 py-0.5 text-[11px] font-mono"
               style={{ color: "var(--gato-sandbox)" }}
               title={
                 session.remote_machine_host

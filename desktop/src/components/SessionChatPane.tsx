@@ -11,8 +11,10 @@
  * - Client-side defensive turn coalescing so adjacent assistant steps merge
  *   cleanly into a single cohesive editorial turn.
  * - Bottom-pinned default viewport (`useLayoutEffect` + `ResizeObserver` +
- *   short-thread `justify-end`) with smooth scroll-fade scrim above a single
- *   elevated Liquid Glass composer (`backdrop-filter` strictly on 1 layer).
+ *   short-thread `justify-end`) with solid opaque surfaces (zero backdrop-filter).
+ * - Antigravity-style text quoting (`⌘L` / `Ctrl+L`, floating selection popover,
+ *   per-message Quote button, removable composer quote chips) and non-blocking
+ *   Side Question panel (`⌘E` / `Ctrl+E` / `/btw`).
  * - Calm inline Waiting-for-Input / Approval quick-action bar (`Approve`,
  *   `Deny`, `Raw Terminal`) when the agent pauses for confirmation.
  */
@@ -45,7 +47,9 @@ import {
   History,
   Images,
   Loader2,
+  MessageSquarePlus,
   Plus,
+  Quote,
   Search,
   Sparkles,
   Square,
@@ -86,6 +90,18 @@ import {
   type AgentSlashCommand,
   type SlashQueryState,
 } from "../lib/slashCommands";
+import {
+  addOrDedupeQuote,
+  classifyChatQuoteShortcut,
+  createChatQuoteRef,
+  extractDomSelectionInContainer,
+  formatQuotedPrompt,
+  formatQuoteSourceLabel,
+  loadSideSessionState,
+  type ChatQuoteRef,
+  type ChatSelectionAnchor,
+  type QuoteSourceRole,
+} from "../lib/chatQuoteAndSide";
 import { getToolIconPath, type NotifyFn } from "../lib/uiTypes";
 import {
   WORKSPACE_STATE_STORAGE_KEY,
@@ -104,6 +120,11 @@ import {
 import { RichMessageContent } from "./RichMessageContent";
 import { RicoWalkOverlay } from "./RicoWalkOverlay";
 import { RicoCompanionOverlay } from "./RicoCompanionOverlay";
+import { SelectionQuotePopover } from "./SelectionQuotePopover";
+import {
+  SideQuestionPanel,
+  type SideQuestionCommandTrigger,
+} from "./SideQuestionPanel";
 import {
   SessionMediaDrawer,
   canonicalizeMediaPath,
@@ -300,9 +321,11 @@ function formatRunningToolAction(call: ChatTimelineToolCall): string {
 interface ChatDraftMemoryEntry {
   text: string;
   attachedImages: AttachedImage[];
+  quotes: ChatQuoteRef[];
 }
 
 const MAX_DRAFT_MEMORY_ENTRIES = 64;
+const EMPTY_TIMELINE_ITEMS: ReadonlyArray<ChatTimelineItem> = [];
 const CHAT_DRAFT_STORAGE_KEY = "gato.desktop.chatDrafts.v1";
 const MAX_PERSISTED_DRAFT_CHARS = 32_768;
 const sessionChatDraftMemory = new Map<string, ChatDraftMemoryEntry>();
@@ -362,12 +385,13 @@ function writePersistedDraftText(sessionId: string, text: string): void {
 }
 
 function loadSessionChatDraft(sessionId: string): ChatDraftMemoryEntry {
-  if (!sessionId) return { text: "", attachedImages: [] };
+  if (!sessionId) return { text: "", attachedImages: [], quotes: [] };
   const inMemory = sessionChatDraftMemory.get(sessionId);
   if (inMemory) {
     return {
       text: inMemory.text,
       attachedImages: [...inMemory.attachedImages],
+      quotes: [...inMemory.quotes],
     };
   }
   const persistedLegacy = readPersistedDraftMap()[sessionId] ?? "";
@@ -375,25 +399,32 @@ function loadSessionChatDraft(sessionId: string): ChatDraftMemoryEntry {
     sessionChatDraftMemory.set(sessionId, {
       text: persistedLegacy,
       attachedImages: [],
+      quotes: [],
     });
-    return { text: persistedLegacy, attachedImages: [] };
+    return { text: persistedLegacy, attachedImages: [], quotes: [] };
   }
   const viewDraft = getSessionViewState(sessionId).chatDraft;
   if (viewDraft) {
-    sessionChatDraftMemory.set(sessionId, { text: viewDraft, attachedImages: [] });
-    return { text: viewDraft, attachedImages: [] };
+    sessionChatDraftMemory.set(sessionId, {
+      text: viewDraft,
+      attachedImages: [],
+      quotes: [],
+    });
+    return { text: viewDraft, attachedImages: [], quotes: [] };
   }
-  return { text: "", attachedImages: [] };
+  return { text: "", attachedImages: [], quotes: [] };
 }
 
 function saveSessionChatDraft(
   sessionId: string,
   text: string,
   attachedImages: AttachedImage[],
-  opts?: { immediate?: boolean },
+  opts?: { immediate?: boolean; quotes?: ChatQuoteRef[] },
 ): void {
   if (!sessionId) return;
-  if (text.length === 0 && attachedImages.length === 0) {
+  const existingQuotes = sessionChatDraftMemory.get(sessionId)?.quotes ?? [];
+  const quotes = opts?.quotes !== undefined ? opts.quotes : existingQuotes;
+  if (text.length === 0 && attachedImages.length === 0 && quotes.length === 0) {
     sessionChatDraftMemory.delete(sessionId);
     writePersistedDraftText(sessionId, "");
     updateSessionViewState(
@@ -409,6 +440,7 @@ function saveSessionChatDraft(
   sessionChatDraftMemory.set(sessionId, {
     text,
     attachedImages: [...attachedImages],
+    quotes: [...quotes],
   });
   if (sessionChatDraftMemory.size > MAX_DRAFT_MEMORY_ENTRIES) {
     const oldestKey = sessionChatDraftMemory.keys().next().value;
@@ -417,7 +449,7 @@ function saveSessionChatDraft(
     }
   }
   writePersistedDraftText(sessionId, text);
-  if (attachedImages.length > 0 && text.trim().length === 0) {
+  if ((attachedImages.length > 0 || quotes.length > 0) && text.trim().length === 0) {
     updateSessionViewState(
       sessionId,
       { chatDraft: text, hasChatDraft: true },
@@ -1165,7 +1197,7 @@ const ActivityToolRow = memo(function ActivityToolRow({
       data-tool-status={call.status}
       className="text-[12.5px]"
     >
-      <div className="flex items-center gap-2 rounded-lg px-1.5 py-1 -mx-1.5 transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.36)]">
+      <div className="flex items-center gap-2 rounded-lg px-1.5 py-1 -mx-1.5 transition-colors hover:bg-[var(--gato-hover)]">
         <button
           type="button"
           onClick={() => hasDetails && setOpen((v) => !v)}
@@ -1196,7 +1228,7 @@ const ActivityToolRow = memo(function ActivityToolRow({
           {call.filePath && !onOpenFile && (
             <span
               title={call.filePath}
-              className="min-w-0 truncate rounded-md bg-[rgb(var(--gato-surface-rgb)/0.5)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--gato-fresh-idle)]"
+              className="min-w-0 truncate rounded-md bg-[var(--gato-surface)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--gato-fresh-idle)]"
             >
               {label}
             </span>
@@ -1222,7 +1254,7 @@ const ActivityToolRow = memo(function ActivityToolRow({
             }}
             title={call.filePath}
             aria-label={`Open ${call.filePath}`}
-            className="inline-flex max-w-[260px] shrink-0 items-center gap-1 rounded-md bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--gato-fresh-idle)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.14)] hover:text-[var(--gato-accent)] cursor-pointer"
+            className="inline-flex max-w-[260px] shrink-0 items-center gap-1 rounded-md bg-[var(--gato-surface)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--gato-fresh-idle)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.14)] hover:text-[var(--gato-accent)] cursor-pointer"
           >
             <span className="truncate">{label}</span>
           </button>
@@ -1232,7 +1264,7 @@ const ActivityToolRow = memo(function ActivityToolRow({
       {open && hasDetails && (
         <div
           data-testid="activity-step-details"
-          className="mt-1 mb-1 ml-5 space-y-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[rgb(var(--gato-surface-rgb)/0.28)] px-3 py-2 font-mono text-[11px]"
+          className="mt-1 mb-1 ml-5 space-y-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[var(--gato-surface)] px-3 py-2 font-mono text-[11px]"
         >
           {call.inputSummary && (
             <div>
@@ -1293,7 +1325,7 @@ const TurnActivityTimeline = memo(function TurnActivityTimeline({
         data-testid="activity-timeline-toggle"
         aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
-        className="group/act -ml-2 inline-flex max-w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] text-[var(--gato-dimmed)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.42)] hover:text-[var(--gato-text)] cursor-pointer select-none"
+        className="group/act -ml-2 inline-flex max-w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer select-none"
       >
         {summary.active ? (
           <span className="gato-pulse-dot h-2 w-2 shrink-0 rounded-full bg-[var(--gato-running)]" />
@@ -1340,7 +1372,7 @@ const TurnActivityTimeline = memo(function TurnActivityTimeline({
                     data-testid="thinking-toggle"
                     aria-expanded={thoughtExpanded}
                     onClick={() => setThoughtExpanded((v) => !v)}
-                    className="-mx-1.5 flex w-[calc(100%+0.75rem)] items-center gap-2 rounded-lg px-1.5 py-1 text-left text-[12.5px] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.36)] cursor-pointer"
+                    className="-mx-1.5 flex w-[calc(100%+0.75rem)] items-center gap-2 rounded-lg px-1.5 py-1 text-left text-[12.5px] transition-colors hover:bg-[var(--gato-hover)] cursor-pointer"
                   >
                     <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--gato-branch)]" />
                     <span className="font-medium text-[var(--gato-text)]/90">
@@ -1360,7 +1392,7 @@ const TurnActivityTimeline = memo(function TurnActivityTimeline({
                   {thoughtExpanded && (
                     <div
                       data-testid="thinking-content"
-                      className="mt-1 mb-1.5 ml-5 max-h-[280px] overflow-y-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-surface-rgb)/0.26)] px-3 py-2 text-[12px] leading-[1.62] whitespace-pre-wrap text-[var(--gato-dimmed)]"
+                      className="mt-1 mb-1.5 ml-5 max-h-[280px] overflow-y-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-surface)] px-3 py-2 text-[12px] leading-[1.62] whitespace-pre-wrap text-[var(--gato-dimmed)]"
                     >
                       {thinking}
                     </div>
@@ -1408,11 +1440,11 @@ const TerminalMirrorCard = memo(function TerminalMirrorCard({
   return (
     <div
       data-testid="terminal-mirror-card"
-      className="mx-auto w-full max-w-[640px] rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.34)] p-5 shadow-[0_10px_30px_-16px_rgba(0,0,0,0.45)]"
+      className="mx-auto w-full max-w-[640px] rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)] p-5 shadow-[0_10px_30px_-16px_rgba(0,0,0,0.45)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-bg-rgb)/0.65)]">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[var(--gato-bg)]">
             {toolIconPath ? (
               <img
                 src={toolIconPath}
@@ -1472,7 +1504,7 @@ const TerminalMirrorCard = memo(function TerminalMirrorCard({
           {snapshotOpen && (
             <pre
               data-testid="terminal-snapshot-preview"
-              className="mt-2 max-h-[320px] overflow-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[rgb(var(--gato-bg-rgb)/0.78)] px-3.5 py-3 font-mono text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words text-[var(--gato-dimmed)]"
+              className="mt-2 max-h-[320px] overflow-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[var(--gato-bg)] px-3.5 py-3 font-mono text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words text-[var(--gato-dimmed)]"
             >
               {snapshotText.trim()}
             </pre>
@@ -1534,7 +1566,7 @@ const SlashTerminalOutputCard = memo(function SlashTerminalOutputCard({
     <div
       data-testid="slash-terminal-output-card"
       data-slash-command={entry.command}
-      className="rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.34)] px-3.5 py-2.5 shadow-[0_6px_20px_-12px_rgba(0,0,0,0.38)]"
+      className="rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)] px-3.5 py-2.5 shadow-[0_6px_20px_-12px_rgba(0,0,0,0.38)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
@@ -1561,7 +1593,7 @@ const SlashTerminalOutputCard = memo(function SlashTerminalOutputCard({
             {entry.command}
           </span>
           {!entry.loading && lineCount > 0 && (
-            <span className="rounded-full bg-[rgb(var(--gato-bg-rgb)/0.55)] px-1.5 py-0 font-mono text-[10px] text-[var(--gato-hint)]">
+            <span className="rounded-full bg-[var(--gato-bg)] px-1.5 py-0 font-mono text-[10px] text-[var(--gato-hint)]">
               {lineCount} {lineCount === 1 ? "line" : "lines"}
             </span>
           )}
@@ -1587,7 +1619,7 @@ const SlashTerminalOutputCard = memo(function SlashTerminalOutputCard({
             <button
               type="button"
               onClick={onOpenTerminal}
-              className="inline-flex h-6 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-2 text-[11px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
+              className="inline-flex h-6 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] px-2 text-[11px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
             >
               <TerminalIcon className="h-3 w-3" />
               <span>Open Live Terminal</span>
@@ -1607,19 +1639,19 @@ const SlashTerminalOutputCard = memo(function SlashTerminalOutputCard({
       {open && (
         <div className="mt-2">
           {entry.loading ? (
-            <div className="flex items-center gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-3 py-2 font-mono text-[11.5px] text-[var(--gato-dimmed)]">
+            <div className="flex items-center gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-bg)] px-3 py-2 font-mono text-[11.5px] text-[var(--gato-dimmed)]">
               <Loader2 className="h-3 w-3 animate-spin text-[var(--gato-accent)]" />
               <span>Capturing terminal output…</span>
             </div>
           ) : entry.output.trim().length > 0 ? (
             <pre
               data-testid="slash-terminal-output-pre"
-              className="m-0 max-h-[300px] overflow-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-3 py-2.5 font-mono text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words text-[var(--gato-text)]/90"
+              className="m-0 max-h-[300px] overflow-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.18)] bg-[var(--gato-bg)] px-3 py-2.5 font-mono text-[11.5px] leading-[1.55] whitespace-pre-wrap break-words text-[var(--gato-text)]/90"
             >
               {entry.output}
             </pre>
           ) : (
-            <div className="rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-bg-rgb)/0.48)] px-3 py-2 text-[12px] text-[var(--gato-dimmed)]">
+            <div className="rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-bg)] px-3 py-2 text-[12px] text-[var(--gato-dimmed)]">
               Command sent to terminal — open Live Terminal to inspect full output.
             </div>
           )}
@@ -1716,7 +1748,7 @@ const LiveThinkingRow = memo(function LiveThinkingRow({
           />
         ) : (
           <span
-            className="flex h-[18px] w-[18px] items-center justify-center rounded-[5px] bg-[rgb(var(--gato-surface-rgb)/0.75)] font-mono text-[8.5px] font-bold"
+            className="flex h-[18px] w-[18px] items-center justify-center rounded-[5px] bg-[var(--gato-surface)] font-mono text-[8.5px] font-bold"
             style={{ color: "var(--gato-running)" }}
           >
             {toolInitials(toolName)}
@@ -1726,7 +1758,7 @@ const LiveThinkingRow = memo(function LiveThinkingRow({
 
       {/* Serene Liquid Glass status card (no backdrop-filter inside scroll viewport) */}
       <div className="min-w-0 flex-1 max-w-[540px]">
-        <div className="rounded-2xl border border-[rgb(var(--gato-running-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.44)] px-3.5 py-2 shadow-[0_2px_10px_-6px_rgba(0,0,0,0.28)]">
+        <div className="rounded-2xl border border-[rgb(var(--gato-running-rgb)/0.24)] bg-[var(--gato-surface)] px-3.5 py-2 shadow-[0_2px_10px_-6px_rgba(0,0,0,0.28)]">
           <div className="flex min-w-0 items-center gap-2">
             <Loader2
               data-testid="chat-thinking-spinner"
@@ -1783,7 +1815,7 @@ const LiveThinkingRow = memo(function LiveThinkingRow({
                     data-testid="chat-thinking-excerpt-toggle"
                     aria-expanded={expanded}
                     onClick={() => setExpanded((v) => !v)}
-                    className="-mx-1 flex w-[calc(100%+0.5rem)] items-start gap-1.5 rounded-lg px-1 py-0.5 text-left text-[12px] leading-[1.5] text-[var(--gato-dimmed)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
+                    className="-mx-1 flex w-[calc(100%+0.5rem)] items-start gap-1.5 rounded-lg px-1 py-0.5 text-left text-[12px] leading-[1.5] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
                   >
                     <Brain className="mt-[3px] h-3 w-3 shrink-0 text-[var(--gato-branch)] opacity-85" />
                     <span
@@ -1801,7 +1833,7 @@ const LiveThinkingRow = memo(function LiveThinkingRow({
                   {expanded && liveThinkingText && (
                     <div
                       data-testid="chat-thinking-full"
-                      className="mt-1 max-h-[200px] overflow-y-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-2.5 py-2 text-[12px] leading-[1.6] whitespace-pre-wrap text-[var(--gato-dimmed)]"
+                      className="mt-1 max-h-[200px] overflow-y-auto rounded-xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-bg)] px-2.5 py-2 text-[12px] leading-[1.6] whitespace-pre-wrap text-[var(--gato-dimmed)]"
                     >
                       {liveThinkingText.trim()}
                     </div>
@@ -1838,6 +1870,12 @@ interface TimelineTurnProps {
   suppressEmptyStreamingPlaceholder?: boolean;
   onInspectGallery?: (src: string) => void;
   onOpenFile?: (path: string) => void;
+  onQuoteText?: (text: string, role: QuoteSourceRole, turnId?: string) => void;
+  onAskSideQuestion?: (
+    text: string,
+    role: QuoteSourceRole,
+    turnId?: string,
+  ) => void;
   onChildNotify: (message: string, tone?: "info" | "success" | "error") => void;
   resolveMedia?: (
     path: string,
@@ -1857,6 +1895,8 @@ const TimelineTurn = memo(function TimelineTurn({
   suppressEmptyStreamingPlaceholder = false,
   onInspectGallery,
   onOpenFile,
+  onQuoteText,
+  onAskSideQuestion,
   onChildNotify,
   resolveMedia,
 }: TimelineTurnProps) {
@@ -1911,14 +1951,17 @@ const TimelineTurn = memo(function TimelineTurn({
     );
   }
 
-  // User turn — calm right-aligned translucent pill (NO backdrop-blur on repeated cards)
+  // User turn — calm right-aligned solid card
   if (item.role === "user") {
+    const hasUserText = item.markdown.trim().length > 0;
     return (
       <article
         data-timeline-role="user"
+        data-chat-turn-role="user"
+        data-chat-turn-id={item.id}
         className="group/turn flex flex-col items-end"
       >
-        <div className="max-w-[82%] rounded-[20px] rounded-br-[6px] border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-surface-rgb)/0.62)] px-4 py-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.12)]">
+        <div className="max-w-[82%] rounded-[20px] rounded-br-[6px] border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-surface)] px-4 py-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.12)]">
           <RichMessageContent
             content={item.markdown}
             sessionRoot={sessionRoot}
@@ -1931,8 +1974,34 @@ const TimelineTurn = memo(function TimelineTurn({
             className="gato-chat-user-prose"
           />
         </div>
-        <div className="mt-1 flex items-center gap-2 px-1.5 text-[11px] text-[var(--gato-hint)] opacity-0 transition-opacity duration-150 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100">
-          {item.markdown.trim() && (
+        <div className="mt-1 flex items-center gap-1.5 px-1.5 text-[11px] text-[var(--gato-hint)] opacity-0 transition-opacity duration-150 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100">
+          {hasUserText && onQuoteText && (
+            <button
+              type="button"
+              data-testid="turn-quote-btn"
+              onClick={() => onQuoteText(item.markdown, "user", item.id)}
+              aria-label="Quote user message"
+              title="Quote this question into composer"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+            >
+              <Quote className="h-3 w-3" />
+              <span>Quote</span>
+            </button>
+          )}
+          {hasUserText && onAskSideQuestion && (
+            <button
+              type="button"
+              data-testid="turn-side-question-btn"
+              onClick={() => onAskSideQuestion(item.markdown, "user", item.id)}
+              aria-label="Ask side question about user message"
+              title="Ask a side question about this message"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+            >
+              <MessageSquarePlus className="h-3 w-3" />
+              <span>Side Q</span>
+            </button>
+          )}
+          {hasUserText && (
             <button
               type="button"
               onClick={handleCopyMarkdown}
@@ -1963,6 +2032,8 @@ const TimelineTurn = memo(function TimelineTurn({
   return (
     <article
       data-timeline-role="assistant"
+      data-chat-turn-role="assistant"
+      data-chat-turn-id={item.id}
       className={`group/turn flex items-start ${compact ? "gap-2.5" : "gap-3.5"}`}
     >
       {/* Subtle 18x18 agent emblem in left gutter */}
@@ -1981,7 +2052,7 @@ const TimelineTurn = memo(function TimelineTurn({
           />
         ) : (
           <span
-            className="flex h-[18px] w-[18px] items-center justify-center rounded-[5px] bg-[rgb(var(--gato-surface-rgb)/0.75)] font-mono text-[8.5px] font-bold"
+            className="flex h-[18px] w-[18px] items-center justify-center rounded-[5px] bg-[var(--gato-surface)] font-mono text-[8.5px] font-bold"
             style={{ color: "var(--gato-accent)" }}
           >
             {toolInitials(toolName)}
@@ -2058,7 +2129,7 @@ const TimelineTurn = memo(function TimelineTurn({
 
         {/* Quiet hover-only bottom action strip */}
         {(hasMarkdown || timeLabel) && (
-          <div className="mt-2 flex items-center gap-2 text-[11px] text-[var(--gato-hint)] opacity-0 transition-opacity duration-150 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100">
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--gato-hint)] opacity-0 transition-opacity duration-150 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100">
             {hasMarkdown && (
               <button
                 type="button"
@@ -2078,6 +2149,34 @@ const TimelineTurn = memo(function TimelineTurn({
                     <span>Copy Markdown</span>
                   </>
                 )}
+              </button>
+            )}
+            {hasMarkdown && onQuoteText && (
+              <button
+                type="button"
+                data-testid="turn-quote-btn"
+                onClick={() => onQuoteText(item.markdown, "assistant", item.id)}
+                aria-label="Quote assistant reply"
+                title="Quote into composer"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              >
+                <Quote className="h-3 w-3" />
+                <span>Quote</span>
+              </button>
+            )}
+            {hasMarkdown && onAskSideQuestion && (
+              <button
+                type="button"
+                data-testid="turn-side-question-btn"
+                onClick={() =>
+                  onAskSideQuestion(item.markdown, "assistant", item.id)
+                }
+                aria-label="Ask side question about assistant reply"
+                title="Ask a side question about this reply"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              >
+                <MessageSquarePlus className="h-3 w-3" />
+                <span>Side Q</span>
               </button>
             )}
             {hasMarkdown && timeLabel && <span aria-hidden="true">·</span>}
@@ -2154,10 +2253,37 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   const [attachedImages, setAttachedImagesState] = useState<AttachedImage[]>(
     () => initialDraftRef.current!.attachedImages,
   );
+  const [quotedRefs, setQuotedRefsState] = useState<ChatQuoteRef[]>(
+    () => initialDraftRef.current!.quotes,
+  );
   const draftRef = useRef<string>(draft);
   draftRef.current = draft;
   const attachedImagesRef = useRef<AttachedImage[]>(attachedImages);
   attachedImagesRef.current = attachedImages;
+  const quotedRefsRef = useRef<ChatQuoteRef[]>(quotedRefs);
+  quotedRefsRef.current = quotedRefs;
+
+  // Antigravity-style text selection popover + out-of-band Side Question panel state
+  const isMacPlatform = useMemo(
+    () =>
+      typeof navigator !== "undefined" &&
+      /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent),
+    [],
+  );
+  const [selectionAnchor, setSelectionAnchor] =
+    useState<ChatSelectionAnchor | null>(null);
+  const selectionAnchorRef = useRef<ChatSelectionAnchor | null>(null);
+  selectionAnchorRef.current = selectionAnchor;
+  const [sidePanelOpen, setSidePanelOpen] = useState(false);
+  const [sideCommand, setSideCommand] =
+    useState<SideQuestionCommandTrigger | null>(null);
+  const [sideMsgCount, setSideMsgCount] = useState<number>(
+    () => loadSideSessionState(session.id).messages.length,
+  );
+  const sideCommandSeqRef = useRef(0);
+  const sidePanelOpenRef = useRef(sidePanelOpen);
+  sidePanelOpenRef.current = sidePanelOpen;
+  const coalescedItemsRef = useRef<ChatTimelineItem[]>([]);
   const [sending, setSending] = useState(false);
   const [optimisticThinkingSince, setOptimisticThinkingSince] = useState<number | null>(
     null,
@@ -2201,6 +2327,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         sessionIdRef.current,
         resolved,
         attachedImagesRef.current,
+        { quotes: quotedRefsRef.current },
       );
       setDraftState(resolved);
     },
@@ -2212,8 +2339,26 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       const resolved =
         typeof next === "function" ? next(attachedImagesRef.current) : next;
       attachedImagesRef.current = resolved;
-      saveSessionChatDraft(sessionIdRef.current, draftRef.current, resolved);
+      saveSessionChatDraft(sessionIdRef.current, draftRef.current, resolved, {
+        quotes: quotedRefsRef.current,
+      });
       setAttachedImagesState(resolved);
+    },
+    [],
+  );
+
+  const setQuotedRefs = useCallback(
+    (next: ChatQuoteRef[] | ((prev: ChatQuoteRef[]) => ChatQuoteRef[])) => {
+      const resolved =
+        typeof next === "function" ? next(quotedRefsRef.current) : next;
+      quotedRefsRef.current = resolved;
+      saveSessionChatDraft(
+        sessionIdRef.current,
+        draftRef.current,
+        attachedImagesRef.current,
+        { quotes: resolved },
+      );
+      setQuotedRefsState(resolved);
     },
     [],
   );
@@ -2534,8 +2679,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     const savedDraft = loadSessionChatDraft(session.id);
     draftRef.current = savedDraft.text;
     attachedImagesRef.current = savedDraft.attachedImages;
+    quotedRefsRef.current = savedDraft.quotes;
     setDraftState(savedDraft.text);
     setAttachedImagesState(savedDraft.attachedImages);
+    setQuotedRefsState(savedDraft.quotes);
+    setSelectionAnchor(null);
+    setSideCommand(null);
+    setSideMsgCount(loadSideSessionState(session.id).messages.length);
     if (
       savedDraft.text.trim().length > 0 &&
       (!savedView.hasChatDraft || savedView.chatDraft !== savedDraft.text)
@@ -2621,11 +2771,290 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         return;
       }
       e.preventDefault();
-      setMediaDrawerOpen((prev) => !prev);
+      setMediaDrawerOpen((prev) => {
+        const next = !prev;
+        if (next) setSidePanelOpen(false);
+        return next;
+      });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isActive]);
+
+  // Quote & Side Question handlers (stable callbacks so memoized TimelineTurn never re-renders)
+  const clearDomSelection = useCallback(() => {
+    setSelectionAnchor(null);
+    try {
+      window.getSelection?.()?.removeAllRanges();
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleQuoteText = useCallback(
+    (rawText: string, sourceRole: QuoteSourceRole, turnId?: string) => {
+      const ref = createChatQuoteRef(rawText, sourceRole, turnId);
+      if (!ref) return;
+      setQuotedRefs((prev) => addOrDedupeQuote(prev, ref));
+      clearDomSelection();
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    },
+    [clearDomSelection, setQuotedRefs],
+  );
+
+  const handleQuoteRefToMain = useCallback(
+    (quoteRef: ChatQuoteRef) => {
+      setQuotedRefs((prev) => addOrDedupeQuote(prev, quoteRef));
+      onNotify("Quoted into main composer", "success", sessionToolRef.current);
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    },
+    [onNotify, setQuotedRefs],
+  );
+
+  const handleOpenSideQuestion = useCallback(
+    (opts?: {
+      quote?: ChatQuoteRef | null;
+      initialQuestion?: string | null;
+      autoSubmit?: boolean;
+    }) => {
+      clearDomSelection();
+      setMediaDrawerOpen(false);
+      setSidePanelOpen(true);
+      if (opts && (opts.quote !== undefined || opts.initialQuestion !== undefined)) {
+        sideCommandSeqRef.current += 1;
+        setSideCommand({
+          id: sideCommandSeqRef.current,
+          sessionId: sessionIdRef.current,
+          quote: opts.quote,
+          initialQuestion: opts.initialQuestion,
+          autoSubmit: opts.autoSubmit,
+        });
+      }
+    },
+    [clearDomSelection],
+  );
+
+  const handleAskSideQuestionAboutText = useCallback(
+    (rawText: string, sourceRole: QuoteSourceRole, turnId?: string) => {
+      const ref = createChatQuoteRef(rawText, sourceRole, turnId);
+      handleOpenSideQuestion({ quote: ref });
+    },
+    [handleOpenSideQuestion],
+  );
+
+  const handleSelectionPopoverQuote = useCallback(
+    (anchor: ChatSelectionAnchor) => {
+      handleQuoteText(anchor.text, anchor.sourceRole, anchor.turnId ?? undefined);
+    },
+    [handleQuoteText],
+  );
+
+  const handleSelectionPopoverSideQuestion = useCallback(
+    (anchor: ChatSelectionAnchor) => {
+      handleAskSideQuestionAboutText(
+        anchor.text,
+        anchor.sourceRole,
+        anchor.turnId ?? undefined,
+      );
+    },
+    [handleAskSideQuestionAboutText],
+  );
+
+  const handleSelectionPopoverCopy = useCallback(
+    (text: string) => {
+      void copyText(text).then((ok) => {
+        if (ok) {
+          onNotify("Copied selection", "success", sessionToolRef.current);
+        }
+      });
+    },
+    [onNotify],
+  );
+
+  const handleCloseSidePanel = useCallback(() => {
+    setSidePanelOpen(false);
+  }, []);
+
+  const handleSideMessageCountChange = useCallback(
+    (sid: string, count: number) => {
+      if (sid === sessionIdRef.current) {
+        setSideMsgCount(count);
+      }
+    },
+    [],
+  );
+
+  // Lightweight text-selection tracker for floating Quote / Side Question popover
+  useEffect(() => {
+    if (!isActive) {
+      setSelectionAnchor(null);
+      return;
+    }
+    let rafId: number | null = null;
+    const syncSelection = () => {
+      rafId = null;
+      const anchor = extractDomSelectionInContainer(scrollViewportRef.current);
+      setSelectionAnchor((prev) => {
+        if (!prev && !anchor) return prev;
+        if (
+          prev &&
+          anchor &&
+          prev.text === anchor.text &&
+          prev.x === anchor.x &&
+          prev.y === anchor.y &&
+          prev.placement === anchor.placement
+        ) {
+          return prev;
+        }
+        return anchor;
+      });
+    };
+    const scheduleSync = () => {
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(syncSelection);
+      } else {
+        syncSelection();
+      }
+    };
+    const onSelectionChange = () => {
+      // Zero-cost fast path while typing or moving caret inside inputs/composer:
+      // never schedule rAF or layout reads when selection is collapsed.
+      const sel = window.getSelection?.();
+      if (!sel || sel.isCollapsed) {
+        if (selectionAnchorRef.current !== null) {
+          selectionAnchorRef.current = null;
+          setSelectionAnchor(null);
+        }
+        return;
+      }
+      scheduleSync();
+    };
+    const onMouseUp = () => scheduleSync();
+    const onKeyUp = (e: globalThis.KeyboardEvent) => {
+      if (e.shiftKey || e.key === "Escape") {
+        if (e.key === "Escape") {
+          setSelectionAnchor(null);
+        } else {
+          scheduleSync();
+        }
+      }
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    document.addEventListener("mouseup", onMouseUp);
+    document.addEventListener("keyup", onKeyUp);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      document.removeEventListener("mouseup", onMouseUp);
+      document.removeEventListener("keyup", onKeyUp);
+      if (
+        rafId !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [isActive]);
+
+  // Antigravity shortcuts: `⌘L` / `Ctrl+L` / `Ctrl+Shift+L` (Quote) & `⌘E` / `Ctrl+E` (Side Question)
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
+      const liveSel = extractDomSelectionInContainer(scrollViewportRef.current);
+      const action = classifyChatQuoteShortcut(e, isMacPlatform, Boolean(liveSel));
+      if (!action) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (action === "quote") {
+        if (liveSel) {
+          handleQuoteText(liveSel.text, liveSel.sourceRole, liveSel.turnId ?? undefined);
+          return;
+        }
+        // If user highlighted text inside the Side Question panel, quote that into main chat!
+        const sidePanelEl = document.querySelector<HTMLElement>(
+          '[data-testid="side-question-panel"]',
+        );
+        const sideSel =
+          sidePanelEl && sidePanelOpenRef.current
+            ? (() => {
+                const sel = window.getSelection?.();
+                if (!sel || sel.isCollapsed || sel.rangeCount === 0) return "";
+                const range = sel.getRangeAt(0);
+                const startEl =
+                  range.startContainer.nodeType === 1
+                    ? (range.startContainer as Element)
+                    : range.startContainer.parentElement;
+                if (!startEl || !sidePanelEl.contains(startEl)) return "";
+                if (startEl.closest("input, textarea, [contenteditable='true']")) {
+                  return "";
+                }
+                return sel.toString().trim();
+              })()
+            : "";
+        if (sideSel) {
+          handleQuoteText(sideSel, "side");
+          return;
+        }
+        // Fallback when no selection is highlighted: quote the most recent message
+        const list = coalescedItemsRef.current;
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          const turn = list[i];
+          if (
+            turn &&
+            (turn.role === "assistant" || turn.role === "user") &&
+            turn.markdown.trim()
+          ) {
+            handleQuoteText(
+              turn.markdown,
+              turn.role === "user" ? "user" : "assistant",
+              turn.id,
+            );
+            return;
+          }
+        }
+        onNotify("Highlight text in chat to quote it", "info", sessionToolRef.current);
+        return;
+      }
+
+      if (action === "side_question") {
+        if (liveSel) {
+          handleAskSideQuestionAboutText(
+            liveSel.text,
+            liveSel.sourceRole,
+            liveSel.turnId ?? undefined,
+          );
+          return;
+        }
+        if (sidePanelOpenRef.current) {
+          setSidePanelOpen(false);
+        } else {
+          handleOpenSideQuestion();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    handleAskSideQuestionAboutText,
+    handleOpenSideQuestion,
+    handleQuoteText,
+    isActive,
+    isMacPlatform,
+    onNotify,
+  ]);
 
   // Lazy-fetch workspace + artifact media on first drawer open (or manual refresh)
   const loadWorkspaceMedia = useCallback(async () => {
@@ -3271,6 +3700,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   ]);
 
   const handleViewportScroll = useCallback(() => {
+    setSelectionAnchor((prev) => (prev ? null : prev));
     if (programmaticScrollRef.current) return;
     const el = scrollViewportRef.current;
     if (!el || el.clientHeight === 0) return;
@@ -3665,14 +4095,17 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     [],
   );
 
-  // Dual Send Path: Local Slash Actions (`/gato`, `/fork`), Interactive TUI Slash
+  // Dual Send Path: Local Slash Actions (`/btw`, `/gato`, `/fork`), Interactive TUI Slash
   // Commands (`/resume`, `/model`), Terminal-Output Slash Commands (`/status`,
   // `/cost`, `/context`, `/help`), ACP Structured (`sendAcpPrompt`), and PTY
   const handleSend = useCallback(
     async (overridePrompt?: string) => {
       const text = (overridePrompt ?? draft).trim();
       const imagesToSend = overridePrompt !== undefined ? [] : attachedImages;
-      if ((!text && imagesToSend.length === 0) || sending) return;
+      const quotesToSend = overridePrompt !== undefined ? [] : quotedRefs;
+      if ((!text && imagesToSend.length === 0 && quotesToSend.length === 0) || sending) {
+        return;
+      }
 
       const targetId = session.id;
       const useAcp = Boolean(timelineMeta?.canSendAcp);
@@ -3683,11 +4116,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
       const clearComposerNow = () => {
         if (overridePrompt === undefined) {
-          saveSessionChatDraft(targetId, "", [], { immediate: true });
+          saveSessionChatDraft(targetId, "", [], { immediate: true, quotes: [] });
           draftRef.current = "";
           attachedImagesRef.current = [];
+          quotedRefsRef.current = [];
           setDraftState("");
           setAttachedImagesState([]);
+          setQuotedRefsState([]);
         }
         setMentionQuery(null);
         setSlashQuery(null);
@@ -3704,6 +4139,27 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           promptHistoryRef.current.set(targetId, hist);
         }
       };
+
+      // 0. Local Antigravity-style Side Question (`/btw [question]`) — never interrupts main chat!
+      if (slash?.isSlash && slash.localAction === "side_question") {
+        const carriedQuote =
+          quotesToSend.length === 1
+            ? quotesToSend[0]!
+            : quotesToSend.length > 1
+              ? createChatQuoteRef(
+                  quotesToSend.map((q) => q.text).join("\n\n"),
+                  quotesToSend[0]!.sourceRole,
+                )
+              : null;
+        clearComposerNow();
+        recordPromptHistory();
+        handleOpenSideQuestion({
+          quote: carriedQuote,
+          initialQuestion: slash.args,
+          autoSubmit: slash.args.length > 0,
+        });
+        return;
+      }
 
       // 1. Built-in local Easter Eggs: `/gato`, `/gato-forever`, `/gato-home` (NEVER sent to agent!)
       if (slash?.isSlash && slash.localAction === "gato_rico") {
@@ -3899,6 +4355,10 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       }
 
       // 5. Standard prompt OR workflow/session slash command (`/swarm <task>`, `/plan`, `/compact`, `/clear`, etc.)
+      const finalPromptText =
+        !slash?.isSlash && quotesToSend.length > 0
+          ? formatQuotedPrompt(quotesToSend, text)
+          : text;
       setSending(true);
       clearComposerNow();
       recordPromptHistory();
@@ -3906,7 +4366,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       // Immediate optimistic user turn
       const optimisticId = `optimistic-${Date.now()}`;
       const optimisticMarkdown =
-        text ||
+        finalPromptText ||
         imagesToSend.map((img) => `Attached image: \`${img.name}\``).join(" ");
       const optimisticTurn: ChatTimelineItem = {
         id: optimisticId,
@@ -3959,7 +4419,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                   name: img.name,
                 }))
               : undefined;
-          await gatoIpc.sendAcpPrompt(targetId, text, acpImages);
+          await gatoIpc.sendAcpPrompt(targetId, finalPromptText, acpImages);
           if (slash?.isSlash && slash.behavior === "interactive") {
             onNotify(
               `Sent ${slash.command} to ACP session — switch to Terminal mode if an interactive menu is needed`,
@@ -3975,11 +4435,11 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               img.mimeType,
             );
           }
-          if (text) {
+          if (finalPromptText) {
             if (slash?.isSlash) {
-              await deliverPtySlashCommand(targetId, text);
+              await deliverPtySlashCommand(targetId, finalPromptText);
             } else {
-              await gatoIpc.sendSessionInput(targetId, text, true);
+              await gatoIpc.sendSessionInput(targetId, finalPromptText, true);
             }
           }
         }
@@ -4039,7 +4499,9 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         }
       } catch (err) {
         if (overridePrompt === undefined) {
-          saveSessionChatDraft(targetId, text, imagesToSend);
+          saveSessionChatDraft(targetId, text, imagesToSend, {
+            quotes: quotesToSend,
+          });
         }
         if (mountedRef.current) {
           clearOptimisticThinking();
@@ -4049,8 +4511,10 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           if (overridePrompt === undefined && sessionIdRef.current === targetId) {
             draftRef.current = text;
             attachedImagesRef.current = imagesToSend;
+            quotedRefsRef.current = quotesToSend;
             setDraftState(text);
             setAttachedImagesState(imagesToSend);
+            setQuotedRefsState(quotesToSend);
           }
           onNotify(
             `Failed to send prompt: ${err instanceof Error ? err.message : String(err)}`,
@@ -4070,6 +4534,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       deliverPtySlashCommand,
       draft,
       fetchTimeline,
+      handleOpenSideQuestion,
       onForkSession,
       onNotify,
       onOpenTerminalForSlash,
@@ -4077,6 +4542,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       onRicoForever,
       onRicoHome,
       onSwitchToTerminal,
+      quotedRefs,
       safeGetSessionOutput,
       sending,
       session.id,
@@ -4227,6 +4693,16 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         return;
       }
 
+      if (
+        e.key === "Backspace" &&
+        draft.length === 0 &&
+        quotedRefsRef.current.length > 0
+      ) {
+        e.preventDefault();
+        setQuotedRefs((prev) => prev.slice(0, -1));
+        return;
+      }
+
       if (e.key === "ArrowUp" && draft.length === 0) {
         const hist = promptHistoryRef.current.get(session.id) ?? [];
         if (hist.length > 0) {
@@ -4264,6 +4740,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       mentionQuery,
       session.id,
       setDraft,
+      setQuotedRefs,
       slashActiveIdx,
       slashMatches,
       slashQuery,
@@ -4273,7 +4750,12 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   const toolIconPath = getToolIconPath(session.tool);
   const showStopButton = Boolean(timelineMeta?.canCancel) || isLiveRunning;
   const canSubmit =
-    (draft.trim().length > 0 || attachedImages.length > 0) && !sending;
+    (draft.trim().length > 0 ||
+      attachedImages.length > 0 ||
+      quotedRefs.length > 0) &&
+    !sending;
+
+  coalescedItemsRef.current = coalescedItems;
 
   const renderedThreadItems = useMemo(() => {
     if (!showLiveThinkingRow || visibleItems.length === 0) return visibleItems;
@@ -4353,7 +4835,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       data-testid="chat-saved-history-banner"
       data-history-source={timelineMeta?.source}
       title={savedHistoryTooltip || undefined}
-      className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-surface-rgb)/0.34)] px-3.5 py-2 text-[11.5px] text-[var(--gato-dimmed)]"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[var(--gato-surface)] px-3.5 py-2 text-[11.5px] text-[var(--gato-dimmed)]"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <History className="h-3.5 w-3.5 shrink-0 text-[var(--gato-accent)]" />
@@ -4381,7 +4863,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
             <span aria-hidden="true" className="opacity-50">
               ·
             </span>
-            <span className="rounded-full bg-[rgb(var(--gato-surface-rgb)/0.65)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--gato-hint)]">
+            <span className="rounded-full bg-[var(--gato-surface)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--gato-hint)]">
               {sessionStateTag}
             </span>
           </>
@@ -4391,7 +4873,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         <button
           type="button"
           onClick={onSwitchToTerminal}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--gato-text)]/90 transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
+          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-bg)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--gato-text)]/90 transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
         >
           <TerminalIcon className="h-3 w-3 text-[var(--gato-accent)]" />
           <span>Raw Terminal</span>
@@ -4416,7 +4898,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           compact ? "top-2.5 right-3" : "top-3 right-4"
         }`}
       >
-        <div className="pointer-events-auto inline-flex h-7 items-center gap-0.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-bg-rgb)/0.84)] px-1 shadow-[0_4px_14px_-6px_rgba(0,0,0,0.4)]">
+        <div className="pointer-events-auto inline-flex h-7 items-center gap-0.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[var(--gato-bg)] px-1 shadow-[0_4px_14px_-6px_rgba(0,0,0,0.4)]">
           {searchOpen ? (
             <div className="flex items-center gap-1.5 pl-1.5 pr-1">
               <Search className="h-3 w-3 shrink-0 text-[var(--gato-accent)]" />
@@ -4488,8 +4970,55 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           />
           <button
             type="button"
+            data-testid="chat-side-question-toggle"
+            onClick={() => {
+              setSidePanelOpen((prev) => {
+                const next = !prev;
+                if (next) setMediaDrawerOpen(false);
+                return next;
+              });
+            }}
+            aria-label="Toggle side question panel"
+            aria-pressed={sidePanelOpen}
+            title={
+              isMacPlatform
+                ? "Side Question — ask without interrupting main chat (⌘E or /btw)"
+                : "Side Question — ask without interrupting main chat (Ctrl+E or /btw)"
+            }
+            className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+              sidePanelOpen
+                ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
+                : "text-[var(--gato-dimmed)] hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)]"
+            }`}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
+            {!searchOpen && (
+              <span className={compact ? "hidden sm:inline" : ""}>Side Q</span>
+            )}
+            {sideMsgCount > 0 && (
+              <span
+                data-testid="chat-side-question-count"
+                className="rounded-full bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
+              >
+                {sideMsgCount}
+              </span>
+            )}
+          </button>
+
+          <span
+            aria-hidden="true"
+            className="mx-0.5 h-3.5 w-px bg-[rgb(var(--gato-border-rgb)/0.24)]"
+          />
+          <button
+            type="button"
             data-testid="chat-media-toggle"
-            onClick={() => setMediaDrawerOpen((v) => !v)}
+            onClick={() => {
+              setMediaDrawerOpen((v) => {
+                const next = !v;
+                if (next) setSidePanelOpen(false);
+                return next;
+              });
+            }}
             aria-label={
               galleryItems.length > 0
                 ? `Session media (${galleryItems.length})`
@@ -4529,6 +5058,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       {/* ================================================================== */}
       <div
         ref={scrollViewportRef}
+        data-gato-chat-thread="true"
         onScroll={handleViewportScroll}
         onWheel={() => {
           lastUserScrollInputAtRef.current = Date.now();
@@ -4630,7 +5160,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               data-testid="session-chat-empty"
               className="flex flex-col items-center justify-center py-12 text-center"
             >
-              <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.45)]">
+              <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)]">
                 {toolIconPath ? (
                   <img
                     src={toolIconPath}
@@ -4671,7 +5201,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                         setDraft(chip.prompt);
                         textareaRef.current?.focus();
                       }}
-                      className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--gato-text)]/90 transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.36)] hover:bg-[rgb(var(--gato-surface-rgb)/0.68)] cursor-pointer"
+                      className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--gato-text)]/90 transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.36)] hover:bg-[var(--gato-hover)] cursor-pointer"
                     >
                       {chip.label}
                     </button>
@@ -4704,7 +5234,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               {savedSnapshotText.trim().length > 0 && (
                 <pre
                   data-testid="saved-snapshot-transcript"
-                  className="overflow-x-auto rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-surface-rgb)/0.3)] px-4 py-3.5 font-mono text-[12px] leading-[1.6] whitespace-pre-wrap break-words text-[var(--gato-text)]/90"
+                  className="overflow-x-auto rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[var(--gato-surface)] px-4 py-3.5 font-mono text-[12px] leading-[1.6] whitespace-pre-wrap break-words text-[var(--gato-text)]/90"
                 >
                   {savedSnapshotText.trim()}
                 </pre>
@@ -4723,6 +5253,8 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                       compact={compact}
                       onInspectGallery={handleInspectGallery}
                       onOpenFile={onOpenFile}
+                      onQuoteText={handleQuoteText}
+                      onAskSideQuestion={handleAskSideQuestionAboutText}
                       onChildNotify={handleChildNotify}
                       resolveMedia={resolveMedia}
                     />
@@ -4775,6 +5307,8 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                   suppressEmptyStreamingPlaceholder={showLiveThinkingRow}
                   onInspectGallery={handleInspectGallery}
                   onOpenFile={onOpenFile}
+                  onQuoteText={handleQuoteText}
+                  onAskSideQuestion={handleAskSideQuestionAboutText}
                   onChildNotify={handleChildNotify}
                   resolveMedia={resolveMedia}
                 />
@@ -4813,14 +5347,11 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       </div>
 
       {/* ================================================================== */}
-      {/* Bottom Composer Dock with Smooth Scroll-Fade Scrim                 */}
+      {/* Bottom Solid Composer Dock                                         */}
       {/* ================================================================== */}
       <div
         data-testid="chat-composer-dock"
-        className="pointer-events-none relative z-20 -mt-8 shrink-0 pt-8"
-        style={{
-          background: "linear-gradient(to top, var(--gato-bg) 55%, transparent)",
-        }}
+        className="relative z-20 shrink-0 bg-[var(--gato-bg)] pt-2"
       >
         <div
           className={`mx-auto w-full max-w-[760px] ${
@@ -4875,7 +5406,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                   <button
                     type="button"
                     onClick={onSwitchToTerminal}
-                    className="inline-flex h-7 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-2.5 text-[11.5px] font-medium text-[var(--gato-text)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.85)] cursor-pointer"
+                    className="inline-flex h-7 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-surface)] px-2.5 text-[11.5px] font-medium text-[var(--gato-text)] transition-colors hover:bg-[var(--gato-hover)] cursor-pointer"
                   >
                     <TerminalIcon className="h-3 w-3 text-[var(--gato-dimmed)]" />
                     <span>Raw Terminal</span>
@@ -4885,7 +5416,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
             </div>
           )}
 
-          {/* Elevated Floating Liquid Glass Composer (Single backdrop-filter layer) */}
+          {/* Solid Elevated Composer */}
           <div
             data-thinking={isThinking && !isWaitingForInput ? "true" : undefined}
             onDragEnter={handleComposerDragEnter}
@@ -4917,6 +5448,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                     idx === Math.min(slashActiveIdx, slashMatches.length - 1);
                   const isInteractive = cmd.behavior === "interactive";
                   const isTerminalOutput = cmd.behavior === "terminal_output";
+                  const isSideQuestion = cmd.command === "/btw";
                   const isRico =
                     cmd.command === "/gato" ||
                     cmd.command === "/gato-forever" ||
@@ -4969,15 +5501,21 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                         {isInteractive && (
                           <span
                             data-testid="slash-badge-terminal"
-                            className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-dimmed)]"
+                            className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-dimmed)]"
                           >
                             <TerminalIcon className="h-2.5 w-2.5" />
                             <span>Terminal</span>
                           </span>
                         )}
                         {isTerminalOutput && (
-                          <span className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-hint)]">
+                          <span className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-hint)]">
                             Output
+                          </span>
+                        )}
+                        {isSideQuestion && (
+                          <span className="inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-fresh-idle)]">
+                            <MessageSquarePlus className="h-2.5 w-2.5" />
+                            <span>Side Q</span>
                           </span>
                         )}
                         {isRico && (
@@ -4987,7 +5525,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                           </span>
                         )}
                         {isCustom && cmd.source && (
-                          <span className="rounded-full bg-[rgb(var(--gato-surface-rgb)/0.6)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-hint)]">
+                          <span className="rounded-full bg-[var(--gato-surface)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gato-hint)]">
                             {cmd.source}
                           </span>
                         )}
@@ -5048,6 +5586,56 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               </div>
             )}
 
+            {/* Quoted Snippets (Antigravity-style `⌘L` / Quote chips) */}
+            {quotedRefs.length > 0 && (
+              <div
+                data-testid="composer-quotes-bar"
+                className="space-y-1.5 border-b border-[var(--glass-edge)] px-4 pt-3 pb-2.5"
+              >
+                {quotedRefs.map((quote) => (
+                  <div
+                    key={quote.id}
+                    data-testid="composer-quote-chip"
+                    className="flex items-start gap-2 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-1.5"
+                  >
+                    <div className="mt-0.5 w-0.5 shrink-0 self-stretch rounded-full bg-[var(--gato-accent)]" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--gato-accent)]">
+                        <Quote className="h-2.5 w-2.5 shrink-0" />
+                        <span>{formatQuoteSourceLabel(quote.sourceRole)}</span>
+                      </div>
+                      <p className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-[var(--gato-dimmed)]">
+                        {quote.preview}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Remove quote"
+                      onClick={() =>
+                        setQuotedRefs((prev) =>
+                          prev.filter((item) => item.id !== quote.id),
+                        )
+                      }
+                      className="shrink-0 rounded-md p-0.5 text-[var(--gato-hint)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+                {quotedRefs.length > 1 && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setQuotedRefs([])}
+                      className="text-[10.5px] font-medium text-[var(--gato-hint)] transition-colors hover:text-[var(--gato-text)] cursor-pointer"
+                    >
+                      Clear all quotes
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Attached Image Chips */}
             {attachedImages.length > 0 && (
               <div className="flex flex-wrap items-center gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.18)] px-4 pt-3 pb-2">
@@ -5055,7 +5643,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                   <div
                     key={img.id}
                     data-testid="composer-image-chip"
-                    className="inline-flex max-w-[200px] items-center gap-1.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.55)] p-1 pr-2 text-[11px] text-[var(--gato-text)]"
+                    className="inline-flex max-w-[200px] items-center gap-1.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] p-1 pr-2 text-[11px] text-[var(--gato-text)]"
                   >
                     <img
                       src={img.previewUrl}
@@ -5187,7 +5775,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                   style={{
                     backgroundColor: canSubmit
                       ? "var(--gato-accent)"
-                      : "rgb(var(--gato-surface-rgb) / 0.72)",
+                      : "var(--gato-elevated)",
                     color: canSubmit ? "var(--gato-bg)" : "var(--gato-dimmed)",
                   }}
                 >
@@ -5212,6 +5800,33 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           summonPulse={localRicoForeverPulse}
         />
       )}
+
+      {/* Floating Text Selection Popover (`⌘L` Quote / `⌘E` Side Question) */}
+      <SelectionQuotePopover
+        anchor={selectionAnchor}
+        isMac={isMacPlatform}
+        onQuote={handleSelectionPopoverQuote}
+        onSideQuestion={handleSelectionPopoverSideQuestion}
+        onCopy={handleSelectionPopoverCopy}
+      />
+
+      {/* Out-of-band Side Question Drawer (`⌘E` / `Ctrl+E` / `/btw`) */}
+      <SideQuestionPanel
+        open={sidePanelOpen}
+        session={session}
+        contextItems={sidePanelOpen ? coalescedItems : EMPTY_TIMELINE_ITEMS}
+        artifactDir={effectiveArtifactDir}
+        sshHost={sshHost}
+        compact={compact}
+        isMac={isMacPlatform}
+        pendingCommand={sideCommand}
+        onClose={handleCloseSidePanel}
+        onQuoteToMain={handleQuoteRefToMain}
+        onOpenFile={onOpenFile}
+        onNotify={handleChildNotify}
+        resolveMedia={resolveMedia}
+        onMessageCountChange={handleSideMessageCountChange}
+      />
 
       {/* Slide-over Session Media Drawer (Cmd/Ctrl+Shift+M) */}
       <SessionMediaDrawer

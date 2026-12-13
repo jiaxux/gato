@@ -869,7 +869,7 @@ const SessionCard = memo(function SessionCard({
                 e.stopPropagation();
                 onShelfQuickAction(session, shelfVariant);
               }}
-              className="hidden shrink-0 items-center gap-1 rounded-md border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.88)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gato-text)] hover:border-[var(--gato-accent)] group-hover:inline-flex"
+              className="hidden shrink-0 items-center gap-1 rounded-md border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gato-text)] hover:border-[var(--gato-accent)] group-hover:inline-flex"
               title={
                 shelfVariant === "inactive"
                   ? "Start session"
@@ -2314,7 +2314,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               type="button"
               data-no-drag
               onClick={() => setViewMenuOpen((v) => !v)}
-              className="max-w-[74px] truncate rounded-md border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.45)] px-1.5 py-[1px] font-mono text-[10px] text-[var(--gato-dimmed)] transition-colors hover:text-[var(--gato-text)] cursor-pointer"
+              className="max-w-[74px] truncate rounded-md border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-1.5 py-[1px] font-mono text-[10px] text-[var(--gato-dimmed)] transition-colors hover:text-[var(--gato-text)] cursor-pointer"
               title={`Profile: ${selectedProfile}`}
             >
               {selectedProfile}
@@ -2427,7 +2427,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 }
               }}
               placeholder="Filter sessions…"
-              className="h-7 w-full rounded-lg border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.4)] pr-6 pl-7 text-[11.5px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[rgb(var(--gato-accent-rgb)/0.5)] focus:bg-[rgb(var(--gato-surface-rgb)/0.72)]"
+              className="h-7 w-full rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-surface)] pr-6 pl-7 text-[11.5px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[rgb(var(--gato-accent-rgb)/0.5)] focus:bg-[var(--gato-surface)]"
             />
             {search && (
               <button
@@ -2473,7 +2473,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     Group by
                   </div>
                   <div
-                    className="grid grid-cols-3 gap-0.5 rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5"
+                    className="grid grid-cols-3 gap-0.5 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] p-0.5"
                     role="group"
                     aria-label="Group sessions by"
                   >
@@ -2506,7 +2506,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     Sort by
                   </div>
                   <div
-                    className="grid grid-cols-4 gap-0.5 rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5"
+                    className="grid grid-cols-4 gap-0.5 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] p-0.5"
                     role="group"
                     aria-label="Sort sessions by"
                   >
@@ -2704,7 +2704,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       {/* Pinned Collapsible Bottom Shelf: Inactive / Archived / Trash (crisp Lucide icons) */}
       <div
         ref={shelfScrollRef}
-        className="max-h-[38%] shrink-0 overflow-y-auto border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.18)] py-1"
+        className="max-h-[38%] shrink-0 overflow-y-auto border-t border-[var(--glass-edge)] bg-[var(--gato-bg)] py-1"
       >
         <ShelfSection
           icon={<PauseCircle className="h-[13px] w-[13px]" strokeWidth={1.75} />}
@@ -3147,7 +3147,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   {draggedGroup.items.length > 1 && (
                     <div
                       aria-hidden
-                      className="pointer-events-none absolute inset-x-2 -bottom-[4px] h-2 rounded-b-[10px] border border-t-0 border-[rgb(var(--gato-accent-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.72)]"
+                      className="pointer-events-none absolute inset-x-2 -bottom-[4px] h-2 rounded-b-[10px] border border-t-0 border-[rgb(var(--gato-accent-rgb)/0.24)] bg-[var(--gato-surface)]"
                     />
                   )}
                   <div className="gato-sidebar-drag-ghost-surface relative flex w-full items-center gap-1.5 rounded-[11px] px-2.5 py-1.5 text-left text-[11px] font-medium tracking-[0.04em] uppercase text-[var(--gato-text)]">
@@ -3202,7 +3202,7 @@ function ShelfSection({
         <span className="shrink-0 opacity-75">{icon}</span>
         <span className="flex-1 truncate">{label}</span>
         <span
-          className={`rounded-full bg-[rgb(var(--gato-surface-rgb)/0.6)] px-1.5 py-[2px] font-mono text-[10px] leading-none text-[var(--gato-hint)] ${
+          className={`rounded-full bg-[var(--gato-surface)] px-1.5 py-[2px] font-mono text-[10px] leading-none text-[var(--gato-hint)] ${
             count === 0 ? "opacity-45" : ""
           }`}
         >

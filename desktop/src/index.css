@@ -2,13 +2,25 @@
 @import "@xterm/xterm/css/xterm.css";
 
 /* ==========================================================================
-   Gato Desktop — Apple Liquid Glass + Dynamic Gato Theme Tokens
+   Gato Desktop — Solid Opaque Surface System + Dynamic Gato Theme Tokens
+   Zero window transparency, zero backdrop-filter, 100% opaque crisp chrome.
    ========================================================================== */
 
 :root {
   /* Semantic Gato Theme defaults (Kanagawa Wave until config.toml loads) */
   --gato-bg: #1f1f28;
+  --gato-sidebar-bg: #1a1a22;
   --gato-surface: #2a2a36;
+  --gato-elevated: #323240;
+  --gato-pill-bg: #2e2e3b;
+  --gato-input-bg: #181820;
+  --gato-kbd-bg: #17171e;
+  --gato-active-bg: #3a3a4a;
+  --gato-border-subtle: #363646;
+  --gato-rim-top: #3e3e4f;
+  --gato-rim-subtle: #343444;
+  --gato-scrollbar: #474758;
+  --gato-scrollbar-hover: #65657a;
   --gato-text: #dcd7ba;
   --gato-dimmed: #938aa9;
   --gato-hint: #727169;
@@ -28,7 +40,7 @@
   --gato-help-key: #ffa066;
   --gato-selection: #2d4f67;
   --gato-session-selection: #2a2a37;
-  --gato-hover: #2d2d3a;
+  --gato-hover: #323240;
   --gato-border: #54546d;
   --gato-terminal-border: #7e9cd8;
   --gato-diff-add: #98bb6c;
@@ -37,7 +49,7 @@
   --gato-diff-header: #7fb4ca;
   --gato-cursor: #c8c093;
 
-  /* Space-separated RGB triplets for translucent glass compositing */
+  /* Space-separated RGB triplets for subtle semantic rings & borders */
   --gato-bg-rgb: 31 31 40;
   --gato-surface-rgb: 42 42 54;
   --gato-text-rgb: 220 215 186;
@@ -48,28 +60,27 @@
   --gato-running-rgb: 152 187 108;
   --gato-error-rgb: 228 104 118;
 
-  /* Liquid Glass specular tokens (dark appearance) */
-  --glass-rim: rgba(255, 255, 255, 0.16);
-  --glass-rim-top: rgba(255, 255, 255, 0.19);
-  --glass-rim-subtle: rgba(255, 255, 255, 0.085);
-  --glass-edge: rgba(255, 255, 255, 0.105);
-  --glass-hover: rgba(255, 255, 255, 0.07);
-  --glass-active: rgba(255, 255, 255, 0.11);
-  --glass-icon-well: rgb(var(--gato-surface-rgb) / 0.72);
-  --glass-backdrop: rgba(0, 0, 0, 0.42);
-  --glass-shadow: 0 24px 56px -14px rgba(0, 0, 0, 0.62),
-    0 8px 20px -6px rgba(0, 0, 0, 0.38);
-  --glass-surface-bg: rgb(var(--gato-bg-rgb) / 0.74);
-  --glass-sidebar-bg: rgb(var(--gato-bg-rgb) / 0.46);
-  --glass-stage-bg: rgb(var(--gato-bg-rgb) / 0.94);
-  --glass-menu-bg: rgb(var(--gato-surface-rgb) / 0.84);
-  --glass-pill-bg: rgb(var(--gato-surface-rgb) / 0.56);
-  --glass-kbd-bg: rgb(var(--gato-bg-rgb) / 0.58);
-  --glass-kbd-border: rgba(255, 255, 255, 0.13);
-  --glass-kbd-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.34),
-    inset 0 1px 0 rgba(255, 255, 255, 0.09);
-  --glass-scrollbar: rgba(255, 255, 255, 0.15);
-  --glass-scrollbar-hover: rgba(255, 255, 255, 0.28);
+  /* Solid opaque surface tokens (dark appearance) */
+  --glass-rim: var(--gato-border-subtle);
+  --glass-rim-top: var(--gato-rim-top);
+  --glass-rim-subtle: var(--gato-rim-subtle);
+  --glass-edge: var(--gato-border-subtle);
+  --glass-hover: var(--gato-hover);
+  --glass-active: var(--gato-active-bg);
+  --glass-icon-well: var(--gato-surface);
+  --glass-backdrop: rgba(10, 10, 14, 0.62);
+  --glass-shadow: 0 20px 44px -14px rgba(0, 0, 0, 0.56),
+    0 6px 16px -6px rgba(0, 0, 0, 0.34);
+  --glass-surface-bg: var(--gato-surface);
+  --glass-sidebar-bg: var(--gato-sidebar-bg);
+  --glass-stage-bg: var(--gato-bg);
+  --glass-menu-bg: var(--gato-elevated);
+  --glass-pill-bg: var(--gato-pill-bg);
+  --glass-kbd-bg: var(--gato-kbd-bg);
+  --glass-kbd-border: var(--gato-border-subtle);
+  --glass-kbd-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.34);
+  --glass-scrollbar: var(--gato-scrollbar);
+  --glass-scrollbar-hover: var(--gato-scrollbar-hover);
 
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter",
     "Segoe UI", system-ui, sans-serif;
@@ -80,27 +91,26 @@
 }
 
 :root[data-theme-appearance="light"] {
-  --glass-rim: rgba(255, 255, 255, 0.85);
-  --glass-rim-top: rgba(255, 255, 255, 0.94);
-  --glass-rim-subtle: rgba(255, 255, 255, 0.6);
-  --glass-edge: rgba(15, 23, 42, 0.11);
-  --glass-hover: rgba(15, 23, 42, 0.06);
-  --glass-active: rgba(15, 23, 42, 0.1);
-  --glass-icon-well: rgba(255, 255, 255, 0.78);
-  --glass-backdrop: rgba(15, 23, 42, 0.22);
-  --glass-shadow: 0 22px 48px -14px rgba(15, 23, 42, 0.2),
-    0 6px 16px -6px rgba(15, 23, 42, 0.11);
-  --glass-surface-bg: rgb(var(--gato-bg-rgb) / 0.8);
-  --glass-sidebar-bg: rgb(var(--gato-bg-rgb) / 0.58);
-  --glass-stage-bg: rgb(var(--gato-bg-rgb) / 0.96);
-  --glass-menu-bg: rgb(var(--gato-surface-rgb) / 0.88);
-  --glass-pill-bg: rgb(var(--gato-surface-rgb) / 0.68);
-  --glass-kbd-bg: rgba(255, 255, 255, 0.72);
-  --glass-kbd-border: rgba(15, 23, 42, 0.14);
-  --glass-kbd-shadow: inset 0 -1px 0 rgba(15, 23, 42, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --glass-scrollbar: rgba(15, 23, 42, 0.16);
-  --glass-scrollbar-hover: rgba(15, 23, 42, 0.32);
+  --glass-rim: var(--gato-border-subtle);
+  --glass-rim-top: var(--gato-rim-top);
+  --glass-rim-subtle: var(--gato-rim-subtle);
+  --glass-edge: var(--gato-border-subtle);
+  --glass-hover: var(--gato-hover);
+  --glass-active: var(--gato-active-bg);
+  --glass-icon-well: var(--gato-surface);
+  --glass-backdrop: rgba(15, 23, 42, 0.36);
+  --glass-shadow: 0 18px 40px -14px rgba(15, 23, 42, 0.18),
+    0 6px 14px -6px rgba(15, 23, 42, 0.1);
+  --glass-surface-bg: var(--gato-surface);
+  --glass-sidebar-bg: var(--gato-sidebar-bg);
+  --glass-stage-bg: var(--gato-bg);
+  --glass-menu-bg: var(--gato-elevated);
+  --glass-pill-bg: var(--gato-pill-bg);
+  --glass-kbd-bg: var(--gato-kbd-bg);
+  --glass-kbd-border: var(--gato-border-subtle);
+  --glass-kbd-shadow: inset 0 -1px 0 rgba(15, 23, 42, 0.12);
+  --glass-scrollbar: var(--gato-scrollbar);
+  --glass-scrollbar-hover: var(--gato-scrollbar-hover);
 }
 
 html,
@@ -111,7 +121,7 @@ body,
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background: transparent;
+  background: var(--gato-bg);
   color: var(--gato-text);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
@@ -131,44 +141,27 @@ kbd,
 }
 
 /* ==========================================================================
-   Liquid Glass Primitives (layered in @layer components so Tailwind v4
-   utilities like rounded-full / bg-* / border-* always compose cleanly)
-   NOTE: Never apply backdrop-filter to repeated sidebar rows; keep blur
-   strictly on floating menus/drawers/overlays while native macOS vibrancy
-   renders the sidebar material at hardware speed.
+   Solid Opaque Surface Primitives (layered in @layer components so Tailwind v4
+   utilities like rounded-full / bg-* / border-* always compose cleanly).
+   Zero backdrop-filter / zero window translucency for crisp 120fps rendering.
    ========================================================================== */
 
 @layer components {
   .liquid-glass-surface {
     background: var(--glass-surface-bg);
-    -webkit-backdrop-filter: blur(26px) saturate(165%);
-    backdrop-filter: blur(26px) saturate(165%);
     border: 1px solid var(--glass-edge);
-    box-shadow: inset 0 1px 0 var(--glass-rim-top);
-  }
-
-  .liquid-glass-sidebar {
-    background: linear-gradient(
-      180deg,
-      rgb(var(--gato-surface-rgb) / 0.24) 0%,
-      var(--glass-sidebar-bg) 16%,
-      var(--glass-sidebar-bg) 100%
-    );
     box-shadow: inset 0 1px 0 var(--glass-rim-subtle);
   }
 
+  .liquid-glass-sidebar {
+    background: var(--glass-sidebar-bg);
+  }
+
   .liquid-glass-menu {
-    background: linear-gradient(
-      180deg,
-      rgb(var(--gato-surface-rgb) / 0.9) 0%,
-      var(--glass-menu-bg) 100%
-    );
-    -webkit-backdrop-filter: blur(36px) saturate(185%);
-    backdrop-filter: blur(36px) saturate(185%);
+    background: var(--glass-menu-bg);
     border: 1px solid var(--glass-edge);
     box-shadow: var(--glass-shadow),
-      inset 0 1px 0 var(--glass-rim-top),
-      inset 0 0 0 0.5px var(--glass-rim-subtle);
+      inset 0 1px 0 var(--glass-rim-subtle);
     animation: gato-glass-pop 120ms cubic-bezier(0.2, 0.9, 0.25, 1);
   }
 
@@ -176,14 +169,13 @@ kbd,
     border-radius: 9px;
     background: var(--glass-pill-bg);
     border: 1px solid var(--glass-edge);
-    box-shadow: inset 0 1px 0 var(--glass-rim-subtle);
     transition: background-color 140ms ease, border-color 140ms ease,
       color 140ms ease, box-shadow 140ms ease;
   }
 
   .liquid-glass-pill:hover {
-    background: rgb(var(--gato-surface-rgb) / 0.86);
-    border-color: rgb(var(--gato-accent-rgb) / 0.38);
+    background: var(--gato-hover);
+    border-color: var(--gato-accent);
   }
 
   .gato-kbd {
@@ -201,38 +193,28 @@ kbd,
     color: var(--gato-dimmed);
   }
 
-  /* Single floating Liquid Glass composer surface for SessionChatPane
-     (keeps backdrop-filter strictly to 1 floating composer layer for 60fps). */
+  /* Crisp elevated solid composer surface for SessionChatPane (zero blur). */
   .liquid-glass-composer {
-    background: linear-gradient(
-      180deg,
-      rgb(var(--gato-surface-rgb) / 0.82) 0%,
-      rgb(var(--gato-bg-rgb) / 0.9) 100%
-    );
-    -webkit-backdrop-filter: blur(24px) saturate(165%);
-    backdrop-filter: blur(24px) saturate(165%);
-    border: 1px solid rgb(var(--gato-border-rgb) / 0.32);
+    background: var(--gato-surface);
+    border: 1px solid var(--gato-border-subtle);
     box-shadow:
-      0 20px 48px -18px rgba(0, 0, 0, 0.56),
-      0 4px 14px -4px rgba(0, 0, 0, 0.28),
-      inset 0 1px 0 var(--glass-rim-subtle);
+      0 14px 32px -16px rgba(0, 0, 0, 0.48),
+      0 4px 12px -4px rgba(0, 0, 0, 0.24);
     transition: border-color 160ms ease, box-shadow 160ms ease;
   }
 
   .liquid-glass-composer[data-thinking="true"] {
-    border-color: rgb(var(--gato-running-rgb) / 0.36);
+    border-color: var(--gato-running);
     box-shadow:
-      0 20px 48px -18px rgba(0, 0, 0, 0.56),
-      0 0 0 1px rgb(var(--gato-running-rgb) / 0.14),
-      inset 0 1px 0 var(--glass-rim-subtle);
+      0 14px 32px -16px rgba(0, 0, 0, 0.48),
+      0 0 0 1px rgb(var(--gato-running-rgb) / 0.22);
   }
 
   .liquid-glass-composer:focus-within {
-    border-color: rgb(var(--gato-accent-rgb) / 0.48);
+    border-color: var(--gato-accent);
     box-shadow:
-      0 22px 50px -16px rgba(0, 0, 0, 0.6),
-      0 0 0 1px rgb(var(--gato-accent-rgb) / 0.18),
-      inset 0 1px 0 var(--glass-rim-top);
+      0 16px 36px -16px rgba(0, 0, 0, 0.52),
+      0 0 0 1px rgb(var(--gato-accent-rgb) / 0.22);
   }
 }
 
@@ -681,28 +663,18 @@ body.gato-sidebar-dragging * {
 }
 
 .gato-sidebar-drag-ghost-surface {
-  background: linear-gradient(
-    180deg,
-    rgb(var(--gato-surface-rgb) / 0.96) 0%,
-    rgb(var(--gato-bg-rgb) / 0.95) 100%
-  );
-  border: 1px solid rgb(var(--gato-accent-rgb) / 0.38);
+  background: var(--gato-elevated);
+  border: 1px solid var(--gato-accent);
   box-shadow:
     0 18px 36px -12px rgba(0, 0, 0, 0.48),
-    0 6px 14px -4px rgba(0, 0, 0, 0.28),
-    inset 0 1px 0 var(--glass-rim-top);
+    0 6px 14px -4px rgba(0, 0, 0, 0.28);
 }
 
 :root[data-theme-appearance="light"] .gato-sidebar-drag-ghost-surface {
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.96) 0%,
-    rgb(var(--gato-surface-rgb) / 0.95) 100%
-  );
+  background: var(--gato-elevated);
   box-shadow:
     0 16px 32px -12px rgba(15, 23, 42, 0.22),
-    0 4px 12px -4px rgba(15, 23, 42, 0.12),
-    inset 0 1px 0 var(--glass-rim-top);
+    0 4px 12px -4px rgba(15, 23, 42, 0.12);
 }
 
 .gato-sidebar-drag-ghost-settling .gato-sidebar-drag-ghost-surface {

@@ -196,7 +196,7 @@ export const InlineMath = memo(function InlineMath({ tex }: InlineMathProps) {
       <code
         data-math-inline="true"
         data-math-fallback="true"
-        className="gato-math-fallback rounded-[5px] border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-[1px] font-mono text-[12.5px] text-[var(--gato-dimmed)]"
+        className="gato-math-fallback rounded-[5px] border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[var(--gato-surface)] px-1.5 py-[1px] font-mono text-[12.5px] text-[var(--gato-dimmed)]"
       >
         {tex}
       </code>
@@ -266,7 +266,7 @@ export const DisplayMath = memo(function DisplayMath({
       data-math-rendered={html ? "true" : undefined}
       data-math-fallback={!html ? "true" : undefined}
       data-math-streaming={streaming ? "true" : undefined}
-      className={`gato-math-display group/math relative my-3 rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-surface-rgb)/0.18)] transition-colors duration-150 hover:border-[rgb(var(--gato-border-rgb)/0.3)] hover:bg-[rgb(var(--gato-surface-rgb)/0.26)] ${className ?? ""}`}
+      className={`gato-math-display group/math relative my-3 rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-surface)] transition-colors duration-150 hover:border-[rgb(var(--gato-border-rgb)/0.3)] hover:bg-[var(--gato-hover)] ${className ?? ""}`}
     >
       <div
         className={`absolute top-2 right-2 z-[1] flex items-center gap-1 transition-opacity duration-150 ${
@@ -284,7 +284,7 @@ export const DisplayMath = memo(function DisplayMath({
           }}
           aria-label="Copy LaTeX"
           title="Copy LaTeX"
-          className="inline-flex h-6 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.86)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
+          className="inline-flex h-6 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
         >
           {copied ? (
             <>

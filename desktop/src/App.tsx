@@ -850,8 +850,24 @@ export default function App() {
       // Vim-style pane & session navigation (`Ctrl+H/J/K/L` on macOS;
       // `Ctrl+H/J/L` + `Alt+H/J/K/L` on Linux/Windows) works globally across
       // Sidebar, Primary Agent/Chat, and Split panes whenever no modal is open.
+      // Exception on Linux/Windows: if the user actively highlighted text inside
+      // a chat thread and pressed `Ctrl+L`, yield to Chat's Antigravity Quote shortcut.
       const vimAction = classifyVimNavShortcut(e, isMac);
-      if (vimAction && !anyModalOpenRef.current) {
+      const yieldCtrlLToChatQuote =
+        !isMac &&
+        vimAction === "focus-right" &&
+        e.ctrlKey &&
+        !e.altKey &&
+        (() => {
+          const sel = window.getSelection?.();
+          if (!sel || sel.isCollapsed || !sel.toString().trim()) return false;
+          const anchorEl =
+            sel.anchorNode?.nodeType === 1
+              ? (sel.anchorNode as Element)
+              : sel.anchorNode?.parentElement;
+          return Boolean(anchorEl?.closest?.('[data-gato-chat-thread="true"]'));
+        })();
+      if (vimAction && !yieldCtrlLToChatQuote && !anyModalOpenRef.current) {
         e.preventDefault();
         e.stopPropagation();
 
@@ -1048,11 +1064,11 @@ export default function App() {
 
   return (
     <div
-      className={`relative flex h-screen w-screen overflow-hidden bg-transparent text-[var(--gato-text)] ${
+      className={`relative flex h-screen w-screen overflow-hidden bg-[var(--gato-bg)] text-[var(--gato-text)] ${
         resizingSidebar ? "cursor-col-resize select-none" : ""
       }`}
     >
-      {/* Resizable Liquid Glass Workspace Sidebar (directly over native macOS vibrancy) */}
+      {/* Resizable Solid Workspace Sidebar */}
       {!sidebarCollapsed && (
         <div
           data-gato-pane="sidebar"
@@ -1133,12 +1149,12 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Stage Column (crisp glass hairline separator + translucent stage fill) */}
+      {/* Main Stage Column (crisp opaque separator + solid stage fill) */}
       <div
         className={`relative flex min-w-0 flex-1 flex-col overflow-hidden ${
           sidebarCollapsed ? "" : "border-l border-[var(--glass-edge)]"
         }`}
-        style={{ backgroundColor: "var(--glass-stage-bg)" }}
+        style={{ backgroundColor: "var(--gato-bg)" }}
       >
         {/* Daemon warning banner if backend had an error */}
         {isTauri && !loading && !daemonRunning && daemonError && (

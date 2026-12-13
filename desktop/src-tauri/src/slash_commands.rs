@@ -158,6 +158,15 @@ fn spec_to_command(spec: &BuiltinSpec, agent_tag: &str) -> AgentSlashCommand {
 
 const UNIVERSAL_LOCAL_SPECS: &[BuiltinSpec] = &[
     BuiltinSpec {
+        command: "/btw",
+        label: "Side Question",
+        description: "Ask a quick side question without interrupting the main chat",
+        category: "session",
+        behavior: "local_action",
+        takes_args: true,
+        arg_hint: Some("[question]"),
+    },
+    BuiltinSpec {
         command: "/fork",
         label: "Fork Session",
         description: "Fork this conversation into a parallel Gato session",

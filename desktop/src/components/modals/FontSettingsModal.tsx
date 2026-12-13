@@ -471,7 +471,7 @@ function FontSettingsModalInner({
               {/* UI Chrome Preview */}
               <div
                 data-testid="font-preview-ui"
-                className="rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.55)] p-3"
+                className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] p-3"
                 style={{ fontFamily: resolvedUiStack }}
               >
                 <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -578,7 +578,7 @@ function FontSettingsModalInner({
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors cursor-pointer ${
                       active
                         ? "border-[rgb(var(--gato-accent-rgb)/0.6)] bg-[rgb(var(--gato-accent-rgb)/0.2)] font-medium text-[var(--gato-text)]"
-                        : "border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.45)] text-[var(--gato-dimmed)] hover:border-[rgb(var(--gato-accent-rgb)/0.35)] hover:text-[var(--gato-text)]"
+                        : "border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] hover:border-[rgb(var(--gato-accent-rgb)/0.35)] hover:text-[var(--gato-text)]"
                     }`}
                   >
                     {active && (
@@ -626,7 +626,7 @@ function FontSettingsModalInner({
                     updateSettings({ terminalFontFamily: nextVal });
                   }}
                   placeholder="Custom or search installed monospace font (e.g. Maple Mono, Iosevka)…"
-                  className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] py-2 pr-24 pl-3 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[var(--gato-accent)]"
+                  className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] py-2 pr-24 pl-3 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[var(--gato-accent)]"
                 />
                 <div className="absolute right-2.5 flex items-center gap-1.5">
                   {loadingTerminalFont ? (
@@ -676,7 +676,7 @@ function FontSettingsModalInner({
                         className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                           selected
                             ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-text)]"
-                            : "text-[var(--gato-dimmed)] hover:bg-[rgb(var(--gato-surface-rgb)/0.65)] hover:text-[var(--gato-text)]"
+                            : "text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
                         }`}
                       >
                         <span className="truncate font-mono">{item.family}</span>
@@ -694,7 +694,7 @@ function FontSettingsModalInner({
           {/* Terminal Size & Line Height Sliders */}
           <section className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             {/* Terminal Font Size */}
-            <div className="rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.38)] p-3">
+            <div className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] p-3">
               <div className="mb-2 flex items-center justify-between">
                 <label
                   htmlFor="desktop-terminal-font-size"
@@ -746,7 +746,7 @@ function FontSettingsModalInner({
             </div>
 
             {/* Terminal Line Height */}
-            <div className="rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.38)] p-3">
+            <div className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] p-3">
               <div className="mb-2 flex items-center justify-between">
                 <label
                   htmlFor="desktop-terminal-line-height"
@@ -842,7 +842,7 @@ function FontSettingsModalInner({
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors cursor-pointer ${
                       active
                         ? "border-[rgb(var(--gato-accent-rgb)/0.6)] bg-[rgb(var(--gato-accent-rgb)/0.2)] font-medium text-[var(--gato-text)]"
-                        : "border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.45)] text-[var(--gato-dimmed)] hover:border-[rgb(var(--gato-accent-rgb)/0.35)] hover:text-[var(--gato-text)]"
+                        : "border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] hover:border-[rgb(var(--gato-accent-rgb)/0.35)] hover:text-[var(--gato-text)]"
                     }`}
                   >
                     {active && (
@@ -890,7 +890,7 @@ function FontSettingsModalInner({
                     updateSettings({ uiFontFamily: nextVal });
                   }}
                   placeholder="Custom or search installed UI font (e.g. Helvetica Neue, Fira Sans)…"
-                  className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] py-2 pr-24 pl-3 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[var(--gato-accent)]"
+                  className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] py-2 pr-24 pl-3 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[var(--gato-accent)]"
                 />
                 <div className="absolute right-2.5 flex items-center gap-1.5">
                   {loadingUiFont ? (
@@ -940,7 +940,7 @@ function FontSettingsModalInner({
                         className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                           selected
                             ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-text)]"
-                            : "text-[var(--gato-dimmed)] hover:bg-[rgb(var(--gato-surface-rgb)/0.65)] hover:text-[var(--gato-text)]"
+                            : "text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
                         }`}
                       >
                         <span className="truncate">{item.family}</span>
@@ -957,7 +957,7 @@ function FontSettingsModalInner({
         </div>
 
         {/* Footer */}
-        <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.4)] px-5 py-3">
+        <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] px-5 py-3">
           <button
             type="button"
             onClick={handleReset}

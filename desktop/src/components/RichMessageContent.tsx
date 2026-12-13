@@ -616,7 +616,7 @@ const RichTableCard = memo(function RichTableCard({
   );
 
   const toolbarBtnClass =
-    "inline-flex h-6 items-center gap-1 rounded-full border border-transparent px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-border-rgb)/0.28)] hover:bg-[rgb(var(--gato-surface-rgb)/0.72)] hover:text-[var(--gato-text)] cursor-pointer";
+    "inline-flex h-6 items-center gap-1 rounded-full border border-transparent px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-border-rgb)/0.28)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer";
 
   const isFiltered = filterQuery.trim().length > 0;
   const countSummary = isFiltered
@@ -625,7 +625,7 @@ const RichTableCard = memo(function RichTableCard({
 
   const renderTableElement = (isFullscreenView: boolean) => (
     <table className="w-full border-collapse text-[13px] leading-snug tabular-nums">
-      <thead className="sticky top-0 z-[1] bg-[rgb(var(--gato-surface-rgb)/0.97)]">
+      <thead className="sticky top-0 z-[1] bg-[var(--gato-surface)]">
         <tr className="border-b border-[rgb(var(--gato-border-rgb)/0.24)]">
           {node.headers.map((headerCell, colIdx) => {
             const align = node.alignments[colIdx] ?? null;
@@ -692,7 +692,7 @@ const RichTableCard = memo(function RichTableCard({
           visibleRows.map((row) => (
             <tr
               key={row.originalIndex}
-              className="odd:bg-transparent even:bg-[rgb(var(--gato-surface-rgb)/0.16)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.38)]"
+              className="odd:bg-transparent even:bg-[var(--gato-surface)] transition-colors hover:bg-[var(--gato-hover)]"
             >
               {row.cells.map((cell, colIdx) => {
                 const align = node.alignments[colIdx] ?? null;
@@ -735,7 +735,7 @@ const RichTableCard = memo(function RichTableCard({
         onChange={(e) => setFilterQuery(e.target.value)}
         placeholder="Filter rows…"
         aria-label="Filter table rows"
-        className="h-6 w-full rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-bg-rgb)/0.55)] pl-6 pr-6 font-mono text-[11px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] focus:border-[rgb(var(--gato-accent-rgb)/0.5)] focus:outline-none"
+        className="h-6 w-full rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-bg)] pl-6 pr-6 font-mono text-[11px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] focus:border-[rgb(var(--gato-accent-rgb)/0.5)] focus:outline-none"
       />
       {filterQuery && (
         <button
@@ -756,10 +756,10 @@ const RichTableCard = memo(function RichTableCard({
         <div
           data-rich-table="true"
           data-table-wide={wide ? "true" : "false"}
-          className="group/table w-full overflow-hidden rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-surface-rgb)/0.22)] transition-[border-color,box-shadow] duration-200 hover:border-[rgb(var(--gato-border-rgb)/0.38)]"
+          className="group/table w-full overflow-hidden rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-surface)] transition-[border-color,box-shadow] duration-200 hover:border-[rgb(var(--gato-border-rgb)/0.38)]"
         >
           {/* Slim Editorial Table Header */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.18)] bg-[rgb(var(--gato-surface-rgb)/0.4)] px-3.5 py-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.18)] bg-[var(--gato-surface)] px-3.5 py-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center gap-1.5 font-mono text-[10.5px] tabular-nums text-[var(--gato-hint)]">
                 <Table2 className="h-3 w-3 opacity-75" />
@@ -864,7 +864,7 @@ const RichTableCard = memo(function RichTableCard({
         </div>
       </div>
 
-      {/* Portaled Fullscreen Table Modal (outside inline table DOM -> zero inline backdrop-blur) */}
+      {/* Portaled Fullscreen Table Modal (solid opaque surface, zero blur) */}
       {fullscreen &&
         typeof document !== "undefined" &&
         createPortal(
@@ -874,13 +874,13 @@ const RichTableCard = memo(function RichTableCard({
             aria-label="Fullscreen table"
             data-testid="table-fullscreen-modal"
             onClick={() => setFullscreen(false)}
-            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4 backdrop-blur-md sm:p-6"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 sm:p-6"
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="flex max-h-[92vh] w-full max-w-[min(96vw,1360px)] flex-col overflow-hidden rounded-2xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.97)] shadow-[var(--glass-shadow)]"
+              className="flex max-h-[92vh] w-full max-w-[min(96vw,1360px)] flex-col overflow-hidden rounded-2xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] shadow-[var(--glass-shadow)]"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-surface-rgb)/0.7)] px-4 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2.5">
                 <div className="flex flex-wrap items-center gap-3">
                   <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums text-[var(--gato-text)]">
                     <Table2 className="h-3.5 w-3.5 text-[var(--gato-accent)]" />
@@ -921,7 +921,7 @@ const RichTableCard = memo(function RichTableCard({
                     onClick={() => setFullscreen(false)}
                     aria-label="Close fullscreen table"
                     title="Close (Esc)"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.36)] bg-[rgb(var(--gato-surface-rgb)/0.6)] text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-error-rgb)/0.5)] hover:text-[var(--gato-text)] cursor-pointer"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.36)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-error-rgb)/0.5)] hover:text-[var(--gato-text)] cursor-pointer"
                   >
                     <X className="h-4 w-4" />
                   </button>
@@ -1003,7 +1003,7 @@ const RichCodeBlock = memo(function RichCodeBlock({
         <div
           role="group"
           aria-label="Math display mode"
-          className="inline-flex h-6 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.86)] p-0.5 text-[10.5px] font-medium"
+          className="inline-flex h-6 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] p-0.5 text-[10.5px] font-medium"
         >
           <button
             type="button"
@@ -1048,7 +1048,7 @@ const RichCodeBlock = memo(function RichCodeBlock({
         }}
         aria-label={showRendered ? "Show LaTeX source" : "Render LaTeX math"}
         aria-pressed={showRendered}
-        className="inline-flex h-6 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.86)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
+        className="inline-flex h-6 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:text-[var(--gato-text)] cursor-pointer"
       >
         {showRendered ? "Source" : "Render"}
       </button>
@@ -1072,9 +1072,9 @@ const RichCodeBlock = memo(function RichCodeBlock({
       data-rich-code="true"
       data-code-lang={lang || "text"}
       data-code-streaming={!closed ? "true" : undefined}
-      className="my-3 overflow-hidden rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-bg-rgb)/0.65)]"
+      className="my-3 overflow-hidden rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[var(--gato-bg)]"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-surface-rgb)/0.34)] px-4 py-1.5">
+      <div className="flex items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-surface)] px-4 py-1.5">
         <div className="flex items-center gap-2">
           <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-[var(--gato-dimmed)]">
             <Code2 className="h-3 w-3 opacity-70" />
@@ -1296,7 +1296,7 @@ function OverflowMediaPill({
         : ImageIcon;
   const label = attachment.alt || extractMediaFilename(attachment.src);
   const pillClass =
-    "inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.34)] bg-[rgb(var(--gato-surface-rgb)/0.5)] px-2 py-1 font-mono text-[11px] text-[var(--gato-fresh-idle)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:bg-[rgb(var(--gato-surface-rgb)/0.8)]";
+    "inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.34)] bg-[var(--gato-surface)] px-2 py-1 font-mono text-[11px] text-[var(--gato-fresh-idle)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:bg-[var(--gato-hover)]";
 
   if (onInspectMedia || onOpenFile) {
     return (
@@ -1480,7 +1480,7 @@ export const RichMessageContent = memo(function RichMessageContent({
               <code
                 key={idx}
                 data-chat-token="code"
-                className="rounded-[5px] border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[rgb(var(--gato-surface-rgb)/0.68)] px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--gato-accent)]"
+                className="rounded-[5px] border border-[rgb(var(--gato-border-rgb)/0.2)] bg-[var(--gato-surface)] px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--gato-accent)]"
               >
                 {node.value}
               </code>
@@ -1576,7 +1576,7 @@ export const RichMessageContent = memo(function RichMessageContent({
                     handleInspectMedia(node.value, pathMediaKind, chipTitle);
                   }}
                   title={`Preview ${node.value}`}
-                  className="inline-flex items-baseline gap-1 rounded px-1 py-0 font-mono text-[0.88em] text-[var(--gato-fresh-idle)] underline decoration-[var(--gato-fresh-idle)]/45 underline-offset-2 transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.7)] hover:text-[var(--gato-accent)] cursor-pointer"
+                  className="inline-flex items-baseline gap-1 rounded px-1 py-0 font-mono text-[0.88em] text-[var(--gato-fresh-idle)] underline decoration-[var(--gato-fresh-idle)]/45 underline-offset-2 transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-accent)] cursor-pointer"
                 >
                   <ChipIcon className="h-3 w-3 shrink-0 self-center opacity-80" />
                   <span>{node.value}</span>
@@ -1594,7 +1594,7 @@ export const RichMessageContent = memo(function RichMessageContent({
                     onOpenFile(node.value);
                   }}
                   title={`Open ${node.value}`}
-                  className="inline-flex items-baseline gap-0.5 rounded px-1 py-0 font-mono text-[0.88em] text-[var(--gato-fresh-idle)] underline decoration-[var(--gato-fresh-idle)]/45 underline-offset-2 transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.7)] hover:text-[var(--gato-accent)] cursor-pointer"
+                  className="inline-flex items-baseline gap-0.5 rounded px-1 py-0 font-mono text-[0.88em] text-[var(--gato-fresh-idle)] underline decoration-[var(--gato-fresh-idle)]/45 underline-offset-2 transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-accent)] cursor-pointer"
                 >
                   {node.value}
                 </button>
@@ -1631,7 +1631,7 @@ export const RichMessageContent = memo(function RichMessageContent({
                   className={
                     inTableCell
                       ? "inline-flex items-center gap-1 rounded-md border border-[rgb(var(--gato-accent-rgb)/0.34)] bg-[rgb(var(--gato-accent-rgb)/0.1)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--gato-accent)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.2)] cursor-pointer"
-                      : "inline-flex items-center gap-1 rounded-md border border-[rgb(var(--gato-border-rgb)/0.35)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-0.5 font-mono text-[0.84em] text-[var(--gato-fresh-idle)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:text-[var(--gato-accent)] cursor-pointer"
+                      : "inline-flex items-center gap-1 rounded-md border border-[rgb(var(--gato-border-rgb)/0.35)] bg-[var(--gato-surface)] px-1.5 py-0.5 font-mono text-[0.84em] text-[var(--gato-fresh-idle)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:text-[var(--gato-accent)] cursor-pointer"
                   }
                 >
                   <ImageIcon className="h-3 w-3 shrink-0 opacity-80" />
@@ -1643,7 +1643,7 @@ export const RichMessageContent = memo(function RichMessageContent({
             return (
               <span
                 key={idx}
-                className="inline-flex items-center gap-1 rounded-md border border-[rgb(var(--gato-border-rgb)/0.35)] bg-[rgb(var(--gato-surface-rgb)/0.55)] px-1.5 py-0.5 font-mono text-[0.84em] text-[var(--gato-fresh-idle)]"
+                className="inline-flex items-center gap-1 rounded-md border border-[rgb(var(--gato-border-rgb)/0.35)] bg-[var(--gato-surface)] px-1.5 py-0.5 font-mono text-[0.84em] text-[var(--gato-fresh-idle)]"
               >
                 <ImageIcon className="h-3 w-3 shrink-0 opacity-80" />
                 <span>{chipLabel}</span>
@@ -1899,7 +1899,7 @@ export const RichMessageContent = memo(function RichMessageContent({
                       className={`mt-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
                         item.checked
                           ? "border-[rgb(var(--gato-running-rgb)/0.6)] bg-[rgb(var(--gato-running-rgb)/0.2)] text-[var(--gato-running)]"
-                          : "border-[rgb(var(--gato-border-rgb)/0.65)] bg-[rgb(var(--gato-bg-rgb)/0.45)]"
+                          : "border-[rgb(var(--gato-border-rgb)/0.65)] bg-[var(--gato-bg)]"
                       }`}
                     >
                       {item.checked && <Check className="h-3 w-3 stroke-[2.5]" />}

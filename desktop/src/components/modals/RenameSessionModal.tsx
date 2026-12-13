@@ -140,12 +140,12 @@ function RenameSessionModalInner({
               }}
               disabled={saving}
               placeholder="Enter new session title"
-              className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.75)] px-3 py-2 text-sm text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[var(--gato-accent)] disabled:opacity-60"
+              className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-2 text-sm text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none transition-colors focus:border-[var(--gato-accent)] disabled:opacity-60"
             />
           </div>
 
           {canRenameBranch && (
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.45)] p-3">
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] p-3">
               <input
                 type="checkbox"
                 checked={renameBranch}
@@ -183,7 +183,7 @@ function RenameSessionModalInner({
           )}
         </div>
 
-        <footer className="flex items-center justify-end gap-2 border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.4)] px-4 py-2.5">
+        <footer className="flex items-center justify-end gap-2 border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2.5">
           <button
             type="button"
             onClick={() => !saving && onClose()}

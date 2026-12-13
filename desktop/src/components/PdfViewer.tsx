@@ -1030,7 +1030,7 @@ export const PdfViewer = memo(function PdfViewer({
       return (
         <div
           data-pdf-viewer="fallback-error"
-          className={`flex flex-col items-center justify-center gap-2.5 bg-[rgb(var(--gato-bg-rgb)/0.65)] px-4 py-8 text-center ${className ?? ""}`}
+          className={`flex flex-col items-center justify-center gap-2.5 bg-[var(--gato-bg)] px-4 py-8 text-center ${className ?? ""}`}
         >
           <FileText className="h-7 w-7 text-[var(--gato-error)] opacity-85" />
           <div className="space-y-0.5">
@@ -1054,7 +1054,7 @@ export const PdfViewer = memo(function PdfViewer({
               <button
                 type="button"
                 onClick={onRevealInFinder}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] px-3 py-1.5 text-xs font-medium text-[var(--gato-text)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.9)] cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[var(--gato-surface)] px-3 py-1.5 text-xs font-medium text-[var(--gato-text)] transition-colors hover:bg-[var(--gato-hover)] cursor-pointer"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
                 <span>Reveal in Finder</span>
@@ -1064,7 +1064,7 @@ export const PdfViewer = memo(function PdfViewer({
               <button
                 type="button"
                 onClick={onCopyPath}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] px-3 py-1.5 text-xs font-medium text-[var(--gato-text)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.9)] cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[var(--gato-surface)] px-3 py-1.5 text-xs font-medium text-[var(--gato-text)] transition-colors hover:bg-[var(--gato-hover)] cursor-pointer"
               >
                 <Copy className="h-3.5 w-3.5" />
                 <span>Copy Path</span>
@@ -1079,7 +1079,7 @@ export const PdfViewer = memo(function PdfViewer({
       return (
         <div
           style={mode === "compact" ? { height: compactHeightPx } : undefined}
-          className={`flex items-center justify-center gap-2 bg-[rgb(var(--gato-bg-rgb)/0.75)] font-mono text-xs text-[var(--gato-dimmed)] ${
+          className={`flex items-center justify-center gap-2 bg-[var(--gato-bg)] font-mono text-xs text-[var(--gato-dimmed)] ${
             mode === "full" ? "h-full min-h-[420px] w-full" : ""
           } ${className ?? ""}`}
         >
@@ -1097,9 +1097,9 @@ export const PdfViewer = memo(function PdfViewer({
         {!iframeLoaded && (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 z-[1] flex items-center justify-center bg-[rgb(var(--gato-bg-rgb)/0.6)]"
+            className="pointer-events-none absolute inset-0 z-[1] flex items-center justify-center bg-[var(--gato-bg)]"
           >
-            <div className="flex items-center gap-2 rounded-full border border-[rgb(var(--gato-border-rgb)/0.25)] bg-[rgb(var(--gato-surface-rgb)/0.75)] px-3 py-1 font-mono text-[11px] text-[var(--gato-dimmed)]">
+            <div className="flex items-center gap-2 rounded-full border border-[rgb(var(--gato-border-rgb)/0.25)] bg-[var(--gato-surface)] px-3 py-1 font-mono text-[11px] text-[var(--gato-dimmed)]">
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--gato-accent)]" />
               <span>Rendering PDF…</span>
             </div>
@@ -1113,7 +1113,7 @@ export const PdfViewer = memo(function PdfViewer({
           style={mode === "compact" ? { height: `${compactHeightPx}px` } : undefined}
           className={
             mode === "compact"
-              ? "block w-full border-0 bg-[rgb(var(--gato-bg-rgb)/0.85)] transition-[height] duration-200"
+              ? "block w-full border-0 bg-[var(--gato-bg)] transition-[height] duration-200"
               : "block h-full min-h-[520px] w-full flex-1 rounded-lg border-0 bg-[var(--gato-bg)]"
           }
         />
@@ -1142,7 +1142,7 @@ export const PdfViewer = memo(function PdfViewer({
         data-pdf-mode="compact"
         data-pdf-page={currentPage}
         data-pdf-pages={numPages}
-        className={`group/pdf relative bg-[rgb(var(--gato-bg-rgb)/0.72)] ${className ?? ""}`}
+        className={`group/pdf relative bg-[var(--gato-bg)] ${className ?? ""}`}
       >
         <div
           ref={stageRef}
@@ -1151,7 +1151,7 @@ export const PdfViewer = memo(function PdfViewer({
         >
           {docState.status === "loading" && (
             <div className="flex min-h-[220px] w-full items-center justify-center">
-              <div className="flex items-center gap-2 rounded-full border border-[rgb(var(--gato-border-rgb)/0.25)] bg-[rgb(var(--gato-surface-rgb)/0.75)] px-3 py-1 font-mono text-[11px] text-[var(--gato-dimmed)]">
+              <div className="flex items-center gap-2 rounded-full border border-[rgb(var(--gato-border-rgb)/0.25)] bg-[var(--gato-surface)] px-3 py-1 font-mono text-[11px] text-[var(--gato-dimmed)]">
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--gato-accent)]" />
                 <span>Rendering PDF…</span>
               </div>
@@ -1179,7 +1179,7 @@ export const PdfViewer = memo(function PdfViewer({
             {showUpdatedPill && (
               <span
                 data-pdf-updated="true"
-                className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-running-rgb)/0.45)] bg-[rgb(var(--gato-bg-rgb)/0.86)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--gato-running)] shadow-sm backdrop-blur-md"
+                className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-running-rgb)/0.45)] bg-[var(--gato-elevated)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--gato-running)] shadow-sm"
               >
                 <Check className="h-2.5 w-2.5" />
                 <span>Updated</span>
@@ -1189,7 +1189,7 @@ export const PdfViewer = memo(function PdfViewer({
 
           <div className="pointer-events-auto flex items-center gap-1">
             {compactBadgeText && (
-              <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.82)] px-1.5 py-0.5 text-[10.5px] font-mono tabular-nums text-[var(--gato-text)] shadow-sm backdrop-blur-md">
+              <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-elevated)] px-1.5 py-0.5 text-[10.5px] font-mono tabular-nums text-[var(--gato-text)] shadow-sm">
                 {numPages > 1 && (
                   <button
                     type="button"
@@ -1235,7 +1235,7 @@ export const PdfViewer = memo(function PdfViewer({
                 }}
                 aria-label="Expand PDF fullscreen"
                 title="Open fullscreen PDF viewer"
-                className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.82)] text-[var(--gato-text)] opacity-0 shadow-sm backdrop-blur-md transition-opacity hover:border-[rgb(var(--gato-accent-rgb)/0.5)] hover:text-[var(--gato-accent)] group-hover/pdf:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--glass-edge)] bg-[var(--gato-elevated)] text-[var(--gato-text)] opacity-0 shadow-sm transition-opacity hover:border-[rgb(var(--gato-accent-rgb)/0.5)] hover:text-[var(--gato-accent)] group-hover/pdf:opacity-100 focus-visible:opacity-100 cursor-pointer"
               >
                 <Maximize2 className="h-3 w-3" />
               </button>
@@ -1258,11 +1258,11 @@ export const PdfViewer = memo(function PdfViewer({
       data-pdf-tint={paperTint}
       className={`flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden outline-none ${className ?? ""}`}
     >
-      {/* Calm Apple Liquid Glass Control Bar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.56)] px-3 py-1.5 backdrop-blur-md">
+      {/* Solid PDF Control Bar */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-3 py-1.5">
         {/* Left: Page Stepper + Editable Jump */}
         <div className="flex items-center gap-1">
-          <div className="inline-flex items-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.3)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5">
+          <div className="inline-flex items-center rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-input-bg)] p-0.5">
             <button
               type="button"
               onClick={goPrevPage}
@@ -1291,7 +1291,7 @@ export const PdfViewer = memo(function PdfViewer({
                     e.currentTarget.blur();
                   }
                 }}
-                className="w-8 rounded border border-transparent bg-transparent py-0.5 text-center font-mono text-[11px] tabular-nums text-[var(--gato-text)] outline-none transition-colors focus:border-[rgb(var(--gato-accent-rgb)/0.5)] focus:bg-[rgb(var(--gato-surface-rgb)/0.75)]"
+                className="w-8 rounded border border-transparent bg-transparent py-0.5 text-center font-mono text-[11px] tabular-nums text-[var(--gato-text)] outline-none transition-colors focus:border-[rgb(var(--gato-accent-rgb)/0.5)] focus:bg-[var(--gato-surface)]"
               />
               <span className="text-[var(--gato-dimmed)]">/</span>
               <span data-pdf-page-total={numPages} className="text-[var(--gato-dimmed)]">
@@ -1332,13 +1332,13 @@ export const PdfViewer = memo(function PdfViewer({
             className={`${pillBtnBase} rounded-lg border px-2 ${
               zoomMode === "fit"
                 ? "border-[rgb(var(--gato-accent-rgb)/0.45)] bg-[rgb(var(--gato-accent-rgb)/0.16)] text-[var(--gato-accent)]"
-                : "border-[rgb(var(--gato-border-rgb)/0.3)] bg-[rgb(var(--gato-bg-rgb)/0.45)] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+                : "border-[rgb(var(--gato-border-rgb)/0.3)] bg-[var(--gato-bg)] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
             }`}
           >
             Fit
           </button>
 
-          <div className="inline-flex items-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.3)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5">
+          <div className="inline-flex items-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.3)] bg-[var(--gato-bg)] p-0.5">
             <button
               type="button"
               onClick={() => stepZoom(-ZOOM_STEP)}
@@ -1372,7 +1372,7 @@ export const PdfViewer = memo(function PdfViewer({
         <div
           role="group"
           aria-label="Paper tint"
-          className="inline-flex items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5"
+          className="inline-flex items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-bg)] p-0.5"
         >
           {(
             [
@@ -1405,11 +1405,11 @@ export const PdfViewer = memo(function PdfViewer({
       {/* Scrollable Retina Canvas Stage */}
       <div
         ref={stageRef}
-        className="relative flex flex-1 min-h-0 justify-center overflow-auto bg-[rgb(var(--gato-bg-rgb)/0.84)] p-4"
+        className="relative flex flex-1 min-h-0 justify-center overflow-auto bg-[var(--gato-bg)] p-4"
       >
         {docState.status === "loading" && (
           <div className="flex flex-1 items-center justify-center">
-            <div className="flex items-center gap-2 rounded-full border border-[rgb(var(--gato-border-rgb)/0.25)] bg-[rgb(var(--gato-surface-rgb)/0.75)] px-3.5 py-1.5 font-mono text-xs text-[var(--gato-dimmed)]">
+            <div className="flex items-center gap-2 rounded-full border border-[rgb(var(--gato-border-rgb)/0.25)] bg-[var(--gato-surface)] px-3.5 py-1.5 font-mono text-xs text-[var(--gato-dimmed)]">
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--gato-accent)]" />
               <span>Rendering PDF…</span>
             </div>

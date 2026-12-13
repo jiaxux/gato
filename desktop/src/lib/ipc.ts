@@ -549,6 +549,29 @@ export interface AcpPromptImage {
   name?: string;
 }
 
+export interface SideQuestionHistoryTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface SideQuestionRequest {
+  requestId: string;
+  sessionId: string;
+  tool: string;
+  projectPath: string;
+  question: string;
+  quotedText?: string | null;
+  contextSummary?: string | null;
+  sideHistory?: SideQuestionHistoryTurn[];
+}
+
+export type SideQuestionEvent =
+  | { event: "started"; requestId: string; agent: string }
+  | { event: "delta"; requestId: string; text: string }
+  | { event: "done"; requestId: string; agent: string; fullText: string }
+  | { event: "error"; requestId: string; message: string }
+  | { event: "cancelled"; requestId: string };
+
 // ============================================================================
 // IPC Command Wrappers
 // ============================================================================
@@ -746,6 +769,19 @@ export const gatoIpc = {
     ),
   sendSlashCommand: (id: string, command: string, revive = true) =>
     invoke<unknown>("send_slash_command", { id, command, revive }),
+  askSideQuestion: (
+    request: SideQuestionRequest,
+    onEvent: (ev: SideQuestionEvent) => void,
+  ) => {
+    const channel = new Channel<SideQuestionEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("ask_side_question", {
+      request,
+      onEvent: channel,
+    });
+  },
+  cancelSideQuestion: (requestId: string) =>
+    invoke<boolean>("cancel_side_question", { requestId }),
 
   onSessionsChanged: (cb: (ev: SessionsChangedEvent) => void): Promise<UnlistenFn> =>
     listen<SessionsChangedEvent>("gato:sessions-changed", (e) => cb(e.payload)),

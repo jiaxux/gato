@@ -232,7 +232,7 @@ function CommandPaletteInner({
           : [s.branch, s.group_path, s.tool].filter(Boolean).join(" · "),
         keywords: `${s.title} ${s.tool} ${s.branch ?? ""} ${s.group_path} ${s.ssh_host ?? ""} ${s.project_path}`,
         icon: (
-          <div className="relative flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[rgb(var(--gato-surface-rgb)/0.85)]">
+          <div className="relative flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[var(--gato-surface)]">
             {iconPath ? (
               <img
                 src={iconPath}
@@ -253,7 +253,7 @@ function CommandPaletteInner({
         trailing: (
           <div className="flex items-center gap-1.5">
             {s.ssh_host && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.65)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gato-accent)]">
+              <span className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gato-accent)]">
                 <Server className="h-2.5 w-2.5" />
                 ssh:{s.ssh_host}
               </span>
@@ -937,7 +937,7 @@ function CommandPaletteInner({
         </div>
 
         {/* Footer */}
-        <footer className="flex shrink-0 items-center justify-between border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-4 py-2 font-mono text-[10px] text-[var(--gato-hint)]">
+        <footer className="flex shrink-0 items-center justify-between border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2 font-mono text-[10px] text-[var(--gato-hint)]">
           <span className="inline-flex items-center gap-1.5">
             {subMode === "themes" ? (
               <>

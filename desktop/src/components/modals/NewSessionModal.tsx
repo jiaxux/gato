@@ -622,7 +622,7 @@ function NewSessionModalInner({
           <div
             role="tablist"
             aria-label="Session location"
-            className="inline-flex items-center rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.65)] p-0.5 text-xs"
+            className="inline-flex items-center rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] p-0.5 text-xs"
           >
             <button
               type="button"
@@ -689,7 +689,7 @@ function NewSessionModalInner({
                   value={profile}
                   onChange={(e) => setProfile(e.target.value)}
                   disabled={submitting}
-                  className="w-full cursor-pointer appearance-none rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] py-2 pr-7 pl-2.5 font-mono text-xs text-[var(--gato-text)] outline-none transition-colors focus:border-[var(--gato-accent)]"
+                  className="w-full cursor-pointer appearance-none rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] py-2 pr-7 pl-2.5 font-mono text-xs text-[var(--gato-text)] outline-none transition-colors focus:border-[var(--gato-accent)]"
                 >
                   {profiles.length === 0 ? (
                     <option
@@ -735,7 +735,7 @@ function NewSessionModalInner({
                 onChange={(e) => setTitle(e.target.value)}
                 disabled={submitting}
                 placeholder="Auto from folder"
-                className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-2.5 py-2 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-2 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
               />
             </div>
 
@@ -754,7 +754,7 @@ function NewSessionModalInner({
                 onChange={(e) => setGroup(e.target.value)}
                 disabled={submitting}
                 placeholder="Optional group"
-                className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-2.5 py-2 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-2 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
               />
               <datalist id="gato-existing-groups">
                 {existingGroups.map((g) => (
@@ -810,7 +810,7 @@ function NewSessionModalInner({
                     }}
                     disabled={submitting}
                     placeholder="/Users/you/Code/project"
-                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.75)] px-3 py-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                   />
 
                   {fsDropdownOpen && (fsEntries.length > 0 || fsLoading) && (
@@ -831,7 +831,7 @@ function NewSessionModalInner({
                             className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-xs transition-colors cursor-pointer ${
                               idx === fsActiveIndex
                                 ? "bg-[rgb(var(--gato-accent-rgb)/0.2)] text-[var(--gato-text)]"
-                                : "text-[var(--gato-dimmed)] hover:bg-[rgb(var(--gato-surface-rgb)/0.65)] hover:text-[var(--gato-text)]"
+                                : "text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
                             }`}
                           >
                             {entry.is_git_repo ? (
@@ -857,7 +857,7 @@ function NewSessionModalInner({
 
               {/* Orca "Compare multiple agents" banner toggle */}
               {!scratch && (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.45)] px-3.5 py-2.5">
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-3.5 py-2.5">
                   <div className="flex min-w-0 items-center gap-2.5">
                     <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[rgb(var(--gato-accent-rgb)/0.16)] text-[var(--gato-accent)]">
                       <Layers className="h-3.5 w-3.5" />
@@ -923,7 +923,7 @@ function NewSessionModalInner({
                         className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left text-xs transition-all cursor-pointer ${
                           selected
                             ? "border-[rgb(var(--gato-accent-rgb)/0.6)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-text)] ring-1 ring-[rgb(var(--gato-accent-rgb)/0.35)]"
-                            : "border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.45)] text-[var(--gato-dimmed)] hover:bg-[rgb(var(--gato-surface-rgb)/0.6)] hover:text-[var(--gato-text)]"
+                            : "border-[var(--glass-edge)] bg-[var(--gato-bg)] text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
                         } ${!agent.installed ? "opacity-60" : ""}`}
                       >
                         <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[6px] border border-[var(--glass-edge)] bg-[var(--glass-icon-well)]">
@@ -981,7 +981,7 @@ function NewSessionModalInner({
                     rows={2}
                     disabled={submitting}
                     placeholder="e.g. Implement dark mode toggle and add unit tests…"
-                    className="w-full resize-y rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-3 py-2 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                    className="w-full resize-y rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-2 text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                   />
                 </div>
               )}
@@ -1042,7 +1042,7 @@ function NewSessionModalInner({
 
               {/* Worktree + Branch disclosure */}
               {!scratch && (
-                <div className="rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.38)]">
+                <div className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)]">
                   <button
                     type="button"
                     onClick={() => setWorktreeOpen((v) => !v)}
@@ -1099,7 +1099,7 @@ function NewSessionModalInner({
                               placeholder={
                                 compareMode ? "feat/compare" : "feat/my-branch"
                               }
-                              className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-2.5 py-1.5 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                              className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                             />
                           </div>
 
@@ -1118,7 +1118,7 @@ function NewSessionModalInner({
                               onChange={(e) => setBaseBranch(e.target.value)}
                               disabled={submitting}
                               placeholder="main"
-                              className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-2.5 py-1.5 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                              className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                             />
                             <datalist id="gato-git-branches">
                               {branches.map((b) => (
@@ -1203,7 +1203,7 @@ function NewSessionModalInner({
                     }}
                     disabled={submitting}
                     placeholder="gpu-box or user@host"
-                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.75)] py-2 pl-9 pr-3 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] py-2 pl-9 pr-3 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                   />
                 </div>
 
@@ -1225,7 +1225,7 @@ function NewSessionModalInner({
                           className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                             idx === sshActiveIndex
                               ? "bg-[rgb(var(--gato-accent-rgb)/0.2)] text-[var(--gato-text)]"
-                              : "text-[var(--gato-dimmed)] hover:bg-[rgb(var(--gato-surface-rgb)/0.65)] hover:text-[var(--gato-text)]"
+                              : "text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
                           }`}
                         >
                           <Server className="h-3.5 w-3.5 shrink-0 text-[var(--gato-accent)]" />
@@ -1265,7 +1265,7 @@ function NewSessionModalInner({
                     onChange={(e) => setRemotePath(e.target.value)}
                     disabled={submitting}
                     placeholder="~"
-                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-2.5 py-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                   />
                 </div>
                 <div>
@@ -1282,7 +1282,7 @@ function NewSessionModalInner({
                     onChange={(e) => setSshUser(e.target.value)}
                     disabled={submitting}
                     placeholder="config"
-                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-2.5 py-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                   />
                 </div>
                 <div>
@@ -1300,7 +1300,7 @@ function NewSessionModalInner({
                     onChange={(e) => setSshPort(e.target.value)}
                     disabled={submitting}
                     placeholder="22"
-                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-2.5 py-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                   />
                 </div>
               </div>
@@ -1324,7 +1324,7 @@ function NewSessionModalInner({
                         className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left text-xs transition-all cursor-pointer ${
                           selected
                             ? "border-[rgb(var(--gato-accent-rgb)/0.6)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-text)] ring-1 ring-[rgb(var(--gato-accent-rgb)/0.35)]"
-                            : "border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.45)] text-[var(--gato-dimmed)] hover:bg-[rgb(var(--gato-surface-rgb)/0.6)] hover:text-[var(--gato-text)]"
+                            : "border-[var(--glass-edge)] bg-[var(--gato-bg)] text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
                         }`}
                       >
                         <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[6px] border border-[var(--glass-edge)] bg-[var(--glass-icon-well)]">
@@ -1415,7 +1415,7 @@ function NewSessionModalInner({
         </div>
 
         {/* Footer */}
-        <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.42)] px-5 py-3">
+        <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] px-5 py-3">
           <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--gato-hint)]">
             <kbd className="gato-kbd">⌃R</kbd>
             <span>Local/SSH</span>

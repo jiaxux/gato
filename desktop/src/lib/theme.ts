@@ -1,7 +1,7 @@
 /**
  * Gato Theme Engine: maps Gato's `ThemePalette` (loaded from `<app_dir>/config.toml`
- * + built-in/custom themes) into `:root` CSS custom properties for Apple Liquid Glass
- * surfaces and `@xterm/xterm`'s `ITheme`.
+ * + built-in/custom themes) into `:root` CSS custom properties for crisp, 100%
+ * opaque desktop surfaces and `@xterm/xterm`'s `ITheme`.
  */
 
 import type { ITheme } from "@xterm/xterm";
@@ -114,21 +114,80 @@ function rgbString(hex: string, fallback: string): string {
 }
 
 /**
- * Derive a refined elevated surface & subtle hover tint from the theme's background
- * while respecting dark vs light appearance.
+ * Derive a refined, 100% solid opaque elevation ladder from the theme's
+ * background & border colors while respecting dark vs light appearance.
  */
 function deriveSurfaces(theme: ThemePalette): {
+  sidebar: string;
   surface: string;
+  elevated: string;
+  pill: string;
+  input: string;
+  kbd: string;
   hover: string;
+  active: string;
+  borderSubtle: string;
+  rimTop: string;
+  rimSubtle: string;
+  scrollbar: string;
+  scrollbarHover: string;
 } {
   const isLight = theme.appearance === "light";
+  const sidebar = isLight
+    ? mixHex(theme.background, "#000000", 0.035)
+    : mixHex(theme.background, "#000000", 0.16);
   const surface = isLight
-    ? mixHex(theme.background, "#ffffff", 0.42)
+    ? mixHex(theme.background, "#ffffff", 0.52)
     : mixHex(theme.background, "#ffffff", 0.055);
+  const elevated = isLight
+    ? mixHex(theme.background, "#ffffff", 0.78)
+    : mixHex(theme.background, "#ffffff", 0.095);
+  const pill = isLight
+    ? mixHex(theme.background, "#ffffff", 0.65)
+    : mixHex(theme.background, "#ffffff", 0.075);
+  const input = isLight
+    ? mixHex(theme.background, "#ffffff", 0.92)
+    : mixHex(theme.background, "#000000", 0.22);
+  const kbd = isLight
+    ? mixHex(theme.background, "#ffffff", 0.86)
+    : mixHex(theme.background, "#000000", 0.26);
   const hover = isLight
     ? mixHex(theme.background, "#000000", 0.055)
-    : mixHex(theme.background, "#ffffff", 0.085);
-  return { surface, hover };
+    : mixHex(theme.background, "#ffffff", 0.09);
+  const active = isLight
+    ? mixHex(theme.background, "#000000", 0.095)
+    : mixHex(theme.background, "#ffffff", 0.13);
+  const borderSubtle = isLight
+    ? mixHex(theme.background, theme.border, 0.36)
+    : mixHex(theme.background, theme.border, 0.44);
+  const rimTop = isLight
+    ? mixHex(theme.background, "#ffffff", 0.92)
+    : mixHex(surface, "#ffffff", 0.1);
+  const rimSubtle = isLight
+    ? mixHex(theme.background, "#ffffff", 0.72)
+    : mixHex(surface, "#ffffff", 0.06);
+  const scrollbar = isLight
+    ? mixHex(theme.background, "#0f172a", 0.2)
+    : mixHex(theme.background, "#ffffff", 0.18);
+  const scrollbarHover = isLight
+    ? mixHex(theme.background, "#0f172a", 0.36)
+    : mixHex(theme.background, "#ffffff", 0.32);
+
+  return {
+    sidebar,
+    surface,
+    elevated,
+    pill,
+    input,
+    kbd,
+    hover,
+    active,
+    borderSubtle,
+    rimTop,
+    rimSubtle,
+    scrollbar,
+    scrollbarHover,
+  };
 }
 
 /**
@@ -140,7 +199,21 @@ export function applyThemeToDocument(theme: ThemePalette): void {
   const root = document.documentElement;
   const appearance: "dark" | "light" =
     theme.appearance === "light" ? "light" : "dark";
-  const { surface, hover } = deriveSurfaces(theme);
+  const {
+    sidebar,
+    surface,
+    elevated,
+    pill,
+    input,
+    kbd,
+    hover,
+    active,
+    borderSubtle,
+    rimTop,
+    rimSubtle,
+    scrollbar,
+    scrollbarHover,
+  } = deriveSurfaces(theme);
 
   root.setAttribute("data-theme-appearance", appearance);
   root.setAttribute("data-theme-name", theme.name);
@@ -150,7 +223,18 @@ export function applyThemeToDocument(theme: ThemePalette): void {
 
   const vars: Record<string, string> = {
     "--gato-bg": theme.background,
+    "--gato-sidebar-bg": sidebar,
     "--gato-surface": surface,
+    "--gato-elevated": elevated,
+    "--gato-pill-bg": pill,
+    "--gato-input-bg": input,
+    "--gato-kbd-bg": kbd,
+    "--gato-active-bg": active,
+    "--gato-border-subtle": borderSubtle,
+    "--gato-rim-top": rimTop,
+    "--gato-rim-subtle": rimSubtle,
+    "--gato-scrollbar": scrollbar,
+    "--gato-scrollbar-hover": scrollbarHover,
     "--gato-text": theme.text,
     "--gato-dimmed": theme.dimmed,
     "--gato-hint": theme.hint,
@@ -178,7 +262,7 @@ export function applyThemeToDocument(theme: ThemePalette): void {
     "--gato-diff-modified": theme.diff_modified,
     "--gato-diff-header": theme.diff_header,
     "--gato-cursor": theme.cursor,
-    // Space-separated RGB channels for translucent Liquid Glass compositing
+    // Space-separated RGB channels for semantic accent borders & subtle states
     "--gato-bg-rgb": rgbString(theme.background, "31 31 40"),
     "--gato-surface-rgb": rgbString(surface, "42 42 54"),
     "--gato-text-rgb": rgbString(theme.text, "220 215 186"),

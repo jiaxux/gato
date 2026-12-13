@@ -248,10 +248,10 @@ function SessionContextModalInner({
         </header>
 
         {/* Metadata panel */}
-        <section className="shrink-0 space-y-2.5 border-b border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-4 py-3 text-xs">
+        <section className="shrink-0 space-y-2.5 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-3 text-xs">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {/* Path or SSH host */}
-            <div className="flex items-center gap-2 rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-3 py-2">
+            <div className="flex items-center gap-2 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-2">
               {session.ssh_host ? (
                 <Server className="h-3.5 w-3.5 shrink-0 text-[var(--gato-accent)]" />
               ) : (
@@ -284,7 +284,7 @@ function SessionContextModalInner({
                   )
                 }
                 title="Copy path"
-                className="rounded-lg p-1 text-[var(--gato-dimmed)] hover:bg-[rgb(var(--gato-surface-rgb)/0.7)] hover:text-[var(--gato-text)] cursor-pointer"
+                className="rounded-lg p-1 text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
               >
                 {copiedKey === "path" ? (
                   <Check className="h-3.5 w-3.5 text-[var(--gato-running)]" />
@@ -295,7 +295,7 @@ function SessionContextModalInner({
             </div>
 
             {/* Git / Profile / Group */}
-            <div className="flex items-center gap-2 rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-3 py-2">
+            <div className="flex items-center gap-2 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-2">
               <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--gato-branch)]" />
               <div className="min-w-0 flex-1">
                 <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--gato-hint)]">
@@ -389,7 +389,7 @@ function SessionContextModalInner({
             <span className="font-mono text-xs font-medium text-[var(--gato-text)]">
               Recent output
             </span>
-            <div className="inline-flex rounded-lg border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.65)] p-0.5 font-mono text-[10px]">
+            <div className="inline-flex rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-bg)] p-0.5 font-mono text-[10px]">
               {LINE_COUNTS.map((n) => (
                 <button
                   key={n}
@@ -416,7 +416,7 @@ function SessionContextModalInner({
                 onChange={(e) => setFilter(e.target.value)}
                 placeholder="Filter lines…"
                 aria-label="Filter session output"
-                className="w-40 rounded-lg border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] py-1 pl-7 pr-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                className="w-40 rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-bg)] py-1 pl-7 pr-2 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
               />
             </div>
             <button
@@ -452,7 +452,7 @@ function SessionContextModalInner({
         </div>
 
         {/* Captured terminal scrollback */}
-        <div className="min-h-0 flex-1 overflow-hidden bg-[rgb(var(--gato-bg-rgb)/0.82)]">
+        <div className="min-h-0 flex-1 overflow-hidden bg-[var(--gato-bg)]">
           {loading && !output ? (
             <div className="flex h-52 items-center justify-center font-mono text-xs text-[var(--gato-dimmed)]">
               Capturing terminal context…

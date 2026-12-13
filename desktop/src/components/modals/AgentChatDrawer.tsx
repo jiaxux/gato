@@ -424,18 +424,18 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       className={`rounded-xl border border-l-2 px-3.5 py-2.5 transition-[opacity,border-color,background-color,box-shadow] duration-150 ${railClass} ${
         inActiveThread
           ? isFocusCard
-            ? "border-[rgb(var(--gato-accent-rgb)/0.75)] bg-[rgb(var(--gato-surface-rgb)/0.85)] ring-1 ring-[rgb(var(--gato-accent-rgb)/0.45)] shadow-[0_0_18px_rgb(var(--gato-accent-rgb)/0.16)]"
-            : "border-[rgb(var(--gato-accent-rgb)/0.48)] bg-[rgb(var(--gato-surface-rgb)/0.78)] ring-1 ring-[rgb(var(--gato-accent-rgb)/0.25)]"
+            ? "border-[rgb(var(--gato-accent-rgb)/0.75)] bg-[var(--gato-surface)] ring-1 ring-[rgb(var(--gato-accent-rgb)/0.45)] shadow-[0_0_18px_rgb(var(--gato-accent-rgb)/0.16)]"
+            : "border-[rgb(var(--gato-accent-rgb)/0.48)] bg-[var(--gato-surface)] ring-1 ring-[rgb(var(--gato-accent-rgb)/0.25)]"
           : isDimmed
-            ? "border-[rgb(var(--gato-border-rgb)/0.32)] bg-[rgb(var(--gato-surface-rgb)/0.45)] opacity-50"
-            : "border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.56)] hover:border-[rgb(var(--gato-border-rgb)/0.65)]"
+            ? "border-[rgb(var(--gato-border-rgb)/0.32)] bg-[var(--gato-surface)] opacity-50"
+            : "border-[rgb(var(--gato-border-rgb)/0.38)] bg-[var(--gato-surface)] hover:border-[rgb(var(--gato-border-rgb)/0.65)]"
       }`}
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
         {senderIcon ? (
           <span
             data-testid={`chat-avatar-${msg.seq}`}
-            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[rgb(var(--gato-border-rgb)/0.32)] bg-[rgb(var(--gato-bg-rgb)/0.65)]"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[rgb(var(--gato-border-rgb)/0.32)] bg-[var(--gato-bg)]"
           >
             <img
               src={senderIcon}
@@ -450,13 +450,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border font-mono text-[10px] font-semibold ${
               msg.from_id === "human"
                 ? "border-[rgb(var(--gato-accent-rgb)/0.4)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
-                : "border-[rgb(var(--gato-border-rgb)/0.36)] bg-[rgb(var(--gato-bg-rgb)/0.68)] text-[var(--gato-dimmed)]"
+                : "border-[rgb(var(--gato-border-rgb)/0.36)] bg-[var(--gato-bg)] text-[var(--gato-dimmed)]"
             }`}
           >
             {initial}
           </span>
         )}
-        <span className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-bg-rgb)/0.42)] px-2 py-0.5">
+        <span className="inline-flex items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-bg)] px-2 py-0.5">
           {canSelectSender ? (
             <button
               type="button"
@@ -533,7 +533,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           </button>
         )}
         {!msg.delivered && (
-          <span className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.4)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--gato-hint)]">
+          <span className="rounded-full border border-[rgb(var(--gato-border-rgb)/0.4)] bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--gato-hint)]">
             inbox
           </span>
         )}
@@ -1683,7 +1683,7 @@ function AgentChatDrawerInner({
         <div
           role="tablist"
           aria-label="Filter messages by peer"
-          className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-4 py-2"
+          className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2"
         >
           <button
             type="button"
@@ -1861,7 +1861,7 @@ function AgentChatDrawerInner({
         </main>
 
         {/* Composer */}
-        <footer className="shrink-0 border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.52)] px-4 py-3">
+        <footer className="shrink-0 border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-3">
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-0 flex-1">
@@ -1869,7 +1869,7 @@ function AgentChatDrawerInner({
                   aria-label="Target peer"
                   value={effectiveTarget}
                   onChange={(event) => handleTargetChange(event.target.value)}
-                  className="w-full cursor-pointer appearance-none rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] py-1.5 pr-7 pl-2.5 font-mono text-xs text-[var(--gato-text)] outline-none transition-colors focus:border-[var(--gato-accent)]"
+                  className="w-full cursor-pointer appearance-none rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] py-1.5 pr-7 pl-2.5 font-mono text-xs text-[var(--gato-text)] outline-none transition-colors focus:border-[var(--gato-accent)]"
                 >
                   <option
                     value={BROADCAST_TARGET}
@@ -1931,7 +1931,7 @@ function AgentChatDrawerInner({
                 <div
                   role="group"
                   aria-label="Message kind"
-                  className="inline-flex rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.65)] p-0.5 font-mono text-xs"
+                  className="inline-flex rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] p-0.5 font-mono text-xs"
                 >
                   <button
                     type="button"
@@ -1939,7 +1939,7 @@ function AgentChatDrawerInner({
                     aria-pressed={composerKind === "message"}
                     className={`rounded-lg px-2 py-0.5 transition-colors cursor-pointer ${
                       composerKind === "message"
-                        ? "bg-[rgb(var(--gato-surface-rgb)/0.95)] text-[var(--gato-text)]"
+                        ? "bg-[var(--gato-surface)] text-[var(--gato-text)]"
                         : "text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
                     }`}
                   >
@@ -1972,7 +1972,7 @@ function AgentChatDrawerInner({
                   className={`flex h-[40px] w-[40px] items-center justify-center rounded-xl border transition-colors cursor-pointer ${
                     attachOpen
                       ? "border-[rgb(var(--gato-accent-rgb)/0.55)] bg-[rgb(var(--gato-accent-rgb)/0.16)] text-[var(--gato-accent)]"
-                      : "border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] text-[var(--gato-dimmed)] hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:text-[var(--gato-text)]"
+                      : "border-[var(--glass-edge)] bg-[var(--gato-bg)] text-[var(--gato-dimmed)] hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:text-[var(--gato-text)]"
                   }`}
                 >
                   <Paperclip className="h-4 w-4" />
@@ -2072,7 +2072,7 @@ function AgentChatDrawerInner({
                       </div>
                     )}
 
-                    <div className="flex items-center gap-1.5 border-t border-[var(--glass-edge)] bg-[rgb(var(--gato-surface-rgb)/0.5)] p-2">
+                    <div className="flex items-center gap-1.5 border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] p-2">
                       <input
                         ref={activeSession ? undefined : attachSearchRef}
                         type="text"
@@ -2086,7 +2086,7 @@ function AgentChatDrawerInner({
                         }}
                         placeholder="/path/to/image.png, report.pdf, demo.mp4…"
                         aria-label="Manual file or media path"
-                        className="min-w-0 flex-1 rounded-lg border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.7)] px-2 py-1 font-mono text-[11px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                        className="min-w-0 flex-1 rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2 py-1 font-mono text-[11px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
                       />
                       <button
                         type="button"
@@ -2119,7 +2119,7 @@ function AgentChatDrawerInner({
                 placeholder={composerPlaceholder}
                 aria-label="Chat message"
                 disabled={sending}
-                className="min-h-[40px] max-h-40 flex-1 resize-none overflow-y-auto rounded-xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.72)] px-3 py-2 text-sm leading-snug text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)] disabled:opacity-60"
+                className="min-h-[40px] max-h-40 flex-1 resize-none overflow-y-auto rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-2 text-sm leading-snug text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)] disabled:opacity-60"
               />
               <button
                 type="button"

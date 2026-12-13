@@ -1235,7 +1235,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
                   role="group"
                   aria-label="LaTeX preview mode"
                   data-testid="tex-pdf-toggle"
-                  className="inline-flex shrink-0 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.3)] bg-[rgb(var(--gato-bg-rgb)/0.5)] p-0.5"
+                  className="inline-flex shrink-0 items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.3)] bg-[var(--gato-bg)] p-0.5"
                 >
                   <button
                     type="button"

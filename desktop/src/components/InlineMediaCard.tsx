@@ -274,7 +274,7 @@ function imageBgClass(mode: ImageBgMode): string {
       return "gato-checkerboard-bg";
     case "dark":
     default:
-      return "bg-[rgb(var(--gato-bg-rgb)/0.62)]";
+      return "bg-[var(--gato-bg)]";
   }
 }
 
@@ -311,7 +311,7 @@ function ImageBackgroundToggle({
     <div
       role="group"
       aria-label="Image background"
-      className="inline-flex items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.45)] p-0.5"
+      className="inline-flex items-center rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] p-0.5"
       onClick={(e) => e.stopPropagation()}
     >
       <button
@@ -602,14 +602,14 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
       aria-label={`${activeFilename} preview`}
       data-testid="media-lightbox"
       onClick={onClose}
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/82 p-4 backdrop-blur-md sm:p-6"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4 sm:p-6"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[94vh] w-full max-w-[min(95vw,1260px)] flex-col overflow-hidden rounded-2xl border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.96)] shadow-[var(--glass-shadow)]"
+        className="flex max-h-[94vh] w-full max-w-[min(95vw,1260px)] flex-col overflow-hidden rounded-2xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] shadow-[var(--glass-shadow)]"
       >
         {/* Modal Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.3)] bg-[rgb(var(--gato-surface-rgb)/0.72)] px-4 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[rgb(var(--gato-accent-rgb)/0.35)] bg-[rgb(var(--gato-accent-rgb)/0.14)] px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide text-[var(--gato-accent)]">
               {badgeLabel}
@@ -623,7 +623,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
             {galleryCount > 1 && (
               <span
                 data-lightbox-counter="true"
-                className="shrink-0 rounded-full border border-[rgb(var(--gato-border-rgb)/0.34)] bg-[rgb(var(--gato-bg-rgb)/0.55)] px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-[var(--gato-dimmed)]"
+                className="shrink-0 rounded-full border border-[rgb(var(--gato-border-rgb)/0.34)] bg-[var(--gato-bg)] px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-[var(--gato-dimmed)]"
               >
                 {safeIndex + 1} / {galleryCount}
               </span>
@@ -644,7 +644,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
             {activeKind === "image" && (
               <>
                 <ImageBackgroundToggle value={imageBg} onChange={setImageBg} />
-                <div className="inline-flex items-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] p-0.5">
+                <div className="inline-flex items-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[var(--gato-surface)] p-0.5">
                   <button
                     type="button"
                     onClick={() => adjustZoom(-ZOOM_STEP)}
@@ -677,7 +677,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
                   onClick={toggleFitActual}
                   aria-label={isManualZoom ? "Fit image to view" : "Zoom image to actual size"}
                   aria-pressed={isManualZoom}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] px-2 py-1 text-[11px] font-medium text-[var(--gato-text)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.5)] hover:bg-[rgb(var(--gato-surface-rgb)/0.9)] cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[var(--gato-surface)] px-2 py-1 text-[11px] font-medium text-[var(--gato-text)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.5)] hover:bg-[var(--gato-hover)] cursor-pointer"
                 >
                   <span>{isManualZoom ? "Fit" : "100%"}</span>
                 </button>
@@ -689,7 +689,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
                 onClick={() => onRevealInFinder(activeDisplayPath)}
                 aria-label="Reveal in Finder"
                 title="Reveal in Finder"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.5)] hover:text-[var(--gato-text)] cursor-pointer"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.5)] hover:text-[var(--gato-text)] cursor-pointer"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
               </button>
@@ -699,7 +699,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
               onClick={() => onOpenExternal(activeDisplayPath)}
               aria-label="Open externally"
               title="Open in Preview / Default App"
-              className="inline-flex items-center gap-1 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] px-2 py-1 text-[11px] font-medium text-[var(--gato-text)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.5)] hover:bg-[rgb(var(--gato-surface-rgb)/0.9)] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[var(--gato-surface)] px-2 py-1 text-[11px] font-medium text-[var(--gato-text)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.5)] hover:bg-[var(--gato-hover)] cursor-pointer"
             >
               <ExternalLink className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Open</span>
@@ -709,7 +709,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
               onClick={onClose}
               aria-label="Close lightbox"
               title="Close (Esc)"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.36)] bg-[rgb(var(--gato-surface-rgb)/0.6)] text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-error-rgb)/0.5)] hover:text-[var(--gato-text)] cursor-pointer"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[rgb(var(--gato-border-rgb)/0.36)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-error-rgb)/0.5)] hover:text-[var(--gato-text)] cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
@@ -722,7 +722,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
           className={`relative flex flex-1 items-center justify-center overflow-auto ${
             activeKind === "pdf" ? "p-0" : "p-3"
           } ${
-            activeKind === "image" ? imageBgClass(imageBg) : "bg-[rgb(var(--gato-bg-rgb)/0.92)]"
+            activeKind === "image" ? imageBgClass(imageBg) : "bg-[var(--gato-bg)]"
           }`}
         >
           {galleryCount > 1 && (
@@ -732,7 +732,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
                 onClick={goPrev}
                 aria-label="Previous media"
                 title="Previous (←)"
-                className="absolute left-3 top-1/2 z-10 inline-flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.78)] text-[var(--gato-text)] shadow-lg transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.55)] hover:bg-[rgb(var(--gato-surface-rgb)/0.94)] cursor-pointer"
+                className="absolute left-3 top-1/2 z-10 inline-flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--glass-edge)] bg-[var(--gato-bg)] text-[var(--gato-text)] shadow-lg transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.55)] hover:bg-[var(--gato-hover)] cursor-pointer"
               >
                 <ChevronLeft className="h-5 w-5" />
               </button>
@@ -741,7 +741,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
                 onClick={goNext}
                 aria-label="Next media"
                 title="Next (→)"
-                className="absolute right-3 top-1/2 z-10 inline-flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--glass-edge)] bg-[rgb(var(--gato-bg-rgb)/0.78)] text-[var(--gato-text)] shadow-lg transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.55)] hover:bg-[rgb(var(--gato-surface-rgb)/0.94)] cursor-pointer"
+                className="absolute right-3 top-1/2 z-10 inline-flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--glass-edge)] bg-[var(--gato-bg)] text-[var(--gato-text)] shadow-lg transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.55)] hover:bg-[var(--gato-hover)] cursor-pointer"
               >
                 <ChevronRight className="h-5 w-5" />
               </button>
@@ -862,7 +862,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
         {galleryCount > 1 && (
           <div
             data-lightbox-filmstrip="true"
-            className="flex items-center gap-2 overflow-x-auto border-t border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-surface-rgb)/0.62)] px-4 py-2"
+            className="flex items-center gap-2 overflow-x-auto border-t border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-surface)] px-4 py-2"
           >
             {galleryItems.map((item, idx) => {
               const isCurrent = idx === safeIndex;
@@ -880,7 +880,7 @@ export const MediaLightboxModal = memo(function MediaLightboxModal({
                     isCurrent
                       ? "border-[var(--gato-accent)] ring-2 ring-[rgb(var(--gato-accent-rgb)/0.45)]"
                       : "border-[rgb(var(--gato-border-rgb)/0.34)] opacity-70 hover:opacity-100"
-                  } bg-[rgb(var(--gato-bg-rgb)/0.78)]`}
+                  } bg-[var(--gato-bg)]`}
                 >
                   {item.kind === "image" && thumbUrl ? (
                     <img
@@ -1263,14 +1263,14 @@ export const InlineMediaCard = memo(function InlineMediaCard({
       <div
         data-media-ssh="true"
         data-ssh-host={hostLabel}
-        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.3)] bg-[rgb(var(--gato-surface-rgb)/0.44)] px-3 py-2 ${className ?? ""}`}
+        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.3)] bg-[var(--gato-surface)] px-3 py-2 ${className ?? ""}`}
       >
         <div className="flex min-w-0 items-center gap-2">
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[rgb(var(--gato-accent-rgb)/0.35)] bg-[rgb(var(--gato-accent-rgb)/0.14)] px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--gato-accent)]">
             <Server className="h-2.5 w-2.5" />
             <span>SSH · {hostLabel}</span>
           </span>
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[rgb(var(--gato-bg-rgb)/0.5)] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase tracking-wide text-[var(--gato-dimmed)]">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase tracking-wide text-[var(--gato-dimmed)]">
             <PillIcon className="h-2.5 w-2.5" />
             {resolvedKind}
           </span>
@@ -1288,7 +1288,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
             onClick={handleCopyPath}
             aria-label="Copy remote path"
             title={`Copy ${cleanSrcPath}`}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[rgb(var(--gato-bg-rgb)/0.45)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:text-[var(--gato-text)] cursor-pointer"
+            className="inline-flex h-6 items-center gap-1 rounded-full border border-[rgb(var(--gato-border-rgb)/0.28)] bg-[var(--gato-bg)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.45)] hover:text-[var(--gato-text)] cursor-pointer"
           >
             {copiedPath ? (
               <Check className="h-3 w-3 text-[var(--gato-running)]" />
@@ -1326,7 +1326,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
     return (
       <div
         data-media-loading="true"
-        className={`inline-flex max-w-full items-center gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[rgb(var(--gato-surface-rgb)/0.34)] px-3 py-1.5 font-mono text-[11px] text-[var(--gato-dimmed)] ${className ?? ""}`}
+        className={`inline-flex max-w-full items-center gap-2 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[var(--gato-surface)] px-3 py-1.5 font-mono text-[11px] text-[var(--gato-dimmed)] ${className ?? ""}`}
       >
         <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--gato-accent)]" />
         <span className="truncate">{filename}</span>
@@ -1343,7 +1343,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
           ? Film
           : ImageIcon;
     const pillClasses =
-      "inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.38)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--gato-fresh-idle)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:bg-[rgb(var(--gato-surface-rgb)/0.65)]";
+      "inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--gato-fresh-idle)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.4)] hover:bg-[var(--gato-hover)]";
 
     if (onOpenFile) {
       return (
@@ -1375,7 +1375,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
     );
   }
 
-  const cardShell = `group/media overflow-hidden rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[rgb(var(--gato-surface-rgb)/0.32)] shadow-[0_6px_22px_-14px_rgba(0,0,0,0.45)] transition-colors hover:border-[rgb(var(--gato-border-rgb)/0.44)] ${className ?? ""}`;
+  const cardShell = `group/media overflow-hidden rounded-2xl border border-[rgb(var(--gato-border-rgb)/0.24)] bg-[var(--gato-surface)] shadow-[0_6px_22px_-14px_rgba(0,0,0,0.45)] transition-colors hover:border-[rgb(var(--gato-border-rgb)/0.44)] ${className ?? ""}`;
 
   const actionBtnClass =
     "inline-flex h-6 items-center gap-1 rounded-full px-1.5 text-[11px] font-medium text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer";
@@ -1388,7 +1388,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
       <>
         <figure data-media-card="image" className={cardShell}>
           {imgError ? (
-            <div className="flex flex-col items-center justify-center gap-2 bg-[rgb(var(--gato-bg-rgb)/0.55)] px-4 py-6 text-center">
+            <div className="flex flex-col items-center justify-center gap-2 bg-[var(--gato-bg)] px-4 py-6 text-center">
               <ImageIcon className="h-6 w-6 text-[var(--gato-dimmed)]" />
               <p className="text-xs text-[var(--gato-dimmed)]">
                 Could not load image preview
@@ -1430,7 +1430,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
             </div>
           )}
 
-          <figcaption className="flex flex-wrap items-center justify-between gap-2 border-t border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-surface-rgb)/0.42)] px-3.5 py-1.5">
+          <figcaption className="flex flex-wrap items-center justify-between gap-2 border-t border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-surface)] px-3.5 py-1.5">
             <div className="flex min-w-0 items-center gap-2">
               <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--gato-dimmed)]" />
               <span
@@ -1546,7 +1546,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
       <>
         <div data-media-card="pdf" className={cardShell}>
           {/* Header Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-surface-rgb)/0.44)] px-3.5 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-surface)] px-3.5 py-2">
             <div className="flex min-w-0 items-center gap-2">
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--gato-error-rgb)/0.12)] px-2 py-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-[var(--gato-error)]">
                 <FileText className="h-2.5 w-2.5" />
@@ -1687,7 +1687,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
     <>
       <div data-media-card="video" className={cardShell}>
         {/* Header Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.16)] bg-[rgb(var(--gato-surface-rgb)/0.44)] px-3.5 py-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.16)] bg-[var(--gato-surface)] px-3.5 py-1.5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--gato-running-rgb)/0.12)] px-2 py-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-[var(--gato-running)]">
               <Film className="h-2.5 w-2.5" />
@@ -1797,7 +1797,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
 
         {/* Native HTML5 Video Player (HTTP 206 Range streaming) */}
         {videoError ? (
-          <div className="flex flex-col items-center justify-center gap-2.5 bg-[rgb(var(--gato-bg-rgb)/0.55)] px-4 py-7 text-center">
+          <div className="flex flex-col items-center justify-center gap-2.5 bg-[var(--gato-bg)] px-4 py-7 text-center">
             <Film className="h-6 w-6 text-[var(--gato-dimmed)]" />
             <div className="space-y-1">
               <p className="text-xs font-medium text-[var(--gato-text)]">
@@ -1821,7 +1821,7 @@ export const InlineMediaCard = memo(function InlineMediaCard({
                 <button
                   type="button"
                   onClick={handleRevealInFinder}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[rgb(var(--gato-surface-rgb)/0.6)] px-3 py-1.5 text-xs font-medium text-[var(--gato-text)] transition-colors hover:bg-[rgb(var(--gato-surface-rgb)/0.9)] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.38)] bg-[var(--gato-surface)] px-3 py-1.5 text-xs font-medium text-[var(--gato-text)] transition-colors hover:bg-[var(--gato-hover)] cursor-pointer"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                   <span>Reveal in Finder</span>

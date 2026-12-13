@@ -401,18 +401,15 @@ export function RicoWalkOverlay({
             className="relative"
             style={{ width: `${RICO_FRAME_WIDTH_PX}px`, height: `${RICO_FRAME_HEIGHT_PX + 6}px` }}
           >
-            {/* Liquid Glass floating "meow ✦" puff during Rico's happy mid-stride hop */}
+            {/* Floating solid "meow ✦" puff during Rico's happy mid-stride hop */}
             <div
               aria-hidden="true"
               className="rico-cameo-meow-pill absolute left-[76%] -top-5 flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium tracking-tight"
               style={{
-                background: "var(--glass-menu-bg, rgba(42, 42, 54, 0.86))",
-                border: "1px solid var(--glass-rim-top, rgba(255, 255, 255, 0.22))",
+                background: "var(--gato-elevated, #2a2a36)",
+                border: "1px solid var(--glass-edge, #363646)",
                 color: "var(--gato-text, #f4ebd8)",
-                boxShadow:
-                  "0 8px 20px -6px rgba(0, 0, 0, 0.3), inset 0 1px 0 var(--glass-rim-top, rgba(255, 255, 255, 0.22))",
-                backdropFilter: "blur(12px) saturate(140%)",
-                WebkitBackdropFilter: "blur(12px) saturate(140%)",
+                boxShadow: "0 8px 20px -6px rgba(0, 0, 0, 0.3)",
               }}
             >
               <span>meow</span>
@@ -421,8 +418,8 @@ export function RicoWalkOverlay({
               <span
                 className="absolute -bottom-1.5 left-4 h-1.5 w-1.5 rounded-full"
                 style={{
-                  background: "var(--glass-menu-bg, rgba(42, 42, 54, 0.86))",
-                  border: "1px solid var(--glass-rim-top, rgba(255, 255, 255, 0.22))",
+                  background: "var(--gato-elevated, #2a2a36)",
+                  border: "1px solid var(--glass-edge, #363646)",
                 }}
               />
             </div>
