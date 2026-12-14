@@ -42,18 +42,28 @@ import {
   Copy,
   FileCode2,
   FilePen,
+  FileSpreadsheet,
   FileText,
+  Film,
   Globe,
   History,
   Images,
+  ListOrdered,
   Loader2,
   MessageSquarePlus,
+  Paperclip,
+  Pencil,
   Plus,
   Quote,
+  RotateCcw,
+  Save,
   Search,
+  Send,
   Sparkles,
   Square,
   Terminal as TerminalIcon,
+  Trash2,
+  Upload,
   Wrench,
   X,
   XCircle,
@@ -64,10 +74,34 @@ import {
   type ChatTimelineItem,
   type ChatTimelineToolCall,
   type GatoSession,
+  type PromptQueueItem,
   type SessionChatTimeline,
+  type SessionUsageSummary,
   type ThemePalette,
+  type WorkspaceCheckpoint,
   type WorkspaceMediaEntry,
 } from "../lib/ipc";
+import {
+  GATO_INJECT_CHAT_PROMPT_EVENT,
+  GATO_STAGE_DROPPED_FILES_EVENT,
+  buildPtyAttachmentInput,
+  classifyFileIconKind,
+  consumePendingSessionAttachments,
+  extractStagedPathFromPasteResult,
+  formatCompactTokens,
+  formatFileSize,
+  getNativeDragHoverSnapshot,
+  inferMimeFromFilename,
+  isBlockedRemoteSshSession,
+  isImageFile,
+  isTauriDesktopRuntime,
+  readFileAsBase64Payload,
+  stagedResultToAttachedItem,
+  subscribeNativeDragHover,
+  type AttachedFileItem,
+  type InjectChatPromptDetail,
+  type StageDroppedFilesDetail,
+} from "../lib/chatAttachments";
 import {
   buildGatoMediaUrl,
   detectMediaKind,
@@ -320,7 +354,7 @@ function formatRunningToolAction(call: ChatTimelineToolCall): string {
 
 interface ChatDraftMemoryEntry {
   text: string;
-  attachedImages: AttachedImage[];
+  attachedImages: AttachedFileItem[];
   quotes: ChatQuoteRef[];
 }
 
@@ -418,7 +452,7 @@ function loadSessionChatDraft(sessionId: string): ChatDraftMemoryEntry {
 function saveSessionChatDraft(
   sessionId: string,
   text: string,
-  attachedImages: AttachedImage[],
+  attachedImages: AttachedFileItem[],
   opts?: { immediate?: boolean; quotes?: ChatQuoteRef[] },
 ): void {
   if (!sessionId) return;
@@ -522,13 +556,7 @@ interface TimelineMeta {
   savedAtMs: number | null;
 }
 
-interface AttachedImage {
-  id: string;
-  name: string;
-  mimeType: string;
-  dataBase64: string;
-  previewUrl: string;
-}
+type AttachedImage = AttachedFileItem;
 
 interface MentionQueryState {
   start: number;
@@ -1097,35 +1125,22 @@ function extractSessionChatMedia(
   return entries;
 }
 
-function readFileAsDataUrl(
-  file: File,
-): Promise<{ dataBase64: string; previewUrl: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () =>
-      reject(new Error(`Failed to read ${file.name || "image"}`));
-    reader.onload = () => {
-      const previewUrl = typeof reader.result === "string" ? reader.result : "";
-      const commaIdx = previewUrl.indexOf(",");
-      const dataBase64 =
-        commaIdx >= 0 ? previewUrl.slice(commaIdx + 1) : previewUrl;
-      resolve({ dataBase64, previewUrl });
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
-function extractDroppedFilePath(file: File, projectRoot: string): string | null {
-  const withPath = file as File & { path?: string };
-  if (typeof withPath.path === "string" && withPath.path.trim().length > 0) {
-    const full = withPath.path.trim();
-    const normRoot = projectRoot.replace(/\/+$/, "");
-    if (normRoot && full.startsWith(`${normRoot}/`)) {
-      return full.slice(normRoot.length + 1);
-    }
-    return full;
+function renderAttachmentIcon(item: AttachedFileItem): React.ReactNode {
+  const kind = classifyFileIconKind(item.name, item.mimeType);
+  switch (kind) {
+    case "pdf":
+      return <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--gato-error)]" />;
+    case "code":
+      return <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--gato-accent)]" />;
+    case "data":
+      return <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[var(--gato-running)]" />;
+    case "video":
+      return <Film className="h-3.5 w-3.5 shrink-0 text-[var(--gato-waiting)]" />;
+    case "doc":
+      return <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--gato-fresh-idle)]" />;
+    default:
+      return <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--gato-dimmed)]" />;
   }
-  return file.name?.trim() || null;
 }
 
 function detectMentionQuery(
@@ -2245,7 +2260,15 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   // file links, switching tabs/sessions, or reopening the app never loses drafts)
   const initialDraftRef = useRef<ChatDraftMemoryEntry | null>(null);
   if (initialDraftRef.current === null) {
-    initialDraftRef.current = loadSessionChatDraft(session.id);
+    const loaded = loadSessionChatDraft(session.id);
+    const pendingFromModal = consumePendingSessionAttachments(session.id);
+    if (pendingFromModal.length > 0) {
+      loaded.attachedImages = [...loaded.attachedImages, ...pendingFromModal];
+      saveSessionChatDraft(session.id, loaded.text, loaded.attachedImages, {
+        quotes: loaded.quotes,
+      });
+    }
+    initialDraftRef.current = loaded;
   }
   const [draft, setDraftState] = useState<string>(
     () => initialDraftRef.current!.text,
@@ -2262,6 +2285,35 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   attachedImagesRef.current = attachedImages;
   const quotedRefsRef = useRef<ChatQuoteRef[]>(quotedRefs);
   quotedRefsRef.current = quotedRefs;
+
+  // Tauri v2 native drag-and-drop hover state for this chat pane
+  const nativeDragHover = useSyncExternalStore(
+    subscribeNativeDragHover,
+    getNativeDragHoverSnapshot,
+    getNativeDragHoverSnapshot,
+  );
+  const isNativeChatDropActive =
+    nativeDragHover.active &&
+    nativeDragHover.target === "chat" &&
+    nativeDragHover.sessionId === session.id;
+
+  // Prompt Queue state (#3)
+  const [promptQueue, setPromptQueue] = useState<PromptQueueItem[]>([]);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState("");
+
+  // Session Token / Context Window Usage Ring state (#3)
+  const [usageSummary, setUsageSummary] = useState<SessionUsageSummary | null>(
+    null,
+  );
+
+  // Workspace File Checkpoints & Rewind state (#14)
+  const [checkpoints, setCheckpoints] = useState<WorkspaceCheckpoint[]>([]);
+  const [checkpointsOpen, setCheckpointsOpen] = useState(false);
+  const [checkpointBusy, setCheckpointBusy] = useState(false);
+  const [checkpointLabel, setCheckpointLabel] = useState("");
+  const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
 
   // Antigravity-style text selection popover + out-of-band Side Question panel state
   const isMacPlatform = useMemo(
@@ -2677,12 +2729,29 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     setWorkspaceMediaError(null);
     setLightboxState(null);
     const savedDraft = loadSessionChatDraft(session.id);
+    const pendingFromModal = consumePendingSessionAttachments(session.id);
+    const mergedAttachments =
+      pendingFromModal.length > 0
+        ? [...savedDraft.attachedImages, ...pendingFromModal]
+        : savedDraft.attachedImages;
+    if (pendingFromModal.length > 0) {
+      saveSessionChatDraft(session.id, savedDraft.text, mergedAttachments, {
+        quotes: savedDraft.quotes,
+      });
+    }
     draftRef.current = savedDraft.text;
-    attachedImagesRef.current = savedDraft.attachedImages;
+    attachedImagesRef.current = mergedAttachments;
     quotedRefsRef.current = savedDraft.quotes;
     setDraftState(savedDraft.text);
-    setAttachedImagesState(savedDraft.attachedImages);
+    setAttachedImagesState(mergedAttachments);
     setQuotedRefsState(savedDraft.quotes);
+    setPromptQueue([]);
+    setEditingQueueId(null);
+    setEditingQueueText("");
+    setUsageSummary(null);
+    setCheckpoints([]);
+    setCheckpointsOpen(false);
+    setConfirmRestoreId(null);
     setSelectionAnchor(null);
     setSideCommand(null);
     setSideMsgCount(loadSideSessionState(session.id).messages.length);
@@ -3781,7 +3850,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
   // Workspace file loading for `@` mentions (cached per session)
   const ensureWorkspaceFilesLoaded = useCallback(async () => {
-    if (session.ssh_host) return;
+    if (isBlockedRemoteSshSession(session)) return;
     const cached = fileCacheRef.current.get(session.id);
     if (cached) {
       setSessionFiles(cached);
@@ -3801,7 +3870,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         setLoadingFiles(false);
       }
     }
-  }, [session.id, session.ssh_host]);
+  }, [session.id, session.ssh_host, session.remote_machine_host]);
 
   const mentionMatches = useMemo(() => {
     if (!mentionQuery) return [];
@@ -3873,7 +3942,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
   );
 
   const handleTriggerMentionButton = useCallback(() => {
-    if (session.ssh_host) {
+    if (isBlockedRemoteSshSession(session)) {
       onNotify(
         "Workspace file mentions are unavailable for SSH sessions",
         "info",
@@ -3892,64 +3961,185 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       el?.focus();
       el?.setSelectionRange(nextCaret, nextCaret);
     });
-  }, [draft, handleDraftChange, onNotify, session.ssh_host, session.tool]);
+  }, [
+    draft,
+    handleDraftChange,
+    onNotify,
+    session.remote_machine_host,
+    session.ssh_host,
+    session.tool,
+  ]);
 
-  // Image & file attachments (clipboard paste, drag-drop, file input)
-  const attachImageFiles = useCallback(
+  // Unified image & arbitrary file attachments (clipboard paste, drag-drop, file input, native picker)
+  const attachFiles = useCallback(
     async (files: File[]) => {
       if (files.length === 0) return;
-      if (session.ssh_host && !timelineMeta?.canSendAcp) {
+      if (isBlockedRemoteSshSession(session) && !timelineMeta?.canSendAcp) {
         onNotify(
-          "Image attachment is not available for Remote SSH terminal sessions",
+          "File attachment is not available for Remote SSH terminal sessions",
           "error",
           session.tool,
         );
         return;
       }
-      const nextImages: AttachedImage[] = [];
+      const nextItems: AttachedFileItem[] = [];
       for (const file of files) {
         try {
-          const { dataBase64, previewUrl } = await readFileAsDataUrl(file);
-          nextImages.push({
-            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            name: file.name || "screenshot.png",
-            mimeType: file.type || "image/png",
+          const name = file.name || "attachment";
+          const mimeType = file.type || inferMimeFromFilename(name);
+          const image = isImageFile(name, mimeType);
+          const { dataBase64, previewUrl } = await readFileAsBase64Payload(file);
+          const withPath = file as File & { path?: string };
+          const localPath =
+            typeof withPath.path === "string" && withPath.path.trim().length > 0
+              ? withPath.path.trim()
+              : undefined;
+          nextItems.push({
+            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name,
+            mimeType,
+            size: typeof file.size === "number" ? file.size : 0,
+            isImage: image,
             dataBase64,
-            previewUrl,
+            previewUrl: image ? previewUrl : undefined,
+            localPath,
           });
         } catch (err) {
           onNotify(
-            `Could not attach image: ${err instanceof Error ? err.message : String(err)}`,
+            `Could not attach file: ${err instanceof Error ? err.message : String(err)}`,
             "error",
             session.tool,
           );
         }
       }
-      if (nextImages.length > 0) {
-        setAttachedImages((prev) => [...prev, ...nextImages]);
+      if (nextItems.length > 0) {
+        setAttachedImages((prev) => [...prev, ...nextItems]);
       }
     },
-    [onNotify, session.ssh_host, session.tool, timelineMeta?.canSendAcp],
+    [
+      onNotify,
+      session.remote_machine_host,
+      session.ssh_host,
+      session.tool,
+      setAttachedImages,
+      timelineMeta?.canSendAcp,
+    ],
   );
+
+  // Stage local OS file paths (from Tauri native picker or `gato:stage-dropped-files`) into composer chips
+  const stagePathsIntoComposer = useCallback(
+    async (paths: string[]) => {
+      const cleanPaths = paths.map((p) => p.trim()).filter((p) => p.length > 0);
+      if (cleanPaths.length === 0) return;
+      if (isBlockedRemoteSshSession(session) && !timelineMeta?.canSendAcp) {
+        onNotify(
+          "File attachment is not available for Remote SSH terminal sessions",
+          "error",
+          session.tool,
+        );
+        return;
+      }
+      const targetId = session.id;
+      try {
+        if (typeof gatoIpc.stageLocalFiles === "function") {
+          const staged = await gatoIpc.stageLocalFiles(targetId, cleanPaths);
+          if (!mountedRef.current || sessionIdRef.current !== targetId) return;
+          const items = (Array.isArray(staged) ? staged : []).map((res, idx) => {
+            const previewUrl = res.is_image
+              ? buildGatoMediaUrl(
+                  res.path,
+                  session.project_path,
+                  effectiveArtifactDir,
+                )
+              : undefined;
+            return stagedResultToAttachedItem(res, {
+              previewUrl,
+              localPath: cleanPaths[idx],
+            });
+          });
+          if (items.length > 0) {
+            setAttachedImages((prev) => [...prev, ...items]);
+            textareaRef.current?.focus();
+          }
+          return;
+        }
+      } catch (err) {
+        onNotify(
+          `Could not stage dropped files: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          session.tool,
+        );
+      }
+    },
+    [
+      effectiveArtifactDir,
+      onNotify,
+      session.id,
+      session.project_path,
+      session.remote_machine_host,
+      session.ssh_host,
+      session.tool,
+      setAttachedImages,
+      timelineMeta?.canSendAcp,
+    ],
+  );
+
+  // `+` Attach button: prefer native OS file picker in Tauri (`pick_upload_files` -> `stage_local_files`),
+  // with seamless web `<input type="file">` fallback (no restrictive `accept` filter!).
+  const handlePickUploadFiles = useCallback(async () => {
+    if (isBlockedRemoteSshSession(session) && !timelineMeta?.canSendAcp) {
+      onNotify(
+        "File attachment is not available for Remote SSH terminal sessions",
+        "error",
+        session.tool,
+      );
+      return;
+    }
+    if (
+      isTauriDesktopRuntime() &&
+      typeof gatoIpc.pickUploadFiles === "function"
+    ) {
+      try {
+        const picked = await gatoIpc.pickUploadFiles();
+        if (Array.isArray(picked) && picked.length > 0) {
+          await stagePathsIntoComposer(picked);
+        }
+        return;
+      } catch {
+        // Fall back to standard web file input if native dialog isn't available
+      }
+    }
+    fileInputRef.current?.click();
+  }, [
+    onNotify,
+    session.remote_machine_host,
+    session.ssh_host,
+    session.tool,
+    stagePathsIntoComposer,
+    timelineMeta?.canSendAcp,
+  ]);
 
   const handleComposerPaste = useCallback(
     (e: ClipboardEvent<HTMLTextAreaElement>) => {
       const itemsList = e.clipboardData?.items;
       if (!itemsList) return;
-      const imageFiles: File[] = [];
+      const pastedFiles: File[] = [];
       for (let i = 0; i < itemsList.length; i += 1) {
         const entry = itemsList[i];
-        if (entry && entry.type.startsWith("image/")) {
+        if (
+          entry &&
+          (entry.kind === "file" || entry.type.startsWith("image/"))
+        ) {
           const file = entry.getAsFile();
-          if (file) imageFiles.push(file);
+          if (file) pastedFiles.push(file);
         }
       }
-      if (imageFiles.length > 0) {
+      if (pastedFiles.length > 0) {
         e.preventDefault();
-        void attachImageFiles(imageFiles);
+        void attachFiles(pastedFiles);
       }
     },
-    [attachImageFiles],
+    [attachFiles],
   );
 
   const handleComposerDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
@@ -3981,25 +4171,9 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       dragDepthRef.current = 0;
       setDragActive(false);
       const dropped = Array.from(e.dataTransfer.files);
-      const images = dropped.filter((f) => f.type.startsWith("image/"));
-      const others = dropped.filter((f) => !f.type.startsWith("image/"));
-      if (images.length > 0) {
-        void attachImageFiles(images);
-      }
-      if (others.length > 0) {
-        const mentions = others
-          .map((f) => extractDroppedFilePath(f, session.project_path))
-          .filter((p): p is string => Boolean(p))
-          .map((p) => `@${p}`);
-        if (mentions.length > 0) {
-          setDraft((prev) => {
-            const sep = prev.length > 0 && !/\s$/.test(prev) ? " " : "";
-            return `${prev}${sep}${mentions.join(" ")} `;
-          });
-        }
-      }
+      void attachFiles(dropped);
     },
-    [attachImageFiles, session.project_path],
+    [attachFiles],
   );
 
   const handleFileInputChange = useCallback(
@@ -4007,26 +4181,107 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       const files = Array.from(e.target.files ?? []);
       e.target.value = "";
       if (files.length === 0) return;
-      const images = files.filter((f) => f.type.startsWith("image/"));
-      const others = files.filter((f) => !f.type.startsWith("image/"));
-      if (images.length > 0) {
-        void attachImageFiles(images);
-      }
-      if (others.length > 0) {
-        const mentions = others
-          .map((f) => extractDroppedFilePath(f, session.project_path))
-          .filter((p): p is string => Boolean(p))
-          .map((p) => `@${p}`);
-        if (mentions.length > 0) {
-          setDraft((prev) => {
-            const sep = prev.length > 0 && !/\s$/.test(prev) ? " " : "";
-            return `${prev}${sep}${mentions.join(" ")} `;
-          });
-        }
-      }
+      void attachFiles(files);
     },
-    [attachImageFiles, session.project_path],
+    [attachFiles],
   );
+
+  // Prompt Queue, Usage Ring & Workspace Checkpoints loaders
+  const refreshPromptQueue = useCallback(async (targetId: string) => {
+    if (typeof gatoIpc.listPromptQueue !== "function") return;
+    try {
+      const resp = await gatoIpc.listPromptQueue(targetId);
+      if (
+        mountedRef.current &&
+        sessionIdRef.current === targetId &&
+        resp &&
+        Array.isArray(resp.items)
+      ) {
+        setPromptQueue(resp.items);
+      }
+    } catch {
+      // Quietly ignore when daemon doesn't expose queue yet
+    }
+  }, []);
+
+  const refreshSessionUsage = useCallback(async (targetId: string) => {
+    if (typeof gatoIpc.getSessionUsage !== "function") return;
+    try {
+      const usage = await gatoIpc.getSessionUsage(targetId);
+      if (
+        mountedRef.current &&
+        sessionIdRef.current === targetId &&
+        usage &&
+        typeof usage === "object"
+      ) {
+        setUsageSummary(usage);
+      }
+    } catch {
+      // Quietly ignore when usage metrics aren't available
+    }
+  }, []);
+
+  const refreshCheckpoints = useCallback(async (targetId: string) => {
+    if (typeof gatoIpc.listWorkspaceCheckpoints !== "function") return;
+    try {
+      const resp = await gatoIpc.listWorkspaceCheckpoints(targetId);
+      if (
+        mountedRef.current &&
+        sessionIdRef.current === targetId &&
+        resp &&
+        Array.isArray(resp.checkpoints)
+      ) {
+        setCheckpoints(resp.checkpoints);
+      }
+    } catch {
+      // Quietly ignore when checkpoints backend isn't running
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isActive) return;
+    const targetId = session.id;
+    void refreshPromptQueue(targetId);
+    void refreshSessionUsage(targetId);
+    if (!isBlockedRemoteSshSession(session)) {
+      void refreshCheckpoints(targetId);
+    }
+  }, [
+    isActive,
+    refreshCheckpoints,
+    refreshPromptQueue,
+    refreshSessionUsage,
+    session.id,
+    session.remote_machine_host,
+    session.ssh_host,
+  ]);
+
+  // Refresh token/context usage lightly whenever turn count changes
+  useEffect(() => {
+    if (!isActive || items.length === 0) return;
+    void refreshSessionUsage(session.id);
+  }, [isActive, items.length, refreshSessionUsage, session.id]);
+
+  // Listen to native Tauri drop routing (`gato:stage-dropped-files`)
+  useEffect(() => {
+    const onStageDropped = (ev: Event) => {
+      const detail = (ev as CustomEvent<StageDroppedFilesDetail>).detail;
+      if (
+        !detail ||
+        detail.target !== "chat" ||
+        detail.sessionId !== sessionIdRef.current ||
+        !Array.isArray(detail.paths) ||
+        detail.paths.length === 0
+      ) {
+        return;
+      }
+      void stagePathsIntoComposer(detail.paths);
+    };
+    window.addEventListener(GATO_STAGE_DROPPED_FILES_EVENT, onStageDropped);
+    return () => {
+      window.removeEventListener(GATO_STAGE_DROPPED_FILES_EVENT, onStageDropped);
+    };
+  }, [stagePathsIntoComposer]);
 
   // Quick 1-click Approve / Deny response for Waiting sessions
   const handleQuickApproval = useCallback(
@@ -4367,7 +4622,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       const optimisticId = `optimistic-${Date.now()}`;
       const optimisticMarkdown =
         finalPromptText ||
-        imagesToSend.map((img) => `Attached image: \`${img.name}\``).join(" ");
+        imagesToSend
+          .map((att) =>
+            att.isImage
+              ? `Attached image: \`${att.name}\``
+              : `Attached file: \`${att.name}\``,
+          )
+          .join(" ");
       const optimisticTurn: ChatTimelineItem = {
         id: optimisticId,
         role: "user",
@@ -4385,6 +4646,34 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         distFromBottom: 0,
       });
       setOptimisticItems((prev) => [...prev, optimisticTurn]);
+
+      // Fire-and-forget workspace checkpoint auto-snapshot before sending a prompt (#14)
+      if (
+        !slash?.isSlash &&
+        !isBlockedRemoteSshSession(session) &&
+        typeof gatoIpc.createWorkspaceCheckpoint === "function"
+      ) {
+        const autoLabel = finalPromptText
+          ? `Before: ${finalPromptText.replace(/\s+/g, " ").slice(0, 44)}`
+          : `Before attachment (${imagesToSend.length})`;
+        void gatoIpc
+          .createWorkspaceCheckpoint(targetId, autoLabel)
+          .then((res) => {
+            if (
+              mountedRef.current &&
+              sessionIdRef.current === targetId &&
+              res?.checkpoint
+            ) {
+              setCheckpoints((prev) => [
+                res.checkpoint,
+                ...prev.filter((c) => c.id !== res.checkpoint.id),
+              ]);
+            }
+          })
+          .catch(() => {
+            // Never block sending if git checkpoints are unavailable
+          });
+      }
 
       // Immediately show live Thinking indicator right after sending (bridges
       // the gap before hooks / daemon status / JSONL flush catches up).
@@ -4411,15 +4700,40 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
       try {
         if (useAcp) {
-          const acpImages: AcpPromptImage[] | undefined =
-            imagesToSend.length > 0
-              ? imagesToSend.map((img) => ({
-                  dataBase64: img.dataBase64,
-                  mimeType: img.mimeType,
-                  name: img.name,
-                }))
-              : undefined;
-          await gatoIpc.sendAcpPrompt(targetId, finalPromptText, acpImages);
+          const acpAttachments: AcpPromptImage[] = [];
+          const extraStagedPaths: string[] = [];
+          for (const att of imagesToSend) {
+            if (att.dataBase64) {
+              acpAttachments.push({
+                dataBase64: att.dataBase64,
+                mimeType: att.mimeType,
+                name: att.name,
+                kind: att.isImage ? "image" : "resource",
+                path: att.stagedPath,
+              });
+            } else if (att.stagedPath) {
+              extraStagedPaths.push(att.stagedPath);
+            } else if (
+              att.localPath &&
+              typeof gatoIpc.stageLocalFiles === "function"
+            ) {
+              const staged = await gatoIpc.stageLocalFiles(targetId, [
+                att.localPath,
+              ]);
+              for (const s of staged ?? []) {
+                if (s?.path) extraStagedPaths.push(s.path);
+              }
+            }
+          }
+          const acpPromptText =
+            extraStagedPaths.length > 0
+              ? buildPtyAttachmentInput(extraStagedPaths, finalPromptText)
+              : finalPromptText;
+          await gatoIpc.sendAcpPrompt(
+            targetId,
+            acpPromptText,
+            acpAttachments.length > 0 ? acpAttachments : undefined,
+          );
           if (slash?.isSlash && slash.behavior === "interactive") {
             onNotify(
               `Sent ${slash.command} to ACP session — switch to Terminal mode if an interactive menu is needed`,
@@ -4428,18 +4742,70 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
             );
           }
         } else {
-          for (const img of imagesToSend) {
-            await gatoIpc.pasteSessionImage(
-              targetId,
-              img.dataBase64,
-              img.mimeType,
-            );
+          // Stage/upload every attached image & arbitrary file, capturing EVERY returned path
+          // and injecting them into PTY input EVEN WHEN `finalPromptText` is empty!
+          const stagedPaths: string[] = [];
+          for (const att of imagesToSend) {
+            if (att.stagedPath) {
+              stagedPaths.push(att.stagedPath);
+              continue;
+            }
+            if (
+              att.localPath &&
+              !att.dataBase64 &&
+              typeof gatoIpc.stageLocalFiles === "function"
+            ) {
+              const staged = await gatoIpc.stageLocalFiles(targetId, [
+                att.localPath,
+              ]);
+              for (const s of staged ?? []) {
+                if (s?.path) stagedPaths.push(s.path);
+              }
+              continue;
+            }
+            if (att.isImage && att.dataBase64) {
+              const pasted = await gatoIpc.pasteSessionImage(
+                targetId,
+                att.dataBase64,
+                att.mimeType || "image/png",
+              );
+              const pathFromPaste = extractStagedPathFromPasteResult(pasted);
+              if (pathFromPaste) {
+                stagedPaths.push(pathFromPaste);
+              } else if (typeof gatoIpc.uploadSessionFile === "function") {
+                const uploaded = await gatoIpc.uploadSessionFile(
+                  targetId,
+                  att.name,
+                  att.dataBase64,
+                  att.mimeType,
+                );
+                if (uploaded?.path) stagedPaths.push(uploaded.path);
+              }
+              continue;
+            }
+            if (
+              att.dataBase64 &&
+              typeof gatoIpc.uploadSessionFile === "function"
+            ) {
+              const uploaded = await gatoIpc.uploadSessionFile(
+                targetId,
+                att.name,
+                att.dataBase64,
+                att.mimeType,
+              );
+              if (uploaded?.path) stagedPaths.push(uploaded.path);
+            }
           }
-          if (finalPromptText) {
-            if (slash?.isSlash) {
-              await deliverPtySlashCommand(targetId, finalPromptText);
+
+          const combinedInput = buildPtyAttachmentInput(
+            stagedPaths,
+            finalPromptText,
+          );
+          if (combinedInput) {
+            if (slash?.isSlash && stagedPaths.length === 0) {
+              await deliverPtySlashCommand(targetId, combinedInput);
             } else {
-              await gatoIpc.sendSessionInput(targetId, finalPromptText, true);
+              await gatoIpc.sendSessionInput(targetId, combinedInput, true);
             }
           }
         }
@@ -4452,6 +4818,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         } else {
           void fetchTimeline();
         }
+        void refreshSessionUsage(targetId);
 
         if (followUpTimerRef.current) clearTimeout(followUpTimerRef.current);
         followUpTimerRef.current = setTimeout(() => {
@@ -4543,13 +4910,276 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       onRicoHome,
       onSwitchToTerminal,
       quotedRefs,
+      refreshSessionUsage,
       safeGetSessionOutput,
       sending,
       session.id,
+      session.remote_machine_host,
+      session.ssh_host,
       session.tool,
       slashCatalog,
       timelineMeta?.canSendAcp,
     ],
+  );
+
+  // Listen to cross-pane `gato:inject-chat-prompt` (#13 Section C: DiffReview / LocalhostPreview -> Chat)
+  useEffect(() => {
+    const onInjectPrompt = (ev: Event) => {
+      const detail = (ev as CustomEvent<InjectChatPromptDetail>).detail;
+      if (
+        !detail ||
+        detail.sessionId !== sessionIdRef.current ||
+        typeof detail.prompt !== "string" ||
+        !detail.prompt.trim()
+      ) {
+        return;
+      }
+      if (detail.autoSend) {
+        void handleSend(detail.prompt);
+        return;
+      }
+      setDraft((prev) => {
+        const existing = prev.trim();
+        return existing ? `${prev}\n\n${detail.prompt}` : detail.prompt;
+      });
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    };
+    window.addEventListener(GATO_INJECT_CHAT_PROMPT_EVENT, onInjectPrompt);
+    return () => {
+      window.removeEventListener(GATO_INJECT_CHAT_PROMPT_EVENT, onInjectPrompt);
+    };
+  }, [handleSend, setDraft]);
+
+  // Prompt Queue Mutations (#3)
+  const handleEnqueueDraft = useCallback(async () => {
+    if (queueBusy || typeof gatoIpc.enqueuePrompt !== "function") return;
+    const rawText = draftRef.current.trim();
+    const quoted = quotedRefsRef.current;
+    const attachments = attachedImagesRef.current;
+    const promptBody =
+      quoted.length > 0 ? formatQuotedPrompt(quoted, rawText) : rawText;
+    if (!promptBody && attachments.length === 0) return;
+
+    const targetId = session.id;
+    setQueueBusy(true);
+    try {
+      const stagedPaths: string[] = [];
+      for (const att of attachments) {
+        if (att.stagedPath) {
+          stagedPaths.push(att.stagedPath);
+        } else if (att.isImage && att.dataBase64) {
+          const pasted = await gatoIpc.pasteSessionImage(
+            targetId,
+            att.dataBase64,
+            att.mimeType || "image/png",
+          );
+          const p = extractStagedPathFromPasteResult(pasted);
+          if (p) stagedPaths.push(p);
+        } else if (
+          att.dataBase64 &&
+          typeof gatoIpc.uploadSessionFile === "function"
+        ) {
+          const uploaded = await gatoIpc.uploadSessionFile(
+            targetId,
+            att.name,
+            att.dataBase64,
+            att.mimeType,
+          );
+          if (uploaded?.path) stagedPaths.push(uploaded.path);
+        }
+      }
+      const combined = buildPtyAttachmentInput(stagedPaths, promptBody);
+      if (!combined) return;
+      const res = await gatoIpc.enqueuePrompt(targetId, combined);
+      saveSessionChatDraft(targetId, "", [], { immediate: true, quotes: [] });
+      draftRef.current = "";
+      attachedImagesRef.current = [];
+      quotedRefsRef.current = [];
+      setDraftState("");
+      setAttachedImagesState([]);
+      setQuotedRefsState([]);
+      if (mountedRef.current && sessionIdRef.current === targetId) {
+        if (res?.item) {
+          setPromptQueue((prev) => [...prev, res.item]);
+        } else {
+          void refreshPromptQueue(targetId);
+        }
+      }
+      onNotify("Added prompt to queue", "info", session.tool);
+    } catch (err) {
+      onNotify(
+        `Failed to queue prompt: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+        session.tool,
+      );
+    } finally {
+      if (mountedRef.current) setQueueBusy(false);
+    }
+  }, [onNotify, queueBusy, refreshPromptQueue, session.id, session.tool]);
+
+  const handleSaveQueuedPrompt = useCallback(
+    async (itemId: string) => {
+      const trimmed = editingQueueText.trim();
+      if (!trimmed || typeof gatoIpc.updateQueuedPrompt !== "function") return;
+      const targetId = session.id;
+      setQueueBusy(true);
+      try {
+        await gatoIpc.updateQueuedPrompt(targetId, itemId, trimmed);
+        if (mountedRef.current && sessionIdRef.current === targetId) {
+          setPromptQueue((prev) =>
+            prev.map((it) =>
+              it.id === itemId ? { ...it, prompt: trimmed } : it,
+            ),
+          );
+          setEditingQueueId(null);
+          setEditingQueueText("");
+        }
+      } catch (err) {
+        onNotify(
+          `Failed to update queued prompt: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          session.tool,
+        );
+      } finally {
+        if (mountedRef.current) setQueueBusy(false);
+      }
+    },
+    [editingQueueText, onNotify, session.id, session.tool],
+  );
+
+  const handleDeleteQueuedPrompt = useCallback(
+    async (itemId: string) => {
+      if (typeof gatoIpc.deleteQueuedPrompt !== "function") return;
+      const targetId = session.id;
+      setQueueBusy(true);
+      try {
+        await gatoIpc.deleteQueuedPrompt(targetId, itemId);
+        if (mountedRef.current && sessionIdRef.current === targetId) {
+          setPromptQueue((prev) => prev.filter((it) => it.id !== itemId));
+          if (editingQueueId === itemId) {
+            setEditingQueueId(null);
+            setEditingQueueText("");
+          }
+        }
+      } catch (err) {
+        onNotify(
+          `Failed to delete queued prompt: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          session.tool,
+        );
+      } finally {
+        if (mountedRef.current) setQueueBusy(false);
+      }
+    },
+    [editingQueueId, onNotify, session.id, session.tool],
+  );
+
+  const handleMergeSendQueue = useCallback(async () => {
+    if (queueBusy || typeof gatoIpc.mergeSendPromptQueue !== "function") return;
+    const targetId = session.id;
+    setQueueBusy(true);
+    try {
+      await gatoIpc.mergeSendPromptQueue(targetId);
+      if (mountedRef.current && sessionIdRef.current === targetId) {
+        setPromptQueue([]);
+        setEditingQueueId(null);
+        setEditingQueueText("");
+      }
+      onNotify("Merged and sent queued prompts", "success", session.tool);
+      void fetchTimeline();
+    } catch (err) {
+      onNotify(
+        `Failed to send queued prompts: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+        session.tool,
+      );
+    } finally {
+      if (mountedRef.current) setQueueBusy(false);
+    }
+  }, [fetchTimeline, onNotify, queueBusy, session.id, session.tool]);
+
+  // Workspace Checkpoint Actions (#14)
+  const handleCreateManualCheckpoint = useCallback(async () => {
+    if (
+      checkpointBusy ||
+      typeof gatoIpc.createWorkspaceCheckpoint !== "function"
+    ) {
+      return;
+    }
+    const targetId = session.id;
+    setCheckpointBusy(true);
+    try {
+      const label = checkpointLabel.trim() || "Manual checkpoint";
+      const res = await gatoIpc.createWorkspaceCheckpoint(targetId, label);
+      if (mountedRef.current && sessionIdRef.current === targetId) {
+        if (res?.checkpoint) {
+          setCheckpoints((prev) => [
+            res.checkpoint,
+            ...prev.filter((c) => c.id !== res.checkpoint.id),
+          ]);
+        } else {
+          void refreshCheckpoints(targetId);
+        }
+        setCheckpointLabel("");
+      }
+      onNotify(`Saved workspace checkpoint "${label}"`, "success", session.tool);
+    } catch (err) {
+      onNotify(
+        `Failed to create checkpoint: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+        session.tool,
+      );
+    } finally {
+      if (mountedRef.current) setCheckpointBusy(false);
+    }
+  }, [
+    checkpointBusy,
+    checkpointLabel,
+    onNotify,
+    refreshCheckpoints,
+    session.id,
+    session.tool,
+  ]);
+
+  const handleRestoreCheckpoint = useCallback(
+    async (checkpointId: string) => {
+      if (
+        checkpointBusy ||
+        typeof gatoIpc.restoreWorkspaceCheckpoint !== "function"
+      ) {
+        return;
+      }
+      const targetId = session.id;
+      setCheckpointBusy(true);
+      try {
+        const res = await gatoIpc.restoreWorkspaceCheckpoint(
+          targetId,
+          checkpointId,
+        );
+        if (mountedRef.current && sessionIdRef.current === targetId) {
+          setConfirmRestoreId(null);
+          setCheckpointsOpen(false);
+        }
+        const restoredCount = res?.restored_files ?? 0;
+        onNotify(
+          `Rewound workspace (${restoredCount} ${restoredCount === 1 ? "file" : "files"} restored)`,
+          "success",
+          session.tool,
+        );
+        onRefreshSessions?.();
+      } catch (err) {
+        onNotify(
+          `Failed to restore checkpoint: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          session.tool,
+        );
+      } finally {
+        if (mountedRef.current) setCheckpointBusy(false);
+      }
+    },
+    [checkpointBusy, onNotify, onRefreshSessions, session.id, session.tool],
   );
 
   const handleSelectSlashCommand = useCallback(
@@ -4882,13 +5512,103 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     </div>
   ) : null;
 
+  const usageDisplay = useMemo(() => {
+    if (!usageSummary) return null;
+    const totalTokens =
+      (usageSummary.input_tokens || 0) + (usageSummary.output_tokens || 0);
+    const computedPct =
+      typeof usageSummary.context_pct === "number" &&
+      Number.isFinite(usageSummary.context_pct)
+        ? Math.max(0, Math.min(100, Math.round(usageSummary.context_pct)))
+        : typeof usageSummary.context_used === "number" &&
+            typeof usageSummary.context_limit === "number" &&
+            usageSummary.context_limit > 0
+          ? Math.max(
+              0,
+              Math.min(
+                100,
+                Math.round(
+                  (usageSummary.context_used / usageSummary.context_limit) * 100,
+                ),
+              ),
+            )
+          : null;
+    const hasCost =
+      typeof usageSummary.cost_usd === "number" &&
+      Number.isFinite(usageSummary.cost_usd) &&
+      usageSummary.cost_usd > 0;
+    if (totalTokens <= 0 && computedPct === null && !hasCost) {
+      return null;
+    }
+    const ringPct = computedPct ?? 0;
+    const ringColor =
+      ringPct >= 90
+        ? "var(--gato-error)"
+        : ringPct >= 70
+          ? "var(--gato-waiting)"
+          : "var(--gato-accent)";
+    const tooltipParts: string[] = [];
+    if (usageSummary.model) tooltipParts.push(`Model: ${usageSummary.model}`);
+    if (computedPct !== null) {
+      const usedLabel =
+        usageSummary.context_used != null && usageSummary.context_limit != null
+          ? `${formatCompactTokens(usageSummary.context_used)} / ${formatCompactTokens(usageSummary.context_limit)}`
+          : `${computedPct}%`;
+      tooltipParts.push(`Context: ${usedLabel} (${computedPct}%)`);
+    }
+    if (totalTokens > 0) {
+      tooltipParts.push(
+        `Tokens: ${formatCompactTokens(usageSummary.input_tokens)} in / ${formatCompactTokens(usageSummary.output_tokens)} out`,
+      );
+    }
+    if (usageSummary.cache_read_tokens) {
+      tooltipParts.push(
+        `Cache read: ${formatCompactTokens(usageSummary.cache_read_tokens)}`,
+      );
+    }
+    if (hasCost) {
+      tooltipParts.push(`Cost: $${usageSummary.cost_usd!.toFixed(2)}`);
+    }
+    return {
+      totalTokens,
+      pct: computedPct,
+      ringPct,
+      ringColor,
+      costLabel: hasCost ? `$${usageSummary.cost_usd!.toFixed(2)}` : null,
+      tooltip: tooltipParts.join(" · "),
+    };
+  }, [usageSummary]);
+
+  const showChatDropOverlay = dragActive || isNativeChatDropActive;
+  const isAgentBusyForQueue = isLiveRunning || isThinking;
+
   return (
     <div
       data-testid="session-chat-pane"
       data-chat-source={timelineMeta?.source ?? "loading"}
+      data-drop-target="chat"
+      data-drop-session-id={session.id}
+      data-drop-active={isActive ? "true" : "false"}
+      onDragEnter={handleComposerDragEnter}
+      onDragOver={handleComposerDragOver}
+      onDragLeave={handleComposerDragLeave}
+      onDrop={handleComposerDrop}
       className="relative flex flex-1 min-w-0 min-h-0 flex-col overflow-hidden"
       style={{ backgroundColor: "var(--gato-bg)" }}
     >
+      {/* Solid-Opaque Native/HTML5 File Drop Overlay */}
+      {showChatDropOverlay && (
+        <div
+          data-testid="chat-drop-overlay"
+          className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-[var(--gato-accent)] bg-[var(--gato-surface)]"
+          style={{ opacity: 0.94 }}
+        >
+          <div className="liquid-glass-pill flex items-center gap-2.5 rounded-full px-4 py-2 text-xs font-medium text-[var(--gato-text)]">
+            <Upload className="h-4 w-4 text-[var(--gato-accent)]" />
+            <span>Drop files to attach to chat</span>
+          </div>
+        </div>
+      )}
       {/* ================================================================== */}
       {/* Whisper-Quiet Floating Top-Right Utility Cluster                   */}
       {/* ================================================================== */}
@@ -5050,7 +5770,182 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               </span>
             )}
           </button>
+
+          {!isBlockedRemoteSshSession(session) && (
+            <>
+              <span
+                aria-hidden="true"
+                className="mx-0.5 h-3.5 w-px bg-[rgb(var(--gato-border-rgb)/0.24)]"
+              />
+              <button
+                type="button"
+                data-testid="workspace-checkpoints-btn"
+                onClick={() => {
+                  setCheckpointsOpen((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setConfirmRestoreId(null);
+                      void refreshCheckpoints(session.id);
+                    }
+                    return next;
+                  });
+                }}
+                aria-label="Workspace checkpoints"
+                aria-pressed={checkpointsOpen}
+                title="Workspace checkpoints & Rewind + Restore Workspace Files"
+                className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                  checkpointsOpen
+                    ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
+                    : "text-[var(--gato-dimmed)] hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)]"
+                }`}
+              >
+                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                {!compact && !searchOpen && (
+                  <span className="hidden sm:inline">Rewind</span>
+                )}
+                {checkpoints.length > 0 && (
+                  <span
+                    data-testid="workspace-checkpoints-count"
+                    className="rounded-full bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
+                  >
+                    {checkpoints.length}
+                  </span>
+                )}
+              </button>
+            </>
+          )}
         </div>
+
+        {/* Workspace Checkpoints & Rewind Popover (#14) */}
+        {checkpointsOpen && (
+          <div
+            data-testid="workspace-checkpoints-popover"
+            className="liquid-glass-menu pointer-events-auto absolute top-full right-0 mt-1.5 w-80 max-w-[90vw] rounded-2xl p-3 text-xs"
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold uppercase tracking-wider text-[var(--gato-text)]">
+                <RotateCcw className="h-3.5 w-3.5 text-[var(--gato-accent)]" />
+                <span>Workspace Checkpoints</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close checkpoints"
+                onClick={() => {
+                  setCheckpointsOpen(false);
+                  setConfirmRestoreId(null);
+                }}
+                className="rounded-md p-0.5 text-[var(--gato-hint)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="mb-2.5 flex items-center gap-1.5">
+              <input
+                type="text"
+                value={checkpointLabel}
+                onChange={(e) => setCheckpointLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleCreateManualCheckpoint();
+                  }
+                }}
+                disabled={checkpointBusy}
+                placeholder="Snapshot label (optional)…"
+                aria-label="Checkpoint label"
+                className="min-w-0 flex-1 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-1 text-[11.5px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+              />
+              <button
+                type="button"
+                data-testid="create-checkpoint-btn"
+                disabled={checkpointBusy}
+                onClick={() => void handleCreateManualCheckpoint()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[var(--gato-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--gato-bg)] transition-opacity hover:opacity-90 cursor-pointer disabled:opacity-50"
+              >
+                <Save className="h-3 w-3" />
+                <span>Save</span>
+              </button>
+            </div>
+
+            {checkpoints.length === 0 ? (
+              <p className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-3 py-2.5 text-[11px] text-[var(--gato-dimmed)]">
+                No checkpoints saved yet. Snapshots are captured automatically before sending prompts or on demand.
+              </p>
+            ) : (
+              <div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
+                {checkpoints.map((cp) => {
+                  const confirming = confirmRestoreId === cp.id;
+                  return (
+                    <div
+                      key={cp.id}
+                      data-testid="workspace-checkpoint-item"
+                      className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium text-[var(--gato-text)]">
+                            {cp.label || "Workspace snapshot"}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[var(--gato-hint)]">
+                            <span>{cp.tree_sha.slice(0, 7)}</span>
+                            <span>·</span>
+                            <span>
+                              {cp.dirty_files}{" "}
+                              {cp.dirty_files === 1 ? "file" : "files"}
+                            </span>
+                            {cp.created_at && (
+                              <>
+                                <span>·</span>
+                                <span>{formatTurnTime(cp.created_at)}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="mt-2 flex items-center justify-end gap-1.5">
+                        {confirming ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRestoreId(null)}
+                              disabled={checkpointBusy}
+                              className="rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 text-[10.5px] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="confirm-restore-checkpoint-btn"
+                              disabled={checkpointBusy}
+                              onClick={() => void handleRestoreCheckpoint(cp.id)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[var(--gato-waiting)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--gato-bg)] cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>Confirm Restore</span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="restore-checkpoint-btn"
+                            disabled={checkpointBusy}
+                            onClick={() => setConfirmRestoreId(cp.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[rgb(var(--gato-accent-rgb)/0.38)] bg-[rgb(var(--gato-accent-rgb)/0.14)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--gato-accent)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.22)] cursor-pointer disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>Rewind + Restore Workspace Files</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* ================================================================== */}
@@ -5416,15 +6311,122 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
             </div>
           )}
 
+          {/* Inline Editable Prompt Queue Drawer (#3) */}
+          {promptQueue.length > 0 && (
+            <div
+              data-testid="prompt-queue-drawer"
+              className="pointer-events-auto mb-2.5 rounded-2xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-3.5 py-2.5"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold uppercase tracking-wider text-[var(--gato-text)]">
+                  <ListOrdered className="h-3.5 w-3.5 text-[var(--gato-accent)]" />
+                  <span>Queued Prompts ({promptQueue.length})</span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="prompt-queue-merge-send"
+                  disabled={queueBusy}
+                  onClick={() => void handleMergeSendQueue()}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--gato-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--gato-bg)] transition-opacity hover:opacity-90 cursor-pointer disabled:opacity-50"
+                >
+                  <Send className="h-3 w-3" />
+                  <span>Send all</span>
+                </button>
+              </div>
+              <div className="space-y-1.5">
+                {promptQueue.map((item, idx) => {
+                  const isEditing = editingQueueId === item.id;
+                  return (
+                    <div
+                      key={item.id}
+                      data-testid="prompt-queue-item"
+                      className="flex items-start gap-2 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-1.5 text-xs"
+                    >
+                      <span className="mt-0.5 shrink-0 font-mono text-[10px] font-semibold text-[var(--gato-hint)]">
+                        #{idx + 1}
+                      </span>
+                      {isEditing ? (
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="Edit queued prompt"
+                            value={editingQueueText}
+                            onChange={(e) => setEditingQueueText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleSaveQueuedPrompt(item.id);
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setEditingQueueId(null);
+                                setEditingQueueText("");
+                              }
+                            }}
+                            className="min-w-0 flex-1 rounded-lg border border-[var(--gato-accent)] bg-[var(--gato-surface)] px-2 py-0.5 text-xs text-[var(--gato-text)] outline-none"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Save queued prompt"
+                            disabled={queueBusy || !editingQueueText.trim()}
+                            onClick={() => void handleSaveQueuedPrompt(item.id)}
+                            className="rounded-md bg-[var(--gato-accent)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--gato-bg)] cursor-pointer disabled:opacity-50"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Cancel edit"
+                            onClick={() => {
+                              setEditingQueueId(null);
+                              setEditingQueueText("");
+                            }}
+                            className="rounded-md p-0.5 text-[var(--gato-hint)] hover:text-[var(--gato-text)] cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <p className="min-w-0 flex-1 break-words text-[12px] leading-snug text-[var(--gato-text)]">
+                            {item.prompt}
+                          </p>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              aria-label="Edit queued prompt"
+                              disabled={queueBusy}
+                              onClick={() => {
+                                setEditingQueueId(item.id);
+                                setEditingQueueText(item.prompt);
+                              }}
+                              className="rounded-md p-1 text-[var(--gato-hint)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer disabled:opacity-50"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Delete queued prompt"
+                              disabled={queueBusy}
+                              onClick={() => void handleDeleteQueuedPrompt(item.id)}
+                              className="rounded-md p-1 text-[var(--gato-hint)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-error)] cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Solid Elevated Composer */}
           <div
             data-thinking={isThinking && !isWaitingForInput ? "true" : undefined}
-            onDragEnter={handleComposerDragEnter}
-            onDragOver={handleComposerDragOver}
-            onDragLeave={handleComposerDragLeave}
-            onDrop={handleComposerDrop}
             className={`liquid-glass-composer pointer-events-auto relative rounded-[22px] ${
-              dragActive
+              showChatDropOverlay
                 ? "!border-[var(--gato-accent)] ring-2 ring-[rgb(var(--gato-accent-rgb)/0.3)]"
                 : ""
             }`}
@@ -5636,37 +6638,61 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               </div>
             )}
 
-            {/* Attached Image Chips */}
+            {/* Attached Image & Arbitrary File Chips */}
             {attachedImages.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.18)] px-4 pt-3 pb-2">
-                {attachedImages.map((img) => (
-                  <div
-                    key={img.id}
-                    data-testid="composer-image-chip"
-                    className="inline-flex max-w-[200px] items-center gap-1.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] p-1 pr-2 text-[11px] text-[var(--gato-text)]"
-                  >
-                    <img
-                      src={img.previewUrl}
-                      alt={img.name}
-                      className="h-5 w-5 shrink-0 rounded-full object-cover"
-                    />
-                    <span className="truncate font-mono text-[10.5px]">
-                      {img.name}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={`Remove ${img.name}`}
-                      onClick={() =>
-                        setAttachedImages((prev) =>
-                          prev.filter((item) => item.id !== img.id),
-                        )
+              <div
+                data-testid="composer-attachments-bar"
+                className="flex flex-wrap items-center gap-2 border-b border-[rgb(var(--gato-border-rgb)/0.18)] px-4 pt-3 pb-2"
+              >
+                {attachedImages.map((att) => {
+                  const sizeLabel = formatFileSize(att.size);
+                  const showThumb = Boolean(att.isImage && att.previewUrl);
+                  return (
+                    <div
+                      key={att.id}
+                      data-testid={
+                        att.isImage
+                          ? "composer-image-chip"
+                          : "composer-file-chip"
                       }
-                      className="shrink-0 rounded-full p-0.5 text-[var(--gato-hint)] hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                      data-attachment-kind={att.isImage ? "image" : "file"}
+                      title={att.relativePath || att.stagedPath || att.name}
+                      className="inline-flex max-w-[240px] items-center gap-1.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.26)] bg-[var(--gato-bg)] p-1 pr-2 text-[11px] text-[var(--gato-text)]"
                     >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                ))}
+                      {showThumb ? (
+                        <img
+                          src={att.previewUrl}
+                          alt={att.name}
+                          className="h-5 w-5 shrink-0 rounded-full object-cover"
+                        />
+                      ) : (
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--gato-surface)]">
+                          {renderAttachmentIcon(att)}
+                        </span>
+                      )}
+                      <span className="truncate font-mono text-[10.5px]">
+                        {att.name}
+                      </span>
+                      {sizeLabel && (
+                        <span className="shrink-0 font-mono text-[9.5px] text-[var(--gato-hint)]">
+                          {sizeLabel}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Remove ${att.name}`}
+                        onClick={() =>
+                          setAttachedImages((prev) =>
+                            prev.filter((item) => item.id !== att.id),
+                          )
+                        }
+                        className="shrink-0 rounded-full p-0.5 text-[var(--gato-hint)] hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -5683,8 +6709,8 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                 onKeyDown={handleComposerKeyDown}
                 onPaste={handleComposerPaste}
                 placeholder={
-                  dragActive
-                    ? "Drop images or files to attach…"
+                  showChatDropOverlay
+                    ? "Drop files to attach to chat…"
                     : `Message ${session.title}…`
                 }
                 aria-label="Message agent"
@@ -5698,9 +6724,9 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               <div className="flex min-w-0 items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => void handlePickUploadFiles()}
                   aria-label="Attach image or file"
-                  title="Attach image, PDF, video, or file"
+                  title="Attach any file (images, PDFs, code, CSV, JSON, docs…)"
                   className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
                 >
                   <Plus className="h-4 w-4" />
@@ -5715,6 +6741,58 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                 >
                   <AtSign className="h-3.5 w-3.5" />
                 </button>
+
+                {/* Live Context Window Ring + Token/Cost Pill (#3) */}
+                {usageDisplay && (
+                  <span
+                    data-testid="session-usage-pill"
+                    title={usageDisplay.tooltip}
+                    className="ml-1 inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--gato-dimmed)] select-none"
+                  >
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 16 16"
+                      aria-hidden="true"
+                      className="shrink-0 -rotate-90"
+                    >
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r="6"
+                        fill="none"
+                        stroke="var(--gato-border-subtle)"
+                        strokeWidth="2.2"
+                      />
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r="6"
+                        fill="none"
+                        stroke={usageDisplay.ringColor}
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeDasharray={37.7}
+                        strokeDashoffset={
+                          37.7 - (37.7 * usageDisplay.ringPct) / 100
+                        }
+                      />
+                    </svg>
+                    {usageDisplay.pct !== null && (
+                      <span className="font-semibold text-[var(--gato-text)]">
+                        {usageDisplay.pct}%
+                      </span>
+                    )}
+                    {usageDisplay.totalTokens > 0 && (
+                      <span>{formatCompactTokens(usageDisplay.totalTokens)}</span>
+                    )}
+                    {usageDisplay.costLabel && (
+                      <span className="text-[var(--gato-hint)]">
+                        {usageDisplay.costLabel}
+                      </span>
+                    )}
+                  </span>
+                )}
 
                 {isThinking && !isWaitingForInput && (
                   <span
@@ -5735,9 +6813,9 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
 
                 <input
                   ref={fileInputRef}
+                  data-testid="composer-file-input"
                   type="file"
                   multiple
-                  accept="image/*,.pdf,.mp4,.mov,.webm"
                   onChange={handleFileInputChange}
                   className="hidden"
                   aria-hidden="true"
@@ -5746,6 +6824,21 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               </div>
 
               <div className="flex items-center gap-2">
+                {isAgentBusyForQueue && canSubmit && (
+                  <button
+                    type="button"
+                    data-testid="composer-queue-btn"
+                    disabled={queueBusy}
+                    onClick={() => void handleEnqueueDraft()}
+                    aria-label="Queue prompt"
+                    title="Queue this prompt to edit or merge-send while the agent finishes"
+                    className="inline-flex h-[30px] items-center gap-1 rounded-full border border-[rgb(var(--gato-accent-rgb)/0.45)] bg-[rgb(var(--gato-accent-rgb)/0.14)] px-2.5 text-[11.5px] font-medium text-[var(--gato-accent)] transition-colors hover:bg-[rgb(var(--gato-accent-rgb)/0.24)] cursor-pointer disabled:opacity-50"
+                  >
+                    <ListOrdered className="h-3.5 w-3.5" />
+                    <span>Queue</span>
+                  </button>
+                )}
+
                 {showStopButton && (
                   <button
                     type="button"

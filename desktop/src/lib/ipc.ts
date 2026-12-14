@@ -5,6 +5,7 @@
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { ensureNativeDragDropBridge } from "./chatAttachments";
 
 // ============================================================================
 // Wire Types
@@ -94,6 +95,9 @@ export interface GatoSession {
   swarm_active?: boolean;
   remote_machine_host?: string | null;
   remote_session_id?: string | null;
+  comment?: string | null;
+  workspace_status?: string | null;
+  hibernated?: boolean;
 }
 
 export interface RemoteMachineStatus {
@@ -547,6 +551,67 @@ export interface AcpPromptImage {
   dataBase64: string;
   mimeType: string;
   name?: string;
+  kind?: "image" | "resource";
+  path?: string;
+}
+
+export interface PasteImageResult {
+  path: string;
+}
+
+export interface StagedFileResult {
+  path: string;
+  relative_path: string;
+  name: string;
+  size: number;
+  mime: string;
+  is_image: boolean;
+}
+
+export interface PromptQueueItem {
+  id: string;
+  prompt: string;
+  created_at?: string;
+}
+
+export interface PromptQueueResponse {
+  items: PromptQueueItem[];
+}
+
+export interface EnqueuePromptResponse {
+  item: PromptQueueItem;
+}
+
+export interface SessionUsageSummary {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  context_used?: number;
+  context_limit?: number;
+  context_pct?: number;
+  cost_usd?: number;
+  model?: string;
+}
+
+export interface WorkspaceCheckpoint {
+  id: string;
+  tree_sha: string;
+  label: string;
+  created_at: string;
+  dirty_files: number;
+}
+
+export interface WorkspaceCheckpointsResponse {
+  checkpoints: WorkspaceCheckpoint[];
+}
+
+export interface CreateWorkspaceCheckpointResponse {
+  checkpoint: WorkspaceCheckpoint;
+}
+
+export interface RestoreWorkspaceCheckpointResponse {
+  ok: boolean;
+  restored_files: number;
 }
 
 export interface SideQuestionHistoryTurn {
@@ -631,7 +696,55 @@ export const gatoIpc = {
   sendSessionInput: (id: string, message: string, revive = true) =>
     invoke<unknown>("send_session_input", { id, message, revive }),
   pasteSessionImage: (id: string, dataBase64: string, mime = "image/png") =>
-    invoke<unknown>("paste_session_image", { id, dataBase64, mime }),
+    invoke<PasteImageResult>("paste_session_image", { id, dataBase64, mime }),
+  stageLocalFiles: (sessionId: string, paths: string[]) =>
+    invoke<StagedFileResult[]>("stage_local_files", { sessionId, paths }),
+  uploadSessionFile: (
+    sessionId: string,
+    filename: string,
+    dataBase64: string,
+    mime?: string,
+  ) =>
+    invoke<StagedFileResult>("upload_session_file", {
+      sessionId,
+      filename,
+      mime,
+      dataBase64,
+    }),
+  pickUploadFiles: () => invoke<string[]>("pick_upload_files"),
+
+  listPromptQueue: (sessionId: string) =>
+    invoke<PromptQueueResponse>("list_prompt_queue", { sessionId }),
+  enqueuePrompt: (sessionId: string, prompt: string) =>
+    invoke<EnqueuePromptResponse>("enqueue_prompt", { sessionId, prompt }),
+  updateQueuedPrompt: (sessionId: string, itemId: string, prompt: string) =>
+    invoke<{ ok: boolean }>("update_queued_prompt", {
+      sessionId,
+      itemId,
+      prompt,
+    }),
+  deleteQueuedPrompt: (sessionId: string, itemId: string) =>
+    invoke<{ ok: boolean }>("delete_queued_prompt", { sessionId, itemId }),
+  mergeSendPromptQueue: (sessionId: string) =>
+    invoke<{ ok: boolean }>("merge_send_prompt_queue", { sessionId }),
+
+  getSessionUsage: (sessionId: string) =>
+    invoke<SessionUsageSummary>("get_session_usage", { sessionId }),
+
+  listWorkspaceCheckpoints: (sessionId: string) =>
+    invoke<WorkspaceCheckpointsResponse>("list_workspace_checkpoints", {
+      sessionId,
+    }),
+  createWorkspaceCheckpoint: (sessionId: string, label?: string) =>
+    invoke<CreateWorkspaceCheckpointResponse>("create_workspace_checkpoint", {
+      sessionId,
+      label,
+    }),
+  restoreWorkspaceCheckpoint: (sessionId: string, checkpointId: string) =>
+    invoke<RestoreWorkspaceCheckpointResponse>("restore_workspace_checkpoint", {
+      sessionId,
+      checkpointId,
+    }),
   listSessionFiles: (id: string) =>
     invoke<SessionFilesResponse>("list_session_files", { id }),
   readSessionFile: (id: string, path: string) =>
@@ -796,3 +909,6 @@ export const gatoIpc = {
       cb(e.payload)
     ),
 };
+
+// Auto-initialize singleton Tauri v2 native drag-and-drop router (no-op in jsdom/browser)
+ensureNativeDragDropBridge();

@@ -5,7 +5,15 @@
  * detection, and Orca-style drag-and-drop image/file injection.
  */
 
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -13,9 +21,12 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import type { WebglAddon } from "@xterm/addon-webgl";
 import {
   AlertCircle,
+  Folder,
   Image as ImageIcon,
   Play,
+  Radio,
   RefreshCw,
+  RotateCcw,
   Terminal as TerminalIcon,
   Upload,
 } from "lucide-react";
@@ -26,6 +37,24 @@ import {
   type PtyPaneKind,
   type ThemePalette,
 } from "../lib/ipc";
+import {
+  GATO_RESET_TERMINAL_EVENT,
+  GATO_STAGE_DROPPED_FILES_EVENT,
+  RESET_TERMINAL_SEQUENCE,
+  extractStagedPathFromPasteResult,
+  formatCompactCwd,
+  getNativeDragHoverSnapshot,
+  isBlockedRemoteSshSession,
+  parseOsc133Event,
+  parseOsc7501Status,
+  parseOsc7Cwd,
+  parseOsc9Progress,
+  subscribeNativeDragHover,
+  type Osc7501Status,
+  type Osc9ProgressState,
+  type ResetTerminalDetail,
+  type StageDroppedFilesDetail,
+} from "../lib/chatAttachments";
 import {
   buildTerminalFontStack,
   clampTerminalFontSize,
@@ -92,6 +121,15 @@ export interface TerminalPaneProps {
   /** Optional command queued by `▶ Run` or `@path` insert to write once attached. */
   pendingCommand?: PendingTerminalCommand | null;
   onPendingCommandConsumed?: (id: number) => void;
+  /** Optional override to force displaying the Local Echo toggle pill. */
+  showLocalEchoToggle?: boolean;
+}
+
+interface SlotOscState {
+  cwd: string | null;
+  lastExitCode: number | null;
+  progress: Osc9ProgressState | null;
+  agentStatus: Osc7501Status | null;
 }
 
 type SlotConnectionState = "connecting" | "connected" | "paused" | "exited" | "error";
@@ -150,6 +188,7 @@ interface LiveSlotRuntime {
   stale: boolean;
   lastCols: number;
   lastRows: number;
+  localEchoCount: number;
   disposed: boolean;
 }
 
@@ -543,6 +582,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   onRefreshSessions,
   pendingCommand,
   onPendingCommandConsumed,
+  showLocalEchoToggle,
 }) => {
   const prevSessionStatusRef = useRef<{ slotKey: string; status: string }>({
     slotKey: `${session.id}:${paneKind}`,
@@ -591,9 +631,54 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   const { settings: fontSettings, updateSettings: updateFontSettings } =
     useFontSettings();
   const [slotStatuses, setSlotStatuses] = useState<Record<string, SlotStatusInfo>>({});
+  const [slotOscStates, setSlotOscStates] = useState<Record<string, SlotOscState>>({});
+  const [localEchoEnabled, setLocalEchoEnabled] = useState(false);
   const [showConnectingOverlay, setShowConnectingOverlay] = useState(false);
   const [zoomToast, setZoomToast] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+
+  const localEchoEnabledRef = useRef(localEchoEnabled);
+  localEchoEnabledRef.current = localEchoEnabled;
+  const lastExitToastAtRef = useRef<number>(0);
+
+  const nativeDragHover = useSyncExternalStore(
+    subscribeNativeDragHover,
+    getNativeDragHoverSnapshot,
+    getNativeDragHoverSnapshot,
+  );
+  const isNativeTerminalDropActive =
+    nativeDragHover.active &&
+    nativeDragHover.target === "terminal" &&
+    nativeDragHover.sessionId === session.id;
+  const showTerminalDropOverlay = dragActive || isNativeTerminalDropActive;
+  const isSshTerminal = Boolean(session.ssh_host || session.remote_machine_host);
+
+  const updateSlotOsc = useCallback(
+    (slotKey: string, updater: (prev: SlotOscState) => SlotOscState) => {
+      setSlotOscStates((prev) => {
+        const cur: SlotOscState = prev[slotKey] ?? {
+          cwd: null,
+          lastExitCode: null,
+          progress: null,
+          agentStatus: null,
+        };
+        const next = updater(cur);
+        if (
+          next.cwd === cur.cwd &&
+          next.lastExitCode === cur.lastExitCode &&
+          next.progress?.state === cur.progress?.state &&
+          next.progress?.percent === cur.progress?.percent &&
+          next.agentStatus?.state === cur.agentStatus?.state &&
+          next.agentStatus?.blocked === cur.agentStatus?.blocked &&
+          next.agentStatus?.msg === cur.agentStatus?.msg
+        ) {
+          return prev;
+        }
+        return { ...prev, [slotKey]: next };
+      });
+    },
+    [],
+  );
 
   const runtimesRef = useRef<Map<string, LiveSlotRuntime>>(new Map());
   const containerNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -873,8 +958,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     rt.pendingChunks = [];
     rt.pendingBytes = 0;
 
-    const merged = concatUint8Arrays(chunks, totalBytes);
-    if (merged.length > 0) {
+    const rawMerged = concatUint8Arrays(chunks, totalBytes);
+    let merged = rawMerged;
+    if (rt.localEchoCount > 0 && rawMerged.length > 0) {
+      // Reconcile optimistic dim local echo right before painting authoritative PTY bytes
+      const eraseSeq = "\b \b".repeat(rt.localEchoCount);
+      rt.localEchoCount = 0;
+      const eraseBytes = new TextEncoder().encode(eraseSeq);
+      merged = concatUint8Arrays(
+        [eraseBytes, rawMerged],
+        eraseBytes.length + rawMerged.length,
+      );
+    }
+    if (rawMerged.length > 0) {
       rt.hasTerminalOutput = true;
     }
     const shouldPinAfterWrite =
@@ -1489,6 +1585,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         stale: false,
         lastCols: 100,
         lastRows: 30,
+        localEchoCount: 0,
         disposed: false,
       };
 
@@ -1560,11 +1657,95 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
             })
           : null;
 
+      const oscDisposables: Array<{ dispose: () => void }> = [];
+      if (term.parser && typeof term.parser.registerOscHandler === "function") {
+        // OSC 7: live working directory (`file://host/path`)
+        oscDisposables.push(
+          term.parser.registerOscHandler(7, (data: string) => {
+            if (newRuntime.disposed) return false;
+            const parsedCwd = parseOsc7Cwd(data);
+            if (parsedCwd) {
+              updateSlotOsc(newRuntime.slotKey, (prev) => ({
+                ...prev,
+                cwd: parsedCwd,
+              }));
+            }
+            return true;
+          }),
+        );
+
+        // OSC 133: shell integration prompt/command boundaries & exit code
+        oscDisposables.push(
+          term.parser.registerOscHandler(133, (data: string) => {
+            if (newRuntime.disposed) return false;
+            const ev = parseOsc133Event(data);
+            if (!ev) return false;
+            if (ev.kind === "C") {
+              updateSlotOsc(newRuntime.slotKey, (prev) => ({
+                ...prev,
+                lastExitCode: null,
+              }));
+            } else if (ev.kind === "D" && ev.exitCode !== undefined) {
+              const code = ev.exitCode;
+              updateSlotOsc(newRuntime.slotKey, (prev) => ({
+                ...prev,
+                lastExitCode: code,
+              }));
+              const now = Date.now();
+              if (code !== 0 && now - lastExitToastAtRef.current > 2500) {
+                lastExitToastAtRef.current = now;
+                onNotifyRef.current?.(
+                  `Command exited with status ${code}`,
+                  "error",
+                  sessionToolRef.current,
+                );
+              }
+            }
+            return true;
+          }),
+        );
+
+        // OSC 9;4: ConEmu/Windows Terminal/Ghostty progress bar
+        oscDisposables.push(
+          term.parser.registerOscHandler(9, (data: string) => {
+            if (newRuntime.disposed) return false;
+            const prog = parseOsc9Progress(data);
+            if (!prog) return false;
+            updateSlotOsc(newRuntime.slotKey, (prev) => ({
+              ...prev,
+              progress: prog.state === 0 ? null : prog,
+            }));
+            return true;
+          }),
+        );
+
+        // OSC 7501: Orca Program Status Protocol (structured agent status)
+        oscDisposables.push(
+          term.parser.registerOscHandler(7501, (data: string) => {
+            if (newRuntime.disposed) return false;
+            const parsed = parseOsc7501Status(data);
+            if (!parsed) return true;
+            updateSlotOsc(newRuntime.slotKey, (prev) => ({
+              ...prev,
+              agentStatus: parsed.state === "clear" ? null : parsed,
+            }));
+            return true;
+          }),
+        );
+      }
+
       newRuntime.cleanupListeners = () => {
         container.removeEventListener("wheel", onUserScrollIntent);
         container.removeEventListener("touchmove", onUserScrollIntent);
         container.removeEventListener("keydown", onKeyDownScrollIntent);
         scrollDisposable?.dispose();
+        for (const d of oscDisposables) {
+          try {
+            d.dispose();
+          } catch {
+            // ignore
+          }
+        }
       };
 
       term.onData((data) => {
@@ -1572,6 +1753,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           void gatoIpc.ptyWrite(newRuntime.ptyKey, data).catch(() => {
             // handled via exited event if disconnected
           });
+          // Optional lightweight optimistic dim local echo for high-RTT SSH panes
+          // (never writes into alternate screen TUIs; reconciled on next PTY output).
+          const bufType = (
+            newRuntime.term.buffer?.active as { type?: string } | undefined
+          )?.type;
+          if (localEchoEnabledRef.current && bufType !== "alternate") {
+            // eslint-disable-next-line no-control-regex
+            if (data.length > 0 && !/[\x00-\x1f\x7f]/.test(data)) {
+              const charCount = [...data].length;
+              newRuntime.localEchoCount += charCount;
+              newRuntime.term.write(`\x1b[2m${data}\x1b[0m`);
+            } else if (
+              (data === "\x7f" || data === "\b") &&
+              newRuntime.localEchoCount > 0
+            ) {
+              newRuntime.localEchoCount -= 1;
+              newRuntime.term.write("\b \b");
+            } else if (
+              (data === "\r" ||
+                data === "\n" ||
+                data === "\x03" ||
+                data === "\x15") &&
+              newRuntime.localEchoCount > 0
+            ) {
+              const erase = "\b \b".repeat(newRuntime.localEchoCount);
+              newRuntime.localEchoCount = 0;
+              newRuntime.term.write(erase);
+            }
+          }
         }
       });
 
@@ -1630,7 +1840,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         });
       }
     }
-  }, [activeSlotKey, warmSlots, isActive, adjustFontSize, attachSlotPty, clearPendingWrites, fitAndPreserveScroll, flushPendingWrites]);
+  }, [activeSlotKey, warmSlots, isActive, adjustFontSize, attachSlotPty, clearPendingWrites, fitAndPreserveScroll, flushPendingWrites, updateSlotOsc]);
 
   // Attach WebGL strictly to the visible active slot and dispose it on hidden warm slots
   // so WKWebView never hits its WebGL context limit (max 1-2 contexts app-wide!).
@@ -1942,7 +2152,137 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     setSlotStatus,
   ]);
 
-  // Orca-style drag-and-drop images (pasteSessionImage) & files (shell-quoted path)
+  // Helper: write shell-quoted staged file paths directly into PTY (or fallback to sendSessionInput)
+  const writePathsToTerminal = useCallback(
+    async (paths: string[]): Promise<boolean> => {
+      const quoted = paths
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0)
+        .map(shellQuote);
+      if (quoted.length === 0) return false;
+      const rt = runtimesRef.current.get(activeSlotKey);
+      const payload = `${quoted.join(" ")} `;
+      if (rt?.ptyKey && rt.connected) {
+        await gatoIpc.ptyWrite(rt.ptyKey, payload);
+        rt.term.focus();
+        return true;
+      }
+      if (typeof gatoIpc.sendSessionInput === "function") {
+        await gatoIpc.sendSessionInput(session.id, quoted.join(" "), true);
+        return true;
+      }
+      return false;
+    },
+    [activeSlotKey, session.id],
+  );
+
+  // Reset Terminal: unwind wedged mouse/paste/alt-screen/Kitty modes + `term.reset()` (#5)
+  const handleResetTerminal = useCallback(async () => {
+    const rt = runtimesRef.current.get(activeSlotKey);
+    if (!rt || rt.disposed) return;
+    rt.localEchoCount = 0;
+    if (rt.ptyKey && rt.connected) {
+      try {
+        await gatoIpc.ptyWrite(rt.ptyKey, RESET_TERMINAL_SEQUENCE);
+      } catch {
+        // Continue with local terminal reset even if PTY write fails
+      }
+    }
+    rt.term.reset();
+    updateSlotOsc(rt.slotKey, (prev) => ({
+      ...prev,
+      progress: null,
+    }));
+    rt.term.focus();
+    onNotifyRef.current?.("Terminal reset", "info", sessionToolRef.current);
+  }, [activeSlotKey, updateSlotOsc]);
+
+  // Listen to global `gato:reset-terminal` window event (#13 Section C)
+  useEffect(() => {
+    const onResetEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<ResetTerminalDetail>).detail;
+      if (detail?.sessionId && detail.sessionId !== session.id) return;
+      if (!detail?.sessionId && !isActiveRef.current) return;
+      void handleResetTerminal();
+    };
+    window.addEventListener(GATO_RESET_TERMINAL_EVENT, onResetEvent);
+    return () => {
+      window.removeEventListener(GATO_RESET_TERMINAL_EVENT, onResetEvent);
+    };
+  }, [handleResetTerminal, session.id]);
+
+  // Listen to native Tauri drop routing (`gato:stage-dropped-files` -> terminal)
+  useEffect(() => {
+    const onStageDropped = (ev: Event) => {
+      const detail = (ev as CustomEvent<StageDroppedFilesDetail>).detail;
+      if (
+        !detail ||
+        detail.target !== "terminal" ||
+        detail.sessionId !== session.id ||
+        !Array.isArray(detail.paths) ||
+        detail.paths.length === 0
+      ) {
+        return;
+      }
+      void (async () => {
+        if (isBlockedRemoteSshSession(session)) {
+          onNotifyRef.current?.(
+            "File upload is not available for Remote SSH sessions",
+            "error",
+            sessionToolRef.current,
+          );
+          return;
+        }
+        let pathsToInsert = detail.paths;
+        if (typeof gatoIpc.stageLocalFiles === "function") {
+          try {
+            const staged = await gatoIpc.stageLocalFiles(
+              session.id,
+              detail.paths,
+            );
+            const resolved = (Array.isArray(staged) ? staged : [])
+              .map((s) => s?.path)
+              .filter((p): p is string => Boolean(p));
+            if (resolved.length > 0) {
+              pathsToInsert = resolved;
+            }
+          } catch {
+            // Fall back to shell-quoting local OS paths directly when daemon/stage unavailable
+          }
+        }
+        try {
+          const written = await writePathsToTerminal(pathsToInsert);
+          if (written) {
+            onNotifyRef.current?.(
+              `Inserted ${pathsToInsert.length} file ${pathsToInsert.length === 1 ? "path" : "paths"}`,
+              "info",
+              sessionToolRef.current,
+            );
+          }
+        } catch (err) {
+          onNotifyRef.current?.(
+            `Failed to insert path: ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+            sessionToolRef.current,
+          );
+        }
+      })();
+    };
+    window.addEventListener(GATO_STAGE_DROPPED_FILES_EVENT, onStageDropped);
+    return () => {
+      window.removeEventListener(
+        GATO_STAGE_DROPPED_FILES_EVENT,
+        onStageDropped,
+      );
+    };
+  }, [
+    session.id,
+    session.remote_machine_host,
+    session.ssh_host,
+    writePathsToTerminal,
+  ]);
+
+  // Orca-style drag-and-drop images (pasteSessionImage) & files (uploadSessionFile / shell-quoted path)
   const handleDragEnter = useCallback((e: React.DragEvent<HTMLDivElement>) => {
     if (!e.dataTransfer?.types?.includes("Files")) return;
     e.preventDefault();
@@ -1974,13 +2314,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (files.length === 0) return;
 
-      const rt = runtimesRef.current.get(activeSlotKey);
       let imageCount = 0;
       const injectedPaths: string[] = [];
 
       for (const file of files) {
         if (file.type.startsWith("image/")) {
-          if (session.ssh_host) {
+          if (isBlockedRemoteSshSession(session)) {
             onNotifyRef.current?.(
               "Image attachment is not available for Remote SSH sessions",
               "error",
@@ -1990,7 +2329,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           }
           try {
             const b64 = await readFileAsBase64(file);
-            await gatoIpc.pasteSessionImage(session.id, b64, file.type || "image/png");
+            const res = await gatoIpc.pasteSessionImage(
+              session.id,
+              b64,
+              file.type || "image/png"
+            );
+            const stagedPath = extractStagedPathFromPasteResult(res);
+            if (stagedPath) {
+              injectedPaths.push(stagedPath);
+            }
             imageCount += 1;
           } catch (err) {
             onNotifyRef.current?.(
@@ -2000,31 +2347,55 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
             );
           }
         } else {
-          const pathStr = extractDroppedFilePath(file);
-          if (pathStr) {
-            injectedPaths.push(shellQuote(pathStr));
+          const withPath = file as File & { path?: string };
+          if (
+            typeof withPath.path === "string" &&
+            withPath.path.trim().length > 0 &&
+            !session.remote_machine_host
+          ) {
+            injectedPaths.push(withPath.path.trim());
+          } else if (
+            !isBlockedRemoteSshSession(session) &&
+            typeof gatoIpc.uploadSessionFile === "function"
+          ) {
+            try {
+              const b64 = await readFileAsBase64(file);
+              const uploaded = await gatoIpc.uploadSessionFile(
+                session.id,
+                file.name || "file",
+                b64,
+                file.type || undefined
+              );
+              if (uploaded?.path) {
+                injectedPaths.push(uploaded.path);
+                continue;
+              }
+            } catch {
+              // Fallback to local file path/name
+            }
+            const fallbackPath = extractDroppedFilePath(file);
+            if (fallbackPath) injectedPaths.push(fallbackPath);
+          } else {
+            const pathStr = extractDroppedFilePath(file);
+            if (pathStr) {
+              injectedPaths.push(pathStr);
+            }
           }
         }
       }
 
-      if (imageCount > 0) {
-        onNotifyRef.current?.(
-          `Attached ${imageCount} ${imageCount === 1 ? "image" : "images"} to ${session.title}`,
-          "success",
-          sessionToolRef.current
-        );
-      }
-
-      if (injectedPaths.length > 0 && rt?.ptyKey && rt.connected) {
-        const text = `${injectedPaths.join(" ")} `;
+      if (injectedPaths.length > 0) {
         try {
-          await gatoIpc.ptyWrite(rt.ptyKey, text);
-          rt.term.focus();
-          onNotifyRef.current?.(
-            `Inserted ${injectedPaths.length} file ${injectedPaths.length === 1 ? "path" : "paths"}`,
-            "info",
-            sessionToolRef.current
-          );
+          const written = await writePathsToTerminal(injectedPaths);
+          if (written) {
+            onNotifyRef.current?.(
+              imageCount > 0 && imageCount === injectedPaths.length
+                ? `Attached ${imageCount} ${imageCount === 1 ? "image" : "images"} to ${session.title}`
+                : `Inserted ${injectedPaths.length} file ${injectedPaths.length === 1 ? "path" : "paths"}`,
+              imageCount > 0 ? "success" : "info",
+              sessionToolRef.current
+            );
+          }
         } catch (err) {
           onNotifyRef.current?.(
             `Failed to insert path: ${err instanceof Error ? err.message : String(err)}`,
@@ -2032,9 +2403,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
             sessionToolRef.current
           );
         }
+      } else if (imageCount > 0) {
+        onNotifyRef.current?.(
+          `Attached ${imageCount} ${imageCount === 1 ? "image" : "images"} to ${session.title}`,
+          "success",
+          sessionToolRef.current
+        );
       }
     },
-    [activeSlotKey, session.id, session.ssh_host, session.title]
+    [
+      session.id,
+      session.remote_machine_host,
+      session.ssh_host,
+      session.title,
+      writePathsToTerminal,
+    ]
   );
 
   // Clipboard image paste support directly onto the terminal pane
@@ -2047,7 +2430,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       if (!file) return;
 
       e.preventDefault();
-      if (session.ssh_host) {
+      if (isBlockedRemoteSshSession(session)) {
         onNotifyRef.current?.(
           "Clipboard image paste is not available for Remote SSH sessions",
           "error",
@@ -2057,7 +2440,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       }
       try {
         const b64 = await readFileAsBase64(file);
-        await gatoIpc.pasteSessionImage(session.id, b64, file.type || "image/png");
+        const res = await gatoIpc.pasteSessionImage(
+          session.id,
+          b64,
+          file.type || "image/png"
+        );
+        const stagedPath = extractStagedPathFromPasteResult(res);
+        if (stagedPath) {
+          await writePathsToTerminal([stagedPath]);
+        }
         onNotifyRef.current?.(
           `Pasted screenshot to ${session.title}`,
           "success",
@@ -2071,12 +2462,29 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         );
       }
     },
-    [session.id, session.ssh_host, session.title]
+    [
+      session.id,
+      session.remote_machine_host,
+      session.ssh_host,
+      session.title,
+      writePathsToTerminal,
+    ]
   );
 
   const currentStatus: SlotStatusInfo = useMemo(
     () => slotStatuses[activeSlotKey] ?? { state: "connecting" },
     [slotStatuses, activeSlotKey]
+  );
+
+  const currentOsc: SlotOscState = useMemo(
+    () =>
+      slotOscStates[activeSlotKey] ?? {
+        cwd: null,
+        lastExitCode: null,
+        progress: null,
+        agentStatus: null,
+      },
+    [slotOscStates, activeSlotKey]
   );
 
   // Allow pressing `Enter` when viewing a paused/stopped dialogue to resume immediately
@@ -2122,6 +2530,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
   return (
     <div
+      data-testid="terminal-pane"
+      data-drop-target="terminal"
+      data-drop-session-id={session.id}
+      data-drop-active={isActive ? "true" : "false"}
       className="relative w-full h-full flex-1 min-w-0 min-h-0 overflow-hidden select-text"
       style={{ backgroundColor: "var(--gato-bg)" }}
       onDragEnter={handleDragEnter}
@@ -2136,6 +2548,131 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         }
       }}
     >
+      {/* OSC 9;4 Top Progress Bar */}
+      {currentOsc.progress && currentOsc.progress.state !== 0 && (
+        <div
+          data-testid="terminal-osc-progress"
+          data-progress-state={currentOsc.progress.state}
+          className="pointer-events-none absolute inset-x-0 top-0 z-20 h-[2.5px] overflow-hidden bg-[var(--gato-surface)]"
+        >
+          <div
+            className={`h-full transition-all duration-150 ${
+              currentOsc.progress.state === 3 ? "animate-pulse" : ""
+            }`}
+            style={{
+              width:
+                currentOsc.progress.state === 3
+                  ? "100%"
+                  : `${Math.max(4, currentOsc.progress.percent)}%`,
+              backgroundColor:
+                currentOsc.progress.state === 2
+                  ? "var(--gato-error)"
+                  : currentOsc.progress.state === 4
+                    ? "var(--gato-waiting)"
+                    : "var(--gato-accent)",
+            }}
+          />
+        </div>
+      )}
+
+      {/* Floating Top-Right Terminal Utility Bar (OSC badges, Local Echo, Reset Terminal) */}
+      <div
+        data-testid="terminal-utility-bar"
+        onClick={(e) => e.stopPropagation()}
+        className="pointer-events-none absolute top-2 right-3 z-20 flex max-w-[90%] flex-wrap items-center justify-end gap-1.5 select-none"
+      >
+        {currentOsc.cwd && (
+          <span
+            data-testid="terminal-osc-cwd"
+            title={currentOsc.cwd}
+            className="pointer-events-auto inline-flex max-w-[200px] items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--gato-dimmed)]"
+          >
+            <Folder className="h-3 w-3 shrink-0 text-[var(--gato-accent)]" />
+            <span className="truncate">{formatCompactCwd(currentOsc.cwd)}</span>
+          </span>
+        )}
+
+        {currentOsc.agentStatus && (
+          <span
+            data-testid="terminal-osc-status"
+            title={
+              currentOsc.agentStatus.msg ||
+              currentOsc.agentStatus.blocked ||
+              currentOsc.agentStatus.state
+            }
+            className="pointer-events-auto inline-flex max-w-[220px] items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--gato-text)]"
+          >
+            <span
+              className="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{
+                backgroundColor:
+                  currentOsc.agentStatus.blocked ||
+                  currentOsc.agentStatus.state.toLowerCase() === "waiting"
+                    ? "var(--gato-waiting)"
+                    : currentOsc.agentStatus.state.toLowerCase() === "error"
+                      ? "var(--gato-error)"
+                      : "var(--gato-running)",
+              }}
+            />
+            <span className="truncate">
+              {currentOsc.agentStatus.blocked
+                ? `${currentOsc.agentStatus.state} (${currentOsc.agentStatus.blocked})`
+                : currentOsc.agentStatus.state}
+              {currentOsc.agentStatus.msg
+                ? ` · ${currentOsc.agentStatus.msg}`
+                : ""}
+            </span>
+          </span>
+        )}
+
+        {currentOsc.lastExitCode !== null && (
+          <span
+            data-testid="terminal-osc-exit"
+            title={`Last command exited with code ${currentOsc.lastExitCode}`}
+            className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums"
+            style={{
+              color:
+                currentOsc.lastExitCode === 0
+                  ? "var(--gato-running)"
+                  : "var(--gato-error)",
+            }}
+          >
+            <span>{currentOsc.lastExitCode === 0 ? "✓" : "✗"}</span>
+            <span>{currentOsc.lastExitCode}</span>
+          </span>
+        )}
+
+        {(isSshTerminal || showLocalEchoToggle) && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={localEchoEnabled}
+            data-testid="terminal-local-echo-toggle"
+            onClick={() => setLocalEchoEnabled((v) => !v)}
+            title="Optimistic dim local echo for high-RTT SSH terminals (reconciled on next PTY output)"
+            className={`pointer-events-auto inline-flex h-6 items-center gap-1 rounded-full border px-2 font-mono text-[10.5px] font-medium transition-colors cursor-pointer ${
+              localEchoEnabled
+                ? "border-[rgb(var(--gato-accent-rgb)/0.55)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
+                : "border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+            }`}
+          >
+            <Radio className="h-3 w-3 shrink-0" />
+            <span>Local Echo</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          data-testid="terminal-reset-btn"
+          aria-label="Reset Terminal"
+          title="Reset Terminal (unwedge mouse, bracketed paste, alt-screen & Kitty modes)"
+          onClick={() => void handleResetTerminal()}
+          className="pointer-events-auto inline-flex h-6 items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+        >
+          <RotateCcw className="h-3 w-3 shrink-0" />
+          <span className="hidden sm:inline">Reset</span>
+        </button>
+      </div>
       {/* DOM-preserved warm pool of up to 8 live xterm instances */}
       {warmSlots.map((slot) => {
         const visible = slot.slotKey === activeSlotKey;
@@ -2328,18 +2865,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       )}
 
       {/* Drag-and-drop overlay */}
-      {dragActive && (
+      {showTerminalDropOverlay && (
         <div
+          data-testid="terminal-drop-overlay"
           className="absolute inset-2 z-30 rounded-xl border-2 border-dashed flex items-center justify-center pointer-events-none"
           style={{
             borderColor: "var(--gato-accent)",
-            backgroundColor: "rgb(var(--gato-bg-rgb) / 0.78)",
+            backgroundColor: "var(--gato-surface)",
+            opacity: 0.94,
           }}
         >
           <div className="liquid-glass-pill flex items-center gap-2.5 rounded-full px-4 py-2 text-xs font-medium">
             <Upload className="w-4 h-4" style={{ color: "var(--gato-accent)" }} />
             <span style={{ color: "var(--gato-text)" }}>
-              Drop image to attach or file to insert path
+              Drop files to insert path into terminal
             </span>
             <ImageIcon className="w-3.5 h-3.5" style={{ color: "var(--gato-dimmed)" }} />
           </div>

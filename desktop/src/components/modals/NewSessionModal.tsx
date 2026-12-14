@@ -4,6 +4,8 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
@@ -11,16 +13,22 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  FileCode2,
+  FileText,
   Folder,
   FolderGit2,
   GitBranch,
   Globe,
   Laptop,
   Layers,
+  Paperclip,
   Plus,
   Server,
+  Shield,
+  ShieldAlert,
   Sparkles,
   Terminal,
+  Upload,
   X,
   Zap,
 } from "lucide-react";
@@ -29,9 +37,40 @@ import {
   type AgentInfo,
   type CreateSessionPayload,
   type GatoSession,
+  type ProjectAction,
   type SshHostEntry,
+  type StagedFileResult,
 } from "../../lib/ipc";
+import {
+  GATO_NEW_SESSION_WITH_FILES_EVENT,
+  basenameFromPath,
+  buildPtyAttachmentInput,
+  consumePendingNewSessionFiles,
+  formatFileSize,
+  getNativeDragHoverSnapshot,
+  inferMimeFromFilename,
+  isTauriDesktopRuntime,
+  readFileAsBase64Payload,
+  setPendingSessionAttachments,
+  stagedResultToAttachedItem,
+  subscribeNativeDragHover,
+  type NewSessionWithFilesDetail,
+} from "../../lib/chatAttachments";
 import { getToolIconPath, type NewSessionModalProps } from "../../lib/uiTypes";
+
+export type NewSessionModalComponentProps = NewSessionModalProps & {
+  /** Optional pre-populated OS file paths to stage into the newly created session. */
+  initialFiles?: string[];
+};
+
+interface PendingInitialBlobFile {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  dataBase64: string;
+  previewUrl?: string;
+}
 
 interface FsEntry {
   name: string;
@@ -159,13 +198,14 @@ function formatToolLabel(tool: string): string {
   return map[tool.toLowerCase()] ?? tool;
 }
 
-export function NewSessionModal(props: NewSessionModalProps) {
+export function NewSessionModal(props: NewSessionModalComponentProps) {
   if (!props.open) return null;
   return <NewSessionModalInner {...props} />;
 }
 
 function NewSessionModalInner({
   initialRemote = false,
+  initialFiles,
   defaultProfile,
   defaultPath,
   defaultYolo = false,
@@ -177,7 +217,7 @@ function NewSessionModalInner({
   onClose,
   onCreated,
   onNotify,
-}: NewSessionModalProps) {
+}: NewSessionModalComponentProps) {
   const availableAgents = useMemo(
     () => (propAgents.length > 0 ? propAgents : FALLBACK_LOCAL_AGENTS),
     [propAgents],
@@ -231,6 +271,47 @@ function NewSessionModalInner({
   const [tool, setTool] = useState(defaultTool);
   const [yolo, setYolo] = useState(Boolean(defaultYolo));
   const [scratch, setScratch] = useState(false);
+  const [sandbox, setSandbox] = useState(false);
+  const [sandboxImage, setSandboxImage] = useState("");
+
+  // Multi-repo `extra_repo_paths` picker (#10)
+  const [extraReposOpen, setExtraReposOpen] = useState(false);
+  const [extraRepoInput, setExtraRepoInput] = useState("");
+  const [extraRepoPaths, setExtraRepoPaths] = useState<string[]>([]);
+
+  // Repo-Hook preview & trust acknowledgement (#10)
+  const [repoHooksOpen, setRepoHooksOpen] = useState(false);
+  const [detectedRepoActions, setDetectedRepoActions] = useState<ProjectAction[]>(
+    [],
+  );
+  const [trustHooks, setTrustHooks] = useState(false);
+
+  // Initial file attachments (Upload-First + `gato:new-session-with-files`)
+  const [initialFilePaths, setInitialFilePaths] = useState<string[]>(() => {
+    const merged = new Set<string>();
+    for (const p of initialFiles ?? []) {
+      const clean = p.trim();
+      if (clean) merged.add(clean);
+    }
+    for (const p of consumePendingNewSessionFiles()) {
+      const clean = p.trim();
+      if (clean) merged.add(clean);
+    }
+    return Array.from(merged);
+  });
+  const [initialBlobFiles, setInitialBlobFiles] = useState<
+    PendingInitialBlobFile[]
+  >([]);
+  const [modalDropActive, setModalDropActive] = useState(false);
+  const modalFileInputRef = useRef<HTMLInputElement>(null);
+
+  const nativeDragHover = useSyncExternalStore(
+    subscribeNativeDragHover,
+    getNativeDragHoverSnapshot,
+    getNativeDragHoverSnapshot,
+  );
+  const isNativeModalDropActive =
+    nativeDragHover.active && nativeDragHover.target === "new-session-modal";
 
   // Worktree disclosure
   const [worktreeOpen, setWorktreeOpen] = useState(false);
@@ -272,6 +353,210 @@ function NewSessionModalInner({
   const pathInputRef = useRef<HTMLInputElement>(null);
   const sshHostInputRef = useRef<HTMLInputElement>(null);
   const fsReqSeq = useRef(0);
+
+  // Sync pre-populated initialFiles prop or live `gato:new-session-with-files` events
+  useEffect(() => {
+    if (!initialFiles || initialFiles.length === 0) return;
+    setInitialFilePaths((prev) => {
+      const merged = new Set(prev);
+      for (const p of initialFiles) {
+        const clean = p.trim();
+        if (clean) merged.add(clean);
+      }
+      return Array.from(merged);
+    });
+  }, [initialFiles]);
+
+  useEffect(() => {
+    const onFilesEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<NewSessionWithFilesDetail>).detail;
+      const incoming = detail?.paths ?? [];
+      const buffered = consumePendingNewSessionFiles();
+      const combined = [...incoming, ...buffered]
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+      if (combined.length === 0) return;
+      setInitialFilePaths((prev) => {
+        const merged = new Set(prev);
+        for (const p of combined) merged.add(p);
+        return Array.from(merged);
+      });
+    };
+    window.addEventListener(GATO_NEW_SESSION_WITH_FILES_EVENT, onFilesEvent);
+    return () => {
+      window.removeEventListener(
+        GATO_NEW_SESSION_WITH_FILES_EVENT,
+        onFilesEvent,
+      );
+    };
+  }, []);
+
+  // Probe project repo actions/hooks for trust preview (debounced)
+  useEffect(() => {
+    if (mode !== "local" || scratch) {
+      setDetectedRepoActions([]);
+      return;
+    }
+    const trimmed = path.trim();
+    if (
+      !trimmed ||
+      trimmed === "~" ||
+      typeof gatoIpc.detectProjectActions !== "function"
+    ) {
+      setDetectedRepoActions([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void gatoIpc
+        .detectProjectActions(trimmed)
+        .then((actions) => {
+          if (!cancelled) {
+            setDetectedRepoActions(Array.isArray(actions) ? actions : []);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setDetectedRepoActions([]);
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, scratch, path]);
+
+  const handleAddExtraRepo = useCallback(() => {
+    const trimmed = extraRepoInput.trim();
+    if (!trimmed) return;
+    setExtraRepoPaths((prev) =>
+      prev.includes(trimmed) ? prev : [...prev, trimmed],
+    );
+    setExtraRepoInput("");
+  }, [extraRepoInput]);
+
+  const handlePickInitialFiles = useCallback(async () => {
+    if (
+      isTauriDesktopRuntime() &&
+      typeof gatoIpc.pickUploadFiles === "function"
+    ) {
+      try {
+        const picked = await gatoIpc.pickUploadFiles();
+        if (Array.isArray(picked) && picked.length > 0) {
+          setInitialFilePaths((prev) => {
+            const merged = new Set(prev);
+            for (const p of picked) {
+              const clean = p.trim();
+              if (clean) merged.add(clean);
+            }
+            return Array.from(merged);
+          });
+        }
+        return;
+      } catch {
+        // Fall through to standard file input
+      }
+    }
+    modalFileInputRef.current?.click();
+  }, []);
+
+  const attachModalDomFiles = useCallback(async (files: File[]) => {
+    if (files.length === 0) return;
+    const nextPaths: string[] = [];
+    const nextBlobs: PendingInitialBlobFile[] = [];
+    for (const file of files) {
+      const withPath = file as File & { path?: string };
+      if (typeof withPath.path === "string" && withPath.path.trim()) {
+        nextPaths.push(withPath.path.trim());
+        continue;
+      }
+      try {
+        const { dataBase64, previewUrl } = await readFileAsBase64Payload(file);
+        const name = file.name || "attachment";
+        nextBlobs.push({
+          id: `init-blob-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name,
+          size: typeof file.size === "number" ? file.size : 0,
+          mimeType: file.type || inferMimeFromFilename(name),
+          dataBase64,
+          previewUrl: previewUrl || undefined,
+        });
+      } catch {
+        // Ignore unreadable files
+      }
+    }
+    if (nextPaths.length > 0) {
+      setInitialFilePaths((prev) => {
+        const merged = new Set(prev);
+        for (const p of nextPaths) merged.add(p);
+        return Array.from(merged);
+      });
+    }
+    if (nextBlobs.length > 0) {
+      setInitialBlobFiles((prev) => [...prev, ...nextBlobs]);
+    }
+  }, []);
+
+  const handleModalDrop = useCallback(
+    (e: DragEvent<HTMLDivElement>) => {
+      if (!e.dataTransfer?.files?.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setModalDropActive(false);
+      void attachModalDomFiles(Array.from(e.dataTransfer.files));
+    },
+    [attachModalDomFiles],
+  );
+
+  // Stage all attached initial files into a newly created session and seed them into chat composer
+  const stageInitialFilesIntoSession = useCallback(
+    async (sessionId: string): Promise<StagedFileResult[]> => {
+      const stagedAll: StagedFileResult[] = [];
+      if (
+        initialFilePaths.length > 0 &&
+        typeof gatoIpc.stageLocalFiles === "function"
+      ) {
+        try {
+          const staged = await gatoIpc.stageLocalFiles(
+            sessionId,
+            initialFilePaths,
+          );
+          if (Array.isArray(staged)) {
+            stagedAll.push(...staged);
+          }
+        } catch {
+          // Non-fatal: session is already created
+        }
+      }
+      if (
+        initialBlobFiles.length > 0 &&
+        typeof gatoIpc.uploadSessionFile === "function"
+      ) {
+        for (const blob of initialBlobFiles) {
+          try {
+            const uploaded = await gatoIpc.uploadSessionFile(
+              sessionId,
+              blob.name,
+              blob.dataBase64,
+              blob.mimeType,
+            );
+            if (uploaded?.path) {
+              stagedAll.push(uploaded);
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+      if (stagedAll.length > 0) {
+        setPendingSessionAttachments(
+          sessionId,
+          stagedAll.map((res) => stagedResultToAttachedItem(res)),
+        );
+      }
+      return stagedAll;
+    },
+    [initialBlobFiles, initialFilePaths],
+  );
 
   // Sync incoming sshHosts or fetch fresh list if empty.
   useEffect(() => {
@@ -488,15 +773,24 @@ function NewSessionModalInner({
             group: group.trim() || undefined,
             profile: profile || undefined,
             yolo_mode: yolo,
+            sandbox: sandbox || undefined,
+            sandbox_image:
+              sandbox && sandboxImage.trim() ? sandboxImage.trim() : undefined,
+            extra_repo_paths:
+              extraRepoPaths.length > 0 ? extraRepoPaths : undefined,
+            trust_hooks: trustHooks || undefined,
             worktree_enabled: true,
             worktree_branch: `${branchStem}-${slugify(agentKind)}-${runTag}`,
             create_new_branch: true,
             base_branch: baseBranch.trim() || undefined,
           };
           const created = await gatoIpc.createSession(payload);
-          if (promptText) {
+          const staged = await stageInitialFilesIntoSession(created.id);
+          const stagedPaths = staged.map((s) => s.path).filter(Boolean);
+          const initialInput = buildPtyAttachmentInput(stagedPaths, promptText);
+          if (promptText && initialInput) {
             void gatoIpc
-              .sendSessionInput(created.id, promptText, true)
+              .sendSessionInput(created.id, initialInput, true)
               .catch(() => {});
           }
           return created;
@@ -545,6 +839,14 @@ function NewSessionModalInner({
         profile: profile || undefined,
         yolo_mode: yolo,
         scratch,
+        sandbox: !scratch && sandbox ? true : undefined,
+        sandbox_image:
+          !scratch && sandbox && sandboxImage.trim()
+            ? sandboxImage.trim()
+            : undefined,
+        extra_repo_paths:
+          !scratch && extraRepoPaths.length > 0 ? extraRepoPaths : undefined,
+        trust_hooks: !scratch && trustHooks ? true : undefined,
         worktree_enabled: !scratch && worktreeEnabled,
         worktree_branch:
           !scratch && worktreeEnabled && worktreeBranch.trim()
@@ -557,8 +859,15 @@ function NewSessionModalInner({
             : undefined,
       };
       const created = await gatoIpc.createSession(payload);
+      const staged = await stageInitialFilesIntoSession(created.id);
       onCreated([created]);
-      onNotify(`Created session "${created.title}"`, "success", created.tool);
+      onNotify(
+        staged.length > 0
+          ? `Created session "${created.title}" with ${staged.length} staged ${staged.length === 1 ? "file" : "files"}`
+          : `Created session "${created.title}"`,
+        "success",
+        created.tool,
+      );
       onClose();
     } catch (err) {
       setSubmitting(false);
@@ -599,6 +908,7 @@ function NewSessionModalInner({
         role="dialog"
         aria-modal="true"
         aria-labelledby="new-session-title"
+        data-drop-target="new-session-modal"
         onSubmit={(e) => void handleSubmit(e)}
         onKeyDown={onDialogKeyDown}
         onMouseDown={(e) => e.stopPropagation()}
@@ -986,7 +1296,7 @@ function NewSessionModalInner({
                 </div>
               )}
 
-              {/* Quick Toggles: YOLO & Scratch (tactile pill switches) */}
+              {/* Quick Toggles: YOLO, Scratch & Sandbox (tactile pill switches) */}
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -1020,6 +1330,7 @@ function NewSessionModalInner({
                       if (next) {
                         setCompareMode(false);
                         setWorktreeEnabled(false);
+                        setSandbox(false);
                       }
                       return next;
                     });
@@ -1038,6 +1349,172 @@ function NewSessionModalInner({
                   <span>Scratch workspace</span>
                   {scratch && <Check className="h-3 w-3 text-[var(--gato-accent)]" />}
                 </button>
+
+                {!scratch && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={sandbox}
+                    data-testid="new-session-sandbox-toggle"
+                    disabled={submitting}
+                    onClick={() => setSandbox((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all cursor-pointer disabled:opacity-50 ${
+                      sandbox
+                        ? "border-[rgb(var(--gato-accent-rgb)/0.55)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-text)] ring-1 ring-[rgb(var(--gato-accent-rgb)/0.28)]"
+                        : "liquid-glass-pill text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+                    }`}
+                  >
+                    <Shield
+                      className={`h-3.5 w-3.5 ${
+                        sandbox
+                          ? "text-[var(--gato-sandbox)]"
+                          : "text-[var(--gato-hint)]"
+                      }`}
+                    />
+                    <span>Sandbox</span>
+                    {sandbox && (
+                      <Check className="h-3 w-3 text-[var(--gato-sandbox)]" />
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {/* Optional Sandbox container image input */}
+              {!scratch && sandbox && (
+                <div>
+                  <label
+                    htmlFor="new-session-sandbox-image"
+                    className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-[var(--gato-dimmed)]"
+                  >
+                    Sandbox container image (optional)
+                  </label>
+                  <input
+                    id="new-session-sandbox-image"
+                    type="text"
+                    value={sandboxImage}
+                    onChange={(e) => setSandboxImage(e.target.value)}
+                    disabled={submitting}
+                    placeholder="Default configured sandbox image"
+                    className="w-full rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                  />
+                </div>
+              )}
+
+              {/* Initial Files Dropzone & Picker (Upload-First + `gato:new-session-with-files`) */}
+              <div
+                data-testid="new-session-files-dropzone"
+                onDragEnter={(e) => {
+                  if (!e.dataTransfer?.types?.includes("Files")) return;
+                  e.preventDefault();
+                  setModalDropActive(true);
+                }}
+                onDragOver={(e) => {
+                  if (!e.dataTransfer?.types?.includes("Files")) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "copy";
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  setModalDropActive(false);
+                }}
+                onDrop={handleModalDrop}
+                className={`rounded-xl border border-dashed px-3.5 py-2.5 transition-colors ${
+                  modalDropActive || isNativeModalDropActive
+                    ? "border-[var(--gato-accent)] bg-[rgb(var(--gato-accent-rgb)/0.14)]"
+                    : "border-[var(--glass-edge)] bg-[var(--gato-surface)]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2 text-xs">
+                    <Upload className="h-3.5 w-3.5 shrink-0 text-[var(--gato-accent)]" />
+                    <span className="font-medium text-[var(--gato-text)]">
+                      Initial files
+                    </span>
+                    <span className="truncate text-[11px] text-[var(--gato-dimmed)]">
+                      Staged into session automatically
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="new-session-pick-files-btn"
+                    disabled={submitting}
+                    onClick={() => void handlePickInitialFiles()}
+                    className="liquid-glass-pill inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium text-[var(--gato-text)] cursor-pointer disabled:opacity-50"
+                  >
+                    <Paperclip className="h-3 w-3 text-[var(--gato-accent)]" />
+                    <span>Add files</span>
+                  </button>
+                  <input
+                    ref={modalFileInputRef}
+                    data-testid="new-session-files-input"
+                    type="file"
+                    multiple
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? []);
+                      e.target.value = "";
+                      void attachModalDomFiles(files);
+                    }}
+                    className="hidden"
+                    aria-hidden="true"
+                    tabIndex={-1}
+                  />
+                </div>
+
+                {(initialFilePaths.length > 0 || initialBlobFiles.length > 0) && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {initialFilePaths.map((fp) => (
+                      <span
+                        key={fp}
+                        data-testid="new-session-initial-file-chip"
+                        title={fp}
+                        className="inline-flex max-w-[230px] items-center gap-1.5 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--gato-text)]"
+                      >
+                        <FileText className="h-3 w-3 shrink-0 text-[var(--gato-accent)]" />
+                        <span className="truncate">{basenameFromPath(fp)}</span>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${basenameFromPath(fp)}`}
+                          onClick={() =>
+                            setInitialFilePaths((prev) =>
+                              prev.filter((item) => item !== fp),
+                            )
+                          }
+                          className="shrink-0 rounded-full p-0.5 text-[var(--gato-hint)] hover:text-[var(--gato-text)] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                    {initialBlobFiles.map((bf) => (
+                      <span
+                        key={bf.id}
+                        data-testid="new-session-initial-file-chip"
+                        title={bf.name}
+                        className="inline-flex max-w-[230px] items-center gap-1.5 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--gato-text)]"
+                      >
+                        <FileCode2 className="h-3 w-3 shrink-0 text-[var(--gato-accent)]" />
+                        <span className="truncate">{bf.name}</span>
+                        {bf.size > 0 && (
+                          <span className="shrink-0 text-[9.5px] text-[var(--gato-hint)]">
+                            {formatFileSize(bf.size)}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`Remove ${bf.name}`}
+                          onClick={() =>
+                            setInitialBlobFiles((prev) =>
+                              prev.filter((item) => item.id !== bf.id),
+                            )
+                          }
+                          className="shrink-0 rounded-full p-0.5 text-[var(--gato-hint)] hover:text-[var(--gato-text)] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Worktree + Branch disclosure */}
@@ -1143,6 +1620,175 @@ function NewSessionModalInner({
                           )}
                         </div>
                       )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Multi-Repo `extra_repo_paths` Picker (#10) */}
+              {!scratch && (
+                <div
+                  data-testid="new-session-extra-repos-section"
+                  className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setExtraReposOpen((v) => !v)}
+                    className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-[var(--gato-text)] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      {extraReposOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-[var(--gato-dimmed)]" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-[var(--gato-dimmed)]" />
+                      )}
+                      <FolderGit2 className="h-3.5 w-3.5 text-[var(--gato-accent)]" />
+                      <span>Multi-Repo Workspace</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--gato-dimmed)]">
+                      {extraRepoPaths.length > 0
+                        ? `+${extraRepoPaths.length} ${extraRepoPaths.length === 1 ? "repo" : "repos"}`
+                        : "single repo"}
+                    </span>
+                  </button>
+
+                  {extraReposOpen && (
+                    <div className="space-y-2.5 border-t border-[var(--glass-edge)] px-3.5 py-3">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          aria-label="Additional repository path"
+                          data-testid="new-session-extra-repo-input"
+                          value={extraRepoInput}
+                          onChange={(e) => setExtraRepoInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddExtraRepo();
+                            }
+                          }}
+                          disabled={submitting}
+                          placeholder="/Users/you/Code/shared-lib"
+                          className="min-w-0 flex-1 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] outline-none focus:border-[var(--gato-accent)]"
+                        />
+                        <button
+                          type="button"
+                          data-testid="new-session-add-extra-repo-btn"
+                          disabled={submitting || !extraRepoInput.trim()}
+                          onClick={handleAddExtraRepo}
+                          className="liquid-glass-pill inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium text-[var(--gato-text)] cursor-pointer disabled:opacity-50"
+                        >
+                          <Plus className="h-3.5 w-3.5 text-[var(--gato-accent)]" />
+                          <span>Add</span>
+                        </button>
+                      </div>
+                      {extraRepoPaths.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {extraRepoPaths.map((repo) => (
+                            <span
+                              key={repo}
+                              data-testid="new-session-extra-repo-chip"
+                              title={repo}
+                              className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--gato-text)]"
+                            >
+                              <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--gato-branch)]" />
+                              <span className="truncate">{repo}</span>
+                              <button
+                                type="button"
+                                aria-label={`Remove repo ${repo}`}
+                                onClick={() =>
+                                  setExtraRepoPaths((prev) =>
+                                    prev.filter((r) => r !== repo),
+                                  )
+                                }
+                                className="shrink-0 rounded-full p-0.5 text-[var(--gato-hint)] hover:text-[var(--gato-text)] cursor-pointer"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Repo-Hook Preview & Trust Acknowledgement (#10) */}
+              {!scratch && (
+                <div
+                  data-testid="new-session-repo-hooks"
+                  className="rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setRepoHooksOpen((v) => !v)}
+                    className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-[var(--gato-text)] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      {repoHooksOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-[var(--gato-dimmed)]" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-[var(--gato-dimmed)]" />
+                      )}
+                      <ShieldAlert className="h-3.5 w-3.5 text-[var(--gato-waiting)]" />
+                      <span>Repository Hooks &amp; Trust</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--gato-dimmed)]">
+                      {trustHooks
+                        ? "trusted"
+                        : detectedRepoActions.length > 0
+                          ? `${detectedRepoActions.length} detected`
+                          : "preview"}
+                    </span>
+                  </button>
+
+                  {(repoHooksOpen || detectedRepoActions.length > 0) && (
+                    <div className="space-y-2.5 border-t border-[var(--glass-edge)] px-3.5 py-3">
+                      {detectedRepoActions.length > 0 ? (
+                        <div className="space-y-1">
+                          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--gato-hint)]">
+                            Detected repository actions / hooks
+                          </div>
+                          <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-bg)] p-2">
+                            {detectedRepoActions.slice(0, 6).map((act) => (
+                              <div
+                                key={act.id}
+                                className="flex items-center justify-between gap-2 font-mono text-[10.5px]"
+                              >
+                                <span className="truncate text-[var(--gato-text)]">
+                                  {act.label}:{" "}
+                                  <span className="text-[var(--gato-dimmed)]">
+                                    {act.command}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 rounded bg-[var(--gato-surface)] px-1.5 py-0.5 text-[9px] text-[var(--gato-hint)]">
+                                  {act.source}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[var(--gato-dimmed)]">
+                          Repository configs (<code>.agent-of-empires/config.toml</code>,{" "}
+                          <code>orca.yaml</code>) may define setup hooks when starting a worktree.
+                        </p>
+                      )}
+
+                      <label className="inline-flex cursor-pointer items-start gap-2 text-xs text-[var(--gato-text)]">
+                        <input
+                          type="checkbox"
+                          data-testid="new-session-trust-hooks-checkbox"
+                          checked={trustHooks}
+                          onChange={(e) => setTrustHooks(e.target.checked)}
+                          disabled={submitting}
+                          className="mt-0.5 h-3.5 w-3.5 accent-[var(--gato-waiting)] cursor-pointer"
+                        />
+                        <span>
+                          Trust and run repository hooks on session start
+                        </span>
+                      </label>
                     </div>
                   )}
                 </div>
