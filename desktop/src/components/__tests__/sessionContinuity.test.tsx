@@ -660,15 +660,15 @@ describe("End-to-end per-session pane continuity & past chat history", () => {
     ).toBe("http://localhost:5173/settings?tab=billing");
   });
 
-  it("TerminalPane persists and restores terminalScrollByKind and uses snapshot-first path for archived/stopped sessions", async () => {
-    const sampleText = "zsh% git log --oneline\r\nabc1234 feat: continuity\r\n";
+  it("TerminalPane persists and restores terminalScrollByKind and uses snapshot-first path for archived/stopped agent sessions", async () => {
+    const sampleText = "claude> git log --oneline\r\nabc1234 feat: continuity\r\n";
     const snapSpy = vi.spyOn(gatoIpc, "ptyGetSnapshot").mockResolvedValue({
       data: window.btoa(sampleText),
       saved_at_ms: Date.now() - 120_000,
       byte_len: sampleText.length,
     });
     const attachSpy = vi.spyOn(gatoIpc, "ptyAttach").mockResolvedValue({
-      key: "sess-arch-term:terminal",
+      key: "sess-arch-term:agent",
       tmux_session: "aoe_arch_term",
       reused_warm: false,
       backend: "native",
@@ -676,30 +676,30 @@ describe("End-to-end per-session pane continuity & past chat history", () => {
 
     const archivedSession = makeSession({
       id: "sess-arch-term",
-      title: "archived-shell",
+      title: "archived-agent",
       status: "Idle",
       archived_at: "2026-11-28T15:00:00Z",
     });
 
     // Seed sibling pane scroll so we also confirm merging doesn't clobber sibling kinds
     updateSessionViewState(archivedSession.id, {
-      terminalScrollByKind: { agent: { atBottom: false, offsetFromBottom: 12 } },
+      terminalScrollByKind: { terminal: { atBottom: false, offsetFromBottom: 12 } },
     });
 
     const first = render(
       <TerminalPane
         session={archivedSession}
-        paneKind="terminal"
+        paneKind="agent"
         theme={DEFAULT_THEME}
         isActive={true}
       />
     );
 
-    // Archived session uses snapshot-first path instead of auto-attaching a dead pane
+    // Archived agent session uses snapshot-first path instead of auto-attaching a dead pane
     await waitFor(() => {
       expect(first.getByTestId("terminal-paused-pill")).toBeTruthy();
     });
-    expect(snapSpy).toHaveBeenCalledWith("sess-arch-term", "terminal");
+    expect(snapSpy).toHaveBeenCalledWith("sess-arch-term", "agent");
     expect(attachSpy).not.toHaveBeenCalled();
 
     const firstTerm = mockTerminals[mockTerminals.length - 1]!;
@@ -718,8 +718,8 @@ describe("End-to-end per-session pane continuity & past chat history", () => {
     });
 
     const savedMap = getSessionViewState(archivedSession.id).terminalScrollByKind;
-    expect(savedMap.terminal).toEqual({ atBottom: false, offsetFromBottom: 45 });
-    expect(savedMap.agent).toEqual({ atBottom: false, offsetFromBottom: 12 });
+    expect(savedMap.agent).toEqual({ atBottom: false, offsetFromBottom: 45 });
+    expect(savedMap.terminal).toEqual({ atBottom: false, offsetFromBottom: 12 });
 
     // Unmount & remount (simulating >8-slot LRU eviction or app restart)
     first.unmount();
@@ -727,7 +727,7 @@ describe("End-to-end per-session pane continuity & past chat history", () => {
     const second = render(
       <TerminalPane
         session={archivedSession}
-        paneKind="terminal"
+        paneKind="agent"
         theme={DEFAULT_THEME}
         isActive={true}
       />

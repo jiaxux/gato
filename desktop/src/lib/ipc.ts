@@ -225,6 +225,8 @@ export interface SendChatPayload {
   deliver?: boolean;
   revive?: boolean;
   profile?: string;
+  source_tool?: string;
+  sourceTool?: string;
 }
 
 export interface SendChatResponse {
@@ -282,6 +284,35 @@ export interface DiffFileContent {
 export interface SessionFilesResponse {
   files: string[];
   truncated: boolean;
+}
+
+export interface SessionDirEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size?: number;
+  modified_ms?: number;
+  is_symlink?: boolean;
+}
+
+export interface SessionDirResponse {
+  dir: string;
+  entries: SessionDirEntry[];
+}
+
+export interface SyncLazygitThemePayload {
+  accent: string;
+  border: string;
+  waiting: string;
+  selection: string;
+  sessionSelection: string;
+  diffDelete: string;
+  isLight: boolean;
+  nerdFont?: boolean;
+}
+
+export interface SyncLazygitThemeResponse {
+  path: string;
 }
 
 export interface SessionFileContentResponse {
@@ -747,6 +778,12 @@ export const gatoIpc = {
     }),
   listSessionFiles: (id: string) =>
     invoke<SessionFilesResponse>("list_session_files", { id }),
+  listSessionDir: (sessionId: string, relPath?: string, showHidden?: boolean) =>
+    invoke<SessionDirResponse>("list_session_dir", {
+      sessionId,
+      relPath: relPath ?? undefined,
+      showHidden: showHidden ?? false,
+    }),
   readSessionFile: (id: string, path: string) =>
     invoke<SessionFileContentResponse>("read_session_file", { id, path }),
   setDiffBase: (id: string, base: string | null, repo?: string) =>
@@ -763,6 +800,19 @@ export const gatoIpc = {
     invoke<GatoSession>("fork_session", { sourceId, title }),
   openTerminal: (id: string, index = 0) =>
     invoke<unknown>("open_terminal", { id, index }),
+  closeTerminal: (sessionId: string, index: number) =>
+    invoke<{ ok: boolean }>("close_terminal", { sessionId, index }),
+  syncLazygitTheme: (payload: SyncLazygitThemePayload) =>
+    invoke<SyncLazygitThemeResponse>("sync_lazygit_theme", {
+      accent: payload.accent,
+      border: payload.border,
+      waiting: payload.waiting,
+      selection: payload.selection,
+      sessionSelection: payload.sessionSelection,
+      diffDelete: payload.diffDelete,
+      isLight: payload.isLight,
+      nerdFont: payload.nerdFont,
+    }),
 
   listProfiles: () => invoke<ProfileInfo[]>("list_profiles"),
   listAgents: () => invoke<AgentInfo[]>("list_agents"),
@@ -792,8 +842,18 @@ export const gatoIpc = {
       includeBroadcasts: params?.includeBroadcasts,
       profile: params?.profile,
     }),
-  sendChatMessage: (payload: SendChatPayload) =>
-    invoke<SendChatResponse>("send_chat_message", { payload }),
+  sendChatMessage: (payload: SendChatPayload, sourceTool?: string) => {
+    const resolvedSourceTool =
+      sourceTool ?? payload.sourceTool ?? payload.source_tool ?? "desktop";
+    const { sourceTool: _camelSourceTool, ...rest } = payload;
+    return invoke<SendChatResponse>("send_chat_message", {
+      payload: {
+        ...rest,
+        source_tool: resolvedSourceTool,
+      },
+      sourceTool: resolvedSourceTool,
+    });
+  },
   instructChatAgent: (payload: InstructChatPayload) =>
     invoke<InstructChatResponse>("instruct_chat_agent", { payload }),
 
@@ -827,6 +887,7 @@ export const gatoIpc = {
       title?: string;
       workingDir?: string;
       paneKind?: PtyPaneKind;
+      terminalIndex?: number;
       cols: number;
       rows: number;
       tool?: string;
@@ -844,6 +905,7 @@ export const gatoIpc = {
       title: params.title,
       workingDir: params.workingDir,
       paneKind: params.paneKind ?? "agent",
+      terminalIndex: params.terminalIndex,
       cols: params.cols,
       rows: params.rows,
       tool: params.tool,

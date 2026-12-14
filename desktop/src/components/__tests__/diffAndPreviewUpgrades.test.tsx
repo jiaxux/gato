@@ -233,7 +233,7 @@ describe("Deliverable 1: Remote-Synced Diff & File Explorer Unblock", () => {
     ).toBeTruthy();
   });
 
-  it("unblocks FilePreviewPane for synced remote machine sessions while keeping raw SSH blocked", async () => {
+  it("unblocks FilePreviewPane for synced remote machine and unmanaged SSH sessions while gating local-only launchers", async () => {
     vi.spyOn(gatoIpc, "listSessionFiles").mockResolvedValue({
       files: ["src/main.rs"],
       truncated: false,
@@ -250,7 +250,7 @@ describe("Deliverable 1: Remote-Synced Diff & File Explorer Unblock", () => {
       remote_machine_host: "gpu-box",
     });
 
-    const { getByText } = render(
+    const { getByText, queryByLabelText } = render(
       <FilePreviewPane
         session={syncedRemote}
         theme={DEFAULT_THEME}
@@ -269,9 +269,14 @@ describe("Deliverable 1: Remote-Synced Diff & File Explorer Unblock", () => {
       );
       expect(getByText("main.rs")).toBeTruthy();
     });
+    expect(queryByLabelText("Open in Editor")).toBeNull();
 
     cleanup();
 
+    const listDirSpy = vi.spyOn(gatoIpc, "listSessionDir").mockResolvedValue({
+      dir: "/srv/legacy-repo",
+      entries: [{ name: "README.md", path: "README.md", is_dir: false }],
+    });
     const rawSsh = makeSession({
       id: "raw-ssh-2",
       ssh_host: "legacy-box",
@@ -287,11 +292,10 @@ describe("Deliverable 1: Remote-Synced Diff & File Explorer Unblock", () => {
         onNotify={vi.fn()}
       />,
     );
-    expect(
-      rawRender.getByText(
-        /Local File Explorer is unavailable for Remote SSH sessions/i,
-      ),
-    ).toBeTruthy();
+    await waitFor(() => {
+      expect(listDirSpy).toHaveBeenCalledWith("raw-ssh-2", undefined, false);
+      expect(rawRender.getByText("README.md")).toBeTruthy();
+    });
   });
 });
 

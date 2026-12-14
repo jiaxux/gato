@@ -1063,19 +1063,19 @@ describe("TerminalPane image path injection, Reset Terminal, OSC 7/9;4/133/7501 
     const decoded = new TextDecoder().decode(term.writes[0] as Uint8Array);
     expect(decoded).toBe("\b \b\b \bls");
 
-    // 4. Reset Terminal button & `gato:reset-terminal` send exact RESET_TERMINAL_SEQUENCE + term.reset()
+    // 4. Reset Terminal button & `gato:reset-terminal` unwind local xterm modes (NOT PTY stdin) + term.reset()
     ptyWriteSpy.mockClear();
+    term.writes.length = 0;
     term.reset.mockClear();
     await act(async () => {
       fireEvent.click(screen.getByTestId("terminal-reset-btn"));
     });
-    expect(ptyWriteSpy).toHaveBeenCalledWith(
-      "pty-key-1",
-      RESET_TERMINAL_SEQUENCE,
-    );
+    expect(ptyWriteSpy).not.toHaveBeenCalled();
+    expect(term.writes).toContain(RESET_TERMINAL_SEQUENCE);
     expect(term.reset).toHaveBeenCalledTimes(1);
 
     ptyWriteSpy.mockClear();
+    term.writes.length = 0;
     term.reset.mockClear();
     await act(async () => {
       window.dispatchEvent(
@@ -1085,10 +1085,8 @@ describe("TerminalPane image path injection, Reset Terminal, OSC 7/9;4/133/7501 
       );
     });
     await waitFor(() => {
-      expect(ptyWriteSpy).toHaveBeenCalledWith(
-        "pty-key-1",
-        RESET_TERMINAL_SEQUENCE,
-      );
+      expect(ptyWriteSpy).not.toHaveBeenCalled();
+      expect(term.writes).toContain(RESET_TERMINAL_SEQUENCE);
       expect(term.reset).toHaveBeenCalledTimes(1);
     });
   });

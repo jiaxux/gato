@@ -21,7 +21,11 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import type { WebglAddon } from "@xterm/addon-webgl";
 import {
   AlertCircle,
+  Check,
+  Copy,
+  FileDiff,
   Folder,
+  GitBranch,
   Image as ImageIcon,
   Play,
   Radio,
@@ -35,6 +39,7 @@ import {
   type GatoSession,
   type PtyEvent,
   type PtyPaneKind,
+  type SyncLazygitThemePayload,
   type ThemePalette,
 } from "../lib/ipc";
 import {
@@ -99,6 +104,84 @@ function loadWebglAddonCtor(): Promise<typeof WebglAddon | null> {
   return webglAddonCtorPromise;
 }
 
+export const LAZYGIT_NOT_INSTALLED_SENTINEL = "GATO_LG_NOT_INSTALLED";
+export const LAZYGIT_NOT_GIT_REPO_SENTINEL = "GATO_LG_NOT_GIT_REPO";
+
+export type LazygitExitKind = "not-installed" | "not-git-repo" | "closed";
+
+/** Normalize a terminal tab index to a non-negative integer (defaults to 0). */
+export function normalizeTerminalIndex(terminalIndex?: number): number {
+  if (
+    typeof terminalIndex === "number" &&
+    Number.isFinite(terminalIndex) &&
+    terminalIndex > 0
+  ) {
+    return Math.floor(terminalIndex);
+  }
+  return 0;
+}
+
+/** Build the canonical warm-slot key for `(sessionId, paneKind, terminalIndex)`. */
+export function buildTerminalSlotKey(
+  sessionId: string,
+  paneKind: PtyPaneKind,
+  terminalIndex = 0
+): string {
+  return `${sessionId}:${paneKind}:${normalizeTerminalIndex(terminalIndex)}`;
+}
+
+/** Build the `sync_lazygit_theme` IPC payload from Gato's active `ThemePalette`. */
+export function buildLazygitThemePayload(
+  theme: ThemePalette,
+  fontFamily?: string
+): SyncLazygitThemePayload {
+  const nerdFont =
+    !fontFamily ||
+    /nerd|symbols|jetbrains|fira|hack|meslo|caskaydia|iosevka|maple|victor|mono/i.test(
+      fontFamily
+    );
+  return {
+    accent: theme.accent,
+    border: theme.border,
+    waiting: theme.waiting,
+    selection: theme.selection,
+    sessionSelection: theme.session_selection,
+    diffDelete: theme.diff_delete,
+    isLight: theme.appearance === "light",
+    nerdFont,
+  };
+}
+
+/** Classify Lazygit exit output/reason into missing binary, non-git repo, or clean close. */
+export function classifyLazygitExit(
+  outputTail: string,
+  reason?: string | null
+): LazygitExitKind {
+  const combined = `${outputTail}\n${reason ?? ""}`;
+  if (
+    combined.includes(LAZYGIT_NOT_INSTALLED_SENTINEL) ||
+    /lazygit.*(?:not found|not installed|no such file)|cannot find.*lazygit/i.test(
+      combined
+    )
+  ) {
+    return "not-installed";
+  }
+  if (
+    combined.includes(LAZYGIT_NOT_GIT_REPO_SENTINEL) ||
+    /not a git repository/i.test(combined)
+  ) {
+    return "not-git-repo";
+  }
+  return "closed";
+}
+
+function hasBlockingModalOpen(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(
+    document.querySelector('[role="dialog"], [aria-modal="true"]')
+  );
+}
+
 export interface PendingTerminalCommand {
   id: number;
   text: string;
@@ -108,6 +191,14 @@ export interface TerminalPaneProps {
   session: GatoSession;
   paneKind: PtyPaneKind;
   theme: ThemePalette;
+  /** Optional multi-terminal tab index (0-based; defaults to 0). */
+  terminalIndex?: number;
+  /** Optional callback to switch Diff stage to Patch view from Lazygit overlays. */
+  lazygitFallbackToPatch?: () => void;
+  /** Optional nonce that cleanly restarts the active slot when incremented. */
+  restartNonce?: number;
+  /** Optional callback invoked when the terminal canvas receives focus/click. */
+  onFocus?: () => void;
   /** Platform flag so macOS Ctrl+* terminal control keys never collide with Cmd+* app shortcuts. */
   isMac?: boolean;
   /** Whether this pane is the currently active/visible focus target. */
@@ -138,6 +229,7 @@ interface WarmSlotMeta {
   slotKey: string;
   sessionId: string;
   paneKind: PtyPaneKind;
+  terminalIndex: number;
   title: string;
   workingDir: string;
   tool: string;
@@ -153,6 +245,7 @@ interface LiveSlotRuntime {
   slotKey: string;
   sessionId: string;
   paneKind: PtyPaneKind;
+  terminalIndex: number;
   ptyKey: string | null;
   term: Terminal;
   fitAddon: FitAddon;
@@ -170,6 +263,7 @@ interface LiveSlotRuntime {
   hasPendingRestoredScroll: boolean;
   isRestoringScroll: boolean;
   needsFitOnShow: boolean;
+  pendingFocusAfterFit: boolean;
   scrollSyncRafId: number | null;
   scrollReleaseRafId: number | null;
   cleanupListeners: () => void;
@@ -189,6 +283,9 @@ interface LiveSlotRuntime {
   lastCols: number;
   lastRows: number;
   localEchoCount: number;
+  writeInFlight: boolean;
+  writeQueue: string[];
+  lazygitTailText: string;
   disposed: boolean;
 }
 
@@ -239,6 +336,7 @@ interface SlotStatusInfo {
   detail?: string;
   savedAtMs?: number | null;
   hasSnapshot?: boolean;
+  lazygitExitKind?: LazygitExitKind;
 }
 
 /** Format a snapshot's `saved_at_ms` epoch timestamp into a calm relative label. */
@@ -575,6 +673,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   session,
   paneKind,
   theme,
+  terminalIndex = 0,
+  lazygitFallbackToPatch,
+  restartNonce,
+  onFocus,
   isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform),
   isActive = true,
   onPortDetected,
@@ -584,17 +686,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   onPendingCommandConsumed,
   showLocalEchoToggle,
 }) => {
+  const normalizedTerminalIndex = normalizeTerminalIndex(terminalIndex);
+  const activeSlotKey = buildTerminalSlotKey(
+    session.id,
+    paneKind,
+    normalizedTerminalIndex
+  );
   const prevSessionStatusRef = useRef<{ slotKey: string; status: string }>({
-    slotKey: `${session.id}:${paneKind}`,
+    slotKey: activeSlotKey,
     status: session.status,
   });
-  const activeSlotKey = `${session.id}:${paneKind}`;
 
   const currentSlotMeta: WarmSlotMeta = useMemo(
     () => ({
       slotKey: activeSlotKey,
       sessionId: session.id,
       paneKind,
+      terminalIndex: normalizedTerminalIndex,
       title: session.title,
       workingDir: session.project_path,
       tool: session.tool,
@@ -608,6 +716,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       activeSlotKey,
       session.id,
       paneKind,
+      normalizedTerminalIndex,
       session.title,
       session.project_path,
       session.tool,
@@ -636,6 +745,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   const [showConnectingOverlay, setShowConnectingOverlay] = useState(false);
   const [zoomToast, setZoomToast] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [copiedInstallCmd, setCopiedInstallCmd] = useState(false);
+  const copiedInstallTimerRef = useRef<number | null>(null);
+  const prevRestartNonceRef = useRef<number | undefined>(restartNonce);
+  const onFocusRef = useRef(onFocus);
+  onFocusRef.current = onFocus;
 
   const localEchoEnabledRef = useRef(localEchoEnabled);
   localEchoEnabledRef.current = localEchoEnabled;
@@ -716,12 +830,55 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         existing.state === info.state &&
         existing.detail === info.detail &&
         existing.savedAtMs === info.savedAtMs &&
-        existing.hasSnapshot === info.hasSnapshot
+        existing.hasSnapshot === info.hasSnapshot &&
+        existing.lazygitExitKind === info.lazygitExitKind
       ) {
         return prev;
       }
       return { ...prev, [slotKey]: info };
     });
+  }, []);
+
+  /**
+   * Zero-latency FIFO PTY input serializer: dispatches immediately when idle
+   * (zero microtask delay) and queues + coalesces bursty keystrokes/pastes/SGR
+   * mouse events while a write IPC call is already in flight.
+   */
+  const enqueuePtyInput = useCallback((rt: LiveSlotRuntime, data: string) => {
+    if (rt.disposed || !rt.connected || !rt.ptyKey || !data) return;
+    if (rt.writeInFlight) {
+      rt.writeQueue.push(data);
+      return;
+    }
+    const dispatchNext = (chunk: string) => {
+      const ptyKey = rt.ptyKey;
+      if (rt.disposed || !rt.connected || !ptyKey) {
+        rt.writeInFlight = false;
+        rt.writeQueue.length = 0;
+        return;
+      }
+      rt.writeInFlight = true;
+      void gatoIpc
+        .ptyWrite(ptyKey, chunk)
+        .catch(() => {
+          // handled via exited event if disconnected
+        })
+        .finally(() => {
+          if (rt.disposed || !rt.connected || rt.ptyKey !== ptyKey) {
+            rt.writeInFlight = false;
+            rt.writeQueue.length = 0;
+            return;
+          }
+          if (rt.writeQueue.length > 0) {
+            const nextChunk = rt.writeQueue.join("");
+            rt.writeQueue.length = 0;
+            dispatchNext(nextChunk);
+          } else {
+            rt.writeInFlight = false;
+          }
+        });
+    };
+    dispatchNext(data);
   }, []);
 
   const flashZoomPill = useCallback((size: number) => {
@@ -841,10 +998,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       if (rt.disposed) return;
       if (!isActiveRef.current || activeSlotKeyRef.current !== rt.slotKey) {
         rt.needsFitOnShow = true;
+        if (opts?.focus) {
+          rt.pendingFocusAfterFit = true;
+        }
         return;
       }
       if (rt.container.clientWidth < 40 || rt.container.clientHeight < 40) {
         rt.needsFitOnShow = true;
+        if (opts?.focus) {
+          rt.pendingFocusAfterFit = true;
+        }
         return;
       }
       rt.needsFitOnShow = false;
@@ -886,8 +1049,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         }
 
         if (opts?.focus && isActiveRef.current) {
-          rt.term.focus();
-          applyTerminalScrollState(rt.term, rt.container, target);
+          rt.pendingFocusAfterFit = false;
+          if (!hasBlockingModalOpen()) {
+            rt.term.focus();
+            applyTerminalScrollState(rt.term, rt.container, target);
+          }
         }
       } catch {
         // ignore transient layout errors
@@ -1225,15 +1391,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         return;
       }
 
-      // Stopped or archived session: immediately display saved terminal snapshot +
+      // Stopped or archived agent session: immediately display saved terminal snapshot +
       // calm "Resume" pill instead of auto-starting or attaching a dead pane!
+      // NEVER block raw Shell (`terminal`) or Lazygit (`lazygit`) on agent Stopped/Archived state.
       const isStoppedOrArchived =
         sessionArchivedRef.current ||
         sessionStatusRef.current.toLowerCase() === "stopped";
       const preferSnapshotFirst =
         !forceEnsure &&
         !rt.resuming &&
-        (meta.paneKind === "agent" || meta.paneKind === "terminal") &&
+        meta.paneKind === "agent" &&
         isStoppedOrArchived;
       if (preferSnapshotFirst) {
         rt.attaching = true;
@@ -1265,6 +1432,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       rt.attaching = true;
       rt.hasRenderedFirstChunk = false;
       rt.stale = false;
+      rt.lazygitTailText = "";
+      rt.writeInFlight = false;
+      rt.writeQueue.length = 0;
       activeSlotOwners.set(rt.slotKey, rt.runtimeId);
       setSlotStatus(rt.slotKey, { state: "connecting" });
 
@@ -1288,6 +1458,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
             if (!ev.data) return;
             try {
               const bytes = decodeBase64ToBytes(ev.data);
+              if (meta.paneKind === "lazygit") {
+                const decodedChunk = rt.decoder
+                  .decode(bytes)
+                  .replace(ANSI_ESCAPE_RE, "");
+                if (decodedChunk) {
+                  const combined = rt.lazygitTailText + decodedChunk;
+                  rt.lazygitTailText =
+                    combined.length > 4096
+                      ? combined.slice(combined.length - 4096)
+                      : combined;
+                }
+              }
               enqueueSlotWrite(rt, bytes);
             } catch {
               // ignore malformed frame
@@ -1296,8 +1478,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
             exitedDuringAttach = true;
             flushPendingWrites(rt);
             rt.connected = false;
-            if (rt.hasTerminalOutput) {
-              // Keep the visible terminal scrollback unobstructed with a calm Resume pill
+            rt.writeInFlight = false;
+            rt.writeQueue.length = 0;
+            if (meta.paneKind === "terminal") {
+              setSlotStatus(rt.slotKey, {
+                state: "exited",
+                detail: ev.reason || undefined,
+                hasSnapshot: rt.hasTerminalOutput,
+              });
+            } else if (meta.paneKind === "lazygit") {
+              const lazygitExitKind = classifyLazygitExit(
+                rt.lazygitTailText,
+                ev.reason
+              );
+              setSlotStatus(rt.slotKey, {
+                state: "exited",
+                detail: ev.reason || undefined,
+                lazygitExitKind,
+              });
+            } else if (rt.hasTerminalOutput) {
+              // Keep the visible agent scrollback unobstructed with a calm Resume pill
               rt.pausedSnapshotLoaded = true;
               setSlotStatus(rt.slotKey, {
                 state: "paused",
@@ -1326,6 +1526,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
             title: meta.title,
             workingDir: meta.workingDir,
             paneKind: meta.paneKind,
+            terminalIndex: meta.terminalIndex,
             cols,
             rows,
             tool: meta.tool || undefined,
@@ -1341,7 +1542,28 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           if (meta.paneKind === "agent") {
             await gatoIpc.ensureSession(meta.sessionId);
           } else if (meta.paneKind === "terminal") {
-            await gatoIpc.openTerminal(meta.sessionId, 0);
+            try {
+              await gatoIpc.openTerminal(meta.sessionId, meta.terminalIndex);
+            } catch {
+              // CLI-only remote host, unmanaged SSH, or offline local daemon:
+              // fall through cleanly to direct `ptyAttach` without aborting!
+            }
+          }
+        }
+
+        if (
+          meta.paneKind === "lazygit" &&
+          typeof gatoIpc.syncLazygitTheme === "function"
+        ) {
+          try {
+            await gatoIpc.syncLazygitTheme(
+              buildLazygitThemePayload(
+                themeRef.current,
+                fontSettingsRef.current.terminalFontFamily
+              )
+            );
+          } catch {
+            // Non-fatal: continue launching Lazygit even if theme sync fails
           }
         }
 
@@ -1369,6 +1591,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         requestAnimationFrame(() => {
           if (rt.disposed || activeSlotKeyRef.current !== rt.slotKey || !isActiveRef.current) {
             rt.needsFitOnShow = true;
+            if (isActiveRef.current) {
+              rt.pendingFocusAfterFit = true;
+            }
             return;
           }
           fitAndPreserveScroll(rt, {
@@ -1380,13 +1605,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         if (rt.disposed) return;
         rt.connected = false;
         const detail = formatAttachError(err);
-        // Recall saved terminal snapshot when no live pane is available
-        if (!forceEnsure) {
+        if (meta.paneKind === "lazygit") {
+          const exitKind = classifyLazygitExit(rt.lazygitTailText, detail);
+          if (exitKind === "not-installed" || exitKind === "not-git-repo") {
+            setSlotStatus(rt.slotKey, {
+              state: "exited",
+              detail,
+              lazygitExitKind: exitKind,
+            });
+            return;
+          }
+          setSlotStatus(rt.slotKey, { state: "error", detail });
+          return;
+        }
+        // Recall saved terminal snapshot when no live agent pane is available
+        if (meta.paneKind === "agent" && !forceEnsure) {
           const loaded = await loadPausedSnapshot(rt, meta, detail);
           if (loaded || rt.disposed || rt.connected) return;
         }
         if (
-          (meta.paneKind === "agent" || meta.paneKind === "terminal") &&
+          meta.paneKind === "agent" &&
           (sessionArchivedRef.current ||
             sessionStatusRef.current.toLowerCase() === "stopped")
         ) {
@@ -1416,6 +1654,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
     let rt = runtimesRef.current.get(activeSlotKey);
     if (!rt) {
+      const isCrispRawOrTui =
+        meta.paneKind === "terminal" || meta.paneKind === "lazygit";
       const term = new Terminal({
         fontFamily: resolveTerminalFontFamily(
           isMacRef.current,
@@ -1423,8 +1663,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         ),
         fontSize: fontSettingsRef.current.terminalFontSize,
         lineHeight: fontSettingsRef.current.terminalLineHeight,
-        fontWeight: "300",
-        fontWeightBold: "500",
+        fontWeight: isCrispRawOrTui ? "400" : "300",
+        fontWeightBold: isCrispRawOrTui ? "600" : "500",
         letterSpacing: 0,
         customGlyphs: true,
         rescaleOverlappingGlyphs: true,
@@ -1461,6 +1701,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
       // Let global Gato Desktop shortcuts bubble out of xterm + support font zoom
       term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+        const curStatus = slotStatusesRef.current[activeSlotKey];
+        const canResumeViaEnter =
+          curStatus?.state === "paused" ||
+          ((meta.paneKind === "terminal" || meta.paneKind === "lazygit") &&
+            curStatus?.state === "exited" &&
+            curStatus.lazygitExitKind !== "not-installed" &&
+            curStatus.lazygitExitKind !== "not-git-repo");
         if (
           ev.type === "keydown" &&
           ev.key === "Enter" &&
@@ -1468,7 +1715,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
           !ev.ctrlKey &&
           !ev.altKey &&
           !ev.shiftKey &&
-          slotStatusesRef.current[activeSlotKey]?.state === "paused"
+          canResumeViaEnter
         ) {
           return false;
         }
@@ -1531,7 +1778,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         }
         current.resizeTimer = window.setTimeout(() => {
           current.resizeTimer = null;
-          fitAndPreserveScroll(current, { sendPtyResize: true });
+          const shouldFocus =
+            current.pendingFocusAfterFit &&
+            isActiveRef.current &&
+            activeSlotKeyRef.current === current.slotKey &&
+            !hasBlockingModalOpen();
+          fitAndPreserveScroll(current, {
+            sendPtyResize: true,
+            focus: shouldFocus,
+          });
         }, 45);
       });
 
@@ -1550,6 +1805,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         slotKey: activeSlotKey,
         sessionId: meta.sessionId,
         paneKind: meta.paneKind,
+        terminalIndex: meta.terminalIndex,
         ptyKey: null,
         term,
         fitAddon,
@@ -1567,6 +1823,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         hasPendingRestoredScroll: !initialAtBottom && initialLinesFromBottom > 0,
         isRestoringScroll: false,
         needsFitOnShow: false,
+        pendingFocusAfterFit: isActiveRef.current && meta.paneKind !== "agent",
         scrollSyncRafId: null,
         scrollReleaseRafId: null,
         cleanupListeners: () => {},
@@ -1586,6 +1843,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         lastCols: 100,
         lastRows: 30,
         localEchoCount: 0,
+        writeInFlight: false,
+        writeQueue: [],
+        lazygitTailText: "",
         disposed: false,
       };
 
@@ -1692,7 +1952,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
                 lastExitCode: code,
               }));
               const now = Date.now();
-              if (code !== 0 && now - lastExitToastAtRef.current > 2500) {
+              if (
+                newRuntime.paneKind === "agent" &&
+                code !== 0 &&
+                now - lastExitToastAtRef.current > 2500
+              ) {
                 lastExitToastAtRef.current = now;
                 onNotifyRef.current?.(
                   `Command exited with status ${code}`,
@@ -1750,9 +2014,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
 
       term.onData((data) => {
         if (newRuntime.ptyKey && newRuntime.connected) {
-          void gatoIpc.ptyWrite(newRuntime.ptyKey, data).catch(() => {
-            // handled via exited event if disconnected
-          });
+          enqueuePtyInput(newRuntime, data);
           // Optional lightweight optimistic dim local echo for high-RTT SSH panes
           // (never writes into alternate screen TUIs; reconciled on next PTY output).
           const bufType = (
@@ -1790,9 +2052,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       void attachSlotPty(newRuntime, meta, false);
     } else {
       // Warm 0ms switch! Preserve already-rendered paused snapshot for Stopped
-      // sessions; otherwise re-attach if another split pane stole ownership or it exited.
+      // agent sessions ONLY; otherwise re-attach if another split pane stole ownership or it exited.
       const isWarmStoppedSnapshot =
-        (meta.paneKind === "agent" || meta.paneKind === "terminal") &&
+        meta.paneKind === "agent" &&
         (sessionArchivedRef.current ||
           sessionStatusRef.current.toLowerCase() === "stopped") &&
         rt.pausedSnapshotLoaded &&
@@ -1840,7 +2102,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         });
       }
     }
-  }, [activeSlotKey, warmSlots, isActive, adjustFontSize, attachSlotPty, clearPendingWrites, fitAndPreserveScroll, flushPendingWrites, updateSlotOsc]);
+  }, [activeSlotKey, warmSlots, isActive, adjustFontSize, attachSlotPty, clearPendingWrites, enqueuePtyInput, fitAndPreserveScroll, flushPendingWrites, updateSlotOsc]);
 
   // Attach WebGL strictly to the visible active slot and dispose it on hidden warm slots
   // so WKWebView never hits its WebGL context limit (max 1-2 contexts app-wide!).
@@ -1866,6 +2128,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   }, [activeSlotKey, isActive, warmSlots, detachSlotWebgl, ensureSlotWebgl]);
 
   // Live theme propagation across all warm xterm instances (with crisp WebGL atlas rebuild)
+  // and live Lazygit theme overlay sync when mounted for a Lazygit pane.
   useEffect(() => {
     const xtermTheme = themeToXterm(theme);
     for (const rt of runtimesRef.current.values()) {
@@ -1874,7 +2137,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         rt.webglAddon?.clearTextureAtlas();
       }
     }
-  }, [theme]);
+    if (
+      paneKind === "lazygit" &&
+      isTauriRuntime() &&
+      typeof gatoIpc.syncLazygitTheme === "function"
+    ) {
+      void gatoIpc
+        .syncLazygitTheme(
+          buildLazygitThemePayload(
+            theme,
+            fontSettingsRef.current.terminalFontFamily
+          )
+        )
+        .catch(() => {});
+    }
+  }, [theme, paneKind]);
 
   // Live typography propagation (fontFamily, fontSize, lineHeight) across all warm
   // xterm LRU slots in every mounted TerminalPane (primary + split right)
@@ -2064,6 +2341,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       if (zoomTimerRef.current !== null) {
         window.clearTimeout(zoomTimerRef.current);
       }
+      if (copiedInstallTimerRef.current !== null) {
+        window.clearTimeout(copiedInstallTimerRef.current);
+      }
       for (const rt of runtimes.values()) {
         disposeSlotRuntime(rt);
       }
@@ -2176,26 +2456,58 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     [activeSlotKey, session.id],
   );
 
-  // Reset Terminal: unwind wedged mouse/paste/alt-screen/Kitty modes + `term.reset()` (#5)
+  // Reset Terminal: unwind wedged local VT mouse/paste/alt-screen/Kitty modes + `term.reset()`
+  // (writes host->terminal unwind sequence to xterm's output parser, NEVER PTY stdin!)
   const handleResetTerminal = useCallback(async () => {
     const rt = runtimesRef.current.get(activeSlotKey);
     if (!rt || rt.disposed) return;
     rt.localEchoCount = 0;
-    if (rt.ptyKey && rt.connected) {
-      try {
-        await gatoIpc.ptyWrite(rt.ptyKey, RESET_TERMINAL_SEQUENCE);
-      } catch {
-        // Continue with local terminal reset even if PTY write fails
-      }
+    try {
+      rt.term.write(RESET_TERMINAL_SEQUENCE);
+    } catch {
+      // Continue with full terminal reset even if write fails
     }
     rt.term.reset();
     updateSlotOsc(rt.slotKey, (prev) => ({
       ...prev,
       progress: null,
     }));
-    rt.term.focus();
+    if (!hasBlockingModalOpen()) {
+      rt.term.focus();
+    }
     onNotifyRef.current?.("Terminal reset", "info", sessionToolRef.current);
   }, [activeSlotKey, updateSlotOsc]);
+
+  // Explicit restart trigger (used by DiffStagePane's Restart button for Lazygit)
+  useEffect(() => {
+    if (restartNonce === undefined) return;
+    if (prevRestartNonceRef.current === restartNonce) return;
+    prevRestartNonceRef.current = restartNonce;
+
+    const meta = warmSlots.find((s) => s.slotKey === activeSlotKey);
+    const rt = runtimesRef.current.get(activeSlotKey);
+    if (!meta || !rt || rt.disposed || rt.attaching) return;
+
+    void (async () => {
+      const oldPtyKey = rt.ptyKey;
+      rt.connected = false;
+      rt.lazygitTailText = "";
+      rt.writeInFlight = false;
+      rt.writeQueue.length = 0;
+      clearPendingWrites(rt);
+      rt.term.reset();
+      rt.hasTerminalOutput = false;
+      rt.pausedSnapshotLoaded = false;
+      if (oldPtyKey && isTauriRuntime()) {
+        try {
+          await gatoIpc.ptyDetach(oldPtyKey);
+        } catch {
+          // ignore detach failures during restart
+        }
+      }
+      await attachSlotPty(rt, meta, true);
+    })();
+  }, [restartNonce, activeSlotKey, warmSlots, attachSlotPty, clearPendingWrites]);
 
   // Listen to global `gato:reset-terminal` window event (#13 Section C)
   useEffect(() => {
@@ -2487,9 +2799,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     [slotOscStates, activeSlotKey]
   );
 
-  // Allow pressing `Enter` when viewing a paused/stopped dialogue to resume immediately
+  // Allow pressing `Enter` when viewing a paused agent, exited shell, or closed Lazygit to resume immediately
+  const canEnterResume =
+    currentStatus.state === "paused" ||
+    ((paneKind === "terminal" || paneKind === "lazygit") &&
+      currentStatus.state === "exited" &&
+      currentStatus.lazygitExitKind !== "not-installed" &&
+      currentStatus.lazygitExitKind !== "not-git-repo");
+
   useEffect(() => {
-    if (!isActive || currentStatus.state !== "paused") return;
+    if (!isActive || !canEnterResume) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (
         e.key !== "Enter" ||
@@ -2507,7 +2826,54 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isActive, currentStatus.state, handleResume]);
+  }, [isActive, canEnterResume, handleResume]);
+
+  const lazygitInstallCommand = useMemo(() => {
+    if (isSshTerminal) {
+      return "brew install lazygit || go install github.com/jesseduffield/lazygit@latest";
+    }
+    return isMac
+      ? "brew install lazygit"
+      : "go install github.com/jesseduffield/lazygit@latest";
+  }, [isMac, isSshTerminal]);
+
+  const handleCopyInstallCommand = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(lazygitInstallCommand);
+      setCopiedInstallCmd(true);
+      if (copiedInstallTimerRef.current !== null) {
+        window.clearTimeout(copiedInstallTimerRef.current);
+      }
+      copiedInstallTimerRef.current = window.setTimeout(() => {
+        copiedInstallTimerRef.current = null;
+        setCopiedInstallCmd(false);
+      }, 1500);
+    } catch {
+      onNotifyRef.current?.(
+        "Could not copy install command",
+        "error",
+        sessionToolRef.current
+      );
+    }
+  }, [lazygitInstallCommand]);
+
+  const slotContainerPaddingClass =
+    paneKind === "lazygit"
+      ? "px-1.5 py-1"
+      : paneKind === "terminal"
+        ? "px-3 py-2"
+        : "px-4 py-3";
+
+  const showUtilityBar =
+    paneKind === "agent" ||
+    paneKind === "container_terminal" ||
+    (paneKind === "terminal" &&
+      Boolean(
+        currentOsc.cwd ||
+          currentOsc.agentStatus ||
+          isSshTerminal ||
+          showLocalEchoToggle
+      ));
 
   const savedAgoLabel = useMemo(
     () => formatRelativeSavedTime(currentStatus.savedAtMs),
@@ -2531,6 +2897,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   return (
     <div
       data-testid="terminal-pane"
+      data-pane-kind={paneKind}
+      data-terminal-index={normalizedTerminalIndex}
       data-drop-target="terminal"
       data-drop-session-id={session.id}
       data-drop-active={isActive ? "true" : "false"}
@@ -2543,8 +2911,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
       onPaste={handlePaste}
       onClick={() => {
         const rt = runtimesRef.current.get(activeSlotKey);
-        if (rt && !rt.disposed && rt.connected) {
+        if (rt && !rt.disposed && rt.connected && !hasBlockingModalOpen()) {
           rt.term.focus();
+          onFocusRef.current?.();
         }
       }}
     >
@@ -2575,111 +2944,116 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         </div>
       )}
 
-      {/* Floating Top-Right Terminal Utility Bar (OSC badges, Local Echo, Reset Terminal) */}
-      <div
-        data-testid="terminal-utility-bar"
-        onClick={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute top-2 right-3 z-20 flex max-w-[90%] flex-wrap items-center justify-end gap-1.5 select-none"
-      >
-        {currentOsc.cwd && (
-          <span
-            data-testid="terminal-osc-cwd"
-            title={currentOsc.cwd}
-            className="pointer-events-auto inline-flex max-w-[200px] items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--gato-dimmed)]"
-          >
-            <Folder className="h-3 w-3 shrink-0 text-[var(--gato-accent)]" />
-            <span className="truncate">{formatCompactCwd(currentOsc.cwd)}</span>
-          </span>
-        )}
-
-        {currentOsc.agentStatus && (
-          <span
-            data-testid="terminal-osc-status"
-            title={
-              currentOsc.agentStatus.msg ||
-              currentOsc.agentStatus.blocked ||
-              currentOsc.agentStatus.state
-            }
-            className="pointer-events-auto inline-flex max-w-[220px] items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--gato-text)]"
-          >
-            <span
-              className="h-1.5 w-1.5 shrink-0 rounded-full"
-              style={{
-                backgroundColor:
-                  currentOsc.agentStatus.blocked ||
-                  currentOsc.agentStatus.state.toLowerCase() === "waiting"
-                    ? "var(--gato-waiting)"
-                    : currentOsc.agentStatus.state.toLowerCase() === "error"
-                      ? "var(--gato-error)"
-                      : "var(--gato-running)",
-              }}
-            />
-            <span className="truncate">
-              {currentOsc.agentStatus.blocked
-                ? `${currentOsc.agentStatus.state} (${currentOsc.agentStatus.blocked})`
-                : currentOsc.agentStatus.state}
-              {currentOsc.agentStatus.msg
-                ? ` · ${currentOsc.agentStatus.msg}`
-                : ""}
-            </span>
-          </span>
-        )}
-
-        {currentOsc.lastExitCode !== null && (
-          <span
-            data-testid="terminal-osc-exit"
-            title={`Last command exited with code ${currentOsc.lastExitCode}`}
-            className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums"
-            style={{
-              color:
-                currentOsc.lastExitCode === 0
-                  ? "var(--gato-running)"
-                  : "var(--gato-error)",
-            }}
-          >
-            <span>{currentOsc.lastExitCode === 0 ? "✓" : "✗"}</span>
-            <span>{currentOsc.lastExitCode}</span>
-          </span>
-        )}
-
-        {(isSshTerminal || showLocalEchoToggle) && (
-          <button
-            type="button"
-            role="switch"
-            aria-checked={localEchoEnabled}
-            data-testid="terminal-local-echo-toggle"
-            onClick={() => setLocalEchoEnabled((v) => !v)}
-            title="Optimistic dim local echo for high-RTT SSH terminals (reconciled on next PTY output)"
-            className={`pointer-events-auto inline-flex h-6 items-center gap-1 rounded-full border px-2 font-mono text-[10.5px] font-medium transition-colors cursor-pointer ${
-              localEchoEnabled
-                ? "border-[rgb(var(--gato-accent-rgb)/0.55)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
-                : "border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
-            }`}
-          >
-            <Radio className="h-3 w-3 shrink-0" />
-            <span>Local Echo</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          data-testid="terminal-reset-btn"
-          aria-label="Reset Terminal"
-          title="Reset Terminal (unwedge mouse, bracketed paste, alt-screen & Kitty modes)"
-          onClick={() => void handleResetTerminal()}
-          className="pointer-events-auto inline-flex h-6 items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+      {/* Floating Top-Right Terminal Utility Bar (NEVER shown on Lazygit; unobtrusive & minimal on raw Shell) */}
+      {showUtilityBar && (
+        <div
+          data-testid="terminal-utility-bar"
+          onClick={(e) => e.stopPropagation()}
+          className="pointer-events-none absolute top-2 right-3 z-20 flex max-w-[90%] flex-wrap items-center justify-end gap-1.5 select-none"
         >
-          <RotateCcw className="h-3 w-3 shrink-0" />
-          <span className="hidden sm:inline">Reset</span>
-        </button>
-      </div>
+          {currentOsc.cwd && (
+            <span
+              data-testid="terminal-osc-cwd"
+              title={currentOsc.cwd}
+              className="pointer-events-auto inline-flex max-w-[200px] items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--gato-dimmed)]"
+            >
+              <Folder className="h-3 w-3 shrink-0 text-[var(--gato-accent)]" />
+              <span className="truncate">{formatCompactCwd(currentOsc.cwd)}</span>
+            </span>
+          )}
+
+          {currentOsc.agentStatus && (
+            <span
+              data-testid="terminal-osc-status"
+              title={
+                currentOsc.agentStatus.msg ||
+                currentOsc.agentStatus.blocked ||
+                currentOsc.agentStatus.state
+              }
+              className="pointer-events-auto inline-flex max-w-[220px] items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--gato-text)]"
+            >
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{
+                  backgroundColor:
+                    currentOsc.agentStatus.blocked ||
+                    currentOsc.agentStatus.state.toLowerCase() === "waiting"
+                      ? "var(--gato-waiting)"
+                      : currentOsc.agentStatus.state.toLowerCase() === "error"
+                        ? "var(--gato-error)"
+                        : "var(--gato-running)",
+                }}
+              />
+              <span className="truncate">
+                {currentOsc.agentStatus.blocked
+                  ? `${currentOsc.agentStatus.state} (${currentOsc.agentStatus.blocked})`
+                  : currentOsc.agentStatus.state}
+                {currentOsc.agentStatus.msg
+                  ? ` · ${currentOsc.agentStatus.msg}`
+                  : ""}
+              </span>
+            </span>
+          )}
+
+          {paneKind !== "terminal" && currentOsc.lastExitCode !== null && (
+            <span
+              data-testid="terminal-osc-exit"
+              title={`Last command exited with code ${currentOsc.lastExitCode}`}
+              className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums"
+              style={{
+                color:
+                  currentOsc.lastExitCode === 0
+                    ? "var(--gato-running)"
+                    : "var(--gato-error)",
+              }}
+            >
+              <span>{currentOsc.lastExitCode === 0 ? "✓" : "✗"}</span>
+              <span>{currentOsc.lastExitCode}</span>
+            </span>
+          )}
+
+          {(isSshTerminal || showLocalEchoToggle) && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={localEchoEnabled}
+              data-testid="terminal-local-echo-toggle"
+              onClick={() => setLocalEchoEnabled((v) => !v)}
+              title="Optimistic dim local echo for high-RTT SSH terminals (reconciled on next PTY output)"
+              className={`pointer-events-auto inline-flex h-6 items-center gap-1 rounded-full border px-2 font-mono text-[10.5px] font-medium transition-colors cursor-pointer ${
+                localEchoEnabled
+                  ? "border-[rgb(var(--gato-accent-rgb)/0.55)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
+                  : "border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+              }`}
+            >
+              <Radio className="h-3 w-3 shrink-0" />
+              <span>Local Echo</span>
+            </button>
+          )}
+
+          {paneKind !== "terminal" && (
+            <button
+              type="button"
+              data-testid="terminal-reset-btn"
+              aria-label="Reset Terminal"
+              title="Reset Terminal (unwedge mouse, bracketed paste, alt-screen & Kitty modes)"
+              onClick={() => void handleResetTerminal()}
+              className="pointer-events-auto inline-flex h-6 items-center gap-1 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 text-[10.5px] font-medium text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3 shrink-0" />
+              <span className="hidden sm:inline">Reset</span>
+            </button>
+          )}
+        </div>
+      )}
       {/* DOM-preserved warm pool of up to 8 live xterm instances */}
       {warmSlots.map((slot) => {
         const visible = slot.slotKey === activeSlotKey;
         return (
           <div
             key={slot.slotKey}
-            className="w-full h-full box-border flex px-4 py-3"
+            data-slot-key={slot.slotKey}
+            className={`w-full h-full box-border flex ${slotContainerPaddingClass}`}
             style={
               visible
                 ? {
@@ -2711,13 +3085,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         );
       })}
 
-      {/* Cold attach connecting overlay (only shown if attach exceeds 180ms; never flashes on fast muxd/warm switches) */}
+      {/* Cold attach connecting overlay (only shown if attach exceeds 180ms; solid opaque pill) */}
       {currentStatus.state === "connecting" && showConnectingOverlay && (
         <div
           className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"
-          style={{ backgroundColor: "rgb(var(--gato-bg-rgb) / 0.55)" }}
+          style={{ backgroundColor: "var(--gato-bg)" }}
         >
-          <div className="liquid-glass-pill flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium">
+          <div className="flex items-center gap-2 rounded-full border border-[var(--gato-border)] bg-[var(--gato-elevated)] px-3.5 py-1.5 text-xs font-medium shadow-sm">
             <RefreshCw
               className="w-3.5 h-3.5 animate-spin"
               style={{ color: "var(--gato-accent)" }}
@@ -2729,102 +3103,357 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         </div>
       )}
 
-      {/* Calm, unobtrusive Apple Liquid Glass bottom pill when displaying saved/paused dialogue */}
-      {currentStatus.state === "paused" && currentStatus.hasSnapshot && (
+      {/* Calm bottom pill when displaying saved/paused agent dialogue (agent pane ONLY) */}
+      {paneKind === "agent" &&
+        currentStatus.state === "paused" &&
+        currentStatus.hasSnapshot && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
+            <div
+              data-testid="terminal-paused-pill"
+              className="liquid-glass-composer pointer-events-auto inline-flex max-w-full items-center gap-3 rounded-full py-1.5 pl-3.5 pr-1.5 text-xs"
+            >
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: "var(--gato-dimmed)" }}
+                  aria-hidden="true"
+                />
+                <span
+                  className="truncate font-medium"
+                  style={{ color: "var(--gato-text)" }}
+                >
+                  Dialogue paused
+                </span>
+                {savedAgoLabel && (
+                  <span
+                    className="hidden sm:inline shrink-0 text-[11px]"
+                    style={{ color: "var(--gato-dimmed)" }}
+                  >
+                    · Saved {savedAgoLabel}
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleResume()}
+                className="liquid-glass-pill inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium cursor-pointer transition-opacity hover:opacity-90"
+                style={{
+                  backgroundColor: "rgb(var(--gato-accent-rgb) / 0.24)",
+                  borderColor: "rgb(var(--gato-accent-rgb) / 0.5)",
+                  color: "var(--gato-text)",
+                }}
+              >
+                <Play className="w-3 h-3 fill-current" />
+                <span>Resume</span>
+                <kbd className="gato-kbd ml-0.5 text-[9.5px]">↵</kbd>
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* Calm paused prompt when stopped agent session has no saved snapshot yet */}
+      {paneKind === "agent" &&
+        currentStatus.state === "paused" &&
+        !currentStatus.hasSnapshot && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-6">
+            <div
+              data-testid="terminal-paused-empty"
+              className="liquid-glass-composer pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-2xl px-6 py-5 text-center"
+            >
+              <div className="space-y-1">
+                <h3
+                  className="text-[13px] font-semibold"
+                  style={{ color: "var(--gato-text)" }}
+                >
+                  Dialogue paused
+                </h3>
+                <p
+                  className="text-xs leading-relaxed"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  Resume to pick up right where this session left off.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleResume()}
+                className="liquid-glass-pill inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
+                style={{
+                  backgroundColor: "rgb(var(--gato-accent-rgb) / 0.24)",
+                  borderColor: "rgb(var(--gato-accent-rgb) / 0.5)",
+                  color: "var(--gato-text)",
+                }}
+              >
+                <Play className="w-3 h-3 fill-current" />
+                <span>Resume</span>
+                <kbd className="gato-kbd ml-0.5 text-[9.5px]">↵</kbd>
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* Clean, minimal Raw Shell exit bar (NEVER "Dialogue paused") */}
+      {paneKind === "terminal" && currentStatus.state === "exited" && (
         <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
           <div
-            data-testid="terminal-paused-pill"
-            className="liquid-glass-composer pointer-events-auto inline-flex max-w-full items-center gap-3 rounded-full py-1.5 pl-3.5 pr-1.5 text-xs"
+            data-testid="terminal-shell-exited-bar"
+            className="pointer-events-auto inline-flex max-w-full items-center gap-3 rounded-full border border-[var(--gato-border)] bg-[var(--gato-elevated)] py-1.5 pl-3.5 pr-1.5 text-xs shadow-md"
           >
             <span className="inline-flex min-w-0 items-center gap-2">
-              <span
-                className="h-2 w-2 shrink-0 rounded-full"
-                style={{ backgroundColor: "var(--gato-dimmed)" }}
-                aria-hidden="true"
+              <TerminalIcon
+                className="h-3.5 w-3.5 shrink-0"
+                style={{ color: "var(--gato-dimmed)" }}
               />
               <span
                 className="truncate font-medium"
                 style={{ color: "var(--gato-text)" }}
               >
-                Dialogue paused
+                Shell exited
               </span>
-              {savedAgoLabel && (
-                <span
-                  className="hidden sm:inline shrink-0 text-[11px]"
-                  style={{ color: "var(--gato-dimmed)" }}
-                >
-                  · Saved {savedAgoLabel}
-                </span>
-              )}
             </span>
             <button
               type="button"
+              data-testid="terminal-new-shell-btn"
               onClick={() => void handleResume()}
-              className="liquid-glass-pill inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium cursor-pointer transition-opacity hover:opacity-90"
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
               style={{
-                backgroundColor: "rgb(var(--gato-accent-rgb) / 0.24)",
-                borderColor: "rgb(var(--gato-accent-rgb) / 0.5)",
+                backgroundColor: "var(--gato-surface)",
+                borderColor: "var(--gato-accent)",
                 color: "var(--gato-text)",
               }}
             >
-              <Play className="w-3 h-3 fill-current" />
-              <span>Resume</span>
+              <Play
+                className="w-3 h-3 fill-current"
+                style={{ color: "var(--gato-accent)" }}
+              />
+              <span>New Shell</span>
               <kbd className="gato-kbd ml-0.5 text-[9.5px]">↵</kbd>
             </button>
           </div>
         </div>
       )}
 
-      {/* Calm paused prompt when stopped session has no saved snapshot yet */}
-      {currentStatus.state === "paused" && !currentStatus.hasSnapshot && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-6">
+      {/* Lazygit missing binary overlay (solid opaque card + copyable install command + Patch fallback) */}
+      {paneKind === "lazygit" &&
+        currentStatus.state === "exited" &&
+        currentStatus.lazygitExitKind === "not-installed" && (
           <div
-            data-testid="terminal-paused-empty"
-            className="liquid-glass-composer pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-2xl px-6 py-5 text-center"
+            data-testid="lazygit-not-installed-overlay"
+            className="absolute inset-0 z-20 flex items-center justify-center p-6"
+            style={{ backgroundColor: "var(--gato-bg)" }}
           >
-            <div className="space-y-1">
-              <h3 className="text-[13px] font-semibold" style={{ color: "var(--gato-text)" }}>
-                Dialogue paused
-              </h3>
-              <p className="text-xs leading-relaxed" style={{ color: "var(--gato-dimmed)" }}>
-                {paneKind === "agent"
-                  ? "Resume to pick up right where this session left off."
-                  : `${paneKind} is currently stopped.`}
-              </p>
+            <div className="max-w-md w-full rounded-2xl border border-[var(--gato-border)] bg-[var(--gato-elevated)] p-5 flex flex-col items-center text-center gap-3.5 shadow-md">
+              <div className="w-10 h-10 rounded-xl border border-[var(--gato-border-subtle)] bg-[var(--gato-surface)] flex items-center justify-center">
+                <GitBranch
+                  className="w-5 h-5"
+                  style={{ color: "var(--gato-accent)" }}
+                />
+              </div>
+              <div className="space-y-1">
+                <h3
+                  className="text-sm font-semibold"
+                  style={{ color: "var(--gato-text)" }}
+                >
+                  {isSshTerminal
+                    ? `Install lazygit on ${session.remote_machine_host || session.ssh_host}`
+                    : "Install lazygit"}
+                </h3>
+                <p
+                  className="text-xs leading-relaxed"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  Lazygit was not found on PATH. Install it for interactive git
+                  staging and diffs, or switch to Patch View.
+                </p>
+              </div>
+              <div className="w-full flex items-center justify-between gap-2 rounded-lg border border-[var(--gato-border-subtle)] bg-[var(--gato-input-bg)] px-3 py-2 text-left">
+                <code
+                  data-testid="lazygit-install-command"
+                  className="font-mono text-[11px] truncate select-all"
+                  style={{ color: "var(--gato-text)" }}
+                >
+                  {lazygitInstallCommand}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyInstallCommand()}
+                  title="Copy install command"
+                  aria-label="Copy install command"
+                  className="shrink-0 inline-flex items-center gap-1 rounded-md border border-[var(--gato-border-subtle)] bg-[var(--gato-surface)] px-2 py-1 text-[10.5px] font-medium cursor-pointer hover:bg-[var(--gato-hover)]"
+                  style={{ color: "var(--gato-text)" }}
+                >
+                  {copiedInstallCmd ? (
+                    <>
+                      <Check
+                        className="w-3 h-3"
+                        style={{ color: "var(--gato-running)" }}
+                      />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                {lazygitFallbackToPatch && (
+                  <button
+                    type="button"
+                    data-testid="lazygit-switch-to-patch-btn"
+                    onClick={lazygitFallbackToPatch}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--gato-accent)] bg-[var(--gato-surface)] px-3.5 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
+                    style={{ color: "var(--gato-text)" }}
+                  >
+                    <FileDiff
+                      className="w-3.5 h-3.5"
+                      style={{ color: "var(--gato-accent)" }}
+                    />
+                    <span>Switch to Patch View</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleResume()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--gato-border-subtle)] bg-[var(--gato-surface)] px-3 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry</span>
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleResume()}
-              className="liquid-glass-pill inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
-              style={{
-                backgroundColor: "rgb(var(--gato-accent-rgb) / 0.24)",
-                borderColor: "rgb(var(--gato-accent-rgb) / 0.5)",
-                color: "var(--gato-text)",
-              }}
-            >
-              <Play className="w-3 h-3 fill-current" />
-              <span>Resume</span>
-              <kbd className="gato-kbd ml-0.5 text-[9.5px]">↵</kbd>
-            </button>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Disconnected / error overlay with 1-click resume & reconnect */}
-      {(currentStatus.state === "exited" || currentStatus.state === "error") && (
+      {/* Lazygit non-git workspace overlay (solid opaque card + Patch fallback) */}
+      {paneKind === "lazygit" &&
+        currentStatus.state === "exited" &&
+        currentStatus.lazygitExitKind === "not-git-repo" && (
+          <div
+            data-testid="lazygit-not-git-overlay"
+            className="absolute inset-0 z-20 flex items-center justify-center p-6"
+            style={{ backgroundColor: "var(--gato-bg)" }}
+          >
+            <div className="max-w-sm w-full rounded-2xl border border-[var(--gato-border)] bg-[var(--gato-elevated)] p-5 flex flex-col items-center text-center gap-3 shadow-md">
+              <div className="w-10 h-10 rounded-xl border border-[var(--gato-border-subtle)] bg-[var(--gato-surface)] flex items-center justify-center">
+                <GitBranch
+                  className="w-5 h-5"
+                  style={{ color: "var(--gato-dimmed)" }}
+                />
+              </div>
+              <div className="space-y-1">
+                <h3
+                  className="text-sm font-semibold"
+                  style={{ color: "var(--gato-text)" }}
+                >
+                  Not a Git repository
+                </h3>
+                <p
+                  className="text-xs leading-relaxed"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  Initialize git in this workspace to use Lazygit, or switch to
+                  Patch View.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                {lazygitFallbackToPatch && (
+                  <button
+                    type="button"
+                    data-testid="lazygit-switch-to-patch-btn"
+                    onClick={lazygitFallbackToPatch}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--gato-accent)] bg-[var(--gato-surface)] px-3.5 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
+                    style={{ color: "var(--gato-text)" }}
+                  >
+                    <FileDiff
+                      className="w-3.5 h-3.5"
+                      style={{ color: "var(--gato-accent)" }}
+                    />
+                    <span>Switch to Patch View</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleResume()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--gato-border-subtle)] bg-[var(--gato-surface)] px-3 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+      {/* Lazygit clean exit (`q`) overlay (solid opaque bar; NEVER "Dialogue paused") */}
+      {paneKind === "lazygit" &&
+        currentStatus.state === "exited" &&
+        currentStatus.lazygitExitKind !== "not-installed" &&
+        currentStatus.lazygitExitKind !== "not-git-repo" && (
+          <div
+            data-testid="lazygit-closed-overlay"
+            className="absolute inset-0 z-20 flex items-center justify-center p-6"
+            style={{ backgroundColor: "var(--gato-bg)" }}
+          >
+            <div className="inline-flex flex-wrap items-center justify-center gap-2.5 rounded-full border border-[var(--gato-border)] bg-[var(--gato-elevated)] py-1.5 pl-4 pr-2 text-xs shadow-md">
+              <span className="inline-flex items-center gap-2">
+                <GitBranch
+                  className="h-3.5 w-3.5 shrink-0"
+                  style={{ color: "var(--gato-dimmed)" }}
+                />
+                <span
+                  className="font-medium"
+                  style={{ color: "var(--gato-text)" }}
+                >
+                  Lazygit closed
+                </span>
+              </span>
+              <button
+                type="button"
+                data-testid="lazygit-reopen-btn"
+                onClick={() => void handleResume()}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--gato-accent)] bg-[var(--gato-surface)] px-3 text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
+                style={{ color: "var(--gato-text)" }}
+              >
+                <Play
+                  className="w-3 h-3 fill-current"
+                  style={{ color: "var(--gato-accent)" }}
+                />
+                <span>Reopen</span>
+                <kbd className="gato-kbd ml-0.5 text-[9.5px]">↵</kbd>
+              </button>
+              {lazygitFallbackToPatch && (
+                <button
+                  type="button"
+                  data-testid="lazygit-switch-to-patch-btn"
+                  onClick={lazygitFallbackToPatch}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--gato-border-subtle)] bg-[var(--gato-surface)] px-3 text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  <FileDiff className="w-3 h-3" />
+                  <span>Switch to Patch</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+      {/* Disconnected / error overlay with 1-click resume & reconnect (solid opaque) */}
+      {(currentStatus.state === "error" ||
+        (currentStatus.state === "exited" &&
+          paneKind !== "terminal" &&
+          paneKind !== "lazygit")) && (
         <div
           className="absolute inset-0 z-20 flex items-center justify-center p-6"
-          style={{ backgroundColor: "rgb(var(--gato-bg-rgb) / 0.72)" }}
+          style={{ backgroundColor: "var(--gato-bg)" }}
         >
-          <div className="liquid-glass-menu max-w-md w-full rounded-2xl p-5 flex flex-col items-center text-center gap-3">
+          <div className="max-w-md w-full rounded-2xl border border-[var(--gato-border)] bg-[var(--gato-elevated)] p-5 flex flex-col items-center text-center gap-3 shadow-md">
             <div
-              className="w-10 h-10 rounded-xl flex items-center justify-center"
-              style={{
-                backgroundColor:
-                  currentStatus.state === "error"
-                    ? "rgb(var(--gato-error-rgb) / 0.16)"
-                    : "rgb(var(--gato-accent-rgb) / 0.14)",
-              }}
+              className="w-10 h-10 rounded-xl border border-[var(--gato-border-subtle)] bg-[var(--gato-surface)] flex items-center justify-center"
             >
               {currentStatus.state === "error" ? (
                 <AlertCircle className="w-5 h-5" style={{ color: "var(--gato-error)" }} />
@@ -2847,19 +3476,33 @@ export const TerminalPane: React.FC<TerminalPaneProps> = memo(({
                 </p>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => void handleResume()}
-              className="liquid-glass-pill inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
-              style={{
-                backgroundColor: "rgb(var(--gato-accent-rgb) / 0.22)",
-                borderColor: "rgb(var(--gato-accent-rgb) / 0.45)",
-                color: "var(--gato-text)",
-              }}
-            >
-              <Play className="w-3.5 h-3.5" />
-              <span>{session.status === "Stopped" ? "Resume" : "Reconnect"}</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleResume()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--gato-accent)] bg-[var(--gato-surface)] px-3.5 py-1.5 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
+                style={{ color: "var(--gato-text)" }}
+              >
+                <Play className="w-3.5 h-3.5" style={{ color: "var(--gato-accent)" }} />
+                <span>
+                  {paneKind === "agent" && session.status === "Stopped"
+                    ? "Resume"
+                    : "Reconnect"}
+                </span>
+              </button>
+              {paneKind === "lazygit" && lazygitFallbackToPatch && (
+                <button
+                  type="button"
+                  data-testid="lazygit-switch-to-patch-btn"
+                  onClick={lazygitFallbackToPatch}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--gato-border-subtle)] bg-[var(--gato-surface)] px-3.5 py-1.5 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--gato-hover)]"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  <FileDiff className="w-3.5 h-3.5" />
+                  <span>Switch to Patch View</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
