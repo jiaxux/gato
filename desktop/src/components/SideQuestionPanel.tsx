@@ -47,6 +47,7 @@ import {
   createChatQuoteRef,
   formatQuoteSourceLabel,
   loadSideSessionState,
+  peekSideSessionState,
   saveSideSessionState,
   toSideHistoryTurns,
   type ChatQuoteRef,
@@ -147,6 +148,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
     resolveMedia,
     onMessageCountChange,
   }) {
+    const [stateSessionId, setStateSessionId] = useState<string>(session.id);
     const [messages, setMessages] = useState<SideQuestionMessage[]>(
       () => loadSideSessionState(session.id).messages,
     );
@@ -181,6 +183,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
 
     const inputRef = useRef<HTMLTextAreaElement | null>(null);
     const scrollRef = useRef<HTMLDivElement | null>(null);
+    const stickToBottomRef = useRef(true);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const flushPendingDelta = useCallback(() => {
@@ -307,6 +310,8 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
       pendingQuoteRef.current = loaded.pendingQuote;
       draftRef.current = loaded.draft;
       hydratedSessionIdRef.current = session.id;
+      stickToBottomRef.current = true;
+      setStateSessionId(session.id);
       setMessages(loaded.messages);
       setPendingQuote(loaded.pendingQuote);
       setDraft(loaded.draft);
@@ -318,7 +323,8 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
     useEffect(() => {
       if (
         prevSessionIdRef.current !== session.id ||
-        hydratedSessionIdRef.current !== session.id
+        hydratedSessionIdRef.current !== session.id ||
+        stateSessionId !== session.id
       ) {
         return;
       }
@@ -328,24 +334,58 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
         draft: draftRef.current,
       });
       onMessageCountChange?.(session.id, messagesRef.current.length);
-    }, [session.id, messages, pendingQuote, draft, onMessageCountChange]);
+    }, [session.id, stateSessionId, messages, pendingQuote, draft, onMessageCountChange]);
 
-    // Auto-scroll to bottom when messages update while panel is open
+    // Track whether the user is near the bottom so streaming deltas auto-scroll
+    // smoothly without hijacking manual scroll-up.
+    const handleThreadScroll = useCallback(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      stickToBottomRef.current =
+        el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    }, []);
+
+    // Auto-scroll to bottom on open, new turns, and live streaming deltas
     useEffect(() => {
       if (!open) return;
       const el = scrollRef.current;
-      if (!el) return;
+      if (!el || !stickToBottomRef.current) return;
       el.scrollTop = el.scrollHeight;
-    }, [open, messages.length, streamingRequestId]);
+    }, [open, messages, streamingRequestId]);
 
-    // Focus side composer when opened
+    // Focus side composer when opened and snap scroll to latest
     useEffect(() => {
       if (!open) return;
+      stickToBottomRef.current = true;
       const raf = window.requestAnimationFrame(() => {
         inputRef.current?.focus();
       });
       return () => window.cancelAnimationFrame(raf);
     }, [open]);
+
+    // Global `Esc` close/cancel while open — works even when focus is on an
+    // answer, button, or anywhere outside the textarea.
+    useEffect(() => {
+      if (!open) return;
+      const onWindowKeyDown = (e: globalThis.KeyboardEvent) => {
+        if (e.defaultPrevented || e.isComposing || e.key !== "Escape") return;
+        if (
+          typeof document !== "undefined" &&
+          document.querySelector('[aria-modal="true"]')
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeRequestIdRef.current) {
+          cancelActiveStream(true);
+        } else {
+          onClose();
+        }
+      };
+      window.addEventListener("keydown", onWindowKeyDown);
+      return () => window.removeEventListener("keydown", onWindowKeyDown);
+    }, [open, cancelActiveStream, onClose]);
 
     // Auto-resize side textarea
     useEffect(() => {
@@ -386,6 +426,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
         activeRequestIdRef.current = reqId;
         activeAssistantMsgIdRef.current = assistantMsgId;
         pendingDeltaRef.current = "";
+        stickToBottomRef.current = true;
         setStreamingRequestId(reqId);
         setActiveAgent(session.tool);
 
@@ -706,8 +747,20 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
 
     if (!open) return null;
 
-    const isStreaming = streamingRequestId !== null;
-    const canSend = draft.trim().length > 0 && !isStreaming;
+    // Eliminate 1-frame cross-session flicker when `session.id` switches before
+    // the hydration effect commits by reading the pure snapshot synchronously.
+    const isStaleSessionFrame = stateSessionId !== session.id;
+    const syncedSnapshot = isStaleSessionFrame
+      ? peekSideSessionState(session.id)
+      : null;
+    const displayMessages = syncedSnapshot ? syncedSnapshot.messages : messages;
+    const displayPendingQuote = syncedSnapshot
+      ? syncedSnapshot.pendingQuote
+      : pendingQuote;
+    const displayDraft = syncedSnapshot ? syncedSnapshot.draft : draft;
+
+    const isStreaming = !isStaleSessionFrame && streamingRequestId !== null;
+    const canSend = displayDraft.trim().length > 0 && !isStreaming;
     const shortcutLabel = isMac ? "⌘E" : "Ctrl+E";
 
     return (
@@ -716,38 +769,37 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
         aria-label="Side Question"
         data-testid="side-question-panel"
         data-no-quote-popover="true"
-        className={`absolute inset-y-0 right-0 z-40 flex flex-col border-l border-[var(--glass-edge)] bg-[var(--gato-bg)] shadow-[-16px_0_36px_-14px_rgba(0,0,0,0.48)] ${
-          compact ? "w-[min(360px,94%)]" : "w-[min(460px,90%)]"
+        className={`absolute inset-y-2 right-2 z-40 flex flex-col overflow-hidden rounded-2xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] shadow-[0_14px_34px_-12px_rgba(0,0,0,0.46),0_4px_12px_-4px_rgba(0,0,0,0.24)] animate-[gato-glass-pop_120ms_cubic-bezier(0.2,0.9,0.25,1)] motion-reduce:animate-none ${
+          compact
+            ? "w-[min(340px,calc(100%-16px))]"
+            : "w-[clamp(320px,42%,420px)] max-w-[calc(100%-16px)]"
         }`}
       >
-        {/* Solid Header */}
-        <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-3.5 py-2.5">
+        {/* Crisp Solid Header */}
+        <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-3.5 py-2.5 select-none">
           <div className="flex min-w-0 items-center gap-2">
             <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-elevated)] text-[var(--gato-fresh-idle)]">
               <MessageSquarePlus className="h-3.5 w-3.5" />
             </span>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <h3 className="truncate text-[12.5px] font-semibold text-[var(--gato-text)]">
-                  Side Question
-                </h3>
-                <kbd className="gato-kbd">{shortcutLabel}</kbd>
-              </div>
-              <p className="truncate text-[10.5px] text-[var(--gato-dimmed)]">
-                Read-only side thread · won&apos;t interrupt main chat
-              </p>
+            <div className="flex min-w-0 items-baseline gap-1.5">
+              <h3 className="shrink-0 text-[12.5px] font-semibold text-[var(--gato-text)]">
+                Side Question
+              </h3>
+              <span className="truncate font-mono text-[10.5px] text-[var(--gato-dimmed)]">
+                (read-only · {shortcutLabel})
+              </span>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {messages.length > 0 && (
+            {displayMessages.length > 0 && (
               <button
                 type="button"
                 data-testid="side-question-clear"
                 onClick={handleClearThread}
                 aria-label="Clear side question thread"
                 title="Start fresh side thread"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -758,7 +810,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
               onClick={onClose}
               aria-label="Close side question panel"
               title="Close (Esc)"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -768,19 +820,19 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
         {/* Scrollable Q&A Thread */}
         <div
           ref={scrollRef}
+          onScroll={handleThreadScroll}
           className="gato-chat-scroll flex-1 min-h-0 overflow-y-auto px-3.5 py-3.5"
         >
-          {messages.length === 0 ? (
+          {displayMessages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center px-4 text-center">
-              <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-fresh-idle)]">
-                <MessageSquarePlus className="h-5 w-5" />
+              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-fresh-idle)]">
+                <MessageSquarePlus className="h-4 w-4" />
               </div>
               <p className="text-[13px] font-medium text-[var(--gato-text)]">
                 Ask anything on the side
               </p>
-              <p className="mt-1 max-w-[300px] text-[11.5px] leading-relaxed text-[var(--gato-dimmed)]">
-                Explore a detail, check an explanation, or ask about highlighted
-                text without pausing or cluttering{" "}
+              <p className="mt-1 max-w-[280px] text-[11.5px] leading-relaxed text-[var(--gato-dimmed)]">
+                Explore a detail or ask about highlighted text without pausing{" "}
                 <span className="font-medium text-[var(--gato-text)]">
                   {session.title}
                 </span>
@@ -804,8 +856,8 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
               </div>
             </div>
           ) : (
-            <div className="space-y-4">
-              {messages.map((msg, idx) =>
+            <div className="space-y-3.5">
+              {displayMessages.map((msg, idx) =>
                 msg.role === "user" ? (
                   <div
                     key={msg.id}
@@ -875,7 +927,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
                     )}
 
                     {!msg.streaming && (
-                      <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px] text-[var(--gato-dimmed)]">
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px] text-[var(--gato-dimmed)] select-none">
                         {msg.text.trim().length > 0 && (
                           <>
                             <button
@@ -883,10 +935,10 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
                               data-testid="side-answer-quote-to-main"
                               onClick={() => handleQuoteAnswerToMain(msg)}
                               title="Quote this side answer into the main composer"
-                              className="inline-flex items-center gap-1 rounded-md border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2 py-0.5 text-[11px] text-[var(--gato-text)] transition-colors hover:border-[var(--gato-accent)] hover:bg-[var(--gato-hover)] cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-md border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--gato-text)] transition-colors hover:border-[var(--gato-accent)] hover:bg-[var(--gato-hover)] cursor-pointer"
                             >
                               <Quote className="h-3 w-3 text-[var(--gato-accent)]" />
-                              <span>Quote in main chat</span>
+                              <span>Quote to chat</span>
                             </button>
                             <button
                               type="button"
@@ -929,7 +981,7 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
 
         {/* Solid Bottom Side-Question Composer */}
         <div className="shrink-0 border-t border-[var(--glass-edge)] bg-[var(--gato-surface)] p-3">
-          {pendingQuote && (
+          {displayPendingQuote && (
             <div
               data-testid="side-pending-quote-chip"
               className="mb-2 flex items-start gap-2 rounded-xl border border-[var(--glass-edge)] bg-[var(--gato-bg)] px-2.5 py-2"
@@ -937,10 +989,10 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
               <div className="mt-0.5 h-full w-0.5 shrink-0 self-stretch rounded-full bg-[var(--gato-accent)]" />
               <div className="min-w-0 flex-1">
                 <div className="text-[10px] font-semibold uppercase tracking-wide text-[var(--gato-accent)]">
-                  {formatQuoteSourceLabel(pendingQuote.sourceRole)}
+                  {formatQuoteSourceLabel(displayPendingQuote.sourceRole)}
                 </div>
                 <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-[var(--gato-dimmed)]">
-                  {pendingQuote.preview}
+                  {displayPendingQuote.preview}
                 </p>
               </div>
               <button
@@ -962,14 +1014,14 @@ export const SideQuestionPanel: React.FC<SideQuestionPanelProps> = memo(
               ref={inputRef}
               data-testid="side-question-input"
               rows={2}
-              value={draft}
+              value={displayDraft}
               onChange={(e) => {
                 draftRef.current = e.target.value;
                 setDraft(e.target.value);
               }}
               onKeyDown={handleKeyDown}
               placeholder={
-                pendingQuote
+                displayPendingQuote
                   ? "Ask a side question about this quote…"
                   : "Ask a quick side question (or /btw)…"
               }

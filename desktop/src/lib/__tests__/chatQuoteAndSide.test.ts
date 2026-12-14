@@ -4,11 +4,13 @@ import {
   buildSideQuestionContext,
   classifyChatQuoteShortcut,
   clearSideSessionState,
+  computeSelectionPopoverPosition,
   createChatQuoteRef,
   formatMarkdownBlockquote,
   formatQuotedPrompt,
   loadSideSessionState,
   normalizeQuotedText,
+  peekSideSessionState,
   resetSideSessionMemoryForTests,
   saveSideSessionState,
   toSideHistoryTurns,
@@ -226,5 +228,90 @@ describe("chatQuoteAndSide helpers", () => {
     expect(bare.isSlash).toBe(true);
     expect(bare.localAction).toBe("side_question");
     expect(bare.args).toBe("");
+  });
+
+  it("clamps selection popover inside container bounds, flips below near top header, and anchors to first/last line", () => {
+    const container = {
+      left: 260,
+      top: 40,
+      right: 900,
+      bottom: 700,
+      width: 640,
+      height: 660,
+    };
+    const viewport = { width: 1280, height: 800 };
+
+    // 1. Mid-pane selection anchors cleanly ABOVE the selection with 8px gap
+    const mid = computeSelectionPopoverPosition(
+      [{ left: 500, top: 300, right: 660, bottom: 320, width: 160, height: 20 }],
+      container,
+      viewport,
+    )!;
+    expect(mid.placement).toBe("above");
+    expect(mid.x).toBe(580);
+    expect(mid.y).toBe(292);
+    expect(mid.boundsLeft).toBe(270);
+    expect(mid.boundsRight).toBe(890);
+
+    // 2. Selection near top edge / MainStage 40px header flips BELOW so it never clips or overlaps header
+    const nearTop = computeSelectionPopoverPosition(
+      [{ left: 500, top: 54, right: 660, bottom: 74, width: 160, height: 20 }],
+      container,
+      viewport,
+    )!;
+    expect(nearTop.placement).toBe("below");
+    expect(nearTop.y).toBe(82);
+
+    // 3. Selection near left edge clamps inside chat container (never bleeds into sidebar!)
+    const nearLeft = computeSelectionPopoverPosition(
+      [{ left: 264, top: 300, right: 294, bottom: 320, width: 30, height: 20 }],
+      container,
+      viewport,
+      { popoverWidth: 184 },
+    )!;
+    expect(nearLeft.x).toBe(270 + 92); // boundsLeft + halfWidth
+
+    // 4. Selection near right edge clamps inside chat container (never bleeds into split pane!)
+    const nearRight = computeSelectionPopoverPosition(
+      [{ left: 860, top: 300, right: 896, bottom: 320, width: 36, height: 20 }],
+      container,
+      viewport,
+      { popoverWidth: 184 },
+    )!;
+    expect(nearRight.x).toBe(890 - 92); // boundsRight - halfWidth
+
+    // 5. Multi-line selection anchors horizontally to first line when placed above
+    const multiLine = computeSelectionPopoverPosition(
+      [
+        { left: 600, top: 240, right: 720, bottom: 260, width: 120, height: 20 },
+        { left: 320, top: 264, right: 760, bottom: 284, width: 440, height: 20 },
+      ],
+      container,
+      viewport,
+    )!;
+    expect(multiLine.placement).toBe("above");
+    expect(multiLine.x).toBe(660); // center of first line [600..720]
+    expect(multiLine.y).toBe(232);
+
+    // 6. Completely scrolled-out-of-view selection returns null
+    const offscreen = computeSelectionPopoverPosition(
+      [{ left: 400, top: -60, right: 600, bottom: -20, width: 200, height: 40 }],
+      container,
+      viewport,
+    );
+    expect(offscreen).toBeNull();
+  });
+
+  it("reads side session snapshots purely via peekSideSessionState without cross-session bleed", () => {
+    saveSideSessionState("sess-peek-1", {
+      messages: [
+        { id: "m1", role: "user", text: "Hello", timestamp: 1 },
+      ],
+      pendingQuote: null,
+      draft: "draft-1",
+    });
+    expect(peekSideSessionState("sess-peek-1").draft).toBe("draft-1");
+    expect(peekSideSessionState("sess-peek-1").messages).toHaveLength(1);
+    expect(peekSideSessionState("sess-peek-2").messages).toHaveLength(0);
   });
 });

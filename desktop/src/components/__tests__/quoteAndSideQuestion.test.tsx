@@ -420,4 +420,161 @@ describe("Antigravity-style Quote & Side Question in SessionChatPane", () => {
       expect(getByText("Side answer for sess-A: quick check")).toBeTruthy();
     });
   });
+
+  it("preserves DOM selection on mousedown, suppresses mid-drag jitter, and auto-dismisses on scroll, resize, and Escape", async () => {
+    const {
+      container,
+      getByText,
+      getByTestId,
+      queryByTestId,
+      queryAllByTestId,
+    } = render(<SessionChatPane session={makeSession()} onNotify={vi.fn()} />);
+
+    const replyTextEl = await waitFor(() =>
+      getByText(/Each active side question runs in its own process group/i),
+    );
+    const viewport = container.querySelector(
+      '[data-gato-chat-thread="true"]',
+    ) as HTMLElement;
+    expect(viewport).toBeTruthy();
+
+    const selectReplySnippet = () => {
+      const textNode = replyTextEl.firstChild!;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 24);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
+
+    // 1. Mid-drag suppression: mousedown + selectionchange MUST NOT flash popover before mouseup
+    await act(async () => {
+      fireEvent.mouseDown(replyTextEl);
+      selectReplySnippet();
+      document.dispatchEvent(new Event("selectionchange"));
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(queryByTestId("selection-quote-popover")).toBeNull();
+
+    // Releasing mouse reveals the sleek 2-action popover & marks viewport has-selection
+    await act(async () => {
+      fireEvent.mouseUp(replyTextEl);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    await waitFor(() => {
+      expect(getByTestId("selection-quote-popover")).toBeTruthy();
+    });
+    expect(viewport.getAttribute("data-has-selection")).toBe("true");
+    expect(getByTestId("selection-popover-quote")).toBeTruthy();
+    expect(getByTestId("selection-popover-side-question")).toBeTruthy();
+
+    // 2. Mousedown on Quote & Ask buttons calls preventDefault() so DOM selection NEVER collapses
+    const quoteBtn = getByTestId("selection-popover-quote");
+    const askBtn = getByTestId("selection-popover-side-question");
+    const quoteMouseDown = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+    });
+    quoteBtn.dispatchEvent(quoteMouseDown);
+    expect(quoteMouseDown.defaultPrevented).toBe(true);
+    expect(window.getSelection()?.isCollapsed).toBe(false);
+
+    const askMouseDown = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+    });
+    askBtn.dispatchEvent(askMouseDown);
+    expect(askMouseDown.defaultPrevented).toBe(true);
+
+    // 3. Auto-dismiss on container scroll
+    fireEvent.scroll(viewport);
+    await waitFor(() => {
+      expect(queryByTestId("selection-quote-popover")).toBeNull();
+    });
+    expect(viewport.getAttribute("data-has-selection")).toBeNull();
+
+    // 4. Re-open and auto-dismiss on window resize
+    await act(async () => {
+      selectReplySnippet();
+      fireEvent.mouseUp(replyTextEl);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    await waitFor(() => {
+      expect(getByTestId("selection-quote-popover")).toBeTruthy();
+    });
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => {
+      expect(queryByTestId("selection-quote-popover")).toBeNull();
+    });
+
+    // 5. Re-open and auto-dismiss on Escape keydown (also clears DOM selection)
+    await act(async () => {
+      selectReplySnippet();
+      fireEvent.mouseUp(replyTextEl);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    await waitFor(() => {
+      expect(getByTestId("selection-quote-popover")).toBeTruthy();
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => {
+      expect(queryByTestId("selection-quote-popover")).toBeNull();
+    });
+    expect(window.getSelection()?.rangeCount ?? 0).toBe(0);
+
+    // 6. Re-open and click Quote -> attaches quote chip cleanly & clears popover
+    await act(async () => {
+      selectReplySnippet();
+      fireEvent.mouseUp(replyTextEl);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    await waitFor(() => {
+      expect(getByTestId("selection-quote-popover")).toBeTruthy();
+    });
+    fireEvent.mouseDown(getByTestId("selection-popover-quote"));
+    fireEvent.click(getByTestId("selection-popover-quote"));
+    expect(queryByTestId("selection-quote-popover")).toBeNull();
+    expect(queryAllByTestId("composer-quote-chip")).toHaveLength(1);
+  });
+
+  it("closes Side Question panel cleanly on window-level Escape even when focus is outside the textarea", async () => {
+    const { getByTestId, queryByTestId } = render(
+      <SessionChatPane session={makeSession()} onNotify={vi.fn()} />,
+    );
+
+    await waitFor(() => {
+      expect(getByTestId("chat-side-question-toggle")).toBeTruthy();
+    });
+
+    fireEvent.click(getByTestId("chat-side-question-toggle"));
+    const panel = getByTestId("side-question-panel");
+    expect(panel.textContent).toContain("Side Question");
+    expect(panel.textContent).toContain("read-only");
+
+    // Blur textarea so focus is NOT inside the side input, then press Esc at window level
+    const sideInput = getByTestId("side-question-input") as HTMLTextAreaElement;
+    sideInput.blur();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    await waitFor(() => {
+      expect(queryByTestId("side-question-panel")).toBeNull();
+    });
+  });
+
+  it("keeps per-turn hover action bars non-selectable so dragging across turns cannot quote button text", async () => {
+    const { getAllByTestId } = render(
+      <SessionChatPane session={makeSession()} onNotify={vi.fn()} />,
+    );
+
+    await waitFor(() => {
+      expect(getAllByTestId("turn-quote-btn")).toHaveLength(2);
+    });
+
+    for (const btn of getAllByTestId("turn-quote-btn")) {
+      const strip = btn.closest('[data-no-quote-popover="true"]');
+      expect(strip).toBeTruthy();
+      expect(strip!.className).toContain("select-none");
+    }
+  });
 });

@@ -1989,7 +1989,10 @@ const TimelineTurn = memo(function TimelineTurn({
             className="gato-chat-user-prose"
           />
         </div>
-        <div className="mt-1 flex items-center gap-1.5 px-1.5 text-[11px] text-[var(--gato-hint)] opacity-0 transition-opacity duration-150 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100">
+        <div
+          data-no-quote-popover="true"
+          className="mt-1 flex h-6 items-center gap-0.5 px-1 text-[11px] text-[var(--gato-hint)] opacity-0 transition-opacity duration-150 select-none group-hover/turn:opacity-100 group-focus-within/turn:opacity-100 group-data-[has-selection=true]/viewport:!opacity-0 group-data-[has-selection=true]/viewport:pointer-events-none"
+        >
           {hasUserText && onQuoteText && (
             <button
               type="button"
@@ -1997,9 +2000,9 @@ const TimelineTurn = memo(function TimelineTurn({
               onClick={() => onQuoteText(item.markdown, "user", item.id)}
               aria-label="Quote user message"
               title="Quote this question into composer"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--gato-dimmed)] transition-colors duration-100 hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
             >
-              <Quote className="h-3 w-3" />
+              <Quote className="h-3 w-3 shrink-0" />
               <span>Quote</span>
             </button>
           )}
@@ -2010,9 +2013,9 @@ const TimelineTurn = memo(function TimelineTurn({
               onClick={() => onAskSideQuestion(item.markdown, "user", item.id)}
               aria-label="Ask side question about user message"
               title="Ask a side question about this message"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--gato-dimmed)] transition-colors duration-100 hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
             >
-              <MessageSquarePlus className="h-3 w-3" />
+              <MessageSquarePlus className="h-3 w-3 shrink-0" />
               <span>Side Q</span>
             </button>
           )}
@@ -2022,15 +2025,20 @@ const TimelineTurn = memo(function TimelineTurn({
               onClick={handleCopyMarkdown}
               aria-label="Copy user message"
               title="Copy message"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--gato-dimmed)] transition-colors duration-100 hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
             >
               {copied ? (
-                <Check className="h-3 w-3 text-[var(--gato-running)]" />
+                <Check className="h-3 w-3 shrink-0 text-[var(--gato-running)]" />
               ) : (
-                <Copy className="h-3 w-3" />
+                <Copy className="h-3 w-3 shrink-0" />
               )}
               <span>{copied ? "Copied" : "Copy"}</span>
             </button>
+          )}
+          {hasUserText && timeLabel && (
+            <span aria-hidden="true" className="px-0.5 text-[var(--gato-hint)]">
+              ·
+            </span>
           )}
           {timeLabel && <span className="font-mono text-[10.5px]">{timeLabel}</span>}
         </div>
@@ -2142,30 +2150,12 @@ const TimelineTurn = memo(function TimelineTurn({
           />
         )}
 
-        {/* Quiet hover-only bottom action strip */}
+        {/* Quiet hover-only bottom action strip (non-selectable, yields to selection popover) */}
         {(hasMarkdown || timeLabel) && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--gato-hint)] opacity-0 transition-opacity duration-150 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100">
-            {hasMarkdown && (
-              <button
-                type="button"
-                onClick={handleCopyMarkdown}
-                aria-label="Copy assistant markdown"
-                title="Copy Markdown"
-                className="-ml-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
-              >
-                {copied ? (
-                  <>
-                    <Check className="h-3 w-3 text-[var(--gato-running)]" />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    <span>Copy Markdown</span>
-                  </>
-                )}
-              </button>
-            )}
+          <div
+            data-no-quote-popover="true"
+            className="mt-1.5 flex h-6 items-center gap-0.5 text-[11px] text-[var(--gato-hint)] opacity-0 transition-opacity duration-150 select-none group-hover/turn:opacity-100 group-focus-within/turn:opacity-100 group-data-[has-selection=true]/viewport:!opacity-0 group-data-[has-selection=true]/viewport:pointer-events-none"
+          >
             {hasMarkdown && onQuoteText && (
               <button
                 type="button"
@@ -2173,9 +2163,9 @@ const TimelineTurn = memo(function TimelineTurn({
                 onClick={() => onQuoteText(item.markdown, "assistant", item.id)}
                 aria-label="Quote assistant reply"
                 title="Quote into composer"
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                className="-ml-1.5 inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--gato-dimmed)] transition-colors duration-100 hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
               >
-                <Quote className="h-3 w-3" />
+                <Quote className="h-3 w-3 shrink-0" />
                 <span>Quote</span>
               </button>
             )}
@@ -2188,13 +2178,38 @@ const TimelineTurn = memo(function TimelineTurn({
                 }
                 aria-label="Ask side question about assistant reply"
                 title="Ask a side question about this reply"
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--gato-dimmed)] transition-colors duration-100 hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
               >
-                <MessageSquarePlus className="h-3 w-3" />
+                <MessageSquarePlus className="h-3 w-3 shrink-0" />
                 <span>Side Q</span>
               </button>
             )}
-            {hasMarkdown && timeLabel && <span aria-hidden="true">·</span>}
+            {hasMarkdown && (
+              <button
+                type="button"
+                onClick={handleCopyMarkdown}
+                aria-label="Copy assistant markdown"
+                title="Copy Markdown"
+                className={`${!onQuoteText ? "-ml-1.5 " : ""}inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--gato-dimmed)] transition-colors duration-100 hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer`}
+              >
+                {copied ? (
+                  <>
+                    <Check className="h-3 w-3 shrink-0 text-[var(--gato-running)]" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3 shrink-0" />
+                    <span>Copy</span>
+                  </>
+                )}
+              </button>
+            )}
+            {hasMarkdown && timeLabel && (
+              <span aria-hidden="true" className="px-0.5 text-[var(--gato-hint)]">
+                ·
+              </span>
+            )}
             {timeLabel && <span className="font-mono text-[10.5px]">{timeLabel}</span>}
           </div>
         )}
@@ -2933,17 +2948,6 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     [handleAskSideQuestionAboutText],
   );
 
-  const handleSelectionPopoverCopy = useCallback(
-    (text: string) => {
-      void copyText(text).then((ok) => {
-        if (ok) {
-          onNotify("Copied selection", "success", sessionToolRef.current);
-        }
-      });
-    },
-    [onNotify],
-  );
-
   const handleCloseSidePanel = useCallback(() => {
     setSidePanelOpen(false);
   }, []);
@@ -2957,13 +2961,37 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
     [],
   );
 
-  // Lightweight text-selection tracker for floating Quote / Side Question popover
+  // Jitter-free text-selection tracker for floating Quote / Side Question popover:
+  // - Suppresses mid-drag popups until pointer release (`mouseup`)
+  // - Auto-dismisses cleanly on outside click, container scroll, window/pane resize,
+  //   collapsed selection, or `Escape` keydown
   useEffect(() => {
     if (!isActive) {
+      selectionAnchorRef.current = null;
       setSelectionAnchor(null);
       return;
     }
     let rafId: number | null = null;
+    let pointerSelecting = false;
+
+    const dismissPopover = () => {
+      if (rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (selectionAnchorRef.current !== null) {
+        selectionAnchorRef.current = null;
+        setSelectionAnchor(null);
+      }
+    };
+
+    const isInsidePopoverTarget = (target: EventTarget | null): boolean => {
+      if (!target || typeof Element === "undefined" || !(target instanceof Element)) {
+        return false;
+      }
+      return Boolean(target.closest('[data-testid="selection-quote-popover"]'));
+    };
+
     const syncSelection = () => {
       rafId = null;
       const anchor = extractDomSelectionInContainer(scrollViewportRef.current);
@@ -2975,13 +3003,17 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           prev.text === anchor.text &&
           prev.x === anchor.x &&
           prev.y === anchor.y &&
-          prev.placement === anchor.placement
+          prev.placement === anchor.placement &&
+          prev.boundsLeft === anchor.boundsLeft &&
+          prev.boundsRight === anchor.boundsRight
         ) {
           return prev;
         }
+        selectionAnchorRef.current = anchor;
         return anchor;
       });
     };
+
     const scheduleSync = () => {
       if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
         if (rafId !== null) window.cancelAnimationFrame(rafId);
@@ -2990,36 +3022,78 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         syncSelection();
       }
     };
+
+    const onMouseDown = (e: globalThis.MouseEvent) => {
+      if (isInsidePopoverTarget(e.target)) {
+        // Clicking Quote/Ask inside the popover keeps selection intact until onClick
+        return;
+      }
+      const viewport = scrollViewportRef.current;
+      if (viewport && e.target instanceof Node && viewport.contains(e.target)) {
+        pointerSelecting = true;
+        dismissPopover();
+        return;
+      }
+      pointerSelecting = false;
+      dismissPopover();
+    };
+
     const onSelectionChange = () => {
       // Zero-cost fast path while typing or moving caret inside inputs/composer:
       // never schedule rAF or layout reads when selection is collapsed.
       const sel = window.getSelection?.();
       if (!sel || sel.isCollapsed) {
-        if (selectionAnchorRef.current !== null) {
-          selectionAnchorRef.current = null;
-          setSelectionAnchor(null);
-        }
+        dismissPopover();
         return;
       }
+      // Wait for pointer release so dragging across lines never jitters or teleports
+      if (pointerSelecting) return;
       scheduleSync();
     };
-    const onMouseUp = () => scheduleSync();
-    const onKeyUp = (e: globalThis.KeyboardEvent) => {
-      if (e.shiftKey || e.key === "Escape") {
-        if (e.key === "Escape") {
-          setSelectionAnchor(null);
-        } else {
-          scheduleSync();
-        }
+
+    const onMouseUp = (e: globalThis.MouseEvent) => {
+      const wasDragging = pointerSelecting;
+      pointerSelecting = false;
+      if (isInsidePopoverTarget(e.target)) return;
+      const viewport = scrollViewportRef.current;
+      const insideViewport = Boolean(
+        viewport && e.target instanceof Node && viewport.contains(e.target),
+      );
+      if (wasDragging || insideViewport) {
+        scheduleSync();
       }
     };
+
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape" && selectionAnchorRef.current !== null) {
+        e.preventDefault();
+        clearDomSelection();
+      }
+    };
+
+    const onKeyUp = (e: globalThis.KeyboardEvent) => {
+      if (e.shiftKey) {
+        scheduleSync();
+      }
+    };
+
+    const onWindowResize = () => {
+      dismissPopover();
+    };
+
+    document.addEventListener("mousedown", onMouseDown);
     document.addEventListener("selectionchange", onSelectionChange);
     document.addEventListener("mouseup", onMouseUp);
+    document.addEventListener("keydown", onKeyDown);
     document.addEventListener("keyup", onKeyUp);
+    window.addEventListener("resize", onWindowResize);
     return () => {
+      document.removeEventListener("mousedown", onMouseDown);
       document.removeEventListener("selectionchange", onSelectionChange);
       document.removeEventListener("mouseup", onMouseUp);
+      document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("resize", onWindowResize);
       if (
         rafId !== null &&
         typeof window !== "undefined" &&
@@ -3028,7 +3102,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [isActive]);
+  }, [clearDomSelection, isActive]);
 
   // Antigravity shortcuts: `⌘L` / `Ctrl+L` / `Ctrl+Shift+L` (Quote) & `⌘E` / `Ctrl+E` (Side Question)
   useEffect(() => {
@@ -3728,6 +3802,10 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       const viewportResized =
         (prev.clientWidth > 0 && el.clientWidth !== prev.clientWidth) ||
         (prev.clientHeight > 0 && el.clientHeight !== prev.clientHeight);
+      if (viewportResized && selectionAnchorRef.current !== null) {
+        selectionAnchorRef.current = null;
+        setSelectionAnchor(null);
+      }
 
       if (stickToBottomRef.current) {
         if (el.scrollHeight > el.clientHeight) {
@@ -5610,15 +5688,16 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         </div>
       )}
       {/* ================================================================== */}
-      {/* Whisper-Quiet Floating Top-Right Utility Cluster                   */}
+      {/* Low-Profile Floating Chat Utility Pill                             */}
       {/* ================================================================== */}
       <div
         data-testid="chat-floating-utilities"
+        data-no-quote-popover="true"
         className={`pointer-events-none absolute z-20 flex items-center gap-1.5 select-none ${
-          compact ? "top-2.5 right-3" : "top-3 right-4"
+          compact ? "top-2 right-2.5" : "top-2 right-3"
         }`}
       >
-        <div className="pointer-events-auto inline-flex h-7 items-center gap-0.5 rounded-full border border-[rgb(var(--gato-border-rgb)/0.22)] bg-[var(--gato-bg)] px-1 shadow-[0_4px_14px_-6px_rgba(0,0,0,0.4)]">
+        <div className="pointer-events-auto inline-flex h-[28px] items-center gap-0.5 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-1 shadow-[0_6px_18px_-8px_rgba(0,0,0,0.42)]">
           {searchOpen ? (
             <div className="flex items-center gap-1.5 pl-1.5 pr-1">
               <Search className="h-3 w-3 shrink-0 text-[var(--gato-accent)]" />
@@ -5646,7 +5725,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
                 type="button"
                 aria-label="Clear chat search"
                 onClick={() => handleClearSearch(true)}
-                className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[var(--gato-hint)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+                className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[var(--gato-hint)] transition-colors hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
               >
                 <X className="h-3 w-3" />
               </button>
@@ -5657,78 +5736,12 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
               onClick={handleOpenSearch}
               aria-label="Search chat"
               title="Search messages (/)"
-              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-full text-[var(--gato-hint)] transition-colors duration-100 hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
             >
               <Search className="h-3.5 w-3.5" />
             </button>
           )}
 
-          {onSwitchToTerminal && (
-            <>
-              <span
-                aria-hidden="true"
-                className="mx-0.5 h-3.5 w-px bg-[rgb(var(--gato-border-rgb)/0.24)]"
-              />
-              <button
-                type="button"
-                onClick={onSwitchToTerminal}
-                aria-label="Switch to Raw Terminal"
-                title="Switch to Raw Terminal"
-                className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--gato-dimmed)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
-              >
-                <TerminalIcon className="h-3.5 w-3.5" />
-                {!compact && !searchOpen && (
-                  <span className="hidden sm:inline">Raw Terminal</span>
-                )}
-              </button>
-            </>
-          )}
-
-          <span
-            aria-hidden="true"
-            className="mx-0.5 h-3.5 w-px bg-[rgb(var(--gato-border-rgb)/0.24)]"
-          />
-          <button
-            type="button"
-            data-testid="chat-side-question-toggle"
-            onClick={() => {
-              setSidePanelOpen((prev) => {
-                const next = !prev;
-                if (next) setMediaDrawerOpen(false);
-                return next;
-              });
-            }}
-            aria-label="Toggle side question panel"
-            aria-pressed={sidePanelOpen}
-            title={
-              isMacPlatform
-                ? "Side Question — ask without interrupting main chat (⌘E or /btw)"
-                : "Side Question — ask without interrupting main chat (Ctrl+E or /btw)"
-            }
-            className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer ${
-              sidePanelOpen
-                ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
-                : "text-[var(--gato-dimmed)] hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)]"
-            }`}
-          >
-            <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
-            {!searchOpen && (
-              <span className={compact ? "hidden sm:inline" : ""}>Side Q</span>
-            )}
-            {sideMsgCount > 0 && (
-              <span
-                data-testid="chat-side-question-count"
-                className="rounded-full bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
-              >
-                {sideMsgCount}
-              </span>
-            )}
-          </button>
-
-          <span
-            aria-hidden="true"
-            className="mx-0.5 h-3.5 w-px bg-[rgb(var(--gato-border-rgb)/0.24)]"
-          />
           <button
             type="button"
             data-testid="chat-media-toggle"
@@ -5746,25 +5759,23 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
             }
             aria-pressed={mediaDrawerOpen}
             title={
-              typeof navigator !== "undefined" &&
-              /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+              isMacPlatform
                 ? "Session media (⌘⇧M)"
                 : "Session media (Ctrl+Shift+M)"
             }
-            className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+            className={`inline-flex h-[22px] items-center justify-center gap-1 rounded-full transition-colors duration-100 cursor-pointer ${
+              galleryItems.length > 0 ? "px-1.5" : "w-[22px]"
+            } ${
               mediaDrawerOpen
-                ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
-                : "text-[var(--gato-dimmed)] hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)]"
+                ? "bg-[var(--gato-active-bg)] text-[var(--gato-accent)]"
+                : "text-[var(--gato-hint)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
             }`}
           >
             <Images className="h-3.5 w-3.5 shrink-0" />
-            {!searchOpen && (
-              <span className={compact ? "hidden sm:inline" : ""}>Media</span>
-            )}
             {galleryItems.length > 0 && (
               <span
                 data-testid="chat-media-count"
-                className="rounded-full bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
+                className="font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
               >
                 {galleryItems.length}
               </span>
@@ -5772,48 +5783,101 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
           </button>
 
           {!isBlockedRemoteSshSession(session) && (
-            <>
-              <span
-                aria-hidden="true"
-                className="mx-0.5 h-3.5 w-px bg-[rgb(var(--gato-border-rgb)/0.24)]"
-              />
-              <button
-                type="button"
-                data-testid="workspace-checkpoints-btn"
-                onClick={() => {
-                  setCheckpointsOpen((prev) => {
-                    const next = !prev;
-                    if (next) {
-                      setConfirmRestoreId(null);
-                      void refreshCheckpoints(session.id);
-                    }
-                    return next;
-                  });
-                }}
-                aria-label="Workspace checkpoints"
-                aria-pressed={checkpointsOpen}
-                title="Workspace checkpoints & Rewind + Restore Workspace Files"
-                className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer ${
-                  checkpointsOpen
-                    ? "bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-accent)]"
-                    : "text-[var(--gato-dimmed)] hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)]"
-                }`}
-              >
-                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-                {!compact && !searchOpen && (
-                  <span className="hidden sm:inline">Rewind</span>
-                )}
-                {checkpoints.length > 0 && (
-                  <span
-                    data-testid="workspace-checkpoints-count"
-                    className="rounded-full bg-[rgb(var(--gato-accent-rgb)/0.16)] px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
-                  >
-                    {checkpoints.length}
-                  </span>
-                )}
-              </button>
-            </>
+            <button
+              type="button"
+              data-testid="workspace-checkpoints-btn"
+              onClick={() => {
+                setCheckpointsOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setConfirmRestoreId(null);
+                    void refreshCheckpoints(session.id);
+                  }
+                  return next;
+                });
+              }}
+              aria-label="Workspace checkpoints"
+              aria-pressed={checkpointsOpen}
+              title="Workspace checkpoints & Rewind + Restore Workspace Files"
+              className={`inline-flex h-[22px] items-center justify-center gap-1 rounded-full transition-colors duration-100 cursor-pointer ${
+                checkpoints.length > 0 ? "px-1.5" : "w-[22px]"
+              } ${
+                checkpointsOpen
+                  ? "bg-[var(--gato-active-bg)] text-[var(--gato-accent)]"
+                  : "text-[var(--gato-hint)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
+              }`}
+            >
+              <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+              {checkpoints.length > 0 && (
+                <span
+                  data-testid="workspace-checkpoints-count"
+                  className="font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
+                >
+                  {checkpoints.length}
+                </span>
+              )}
+            </button>
           )}
+
+          {onSwitchToTerminal && (
+            <button
+              type="button"
+              onClick={onSwitchToTerminal}
+              aria-label="Switch to Raw Terminal"
+              title="Switch to Raw Terminal"
+              className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-full text-[var(--gato-hint)] transition-colors duration-100 hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+            >
+              <TerminalIcon className="h-3.5 w-3.5 shrink-0" />
+            </button>
+          )}
+
+          <span
+            aria-hidden="true"
+            className="mx-0.5 h-3.5 w-px bg-[var(--glass-edge)]"
+          />
+
+          <button
+            type="button"
+            data-testid="chat-side-question-toggle"
+            onClick={() => {
+              setSidePanelOpen((prev) => {
+                const next = !prev;
+                if (next) setMediaDrawerOpen(false);
+                return next;
+              });
+            }}
+            aria-label="Toggle side question panel"
+            aria-pressed={sidePanelOpen}
+            title={
+              isMacPlatform
+                ? "Side Question — ask without interrupting main chat (⌘E or /btw)"
+                : "Side Question — ask without interrupting main chat (Ctrl+E or /btw)"
+            }
+            className={`inline-flex h-[22px] items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors duration-100 cursor-pointer ${
+              sidePanelOpen
+                ? "bg-[var(--gato-active-bg)] text-[var(--gato-accent)]"
+                : "text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
+            }`}
+          >
+            <MessageSquarePlus
+              className={`h-3.5 w-3.5 shrink-0 ${
+                sidePanelOpen
+                  ? "text-[var(--gato-accent)]"
+                  : "text-[var(--gato-fresh-idle)]"
+              }`}
+            />
+            {!searchOpen && (
+              <span className={compact ? "hidden sm:inline" : ""}>Side Q</span>
+            )}
+            {sideMsgCount > 0 && (
+              <span
+                data-testid="chat-side-question-count"
+                className="font-mono text-[10px] font-semibold tabular-nums text-[var(--gato-accent)]"
+              >
+                {sideMsgCount}
+              </span>
+            )}
+          </button>
         </div>
 
         {/* Workspace Checkpoints & Rewind Popover (#14) */}
@@ -5954,6 +6018,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
       <div
         ref={scrollViewportRef}
         data-gato-chat-thread="true"
+        data-has-selection={selectionAnchor ? "true" : undefined}
         onScroll={handleViewportScroll}
         onWheel={() => {
           lastUserScrollInputAtRef.current = Date.now();
@@ -5964,7 +6029,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         onPointerDown={() => {
           lastUserScrollInputAtRef.current = Date.now();
         }}
-        className="gato-chat-scroll relative flex-1 min-h-0 overflow-y-auto overflow-x-auto"
+        className="group/viewport gato-chat-scroll relative flex-1 min-h-0 overflow-y-auto overflow-x-auto"
       >
         <div
           className={`mx-auto flex min-h-full w-full max-w-[760px] flex-col overflow-x-visible ${
@@ -6900,7 +6965,6 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = memo(({
         isMac={isMacPlatform}
         onQuote={handleSelectionPopoverQuote}
         onSideQuestion={handleSelectionPopoverSideQuestion}
-        onCopy={handleSelectionPopoverCopy}
       />
 
       {/* Out-of-band Side Question Drawer (`⌘E` / `Ctrl+E` / `/btw`) */}

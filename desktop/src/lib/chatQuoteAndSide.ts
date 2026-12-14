@@ -171,6 +171,20 @@ export function loadSideSessionState(
   };
 }
 
+/** Pure read-only snapshot lookup (no LRU mutation) for flicker-free render sync. */
+export function peekSideSessionState(
+  sessionId: string,
+): SideQuestionSessionState {
+  if (!sessionId) return emptySideSessionState();
+  const existing = sideSessionMemory.get(sessionId);
+  if (!existing) return emptySideSessionState();
+  return {
+    messages: existing.messages.slice(),
+    pendingQuote: existing.pendingQuote,
+    draft: existing.draft,
+  };
+}
+
 export function saveSideSessionState(
   sessionId: string,
   state: SideQuestionSessionState,
@@ -261,6 +275,37 @@ export function toSideHistoryTurns(
 // DOM Text Selection & Floating Popover Positioning
 // ============================================================================
 
+export interface RectLike {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface SelectionAnchorOptions {
+  /** Estimated popover width in px for horizontal clamping. Defaults to 184. */
+  popoverWidth?: number;
+  /** Estimated popover height in px for above/below flip & clamping. Defaults to 32. */
+  popoverHeight?: number;
+  /** Gap between selection edge and popover in px. Defaults to 8. */
+  gap?: number;
+  /** Minimum inset from container/viewport edges in px. Defaults to 10. */
+  edgeMargin?: number;
+  /** Minimum viewport Y floor below top header chrome in px. Defaults to 48. */
+  minViewportTop?: number;
+}
+
+export interface SelectionPopoverPosition {
+  x: number;
+  y: number;
+  placement: "above" | "below";
+  /** Horizontal clamping bounds inside the visible chat container (px). */
+  boundsLeft: number;
+  boundsRight: number;
+}
+
 export interface ChatSelectionAnchor {
   text: string;
   sourceRole: QuoteSourceRole;
@@ -270,6 +315,185 @@ export interface ChatSelectionAnchor {
   /** Viewport Y coordinate (px) for top/bottom anchor edge. */
   y: number;
   placement: "above" | "below";
+  /** Horizontal bounds [boundsLeft, boundsRight] for exact measured-width clamping. */
+  boundsLeft?: number;
+  boundsRight?: number;
+}
+
+const DEFAULT_POPOVER_WIDTH = 184;
+const DEFAULT_POPOVER_HEIGHT = 32;
+const DEFAULT_POPOVER_GAP = 8;
+const DEFAULT_EDGE_MARGIN = 10;
+const DEFAULT_MIN_VIEWPORT_TOP = 48;
+const SAME_LINE_TOLERANCE_PX = 6;
+
+/**
+ * Compute container- and viewport-clamped anchor coordinates for the floating
+ * text-selection popover.
+ *
+ * - Anchors directly to the first (when above) or last (when below) visible
+ *   highlighted line rather than a full multi-line paragraph bounding box.
+ * - Automatically flips below the selection when near the top edge / header.
+ * - Clamps horizontally inside the visible chat pane bounds (never bleeds into
+ *   the sidebar or split pane) and vertically inside safe top/bottom bounds.
+ * - Returns `null` when the selection is scrolled completely out of view.
+ */
+export function computeSelectionPopoverPosition(
+  clientRects: readonly RectLike[],
+  containerRect: RectLike | null,
+  viewport: { width: number; height: number },
+  opts?: SelectionAnchorOptions,
+): SelectionPopoverPosition | null {
+  const popoverWidth = opts?.popoverWidth ?? DEFAULT_POPOVER_WIDTH;
+  const popoverHeight = opts?.popoverHeight ?? DEFAULT_POPOVER_HEIGHT;
+  const gap = opts?.gap ?? DEFAULT_POPOVER_GAP;
+  const edgeMargin = opts?.edgeMargin ?? DEFAULT_EDGE_MARGIN;
+  const minViewportTop = opts?.minViewportTop ?? DEFAULT_MIN_VIEWPORT_TOP;
+
+  const vw = viewport.width > 0 ? viewport.width : 1280;
+  const vh = viewport.height > 0 ? viewport.height : 800;
+
+  const containerValid = Boolean(
+    containerRect && containerRect.width > 0 && containerRect.height > 0,
+  );
+
+  let boundsLeft = containerValid
+    ? Math.max(edgeMargin, containerRect!.left + edgeMargin)
+    : edgeMargin;
+  let boundsRight = containerValid
+    ? Math.min(vw - edgeMargin, containerRect!.right - edgeMargin)
+    : vw - edgeMargin;
+  if (boundsRight < boundsLeft) {
+    const mid = containerValid
+      ? (containerRect!.left + containerRect!.right) / 2
+      : vw / 2;
+    boundsLeft = mid;
+    boundsRight = mid;
+  }
+
+  const boundsTop = containerValid
+    ? Math.max(minViewportTop, containerRect!.top + 8)
+    : Math.max(minViewportTop, edgeMargin);
+  const boundsBottom = containerValid
+    ? Math.min(vh - edgeMargin, containerRect!.bottom - 8)
+    : vh - edgeMargin;
+
+  const validRects = clientRects.filter((r) => r.width > 0 || r.height > 0);
+  if (validRects.length === 0) {
+    // Fallback when jsdom returns empty/zero rects
+    const fallbackX = Math.round((boundsLeft + boundsRight) / 2);
+    const fallbackY = Math.round(
+      Math.min(
+        Math.max(boundsTop + popoverHeight, boundsBottom),
+        Math.max(boundsTop + popoverHeight, 120),
+      ),
+    );
+    return {
+      x: fallbackX,
+      y: fallbackY,
+      placement: "above",
+      boundsLeft: Math.round(boundsLeft),
+      boundsRight: Math.round(boundsRight),
+    };
+  }
+
+  const visibleRects = containerValid
+    ? validRects.filter(
+        (r) =>
+          r.bottom > containerRect!.top &&
+          r.top < containerRect!.bottom &&
+          r.right > containerRect!.left &&
+          r.left < containerRect!.right,
+      )
+    : validRects;
+
+  if (visibleRects.length === 0) {
+    // Highlighted text is completely scrolled out of the visible container
+    return null;
+  }
+
+  // First visible line (for "above" anchor) and last visible line (for "below" anchor)
+  let minTop = Infinity;
+  let maxBottom = -Infinity;
+  for (const r of visibleRects) {
+    if (r.top < minTop) minTop = r.top;
+    if (r.bottom > maxBottom) maxBottom = r.bottom;
+  }
+
+  let firstLeft = Infinity;
+  let firstRight = -Infinity;
+  let lastLeft = Infinity;
+  let lastRight = -Infinity;
+  for (const r of visibleRects) {
+    if (r.top <= minTop + SAME_LINE_TOLERANCE_PX) {
+      if (r.left < firstLeft) firstLeft = r.left;
+      if (r.right > firstRight) firstRight = r.right;
+    }
+    if (r.bottom >= maxBottom - SAME_LINE_TOLERANCE_PX) {
+      if (r.left < lastLeft) lastLeft = r.left;
+      if (r.right > lastRight) lastRight = r.right;
+    }
+  }
+
+  const visibleTop = containerValid
+    ? Math.max(minTop, containerRect!.top)
+    : minTop;
+  const visibleBottom = containerValid
+    ? Math.min(maxBottom, containerRect!.bottom)
+    : maxBottom;
+
+  const needed = popoverHeight + gap;
+  const spaceAbove = visibleTop - boundsTop;
+  const spaceBelow = boundsBottom - visibleBottom;
+
+  const placement: "above" | "below" =
+    spaceAbove >= needed
+      ? "above"
+      : spaceBelow >= needed
+        ? "below"
+        : spaceBelow > spaceAbove
+          ? "below"
+          : "above";
+
+  const lineLeft = placement === "above" ? firstLeft : lastLeft;
+  const lineRight = placement === "above" ? firstRight : lastRight;
+  let rawCenterX = (lineLeft + lineRight) / 2;
+  if (containerValid) {
+    const visLeft = Math.max(lineLeft, containerRect!.left);
+    const visRight = Math.min(lineRight, containerRect!.right);
+    if (visRight > visLeft) {
+      rawCenterX = (visLeft + visRight) / 2;
+    }
+  }
+
+  const halfW = popoverWidth / 2;
+  const minX = boundsLeft + halfW;
+  const maxX = boundsRight - halfW;
+  const x =
+    minX <= maxX
+      ? Math.round(Math.max(minX, Math.min(maxX, rawCenterX)))
+      : Math.round((boundsLeft + boundsRight) / 2);
+
+  let y: number;
+  if (placement === "above") {
+    // Popover spans [y - popoverHeight, y]
+    const minY = Math.min(boundsBottom, boundsTop + popoverHeight);
+    const maxY = boundsBottom;
+    y = Math.round(Math.max(minY, Math.min(maxY, visibleTop - gap)));
+  } else {
+    // Popover spans [y, y + popoverHeight]
+    const minY = boundsTop;
+    const maxY = Math.max(boundsTop, boundsBottom - popoverHeight);
+    y = Math.round(Math.max(minY, Math.min(maxY, visibleBottom + gap)));
+  }
+
+  return {
+    x,
+    y,
+    placement,
+    boundsLeft: Math.round(boundsLeft),
+    boundsRight: Math.round(boundsRight),
+  };
 }
 
 function nodeToElement(node: Node | null): Element | null {
@@ -292,6 +516,7 @@ function isInsideIgnoredSelectionTarget(el: Element | null): boolean {
  */
 export function extractDomSelectionInContainer(
   container: HTMLElement | null,
+  opts?: SelectionAnchorOptions,
 ): ChatSelectionAnchor | null {
   if (!container || typeof window === "undefined") return null;
   const sel = window.getSelection?.();
@@ -324,33 +549,51 @@ export function extractDomSelectionInContainer(
     roleAttr === "user" ? "user" : roleAttr === "side" ? "side" : "assistant";
   const turnId = turnEl?.getAttribute("data-chat-turn-id") ?? null;
 
-  const rect =
+  const clientRects: RectLike[] = [];
+  if (typeof range.getClientRects === "function") {
+    const rawList = range.getClientRects();
+    for (let i = 0; i < rawList.length; i += 1) {
+      const r = rawList[i];
+      if (r && (r.width > 0 || r.height > 0)) {
+        clientRects.push(r);
+      }
+    }
+  }
+  if (
+    clientRects.length === 0 &&
     typeof range.getBoundingClientRect === "function"
-      ? range.getBoundingClientRect()
+  ) {
+    const bounding = range.getBoundingClientRect();
+    if (bounding && (bounding.width > 0 || bounding.height > 0)) {
+      clientRects.push(bounding);
+    }
+  }
+
+  const containerRect =
+    typeof container.getBoundingClientRect === "function"
+      ? container.getBoundingClientRect()
       : null;
-  const vw = window.innerWidth || 1280;
-  const vh = window.innerHeight || 800;
 
-  // Fallback when jsdom returns zero or unavailable rects
-  const hasRect = Boolean(rect && (rect.width > 0 || rect.height > 0));
-  const rawCenterX = hasRect && rect ? rect.left + rect.width / 2 : vw / 2;
-  const x = Math.max(132, Math.min(vw - 132, Math.round(rawCenterX)));
-
-  const spaceAbove = hasRect && rect ? rect.top : 120;
-  const placement: "above" | "below" = spaceAbove >= 64 ? "above" : "below";
-  const rawY =
-    placement === "above"
-      ? (hasRect && rect ? rect.top : 120) - 8
-      : (hasRect && rect ? rect.bottom : 140) + 8;
-  const y = Math.max(16, Math.min(vh - 52, Math.round(rawY)));
+  const pos = computeSelectionPopoverPosition(
+    clientRects,
+    containerRect,
+    {
+      width: window.innerWidth || 1280,
+      height: window.innerHeight || 800,
+    },
+    opts,
+  );
+  if (!pos) return null;
 
   return {
     text,
     sourceRole,
     turnId,
-    x,
-    y,
-    placement,
+    x: pos.x,
+    y: pos.y,
+    placement: pos.placement,
+    boundsLeft: pos.boundsLeft,
+    boundsRight: pos.boundsRight,
   };
 }
 
