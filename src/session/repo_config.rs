@@ -1728,10 +1728,145 @@ pub const INIT_TEMPLATE: &str = r#"# Agent of Empires - Repository Configuration
 
 # [worktree]
 # enabled = true
+# copy_files = [".env", ".env.local"]
+# symlink_files = ["node_modules"]
 
 # [updates]
 # update_check_mode = "off"
 "#;
+
+/// Combined declarative worktree file rules resolved from config, repo-root
+/// `.worktreeinclude` (copy), and `orca.yaml` `worktree.sharedDirectories`
+/// (symlink).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeFileRules {
+    pub copy_files: Vec<String>,
+    pub symlink_files: Vec<String>,
+}
+
+/// Validate and normalize a relative path or glob pattern intended for
+/// worktree copy/symlink propagation. Rejects absolute paths, Windows drive
+/// prefixes, NUL bytes, `.git` entries, and `..` traversal components.
+pub fn normalize_worktree_rel_pattern(raw: &str) -> Option<String> {
+    let mut trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return None;
+    }
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed = trimmed.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    for comp in trimmed.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." || comp == ".git" {
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn push_unique_pattern(target: &mut Vec<String>, raw: &str) {
+    if let Some(norm) = normalize_worktree_rel_pattern(raw) {
+        if !target.iter().any(|existing| existing == &norm) {
+            target.push(norm);
+        }
+    }
+}
+
+/// Parse a `.worktreeinclude` file's text into normalized relative copy
+/// patterns. Blank lines, `#` comments, negated lines, and unsafe traversal
+/// entries are ignored.
+pub fn parse_worktree_include_str(content: &str) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for line in content.lines() {
+        push_unique_pattern(&mut patterns, line);
+    }
+    patterns
+}
+
+/// Read and parse `<repo_root>/.worktreeinclude` if present.
+pub fn parse_worktree_include(repo_root: &Path) -> Vec<String> {
+    let path = repo_root.join(".worktreeinclude");
+    let Ok(content) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    parse_worktree_include_str(&content)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OrcaYamlDoc {
+    #[serde(default)]
+    worktree: Option<OrcaYamlWorktree>,
+    #[serde(default, rename = "sharedDirectories", alias = "shared_directories")]
+    shared_directories: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OrcaYamlWorktree {
+    #[serde(default, rename = "sharedDirectories", alias = "shared_directories")]
+    shared_directories: Vec<String>,
+}
+
+/// Parse `orca.yaml` text and extract `worktree.sharedDirectories` (as well as
+/// `shared_directories` / top-level `sharedDirectories` fallbacks).
+pub fn parse_orca_shared_directories_str(content: &str) -> Vec<String> {
+    let Ok(doc) = serde_yaml::from_str::<OrcaYamlDoc>(content) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(wt) = doc.worktree {
+        for item in wt.shared_directories {
+            push_unique_pattern(&mut out, &item);
+        }
+    }
+    for item in doc.shared_directories {
+        push_unique_pattern(&mut out, &item);
+    }
+    out
+}
+
+/// Read and parse `<repo_root>/orca.yaml` (or `orca.yml`) for
+/// `worktree.sharedDirectories`.
+pub fn parse_orca_shared_directories(repo_root: &Path) -> Vec<String> {
+    for candidate in ["orca.yaml", "orca.yml"] {
+        let path = repo_root.join(candidate);
+        if let Ok(content) = fs::read_to_string(&path) {
+            return parse_orca_shared_directories_str(&content);
+        }
+    }
+    Vec::new()
+}
+
+/// Merge configured `WorktreeConfig::{copy_files, symlink_files}` with
+/// repo-root `.worktreeinclude` (copy) and `orca.yaml`
+/// `worktree.sharedDirectories` (symlink).
+pub fn resolve_worktree_file_rules(
+    repo_root: &Path,
+    worktree_config: &super::config::WorktreeConfig,
+) -> WorktreeFileRules {
+    let mut rules = WorktreeFileRules::default();
+    for item in &worktree_config.copy_files {
+        push_unique_pattern(&mut rules.copy_files, item);
+    }
+    for item in parse_worktree_include(repo_root) {
+        push_unique_pattern(&mut rules.copy_files, &item);
+    }
+    for item in &worktree_config.symlink_files {
+        push_unique_pattern(&mut rules.symlink_files, item);
+    }
+    for item in parse_orca_shared_directories(repo_root) {
+        push_unique_pattern(&mut rules.symlink_files, &item);
+    }
+    rules
+}
 
 #[cfg(test)]
 mod tests {
@@ -3208,6 +3343,45 @@ trusted_at = "2026-01-31T00:00:00Z"
         assert!(
             lines.iter().any(|l| l.contains("err-comment")),
             "stderr from command with trailing `# comment` must be captured: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn parses_worktreeinclude_and_orca_shared_directories_and_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join(".worktreeinclude"),
+            "# comment\n\n.env\n./.env.local\napps/*/.env\n../escape\n/abs/path\n.git/config\n!ignored\n.env\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("orca.yaml"),
+            "worktree:\n  sharedDirectories:\n    - node_modules\n    - ./packages/ui/.cache/\n    - ../outside\n    - .git\n    - node_modules\n",
+        )
+        .unwrap();
+
+        let cfg = crate::session::WorktreeConfig {
+            copy_files: vec!["config/local.toml".to_string(), ".env".to_string()],
+            symlink_files: vec![".venv".to_string()],
+            ..Default::default()
+        };
+        let rules = resolve_worktree_file_rules(tmp.path(), &cfg);
+        assert_eq!(
+            rules.copy_files,
+            vec![
+                "config/local.toml".to_string(),
+                ".env".to_string(),
+                ".env.local".to_string(),
+                "apps/*/.env".to_string(),
+            ]
+        );
+        assert_eq!(
+            rules.symlink_files,
+            vec![
+                ".venv".to_string(),
+                "node_modules".to_string(),
+                "packages/ui/.cache".to_string(),
+            ]
         );
     }
 }

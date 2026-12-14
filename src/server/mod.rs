@@ -1894,6 +1894,60 @@ fn build_router(state: Arc<AppState>) -> Router {
             // handler) plus base64's ~33% overhead and JSON framing.
             post(api::paste_image).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route(
+            "/api/sessions/{id}/upload-file",
+            // Leaves headroom for the 25 MiB decoded cap + ~33% base64 overhead
+            // and JSON framing.
+            post(api::upload_file).layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sessions/{id}/checkpoint-meta",
+            patch(api::update_checkpoint_meta),
+        )
+        .route("/api/sessions/{id}/hibernate", post(api::hibernate_session))
+        .route("/api/sessions/{id}/usage", get(api::get_session_usage))
+        .route("/api/sessions/{id}/git/stage", post(api::session_git_stage))
+        .route(
+            "/api/sessions/{id}/git/unstage",
+            post(api::session_git_unstage),
+        )
+        .route(
+            "/api/sessions/{id}/git/discard",
+            post(api::session_git_discard),
+        )
+        .route(
+            "/api/sessions/{id}/git/commit",
+            post(api::session_git_commit),
+        )
+        .route("/api/sessions/{id}/git/push", post(api::session_git_push))
+        .route(
+            "/api/sessions/{id}/git/conflicts",
+            get(api::session_git_conflicts),
+        )
+        .route(
+            "/api/sessions/{id}/git/pr-checks",
+            get(api::session_git_pr_checks),
+        )
+        .route(
+            "/api/sessions/{id}/git/failed-check-logs",
+            get(api::session_git_failed_check_logs),
+        )
+        .route(
+            "/api/sessions/{id}/git/pr/create",
+            post(api::session_git_pr_create),
+        )
+        .route(
+            "/api/sessions/{id}/git/pr/merge",
+            post(api::session_git_pr_merge),
+        )
+        .route(
+            "/api/sessions/{id}/checkpoints",
+            get(api::session_list_checkpoints).post(api::session_create_checkpoint),
+        )
+        .route(
+            "/api/sessions/{id}/checkpoints/{checkpoint_id}/restore",
+            post(api::session_restore_checkpoint),
+        )
         .route("/api/sessions/{id}/output", get(api::read_output))
         .route(
             "/api/sessions/{id}/notifications",
@@ -2678,6 +2732,7 @@ const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("DELETE", "/api/workspaces"),
     ("PATCH", "/api/sessions/{id}"),
     ("PATCH", "/api/sessions/{id}/archive"),
+    ("PATCH", "/api/sessions/{id}/checkpoint-meta"),
     ("PATCH", "/api/sessions/{id}/color"),
     ("PATCH", "/api/sessions/{id}/diff-base"),
     ("PATCH", "/api/sessions/{id}/group"),
@@ -2686,6 +2741,12 @@ const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("PATCH", "/api/sessions/{id}/snooze"),
     ("PATCH", "/api/sessions/{id}/unread"),
     ("PATCH", "/api/sessions/{id}/worktree-name"),
+    ("POST", "/api/sessions/{id}/checkpoints"),
+    (
+        "POST",
+        "/api/sessions/{id}/checkpoints/{checkpoint_id}/restore",
+    ),
+    ("POST", "/api/sessions/{id}/hibernate"),
     ("POST", "/api/sessions/{id}/restore"),
     ("POST", "/api/sessions/{id}/start"),
     ("POST", "/api/sessions/{id}/stop"),
@@ -2694,6 +2755,7 @@ const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/trash"),
     // Composer.
     ("POST", "/api/sessions/{id}/paste-image"),
+    ("POST", "/api/sessions/{id}/upload-file"),
     ("POST", "/api/sessions/{id}/acp/prompt"),
     ("POST", "/api/sessions/{id}/acp/prompt/diff-comments"),
     ("POST", "/api/sessions/{id}/acp/cancel"),
@@ -2753,6 +2815,13 @@ const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/container-terminal"),
     // Git / project / profile management.
     ("POST", "/api/git/clone"),
+    ("POST", "/api/sessions/{id}/git/stage"),
+    ("POST", "/api/sessions/{id}/git/unstage"),
+    ("POST", "/api/sessions/{id}/git/discard"),
+    ("POST", "/api/sessions/{id}/git/commit"),
+    ("POST", "/api/sessions/{id}/git/push"),
+    ("POST", "/api/sessions/{id}/git/pr/create"),
+    ("POST", "/api/sessions/{id}/git/pr/merge"),
     ("POST", "/api/projects"),
     // Attaching a repo to a session (#3103) takes an arbitrary host path, so it
     // is denied for the same reason `git/clone` and `POST /api/projects` are: it

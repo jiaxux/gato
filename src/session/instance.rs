@@ -1222,6 +1222,27 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
 
+    /// Optional user/agent checkpoint note shown on the worktree card (set via
+    /// `gato worktree set <session> --comment ...` or
+    /// `PATCH /api/sessions/{id}/checkpoint-meta`). Additive: absent in older
+    /// `sessions.json` rows, so no migration is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+
+    /// Optional worktree workflow status badge (e.g. `wip`, `ready`,
+    /// `in_review`, `blocked`, `merged`), set via
+    /// `gato worktree set <session> --status ...` or
+    /// `PATCH /api/sessions/{id}/checkpoint-meta`. Additive: absent in older
+    /// `sessions.json` rows, so no migration is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_status: Option<String>,
+
+    /// True when this session's PTY/worker was deliberately hibernated via
+    /// `POST /api/sessions/{id}/hibernate` while retaining `agent_session_id`
+    /// for auto-resume on next wake/focus. Additive: defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hibernated: bool,
+
     /// How this session is rendered: `Structured` (ACP native rendering) or
     /// `Terminal` (raw tmux pane). When `Structured`, aoe spawns an ACP agent
     /// subprocess and renders structured events natively; tmux integration is
@@ -2038,6 +2059,9 @@ impl Instance {
             idempotency_key: None,
             base_branch_override: None,
             color: None,
+            comment: None,
+            workspace_status: None,
+            hibernated: false,
             view: View::Terminal,
             agent_name: None,
             agent_model: None,
@@ -2145,6 +2169,7 @@ impl Instance {
         self.buffered_at = None;
         self.snoozed_until = None;
         self.idle_dormant_since = None;
+        self.hibernated = false;
     }
 
     /// Whether this session's structured view worker was auto-stopped for

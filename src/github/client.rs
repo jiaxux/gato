@@ -26,7 +26,9 @@ const TAG_SEGMENT: &AsciiSet = &CONTROLS
 const QUERY_VALUE: &AsciiSet = NON_ALPHANUMERIC;
 
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use crate::github::error::{GitHubError, Result};
@@ -383,6 +385,421 @@ fn api_message(body: &str) -> String {
     }
 }
 
+// ── PR & CI Check Actions via `gh` CLI ───────────────────────────────────────
+
+/// One CI check item on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrCheckItem {
+    pub name: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Pull request metadata + CI checks returned by `GET /api/sessions/{id}/git/pr-checks`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrChecksResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    pub checks: Vec<PrCheckItem>,
+}
+
+/// Failed GitHub Actions logs returned by `GET /api/sessions/{id}/git/failed-check-logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FailedCheckLogsResponse {
+    pub logs: String,
+    pub summary: String,
+}
+
+/// Result of `POST /api/sessions/{id}/git/pr/create`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrCreateResult {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+}
+
+/// Result of `POST /api/sessions/{id}/git/pr/merge`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrMergeResult {
+    pub ok: bool,
+    pub output: String,
+}
+
+/// Extract the GitHub Actions workflow run id from a check's `detailsUrl`, e.g.
+/// `https://github.com/org/repo/actions/runs/123456789/job/987654321` -> `Some(123456789)`.
+pub fn extract_actions_run_id(url: &str) -> Option<u64> {
+    let (_, after) = url.split_once("/actions/runs/")?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+/// Extract PR number from a GitHub pull request URL (`.../pull/42`).
+pub fn extract_pr_number_from_url(url: &str) -> Option<u64> {
+    let (_, after) = url.rsplit_once("/pull/")?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+/// Parse the JSON payload produced by `gh pr view --json number,url,title,state,statusCheckRollup`.
+pub fn parse_pr_view_json(raw: &str) -> anyhow::Result<PrChecksResponse> {
+    #[derive(Deserialize)]
+    struct RawPrView {
+        number: Option<u64>,
+        url: Option<String>,
+        title: Option<String>,
+        state: Option<String>,
+        #[serde(default, rename = "statusCheckRollup")]
+        status_check_rollup: Vec<serde_json::Value>,
+    }
+
+    let parsed: RawPrView = serde_json::from_str(raw)?;
+    let mut checks = Vec::with_capacity(parsed.status_check_rollup.len());
+
+    for item in parsed.status_check_rollup {
+        let typename = item
+            .get("__typename")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if typename == "StatusContext"
+            || (item.get("context").is_some() && item.get("name").is_none())
+        {
+            let name = item
+                .get("context")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status")
+                .to_string();
+            let raw_state = item
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PENDING")
+                .to_ascii_lowercase();
+            let (status, conclusion) = match raw_state.as_str() {
+                "pending" | "expected" => ("pending".to_string(), None),
+                other => ("completed".to_string(), Some(other.to_string())),
+            };
+            let url = item
+                .get("targetUrl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let run_id = url.as_deref().and_then(extract_actions_run_id);
+            checks.push(PrCheckItem {
+                name,
+                status,
+                conclusion,
+                run_id,
+                url,
+            });
+        } else {
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("check")
+                .to_string();
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let conclusion = item
+                .get("conclusion")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let url = item
+                .get("detailsUrl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let run_id = url.as_deref().and_then(extract_actions_run_id);
+            checks.push(PrCheckItem {
+                name,
+                status,
+                conclusion,
+                run_id,
+                url,
+            });
+        }
+    }
+
+    Ok(PrChecksResponse {
+        pr_number: parsed.number,
+        pr_url: parsed.url,
+        pr_title: parsed.title,
+        state: parsed.state,
+        checks,
+    })
+}
+
+fn run_gh(repo_path: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    Command::new("gh")
+        .args(args)
+        .current_dir(repo_path)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "gh CLI not found in PATH; install GitHub CLI (https://cli.github.com)"
+                )
+            } else {
+                anyhow::anyhow!("failed to run gh {}: {e}", args.join(" "))
+            }
+        })
+}
+
+/// Inspect the pull request and CI checks for the current branch in `repo_path`.
+pub fn gh_pr_checks(repo_path: &Path) -> anyhow::Result<PrChecksResponse> {
+    let output = run_gh(
+        repo_path,
+        &[
+            "pr",
+            "view",
+            "--json",
+            "number,url,title,state,statusCheckRollup",
+        ],
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("no pull requests found")
+            || lower.contains("could not resolve to a pullrequest")
+        {
+            return Ok(PrChecksResponse::default());
+        }
+        anyhow::bail!("gh pr view failed: {}", stderr.trim());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_pr_view_json(&stdout)
+}
+
+fn is_failed_conclusion(conclusion: Option<&str>) -> bool {
+    matches!(
+        conclusion,
+        Some("failure" | "timed_out" | "startup_failure" | "action_required" | "error")
+    )
+}
+
+fn resolve_failed_run_id(repo_path: &Path) -> anyhow::Result<Option<u64>> {
+    if let Ok(pr) = gh_pr_checks(repo_path) {
+        if let Some(run_id) = pr
+            .checks
+            .iter()
+            .find(|c| is_failed_conclusion(c.conclusion.as_deref()) && c.run_id.is_some())
+            .and_then(|c| c.run_id)
+        {
+            return Ok(Some(run_id));
+        }
+    }
+
+    // Fallback: ask `gh run list` for the latest failed run on the current branch.
+    let branch_out = crate::git::command::run_git_quiet(repo_path, ["branch", "--show-current"])?;
+    let branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_string();
+    if branch.is_empty() {
+        return Ok(None);
+    }
+
+    let output = run_gh(
+        repo_path,
+        &[
+            "run",
+            "list",
+            "--branch",
+            &branch,
+            "--status",
+            "failure",
+            "--limit",
+            "1",
+            "--json",
+            "databaseId",
+        ],
+    )?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    struct RunEntry {
+        #[serde(rename = "databaseId")]
+        database_id: Option<u64>,
+    }
+    let runs: Vec<RunEntry> = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    Ok(runs.into_iter().find_map(|r| r.database_id))
+}
+
+/// Fetch failed step logs via `gh run view <run_id> --log-failed`.
+pub fn gh_failed_check_logs(
+    repo_path: &Path,
+    run_id: Option<u64>,
+) -> anyhow::Result<FailedCheckLogsResponse> {
+    let target_run_id = match run_id {
+        Some(id) => Some(id),
+        None => resolve_failed_run_id(repo_path)?,
+    };
+
+    let Some(id) = target_run_id else {
+        return Ok(FailedCheckLogsResponse {
+            logs: String::new(),
+            summary: "No failed GitHub Actions runs found for this branch".to_string(),
+        });
+    };
+
+    let id_str = id.to_string();
+    let output = run_gh(repo_path, &["run", "view", &id_str, "--log-failed"])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        anyhow::bail!("gh run view {id} --log-failed failed: {stderr}");
+    }
+
+    let raw_logs = String::from_utf8_lossy(&output.stdout).into_owned();
+    let total_lines = raw_logs.lines().count();
+
+    // Keep the tail bounded to 200 KiB so large CI logs never blow up JSON responses.
+    const MAX_LOG_BYTES: usize = 200 * 1024;
+    let logs = if raw_logs.len() > MAX_LOG_BYTES {
+        let mut start = raw_logs.len() - MAX_LOG_BYTES;
+        while start < raw_logs.len() && !raw_logs.is_char_boundary(start) {
+            start += 1;
+        }
+        format!(
+            "... [truncated to last {} KiB of {} lines] ...\n{}",
+            MAX_LOG_BYTES / 1024,
+            total_lines,
+            &raw_logs[start..]
+        )
+    } else {
+        raw_logs
+    };
+
+    let highlight = logs
+        .lines()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("error") || lower.contains("failed") || lower.contains("panicked")
+        })
+        .map(|l| l.trim().chars().take(160).collect::<String>());
+
+    let summary = match highlight {
+        Some(h) if !h.is_empty() => format!("Run #{id} failed ({total_lines} lines): {h}"),
+        _ => format!("Failed logs for run #{id} ({total_lines} lines)"),
+    };
+
+    Ok(FailedCheckLogsResponse { logs, summary })
+}
+
+/// Create a GitHub pull request for the current branch via `gh pr create`.
+pub fn gh_pr_create(
+    repo_path: &Path,
+    title: &str,
+    body: Option<&str>,
+    base: Option<&str>,
+    draft: bool,
+) -> anyhow::Result<PrCreateResult> {
+    let title = title.trim();
+    if title.is_empty() {
+        anyhow::bail!("PR title cannot be empty");
+    }
+    let body_text = body.unwrap_or("");
+    let mut args: Vec<&str> = vec!["pr", "create", "--title", title, "--body", body_text];
+    let base_trimmed = base.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(b) = base_trimmed {
+        if b.starts_with('-') || b.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            anyhow::bail!("Invalid base branch name: {b:?}");
+        }
+        args.push("--base");
+        args.push(b);
+    }
+    if draft {
+        args.push("--draft");
+    }
+
+    let output = run_gh(repo_path, &args)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        anyhow::bail!("gh pr create failed: {detail}");
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let url = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .unwrap_or_else(|| stdout.trim())
+        .to_string();
+    let number = extract_pr_number_from_url(&url);
+
+    Ok(PrCreateResult { url, number })
+}
+
+/// Merge the pull request for the current branch via `gh pr merge`.
+pub fn gh_pr_merge(
+    repo_path: &Path,
+    method: Option<&str>,
+    delete_branch: bool,
+) -> anyhow::Result<PrMergeResult> {
+    let mut args: Vec<&str> = vec!["pr", "merge"];
+    match method.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("merge") => args.push("--merge"),
+        Some("squash") => args.push("--squash"),
+        Some("rebase") => args.push("--rebase"),
+        Some(other) => {
+            anyhow::bail!("Invalid merge method {other:?}; expected 'squash', 'merge', or 'rebase'")
+        }
+    }
+    if delete_branch {
+        args.push("--delete-branch");
+    }
+
+    let output = run_gh(repo_path, &args)?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\n{stderr}"),
+    };
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "gh pr merge failed: {}",
+            if combined.is_empty() {
+                "unknown error"
+            } else {
+                &combined
+            }
+        );
+    }
+
+    Ok(PrMergeResult {
+        ok: true,
+        output: combined,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +964,49 @@ mod tests {
             "dir/file%3Fx=1%23frag.toml"
         );
         assert_eq!(encode_repo_path("aoe-plugin.toml"), "aoe-plugin.toml");
+    }
+
+    #[test]
+    fn parse_pr_view_json_handles_check_runs_and_status_contexts() {
+        let raw = serde_json::json!({
+            "number": 42,
+            "url": "https://github.com/acme/gato/pull/42",
+            "title": "Add checkpoints",
+            "state": "OPEN",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "cargo test",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/gato/actions/runs/987654321/job/111"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "ci/vercel",
+                    "state": "SUCCESS",
+                    "targetUrl": "https://vercel.com/deploy/1"
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = parse_pr_view_json(&raw).unwrap();
+        assert_eq!(parsed.pr_number, Some(42));
+        assert_eq!(parsed.pr_title.as_deref(), Some("Add checkpoints"));
+        assert_eq!(parsed.state.as_deref(), Some("OPEN"));
+        assert_eq!(parsed.checks.len(), 2);
+        assert_eq!(parsed.checks[0].name, "cargo test");
+        assert_eq!(parsed.checks[0].status, "completed");
+        assert_eq!(parsed.checks[0].conclusion.as_deref(), Some("failure"));
+        assert_eq!(parsed.checks[0].run_id, Some(987654321));
+        assert_eq!(parsed.checks[1].name, "ci/vercel");
+        assert_eq!(parsed.checks[1].status, "completed");
+        assert_eq!(parsed.checks[1].conclusion.as_deref(), Some("success"));
+        assert_eq!(parsed.checks[1].run_id, None);
+        assert_eq!(
+            extract_pr_number_from_url("https://github.com/acme/gato/pull/42"),
+            Some(42)
+        );
     }
 }

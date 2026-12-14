@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{antigravity_swarm, capture, Instance};
 
@@ -26,6 +26,78 @@ pub(crate) struct ChatUsage {
     /// New input plus output over the whole chat. Cache re-reads are left out:
     /// every reply re-reads the conversation so far, which would swamp the rest.
     pub used: u64,
+}
+
+/// Detailed token & context usage returned by `GET /api/sessions/{id}/usage`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DetailedUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl DetailedUsage {
+    /// Recompute `context_pct` from `context_used` and `context_limit` when both
+    /// are available and `context_limit > 0`.
+    pub fn refresh_context_pct(&mut self) {
+        if let (Some(used), Some(limit)) = (self.context_used, self.context_limit) {
+            if limit > 0 {
+                let pct = (used as f64 / limit as f64) * 100.0;
+                self.context_pct = Some((pct * 100.0).round() / 100.0);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens.unwrap_or(0) == 0
+            && self.context_used.unwrap_or(0) == 0
+            && self.cost_usd.is_none()
+            && self.model.is_none()
+    }
+}
+
+/// Infer a model's nominal context window size when the transcript does not
+/// record `model_context_window` explicitly.
+pub fn infer_context_limit(model: &str) -> Option<u64> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("1m") {
+        return Some(1_000_000);
+    }
+    if lower.contains("gemini-2") || lower.contains("gemini-3") || lower.contains("gemini-1.5") {
+        return Some(1_000_000);
+    }
+    if lower.contains("claude") {
+        return Some(200_000);
+    }
+    if lower.contains("gpt-5") || lower.contains("codex") {
+        return Some(400_000);
+    }
+    if lower.contains("gpt-4.1") {
+        return Some(1_047_576);
+    }
+    if lower.contains("o3") || lower.contains("o4") || lower.contains("o1") {
+        return Some(200_000);
+    }
+    if lower.contains("gpt-4o") || lower.contains("gpt-4-turbo") {
+        return Some(128_000);
+    }
+    None
 }
 
 /// Reads usage for one chat at a time, keeping enough state that refreshing
@@ -46,6 +118,16 @@ enum Source {
     Antigravity {
         db: PathBuf,
         seen: Option<DbStamp>,
+        usage: Option<ChatUsage>,
+    },
+    Codex {
+        rollout: PathBuf,
+        seen: Option<(u64, SystemTime)>,
+        usage: Option<ChatUsage>,
+    },
+    Gemini {
+        session_file: PathBuf,
+        seen: Option<(u64, SystemTime)>,
         usage: Option<ChatUsage>,
     },
 }
@@ -96,6 +178,20 @@ impl Source {
                 seen: None,
                 usage: None,
             })
+        } else if inst.tool == "codex" {
+            let rollout = find_codex_rollout_path(session_id)?;
+            Some(Self::Codex {
+                rollout,
+                seen: None,
+                usage: None,
+            })
+        } else if inst.tool == "gemini" {
+            let session_file = find_gemini_session_path(&inst.project_path, session_id)?;
+            Some(Self::Gemini {
+                session_file,
+                seen: None,
+                usage: None,
+            })
         } else {
             None
         }
@@ -113,6 +209,40 @@ impl Source {
                 refresh_antigravity(db, seen, usage);
                 *usage
             }
+            Self::Codex {
+                rollout,
+                seen,
+                usage,
+            } => {
+                let stamp = file_stamp(rollout);
+                if stamp.is_none() {
+                    *usage = None;
+                } else if *seen != stamp {
+                    *usage = read_codex_rollout_detailed(rollout).map(|d| ChatUsage {
+                        context: d.context_used.unwrap_or(0),
+                        used: d.input_tokens.saturating_add(d.output_tokens),
+                    });
+                    *seen = stamp;
+                }
+                *usage
+            }
+            Self::Gemini {
+                session_file,
+                seen,
+                usage,
+            } => {
+                let stamp = file_stamp(session_file);
+                if stamp.is_none() {
+                    *usage = None;
+                } else if *seen != stamp {
+                    *usage = read_gemini_session_detailed(session_file).map(|d| ChatUsage {
+                        context: d.context_used.unwrap_or(0),
+                        used: d.input_tokens.saturating_add(d.output_tokens),
+                    });
+                    *seen = stamp;
+                }
+                *usage
+            }
         };
         usage.filter(|usage| *usage != ChatUsage::default())
     }
@@ -125,8 +255,12 @@ struct ClaudeTotals {
     offsets: HashMap<PathBuf, u64>,
     /// Tokens already counted per message ID. Claude writes one line per
     /// content block and repeats the whole reply's usage on each of them.
-    counted: HashMap<String, u64>,
+    counted: HashMap<String, (u64, u64, u64)>,
     usage: ChatUsage,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    latest_model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -217,17 +351,33 @@ impl ClaudeTotals {
             .input_tokens
             .unwrap_or(0)
             .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
-        let used = new_input.saturating_add(usage.output_tokens.unwrap_or(0));
+        let output = usage.output_tokens.unwrap_or(0);
+        let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+        let used = new_input.saturating_add(output);
         let counted = self.counted.entry(id).or_default();
+        let prev_used = counted.0.saturating_add(counted.1);
         self.usage.used = self
             .usage
             .used
-            .saturating_add(used.saturating_sub(*counted));
-        *counted = used.max(*counted);
+            .saturating_add(used.saturating_sub(prev_used));
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(new_input.saturating_sub(counted.0));
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(output.saturating_sub(counted.1));
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(cache_read.saturating_sub(counted.2));
+        counted.0 = new_input.max(counted.0);
+        counted.1 = output.max(counted.1);
+        counted.2 = cache_read.max(counted.2);
 
         if is_main && !is_sidechain {
-            self.usage.context =
-                new_input.saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
+            self.usage.context = new_input.saturating_add(cache_read);
+            if let Some(m) = model.filter(|m| !m.is_empty()) {
+                self.latest_model = Some(m);
+            }
         }
     }
 }
@@ -447,6 +597,463 @@ pub(crate) fn format_tokens(n: u64) -> String {
         let precision = if n < 10_000_000 { 2 } else { 1 };
         format!("{:.precision$}M", n as f64 / 1_000_000.0)
     }
+}
+
+// ── Multi-agent detailed usage readers (Claude, Antigravity, Codex, Gemini) ──
+
+/// Read detailed token and context usage for `inst` directly from the agent's
+/// on-disk transcript/session store. Returns `None` if no transcript exists or
+/// the agent has not recorded any usage yet.
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
+pub fn read_detailed_usage(inst: &Instance) -> Option<DetailedUsage> {
+    if inst.is_sandboxed() || inst.is_ssh() {
+        return None;
+    }
+    let session_id = inst
+        .agent_session_id
+        .as_deref()
+        .filter(|id| capture::is_valid_session_id(id))?;
+
+    let mut detailed = if inst.tool == "claude" {
+        let home =
+            capture::claude_home_for_host_environment(&inst.resolved_host_environment()).ok()?;
+        let project = capture::canonicalize_or_raw(&inst.project_path);
+        let transcript = home
+            .join("projects")
+            .join(capture::encode_claude_project_path(
+                &project.to_string_lossy(),
+            ))
+            .join(format!("{session_id}.jsonl"));
+        let mut totals = ClaudeTotals::default();
+        totals.refresh(&transcript).ok()?;
+        let mut out = DetailedUsage {
+            input_tokens: totals.input_tokens,
+            output_tokens: totals.output_tokens,
+            cache_read_tokens: (totals.cache_read_tokens > 0).then_some(totals.cache_read_tokens),
+            context_used: (totals.usage.context > 0).then_some(totals.usage.context),
+            context_limit: totals.latest_model.as_deref().and_then(infer_context_limit),
+            context_pct: None,
+            cost_usd: None,
+            model: totals.latest_model,
+        };
+        out.refresh_context_pct();
+        out
+    } else if antigravity_swarm::is_antigravity_tool(&inst.tool) {
+        let db = antigravity_swarm::antigravity_cli_home()?
+            .join("conversations")
+            .join(format!("{session_id}.db"));
+        read_antigravity_detailed(&db)?
+    } else if inst.tool == "codex" {
+        let rollout = find_codex_rollout_path(session_id)?;
+        read_codex_rollout_detailed(&rollout)?
+    } else if inst.tool == "gemini" {
+        let session_file = find_gemini_session_path(&inst.project_path, session_id)?;
+        read_gemini_session_detailed(&session_file)?
+    } else {
+        return None;
+    };
+
+    if detailed.model.is_none() {
+        detailed.model = inst.agent_model.clone();
+    }
+    if detailed.context_limit.is_none() {
+        detailed.context_limit = detailed.model.as_deref().and_then(infer_context_limit);
+    }
+    detailed.refresh_context_pct();
+
+    (!detailed.is_empty()).then_some(detailed)
+}
+
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
+fn read_antigravity_detailed(db: &Path) -> Option<DetailedUsage> {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    file_stamp(db)?;
+    let wal_has_data = file_stamp(Path::new(&wal)).is_some_and(|(len, _)| len > 0);
+    let conn = open_antigravity_db(db, wal_has_data).ok()?;
+    let mut statement = conn
+        .prepare("SELECT data FROM gen_metadata ORDER BY idx")
+        .ok()?;
+    let mut rows = statement.query([]).ok()?;
+
+    let mut total_input = 0u64;
+    let mut total_output = 0u64;
+    let mut total_cache_read = 0u64;
+    let mut latest_context = 0u64;
+    let mut previous_unreadable = false;
+
+    while let Ok(Some(row)) = rows.next() {
+        if previous_unreadable {
+            return None;
+        }
+        let data = row.get_ref(0).ok()?.as_blob().unwrap_or_default();
+        match antigravity_reply_usage_detailed(data) {
+            Some((input, output, cache_read, context)) => {
+                total_input = total_input.saturating_add(input);
+                total_output = total_output.saturating_add(output);
+                total_cache_read = total_cache_read.saturating_add(cache_read);
+                if context > 0 {
+                    latest_context = context;
+                }
+            }
+            None => previous_unreadable = true,
+        }
+    }
+
+    let out = DetailedUsage {
+        input_tokens: total_input,
+        output_tokens: total_output,
+        cache_read_tokens: (total_cache_read > 0).then_some(total_cache_read),
+        context_used: (latest_context > 0).then_some(latest_context),
+        context_limit: None,
+        context_pct: None,
+        cost_usd: None,
+        model: None,
+    };
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
+fn antigravity_reply_usage_detailed(row: &[u8]) -> Option<(u64, u64, u64, u64)> {
+    let mut message = proto_message(proto_message(row, 1)?, 4)?;
+    let (mut input, mut output, mut cache_write, mut cache_read) = (0, 0, 0, 0);
+    let (mut thinking, mut response) = (0, 0);
+    while !message.is_empty() {
+        let (field, value) = next_proto_field(&mut message)?;
+        let count = match field {
+            2 => &mut input,
+            3 => &mut output,
+            4 => &mut cache_write,
+            5 => &mut cache_read,
+            9 => &mut thinking,
+            10 => &mut response,
+            _ => continue,
+        };
+        let ProtoValue::Varint(tokens) = value else {
+            return None;
+        };
+        *count = u64::from(u32::try_from(tokens).ok()?);
+    }
+    (output == thinking + response).then_some((
+        input.saturating_add(cache_write),
+        output,
+        cache_read,
+        input.saturating_add(cache_write).saturating_add(cache_read),
+    ))
+}
+
+/// Locate the Codex rollout file (`*.jsonl` or `*.jsonl.zst`) for `session_id`
+/// under `${CODEX_HOME:-~/.codex}/sessions/`.
+fn find_codex_rollout_path(session_id: &str) -> Option<PathBuf> {
+    let codex_home = capture::resolve_agent_home(Some("CODEX_HOME"), ".codex").ok()?;
+    let sessions_dir = codex_home.join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    capture::collect_codex_sessions(&sessions_dir, &mut entries).ok()?;
+    entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+    entries
+        .into_iter()
+        .find(|(path, _)| {
+            capture::extract_codex_uuid_from_filename(path).as_deref() == Some(session_id)
+        })
+        .map(|(path, _)| path)
+}
+
+/// Parse Codex rollout JSONL lines (plain or zstd-compressed) for token usage,
+/// context window size, and model metadata.
+pub(crate) fn parse_codex_rollout_reader<R: io::Read>(reader: R) -> Option<DetailedUsage> {
+    let mut buf = BufReader::new(reader);
+    let mut line = String::new();
+    let mut out = DetailedUsage::default();
+    let mut saw_cumulative = false;
+    let mut sum_input = 0u64;
+    let mut sum_output = 0u64;
+    let mut sum_cache_read = 0u64;
+
+    loop {
+        line.clear();
+        let read = buf.read_line(&mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Quick filter to avoid full JSON parse on large unrelated tool events.
+        if !trimmed.contains("token")
+            && !trimmed.contains("usage")
+            && !trimmed.contains("\"model\"")
+        {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+
+        // Extract model from session_meta, turn_context, or top-level fields.
+        if let Some(m) = val
+            .get("payload")
+            .and_then(|p| p.get("model"))
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("model").and_then(|v| v.as_str()))
+        {
+            if !m.is_empty() {
+                out.model = Some(m.to_string());
+            }
+        }
+
+        // Standard Codex rollout format:
+        // {"type":"event_msg","payload":{"type":"token_count","info":{
+        //   "total_token_usage":{...}, "last_token_usage":{...}, "model_context_window":...
+        // }}}
+        let payload = val.get("payload");
+        let is_token_count = payload.and_then(|p| p.get("type")).and_then(|v| v.as_str())
+            == Some("token_count")
+            || val.get("type").and_then(|v| v.as_str()) == Some("token_count");
+
+        if is_token_count {
+            let info = payload
+                .and_then(|p| p.get("info"))
+                .or_else(|| val.get("info"))
+                .filter(|v| !v.is_null());
+
+            if let Some(info) = info {
+                if let Some(win) = info.get("model_context_window").and_then(|v| v.as_u64()) {
+                    if win > 0 {
+                        out.context_limit = Some(win);
+                    }
+                }
+                if let Some(total) = info.get("total_token_usage") {
+                    let inp = json_u64(total, "input_tokens");
+                    let cached = json_u64(total, "cached_input_tokens");
+                    let out_tok = json_u64(total, "output_tokens")
+                        .saturating_add(json_u64(total, "reasoning_output_tokens"));
+                    if inp > 0 || out_tok > 0 || cached > 0 {
+                        saw_cumulative = true;
+                        out.input_tokens = inp;
+                        out.output_tokens = out_tok;
+                        out.cache_read_tokens = (cached > 0).then_some(cached);
+                    }
+                }
+                if let Some(last) = info.get("last_token_usage") {
+                    let last_inp = json_u64(last, "input_tokens");
+                    let last_cached = json_u64(last, "cached_input_tokens");
+                    let last_total = json_u64(last, "total_tokens");
+                    let ctx = if last_inp > 0 || last_cached > 0 {
+                        last_inp.saturating_add(last_cached)
+                    } else {
+                        last_total
+                    };
+                    if ctx > 0 {
+                        out.context_used = Some(ctx);
+                    }
+                }
+            } else {
+                // Flat token_count event without nested `info`.
+                let src = payload.unwrap_or(&val);
+                let inp = json_u64(src, "input_tokens");
+                let cached = json_u64(src, "cached_input_tokens");
+                let out_tok = json_u64(src, "output_tokens");
+                if inp > 0 || out_tok > 0 {
+                    sum_input = sum_input.saturating_add(inp);
+                    sum_output = sum_output.saturating_add(out_tok);
+                    sum_cache_read = sum_cache_read.saturating_add(cached);
+                    let ctx = inp.saturating_add(cached);
+                    if ctx > 0 {
+                        out.context_used = Some(ctx);
+                    }
+                }
+            }
+        } else if let Some(usage) = val
+            .get("usage")
+            .or_else(|| payload.and_then(|p| p.get("usage")))
+        {
+            let inp = json_u64(usage, "input_tokens");
+            let cached = json_u64(usage, "cached_input_tokens");
+            let out_tok = json_u64(usage, "output_tokens");
+            if inp > 0 || out_tok > 0 {
+                sum_input = sum_input.saturating_add(inp);
+                sum_output = sum_output.saturating_add(out_tok);
+                sum_cache_read = sum_cache_read.saturating_add(cached);
+                let ctx = inp.saturating_add(cached);
+                if ctx > 0 {
+                    out.context_used = Some(ctx);
+                }
+            }
+        }
+    }
+
+    if !saw_cumulative && (sum_input > 0 || sum_output > 0) {
+        out.input_tokens = sum_input;
+        out.output_tokens = sum_output;
+        out.cache_read_tokens = (sum_cache_read > 0).then_some(sum_cache_read);
+    }
+    if out.context_limit.is_none() {
+        out.context_limit = out.model.as_deref().and_then(infer_context_limit);
+    }
+    out.refresh_context_pct();
+    (!out.is_empty()).then_some(out)
+}
+
+fn read_codex_rollout_detailed(path: &Path) -> Option<DetailedUsage> {
+    let reader = capture::open_codex_rollout(path).ok()?;
+    parse_codex_rollout_reader(reader)
+}
+
+/// Locate the Gemini CLI session file (`session-*.json` or `.jsonl`) matching
+/// `session_id` under `${GEMINI_CLI_HOME:-~/.gemini}/tmp/*/chats/`.
+fn find_gemini_session_path(project_path: &str, session_id: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    let gemini_home = capture::resolve_agent_home(Some("GEMINI_CLI_HOME"), ".gemini").ok()?;
+    let tmp_dir = gemini_home.join("tmp");
+    if !tmp_dir.is_dir() {
+        return None;
+    }
+
+    let canonical_project = capture::canonicalize_or_raw(project_path);
+    let digest = Sha256::digest(canonical_project.to_string_lossy().as_bytes());
+    let expected_hash: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+
+    let mut project_dirs = Vec::new();
+    let exact = tmp_dir.join(&expected_hash);
+    if exact.is_dir() {
+        project_dirs.push(exact);
+    }
+    if let Ok(entries) = fs::read_dir(&tmp_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && !project_dirs.contains(&p) {
+                project_dirs.push(p);
+            }
+        }
+    }
+
+    for dir in project_dirs {
+        let chats_dir = dir.join("chats");
+        let Ok(entries) = fs::read_dir(&chats_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str());
+            if !matches!(ext, Some("json") | Some("jsonl")) {
+                continue;
+            }
+            if !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("session-"))
+            {
+                continue;
+            }
+            if let Some((Some(found_id), _)) = capture::extract_gemini_fields(&path) {
+                if found_id == session_id {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse Gemini CLI session content (either single JSON document with a
+/// `messages` array or JSONL lines) for token & context usage metadata.
+pub(crate) fn parse_gemini_session_str(content: &str) -> Option<DetailedUsage> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut out = DetailedUsage::default();
+    let mut cache_read_total = 0u64;
+
+    let accumulate_msg = |msg: &serde_json::Value,
+                          out: &mut DetailedUsage,
+                          cache_read_total: &mut u64| {
+        if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
+            if !m.is_empty() {
+                out.model = Some(m.to_string());
+            }
+        }
+        if let Some(tokens) = msg.get("tokens") {
+            let inp = json_u64(tokens, "input");
+            let out_tok = json_u64(tokens, "output").saturating_add(json_u64(tokens, "thoughts"));
+            let cached = json_u64(tokens, "cached");
+            if inp > 0 || out_tok > 0 || cached > 0 {
+                out.input_tokens = out.input_tokens.saturating_add(inp);
+                out.output_tokens = out.output_tokens.saturating_add(out_tok);
+                *cache_read_total = cache_read_total.saturating_add(cached);
+                let ctx = inp.saturating_add(cached);
+                if ctx > 0 {
+                    out.context_used = Some(ctx);
+                }
+            }
+        } else if let Some(um) = msg
+            .get("usageMetadata")
+            .or_else(|| msg.get("usage_metadata"))
+        {
+            let inp = json_u64(um, "promptTokenCount");
+            let out_tok = json_u64(um, "candidatesTokenCount")
+                .saturating_add(json_u64(um, "thoughtsTokenCount"));
+            let cached = json_u64(um, "cachedContentTokenCount");
+            if inp > 0 || out_tok > 0 || cached > 0 {
+                out.input_tokens = out.input_tokens.saturating_add(inp);
+                out.output_tokens = out.output_tokens.saturating_add(out_tok);
+                *cache_read_total = cache_read_total.saturating_add(cached);
+                if inp > 0 {
+                    out.context_used = Some(inp);
+                }
+            }
+        }
+    };
+
+    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(m) = doc.get("model").and_then(|v| v.as_str()) {
+            if !m.is_empty() {
+                out.model = Some(m.to_string());
+            }
+        }
+        if let Some(messages) = doc.get("messages").and_then(|v| v.as_array()) {
+            for msg in messages {
+                accumulate_msg(msg, &mut out, &mut cache_read_total);
+            }
+        } else {
+            accumulate_msg(&doc, &mut out, &mut cache_read_total);
+        }
+    } else {
+        // JSONL format (gemini-cli >= 0.40)
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
+                accumulate_msg(&val, &mut out, &mut cache_read_total);
+            }
+        }
+    }
+
+    if cache_read_total > 0 {
+        out.cache_read_tokens = Some(cache_read_total);
+    }
+    if out.context_limit.is_none() {
+        out.context_limit = out.model.as_deref().and_then(infer_context_limit);
+    }
+    out.refresh_context_pct();
+    (!out.is_empty()).then_some(out)
+}
+
+fn read_gemini_session_detailed(path: &Path) -> Option<DetailedUsage> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_gemini_session_str(&content)
+}
+
+fn json_u64(val: &serde_json::Value, key: &str) -> u64 {
+    val.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -726,5 +1333,69 @@ mod tests {
         inst.agent_session_id = Some(SID.to_string());
         inst.tool = "codex".to_string();
         assert_eq!(reader.read(&inst), None, "unsupported agent");
+    }
+
+    #[test]
+    fn codex_rollout_parses_token_count_and_context_window() {
+        let rollout = concat!(
+            r#"{"type":"session_meta","payload":{"id":"11111111-1111-4111-8111-111111111111","cwd":"/tmp/p"}}"#,
+            "\n",
+            r#"{"type":"turn_context","payload":{"model":"gpt-5-codex"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12000,"cached_input_tokens":8000,"output_tokens":1500,"reasoning_output_tokens":300,"total_tokens":21800},"last_token_usage":{"input_tokens":4000,"cached_input_tokens":6000,"output_tokens":400,"total_tokens":10400},"model_context_window":200000}}}"#,
+            "\n"
+        );
+        let parsed = parse_codex_rollout_reader(rollout.as_bytes()).expect("codex usage");
+        assert_eq!(parsed.input_tokens, 12_000);
+        assert_eq!(parsed.output_tokens, 1_800);
+        assert_eq!(parsed.cache_read_tokens, Some(8_000));
+        assert_eq!(parsed.context_used, Some(10_000));
+        assert_eq!(parsed.context_limit, Some(200_000));
+        assert_eq!(parsed.context_pct, Some(5.0));
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5-codex"));
+    }
+
+    #[test]
+    fn gemini_session_parses_json_and_jsonl_usage() {
+        let json_doc = serde_json::json!({
+            "sessionId": SID,
+            "messages": [
+                {
+                    "type": "user",
+                    "content": "hello"
+                },
+                {
+                    "type": "gemini",
+                    "model": "gemini-2.5-pro",
+                    "tokens": { "input": 1000, "output": 200, "cached": 500, "thoughts": 50 }
+                },
+                {
+                    "type": "gemini",
+                    "model": "gemini-2.5-pro",
+                    "tokens": { "input": 2000, "output": 300, "cached": 1000, "thoughts": 100 }
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_gemini_session_str(&json_doc).expect("gemini json usage");
+        assert_eq!(parsed.input_tokens, 3_000);
+        assert_eq!(parsed.output_tokens, 650);
+        assert_eq!(parsed.cache_read_tokens, Some(1_500));
+        assert_eq!(parsed.context_used, Some(3_000));
+        assert_eq!(parsed.context_limit, Some(1_000_000));
+        assert_eq!(parsed.model.as_deref(), Some("gemini-2.5-pro"));
+
+        let jsonl_doc = concat!(
+            r#"{"sessionId":"11111111-1111-4111-8111-111111111111","projectHash":"abc"}"#,
+            "\n",
+            r#"{"type":"gemini","model":"gemini-2.5-flash","usageMetadata":{"promptTokenCount":4000,"candidatesTokenCount":250,"cachedContentTokenCount":1200,"thoughtsTokenCount":50}}"#,
+            "\n"
+        );
+        let parsed_jsonl = parse_gemini_session_str(jsonl_doc).expect("gemini jsonl usage");
+        assert_eq!(parsed_jsonl.input_tokens, 4_000);
+        assert_eq!(parsed_jsonl.output_tokens, 300);
+        assert_eq!(parsed_jsonl.cache_read_tokens, Some(1_200));
+        assert_eq!(parsed_jsonl.context_used, Some(4_000));
+        assert_eq!(parsed_jsonl.model.as_deref(), Some("gemini-2.5-flash"));
     }
 }

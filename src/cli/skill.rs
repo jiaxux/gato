@@ -15,6 +15,8 @@ pub enum SkillCommands {
     List(SkillListArgs),
     /// Print one skill's SKILL.md.
     View(SkillViewArgs),
+    /// Print a binary-embedded Gato skill or CLI usage guide by topic.
+    Get(SkillGetArgs),
     /// Create a new Gato-managed skill.
     Add(SkillAddArgs),
     /// Edit a Gato-managed skill.
@@ -44,6 +46,75 @@ pub struct SkillViewArgs {
     /// Output metadata and content as JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SkillGetArgs {
+    /// Embedded topic name (e.g. gato-chat, gato-media, worktree, cli). Omit or pass --list to list topics.
+    pub topic: Option<String>,
+    /// List all available binary-embedded skill topics.
+    #[arg(long)]
+    pub list: bool,
+    /// Output topic metadata and markdown content as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// A version-matched skill or CLI guide embedded directly in the `gato` binary.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct EmbeddedSkill {
+    pub topic: &'static str,
+    pub aliases: &'static [&'static str],
+    pub summary: &'static str,
+    pub content: &'static str,
+}
+
+const EMBEDDED_SKILLS: &[EmbeddedSkill] = &[
+    EmbeddedSkill {
+        topic: "gato-chat",
+        aliases: &["chat"],
+        summary: "Agent-to-agent messaging across sibling Gato sessions",
+        content: include_str!("../../skills/gato-chat/SKILL.md"),
+    },
+    EmbeddedSkill {
+        topic: "gato-media",
+        aliases: &["media"],
+        summary: "Clickable Kitty Graphics image/PDF/video output formatting",
+        content: include_str!("../../skills/gato-media/SKILL.md"),
+    },
+    EmbeddedSkill {
+        topic: "gato-worktree",
+        aliases: &["worktree", "checkpoints", "checkpoint"],
+        summary:
+            "Git worktrees, copy_files/symlink_files, .worktreeinclude, orca.yaml & checkpoints",
+        content: include_str!("../../skills/gato-worktree/SKILL.md"),
+    },
+    EmbeddedSkill {
+        topic: "gato-cli",
+        aliases: &["cli", "overview", "usage", "sessions", "git"],
+        summary: "Version-matched Gato CLI quick reference",
+        content: include_str!("../../skills/gato-cli/SKILL.md"),
+    },
+];
+
+/// Return all binary-embedded skills and CLI usage topics.
+pub fn list_embedded_skills() -> &'static [EmbeddedSkill] {
+    EMBEDDED_SKILLS
+}
+
+/// Look up a binary-embedded skill by canonical topic name or alias (case-insensitive).
+pub fn get_embedded_skill(topic: &str) -> Option<&'static EmbeddedSkill> {
+    let needle = topic.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    EMBEDDED_SKILLS.iter().find(|entry| {
+        entry.topic.eq_ignore_ascii_case(&needle)
+            || entry
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&needle))
+    })
 }
 
 #[derive(Args, Debug)]
@@ -103,12 +174,59 @@ pub fn run(command: SkillCommands) -> Result<()> {
     match command {
         SkillCommands::List(args) => list(args),
         SkillCommands::View(args) => view(args),
+        SkillCommands::Get(args) => get_embedded(args),
         SkillCommands::Add(args) => add(args),
         SkillCommands::Edit(args) => edit(args),
         SkillCommands::Adopt(args) => adopt(args),
         SkillCommands::Remove(args) => remove(args),
         SkillCommands::Sync(args) => sync(args),
     }
+}
+
+fn get_embedded(args: SkillGetArgs) -> Result<()> {
+    if args.list || args.topic.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        if args.json {
+            let entries: Vec<_> = EMBEDDED_SKILLS
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "topic": s.topic,
+                        "aliases": s.aliases,
+                        "summary": s.summary,
+                    })
+                })
+                .collect();
+            super::output::print_json(&serde_json::json!({ "topics": entries }))?;
+            return Ok(());
+        }
+        println!("{:<18} {:<26} SUMMARY", "TOPIC", "ALIASES");
+        for skill in EMBEDDED_SKILLS {
+            println!(
+                "{:<18} {:<26} {}",
+                skill.topic,
+                skill.aliases.join(", "),
+                skill.summary
+            );
+        }
+        return Ok(());
+    }
+
+    let topic = args.topic.as_deref().unwrap_or_default();
+    let Some(skill) = get_embedded_skill(topic) else {
+        let available: Vec<&str> = EMBEDDED_SKILLS.iter().map(|s| s.topic).collect();
+        bail!(
+            "unknown embedded skill topic {:?}; available topics: {}",
+            topic,
+            available.join(", ")
+        );
+    };
+
+    if args.json {
+        super::output::print_json(skill)?;
+    } else {
+        print!("{}", skill.content);
+    }
+    Ok(())
 }
 
 fn list(args: SkillListArgs) -> Result<()> {
@@ -367,5 +485,30 @@ mod tests {
         assert_eq!(resolve_editor(Some(""), Some("")), "vi");
         assert_eq!(resolve_editor(Some("  "), Some(" \t ")), "vi");
         assert_eq!(resolve_editor(None, None), "vi");
+    }
+
+    #[test]
+    fn embedded_skill_get_resolves_canonical_topics_and_aliases() {
+        let all = list_embedded_skills();
+        assert!(all.len() >= 4);
+
+        let chat = get_embedded_skill("gato-chat").expect("gato-chat embedded");
+        assert!(chat.content.contains("gato chat"));
+        assert_eq!(get_embedded_skill("CHAT").unwrap().topic, "gato-chat");
+
+        let media = get_embedded_skill("media").expect("gato-media alias");
+        assert_eq!(media.topic, "gato-media");
+        assert!(media.content.contains("Kitty Graphics"));
+
+        let wt = get_embedded_skill("worktree").expect("gato-worktree alias");
+        assert_eq!(wt.topic, "gato-worktree");
+        assert!(wt.content.contains(".worktreeinclude"));
+
+        let cli = get_embedded_skill("cli").expect("gato-cli alias");
+        assert_eq!(cli.topic, "gato-cli");
+        assert!(cli.content.contains("gato skill get"));
+
+        assert!(get_embedded_skill("nonexistent-topic").is_none());
+        assert!(get_embedded_skill("   ").is_none());
     }
 }

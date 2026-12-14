@@ -20,6 +20,20 @@ pub enum WorktreeCommands {
         identifier: String,
     },
 
+    /// Set worktree checkpoint metadata (comment and/or status) for a session
+    Set {
+        /// Session ID or title
+        session: String,
+
+        /// Checkpoint comment/note shown on the worktree card (pass empty string to clear)
+        #[arg(long)]
+        comment: Option<String>,
+
+        /// Worktree status badge (e.g. wip, ready, in_review, blocked, merged; pass empty string to clear)
+        #[arg(long)]
+        status: Option<String>,
+    },
+
     /// Cleanup orphaned worktrees
     Cleanup {
         /// Actually remove worktrees (default is dry-run)
@@ -33,6 +47,11 @@ pub fn run(profile: &str, command: WorktreeCommands) -> Result<()> {
     match command {
         WorktreeCommands::List => list_worktrees(),
         WorktreeCommands::Info { identifier } => show_info(profile, &identifier),
+        WorktreeCommands::Set {
+            session,
+            comment,
+            status,
+        } => set_worktree_meta(profile, &session, comment, status),
         WorktreeCommands::Cleanup { force } => cleanup_orphaned(profile, force),
     }
 }
@@ -100,6 +119,12 @@ fn show_info(profile: &str, identifier: &str) -> Result<()> {
             "  Created at:    {}",
             wt_info.created_at.format("%Y-%m-%d %H:%M:%S")
         );
+        if let Some(status) = &session.workspace_status {
+            println!("  Card Status:   {}", status);
+        }
+        if let Some(comment) = &session.comment {
+            println!("  Comment:       {}", comment);
+        }
 
         // Check if worktree still exists
         let worktree_path = PathBuf::from(&session.project_path);
@@ -150,6 +175,76 @@ fn show_info(profile: &str, identifier: &str) -> Result<()> {
             "Session '{}' is not associated with a worktree",
             session.title
         );
+    }
+
+    Ok(())
+}
+
+/// Update `comment` and/or `workspace_status` on the resolved session in `profile`.
+pub fn set_worktree_meta(
+    profile: &str,
+    identifier: &str,
+    comment: Option<String>,
+    status: Option<String>,
+) -> Result<()> {
+    if comment.is_none() && status.is_none() {
+        bail!("Specify at least one of --comment <text> or --status <status>");
+    }
+
+    let storage = Storage::open_unwatched(profile)?;
+    let (instances, _) = storage.load_with_groups()?;
+    let resolved = super::resolve_session(identifier, &instances)?;
+    let target_id = resolved.id.clone();
+    let target_title = resolved.title.clone();
+
+    let next_comment = comment.map(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(1000).collect::<String>())
+        }
+    });
+    let next_status = status.map(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(64).collect::<String>())
+        }
+    });
+
+    let c_clone = next_comment.clone();
+    let s_clone = next_status.clone();
+    storage.update(|all_instances, _| {
+        let inst = all_instances
+            .iter_mut()
+            .find(|i| i.id == target_id)
+            .ok_or_else(|| anyhow::anyhow!("Session '{target_title}' disappeared before update"))?;
+        if let Some(c) = c_clone.clone() {
+            inst.comment = c;
+        }
+        if let Some(s) = s_clone.clone() {
+            inst.workspace_status = s;
+        }
+        Ok(())
+    })?;
+
+    println!(
+        "Updated worktree metadata for '{}' ({}):",
+        target_title, target_id
+    );
+    if let Some(c) = next_comment {
+        match c {
+            Some(text) => println!("  comment: {}", text),
+            None => println!("  comment: (cleared)"),
+        }
+    }
+    if let Some(s) = next_status {
+        match s {
+            Some(val) => println!("  status:  {}", val),
+            None => println!("  status:  (cleared)"),
+        }
     }
 
     Ok(())
@@ -543,5 +638,43 @@ mod tests {
             removable.is_empty(),
             "worktree owned by another profile must never be marked orphaned"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn worktree_set_persists_and_clears_comment_and_status() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("prof-meta").unwrap();
+        let inst = Instance::new("my-feature", "/tmp/my-feature");
+        let id = inst.id.clone();
+        storage
+            .update(|insts, _| {
+                insts.push(inst);
+                Ok(())
+            })
+            .unwrap();
+
+        set_worktree_meta(
+            "prof-meta",
+            "my-feature",
+            Some("waiting on review".to_string()),
+            Some("in_review".to_string()),
+        )
+        .unwrap();
+
+        let (loaded, _) = storage.load_with_groups().unwrap();
+        let updated = loaded.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(updated.comment.as_deref(), Some("waiting on review"));
+        assert_eq!(updated.workspace_status.as_deref(), Some("in_review"));
+
+        // Passing empty string clears the field while omitted field stays intact.
+        set_worktree_meta("prof-meta", &id, Some("".to_string()), None).unwrap();
+        let (loaded, _) = storage.load_with_groups().unwrap();
+        let cleared = loaded.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(cleared.comment, None);
+        assert_eq!(cleared.workspace_status.as_deref(), Some("in_review"));
+
+        // Passing neither flag fails with a helpful error.
+        assert!(set_worktree_meta("prof-meta", &id, None, None).is_err());
     }
 }

@@ -227,6 +227,12 @@ pub struct GitWorktree {
     /// that respect a user-facing setting (see `WorktreeConfig::init_submodules`)
     /// should call `with_init_submodules` to override it per session.
     init_submodules: bool,
+    /// Configured relative files/directories/globs to copy from `repo_path`
+    /// into newly created worktrees (merged with repo-root `.worktreeinclude`).
+    copy_files: Vec<String>,
+    /// Configured relative files/directories to symlink from `repo_path` into
+    /// newly created worktrees (merged with `orca.yaml` `worktree.sharedDirectories`).
+    symlink_files: Vec<String>,
     /// Extra `-c key=value` config flags threaded onto the internal
     /// `git submodule update` command. This is a test-only injection seam:
     /// the submodule fixtures use it to opt this one command into git's
@@ -247,6 +253,8 @@ impl GitWorktree {
         Ok(Self {
             repo_path,
             init_submodules: true,
+            copy_files: Vec::new(),
+            symlink_files: Vec::new(),
             #[cfg(test)]
             submodule_config: Vec::new(),
         })
@@ -256,6 +264,21 @@ impl GitWorktree {
     /// for the new checkout. Defaults to true.
     pub fn with_init_submodules(mut self, init_submodules: bool) -> Self {
         self.init_submodules = init_submodules;
+        self
+    }
+
+    /// Configure relative paths or globs to copy from the main repository into
+    /// newly created worktrees (merged with repo-root `.worktreeinclude`).
+    pub fn with_copy_files(mut self, copy_files: Vec<String>) -> Self {
+        self.copy_files = copy_files;
+        self
+    }
+
+    /// Configure relative paths or directories to symlink from the main
+    /// repository into newly created worktrees (merged with `orca.yaml`
+    /// `worktree.sharedDirectories`).
+    pub fn with_symlink_files(mut self, symlink_files: Vec<String>) -> Self {
+        self.symlink_files = symlink_files;
         self
     }
 
@@ -952,6 +975,13 @@ impl GitWorktree {
         tracing::info!(target: "git.worktree",
             "worktree create: submodules ({}) done in {:?}",
             submodule_status,
+            t.elapsed()
+        );
+
+        let t = std::time::Instant::now();
+        self.apply_declarative_worktree_files(path, &mut warnings);
+        tracing::info!(target: "git.worktree",
+            "worktree create: declarative copy/symlink done in {:?}",
             t.elapsed()
         );
 
@@ -1841,6 +1871,223 @@ fn walk_worktree_stats(root: &Path) -> WorktreeWalkStats {
         &mut stats.capped,
     );
     stats
+}
+
+impl GitWorktree {
+    /// Apply declarative `copy_files` (including repo-root `.worktreeinclude`)
+    /// and `symlink_files` (including `orca.yaml` `worktree.sharedDirectories`)
+    /// from `self.repo_path` into the freshly-created `worktree_path`.
+    /// Non-fatal errors are collected into `warnings`.
+    fn apply_declarative_worktree_files(&self, worktree_path: &Path, warnings: &mut Vec<String>) {
+        if Self::is_bare_repo(&self.repo_path) {
+            return;
+        }
+        let Ok(src_root) = self.repo_path.canonicalize() else {
+            return;
+        };
+        let Ok(dst_root) = worktree_path.canonicalize() else {
+            return;
+        };
+        if src_root == dst_root {
+            return;
+        }
+
+        let cfg = crate::session::WorktreeConfig {
+            copy_files: self.copy_files.clone(),
+            symlink_files: self.symlink_files.clone(),
+            ..Default::default()
+        };
+        let rules = crate::session::repo_config::resolve_worktree_file_rules(&src_root, &cfg);
+        if rules.copy_files.is_empty() && rules.symlink_files.is_empty() {
+            return;
+        }
+
+        for pattern in &rules.copy_files {
+            for rel in expand_worktree_rule_matches(&src_root, pattern) {
+                let src = src_root.join(&rel);
+                let dst = dst_root.join(&rel);
+                if dst.symlink_metadata().is_ok() {
+                    continue;
+                }
+                if let Err(err) = copy_entry_cow_or_fallback(&src_root, &src, &dst) {
+                    let msg = format!(
+                        "worktree copy_files failed for '{}': {}",
+                        rel.display(),
+                        err
+                    );
+                    tracing::warn!(target: "git.worktree", "{}", msg);
+                    warnings.push(msg);
+                }
+            }
+        }
+
+        for pattern in &rules.symlink_files {
+            for rel in expand_worktree_rule_matches(&src_root, pattern) {
+                let src = src_root.join(&rel);
+                let dst = dst_root.join(&rel);
+                if dst.symlink_metadata().is_ok() {
+                    continue;
+                }
+                if let Err(err) = symlink_worktree_entry(&src, &dst) {
+                    let msg = format!(
+                        "worktree symlink_files failed for '{}': {}",
+                        rel.display(),
+                        err
+                    );
+                    tracing::warn!(target: "git.worktree", "{}", msg);
+                    warnings.push(msg);
+                }
+            }
+        }
+    }
+}
+
+/// Expand a validated relative pattern (literal path or glob) against
+/// `src_root`, returning relative paths strictly contained inside `src_root`
+/// and never touching `.git`.
+fn expand_worktree_rule_matches(src_root: &Path, pattern: &str) -> Vec<PathBuf> {
+    let has_glob = pattern.contains('*') || pattern.contains('?') || pattern.contains('[');
+    let mut matches = Vec::new();
+    let mut seen = HashSet::new();
+
+    if has_glob {
+        let full_pattern = src_root.join(pattern);
+        if let Some(pat_str) = full_pattern.to_str() {
+            if let Ok(paths) = glob::glob(pat_str) {
+                for entry in paths.flatten() {
+                    if let Ok(rel) = entry.strip_prefix(src_root) {
+                        if is_safe_expanded_rel_path(rel) && seen.insert(rel.to_path_buf()) {
+                            matches.push(rel.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let rel = Path::new(pattern);
+        let candidate = src_root.join(rel);
+        if candidate.symlink_metadata().is_ok()
+            && is_safe_expanded_rel_path(rel)
+            && seen.insert(rel.to_path_buf())
+        {
+            matches.push(rel.to_path_buf());
+        }
+    }
+
+    matches
+}
+
+fn is_safe_expanded_rel_path(rel: &Path) -> bool {
+    use std::path::Component;
+    if rel.as_os_str().is_empty() || rel.is_absolute() {
+        return false;
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                if part == ".git" {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Copy a file or directory from `src` to `dst`, attempting a macOS APFS
+/// copy-on-write clone (`cp -c` / `cp -cR`) first and transparently falling
+/// back to a recursive standard copy if cloning is unsupported or fails.
+pub(crate) fn copy_entry_cow_or_fallback(
+    src_root_canonical: &Path,
+    src: &Path,
+    dst: &Path,
+) -> std::io::Result<()> {
+    let canonical_src = src.canonicalize()?;
+    if !canonical_src.starts_with(src_root_canonical) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "source path escapes repository root",
+        ));
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let meta = std::fs::symlink_metadata(src)?;
+        if !meta.file_type().is_symlink() {
+            let flag = if meta.is_dir() { "-cR" } else { "-c" };
+            let status = std::process::Command::new("cp")
+                .arg(flag)
+                .arg("--")
+                .arg(src)
+                .arg(dst)
+                .status();
+            if matches!(status, Ok(s) if s.success()) {
+                return Ok(());
+            }
+            // Clean up any partial clone before falling back to standard copy.
+            if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
+                if dst_meta.is_dir() {
+                    let _ = std::fs::remove_dir_all(dst);
+                } else {
+                    let _ = std::fs::remove_file(dst);
+                }
+            }
+        }
+    }
+
+    copy_path_recursive(&canonical_src, dst)
+}
+
+fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            copy_path_recursive(&entry.path(), &dst.join(name))?;
+        }
+        Ok(())
+    } else if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = std::fs::read_link(src)?;
+            std::os::unix::fs::symlink(target, dst)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::copy(src, dst)?;
+            Ok(())
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst)?;
+        Ok(())
+    }
+}
+
+fn symlink_worktree_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(not(unix))]
+    {
+        copy_path_recursive(src, dst)
+    }
 }
 
 #[cfg(test)]
@@ -4718,6 +4965,104 @@ mod tests {
         assert!(
             entry.is_detached,
             "detached linked worktree must report is_detached = true"
+        );
+    }
+
+    #[test]
+    fn create_worktree_applies_copy_files_worktreeinclude_and_orca_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let main = dir.path().join("main-repo");
+        std::fs::create_dir_all(&main).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&main)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(main.join("README.md"), "# repo\n").unwrap();
+        std::fs::write(main.join(".worktreeinclude"), ".env.local\napps/*/.env\n").unwrap();
+        std::fs::write(
+            main.join("orca.yaml"),
+            "worktree:\n  sharedDirectories:\n    - shared_cache\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Create untracked files/dirs in main repo that should be copied or symlinked.
+        std::fs::write(main.join(".env.local"), "SECRET=1\n").unwrap();
+        std::fs::create_dir_all(main.join("apps/web")).unwrap();
+        std::fs::write(main.join("apps/web/.env"), "PORT=3000\n").unwrap();
+        std::fs::write(main.join("extra.cfg"), "from-config=true\n").unwrap();
+        std::fs::create_dir_all(main.join("shared_cache")).unwrap();
+        std::fs::write(main.join("shared_cache/index.bin"), "cached\n").unwrap();
+        std::fs::create_dir_all(main.join("vendor_link")).unwrap();
+        std::fs::write(main.join("vendor_link/lib.txt"), "vendor\n").unwrap();
+
+        let wt_path = dir.path().join("wt-declarative");
+        let git = GitWorktree::new(main.clone())
+            .unwrap()
+            .with_init_submodules(false)
+            .with_copy_files(vec!["extra.cfg".to_string()])
+            .with_symlink_files(vec!["vendor_link".to_string()]);
+        let warnings = git
+            .create_worktree("feat/declarative", &wt_path, true, None)
+            .unwrap();
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("copy_files") || w.contains("symlink_files")),
+            "unexpected copy/symlink warnings: {warnings:?}"
+        );
+
+        // Copied files exist as real files (not symlinks) with matching content.
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join(".env.local")).unwrap(),
+            "SECRET=1\n"
+        );
+        assert!(!std::fs::symlink_metadata(wt_path.join(".env.local"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("apps/web/.env")).unwrap(),
+            "PORT=3000\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("extra.cfg")).unwrap(),
+            "from-config=true\n"
+        );
+
+        // Symlinked dirs from orca.yaml and symlink_files resolve back to main repo.
+        #[cfg(unix)]
+        {
+            assert!(std::fs::symlink_metadata(wt_path.join("shared_cache"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(std::fs::symlink_metadata(wt_path.join("vendor_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("shared_cache/index.bin")).unwrap(),
+            "cached\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("vendor_link/lib.txt")).unwrap(),
+            "vendor\n"
         );
     }
 }

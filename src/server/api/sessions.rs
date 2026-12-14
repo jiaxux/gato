@@ -90,6 +90,18 @@ pub struct SessionResponse {
     /// sidebar context menu or `aoe session color`. See #2383.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Optional worktree checkpoint note/comment set via `gato worktree set` or
+    /// `PATCH /api/sessions/{id}/checkpoint-meta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Optional worktree workflow status badge (e.g. `wip`, `ready`,
+    /// `in_review`, `blocked`, `merged`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_status: Option<String>,
+    /// True when the session was hibernated via `POST /api/sessions/{id}/hibernate`
+    /// while preserving `agent_session_id` for auto-resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hibernated: bool,
     /// True when the agent has flagged this session as urgent via the
     /// `attention-urgent` hook (read from `/tmp/aoe-hooks-<euid>/{id}/attention.json`
     /// by `Instance::is_urgent()`). The web sidebar's Attention sort floats
@@ -432,6 +444,9 @@ impl SessionResponse {
             scratch: inst.scratch,
             favorited: inst.is_favorited(),
             color: inst.color.clone(),
+            comment: inst.comment.clone(),
+            workspace_status: inst.workspace_status.clone(),
+            hibernated: inst.hibernated,
             urgent: inst.is_urgent(),
             pinned_at: inst.pinned_at.map(|t| t.to_rfc3339()),
             archived_at: inst.archived_at.map(|t| t.to_rfc3339()),
@@ -4262,6 +4277,7 @@ pub async fn start_session(
             move |instances| {
                 if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
                     inst.idle_dormant_since = None;
+                    inst.hibernated = false;
                     inst.status = Status::Idle;
                     inst.last_error = None;
                 }
@@ -4278,6 +4294,7 @@ pub async fn start_session(
                 return super::session_not_found();
             };
             inst.idle_dormant_since = None;
+            inst.hibernated = false;
             inst.status = Status::Idle;
             inst.last_error = None;
             inst.clone()
@@ -4289,10 +4306,26 @@ pub async fn start_session(
     // Plain session: restart the tmux pane, mirroring ensure_session. Show
     // Starting immediately so the status poller doesn't flip it back while the
     // restart (which can block) is in flight.
+    let was_hibernated = instance.hibernated;
+    if was_hibernated {
+        let persist_id = id.clone();
+        let _ = persist_session_update(
+            profile.clone(),
+            "clear hibernated on start",
+            state.file_watch.clone(),
+            move |instances| {
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
+                    inst.hibernated = false;
+                }
+            },
+        )
+        .await;
+    }
     {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
             inst.status = Status::Starting;
+            inst.hibernated = false;
             inst.last_error = None;
         }
     }
@@ -5977,7 +6010,7 @@ pub(crate) fn run_create_hooks(
 /// canonical CityHall 403 (never a 404, so the mode does not leak which ids
 /// exist); `None` in normal mode or for a genuine structured target. See #7.
 #[cfg(feature = "serve")]
-async fn cityhall_block_non_structured(
+pub(super) async fn cityhall_block_non_structured(
     state: &AppState,
     id: &str,
 ) -> Option<axum::response::Response> {
@@ -12632,6 +12665,731 @@ pub async fn paste_image(
         .into_response()
 }
 
+/// Directory, relative to the session project root, holding uploaded files
+/// staged for an agent session. Listed in `.git/info/exclude` when inside a
+/// git repository so staged attachments never pollute `git status`.
+const UPLOAD_FILE_DIR: &str = ".aoe-uploads";
+
+/// Max decoded size of a generic uploaded file (25 MiB).
+const MAX_UPLOAD_FILE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Maximum standard-base64 encoded byte length for [`MAX_UPLOAD_FILE_BYTES`].
+const MAX_UPLOAD_FILE_BASE64_LEN: usize = MAX_UPLOAD_FILE_BYTES.div_ceil(3) * 4;
+
+#[derive(Deserialize)]
+pub struct UploadFileRequest {
+    pub filename: String,
+    #[serde(default)]
+    pub mime: Option<String>,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadFileResponse {
+    pub path: String,
+    pub relative_path: String,
+    pub name: String,
+    pub size: usize,
+    pub mime: String,
+    pub is_image: bool,
+}
+
+#[derive(Debug)]
+enum UploadFileError {
+    InvalidFilename,
+    InvalidBase64,
+    Empty,
+    TooLarge,
+    WriteFailed(std::io::Error),
+}
+
+/// Strip an optional `data:<mime>;base64,` prefix, returning `(encoded_payload, data_url_mime)`.
+fn strip_data_url_prefix(data: &str) -> (&str, Option<&str>) {
+    const MAX_DATA_URL_PREFIX_LEN: usize = 128;
+    const BASE64_MARKER: &str = ";base64,";
+
+    if let Some(after_scheme) = data.strip_prefix("data:") {
+        let mut end = after_scheme.len().min(MAX_DATA_URL_PREFIX_LEN);
+        while end > 0 && !after_scheme.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Some(idx) = after_scheme[..end].find(BASE64_MARKER) {
+            let mime_part = after_scheme[..idx].trim();
+            let mime = (!mime_part.is_empty() && mime_part.contains('/')).then_some(mime_part);
+            let payload = &after_scheme[idx + BASE64_MARKER.len()..];
+            return (payload, mime);
+        }
+    }
+    (data, None)
+}
+
+/// Validate and sanitize an uploaded filename. Rejects path traversal (`..`),
+/// directory separators (`/` or `\`), NUL bytes, control characters, and empty
+/// names so the staged path can never escape `<project_path>/.aoe-uploads/`.
+pub(crate) fn sanitize_upload_filename(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("invalid_filename");
+    }
+
+    let mut sanitized = String::with_capacity(trimmed.len().min(160));
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            sanitized.push(ch);
+        } else if ch.is_whitespace() {
+            sanitized.push('_');
+        } else {
+            sanitized.push('_');
+        }
+    }
+
+    // Collapse leading dots so hidden filenames cannot masquerade as dotfiles,
+    // while keeping names like `.env` recognizable.
+    let sanitized = if sanitized.starts_with('.') {
+        let rest = sanitized.trim_start_matches('.');
+        if rest.is_empty() {
+            return Err("invalid_filename");
+        }
+        format!("dot_{rest}")
+    } else {
+        sanitized
+    };
+
+    if sanitized.is_empty() || sanitized.chars().all(|c| c == '_' || c == '.') {
+        return Err("invalid_filename");
+    }
+
+    // Bound total filename length while keeping the extension intact.
+    const MAX_NAME_LEN: usize = 160;
+    if sanitized.len() <= MAX_NAME_LEN {
+        return Ok(sanitized);
+    }
+    if let Some((stem, ext)) = sanitized.rsplit_once('.') {
+        if !ext.is_empty() && ext.len() <= 24 {
+            let max_stem = MAX_NAME_LEN - ext.len() - 1;
+            let truncated_stem: String = stem.chars().take(max_stem).collect();
+            if !truncated_stem.is_empty() {
+                return Ok(format!("{truncated_stem}.{ext}"));
+            }
+        }
+    }
+    Ok(sanitized.chars().take(MAX_NAME_LEN).collect())
+}
+
+/// Ensure `entry` (e.g. `.aoe-uploads/`) is listed in the repository's
+/// `.git/info/exclude` file when `project_path` is inside a git repository
+/// (including linked worktrees, where `commondir()` resolves the shared admin
+/// directory). Returns `Ok(true)` if the entry was appended, `Ok(false)` if it
+/// was already present or `project_path` is not inside a git repository.
+pub(crate) fn ensure_git_info_exclude(
+    project_path: &std::path::Path,
+    entry: &str,
+) -> std::io::Result<bool> {
+    let repo = match crate::git::open_repo_at(project_path)
+        .or_else(|_| git2::Repository::discover(project_path))
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+
+    let info_dir = repo.commondir().join("info");
+    std::fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+
+    let existing = match std::fs::read_to_string(&exclude_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+
+    let normalized_target = entry.trim().trim_end_matches('/');
+    let already_listed = existing.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && trimmed.trim_end_matches('/') == normalized_target
+    });
+    if already_listed {
+        return Ok(false);
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude_path)?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        std::io::Write::write_all(&mut file, b"\n")?;
+    }
+    std::io::Write::write_all(&mut file, format!("{entry}\n").as_bytes())?;
+    Ok(true)
+}
+
+fn pane_visible_upload_path(project_path: &str, is_sandboxed: bool, file_name: &str) -> String {
+    if is_sandboxed {
+        if let Ok((_, working_dir)) = crate::session::container_config::compute_volume_paths(
+            std::path::Path::new(project_path),
+            project_path,
+        ) {
+            return format!("{working_dir}/{UPLOAD_FILE_DIR}/{file_name}");
+        }
+    }
+    std::path::Path::new(project_path)
+        .join(UPLOAD_FILE_DIR)
+        .join(file_name)
+        .to_string_lossy()
+        .to_string()
+}
+
+fn stage_uploaded_file_blocking(
+    project_path: &str,
+    is_sandboxed: bool,
+    filename: &str,
+    declared_mime: Option<&str>,
+    data_base64: &str,
+) -> Result<UploadFileResponse, UploadFileError> {
+    use base64::Engine as _;
+
+    let sanitized_name =
+        sanitize_upload_filename(filename).map_err(|_| UploadFileError::InvalidFilename)?;
+
+    let (raw_b64, data_url_mime) = strip_data_url_prefix(data_base64.trim());
+    if raw_b64.is_empty() {
+        return Err(UploadFileError::Empty);
+    }
+    // Check encoded size before allocating/decoding; allow minor whitespace
+    // slack only after confirming non-whitespace length.
+    let compact_owned;
+    let b64_slice = if raw_b64.bytes().any(|b| b.is_ascii_whitespace()) {
+        if raw_b64.len() > MAX_UPLOAD_FILE_BASE64_LEN + MAX_UPLOAD_FILE_BASE64_LEN / 16 {
+            return Err(UploadFileError::TooLarge);
+        }
+        compact_owned = raw_b64
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<u8>>();
+        if compact_owned.len() > MAX_UPLOAD_FILE_BASE64_LEN {
+            return Err(UploadFileError::TooLarge);
+        }
+        compact_owned.as_slice()
+    } else {
+        if raw_b64.len() > MAX_UPLOAD_FILE_BASE64_LEN {
+            return Err(UploadFileError::TooLarge);
+        }
+        raw_b64.as_bytes()
+    };
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_slice)
+        .map_err(|_| UploadFileError::InvalidBase64)?;
+    if bytes.is_empty() {
+        return Err(UploadFileError::Empty);
+    }
+    if bytes.len() > MAX_UPLOAD_FILE_BYTES {
+        return Err(UploadFileError::TooLarge);
+    }
+
+    let sniffed_image = super::acp::sniff_image_mime(&bytes);
+    let mime = sniffed_image
+        .map(str::to_string)
+        .or_else(|| {
+            declared_mime
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && m.contains('/'))
+                .map(str::to_string)
+        })
+        .or_else(|| data_url_mime.map(str::to_string))
+        .or_else(|| {
+            mime_guess::from_path(&sanitized_name)
+                .first_raw()
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let is_image = sniffed_image.is_some() || mime.starts_with("image/");
+
+    let project_dir = std::path::Path::new(project_path);
+    let upload_dir = project_dir.join(UPLOAD_FILE_DIR);
+    std::fs::create_dir_all(&upload_dir).map_err(UploadFileError::WriteFailed)?;
+
+    if let Err(err) = ensure_git_info_exclude(project_dir, ".aoe-uploads/") {
+        tracing::warn!(
+            target: "http.api.sessions",
+            path = %project_dir.display(),
+            error = %err,
+            "upload_file: failed to update .git/info/exclude"
+        );
+    }
+
+    let ts = chrono::Utc::now().timestamp_millis();
+    let mut stored_name = format!("{ts}-{sanitized_name}");
+    let mut target_path = upload_dir.join(&stored_name);
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+            stored_name = format!("{ts}-{suffix}-{sanitized_name}");
+            target_path = upload_dir.join(&stored_name);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target_path)
+                .map_err(UploadFileError::WriteFailed)?
+        }
+        Err(e) => return Err(UploadFileError::WriteFailed(e)),
+    };
+    std::io::Write::write_all(&mut file, &bytes).map_err(UploadFileError::WriteFailed)?;
+
+    let relative_path = format!("{UPLOAD_FILE_DIR}/{stored_name}");
+    let pane_path = pane_visible_upload_path(project_path, is_sandboxed, &stored_name);
+    Ok(UploadFileResponse {
+        path: pane_path,
+        relative_path,
+        name: sanitized_name,
+        size: bytes.len(),
+        mime,
+        is_image,
+    })
+}
+
+/// Stage an arbitrary file upload (images, PDFs, code, text, binaries) into
+/// `<project_path>/.aoe-uploads/<ts>-<sanitized_name>` and ensure `.aoe-uploads/`
+/// is listed in `.git/info/exclude` when inside a git repository. Works for both
+/// local sessions and synced remote sessions when served by the remote daemon.
+pub async fn upload_file(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    req: Result<Json<UploadFileRequest>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let Json(req) = match req {
+        Ok(j) => j,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let instances = state.instances.read().await;
+    let Some(instance) = instances.iter().find(|i| i.id == id).cloned() else {
+        return super::session_not_found();
+    };
+    drop(instances);
+
+    // Note: when running on a synced remote daemon, `instance.is_ssh()` is
+    // false (the session is local to that daemon), so synced remote uploads
+    // succeed directly here. Only an unproxied SSH wrapper session whose
+    // `project_path` lives on a different host cannot be staged locally.
+    if instance.is_ssh() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "remote_ssh_unsupported",
+                "message": "Direct local staging is not available for unproxied Remote SSH sessions"
+            })),
+        )
+            .into_response();
+    }
+
+    let project_path = instance.project_path.clone();
+    let is_sandboxed = instance.is_sandboxed();
+    let filename = req.filename;
+    let mime = req.mime;
+    let data_base64 = req.data_base64;
+
+    match tokio::task::spawn_blocking(move || {
+        stage_uploaded_file_blocking(
+            &project_path,
+            is_sandboxed,
+            &filename,
+            mime.as_deref(),
+            &data_base64,
+        )
+    })
+    .await
+    {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err(UploadFileError::InvalidFilename)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_filename",
+                "message": "Filename is empty or contains disallowed path characters"
+            })),
+        )
+            .into_response(),
+        Ok(Err(UploadFileError::InvalidBase64)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_base64",
+                "message": "Upload payload is not valid base64"
+            })),
+        )
+            .into_response(),
+        Ok(Err(UploadFileError::Empty)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "empty",
+                "message": "Upload payload is empty"
+            })),
+        )
+            .into_response(),
+        Ok(Err(UploadFileError::TooLarge)) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": "too_large",
+                "message": format!("Uploaded file exceeds {} MiB limit", MAX_UPLOAD_FILE_BYTES / (1024 * 1024))
+            })),
+        )
+            .into_response(),
+        Ok(Err(UploadFileError::WriteFailed(e))) => {
+            tracing::warn!(target: "http.api.sessions", "upload_file: write failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "write_failed",
+                    "message": "Failed to write uploaded file"
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::warn!(target: "http.api.sessions", "upload_file: join failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "write_failed",
+                    "message": "Upload task failed"
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Deserializer that distinguishes an omitted JSON field (`None`) from an
+/// explicit `null` (`Some(None)`) or string value (`Some(Some(s))`).
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+#[derive(Deserialize)]
+pub struct CheckpointMetaBody {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub comment: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub workspace_status: Option<Option<String>>,
+}
+
+fn normalize_optional_meta(raw: Option<String>, max_len: usize) -> Option<String> {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(max_len).collect())
+}
+
+/// Update optional worktree checkpoint card metadata (`comment` and/or
+/// `workspace_status`) on a session. Omitted fields remain unchanged; explicit
+/// `null` or empty string clears the field.
+pub async fn update_checkpoint_meta(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<CheckpointMetaBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let comment_update = body.comment.map(|opt| normalize_optional_meta(opt, 1000));
+    let status_update = body
+        .workspace_status
+        .map(|opt| normalize_optional_meta(opt, 64));
+
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
+    let _guard = lock.lock().await;
+
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return super::session_not_found();
+        };
+        inst.source_profile.clone()
+    };
+
+    let persist_id = id.clone();
+    let persist_comment = comment_update.clone();
+    let persist_status = status_update.clone();
+    if persist_session_update(
+        profile,
+        "checkpoint-meta update",
+        state.file_watch.clone(),
+        move |instances| {
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
+                if let Some(c) = persist_comment {
+                    inst.comment = c;
+                }
+                if let Some(ws) = persist_status {
+                    inst.workspace_status = ws;
+                }
+            }
+        },
+    )
+    .await
+    .is_err()
+    {
+        return persist_failed_response();
+    }
+
+    {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+            if let Some(c) = comment_update {
+                inst.comment = c;
+            }
+            if let Some(ws) = status_update {
+                inst.workspace_status = ws;
+            }
+        }
+    }
+
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+/// Hibernate a session: sleep its live PTY / ACP worker to free host resources
+/// while strictly preserving `agent_session_id` / `acp_session_id` so the next
+/// focus/start resumes the conversation seamlessly.
+pub async fn hibernate_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+
+    let Some(lock) = super::existing_instance_lock(&state, &id).await else {
+        return super::session_not_found();
+    };
+    let _guard = lock.lock().await;
+
+    let (profile, is_structured, inst_clone) = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return super::session_not_found();
+        };
+        let structured;
+        #[cfg(feature = "serve")]
+        {
+            structured = inst.is_structured();
+        }
+        #[cfg(not(feature = "serve"))]
+        {
+            structured = false;
+        }
+        (inst.source_profile.clone(), structured, inst.clone())
+    };
+
+    if is_structured {
+        let persist_id = id.clone();
+        if persist_session_update(
+            profile.clone(),
+            "hibernate structured session",
+            state.file_watch.clone(),
+            move |instances| {
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
+                    inst.status = Status::Stopped;
+                    inst.hibernated = true;
+                    inst.mark_idle_dormant();
+                }
+            },
+        )
+        .await
+        .is_err()
+        {
+            return persist_failed_response();
+        }
+
+        {
+            let mut instances = state.instances.write().await;
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                inst.status = Status::Stopped;
+                inst.hibernated = true;
+                inst.mark_idle_dormant();
+            }
+        }
+
+        #[cfg(feature = "serve")]
+        match state.acp_supervisor.shutdown(&id).await {
+            Ok(()) | Err(crate::acp::supervisor::SupervisorError::UnknownSession(_)) => {}
+            Err(e) => tracing::warn!(
+                target: "acp.supervisor",
+                session = %id,
+                "hibernate shutdown failed: {e}"
+            ),
+        }
+    } else {
+        // Stop the live PTY/tmux pane if not already stopped; `Instance::stop`
+        // preserves `agent_session_id` intact for auto-resume on wake.
+        if !matches!(
+            inst_clone.status,
+            Status::Stopped | Status::Deleting | Status::Creating
+        ) {
+            let inst_for_stop = inst_clone.clone();
+            let stop_profile = profile.clone();
+            let stop_id = id.clone();
+            if let Ok((stop_result, disk_result)) = tokio::task::spawn_blocking(move || {
+                let stop_res = inst_for_stop.stop();
+                let disk_res = Storage::new_unwatched(&stop_profile)
+                    .and_then(|storage| storage.load())
+                    .map(|instances| instances.into_iter().find(|i| i.id == stop_id));
+                (stop_res, disk_res)
+            })
+            .await
+            {
+                if let Err(e) = stop_result {
+                    tracing::warn!(
+                        target: "http.api.sessions",
+                        session = %id,
+                        "hibernate: stop failed: {e}"
+                    );
+                }
+                if let Ok(Some(stopped)) = disk_result {
+                    let mut instances = state.instances.write().await;
+                    if let Some(live) = instances.iter_mut().find(|i| i.id == id) {
+                        live.merge_post_start(&stopped);
+                    }
+                }
+            }
+        }
+
+        let persist_id = id.clone();
+        if persist_session_update(
+            profile,
+            "hibernate terminal session",
+            state.file_watch.clone(),
+            move |instances| {
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
+                    inst.hibernated = true;
+                    inst.status = Status::Stopped;
+                }
+            },
+        )
+        .await
+        .is_err()
+        {
+            return persist_failed_response();
+        }
+
+        {
+            let mut instances = state.instances.write().await;
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                inst.hibernated = true;
+                inst.status = Status::Stopped;
+            }
+        }
+    }
+
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+/// Return token, context window, cost, and model usage for session `id`,
+/// reading agent transcript metadata (Claude, Antigravity, Codex, Gemini) and
+/// merging live ACP `UsageUpdated` events when present.
+pub async fn get_session_usage(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+
+    let instance = {
+        let instances = state.instances.read().await;
+        match instances.iter().find(|i| i.id == id) {
+            Some(inst) => inst.clone(),
+            None => return super::session_not_found(),
+        }
+    };
+
+    #[cfg(feature = "serve")]
+    let acp_store = Arc::clone(&state.acp_event_store);
+    let sid = id.clone();
+
+    let usage = tokio::task::spawn_blocking(move || {
+        let mut detailed =
+            crate::session::usage::read_detailed_usage(&instance).unwrap_or_default();
+
+        #[cfg(feature = "serve")]
+        {
+            if instance.is_structured() {
+                let events = acp_store.replay_from(&sid, 0);
+                for (_, ev) in events.into_iter().rev() {
+                    if let crate::acp::state::Event::UsageUpdated { usage } = ev {
+                        if usage.used > 0 {
+                            detailed.context_used = Some(usage.used);
+                        }
+                        if usage.size > 0 {
+                            detailed.context_limit = Some(usage.size);
+                        }
+                        if let Some(cost) = usage.cost {
+                            if cost.currency.eq_ignore_ascii_case("USD")
+                                || detailed.cost_usd.is_none()
+                            {
+                                detailed.cost_usd = Some(cost.amount);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if detailed.model.is_none() {
+            detailed.model = instance.agent_model.clone();
+        }
+        if detailed.context_limit.is_none() {
+            detailed.context_limit = detailed
+                .model
+                .as_deref()
+                .and_then(crate::session::usage::infer_context_limit);
+        }
+        detailed.refresh_context_pct();
+        detailed
+    })
+    .await;
+
+    match usage {
+        Ok(u) => (StatusCode::OK, Json(u)).into_response(),
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct OutputQuery {
     #[serde(default = "default_output_lines")]
@@ -12772,6 +13530,9 @@ mod workspace_ordering_tests {
             base_branch_override: None,
             is_sandboxed: false,
             scratch: false,
+            comment: None,
+            workspace_status: None,
+            hibernated: false,
             has_managed_worktree: false,
             has_cleanable_worktree: false,
             tie_workdir_to_name: false,
@@ -14053,5 +14814,195 @@ mod wave2_regression_tests {
             parsed["per_repo_bases"][0]["base_branch"],
             serde_json::json!("profile-base")
         );
+    }
+
+    #[tokio::test]
+    async fn upload_file_stages_blob_adds_git_exclude_and_rejects_traversal_and_oversized() {
+        use axum::body::to_bytes;
+        use base64::Engine as _;
+
+        let repo = tempdir().unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let mut inst = Instance::new("upload-test", repo.path().to_str().unwrap());
+        inst.id = "upload-1".to_string();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        // 1. Valid non-image file upload stages into .aoe-uploads/ and writes .git/info/exclude.
+        let payload = base64::engine::general_purpose::STANDARD.encode(b"hello world\n");
+        let resp = upload_file(
+            State(state.clone()),
+            AxumPath("upload-1".to_string()),
+            Ok(Json(UploadFileRequest {
+                filename: "report notes.txt".to_string(),
+                mime: None,
+                data_base64: payload.clone(),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let uploaded: UploadFileResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(uploaded.name, "report_notes.txt");
+        assert_eq!(uploaded.size, 12);
+        assert_eq!(uploaded.mime, "text/plain");
+        assert!(!uploaded.is_image);
+        assert!(uploaded.relative_path.starts_with(".aoe-uploads/"));
+        assert!(std::path::Path::new(&uploaded.path).exists());
+        assert_eq!(
+            std::fs::read_to_string(&uploaded.path).unwrap(),
+            "hello world\n"
+        );
+
+        let exclude = std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude.lines().any(|l| l.trim() == ".aoe-uploads/"),
+            "expected .aoe-uploads/ in .git/info/exclude, got: {exclude:?}"
+        );
+
+        // 2. Valid PNG image upload sets is_image = true and sniffs image/png.
+        let png_bytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let resp = upload_file(
+            State(state.clone()),
+            AxumPath("upload-1".to_string()),
+            Ok(Json(UploadFileRequest {
+                filename: "screen.png".to_string(),
+                mime: None,
+                data_base64: png_b64,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let img: UploadFileResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(img.is_image);
+        assert_eq!(img.mime, "image/png");
+
+        // 3. Path traversal filename is rejected with 400.
+        let resp = upload_file(
+            State(state.clone()),
+            AxumPath("upload-1".to_string()),
+            Ok(Json(UploadFileRequest {
+                filename: "../../etc/passwd".to_string(),
+                mime: None,
+                data_base64: payload.clone(),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Oversized payload is rejected with 413 without allocating full decoded buffer.
+        let huge = "A".repeat(MAX_UPLOAD_FILE_BASE64_LEN + 8);
+        let resp = upload_file(
+            State(state),
+            AxumPath("upload-1".to_string()),
+            Ok(Json(UploadFileRequest {
+                filename: "huge.bin".to_string(),
+                mime: None,
+                data_base64: huge,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn checkpoint_meta_and_hibernate_and_usage_endpoints_work() {
+        use axum::body::to_bytes;
+
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let repo = tempdir().unwrap();
+
+        let mut inst = Instance::new("meta-session", repo.path().to_str().unwrap());
+        inst.id = "meta-1".to_string();
+        inst.source_profile = "default".to_string();
+        inst.status = Status::Stopped;
+        inst.agent_session_id = Some("11111111-1111-4111-8111-111111111111".to_string());
+
+        let storage = Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|all, _| {
+                all.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        // PATCH checkpoint-meta sets comment + workspace_status.
+        let resp = update_checkpoint_meta(
+            State(state.clone()),
+            AxumPath("meta-1".to_string()),
+            Ok(Json(
+                serde_json::from_value(serde_json::json!({
+                    "comment": "Ready for QA",
+                    "workspace_status": "ready"
+                }))
+                .unwrap(),
+            )),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let guard = state.instances.read().await;
+            let live = guard.iter().find(|i| i.id == "meta-1").unwrap();
+            assert_eq!(live.comment.as_deref(), Some("Ready for QA"));
+            assert_eq!(live.workspace_status.as_deref(), Some("ready"));
+        }
+
+        // PATCH with explicit null clears comment while leaving workspace_status intact.
+        let resp = update_checkpoint_meta(
+            State(state.clone()),
+            AxumPath("meta-1".to_string()),
+            Ok(Json(
+                serde_json::from_value(serde_json::json!({ "comment": null })).unwrap(),
+            )),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let guard = state.instances.read().await;
+            let live = guard.iter().find(|i| i.id == "meta-1").unwrap();
+            assert_eq!(live.comment, None);
+            assert_eq!(live.workspace_status.as_deref(), Some("ready"));
+        }
+
+        // POST hibernate marks hibernated = true while retaining agent_session_id.
+        let resp = hibernate_session(State(state.clone()), AxumPath("meta-1".to_string()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let guard = state.instances.read().await;
+            let live = guard.iter().find(|i| i.id == "meta-1").unwrap();
+            assert!(live.hibernated);
+            assert_eq!(
+                live.agent_session_id.as_deref(),
+                Some("11111111-1111-4111-8111-111111111111")
+            );
+        }
+
+        // GET usage returns well-formed JSON (zeros when no transcript exists yet).
+        let resp = get_session_usage(State(state), AxumPath("meta-1".to_string()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["input_tokens"], serde_json::json!(0));
+        assert_eq!(body["output_tokens"], serde_json::json!(0));
     }
 }

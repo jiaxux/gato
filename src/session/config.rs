@@ -2350,6 +2350,39 @@ pub struct WorktreeConfig {
         advanced
     )]
     pub default_base_branch: Option<String>,
+
+    /// Relative files, directories, or globs to copy from the main repository
+    /// into every newly created worktree (using APFS copy-on-write clones on
+    /// macOS when available). Automatically merged with repo-root
+    /// `.worktreeinclude`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "super::serde_helpers::string_or_vec"
+    )]
+    #[setting(
+        label = "Copy Files",
+        widget = "list",
+        web = "elevation:worktree config affects host filesystem",
+        advanced
+    )]
+    pub copy_files: Vec<String>,
+
+    /// Relative files or directories to symlink from the main repository into
+    /// every newly created worktree. Automatically merged with `orca.yaml`
+    /// `worktree.sharedDirectories`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "super::serde_helpers::string_or_vec"
+    )]
+    #[setting(
+        label = "Symlink Files",
+        widget = "list",
+        web = "elevation:worktree config affects host filesystem",
+        advanced
+    )]
+    pub symlink_files: Vec<String>,
 }
 
 impl WorktreeConfig {
@@ -2373,6 +2406,8 @@ impl Default for WorktreeConfig {
             workspace_path_template: default_workspace_template(),
             init_submodules: true,
             default_base_branch: None,
+            copy_files: Vec::new(),
+            symlink_files: Vec::new(),
         }
     }
 }

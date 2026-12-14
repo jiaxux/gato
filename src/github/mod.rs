@@ -10,8 +10,10 @@ pub mod client;
 pub mod error;
 
 pub use client::{
-    GitHubAsset, GitHubClient, GitHubClientConfig, GitHubCompare, GitHubCompareCommit,
-    GitHubRelease, GitHubRepo,
+    extract_actions_run_id, extract_pr_number_from_url, gh_failed_check_logs, gh_pr_checks,
+    gh_pr_create, gh_pr_merge, parse_pr_view_json, FailedCheckLogsResponse, GitHubAsset,
+    GitHubClient, GitHubClientConfig, GitHubCompare, GitHubCompareCommit, GitHubRelease,
+    GitHubRepo, PrCheckItem, PrChecksResponse, PrCreateResult, PrMergeResult,
 };
 pub use error::{GitHubError, Result};
 

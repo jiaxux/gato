@@ -702,7 +702,9 @@ pub fn build_instance_with_ssh(
                 .canonicalize()
                 .unwrap_or(main_repo_path_raw);
             let git_wt = GitWorktree::new(main_repo_path.clone())?
-                .with_init_submodules(config.worktree.init_submodules);
+                .with_init_submodules(config.worktree.init_submodules)
+                .with_copy_files(config.worktree.copy_files.clone())
+                .with_symlink_files(config.worktree.symlink_files.clone());
 
             // Choose appropriate template based on repo type (bare vs regular)
             // Use main_repo_path (not path) to correctly detect bare repos when running from a worktree

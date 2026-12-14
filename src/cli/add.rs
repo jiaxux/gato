@@ -605,8 +605,10 @@ pub fn run(profile: &str, args: AddArgs) -> Result<()> {
             }
 
             let main_repo_path = GitWorktree::find_main_repo(&path)?;
-            let git_wt =
-                GitWorktree::new(main_repo_path.clone())?.with_init_submodules(init_submodules);
+            let git_wt = GitWorktree::new(main_repo_path.clone())?
+                .with_init_submodules(init_submodules)
+                .with_copy_files(config.worktree.copy_files.clone())
+                .with_symlink_files(config.worktree.symlink_files.clone());
 
             // Attach mode: when `-b` is not passed, mirror the TUI's "Attach
             // to existing branch" behavior. If a worktree already exists

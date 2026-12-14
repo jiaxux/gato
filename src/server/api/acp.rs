@@ -92,6 +92,38 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Maximum time to wait for a freshly spawned ACP worker to publish its
+/// `prompt_capabilities` handshake event before rejecting turn-1 attachments
+/// with `409 Conflict`.
+const PROMPT_CAPABILITIES_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PROMPT_CAPABILITIES_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Poll the event store briefly for `prompt_capabilities` so turn-1 prompts
+/// carrying attachments do not immediately fail with `409 Conflict` while the
+/// ACP handshake is still in flight.
+async fn wait_for_prompt_capabilities(
+    store: &Arc<crate::acp::event_store::EventStore>,
+    session_id: &str,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Option<(bool, bool, bool)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let store_clone = Arc::clone(store);
+        let sid = session_id.to_string();
+        if let Ok(Some(caps)) =
+            tokio::task::spawn_blocking(move || store_clone.latest_prompt_capabilities(&sid)).await
+        {
+            return Some(caps);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        tokio::time::sleep(poll_interval.min(deadline - now)).await;
+    }
+}
+
 /// Decode, size-check, MIME-check, magic-byte-sniff and capability-gate
 /// the uploaded attachments off the async runtime. Returns the decoded blobs
 /// ready to persist and forward, or an HTTP `(status, message)` to return
@@ -111,9 +143,14 @@ pub(crate) async fn validate_attachments(
             format!("too many attachments (max {MAX_ATTACHMENTS})"),
         ));
     }
-    let store = Arc::clone(&state.acp_event_store);
-    let sid = session_id.to_string();
-    tokio::task::spawn_blocking(move || validate_attachments_blocking(&store, &sid, &uploads))
+    let caps = wait_for_prompt_capabilities(
+        &state.acp_event_store,
+        session_id,
+        PROMPT_CAPABILITIES_WAIT_TIMEOUT,
+        PROMPT_CAPABILITIES_POLL_INTERVAL,
+    )
+    .await;
+    tokio::task::spawn_blocking(move || validate_attachments_blocking(caps, &uploads))
         .await
         .map_err(|e| {
             tracing::error!(
@@ -129,15 +166,13 @@ pub(crate) async fn validate_attachments(
 }
 
 fn validate_attachments_blocking(
-    store: &crate::acp::event_store::EventStore,
-    session_id: &str,
+    caps: Option<(bool, bool, bool)>,
     uploads: &[PromptAttachmentUpload],
 ) -> Result<Vec<AttachmentBlob>, (StatusCode, String)> {
     use base64::Engine as _;
     // Capability gate: the agent must advertise the matching prompt
-    // capability. `None` means the handshake hasn't reported caps yet;
-    // reject rather than forward bytes the agent may not accept.
-    let caps = store.latest_prompt_capabilities(session_id);
+    // capability. `None` means the handshake did not report caps within the
+    // grace window; reject rather than forward bytes the agent may not accept.
     let (image_ok, audio_ok, embedded_ok) = match caps {
         Some(c) => c,
         None => {
@@ -4493,5 +4528,46 @@ mod tests {
                 .len(),
             super::super::queue::MAX_QUEUED_PROMPTS_PER_SESSION
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_prompt_capabilities_waits_for_delayed_handshake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::acp::event_store::EventStore::open(&tmp.path().join("events.db"), 100).unwrap(),
+        );
+        let store_writer = Arc::clone(&store);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = store_writer.record(
+                "sess-turn1",
+                1,
+                &Event::PromptCapabilities {
+                    image: true,
+                    audio: false,
+                    embedded_context: true,
+                    steering: false,
+                },
+            );
+        });
+
+        let caps = wait_for_prompt_capabilities(
+            &store,
+            "sess-turn1",
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(caps, Some((true, false, true)));
+
+        // When no capabilities ever arrive, returns None after timeout.
+        let missing = wait_for_prompt_capabilities(
+            &store,
+            "sess-never",
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(missing, None);
     }
 }

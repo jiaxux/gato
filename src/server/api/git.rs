@@ -2,7 +2,12 @@
 
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
@@ -428,6 +433,555 @@ pub async fn is_git_repo(
     }
 }
 
+// ── Session-Scoped Git Write, PR/CI & Workspace Checkpoints ──────────────────
+
+/// Resolve the local git working directory for session `id`.
+async fn resolve_session_repo_path(
+    state: &AppState,
+    id: &str,
+) -> Result<std::path::PathBuf, axum::response::Response> {
+    let instances = state.instances.read().await;
+    let Some(inst) = instances.iter().find(|i| i.id == id).cloned() else {
+        return Err(super::session_not_found());
+    };
+    drop(instances);
+
+    if inst.is_ssh() {
+        return Err(super::error_response(
+            StatusCode::BAD_REQUEST,
+            "remote_ssh_unsupported",
+            "Git operations require running against the remote daemon for Remote SSH sessions",
+        ));
+    }
+
+    let path = std::path::PathBuf::from(&inst.project_path);
+    if !path.is_dir() {
+        return Err(super::error_response(
+            StatusCode::BAD_REQUEST,
+            "not_a_repo",
+            format!("Session project path does not exist: {}", path.display()),
+        ));
+    }
+    Ok(path)
+}
+
+#[derive(Deserialize)]
+pub struct GitStageBody {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub hunk_patch: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+pub async fn session_git_stage(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<GitStageBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::git::ops::git_stage(
+            &repo_path,
+            body.path.as_deref(),
+            body.hunk_patch.as_deref(),
+            body.all,
+        )
+    })
+    .await
+    {
+        Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) => {
+            super::error_response(StatusCode::BAD_REQUEST, "git_stage_failed", e.to_string())
+        }
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+pub async fn session_git_unstage(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<GitStageBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::git::ops::git_unstage(
+            &repo_path,
+            body.path.as_deref(),
+            body.hunk_patch.as_deref(),
+            body.all,
+        )
+    })
+    .await
+    {
+        Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) => {
+            super::error_response(StatusCode::BAD_REQUEST, "git_unstage_failed", e.to_string())
+        }
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GitDiscardBody {
+    pub path: String,
+    #[serde(default)]
+    pub hunk_patch: Option<String>,
+}
+
+pub async fn session_git_discard(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<GitDiscardBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::git::ops::git_discard(&repo_path, &body.path, body.hunk_patch.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) => {
+            super::error_response(StatusCode::BAD_REQUEST, "git_discard_failed", e.to_string())
+        }
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GitCommitBody {
+    pub message: String,
+    #[serde(default)]
+    pub amend: bool,
+}
+
+pub async fn session_git_commit(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<GitCommitBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::git::ops::git_commit(&repo_path, &body.message, body.amend)
+    })
+    .await
+    {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(e)) => {
+            super::error_response(StatusCode::BAD_REQUEST, "git_commit_failed", e.to_string())
+        }
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct GitPushBody {
+    #[serde(default)]
+    pub force_with_lease: bool,
+    #[serde(default)]
+    pub set_upstream: bool,
+}
+
+pub async fn session_git_push(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Option<Json<GitPushBody>>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::git::ops::git_push(&repo_path, body.force_with_lease, body.set_upstream)
+    })
+    .await
+    {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "git_push_failed",
+                "message": e.to_string(),
+                "output": e.to_string(),
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+pub async fn session_git_conflicts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || crate::git::ops::git_conflicts(&repo_path)).await {
+        Ok(Ok(files)) => {
+            (StatusCode::OK, Json(serde_json::json!({ "files": files }))).into_response()
+        }
+        Ok(Err(e)) => super::error_response(
+            StatusCode::BAD_REQUEST,
+            "git_conflicts_failed",
+            e.to_string(),
+        ),
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+pub async fn session_git_pr_checks(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || crate::github::gh_pr_checks(&repo_path)).await {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(e)) => {
+            super::error_response(StatusCode::BAD_REQUEST, "pr_checks_failed", e.to_string())
+        }
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct FailedCheckLogsQuery {
+    #[serde(default)]
+    pub run_id: Option<u64>,
+}
+
+pub async fn session_git_failed_check_logs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FailedCheckLogsQuery>,
+) -> impl IntoResponse {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::github::gh_failed_check_logs(&repo_path, query.run_id)
+    })
+    .await
+    {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(e)) => super::error_response(
+            StatusCode::BAD_REQUEST,
+            "failed_check_logs_error",
+            e.to_string(),
+        ),
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GitPrCreateBody {
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+}
+
+pub async fn session_git_pr_create(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<GitPrCreateBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::github::gh_pr_create(
+            &repo_path,
+            &body.title,
+            body.body.as_deref(),
+            body.base.as_deref(),
+            body.draft,
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(e)) => {
+            super::error_response(StatusCode::BAD_REQUEST, "pr_create_failed", e.to_string())
+        }
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct GitPrMergeBody {
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub delete_branch: bool,
+}
+
+pub async fn session_git_pr_merge(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Option<Json<GitPrMergeBody>>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::github::gh_pr_merge(&repo_path, body.method.as_deref(), body.delete_branch)
+    })
+    .await
+    {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "pr_merge_failed",
+                "message": e.to_string(),
+                "output": e.to_string(),
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+pub async fn session_list_checkpoints(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(resp) = super::sessions::cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || crate::git::checkpoint::list_checkpoints(&repo_path))
+        .await
+    {
+        Ok(Ok(checkpoints)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "checkpoints": checkpoints })),
+        )
+            .into_response(),
+        Ok(Err(e)) => super::error_response(
+            StatusCode::BAD_REQUEST,
+            "checkpoints_list_failed",
+            e.to_string(),
+        ),
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct CreateCheckpointBody {
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+pub async fn session_create_checkpoint(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Option<Json<CreateCheckpointBody>>,
+) -> impl IntoResponse {
+    if let Some(resp) = super::sessions::cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let label = body.and_then(|Json(b)| b.label);
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::git::checkpoint::create_checkpoint(&repo_path, label.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(checkpoint)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "checkpoint": checkpoint })),
+        )
+            .into_response(),
+        Ok(Err(e)) => super::error_response(
+            StatusCode::BAD_REQUEST,
+            "checkpoint_create_failed",
+            e.to_string(),
+        ),
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
+pub async fn session_restore_checkpoint(
+    State(state): State<Arc<AppState>>,
+    Path((id, checkpoint_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(resp) = super::sessions::cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let repo_path = match resolve_session_repo_path(&state, &id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        crate::git::checkpoint::restore_checkpoint(&repo_path, &checkpoint_id)
+    })
+    .await
+    {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            super::error_response(status, "checkpoint_restore_failed", msg)
+        }
+        Err(e) => {
+            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,5 +1221,138 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn session_git_and_checkpoint_http_handlers_roundtrip() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let repo = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("a.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+
+        let mut inst = crate::session::Instance::new("git-http", repo.path().to_str().unwrap());
+        inst.id = "git-1".to_string();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        let app = Router::new()
+            .route("/api/sessions/{id}/git/stage", post(session_git_stage))
+            .route("/api/sessions/{id}/git/commit", post(session_git_commit))
+            .route(
+                "/api/sessions/{id}/git/conflicts",
+                get(session_git_conflicts),
+            )
+            .route(
+                "/api/sessions/{id}/checkpoints",
+                get(session_list_checkpoints).post(session_create_checkpoint),
+            )
+            .route(
+                "/api/sessions/{id}/checkpoints/{checkpoint_id}/restore",
+                post(session_restore_checkpoint),
+            )
+            .with_state(state);
+
+        // Create checkpoint on dirty edit.
+        std::fs::write(repo.path().join("a.txt"), "v2-dirty\n").unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/git-1/checkpoints")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"label":"before-agent"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let cp_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let cp_id = cp_json["checkpoint"]["id"].as_str().unwrap().to_string();
+
+        // Overwrite file, then restore checkpoint.
+        std::fs::write(repo.path().join("a.txt"), "v3-bad\n").unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/git-1/checkpoints/{cp_id}/restore"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+            "v2-dirty\n"
+        );
+
+        // Stage and commit via HTTP.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/git-1/git/stage")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"path":"a.txt"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/git-1/git/commit")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"message":"feat: v2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let commit_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(commit_json["summary"], "feat: v2");
+
+        // Conflicts endpoint returns empty array.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/sessions/git-1/git/conflicts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let conflicts_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(conflicts_json["files"], serde_json::json!([]));
     }
 }

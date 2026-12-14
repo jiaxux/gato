@@ -2122,7 +2122,7 @@ fn parse_codex_cwd_from_json(line: &str, filename_uuid: &str) -> Option<String> 
 /// Codex filenames follow the pattern
 /// `rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl[.zst]`.
 /// The UUID is the last 36 characters before `.jsonl`.
-fn extract_codex_uuid_from_filename(path: &Path) -> Option<String> {
+pub(crate) fn extract_codex_uuid_from_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let stem = stem.strip_suffix(".jsonl").unwrap_or(stem);
     let start = stem.len().checked_sub(36)?;
@@ -2143,7 +2143,7 @@ fn is_codex_rollout(path: &Path) -> bool {
 }
 
 /// Opens a Codex rollout, transparently decoding zstd-compressed files.
-fn open_codex_rollout(path: &Path) -> Result<Box<dyn Read>> {
+pub(crate) fn open_codex_rollout(path: &Path) -> Result<Box<dyn Read>> {
     let file = std::fs::File::open(path)?;
     if path.extension().and_then(|e| e.to_str()) == Some("zst") {
         Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
@@ -2575,7 +2575,9 @@ const GEMINI_JSON_MAX_BYTES: u64 = 32 * 1024 * 1024;
 ///
 /// For `.jsonl` files, reads only the bounded first metadata line rather than
 /// loading the entire multi-MB conversation transcript into memory.
-fn extract_gemini_fields(path: &std::path::Path) -> Option<(Option<String>, Option<String>)> {
+pub(crate) fn extract_gemini_fields(
+    path: &std::path::Path,
+) -> Option<(Option<String>, Option<String>)> {
     let file = std::fs::File::open(path).ok()?;
     let content = if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
         let mut reader = std::io::BufReader::new(file);

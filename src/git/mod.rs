@@ -15,10 +15,12 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
+pub mod checkpoint;
 pub mod cleanup;
 pub(crate) mod command;
 pub mod diff;
 pub mod error;
+pub mod ops;
 mod remote;
 pub mod template;
 mod worktree;
