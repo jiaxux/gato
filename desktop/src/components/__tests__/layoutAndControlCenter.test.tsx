@@ -327,10 +327,43 @@ describe("ipcHub contract, workspaceState docks/tabs/mute & notification sound r
   });
 });
 
-describe("MainStage multi-terminal tabs, flexible docks, header polish & empty drop target", () => {
+describe("MainStage multi-terminal tabs, header polish, Diff/Lazygit & empty drop target", () => {
   beforeEach(() => {
     mockInvoke.mockReset();
-    mockInvoke.mockResolvedValue({ ok: true });
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "get_session_chat_timeline":
+          return Promise.resolve({
+            sessionId: "sess-hub-1",
+            source: "empty",
+            viewMode: "terminal",
+            fingerprint: "fp-0",
+            unchanged: false,
+            items: [],
+            canSendAcp: false,
+            canCancel: false,
+            agentRunning: false,
+            artifactDir: null,
+            transcriptPath: null,
+          });
+        case "get_session_diff":
+          return Promise.resolve({
+            branch: "feat/hub",
+            base_branch: "main",
+            files: [],
+            raw_diff: "",
+            stats: { files_changed: 0, insertions: 0, deletions: 0 },
+          });
+        case "list_session_dir":
+          return Promise.resolve({ dir: "", entries: [] });
+        case "list_session_files":
+          return Promise.resolve({ files: [] });
+        case "sync_lazygit_theme":
+          return Promise.resolve({ path: "/tmp/lazygit-theme.yml" });
+        default:
+          return Promise.resolve({ ok: true });
+      }
+    });
     installMemoryStorage();
     resetWorkspaceStateCacheForTests();
   });
@@ -369,9 +402,12 @@ describe("MainStage multi-terminal tabs, flexible docks, header polish & empty d
     };
   }
 
-  it("supports multi-terminal tabs (+ / switch / close calling open_terminal) and Reset Terminal event", async () => {
+  it("supports multi-terminal tabs (+ / switch / close calling open_terminal & close_terminal with terminalIndex) and Reset Terminal event", async () => {
     const openTermSpy = vi
       .spyOn(gatoIpc, "openTerminal")
+      .mockResolvedValue({ ok: true });
+    const closeTermSpy = vi
+      .spyOn(gatoIpc, "closeTerminal")
       .mockResolvedValue({ ok: true });
     const resetEvents: string[] = [];
     const onReset = (e: Event) => {
@@ -382,13 +418,16 @@ describe("MainStage multi-terminal tabs, flexible docks, header polish & empty d
     const view = render(<MainStage {...baseStageProps()} />);
 
     expect(view.container.querySelector('[data-terminal-tab="terminal:0"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-slot-key="sess-hub-1:terminal:0"]')).not.toBeNull();
 
     fireEvent.click(view.getByTestId("add-terminal-tab"));
     expect(openTermSpy).toHaveBeenCalledWith("sess-hub-1", 1);
     expect(view.container.querySelector('[data-terminal-tab="terminal:1"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-slot-key="sess-hub-1:terminal:1"]')).not.toBeNull();
 
-    // Close Shell 2
+    // Close Shell 2 -> invokes closeTerminal IPC & returns to Shell 1
     fireEvent.click(view.getByRole("button", { name: "Close Shell 2" }));
+    expect(closeTermSpy).toHaveBeenCalledWith("sess-hub-1", 1);
     expect(view.container.querySelector('[data-terminal-tab="terminal:1"]')).toBeNull();
 
     // Reset terminal button dispatches `gato:reset-terminal`
@@ -397,56 +436,279 @@ describe("MainStage multi-terminal tabs, flexible docks, header polish & empty d
 
     window.removeEventListener(GATO_RESET_TERMINAL_EVENT, onReset);
     openTermSpy.mockRestore();
+    closeTermSpy.mockRestore();
   });
 
-  it("supports bottom dock toggle, 3-pane layout presets, caffeinate pill & Control Center button", async () => {
+  it("declutters top-right bar (removes bottom dock, layout presets & duplicate settings), exposes ONE Folder Browser button, conditional Caffeinate pill, and profile-wide Peers toggle", async () => {
     const onToggleCaffeinate = vi.fn();
     const onOpenControlCenter = vi.fn();
     const onChangeTab = vi.fn();
     const onToggleSplit = vi.fn();
     const onChangeRightTab = vi.fn();
+    const onOpenChat = vi.fn();
+
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      value: 1280,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const view = render(
+        <MainStage
+          {...baseStageProps()}
+          activeTab="chat"
+          onChangeTab={onChangeTab}
+          onToggleSplit={onToggleSplit}
+          onChangeRightTab={onChangeRightTab}
+          onOpenChat={onOpenChat}
+          chatOpen={false}
+          peerChatUnreadCount={4}
+          peerChatActive={true}
+          peerChatActivePeers={3}
+          caffeinateStatus={{ enabled: false, active: false }}
+          onToggleCaffeinate={onToggleCaffeinate}
+          onOpenControlCenter={onOpenControlCenter}
+        />
+      );
+
+      // Removed controls are gone from active top bar
+      expect(view.queryByTestId("toggle-bottom-dock")).toBeNull();
+      expect(view.queryByTestId("layout-presets-btn")).toBeNull();
+      expect(view.queryByTestId("bottom-dock-pane")).toBeNull();
+      expect(view.queryByTestId("control-center-btn")).toBeNull();
+      // Caffeinate pill is hidden when disabled
+      expect(view.queryByTestId("caffeinate-toggle")).toBeNull();
+
+      // ONE prominent Folder Browser button opens right split Files on wide viewports
+      const folderBtn = view.getByTestId("workspace-folder-browser-btn");
+      expect(folderBtn.getAttribute("aria-pressed")).toBe("false");
+      fireEvent.click(folderBtn);
+      expect(onToggleSplit).toHaveBeenCalledTimes(1);
+      expect(onChangeRightTab).toHaveBeenCalledWith("files");
+
+      // Clicking again while open in split closes cleanly back to Chat
+      onToggleSplit.mockClear();
+      onChangeRightTab.mockClear();
+      view.rerender(
+        <MainStage
+          {...baseStageProps()}
+          activeTab="chat"
+          splitOpen={true}
+          rightTab="files"
+          onChangeTab={onChangeTab}
+          onToggleSplit={onToggleSplit}
+          onChangeRightTab={onChangeRightTab}
+          onOpenChat={onOpenChat}
+          chatOpen={true}
+          peerChatUnreadCount={4}
+          peerChatActive={true}
+          caffeinateStatus={{ enabled: true, active: true }}
+          onToggleCaffeinate={onToggleCaffeinate}
+          onOpenControlCenter={onOpenControlCenter}
+        />
+      );
+      expect(
+        view.getByTestId("workspace-folder-browser-btn").getAttribute("aria-pressed")
+      ).toBe("true");
+      fireEvent.click(view.getByTestId("workspace-folder-browser-btn"));
+      expect(onToggleSplit).toHaveBeenCalledTimes(1);
+
+      // Caffeinate pill appears ONLY when enabled, and clicking toggles it
+      fireEvent.click(view.getByTestId("caffeinate-toggle"));
+      expect(onToggleCaffeinate).toHaveBeenCalledTimes(1);
+
+      // Upgraded Peers button shows profile-wide unread count, live pulse, and active pressed state
+      const peersBtn = view.getByTestId("peers-chat-toggle");
+      expect(peersBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(view.getByTestId("peers-unread-badge").textContent).toBe("4");
+      expect(view.getByTestId("peers-active-pulse")).toBeTruthy();
+      fireEvent.click(peersBtn);
+      expect(onOpenChat).toHaveBeenCalledTimes(1);
+
+      // Control Center and Caffeinate toggle remain accessible in `⋯` More menu
+      fireEvent.click(view.getByRole("button", { name: "More workspace tools" }));
+      expect(view.getByTestId("menu-caffeinate-toggle")).toBeTruthy();
+      fireEvent.click(view.getByRole("menuitem", { name: /Control Center/i }));
+      expect(onOpenControlCenter).toHaveBeenCalledWith("settings");
+
+      // On narrow viewport (< 900px), Folder Browser toggles full-stage Files <-> Chat
+      Object.defineProperty(window, "innerWidth", {
+        value: 760,
+        configurable: true,
+        writable: true,
+      });
+      onChangeTab.mockClear();
+      onToggleSplit.mockClear();
+      view.rerender(
+        <MainStage
+          {...baseStageProps()}
+          activeTab="chat"
+          splitOpen={false}
+          onChangeTab={onChangeTab}
+          onToggleSplit={onToggleSplit}
+          onChangeRightTab={onChangeRightTab}
+        />
+      );
+      fireEvent.click(view.getByTestId("workspace-folder-browser-btn"));
+      expect(onToggleSplit).not.toHaveBeenCalled();
+      expect(onChangeTab).toHaveBeenCalledWith("files");
+
+      onChangeTab.mockClear();
+      view.rerender(
+        <MainStage
+          {...baseStageProps()}
+          activeTab="files"
+          splitOpen={false}
+          onChangeTab={onChangeTab}
+          onToggleSplit={onToggleSplit}
+          onChangeRightTab={onChangeRightTab}
+        />
+      );
+      fireEvent.click(view.getByTestId("workspace-folder-browser-btn"));
+      expect(onChangeTab).toHaveBeenCalledWith("chat");
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        value: origInnerWidth,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it("wires Diff tab (primary & split) and legacy 'lazygit' tab alias to theme-matched embedded Lazygit (DiffStagePane)", async () => {
+    const syncThemeSpy = vi
+      .spyOn(gatoIpc, "syncLazygitTheme")
+      .mockResolvedValue({ path: "/tmp/lazygit-theme.yml" });
+
+    const view = render(
+      <MainStage {...baseStageProps()} activeTab="diff" splitOpen={false} />
+    );
+
+    await waitFor(() => {
+      expect(view.getByTestId("diff-stage-pane")).toBeTruthy();
+    });
+    expect(view.getByTestId("diff-stage-pane").getAttribute("data-diff-mode")).toBe(
+      "lazygit"
+    );
+
+    // Switch to Patch mode via DiffStagePane switcher
+    fireEvent.click(view.getByTestId("diff-stage-mode-patch"));
+    expect(view.getByTestId("diff-stage-pane").getAttribute("data-diff-mode")).toBe(
+      "patch"
+    );
+
+    // Legacy saved "lazygit" tab aliases cleanly onto DiffStagePane in lazygit mode
+    view.rerender(
+      <MainStage
+        {...baseStageProps()}
+        activeTab="chat"
+        splitOpen={true}
+        rightTab="lazygit"
+      />
+    );
+    await waitFor(() => {
+      expect(view.getByTestId("diff-stage-pane").getAttribute("data-diff-mode")).toBe(
+        "lazygit"
+      );
+    });
+
+    syncThemeSpy.mockRestore();
+  });
+
+  it("opens clicked chat file links inside FilePreviewPane for both synced remote and unmanaged SSH sessions (never local Finder)", async () => {
+    const openExternalSpy = vi
+      .spyOn(gatoIpc, "openExternal")
+      .mockResolvedValue(undefined);
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_session_chat_timeline") {
+        return Promise.resolve({
+          sessionId: "sess-ssh-file",
+          source: "jsonl",
+          viewMode: "terminal",
+          fingerprint: "fp-ssh-1",
+          unchanged: false,
+          items: [
+            {
+              id: "msg-1",
+              role: "assistant",
+              timestamp: "2026-12-14T10:05:00Z",
+              markdown:
+                "Updated [src/app.rs](src/app.rs) and [main.rs](~/repos/demo/src/main.rs) on the remote host.",
+              toolCalls: [],
+              attachments: [],
+            },
+          ],
+          canSendAcp: false,
+          canCancel: false,
+          agentRunning: false,
+          artifactDir: null,
+          transcriptPath: null,
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    const onSelectFile = vi.fn();
+    const onChangeTab = vi.fn();
+    const sshSession = makeSession({
+      id: "sess-ssh-file",
+      title: "ssh-worker",
+      project_path: "~/repos/demo",
+      ssh_host: "dev-box",
+      remote_machine_host: null,
+    });
 
     const view = render(
       <MainStage
         {...baseStageProps()}
+        session={sshSession as GatoSession}
         activeTab="chat"
+        splitOpen={false}
+        onSelectFile={onSelectFile}
         onChangeTab={onChangeTab}
-        onToggleSplit={onToggleSplit}
-        onChangeRightTab={onChangeRightTab}
-        caffeinateStatus={{ enabled: true, active: true }}
-        onToggleCaffeinate={onToggleCaffeinate}
-        onOpenControlCenter={onOpenControlCenter}
       />
     );
 
-    // Toggle Bottom Dock open
-    expect(view.queryByTestId("bottom-dock-pane")).toBeNull();
-    fireEvent.click(view.getByTestId("toggle-bottom-dock"));
-    expect(view.getByTestId("bottom-dock-pane")).toBeTruthy();
+    const fileBtn = await view.findByRole("button", { name: /src\/app\.rs/i });
+    fireEvent.click(fileBtn);
 
-    // Open layout presets menu and choose 3-pane Code Review
-    fireEvent.click(view.getByTestId("layout-presets-btn"));
-    fireEvent.click(view.getByTestId("layout-preset-code-review"));
-    expect(onChangeTab).toHaveBeenCalledWith("chat");
-    expect(onToggleSplit).toHaveBeenCalledTimes(1);
-    expect(onChangeRightTab).toHaveBeenCalledWith("diff");
+    expect(onSelectFile).toHaveBeenCalledWith("src/app.rs");
+    expect(onChangeTab).toHaveBeenCalledWith("files");
+    expect(openExternalSpy).not.toHaveBeenCalled();
 
-    // Caffeinate pill & Control Center button
-    fireEvent.click(view.getByTestId("caffeinate-toggle"));
-    expect(onToggleCaffeinate).toHaveBeenCalledTimes(1);
+    // Tilde in-project path strips project_path cleanly on remote/SSH sessions
+    onSelectFile.mockClear();
+    onChangeTab.mockClear();
+    const tildeBtn = view.getByRole("button", { name: /main\.rs/i });
+    fireEvent.click(tildeBtn);
+    expect(onSelectFile).toHaveBeenCalledWith("src/main.rs");
+    expect(onChangeTab).toHaveBeenCalledWith("files");
+    expect(openExternalSpy).not.toHaveBeenCalled();
 
-    fireEvent.click(view.getByTestId("control-center-btn"));
-    expect(onOpenControlCenter).toHaveBeenCalledWith("settings");
+    openExternalSpy.mockRestore();
   });
 
-  it("marks empty landing stage with data-drop-target='empty-stage' and dispatches gato:new-session-with-files on drop", () => {
+  it("marks empty landing stage with data-drop-target='empty-stage', exposes Peers pill, and dispatches gato:new-session-with-files on drop", () => {
     const received: string[][] = [];
     const onDropEvt = (e: Event) => {
       received.push((e as CustomEvent<{ paths: string[] }>).detail.paths);
     };
     window.addEventListener(GATO_NEW_SESSION_WITH_FILES_EVENT, onDropEvt);
 
-    const view = render(<MainStage {...baseStageProps()} session={null} />);
+    const view = render(
+      <MainStage
+        {...baseStageProps()}
+        session={null}
+        peerChatUnreadCount={2}
+        peerChatActive={true}
+      />
+    );
+    expect(view.getByTestId("peers-chat-toggle")).toBeTruthy();
+    expect(view.getByTestId("peers-unread-badge").textContent).toBe("2");
+    expect(view.getByTestId("peers-active-pulse")).toBeTruthy();
+
     const dropZone = view.container.querySelector('[data-drop-target="empty-stage"]');
     expect(dropZone).not.toBeNull();
     expect(view.getByTestId("empty-stage-drop-hint").textContent).toContain(
@@ -834,5 +1096,45 @@ describe("App global shortcuts (? / Cmd+, / Cmd+Shift+J) & gato:new-session-with
     await waitFor(() => {
       expect(view.getByText(/Opening New Session with 1 dropped file/i)).toBeTruthy();
     });
+  });
+
+  it("mounts AgentChatDrawer natively docked (no modal scrim) inside App flex shell on Cmd+Y and toggles cleanly", async () => {
+    Object.defineProperty(navigator, "platform", {
+      value: "MacIntel",
+      configurable: true,
+    });
+    const listPeersSpy = vi
+      .spyOn(gatoIpc, "listChatPeers")
+      .mockResolvedValue({ profile: "default", peers: [] });
+    const listMsgsSpy = vi
+      .spyOn(gatoIpc, "listChatMessages")
+      .mockResolvedValue({ profile: "default", messages: [], latest_seq: 0 });
+
+    const view = render(<App />);
+
+    expect(view.queryByTestId("agent-chat-drawer")).toBeNull();
+
+    // Open native docked Agent Slack via Cmd+Y
+    fireEvent.keyDown(window, { key: "y", metaKey: true });
+    await waitFor(() => {
+      expect(view.getByTestId("agent-chat-drawer")).toBeTruthy();
+    });
+
+    const drawer = view.getByTestId("agent-chat-drawer");
+    expect(drawer.getAttribute("data-docked")).toBe("true");
+    expect(drawer.getAttribute("role")).toBe("region");
+    expect(drawer.getAttribute("aria-modal")).toBeNull();
+    expect(view.getByTestId("peers-chat-toggle").getAttribute("aria-pressed")).toBe(
+      "true"
+    );
+
+    // Toggle closed cleanly via top-right Peers pill
+    fireEvent.click(view.getByTestId("peers-chat-toggle"));
+    await waitFor(() => {
+      expect(view.queryByTestId("agent-chat-drawer")).toBeNull();
+    });
+
+    listPeersSpy.mockRestore();
+    listMsgsSpy.mockRestore();
   });
 });

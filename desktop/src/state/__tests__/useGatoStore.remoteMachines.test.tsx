@@ -2,6 +2,62 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+
+vi.mock("@xterm/xterm", () => {
+  class MockTerminal {
+    options: Record<string, unknown>;
+    unicode = { activeVersion: "6" };
+    cols = 100;
+    rows = 30;
+    buffer = { active: { baseY: 0, viewportY: 0 } };
+    loadAddon = vi.fn();
+    open = vi.fn();
+    attachCustomKeyEventHandler = vi.fn();
+    onData = vi.fn();
+    onScroll = vi.fn(() => ({ dispose: vi.fn() }));
+    scrollToBottom = vi.fn();
+    scrollToLine = vi.fn();
+    writeln = vi.fn();
+    write = vi.fn();
+    reset = vi.fn();
+    focus = vi.fn();
+    refresh = vi.fn();
+    clearTextureAtlas = vi.fn();
+    dispose = vi.fn();
+    constructor(opts?: Record<string, unknown>) {
+      this.options = { ...(opts ?? {}) };
+    }
+  }
+  return { Terminal: MockTerminal };
+});
+
+vi.mock("@xterm/addon-fit", () => ({
+  FitAddon: class MockFitAddon {
+    fit = vi.fn();
+  },
+}));
+vi.mock("@xterm/addon-web-links", () => ({
+  WebLinksAddon: class MockWebLinksAddon {},
+}));
+vi.mock("@xterm/addon-unicode11", () => ({
+  Unicode11Addon: class MockUnicode11Addon {},
+}));
+vi.mock("@xterm/addon-webgl", () => ({
+  WebglAddon: class MockWebglAddon {
+    onContextLoss = vi.fn();
+    clearTextureAtlas = vi.fn();
+    dispose = vi.fn();
+  },
+}));
+
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+
 import { remoteMachinesEqual, useGatoStore } from "../useGatoStore";
 import {
   gatoIpc,
@@ -340,7 +396,7 @@ describe("Lazygit plain-SSH vs synced-remote guards in CommandPalette and MainSt
     expect(onToggleLazygit).toHaveBeenCalledTimes(1);
   });
 
-  it("hides Lazygit right-pane tab in MainStage split view for plain SSH and shows it for synced remote sessions", () => {
+  it("renders unified Diff (theme-matched embedded Lazygit + Patch) in MainStage split view for both plain SSH and synced remote sessions", async () => {
     const plainSsh = makeSession({
       id: "sess-plain-ssh",
       ssh_host: "legacy-box",
@@ -379,10 +435,32 @@ describe("Lazygit plain-SSH vs synced-remote guards in CommandPalette and MainSt
       onNotify: vi.fn(),
     };
 
+    vi.spyOn(gatoIpc, "getSessionChatTimeline").mockResolvedValue({
+      sessionId: "sess-plain-ssh",
+      source: "empty",
+      viewMode: "terminal",
+      fingerprint: "fp-0",
+      unchanged: false,
+      items: [],
+      canSendAcp: false,
+      canCancel: false,
+      agentRunning: false,
+      artifactDir: null,
+      transcriptPath: null,
+    });
+    vi.spyOn(gatoIpc, "syncLazygitTheme").mockResolvedValue({
+      path: "/tmp/lazygit-theme.yml",
+    });
+
     const { rerender } = render(<MainStage {...baseProps} session={plainSsh} />);
-    expect(screen.queryByRole("button", { name: "Lazygit" })).toBeNull();
+    const plainDiffPane = await screen.findByTestId("diff-stage-pane");
+    expect(plainDiffPane.getAttribute("data-diff-mode")).toBe("lazygit");
+    expect(screen.getByTestId("diff-stage-mode-lazygit")).toBeTruthy();
+    expect(screen.getByTestId("diff-stage-mode-patch")).toBeTruthy();
 
     rerender(<MainStage {...baseProps} session={syncedRemote} />);
-    expect(screen.getByRole("button", { name: "Lazygit" })).toBeTruthy();
+    const remoteDiffPane = await screen.findByTestId("diff-stage-pane");
+    expect(remoteDiffPane.getAttribute("data-diff-mode")).toBe("lazygit");
+    expect(screen.getByTestId("diff-stage-mode-lazygit")).toBeTruthy();
   });
 });

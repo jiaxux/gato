@@ -6,6 +6,7 @@ import React, {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { AlertCircle, CheckCircle2, Info, X, Zap } from "lucide-react";
 import type { ExternalOpenTarget, GatoSession } from "./lib/ipc";
@@ -13,8 +14,10 @@ import {
   dispatchNewSessionWithFiles,
   dispatchResetTerminal,
   GATO_NEW_SESSION_WITH_FILES_EVENT,
+  getLocalSessionMetaOverride,
   hubIpc,
   loadSelectedNotificationSound,
+  restoreLocalSessionMetaOverride,
   saveSelectedNotificationSound,
   setLocalSessionMetaOverride,
   shouldPlayNotificationSound,
@@ -33,11 +36,14 @@ import {
   DEFAULT_SIDEBAR_WIDTH,
   flushWorkspaceState,
   getGlobalLayoutState,
+  getPeerChatReadSeqMap,
   getSessionViewState,
   isSessionMuted,
   loadWorkspaceState,
+  markPeerChatChannelRead,
   patchGlobalLayout,
   patchSessionViewState,
+  subscribePeerChatReadSeq,
   toggleSessionMuted,
   type SessionViewPatch,
   type WorkspaceState,
@@ -53,7 +59,8 @@ import {
 } from "./lib/vimNavigation";
 import { useGatoStore } from "./state/useGatoStore";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
-import { MainStage, type StageLayoutPreset } from "./components/MainStage";
+import { MainStage } from "./components/MainStage";
+import type { AgentChatUnreadSummary } from "./components/modals/AgentChatDrawer";
 import type { ControlCenterTab } from "./components/modals/ControlCenterModal";
 import {
   RicoCompanionOverlay,
@@ -167,6 +174,14 @@ export function ToastLeadingIcon({ toast }: { toast: Pick<ToastMessage, "tone" |
 
 const EMPTY_PORTS: number[] = [];
 
+function aliasLegacyStageTab(tab: StageTab): StageTab {
+  return tab === "lazygit" ? "diff" : tab;
+}
+
+function aliasLegacyRightTab(tab: SplitRightTab): SplitRightTab {
+  return tab === "lazygit" ? "diff" : tab;
+}
+
 export default function App() {
   const {
     isTauri,
@@ -250,26 +265,17 @@ export default function App() {
   const [resizingSidebar, setResizingSidebar] = useState(false);
 
   // Per-session stage tab, split pane, ratio, file preview & localhost URL state
-  const [activeTab, setActiveTabState] = useState<StageTab>(
-    () => initialView.primaryTab
+  const [activeTab, setActiveTabState] = useState<StageTab>(() =>
+    aliasLegacyStageTab(initialView.primaryTab)
   );
   const [splitOpen, setSplitOpenState] = useState<boolean>(
     () => initialView.splitOpen
   );
-  const [rightTab, setRightTabState] = useState<SplitRightTab>(
-    () => initialView.secondaryTab
+  const [rightTab, setRightTabState] = useState<SplitRightTab>(() =>
+    aliasLegacyRightTab(initialView.secondaryTab)
   );
   const [splitRatio, setSplitRatioState] = useState<number>(
     () => initialView.splitRatio
-  );
-  const [bottomOpen, setBottomOpenState] = useState<boolean>(
-    () => initialView.bottomOpen
-  );
-  const [bottomTab, setBottomTabState] = useState<SplitRightTab>(
-    () => initialView.bottomTab
-  );
-  const [bottomRatio, setBottomRatioState] = useState<number>(
-    () => initialView.bottomRatio
   );
   const [terminalTabs, setTerminalTabsState] = useState<number[]>(
     () => initialView.terminalTabs
@@ -277,6 +283,7 @@ export default function App() {
   const [activeTerminalIndex, setActiveTerminalIndexState] = useState<number>(
     () => initialView.activeTerminalIndex
   );
+  const [lazygitFocusNonce, setLazygitFocusNonce] = useState<number>(0);
   const [selectedFilePath, setSelectedFilePathState] = useState<string | null>(
     () => initialView.previewFilePath
   );
@@ -284,7 +291,7 @@ export default function App() {
     () => initialView.localhostUrl
   );
 
-  // Modals & Drawers state
+  // Modals & Docked Slack Drawer state
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionRemote, setNewSessionRemote] = useState(false);
   const [pendingNewSessionFiles, setPendingNewSessionFiles] = useState<string[]>([]);
@@ -295,6 +302,13 @@ export default function App() {
   );
   const [chatDrawerWide, setChatDrawerWideState] = useState<boolean>(
     () => initialWorkspaceRef.current!.layout.chatDrawerWide ?? false
+  );
+  const [peerChatSummary, setPeerChatSummary] =
+    useState<AgentChatUnreadSummary | null>(null);
+  const peerChatReadSeqByChannel = useSyncExternalStore(
+    subscribePeerChatReadSeq,
+    getPeerChatReadSeqMap,
+    getPeerChatReadSeqMap
   );
   const userEditedLayoutRef = useRef(false);
   const userEditedStageRef = useRef(false);
@@ -336,10 +350,6 @@ export default function App() {
   // Refs for stable callbacks & global keydown listener (no teardown/re-bind churn)
   const splitOpenRef = useRef(splitOpen);
   splitOpenRef.current = splitOpen;
-  const bottomOpenRef = useRef(bottomOpen);
-  bottomOpenRef.current = bottomOpen;
-  const bottomTabRef = useRef(bottomTab);
-  bottomTabRef.current = bottomTab;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const rightTabRef = useRef(rightTab);
@@ -353,8 +363,6 @@ export default function App() {
   sidebarCollapsedRef.current = sidebarCollapsed;
   const profileSessionsRef = useRef<GatoSession[]>(profileSessions);
   profileSessionsRef.current = profileSessions;
-  const chatOpenRef = useRef(chatOpen);
-  chatOpenRef.current = chatOpen;
   const blockingModalOpenRef = useRef(false);
   blockingModalOpenRef.current =
     newSessionOpen ||
@@ -368,8 +376,9 @@ export default function App() {
     shortcutsOpen ||
     controlCenterOpen ||
     activityJumpOpen;
+  // Docked Agent Slack panel is non-modal so sidebar and stage stay interactive.
   const anyModalOpenRef = useRef(false);
-  anyModalOpenRef.current = blockingModalOpenRef.current || chatOpen;
+  anyModalOpenRef.current = blockingModalOpenRef.current;
 
   const handleFocusPrimaryPane = useCallback(() => {
     focusGatoPane("primary", selectedSessionIdRef.current);
@@ -387,10 +396,11 @@ export default function App() {
   const setActiveTab = useCallback(
     (nextOrUpdater: StageTab | ((prev: StageTab) => StageTab)) => {
       setActiveTabState((prev) => {
-        const next =
+        const rawNext =
           typeof nextOrUpdater === "function"
             ? nextOrUpdater(prev)
             : nextOrUpdater;
+        const next = aliasLegacyStageTab(rawNext);
         if (next !== prev) {
           commitSessionView(selectedSessionIdRef.current, { primaryTab: next });
         }
@@ -401,7 +411,8 @@ export default function App() {
   );
 
   const setRightTab = useCallback(
-    (next: SplitRightTab) => {
+    (rawNext: SplitRightTab) => {
+      const next = aliasLegacyRightTab(rawNext);
       setRightTabState(next);
       commitSessionView(selectedSessionIdRef.current, { secondaryTab: next });
     },
@@ -412,30 +423,6 @@ export default function App() {
     (ratio: number) => {
       setSplitRatioState(ratio);
       commitSessionView(selectedSessionIdRef.current, { splitRatio: ratio });
-    },
-    [commitSessionView]
-  );
-
-  const handleToggleBottom = useCallback(() => {
-    setBottomOpenState((prev) => {
-      const next = !prev;
-      commitSessionView(selectedSessionIdRef.current, { bottomOpen: next });
-      return next;
-    });
-  }, [commitSessionView]);
-
-  const setBottomTab = useCallback(
-    (next: SplitRightTab) => {
-      setBottomTabState(next);
-      commitSessionView(selectedSessionIdRef.current, { bottomTab: next });
-    },
-    [commitSessionView]
-  );
-
-  const setBottomRatio = useCallback(
-    (ratio: number) => {
-      setBottomRatioState(ratio);
-      commitSessionView(selectedSessionIdRef.current, { bottomRatio: ratio });
     },
     [commitSessionView]
   );
@@ -452,61 +439,43 @@ export default function App() {
     [commitSessionView]
   );
 
-  const handleApplyLayoutPreset = useCallback(
-    (preset: StageLayoutPreset) => {
-      setActiveTabState(preset.primaryTab);
-      setSplitOpenState(preset.splitOpen);
-      if (preset.rightTab) setRightTabState(preset.rightTab);
-      setBottomOpenState(preset.bottomOpen);
-      if (preset.bottomTab) setBottomTabState(preset.bottomTab);
-      commitSessionView(selectedSessionIdRef.current, {
-        primaryTab: preset.primaryTab,
-        splitOpen: preset.splitOpen,
-        ...(preset.rightTab ? { secondaryTab: preset.rightTab } : {}),
-        bottomOpen: preset.bottomOpen,
-        ...(preset.bottomTab ? { bottomTab: preset.bottomTab } : {}),
-      });
-    },
-    [commitSessionView]
-  );
+  const handleToggleFolderBrowser = useCallback(() => {
+    const sess = selectedSessionRef.current;
+    if (!sess) return;
+    const curTab = aliasLegacyStageTab(activeTabRef.current);
+    const curRight = aliasLegacyRightTab(rightTabRef.current);
 
-  const handleSwapPanes = useCallback(
-    (kind: "primary-right" | "right-bottom") => {
-      if (kind === "right-bottom" && splitOpenRef.current && bottomOpenRef.current) {
-        const prevRight = rightTabRef.current;
-        const prevBottom = bottomTabRef.current;
-        setRightTabState(prevBottom);
-        setBottomTabState(prevRight);
-        commitSessionView(selectedSessionIdRef.current, {
-          secondaryTab: prevBottom,
-          bottomTab: prevRight,
-        });
-        return;
-      }
-      if (kind === "primary-right" && splitOpenRef.current) {
-        if (rightTabRef.current === "chat" || rightTabRef.current === "agent") {
-          const prevPrimary = activeTabRef.current;
-          const prevRight = rightTabRef.current;
-          setActiveTabState(prevRight);
-          setRightTabState(prevPrimary);
-          commitSessionView(selectedSessionIdRef.current, {
-            primaryTab: prevRight,
-            secondaryTab: prevPrimary,
-          });
-        } else if (bottomOpenRef.current) {
-          const prevRight = rightTabRef.current;
-          const prevBottom = bottomTabRef.current;
-          setRightTabState(prevBottom);
-          setBottomTabState(prevRight);
-          commitSessionView(selectedSessionIdRef.current, {
-            secondaryTab: prevBottom,
-            bottomTab: prevRight,
-          });
-        }
-      }
-    },
-    [commitSessionView]
-  );
+    if (splitOpenRef.current && curRight === "files") {
+      setSplitOpenState(false);
+      commitSessionView(sess.id, { splitOpen: false });
+      return;
+    }
+    if (!splitOpenRef.current && curTab === "files") {
+      setActiveTabState("chat");
+      commitSessionView(sess.id, { primaryTab: "chat" });
+      return;
+    }
+
+    const wideEnough =
+      typeof window === "undefined" || window.innerWidth >= 900;
+    if (splitOpenRef.current) {
+      setRightTabState("files");
+      commitSessionView(sess.id, { secondaryTab: "files" });
+    } else if (wideEnough) {
+      const nextPrimary: StageTab = curTab === "agent" ? "agent" : "chat";
+      setActiveTabState(nextPrimary);
+      setRightTabState("files");
+      setSplitOpenState(true);
+      commitSessionView(sess.id, {
+        primaryTab: nextPrimary,
+        secondaryTab: "files",
+        splitOpen: true,
+      });
+    } else {
+      setActiveTabState("files");
+      commitSessionView(sess.id, { primaryTab: "files" });
+    }
+  }, [commitSessionView]);
 
   const setSelectedFilePath = useCallback(
     (path: string | null) => {
@@ -653,13 +622,10 @@ export default function App() {
     const activeId = selectedSessionIdRef.current;
     if (activeId && !userEditedStageRef.current) {
       const view = getSessionViewState(activeId);
-      setActiveTabState(view.primaryTab);
-      setRightTabState(view.secondaryTab);
+      setActiveTabState(aliasLegacyStageTab(view.primaryTab));
+      setRightTabState(aliasLegacyRightTab(view.secondaryTab));
       setSplitOpenState(view.splitOpen);
       setSplitRatioState(view.splitRatio);
-      setBottomOpenState(view.bottomOpen);
-      setBottomTabState(view.bottomTab);
-      setBottomRatioState(view.bottomRatio);
       setTerminalTabsState(view.terminalTabs);
       setActiveTerminalIndexState(view.activeTerminalIndex);
       setSelectedFilePathState(view.previewFilePath);
@@ -686,13 +652,10 @@ export default function App() {
     }
 
     const view = getSessionViewState(selectedSessionId);
-    setActiveTabState(view.primaryTab);
-    setRightTabState(view.secondaryTab);
+    setActiveTabState(aliasLegacyStageTab(view.primaryTab));
+    setRightTabState(aliasLegacyRightTab(view.secondaryTab));
     setSplitOpenState(view.splitOpen);
     setSplitRatioState(view.splitRatio);
-    setBottomOpenState(view.bottomOpen);
-    setBottomTabState(view.bottomTab);
-    setBottomRatioState(view.bottomRatio);
     setTerminalTabsState(view.terminalTabs);
     setActiveTerminalIndexState(view.activeTerminalIndex);
     setSelectedFilePathState(view.previewFilePath);
@@ -724,7 +687,11 @@ export default function App() {
   }, [commitSessionView, jumpToNextAttention]);
 
   const handleOpenStageTab = useCallback(
-    (tab: StageTab) => {
+    (rawTab: StageTab) => {
+      const tab = aliasLegacyStageTab(rawTab);
+      if (rawTab === "lazygit") {
+        setLazygitFocusNonce((n) => n + 1);
+      }
       if (tab === "chat") {
         if (
           splitOpenRef.current &&
@@ -759,7 +726,11 @@ export default function App() {
   );
 
   const handleOpenSplitTab = useCallback(
-    (tab: SplitRightTab) => {
+    (rawTab: SplitRightTab) => {
+      const tab = aliasLegacyRightTab(rawTab);
+      if (rawTab === "lazygit") {
+        setLazygitFocusNonce((n) => n + 1);
+      }
       const primary: StageTab = tab === "chat" ? "agent" : "chat";
       setRightTabState(tab);
       setSplitOpenState(true);
@@ -798,32 +769,53 @@ export default function App() {
     }
   }, [commitSessionView, setActiveTab, setRightTab]);
 
-  const handleOpenLazygit = useCallback(
-    (session: GatoSession) => {
-      const targetView = getSessionViewState(session.id);
-      if (targetView.splitOpen) {
-        commitSessionView(session.id, { secondaryTab: "lazygit" });
-        if (selectedSessionIdRef.current === session.id) {
-          setRightTabState("lazygit");
+  const handleOpenLazygitSession = useCallback(
+    (sessionId: string) => {
+      const targetView = getSessionViewState(sessionId);
+      const curPrimary = aliasLegacyStageTab(targetView.primaryTab);
+      const wideEnough =
+        typeof window === "undefined" || window.innerWidth >= 900;
+      setLazygitFocusNonce((n) => n + 1);
+
+      if (targetView.splitOpen || wideEnough) {
+        const nextPrimary: StageTab = curPrimary === "agent" ? "agent" : "chat";
+        commitSessionView(sessionId, {
+          primaryTab: nextPrimary,
+          secondaryTab: "diff",
+          splitOpen: true,
+        });
+        if (selectedSessionIdRef.current === sessionId) {
+          setActiveTabState(nextPrimary);
+          setRightTabState("diff");
+          setSplitOpenState(true);
         }
       } else {
-        commitSessionView(session.id, { primaryTab: "lazygit" });
-        if (selectedSessionIdRef.current === session.id) {
-          setActiveTabState("lazygit");
+        commitSessionView(sessionId, { primaryTab: "diff" });
+        if (selectedSessionIdRef.current === sessionId) {
+          setActiveTabState("diff");
         }
       }
-      selectSession(session.id);
+      selectSession(sessionId);
     },
     [commitSessionView, selectSession]
+  );
+
+  const handleOpenLazygit = useCallback(
+    (session: GatoSession) => {
+      handleOpenLazygitSession(session.id);
+    },
+    [handleOpenLazygitSession]
   );
 
   const handleToggleLazygit = useCallback(() => {
     const sess = selectedSessionRef.current;
     if (!sess) return;
+    const curTab = aliasLegacyStageTab(activeTabRef.current);
+    const curRight = aliasLegacyRightTab(rightTabRef.current);
 
-    if (splitOpenRef.current && rightTabRef.current === "lazygit") {
+    if (splitOpenRef.current && curRight === "diff") {
       setSplitOpenState(false);
-      if (activeTabRef.current === "lazygit") {
+      if (curTab === "diff") {
         setActiveTabState("chat");
         commitSessionView(sess.id, { splitOpen: false, primaryTab: "chat" });
       } else {
@@ -831,43 +823,38 @@ export default function App() {
       }
       return;
     }
-    if (!splitOpenRef.current && activeTabRef.current === "lazygit") {
+    if (!splitOpenRef.current && curTab === "diff") {
       setActiveTab("chat");
       return;
     }
 
-    if (sess.ssh_host && !sess.remote_machine_host) {
-      notify(
-        "Lazygit is only available for local or synced remote Gato sessions",
-        "info",
-        sess.tool
-      );
-      return;
-    }
+    setLazygitFocusNonce((n) => n + 1);
+
+    const wideEnough =
+      typeof window === "undefined" || window.innerWidth >= 900;
 
     if (splitOpenRef.current) {
-      setRightTab("lazygit");
-    } else if (
-      activeTabRef.current === "chat" ||
-      activeTabRef.current === "agent"
-    ) {
-      setRightTabState("lazygit");
+      setRightTab("diff");
+    } else if (!wideEnough) {
+      setActiveTab("diff");
+    } else if (curTab === "chat" || curTab === "agent") {
+      setRightTabState("diff");
       setSplitOpenState(true);
       commitSessionView(sess.id, {
         splitOpen: true,
-        secondaryTab: "lazygit",
+        secondaryTab: "diff",
       });
     } else {
-      setRightTabState("lazygit");
+      setRightTabState("diff");
       setSplitOpenState(true);
       setActiveTabState("chat");
       commitSessionView(sess.id, {
         primaryTab: "chat",
-        secondaryTab: "lazygit",
+        secondaryTab: "diff",
         splitOpen: true,
       });
     }
-  }, [commitSessionView, notify, setActiveTab, setRightTab]);
+  }, [commitSessionView, setActiveTab, setRightTab]);
 
   const handleOpenFileInSplit = useCallback(
     (path: string) => {
@@ -923,6 +910,37 @@ export default function App() {
   }, []);
 
   const handleOpenChat = useCallback(() => setChatOpen(true), [setChatOpen]);
+  const handleToggleChat = useCallback(
+    () => setChatOpen((prev) => !prev),
+    [setChatOpen]
+  );
+  const handleMarkPeerChatChannelRead = useCallback(
+    (channelKey: string, seq: number) => {
+      markPeerChatChannelRead(channelKey, seq);
+    },
+    []
+  );
+  const handlePeerChatUnreadSummary = useCallback(
+    (summary: AgentChatUnreadSummary) => {
+      setPeerChatSummary((prev) =>
+        prev &&
+        prev.totalUnread === summary.totalUnread &&
+        prev.activePeers === summary.activePeers
+          ? prev
+          : summary
+      );
+    },
+    []
+  );
+  const handleOpenAskAgentFromChat = useCallback(() => {
+    const source =
+      selectedSessionRef.current ??
+      profileSessionsRef.current.find((s) => !s.trashed_at && !s.archived_at) ??
+      null;
+    if (source) {
+      setAskAgentSession(source);
+    }
+  }, []);
   const handleOpenQuickFile = useCallback(() => setQuickFileOpen(true), []);
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
   const handleOpenFontSettings = useCallback(() => setFontSettingsOpen(true), []);
@@ -1082,18 +1100,20 @@ export default function App() {
       id: string,
       meta: { comment?: string | null; workspaceStatus?: string | null }
     ) => {
+      const prevOverride = getLocalSessionMetaOverride(id);
       setLocalSessionMetaOverride(id, {
         comment: meta.comment ?? null,
         workspace_status: meta.workspaceStatus ?? null,
       });
       try {
         await hubIpc.setSessionCheckpointMeta(id, meta);
-        notify("Updated worktree checkpoint metadata", "success");
+        notify("Updated session status & note", "success");
         void refreshSessions();
       } catch (err) {
+        restoreLocalSessionMetaOverride(id, prevOverride);
         notify(
-          `Saved locally (daemon error: ${err instanceof Error ? err.message : String(err)})`,
-          "info"
+          `Could not update status / note: ${err instanceof Error ? err.message : String(err)}`,
+          "error"
         );
       }
     },
@@ -1102,12 +1122,14 @@ export default function App() {
 
   const handleHibernateSession = useCallback(
     async (id: string) => {
+      const prevOverride = getLocalSessionMetaOverride(id);
       setLocalSessionMetaOverride(id, { hibernated: true });
       try {
         await hubIpc.hibernateSession(id);
         notify("Session hibernated — select it anytime to wake", "info");
         void refreshSessions();
       } catch (err) {
+        restoreLocalSessionMetaOverride(id, prevOverride);
         notify(
           `Could not hibernate session: ${err instanceof Error ? err.message : String(err)}`,
           "error"
@@ -1229,7 +1251,16 @@ export default function App() {
               : sel.anchorNode?.parentElement;
           return Boolean(anchorEl?.closest?.('[data-gato-chat-thread="true"]'));
         })();
-      if (vimAction && !yieldCtrlLToChatQuote && !anyModalOpenRef.current) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const typingInsideAgentChat =
+        Boolean(activeEl?.closest?.('[data-testid="agent-chat-drawer"]')) &&
+        isEditableElement(activeEl);
+      if (
+        vimAction &&
+        !yieldCtrlLToChatQuote &&
+        !typingInsideAgentChat &&
+        !anyModalOpenRef.current
+      ) {
         e.preventDefault();
         e.stopPropagation();
 
@@ -1292,8 +1323,8 @@ export default function App() {
         return;
       }
 
-      // Global `Ctrl+G` opens/toggles Lazygit alongside the active dialogue on both
-      // macOS and Linux/Windows (works inside Chat, Agent Chat Drawer, Sidebar, and Terminal).
+      // Global `Ctrl+G` opens/toggles Diff (theme-matched embedded Lazygit) alongside
+      // the active dialogue on ALL sessions (local, synced remote, and unmanaged SSH).
       if (
         !e.isComposing &&
         e.ctrlKey &&
@@ -1305,16 +1336,7 @@ export default function App() {
       ) {
         e.preventDefault();
         e.stopPropagation();
-        const sess = selectedSessionRef.current;
-        if (!sess) return;
-        const canToggleLazygit =
-          !sess.ssh_host ||
-          Boolean(sess.remote_machine_host) ||
-          (splitOpenRef.current && rightTabRef.current === "lazygit") ||
-          (!splitOpenRef.current && activeTabRef.current === "lazygit");
-        if (chatOpenRef.current && canToggleLazygit) {
-          setChatOpen(false);
-        }
+        if (!selectedSessionRef.current) return;
         handleToggleLazygit();
         return;
       }
@@ -1401,13 +1423,14 @@ export default function App() {
         }
         return;
       }
-      if (e.key === "\\" || e.code === "Backslash") {
+      if (key === "e" && e.shiftKey) {
         e.preventDefault();
-        if (e.shiftKey) {
-          handleToggleBottom();
-        } else {
-          handleToggleSplit();
-        }
+        handleToggleFolderBrowser();
+        return;
+      }
+      if ((e.key === "\\" || e.code === "Backslash") && !e.shiftKey) {
+        e.preventDefault();
+        handleToggleSplit();
         return;
       }
       if (key === "1" && !e.shiftKey) {
@@ -1456,7 +1479,7 @@ export default function App() {
     handleJumpToNextAttention,
     handleResetTerminal,
     handleSelectSession,
-    handleToggleBottom,
+    handleToggleFolderBrowser,
     handleToggleLazygit,
     handleToggleRawTerminal,
     handleToggleSplit,
@@ -1470,8 +1493,42 @@ export default function App() {
     if (selectedProfile && selectedProfile !== "all") {
       return selectedProfile;
     }
-    return bootstrapInfo?.default_profile || "default";
-  }, [bootstrapInfo?.default_profile, selectedProfile]);
+    return (
+      selectedSession?.profile ||
+      bootstrapInfo?.default_profile ||
+      "default"
+    );
+  }, [bootstrapInfo?.default_profile, selectedProfile, selectedSession?.profile]);
+
+  // Clear cached unread summary when switching active profile so counts never bleed
+  useEffect(() => {
+    setPeerChatSummary(null);
+  }, [effectiveProfile]);
+
+  const profilePeerChatFallback = useMemo(() => {
+    let unread = 0;
+    let active = false;
+    let livePeers = 0;
+    for (const s of sessions) {
+      if (s.trashed_at) continue;
+      if (effectiveProfile && s.profile && s.profile !== effectiveProfile) continue;
+      if (!s.archived_at && s.status !== "Stopped" && !s.dormant) {
+        livePeers += 1;
+      }
+      if (s.chat_unread > 0) unread += s.chat_unread;
+      if (s.chat_active) active = true;
+    }
+    return { unread, active, livePeers };
+  }, [sessions, effectiveProfile]);
+
+  const resolvedPeerUnreadCount =
+    peerChatSummary !== null
+      ? peerChatSummary.totalUnread
+      : profilePeerChatFallback.unread;
+  const resolvedPeerActivePeers =
+    peerChatSummary !== null
+      ? peerChatSummary.activePeers
+      : profilePeerChatFallback.livePeers;
 
   const existingGroups = useMemo(() => {
     const set = new Set<string>();
@@ -1518,6 +1575,9 @@ export default function App() {
               bootstrapInfo?.config.snooze_duration_minutes ?? 60
             }
             deleteToTrash={bootstrapInfo?.config.delete_to_trash ?? true}
+            unreadIndicatorEnabled={
+              bootstrapInfo?.config.unread_indicator ?? true
+            }
             configLoaded={bootstrapInfo !== null}
             initialInactiveCollapsed={
               bootstrapInfo?.config.inactive_section_collapsed ?? true
@@ -1535,6 +1595,7 @@ export default function App() {
             onOpenChatDrawer={handleOpenChat}
             onOpenContext={setContextSessionTarget}
             onOpenLazygit={handleOpenLazygit}
+            onOpenLazygitSession={handleOpenLazygitSession}
             onStartSession={handleStartSession}
             onStopSession={handleStopSession}
             onArchiveSession={handleArchiveSession}
@@ -1617,11 +1678,13 @@ export default function App() {
             splitOpen={splitOpen}
             rightTab={rightTab}
             splitRatio={splitRatio}
-            bottomOpen={bottomOpen}
-            bottomTab={bottomTab}
-            bottomRatio={bottomRatio}
             terminalTabs={terminalTabs}
             activeTerminalIndex={activeTerminalIndex}
+            lazygitFocusNonce={lazygitFocusNonce}
+            chatOpen={chatOpen}
+            peerChatUnreadCount={resolvedPeerUnreadCount}
+            peerChatActive={profilePeerChatFallback.active}
+            peerChatActivePeers={resolvedPeerActivePeers}
             selectedFilePath={selectedFilePath}
             localhostUrl={localhostUrl}
             detectedPorts={activeDetectedPorts}
@@ -1634,15 +1697,11 @@ export default function App() {
             onToggleSplit={handleToggleSplit}
             onChangeRightTab={setRightTab}
             onChangeSplitRatio={setSplitRatio}
-            onToggleBottom={handleToggleBottom}
-            onChangeBottomTab={setBottomTab}
-            onChangeBottomRatio={setBottomRatio}
-            onApplyLayoutPreset={handleApplyLayoutPreset}
-            onSwapPanes={handleSwapPanes}
             onChangeTerminalTabs={handleChangeTerminalTabs}
+            onToggleFolderBrowser={handleToggleFolderBrowser}
             onSelectFile={setSelectedFilePath}
             onChangeLocalhostUrl={setLocalhostUrl}
-            onOpenChat={handleOpenChat}
+            onOpenChat={handleToggleChat}
             onOpenAskAgent={setAskAgentSession}
             onForkSession={handleForkSession}
             onOpenQuickFile={handleOpenQuickFile}
@@ -1663,6 +1722,31 @@ export default function App() {
           />
         </div>
       </div>
+
+      {/* Native Docked Slack-of-Agents Panel (solid opaque, zero blocking modal scrim) */}
+      {(chatOpen || isTauri) && (
+        <Suspense fallback={null}>
+          <AgentChatDrawer
+            docked={true}
+            open={chatOpen}
+            profile={effectiveProfile}
+            sessions={sessions}
+            activeSessionId={selectedSessionId}
+            chatVersion={chatVersion}
+            wideDrawer={chatDrawerWide}
+            onWideDrawerChange={setChatDrawerWide}
+            readSeqByChannel={peerChatReadSeqByChannel}
+            onMarkChannelRead={handleMarkPeerChatChannelRead}
+            onUnreadSummaryChange={handlePeerChatUnreadSummary}
+            onOpenAskAgent={
+              sessions.length > 1 ? handleOpenAskAgentFromChat : undefined
+            }
+            onClose={() => setChatOpen(false)}
+            onSelectSession={handleSelectSession}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
       {/* Lazy-Loaded Liquid Glass Modals & Agent Chat Drawer */}
       {newSessionOpen && (
@@ -1757,23 +1841,6 @@ export default function App() {
               setAskAgentSession(null);
               setChatOpen(true);
             }}
-            onNotify={notify}
-          />
-        </Suspense>
-      )}
-
-      {chatOpen && (
-        <Suspense fallback={null}>
-          <AgentChatDrawer
-            open={chatOpen}
-            profile={effectiveProfile}
-            sessions={sessions}
-            activeSessionId={selectedSessionId}
-            chatVersion={chatVersion}
-            wideDrawer={chatDrawerWide}
-            onWideDrawerChange={setChatDrawerWide}
-            onClose={() => setChatOpen(false)}
-            onSelectSession={handleSelectSession}
             onNotify={notify}
           />
         </Suspense>
