@@ -580,9 +580,11 @@ describe("AgentChatDrawer component", () => {
       expect(getByTestId("chat-message-3")).toBeTruthy();
     });
 
-    // AI brand avatar for claude (#1) and initial fallback badge ("U") for human (#3)
+    // AI brand avatar for claude (#1) and clean "You" ("Y") badge for human (#3)
     expect(getByTestId("chat-avatar-1").querySelector("img")).toBeTruthy();
-    expect(getByTestId("chat-avatar-3").textContent).toBe("U");
+    expect(getByTestId("chat-avatar-3").textContent).toBe("Y");
+    expect(getByTestId("chat-message-3").textContent).toContain("You");
+    expect(getByTestId("chat-message-3").textContent).not.toContain("[user web]");
 
     // Wide drawer toggle (660px <-> 980px)
     const drawer = getByTestId("agent-chat-drawer");
@@ -658,6 +660,9 @@ describe("AgentChatDrawer component", () => {
       expect(getByTestId("chat-message-1")).toBeTruthy();
     });
 
+    // Switch to the backend DM channel so sends target peer-backend directly
+    fireEvent.click(getByRole("tab", { name: /backend/i }));
+
     const textarea = getByLabelText("Chat message") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "Please check" } });
 
@@ -675,12 +680,13 @@ describe("AgentChatDrawer component", () => {
     fireEvent.click(getByRole("button", { name: /docs\/report\.pdf/i }));
     expect(textarea.value).toBe("Please check docs/report.pdf");
 
-    // Plain Enter sends the message
+    // Plain Enter sends the message to peer-backend with default "ask" kind
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => {
       expect(sendSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           to: "peer-backend",
+          kind: "ask",
           body: "Please check docs/report.pdf",
         }),
       );

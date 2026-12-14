@@ -89,6 +89,7 @@ export interface RichMessageContentProps {
   sshHost?: string;
   onInspectGallery?: (src: string) => void;
   onJumpToMessage?: (seq: number) => void;
+  onMentionClick?: (mention: string, meta?: { shiftKey?: boolean }) => void;
   onOpenFile?: (path: string) => void;
   onNotify?: (message: string, tone?: "info" | "success" | "error") => void;
   resolveMedia?: (
@@ -1340,6 +1341,7 @@ export const RichMessageContent = memo(function RichMessageContent({
   sshHost,
   onInspectGallery,
   onJumpToMessage,
+  onMentionClick,
   onOpenFile,
   onNotify,
   resolveMedia,
@@ -1491,6 +1493,24 @@ export const RichMessageContent = memo(function RichMessageContent({
             return <InlineMath key={idx} tex={node.tex} />;
 
           case "mention":
+            if (onMentionClick) {
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  data-chat-token="mention"
+                  data-chat-mention={node.value}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onMentionClick(node.value, { shiftKey: event.shiftKey });
+                  }}
+                  title={`Open ${node.value} (Shift+click to insert mention)`}
+                  className="inline-flex items-baseline rounded-md border border-[rgb(var(--gato-accent-rgb)/0.38)] bg-[rgb(var(--gato-accent-rgb)/0.14)] px-1 py-0 font-mono text-[0.88em] font-medium text-[var(--gato-branch)] transition-colors hover:border-[rgb(var(--gato-accent-rgb)/0.65)] hover:bg-[rgb(var(--gato-accent-rgb)/0.24)] cursor-pointer"
+                >
+                  {node.value}
+                </button>
+              );
+            }
             return (
               <span
                 key={idx}
@@ -1792,6 +1812,7 @@ export const RichMessageContent = memo(function RichMessageContent({
     [
       handleInspectMedia,
       onJumpToMessage,
+      onMentionClick,
       onNotify,
       onOpenFile,
       sshHost,
