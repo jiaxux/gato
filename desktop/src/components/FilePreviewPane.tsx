@@ -676,7 +676,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
 
   const loadFiles = useCallback(async () => {
     const reqSeq = ++filesReqSeqRef.current;
-    if (session.ssh_host) return;
+    if (session.ssh_host && !session.remote_machine_host) return;
     setLoadingList(true);
     setListError(null);
     try {
@@ -692,7 +692,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
         setLoadingList(false);
       }
     }
-  }, [session.id, session.ssh_host]);
+  }, [session.id, session.ssh_host, session.remote_machine_host]);
 
   // Hydrate per-session file filter, tree visibility, and scroll bookmarks on session switch
   useEffect(() => {
@@ -772,7 +772,11 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
 
   // Probe direct `.pdf` metadata for full-pane <PdfViewer mode="full" />
   useEffect(() => {
-    if (!selectedFilePath || session.ssh_host || selectedMediaKind !== "pdf") {
+    if (
+      !selectedFilePath ||
+      (session.ssh_host && !session.remote_machine_host) ||
+      selectedMediaKind !== "pdf"
+    ) {
       setDirectPdfProbe({ status: "idle" });
       return;
     }
@@ -816,6 +820,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     selectedFilePath,
     selectedMediaKind,
     session.ssh_host,
+    session.remote_machine_host,
     session.project_path,
     session.artifact_dir,
     resolveMedia,
@@ -833,7 +838,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     siblingPdfPath && files.includes(siblingPdfPath)
   );
   useEffect(() => {
-    if (!siblingPdfPath || session.ssh_host) {
+    if (!siblingPdfPath || (session.ssh_host && !session.remote_machine_host)) {
       setSiblingPdfInfo(null);
       return;
     }
@@ -882,6 +887,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     siblingPdfPath,
     siblingListedInFiles,
     session.ssh_host,
+    session.remote_machine_host,
     session.project_path,
     session.artifact_dir,
     resolveMedia,
@@ -1043,7 +1049,11 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
   }, []);
 
   useEffect(() => {
-    if (!selectedFilePath || session.ssh_host || selectedMediaKind !== null) {
+    if (
+      !selectedFilePath ||
+      (session.ssh_host && !session.remote_machine_host) ||
+      selectedMediaKind !== null
+    ) {
       setFileData(null);
       setFileError(null);
       setLoadingFile(false);
@@ -1068,7 +1078,13 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     return () => {
       cancelled = true;
     };
-  }, [session.id, session.ssh_host, selectedFilePath, selectedMediaKind]);
+  }, [
+    session.id,
+    session.ssh_host,
+    session.remote_machine_host,
+    selectedFilePath,
+    selectedMediaKind,
+  ]);
 
   const filteredFiles = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -1169,7 +1185,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = memo(({
     [onNotify, session.tool]
   );
 
-  if (session.ssh_host) {
+  if (session.ssh_host && !session.remote_machine_host) {
     return (
       <div
         className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-2"
