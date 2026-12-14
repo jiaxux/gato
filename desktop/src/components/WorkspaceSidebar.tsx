@@ -23,6 +23,7 @@ import { createPortal } from "react-dom";
 import {
   Archive,
   ArchiveRestore,
+  Bell,
   BellOff,
   Check,
   ChevronDown,
@@ -42,6 +43,7 @@ import {
   Layers,
   Loader2,
   MessageSquare,
+  Moon,
   PanelLeftClose,
   PauseCircle,
   Pencil,
@@ -55,6 +57,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Tag,
   Terminal,
   Trash2,
   X,
@@ -66,6 +69,14 @@ import type {
   ProfileInfo,
   RemoteMachineStatus,
 } from "../lib/ipc";
+import {
+  getSessionMetaOverrideVersion,
+  hubIpc,
+  resolveSessionMeta,
+  setLocalSessionMetaOverride,
+  subscribeSessionMetaOverrides,
+  WORKSPACE_STATUS_PRESETS,
+} from "../lib/ipcHub";
 import {
   canForkSession,
   getSessionTitleColor,
@@ -92,13 +103,16 @@ import {
 import {
   formatRelativeLeftAge,
   formatSessionBookmarkTooltip,
+  getMutedSessionsSnapshot,
   getSessionBookmarkSnapshot,
   getSidebarOrderSnapshot,
   reorderStringList,
   setSidebarGroupOrder,
   setSidebarSessionOrder,
+  subscribeMutedSessions,
   subscribeSessionBookmark,
   subscribeSidebarOrder,
+  toggleSessionMuted,
   type SessionResumeSummaryKind,
 } from "../lib/workspaceState";
 import { isSessionSnoozed } from "../state/useGatoStore";
@@ -265,6 +279,12 @@ export interface WorkspaceSidebarProps {
   onRestoreSession: (id: string) => void;
   onDeleteSession: (id: string, force?: boolean) => void;
   onOpenExternal: (pathOrUrl: string, target: ExternalOpenTarget) => void;
+  onSetCheckpointMeta?: (
+    id: string,
+    meta: { comment?: string | null; workspaceStatus?: string | null }
+  ) => void | Promise<void>;
+  onHibernateSession?: (id: string) => void | Promise<void>;
+  onToggleMuteSession?: (id: string) => void;
 }
 
 type ShelfVariant = "inactive" | "archived" | "trash";
@@ -612,12 +632,57 @@ const StatusIndicator = memo(function StatusIndicator({
   );
 });
 
+function workspaceStatusStyle(status: string): {
+  color: string;
+  borderColor: string;
+  backgroundColor: string;
+} {
+  const norm = status.trim().toLowerCase();
+  if (norm === "ready" || norm === "done" || norm === "approved") {
+    return {
+      color: "var(--gato-running)",
+      borderColor: "rgb(var(--gato-running-rgb) / 0.42)",
+      backgroundColor: "rgb(var(--gato-running-rgb) / 0.14)",
+    };
+  }
+  if (norm === "in-review" || norm === "review") {
+    return {
+      color: "var(--gato-accent)",
+      borderColor: "rgb(var(--gato-accent-rgb) / 0.42)",
+      backgroundColor: "rgb(var(--gato-accent-rgb) / 0.14)",
+    };
+  }
+  if (norm === "blocked" || norm === "needs-fix") {
+    return {
+      color: "var(--gato-error)",
+      borderColor: "rgb(var(--gato-error-rgb) / 0.42)",
+      backgroundColor: "rgb(var(--gato-error-rgb) / 0.14)",
+    };
+  }
+  if (norm === "wip" || norm === "in-progress") {
+    return {
+      color: "var(--gato-waiting)",
+      borderColor: "rgb(var(--gato-waiting-rgb) / 0.42)",
+      backgroundColor: "rgb(var(--gato-waiting-rgb) / 0.14)",
+    };
+  }
+  return {
+    color: "var(--gato-dimmed)",
+    borderColor: "var(--glass-edge)",
+    backgroundColor: "var(--gato-pill-bg)",
+  };
+}
+
 interface SessionCardProps {
   session: GatoSession;
   selected: boolean;
   runningSince: number | undefined;
   gitStatus: GitQuickStatus | undefined;
   snoozed: boolean;
+  muted?: boolean;
+  comment?: string | null;
+  workspaceStatus?: string | null;
+  hibernated?: boolean;
   shelfVariant?: ShelfVariant;
   dragGroupKey?: string;
   isDragging?: boolean;
@@ -635,6 +700,8 @@ interface SessionCardProps {
   onContextMenu: (e: React.MouseEvent, session: GatoSession) => void;
   onOpenChat: () => void;
   onShelfQuickAction: (session: GatoSession, variant: ShelfVariant) => void;
+  onToggleMute?: (id: string) => void;
+  onOpenMetaEditor?: (e: React.MouseEvent, session: GatoSession) => void;
 }
 
 /**
@@ -647,6 +714,10 @@ const SessionCard = memo(function SessionCard({
   runningSince,
   gitStatus,
   snoozed,
+  muted = false,
+  comment = null,
+  workspaceStatus = null,
+  hibernated = false,
   shelfVariant,
   dragGroupKey,
   isDragging = false,
@@ -660,6 +731,8 @@ const SessionCard = memo(function SessionCard({
   onContextMenu,
   onOpenChat,
   onShelfQuickAction,
+  onToggleMute,
+  onOpenMetaEditor,
 }: SessionCardProps) {
   const colorDot =
     session.color && session.color in COLOR_SWATCH_MAP
@@ -892,6 +965,50 @@ const SessionCard = memo(function SessionCard({
             </button>
           ) : null}
 
+          {hibernated && (
+            <span
+              data-testid={isGhost ? undefined : `session-hibernated-badge-${session.id}`}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--glass-edge)] bg-[var(--gato-pill-bg)] px-1.5 py-[1px] font-mono text-[9px] leading-tight text-[var(--gato-dimmed)]"
+              title="Session hibernated — select to wake and resume"
+            >
+              <Moon className="h-2.5 w-2.5 shrink-0 opacity-80" />
+              <span>zzz</span>
+            </span>
+          )}
+
+          {!isGhost && !shelfVariant && onToggleMute && (
+            <button
+              type="button"
+              data-testid={`session-mute-toggle-${session.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleMute(session.id);
+              }}
+              aria-label={
+                muted
+                  ? "Unmute session notifications"
+                  : "Mute session notifications"
+              }
+              aria-pressed={muted}
+              title={
+                muted
+                  ? "Notifications muted — click to unmute"
+                  : "Mute notifications for this session"
+              }
+              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded transition-opacity cursor-pointer ${
+                muted
+                  ? "opacity-90 text-[var(--gato-waiting)] hover:opacity-100"
+                  : "opacity-0 group-hover:opacity-75 focus:opacity-100 hover:opacity-100 text-[var(--gato-dimmed)]"
+              }`}
+            >
+              {muted ? (
+                <BellOff className="h-2.5 w-2.5" />
+              ) : (
+                <Bell className="h-2.5 w-2.5" />
+              )}
+            </button>
+          )}
+
           <StatusIndicator session={session} runningSince={runningSince} />
         </div>
 
@@ -971,6 +1088,49 @@ const SessionCard = memo(function SessionCard({
           </span>
         </div>
 
+        {/* Optional Worktree Checkpoint Status & Comment Badges */}
+        {(workspaceStatus || comment) && (
+          <div className="flex min-w-0 items-center gap-1.5 text-[10px] leading-tight">
+            {workspaceStatus && (
+              <button
+                type="button"
+                data-testid={isGhost ? undefined : `session-status-badge-${session.id}`}
+                onClick={
+                  !isGhost && onOpenMetaEditor
+                    ? (e) => {
+                        e.stopPropagation();
+                        onOpenMetaEditor(e, session);
+                      }
+                    : undefined
+                }
+                className="inline-flex shrink-0 items-center rounded-full border px-1.5 py-[1px] font-mono text-[9.5px] font-medium leading-none cursor-pointer"
+                style={workspaceStatusStyle(workspaceStatus)}
+                title={`Worktree status: ${workspaceStatus} (click to edit)`}
+              >
+                {workspaceStatus}
+              </button>
+            )}
+            {comment && (
+              <button
+                type="button"
+                data-testid={isGhost ? undefined : `session-comment-${session.id}`}
+                onClick={
+                  !isGhost && onOpenMetaEditor
+                    ? (e) => {
+                        e.stopPropagation();
+                        onOpenMetaEditor(e, session);
+                      }
+                    : undefined
+                }
+                className="min-w-0 truncate text-left text-[10px] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
+                title={`${comment} (click to edit note)`}
+              >
+                {comment}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Line 3 (leaf-isolated): Quiet last-left-off bookmark for unselected cards */}
         <SessionResumeLine sessionId={session.id} selected={selected} />
       </div>
@@ -982,6 +1142,14 @@ interface ContextMenuState {
   session: GatoSession;
   x: number;
   y: number;
+}
+
+interface MetaEditorState {
+  session: GatoSession;
+  x: number;
+  y: number;
+  workspaceStatus: string;
+  comment: string;
 }
 
 export const WorkspaceSidebar = memo(function WorkspaceSidebar({
@@ -1025,6 +1193,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onRestoreSession,
   onDeleteSession,
   onOpenExternal,
+  onSetCheckpointMeta,
+  onHibernateSession,
+  onToggleMuteSession,
 }: WorkspaceSidebarProps) {
   const [search, setSearch] = useState("");
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
@@ -1061,6 +1232,24 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     getSidebarOrderSnapshot,
     getSidebarOrderSnapshot
   );
+
+  const mutedSessions = useSyncExternalStore(
+    subscribeMutedSessions,
+    getMutedSessionsSnapshot,
+    getMutedSessionsSnapshot
+  );
+
+  // Subscribe to optimistic local checkpoint metadata & hibernation edits
+  const metaVersion = useSyncExternalStore(
+    subscribeSessionMetaOverrides,
+    getSessionMetaOverrideVersion,
+    getSessionMetaOverrideVersion
+  );
+  void metaVersion;
+
+  const [metaEditor, setMetaEditor] = useState<MetaEditorState | null>(null);
+  const [savingMeta, setSavingMeta] = useState(false);
+  const metaEditorRef = useRef<HTMLDivElement | null>(null);
 
   // Smooth 120fps pointer-event drag-and-drop state (macOS WKWebView safe, 5px threshold)
   const [activeDrag, setActiveDrag] = useState<{
@@ -1247,18 +1436,21 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     }
   }, []);
 
-  // Filter sessions by search query
+  // Filter sessions by search query (including worktree status & checkpoint note)
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return sessions;
     return sessions.filter((s) => {
+      const meta = resolveSessionMeta(s);
       return (
         s.title.toLowerCase().includes(q) ||
         s.tool.toLowerCase().includes(q) ||
         s.project_path.toLowerCase().includes(q) ||
         (s.branch && s.branch.toLowerCase().includes(q)) ||
         (s.ssh_host && s.ssh_host.toLowerCase().includes(q)) ||
-        (s.group_path && s.group_path.toLowerCase().includes(q))
+        (s.group_path && s.group_path.toLowerCase().includes(q)) ||
+        (meta.workspaceStatus && meta.workspaceStatus.toLowerCase().includes(q)) ||
+        (meta.comment && meta.comment.toLowerCase().includes(q))
       );
     });
   }, [search, sessions]);
@@ -1520,6 +1712,106 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   }, [ctxMenu]);
 
   const closeMenu = useCallback(() => setCtxMenu(null), []);
+
+  const handleToggleMute = useCallback(
+    (sessionId: string) => {
+      if (onToggleMuteSession) {
+        onToggleMuteSession(sessionId);
+      } else {
+        toggleSessionMuted(sessionId);
+      }
+    },
+    [onToggleMuteSession]
+  );
+
+  const openMetaEditor = useCallback(
+    (pos: { x: number; y: number }, session: GatoSession) => {
+      const meta = resolveSessionMeta(session);
+      setMetaEditor({
+        session,
+        x: pos.x,
+        y: pos.y,
+        workspaceStatus: meta.workspaceStatus ?? "",
+        comment: meta.comment ?? "",
+      });
+    },
+    []
+  );
+
+  const handleOpenMetaEditorFromCard = useCallback(
+    (e: React.MouseEvent, session: GatoSession) => {
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      openMetaEditor({ x: rect.left, y: rect.bottom + 6 }, session);
+    },
+    [openMetaEditor]
+  );
+
+  const handleSaveMetaEditor = useCallback(async () => {
+    if (!metaEditor) return;
+    const sid = metaEditor.session.id;
+    const nextComment = metaEditor.comment.trim() || null;
+    const nextStatus = metaEditor.workspaceStatus.trim() || null;
+    setSavingMeta(true);
+    setLocalSessionMetaOverride(sid, {
+      comment: nextComment,
+      workspace_status: nextStatus,
+    });
+    try {
+      if (onSetCheckpointMeta) {
+        await onSetCheckpointMeta(sid, {
+          comment: nextComment,
+          workspaceStatus: nextStatus,
+        });
+      } else {
+        await hubIpc
+          .setSessionCheckpointMeta(sid, {
+            comment: nextComment,
+            workspaceStatus: nextStatus,
+          })
+          .catch(() => {});
+      }
+    } finally {
+      setSavingMeta(false);
+      setMetaEditor(null);
+    }
+  }, [metaEditor, onSetCheckpointMeta]);
+
+  const handleHibernateAction = useCallback(
+    async (session: GatoSession) => {
+      setLocalSessionMetaOverride(session.id, { hibernated: true });
+      if (onHibernateSession) {
+        await onHibernateSession(session.id);
+      } else {
+        await hubIpc.hibernateSession(session.id).catch(() => {});
+      }
+    },
+    [onHibernateSession]
+  );
+
+  // Outside click & Escape closes checkpoint metadata popover
+  useEffect(() => {
+    if (!metaEditor) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        metaEditorRef.current &&
+        !metaEditorRef.current.contains(e.target as Node)
+      ) {
+        setMetaEditor(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMetaEditor(null);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [metaEditor]);
 
   const toggleGroup = useCallback((name: string) => {
     if (suppressNextClickRef.current) {
@@ -2269,6 +2561,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       ? (dragOffsetsById?.get(s.id) ?? 0)
       : 0;
 
+    const meta = resolveSessionMeta(s);
+
     return (
       <SessionCard
         key={s.id}
@@ -2277,6 +2571,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         runningSince={runningSince}
         gitStatus={gitStatusBySessionId[s.id]}
         snoozed={snoozed}
+        muted={mutedSessions.has(s.id)}
+        comment={meta.comment}
+        workspaceStatus={meta.workspaceStatus}
+        hibernated={meta.hibernated}
         shelfVariant={shelfVariant}
         dragGroupKey={effectiveDragGroup}
         isDragging={isDragging}
@@ -2288,6 +2586,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         onContextMenu={openContextMenu}
         onOpenChat={onOpenChatDrawer}
         onShelfQuickAction={handleShelfQuickAction}
+        onToggleMute={handleToggleMute}
+        onOpenMetaEditor={handleOpenMetaEditorFromCard}
       />
     );
   };
@@ -2781,14 +3081,25 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   }}
                 />
               ) : (
-                <MenuItem
-                  icon={<Square className="h-3.5 w-3.5" />}
-                  label="Stop Session"
-                  onClick={() => {
-                    closeMenu();
-                    onStopSession(ctxMenu.session.id);
-                  }}
-                />
+                <>
+                  <MenuItem
+                    icon={<Moon className="h-3.5 w-3.5" />}
+                    label="Sleep / Hibernate session"
+                    onClick={() => {
+                      const target = ctxMenu.session;
+                      closeMenu();
+                      void handleHibernateAction(target);
+                    }}
+                  />
+                  <MenuItem
+                    icon={<Square className="h-3.5 w-3.5" />}
+                    label="Stop Session"
+                    onClick={() => {
+                      closeMenu();
+                      onStopSession(ctxMenu.session.id);
+                    }}
+                  />
+                </>
               ))}
 
             <MenuItem
@@ -2799,6 +3110,40 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 onOpenRename(ctxMenu.session);
               }}
             />
+
+            {!ctxMenu.session.trashed_at && (
+              <>
+                <MenuItem
+                  icon={<Tag className="h-3.5 w-3.5" />}
+                  label="Set status / note…"
+                  onClick={() => {
+                    const target = ctxMenu.session;
+                    const pos = { x: menuPos.left, y: menuPos.top };
+                    closeMenu();
+                    openMetaEditor(pos, target);
+                  }}
+                />
+                <MenuItem
+                  icon={
+                    mutedSessions.has(ctxMenu.session.id) ? (
+                      <Bell className="h-3.5 w-3.5" />
+                    ) : (
+                      <BellOff className="h-3.5 w-3.5" />
+                    )
+                  }
+                  label={
+                    mutedSessions.has(ctxMenu.session.id)
+                      ? "Unmute notifications"
+                      : "Mute notifications"
+                  }
+                  onClick={() => {
+                    const targetId = ctxMenu.session.id;
+                    closeMenu();
+                    handleToggleMute(targetId);
+                  }}
+                />
+              </>
+            )}
 
             <MenuDivider />
 
@@ -3072,6 +3417,127 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 onOpenChatDrawer();
               }}
             />
+          </div>,
+          document.body
+        )}
+
+      {/* Quick Inline Worktree Checkpoint Status & Note Editor Popover */}
+      {metaEditor &&
+        createPortal(
+          <div
+            ref={metaEditorRef}
+            role="dialog"
+            aria-label="Edit worktree checkpoint status and note"
+            data-testid="checkpoint-meta-popover"
+            className="liquid-glass-menu fixed z-[60] w-68 rounded-2xl p-3 text-xs text-[var(--gato-text)] space-y-2.5"
+            style={{
+              left: Math.min(
+                Math.max(10, metaEditor.x),
+                Math.max(10, (typeof window !== "undefined" ? window.innerWidth : 1024) - 290)
+              ),
+              top: Math.min(
+                Math.max(10, metaEditor.y),
+                Math.max(10, (typeof window !== "undefined" ? window.innerHeight : 768) - 240)
+              ),
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate font-semibold text-[11.5px] text-[var(--gato-text)]">
+                Worktree Checkpoint · {metaEditor.session.title}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMetaEditor(null)}
+                aria-label="Close checkpoint editor"
+                className="rounded p-0.5 text-[var(--gato-hint)] hover:text-[var(--gato-text)] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--gato-hint)]">
+                Status badge
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {WORKSPACE_STATUS_PRESETS.map((preset) => {
+                  const active = metaEditor.workspaceStatus === preset.value;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        setMetaEditor((prev) =>
+                          prev ? { ...prev, workspaceStatus: preset.value } : null
+                        )
+                      }
+                      className={`rounded-full border px-2 py-0.5 font-mono text-[10px] cursor-pointer transition-colors ${
+                        active
+                          ? "border-[var(--gato-accent)] bg-[rgb(var(--gato-accent-rgb)/0.2)] text-[var(--gato-text)]"
+                          : "border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)]"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                type="text"
+                value={metaEditor.workspaceStatus}
+                onChange={(e) =>
+                  setMetaEditor((prev) =>
+                    prev ? { ...prev, workspaceStatus: e.target.value } : null
+                  )
+                }
+                placeholder="Custom status (e.g. in-review, blocked, ready)"
+                aria-label="Worktree status"
+                className="w-full rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-input-bg)] px-2.5 py-1 font-mono text-[11px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] focus:border-[var(--gato-accent)] focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--gato-hint)]">
+                Note / Comment
+              </div>
+              <input
+                type="text"
+                value={metaEditor.comment}
+                onChange={(e) =>
+                  setMetaEditor((prev) =>
+                    prev ? { ...prev, comment: e.target.value } : null
+                  )
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSaveMetaEditor();
+                  }
+                }}
+                placeholder="Short checkpoint note…"
+                aria-label="Worktree checkpoint note"
+                className="w-full rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-input-bg)] px-2.5 py-1.5 text-[11.5px] text-[var(--gato-text)] placeholder:text-[var(--gato-hint)] focus:border-[var(--gato-accent)] focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-1.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setMetaEditor(null)}
+                className="rounded-lg border border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2.5 py-1 text-[11px] text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingMeta}
+                onClick={() => void handleSaveMetaEditor()}
+                data-testid="save-checkpoint-meta-btn"
+                className="rounded-lg border border-[rgb(var(--gato-accent-rgb)/0.5)] bg-[rgb(var(--gato-accent-rgb)/0.22)] px-2.5 py-1 text-[11px] font-medium text-[var(--gato-text)] hover:opacity-90 cursor-pointer disabled:opacity-50"
+              >
+                {savingMeta ? "Saving…" : "Save"}
+              </button>
+            </div>
           </div>,
           document.body
         )}

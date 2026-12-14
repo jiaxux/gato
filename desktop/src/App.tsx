@@ -7,8 +7,21 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, Info, X, Zap } from "lucide-react";
 import type { ExternalOpenTarget, GatoSession } from "./lib/ipc";
+import {
+  dispatchNewSessionWithFiles,
+  dispatchResetTerminal,
+  GATO_NEW_SESSION_WITH_FILES_EVENT,
+  hubIpc,
+  loadSelectedNotificationSound,
+  saveSelectedNotificationSound,
+  setLocalSessionMetaOverride,
+  shouldPlayNotificationSound,
+  type CaffeinateStatus,
+  type NewSessionWithFilesEventDetail,
+  type SessionTransitionSnapshot,
+} from "./lib/ipcHub";
 import {
   getToolIconPath,
   type SplitRightTab,
@@ -21,9 +34,11 @@ import {
   flushWorkspaceState,
   getGlobalLayoutState,
   getSessionViewState,
+  isSessionMuted,
   loadWorkspaceState,
   patchGlobalLayout,
   patchSessionViewState,
+  toggleSessionMuted,
   type SessionViewPatch,
   type WorkspaceState,
 } from "./lib/workspaceState";
@@ -38,7 +53,8 @@ import {
 } from "./lib/vimNavigation";
 import { useGatoStore } from "./state/useGatoStore";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
-import { MainStage } from "./components/MainStage";
+import { MainStage, type StageLayoutPreset } from "./components/MainStage";
+import type { ControlCenterTab } from "./components/modals/ControlCenterModal";
 import {
   RicoCompanionOverlay,
   loadSavedRicoForever,
@@ -89,6 +105,16 @@ const FontSettingsModal = lazy(() =>
 const RemoteMachinesModal = lazy(() =>
   import("./components/modals/RemoteMachinesModal").then((m) => ({
     default: m.RemoteMachinesModal,
+  }))
+);
+const ShortcutsModal = lazy(() =>
+  import("./components/modals/ShortcutsModal").then((m) => ({
+    default: m.ShortcutsModal,
+  }))
+);
+const ControlCenterModal = lazy(() =>
+  import("./components/modals/ControlCenterModal").then((m) => ({
+    default: m.ControlCenterModal,
   }))
 );
 
@@ -236,6 +262,21 @@ export default function App() {
   const [splitRatio, setSplitRatioState] = useState<number>(
     () => initialView.splitRatio
   );
+  const [bottomOpen, setBottomOpenState] = useState<boolean>(
+    () => initialView.bottomOpen
+  );
+  const [bottomTab, setBottomTabState] = useState<SplitRightTab>(
+    () => initialView.bottomTab
+  );
+  const [bottomRatio, setBottomRatioState] = useState<number>(
+    () => initialView.bottomRatio
+  );
+  const [terminalTabs, setTerminalTabsState] = useState<number[]>(
+    () => initialView.terminalTabs
+  );
+  const [activeTerminalIndex, setActiveTerminalIndexState] = useState<number>(
+    () => initialView.activeTerminalIndex
+  );
   const [selectedFilePath, setSelectedFilePathState] = useState<string | null>(
     () => initialView.previewFilePath
   );
@@ -246,6 +287,7 @@ export default function App() {
   // Modals & Drawers state
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionRemote, setNewSessionRemote] = useState(false);
+  const [pendingNewSessionFiles, setPendingNewSessionFiles] = useState<string[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [quickFileOpen, setQuickFileOpen] = useState(false);
   const [chatOpen, setChatOpenState] = useState<boolean>(
@@ -265,6 +307,27 @@ export default function App() {
     useState<GatoSession | null>(null);
   const [fontSettingsOpen, setFontSettingsOpen] = useState(false);
   const [remoteMachinesOpen, setRemoteMachinesOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [controlCenterOpen, setControlCenterOpen] = useState(false);
+  const [controlCenterTab, setControlCenterTab] =
+    useState<ControlCenterTab>("settings");
+  const [activityJumpOpen, setActivityJumpOpen] = useState(false);
+
+  // Desktop Polish: Caffeinate & Notification Sounds state
+  const [caffeinateStatus, setCaffeinateStatus] = useState<CaffeinateStatus>({
+    enabled: false,
+    active: false,
+  });
+  const [caffeinateBusy, setCaffeinateBusy] = useState(false);
+  const [selectedSound, setSelectedSound] = useState<string>(() =>
+    loadSelectedNotificationSound()
+  );
+  const selectedSoundRef = useRef(selectedSound);
+  selectedSoundRef.current = selectedSound;
+  const prevSoundStatusMapRef = useRef<Map<string, SessionTransitionSnapshot>>(
+    new Map()
+  );
+  const soundBaselineReadyRef = useRef(false);
 
   const dragStartRef = useRef<{ x: number; width: number } | null>(null);
   const latestSidebarWidthRef = useRef<number>(sidebarWidth);
@@ -273,6 +336,10 @@ export default function App() {
   // Refs for stable callbacks & global keydown listener (no teardown/re-bind churn)
   const splitOpenRef = useRef(splitOpen);
   splitOpenRef.current = splitOpen;
+  const bottomOpenRef = useRef(bottomOpen);
+  bottomOpenRef.current = bottomOpen;
+  const bottomTabRef = useRef(bottomTab);
+  bottomTabRef.current = bottomTab;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const rightTabRef = useRef(rightTab);
@@ -297,7 +364,10 @@ export default function App() {
     renameSessionTarget !== null ||
     contextSessionTarget !== null ||
     fontSettingsOpen ||
-    remoteMachinesOpen;
+    remoteMachinesOpen ||
+    shortcutsOpen ||
+    controlCenterOpen ||
+    activityJumpOpen;
   const anyModalOpenRef = useRef(false);
   anyModalOpenRef.current = blockingModalOpenRef.current || chatOpen;
 
@@ -342,6 +412,98 @@ export default function App() {
     (ratio: number) => {
       setSplitRatioState(ratio);
       commitSessionView(selectedSessionIdRef.current, { splitRatio: ratio });
+    },
+    [commitSessionView]
+  );
+
+  const handleToggleBottom = useCallback(() => {
+    setBottomOpenState((prev) => {
+      const next = !prev;
+      commitSessionView(selectedSessionIdRef.current, { bottomOpen: next });
+      return next;
+    });
+  }, [commitSessionView]);
+
+  const setBottomTab = useCallback(
+    (next: SplitRightTab) => {
+      setBottomTabState(next);
+      commitSessionView(selectedSessionIdRef.current, { bottomTab: next });
+    },
+    [commitSessionView]
+  );
+
+  const setBottomRatio = useCallback(
+    (ratio: number) => {
+      setBottomRatioState(ratio);
+      commitSessionView(selectedSessionIdRef.current, { bottomRatio: ratio });
+    },
+    [commitSessionView]
+  );
+
+  const handleChangeTerminalTabs = useCallback(
+    (tabs: number[], activeIndex: number) => {
+      setTerminalTabsState(tabs);
+      setActiveTerminalIndexState(activeIndex);
+      commitSessionView(selectedSessionIdRef.current, {
+        terminalTabs: tabs,
+        activeTerminalIndex: activeIndex,
+      });
+    },
+    [commitSessionView]
+  );
+
+  const handleApplyLayoutPreset = useCallback(
+    (preset: StageLayoutPreset) => {
+      setActiveTabState(preset.primaryTab);
+      setSplitOpenState(preset.splitOpen);
+      if (preset.rightTab) setRightTabState(preset.rightTab);
+      setBottomOpenState(preset.bottomOpen);
+      if (preset.bottomTab) setBottomTabState(preset.bottomTab);
+      commitSessionView(selectedSessionIdRef.current, {
+        primaryTab: preset.primaryTab,
+        splitOpen: preset.splitOpen,
+        ...(preset.rightTab ? { secondaryTab: preset.rightTab } : {}),
+        bottomOpen: preset.bottomOpen,
+        ...(preset.bottomTab ? { bottomTab: preset.bottomTab } : {}),
+      });
+    },
+    [commitSessionView]
+  );
+
+  const handleSwapPanes = useCallback(
+    (kind: "primary-right" | "right-bottom") => {
+      if (kind === "right-bottom" && splitOpenRef.current && bottomOpenRef.current) {
+        const prevRight = rightTabRef.current;
+        const prevBottom = bottomTabRef.current;
+        setRightTabState(prevBottom);
+        setBottomTabState(prevRight);
+        commitSessionView(selectedSessionIdRef.current, {
+          secondaryTab: prevBottom,
+          bottomTab: prevRight,
+        });
+        return;
+      }
+      if (kind === "primary-right" && splitOpenRef.current) {
+        if (rightTabRef.current === "chat" || rightTabRef.current === "agent") {
+          const prevPrimary = activeTabRef.current;
+          const prevRight = rightTabRef.current;
+          setActiveTabState(prevRight);
+          setRightTabState(prevPrimary);
+          commitSessionView(selectedSessionIdRef.current, {
+            primaryTab: prevRight,
+            secondaryTab: prevPrimary,
+          });
+        } else if (bottomOpenRef.current) {
+          const prevRight = rightTabRef.current;
+          const prevBottom = bottomTabRef.current;
+          setRightTabState(prevBottom);
+          setBottomTabState(prevRight);
+          commitSessionView(selectedSessionIdRef.current, {
+            secondaryTab: prevBottom,
+            bottomTab: prevRight,
+          });
+        }
+      }
     },
     [commitSessionView]
   );
@@ -495,6 +657,11 @@ export default function App() {
       setRightTabState(view.secondaryTab);
       setSplitOpenState(view.splitOpen);
       setSplitRatioState(view.splitRatio);
+      setBottomOpenState(view.bottomOpen);
+      setBottomTabState(view.bottomTab);
+      setBottomRatioState(view.bottomRatio);
+      setTerminalTabsState(view.terminalTabs);
+      setActiveTerminalIndexState(view.activeTerminalIndex);
       setSelectedFilePathState(view.previewFilePath);
       setLocalhostUrlState(view.localhostUrl);
     }
@@ -523,6 +690,11 @@ export default function App() {
     setRightTabState(view.secondaryTab);
     setSplitOpenState(view.splitOpen);
     setSplitRatioState(view.splitRatio);
+    setBottomOpenState(view.bottomOpen);
+    setBottomTabState(view.bottomTab);
+    setBottomRatioState(view.bottomRatio);
+    setTerminalTabsState(view.terminalTabs);
+    setActiveTerminalIndexState(view.activeTerminalIndex);
     setSelectedFilePathState(view.previewFilePath);
     setLocalhostUrlState(view.localhostUrl);
   }, [selectedSessionId]);
@@ -754,6 +926,196 @@ export default function App() {
   const handleOpenQuickFile = useCallback(() => setQuickFileOpen(true), []);
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
   const handleOpenFontSettings = useCallback(() => setFontSettingsOpen(true), []);
+  const handleOpenControlCenter = useCallback((tab: ControlCenterTab = "settings") => {
+    setControlCenterTab(tab);
+    setControlCenterOpen(true);
+  }, []);
+  const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
+  const handleResetTerminal = useCallback(() => {
+    const sess = selectedSessionRef.current;
+    if (!sess) return;
+    dispatchResetTerminal(sess.id);
+    notify("Reset terminal modes", "info", sess.tool);
+  }, [notify]);
+
+  // Hydrate Caffeinate & Notification Sound preference on boot
+  useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    void hubIpc
+      .getCaffeinateStatus()
+      .then((st) => {
+        if (!cancelled && st) setCaffeinateStatus(st);
+      })
+      .catch(() => {});
+    void hubIpc
+      .listNotificationSounds()
+      .then((res) => {
+        if (!cancelled && res?.selected && !selectedSoundRef.current) {
+          setSelectedSound(res.selected);
+          saveSelectedNotificationSound(res.selected);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isTauri]);
+
+  const handleToggleCaffeinate = useCallback(() => {
+    const nextEnabled = !caffeinateStatus.enabled;
+    setCaffeinateBusy(true);
+    setCaffeinateStatus((prev) => ({ ...prev, enabled: nextEnabled }));
+    void hubIpc
+      .setCaffeinateEnabled(nextEnabled)
+      .then((res) => {
+        if (res) setCaffeinateStatus(res);
+        notify(
+          nextEnabled
+            ? "Keep-awake enabled (Caffeinate)"
+            : "Keep-awake disabled",
+          "info"
+        );
+      })
+      .catch((err) => {
+        notify(
+          `Caffeinate toggle failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      })
+      .finally(() => {
+        setCaffeinateBusy(false);
+      });
+  }, [caffeinateStatus.enabled, notify]);
+
+  const handleSelectedSoundChange = useCallback((sound: string) => {
+    setSelectedSound(sound);
+    saveSelectedNotificationSound(sound);
+  }, []);
+
+  // Play custom AoE notification sound on Waiting / Done / Error transitions unless session is muted
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    const prevMap = prevSoundStatusMapRef.current;
+    if (!soundBaselineReadyRef.current) {
+      const seed = new Map<string, SessionTransitionSnapshot>();
+      for (const s of sessions) {
+        seed.set(s.id, { status: s.status, swarmActive: Boolean(s.swarm_active) });
+      }
+      prevSoundStatusMapRef.current = seed;
+      soundBaselineReadyRef.current = true;
+      return;
+    }
+
+    let triggeredSound = false;
+    const nextMap = new Map<string, SessionTransitionSnapshot>();
+    for (const s of sessions) {
+      const prev = prevMap.get(s.id);
+      if (
+        !triggeredSound &&
+        shouldPlayNotificationSound(prev, s, {
+          muted: isSessionMuted(s.id),
+          sound: selectedSoundRef.current,
+        })
+      ) {
+        triggeredSound = true;
+        void hubIpc
+          .playNotificationSound(selectedSoundRef.current || undefined)
+          .catch(() => {});
+      }
+      nextMap.set(s.id, { status: s.status, swarmActive: Boolean(s.swarm_active) });
+    }
+    prevSoundStatusMapRef.current = nextMap;
+  }, [sessions]);
+
+  // Listen for empty-stage / native OS file drop to open NewSessionModal pre-populated with files
+  useEffect(() => {
+    const onNewSessionWithFiles = (ev: Event) => {
+      const detail = (ev as CustomEvent<NewSessionWithFilesEventDetail>).detail;
+      if (!detail || detail.replayed) return;
+      const paths = Array.isArray(detail.paths)
+        ? detail.paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        : [];
+      setPendingNewSessionFiles(paths);
+      setNewSessionRemote(false);
+      setNewSessionOpen(true);
+      void ensureCreationMetadata();
+      if (paths.length > 0) {
+        notify(
+          `Opening New Session with ${paths.length} dropped file${paths.length === 1 ? "" : "s"}`,
+          "info"
+        );
+      }
+    };
+    window.addEventListener(GATO_NEW_SESSION_WITH_FILES_EVENT, onNewSessionWithFiles);
+    return () => {
+      window.removeEventListener(
+        GATO_NEW_SESSION_WITH_FILES_EVENT,
+        onNewSessionWithFiles
+      );
+    };
+  }, [ensureCreationMetadata, notify]);
+
+  // Replay dropped file paths after lazy NewSessionModal mounts so it captures them reliably
+  useEffect(() => {
+    if (!newSessionOpen || pendingNewSessionFiles.length === 0) return;
+    const paths = pendingNewSessionFiles;
+    const timer = window.setTimeout(() => {
+      dispatchNewSessionWithFiles(paths, true);
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [newSessionOpen, pendingNewSessionFiles]);
+
+  const handleToggleMuteSession = useCallback(
+    (id: string) => {
+      const nowMuted = toggleSessionMuted(id);
+      notify(
+        nowMuted ? "Session notifications muted" : "Session notifications unmuted",
+        "info"
+      );
+    },
+    [notify]
+  );
+
+  const handleSetCheckpointMeta = useCallback(
+    async (
+      id: string,
+      meta: { comment?: string | null; workspaceStatus?: string | null }
+    ) => {
+      setLocalSessionMetaOverride(id, {
+        comment: meta.comment ?? null,
+        workspace_status: meta.workspaceStatus ?? null,
+      });
+      try {
+        await hubIpc.setSessionCheckpointMeta(id, meta);
+        notify("Updated worktree checkpoint metadata", "success");
+        void refreshSessions();
+      } catch (err) {
+        notify(
+          `Saved locally (daemon error: ${err instanceof Error ? err.message : String(err)})`,
+          "info"
+        );
+      }
+    },
+    [notify, refreshSessions]
+  );
+
+  const handleHibernateSession = useCallback(
+    async (id: string) => {
+      setLocalSessionMetaOverride(id, { hibernated: true });
+      try {
+        await hubIpc.hibernateSession(id);
+        notify("Session hibernated — select it anytime to wake", "info");
+        void refreshSessions();
+      } catch (err) {
+        notify(
+          `Could not hibernate session: ${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      }
+    },
+    [notify, refreshSessions]
+  );
   const handleOpenRemoteMachines = useCallback(() => {
     setRemoteMachinesOpen(true);
   }, []);
@@ -957,6 +1319,54 @@ export default function App() {
         return;
       }
 
+      // `?` opens the searchable Keyboard Shortcuts cheatsheet when not typing
+      if (
+        !e.isComposing &&
+        e.key === "?" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !blockingModalOpenRef.current &&
+        !isEditableElement(document.activeElement) &&
+        !(document.activeElement as HTMLElement | null)?.classList?.contains(
+          "xterm-helper-textarea"
+        )
+      ) {
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+
+      // Quick Jump (`Cmd+Alt+1..9` on macOS, `Ctrl+Alt+1..9` on Linux/Windows)
+      // and Reset Terminal (`Cmd/Ctrl+Alt+R`)
+      const altMod = isMac
+        ? e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey
+        : e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey;
+      if (altMod && !e.isComposing) {
+        const digitMatch = /^Digit([1-9])$/.exec(e.code) ?? /^([1-9])$/.exec(e.key);
+        if (digitMatch) {
+          e.preventDefault();
+          const targetIdx = Number.parseInt(digitMatch[1]!, 10) - 1;
+          const orderedIds = getOrderedSidebarSessionIds(profileSessionsRef.current);
+          const fallbackIds =
+            orderedIds.length > 0
+              ? orderedIds
+              : profileSessionsRef.current
+                  .filter((s) => !s.trashed_at && !s.archived_at)
+                  .map((s) => s.id);
+          const targetId = fallbackIds[targetIdx];
+          if (targetId) {
+            handleSelectSession(targetId);
+          }
+          return;
+        }
+        if (e.code === "KeyR" || e.key.toLowerCase() === "r") {
+          e.preventDefault();
+          handleResetTerminal();
+          return;
+        }
+      }
+
       const mod = isMac
         ? e.metaKey && !e.ctrlKey && !e.altKey
         : e.ctrlKey && !e.metaKey && !e.altKey;
@@ -974,6 +1384,11 @@ export default function App() {
         setPaletteOpen((v) => !v);
         return;
       }
+      if (key === "j" && e.shiftKey) {
+        e.preventDefault();
+        setActivityJumpOpen((v) => !v);
+        return;
+      }
       if (key === "y") {
         e.preventDefault();
         setChatOpen((v) => !v);
@@ -986,9 +1401,13 @@ export default function App() {
         }
         return;
       }
-      if (e.key === "\\") {
+      if (e.key === "\\" || e.code === "Backslash") {
         e.preventDefault();
-        handleToggleSplit();
+        if (e.shiftKey) {
+          handleToggleBottom();
+        } else {
+          handleToggleSplit();
+        }
         return;
       }
       if (key === "1" && !e.shiftKey) {
@@ -1020,9 +1439,13 @@ export default function App() {
         toggleSidebar();
         return;
       }
-      if (key === "," && !e.shiftKey) {
+      if (key === "," || e.code === "Comma") {
         e.preventDefault();
-        setFontSettingsOpen((v) => !v);
+        if (e.shiftKey) {
+          setFontSettingsOpen((v) => !v);
+        } else {
+          setControlCenterOpen((v) => !v);
+        }
       }
     };
 
@@ -1031,7 +1454,9 @@ export default function App() {
   }, [
     commitSessionView,
     handleJumpToNextAttention,
+    handleResetTerminal,
     handleSelectSession,
+    handleToggleBottom,
     handleToggleLazygit,
     handleToggleRawTerminal,
     handleToggleSplit,
@@ -1123,6 +1548,9 @@ export default function App() {
             onRestoreSession={handleRestoreSession}
             onDeleteSession={handleDeleteSession}
             onOpenExternal={handleOpenExternal}
+            onSetCheckpointMeta={handleSetCheckpointMeta}
+            onHibernateSession={handleHibernateSession}
+            onToggleMuteSession={handleToggleMuteSession}
           />
 
           {/* Sidebar Resize Drag Handle */}
@@ -1189,6 +1617,11 @@ export default function App() {
             splitOpen={splitOpen}
             rightTab={rightTab}
             splitRatio={splitRatio}
+            bottomOpen={bottomOpen}
+            bottomTab={bottomTab}
+            bottomRatio={bottomRatio}
+            terminalTabs={terminalTabs}
+            activeTerminalIndex={activeTerminalIndex}
             selectedFilePath={selectedFilePath}
             localhostUrl={localhostUrl}
             detectedPorts={activeDetectedPorts}
@@ -1201,6 +1634,12 @@ export default function App() {
             onToggleSplit={handleToggleSplit}
             onChangeRightTab={setRightTab}
             onChangeSplitRatio={setSplitRatio}
+            onToggleBottom={handleToggleBottom}
+            onChangeBottomTab={setBottomTab}
+            onChangeBottomRatio={setBottomRatio}
+            onApplyLayoutPreset={handleApplyLayoutPreset}
+            onSwapPanes={handleSwapPanes}
+            onChangeTerminalTabs={handleChangeTerminalTabs}
             onSelectFile={setSelectedFilePath}
             onChangeLocalhostUrl={setLocalhostUrl}
             onOpenChat={handleOpenChat}
@@ -1210,6 +1649,12 @@ export default function App() {
             onOpenCommandPalette={handleOpenCommandPalette}
             onOpenFontSettings={handleOpenFontSettings}
             onOpenRemoteMachines={handleOpenRemoteMachines}
+            onOpenControlCenter={handleOpenControlCenter}
+            onOpenShortcuts={handleOpenShortcuts}
+            onResetTerminal={handleResetTerminal}
+            caffeinateStatus={caffeinateStatus}
+            caffeinateBusy={caffeinateBusy}
+            onToggleCaffeinate={handleToggleCaffeinate}
             onOpenNewSession={openNewSession}
             onRefreshSessions={handleRefreshAll}
             onRicoForever={handleRicoForever}
@@ -1237,8 +1682,14 @@ export default function App() {
             sshHosts={sshHosts}
             remoteSshTools={remoteSshTools}
             existingGroups={existingGroups}
-            onClose={() => setNewSessionOpen(false)}
-            onCreated={handleSessionsCreated}
+            onClose={() => {
+              setNewSessionOpen(false);
+              setPendingNewSessionFiles([]);
+            }}
+            onCreated={(created) => {
+              setPendingNewSessionFiles([]);
+              handleSessionsCreated(created);
+            }}
             onNotify={notify}
           />
         </Suspense>
@@ -1381,6 +1832,46 @@ export default function App() {
         </Suspense>
       )}
 
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal
+            open={shortcutsOpen}
+            isMac={isMac}
+            onClose={() => setShortcutsOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {controlCenterOpen && (
+        <Suspense fallback={null}>
+          <ControlCenterModal
+            open={controlCenterOpen}
+            initialTab={controlCenterTab}
+            isMac={isMac}
+            caffeinateStatus={caffeinateStatus}
+            onToggleCaffeinate={handleToggleCaffeinate}
+            selectedSound={selectedSound}
+            onSelectedSoundChange={handleSelectedSoundChange}
+            onOpenFontSettings={handleOpenFontSettings}
+            onNotify={notify}
+            onClose={() => setControlCenterOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {activityJumpOpen && (
+        <ActivityJumpOverlay
+          sessions={profileSessions}
+          selectedSessionId={selectedSessionId}
+          isMac={isMac}
+          onSelect={(id) => {
+            setActivityJumpOpen(false);
+            handleSelectSession(id);
+          }}
+          onClose={() => setActivityJumpOpen(false)}
+        />
+      )}
+
       {/* `/gato-forever` Persistent Mouse-Tracking Rico Desktop Companion */}
       <RicoCompanionOverlay
         active={ricoForever}
@@ -1422,6 +1913,156 @@ export default function App() {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function activityPriority(s: GatoSession): number {
+  if (s.status === "Error") return 0;
+  if (s.status === "Waiting") return 1;
+  if (s.urgent) return 2;
+  if (s.status === "Running" || s.status === "Starting") return 3;
+  if (s.unread) return 4;
+  return 5;
+}
+
+function ActivityJumpOverlay({
+  sessions,
+  selectedSessionId,
+  isMac,
+  onSelect,
+  onClose,
+}: {
+  sessions: GatoSession[];
+  selectedSessionId: string | null;
+  isMac: boolean;
+  onSelect: (id: string) => void;
+  onClose: () => void;
+}) {
+  const ranked = useMemo(() => {
+    return sessions
+      .filter((s) => !s.trashed_at && !s.archived_at)
+      .slice()
+      .sort((a, b) => {
+        const diff = activityPriority(a) - activityPriority(b);
+        if (diff !== 0) return diff;
+        const ta = Date.parse(a.last_accessed_at ?? a.created_at) || 0;
+        const tb = Date.parse(b.last_accessed_at ?? b.created_at) || 0;
+        return tb - ta;
+      })
+      .slice(0, 9);
+  }, [sessions]);
+
+  const [cursor, setCursor] = useState(0);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setCursor((c) => (ranked.length === 0 ? 0 : (c + 1) % ranked.length));
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setCursor((c) =>
+          ranked.length === 0 ? 0 : (c - 1 + ranked.length) % ranked.length
+        );
+        return;
+      }
+      if (e.key === "Enter" && ranked[cursor]) {
+        e.preventDefault();
+        onSelect(ranked[cursor]!.id);
+        return;
+      }
+      const digit = /^[1-9]$/.exec(e.key);
+      if (digit) {
+        const idx = Number.parseInt(digit[0], 10) - 1;
+        if (ranked[idx]) {
+          e.preventDefault();
+          onSelect(ranked[idx]!.id);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [cursor, onClose, onSelect, ranked]);
+
+  return (
+    <div
+      className="fixed inset-0 z-[94] flex items-start justify-center bg-[var(--glass-backdrop)] pt-[14vh] px-4"
+      onMouseDown={onClose}
+      data-testid="activity-jump-backdrop"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Activity Jump Palette"
+        data-testid="activity-jump-modal"
+        onMouseDown={(e) => e.stopPropagation()}
+        className="liquid-glass-menu w-[440px] max-w-[94vw] overflow-hidden rounded-2xl"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-4 py-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--gato-text)]">
+            <Zap className="h-3.5 w-3.5 text-[var(--gato-accent)]" />
+            <span>Activity Jump</span>
+          </div>
+          <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--gato-hint)]">
+            <kbd className="gato-kbd">{isMac ? "⌘⌥1–9" : "Ctrl+Alt+1–9"}</kbd>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Activity Jump"
+              className="rounded p-0.5 hover:text-[var(--gato-text)] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="max-h-[55vh] overflow-y-auto bg-[var(--gato-elevated)] p-1.5 space-y-0.5">
+          {ranked.length === 0 ? (
+            <div className="py-6 text-center text-xs text-[var(--gato-dimmed)]">
+              No active sessions available to jump to.
+            </div>
+          ) : (
+            ranked.map((s, idx) => {
+              const active = idx === cursor;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  onMouseEnter={() => setCursor(idx)}
+                  onClick={() => onSelect(s.id)}
+                  className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                    active
+                      ? "bg-[rgb(var(--gato-accent-rgb)/0.2)] text-[var(--gato-text)]"
+                      : "text-[var(--gato-text)] hover:bg-[var(--gato-hover)]"
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <kbd className="gato-kbd shrink-0">{idx + 1}</kbd>
+                    <span className="truncate font-medium">{s.title}</span>
+                    {s.id === selectedSessionId && (
+                      <span className="rounded px-1.5 py-0.5 font-mono text-[9.5px] bg-[var(--gato-pill-bg)] text-[var(--gato-dimmed)]">
+                        current
+                      </span>
+                    )}
+                  </div>
+                  <span className="shrink-0 font-mono text-[10.5px] text-[var(--gato-dimmed)]">
+                    {s.status}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
     </div>
   );
 }

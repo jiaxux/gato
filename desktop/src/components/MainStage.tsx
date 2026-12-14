@@ -19,9 +19,12 @@ import React, {
 } from "react";
 import {
   ArrowLeft,
+  ArrowLeftRight,
+  ArrowUpDown,
   CheckCircle2,
   ChevronRight,
   CircleDashed,
+  Coffee,
   Columns2,
   ExternalLink,
   FileCode2,
@@ -31,17 +34,23 @@ import {
   GitFork,
   GitPullRequest,
   Globe,
+  HelpCircle,
+  LayoutGrid,
   MessageSquare,
   MessageSquareShare,
   MoreHorizontal,
+  PanelBottom,
   PanelLeftOpen,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Server,
+  Settings,
   Sparkles,
   Terminal as TerminalIcon,
   Type,
+  Upload,
   X,
   XCircle,
 } from "lucide-react";
@@ -51,6 +60,11 @@ import {
   type ProjectAction,
   type PtyPaneKind,
 } from "../lib/ipc";
+import {
+  dispatchNewSessionWithFiles,
+  dispatchResetTerminal,
+  type CaffeinateStatus,
+} from "../lib/ipcHub";
 import {
   detectMediaKind,
   splitMediaFragment,
@@ -64,6 +78,16 @@ import {
   type SplitRightTab,
   type StageTab,
 } from "../lib/uiTypes";
+import {
+  clampBottomRatio,
+  DEFAULT_BOTTOM_RATIO,
+  getSessionViewState,
+  MAX_BOTTOM_RATIO,
+  MAX_TERMINAL_TABS,
+  MIN_BOTTOM_RATIO,
+  patchSessionViewState,
+} from "../lib/workspaceState";
+import type { ControlCenterTab } from "./modals/ControlCenterModal";
 import { TerminalPane, type PendingTerminalCommand } from "./TerminalPane";
 
 const DiffReviewPane = lazy(() => import("./DiffReviewPane"));
@@ -163,7 +187,187 @@ function toolInitials(tool: string): string {
   return clean.slice(0, 2).toUpperCase();
 }
 
-export const MainStage: React.FC<MainStageProps> = memo(({
+export interface StageLayoutPreset {
+  id: string;
+  label: string;
+  description: string;
+  primaryTab: StageTab;
+  splitOpen: boolean;
+  rightTab?: SplitRightTab;
+  bottomOpen: boolean;
+  bottomTab?: SplitRightTab;
+}
+
+export const STAGE_LAYOUT_PRESETS: readonly StageLayoutPreset[] = [
+  {
+    id: "focus",
+    label: "Focus",
+    description: "Single full-stage Agent Chat",
+    primaryTab: "chat",
+    splitOpen: false,
+    bottomOpen: false,
+  },
+  {
+    id: "chat-diff",
+    label: "Chat + Diff",
+    description: "Agent Chat alongside Diff Review",
+    primaryTab: "chat",
+    splitOpen: true,
+    rightTab: "diff",
+    bottomOpen: false,
+  },
+  {
+    id: "chat-shell",
+    label: "Chat + Bottom Shell",
+    description: "Agent Chat above docked Shell",
+    primaryTab: "chat",
+    splitOpen: false,
+    bottomOpen: true,
+    bottomTab: "terminal",
+  },
+  {
+    id: "code-review",
+    label: "Code Review (3-Pane)",
+    description: "Chat + Diff on top, Shell docked bottom",
+    primaryTab: "chat",
+    splitOpen: true,
+    rightTab: "diff",
+    bottomOpen: true,
+    bottomTab: "terminal",
+  },
+  {
+    id: "full-stack",
+    label: "Full Stack (3-Pane)",
+    description: "Chat + Preview on top, Shell docked bottom",
+    primaryTab: "chat",
+    splitOpen: true,
+    rightTab: "preview",
+    bottomOpen: true,
+    bottomTab: "terminal",
+  },
+  {
+    id: "raw-files",
+    label: "Raw PTY + Files",
+    description: "Live Agent PTY alongside File Explorer",
+    primaryTab: "agent",
+    splitOpen: true,
+    rightTab: "files",
+    bottomOpen: false,
+  },
+];
+
+export interface MainStageExtendedProps extends MainStageProps {
+  bottomOpen?: boolean;
+  bottomTab?: SplitRightTab;
+  bottomRatio?: number;
+  terminalTabs?: number[];
+  activeTerminalIndex?: number;
+  onToggleBottom?: () => void;
+  onChangeBottomTab?: (tab: SplitRightTab) => void;
+  onChangeBottomRatio?: (ratio: number) => void;
+  onApplyLayoutPreset?: (preset: StageLayoutPreset) => void;
+  onSwapPanes?: (kind: "primary-right" | "right-bottom") => void;
+  onChangeTerminalTabs?: (tabs: number[], activeIndex: number) => void;
+  caffeinateStatus?: CaffeinateStatus;
+  caffeinateBusy?: boolean;
+  onToggleCaffeinate?: () => void;
+  onOpenControlCenter?: (tab?: ControlCenterTab) => void;
+  onOpenShortcuts?: () => void;
+  onResetTerminal?: () => void;
+}
+
+interface MultiTerminalTabBarProps {
+  sessionId: string;
+  tabs: number[];
+  activeIndex: number;
+  onSelectTab: (idx: number) => void;
+  onAddTab: () => void;
+  onCloseTab: (idx: number) => void;
+  onResetTerminal: () => void;
+}
+
+function MultiTerminalTabBar({
+  tabs,
+  activeIndex,
+  onSelectTab,
+  onAddTab,
+  onCloseTab,
+  onResetTerminal,
+}: MultiTerminalTabBarProps) {
+  return (
+    <div
+      data-testid="multi-terminal-tabbar"
+      className="flex h-7 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--glass-edge)] bg-[var(--gato-surface)] px-2 text-[11px] select-none"
+    >
+      <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+        {tabs.map((tabIdx, pos) => {
+          const active = tabIdx === activeIndex;
+          return (
+            <div
+              key={tabIdx}
+              data-terminal-tab={`terminal:${tabIdx}`}
+              className={`group inline-flex h-5 shrink-0 items-center gap-1 rounded-md border px-2 font-mono text-[10.5px] transition-colors ${
+                active
+                  ? "border-[rgb(var(--gato-accent-rgb)/0.48)] bg-[rgb(var(--gato-accent-rgb)/0.18)] text-[var(--gato-text)]"
+                  : "border-transparent bg-transparent text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)]"
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => onSelectTab(tabIdx)}
+                className="inline-flex items-center gap-1 cursor-pointer"
+              >
+                <TerminalIcon className="h-2.5 w-2.5 shrink-0 opacity-80" />
+                <span>Shell {pos + 1}</span>
+              </button>
+              {tabs.length > 1 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(tabIdx);
+                  }}
+                  aria-label={`Close Shell ${pos + 1}`}
+                  title={`Close terminal:${tabIdx}`}
+                  className="rounded p-0.5 text-[var(--gato-hint)] hover:text-[var(--gato-text)] cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              )}
+            </div>
+          );
+        })}
+
+        {tabs.length < MAX_TERMINAL_TABS && (
+          <button
+            type="button"
+            onClick={onAddTab}
+            data-testid="add-terminal-tab"
+            aria-label="New terminal tab"
+            title="New terminal tab"
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+          >
+            <Plus className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+
+      <button
+        type="button"
+        onClick={onResetTerminal}
+        data-testid="reset-terminal-btn"
+        aria-label="Reset terminal"
+        title="Reset terminal modes (clears wedged mouse / alt-screen states)"
+        className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[10px] text-[var(--gato-dimmed)] hover:bg-[var(--gato-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+      >
+        <RotateCcw className="h-2.5 w-2.5" />
+        <span className="hidden sm:inline">Reset</span>
+      </button>
+    </div>
+  );
+}
+
+export const MainStage: React.FC<MainStageExtendedProps> = memo(({
   session,
   hasPeerSessions,
   theme,
@@ -172,6 +376,11 @@ export const MainStage: React.FC<MainStageProps> = memo(({
   splitOpen,
   rightTab,
   splitRatio: splitRatioProp,
+  bottomOpen: bottomOpenProp,
+  bottomTab: bottomTabProp,
+  bottomRatio: bottomRatioProp,
+  terminalTabs: terminalTabsProp,
+  activeTerminalIndex: activeTerminalIndexProp,
   selectedFilePath,
   localhostUrl = null,
   detectedPorts,
@@ -184,6 +393,12 @@ export const MainStage: React.FC<MainStageProps> = memo(({
   onToggleSplit,
   onChangeRightTab,
   onChangeSplitRatio,
+  onToggleBottom,
+  onChangeBottomTab,
+  onChangeBottomRatio,
+  onApplyLayoutPreset,
+  onSwapPanes,
+  onChangeTerminalTabs,
   onSelectFile,
   onChangeLocalhostUrl,
   onOpenChat,
@@ -193,6 +408,12 @@ export const MainStage: React.FC<MainStageProps> = memo(({
   onOpenCommandPalette,
   onOpenFontSettings,
   onOpenRemoteMachines,
+  onOpenControlCenter,
+  onOpenShortcuts,
+  onResetTerminal,
+  caffeinateStatus,
+  caffeinateBusy = false,
+  onToggleCaffeinate,
   onOpenNewSession,
   onRefreshSessions,
   onRicoForever,
@@ -206,12 +427,71 @@ export const MainStage: React.FC<MainStageProps> = memo(({
   );
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
 
-  // Sync per-session split ratio when switching sessions or restoring workspace state
+  // Flexible bottom dock state (controlled via App.tsx props or uncontrolled fallback)
+  const [localBottomOpen, setLocalBottomOpen] = useState<boolean>(false);
+  const [localBottomTab, setLocalBottomTab] = useState<SplitRightTab>("terminal");
+  const [bottomRatio, setBottomRatio] = useState<number>(() =>
+    bottomRatioProp !== undefined && Number.isFinite(bottomRatioProp)
+      ? clampBottomRatio(bottomRatioProp)
+      : DEFAULT_BOTTOM_RATIO
+  );
+  const [isDraggingBottom, setIsDraggingBottom] = useState(false);
+
+  // Multi-terminal tab state (`terminal:0`, `terminal:1`, ...) per session
+  const [localTerminalTabs, setLocalTerminalTabs] = useState<number[]>([0]);
+  const [localActiveTerminalIndex, setLocalActiveTerminalIndex] = useState<number>(0);
+
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  const [emptyStageDragOver, setEmptyStageDragOver] = useState(false);
+
+  const bottomOpen = bottomOpenProp !== undefined ? bottomOpenProp : localBottomOpen;
+  const bottomTab = bottomTabProp !== undefined ? bottomTabProp : localBottomTab;
+  const terminalTabs =
+    terminalTabsProp && terminalTabsProp.length > 0
+      ? terminalTabsProp
+      : localTerminalTabs;
+  const activeTerminalIndex =
+    activeTerminalIndexProp !== undefined
+      ? activeTerminalIndexProp
+      : localActiveTerminalIndex;
+
+  // Sync per-session split/bottom/terminal state when switching sessions
   useEffect(() => {
     if (splitRatioProp !== undefined && Number.isFinite(splitRatioProp)) {
       setSplitRatio(Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, splitRatioProp)));
     }
   }, [splitRatioProp]);
+
+  useEffect(() => {
+    if (bottomRatioProp !== undefined && Number.isFinite(bottomRatioProp)) {
+      setBottomRatio(clampBottomRatio(bottomRatioProp));
+    }
+  }, [bottomRatioProp]);
+
+  useEffect(() => {
+    if (!session) return;
+    if (
+      bottomOpenProp === undefined ||
+      bottomTabProp === undefined ||
+      terminalTabsProp === undefined
+    ) {
+      const saved = getSessionViewState(session.id);
+      if (bottomOpenProp === undefined) setLocalBottomOpen(saved.bottomOpen);
+      if (bottomTabProp === undefined) setLocalBottomTab(saved.bottomTab);
+      if (bottomRatioProp === undefined) setBottomRatio(saved.bottomRatio);
+      if (terminalTabsProp === undefined) setLocalTerminalTabs(saved.terminalTabs);
+      if (activeTerminalIndexProp === undefined) {
+        setLocalActiveTerminalIndex(saved.activeTerminalIndex);
+      }
+    }
+  }, [
+    session?.id,
+    bottomOpenProp,
+    bottomTabProp,
+    bottomRatioProp,
+    terminalTabsProp,
+    activeTerminalIndexProp,
+  ]);
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [runSectionOpen, setRunSectionOpen] = useState(false);
@@ -233,11 +513,18 @@ export const MainStage: React.FC<MainStageProps> = memo(({
     sessionId: string;
     kind: PtyPaneKind;
   } | null>(null);
+  const [visitedBottomTerm, setVisitedBottomTerm] = useState<{
+    sessionId: string;
+    kind: PtyPaneKind;
+  } | null>(null);
 
+  const verticalContainerRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const layoutMenuRef = useRef<HTMLDivElement | null>(null);
   const actionsCacheRef = useRef<Map<string, CachedActionsEntry>>(new Map());
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const bottomDragCleanupRef = useRef<(() => void) | null>(null);
   const cmdSeqRef = useRef(1);
 
   // Unified Agent primary pane: modern Chat by default (with 1-click flip to Raw PTY).
@@ -254,6 +541,21 @@ export const MainStage: React.FC<MainStageProps> = memo(({
         ? "agent"
         : "chat"
       : rightTab;
+  const effectiveBottomTab: SplitRightTab = (() => {
+    const taken = new Set<string>([leftPaneTab]);
+    if (splitOpen) taken.add(effectiveRightTab);
+    if (!taken.has(bottomTab)) return bottomTab;
+    const fallbackOrder: SplitRightTab[] = [
+      "terminal",
+      "preview",
+      "diff",
+      "files",
+      "lazygit",
+      "agent",
+      "chat",
+    ];
+    return fallbackOrder.find((t) => !taken.has(t)) ?? "terminal";
+  })();
 
   const leftTerminalKind: PtyPaneKind | null =
     session && isTerminalTab(leftPaneTab) ? leftPaneTab : null;
@@ -261,8 +563,13 @@ export const MainStage: React.FC<MainStageProps> = memo(({
     session && splitOpen && isTerminalTab(effectiveRightTab)
       ? effectiveRightTab
       : null;
+  const bottomTerminalKind: PtyPaneKind | null =
+    session && bottomOpen && isTerminalTab(effectiveBottomTab)
+      ? effectiveBottomTab
+      : null;
   const showLeftTerminal = leftTerminalKind !== null;
   const showRightTerminal = rightTerminalKind !== null;
+  const showBottomTerminal = bottomTerminalKind !== null;
 
   const visitedLeft =
     session && visitedLeftTerm?.sessionId === session.id
@@ -272,28 +579,54 @@ export const MainStage: React.FC<MainStageProps> = memo(({
     session && visitedRightTerm?.sessionId === session.id
       ? visitedRightTerm.kind
       : null;
+  const visitedBottom =
+    session && visitedBottomTerm?.sessionId === session.id
+      ? visitedBottomTerm.kind
+      : null;
 
-  // Strict single-owner TerminalPane mounting:
+  // Strict single-owner TerminalPane mounting across Primary, Right, and Bottom docks:
   // - Never eagerly mounts xterm/PTY on default Chat load.
   // - Keeps warm hidden xterm DOM once visited on a pane.
   // - NEVER double-mounts two TerminalPane instances for the same `(session.id, paneKind)`!
   let mountedLeftTermKind: PtyPaneKind | null = leftTerminalKind ?? visitedLeft;
   let mountedRightTermKind: PtyPaneKind | null =
     rightTerminalKind ?? (splitOpen ? visitedRight : null);
-  if (
-    mountedLeftTermKind !== null &&
-    mountedLeftTermKind === mountedRightTermKind
-  ) {
-    if (rightTerminalKind !== null) {
-      mountedLeftTermKind = null;
-    } else {
-      mountedRightTermKind = null;
+  let mountedBottomTermKind: PtyPaneKind | null =
+    bottomTerminalKind ?? (bottomOpen ? visitedBottom : null);
+
+  // Resolve any conflicts: actively shown panes always win over hidden warm slots
+  const claimTermKind = (
+    activeKind: PtyPaneKind | null,
+    otherMounted: PtyPaneKind | null,
+    otherActive: PtyPaneKind | null
+  ): PtyPaneKind | null => {
+    if (activeKind !== null && otherMounted === activeKind && otherActive !== activeKind) {
+      return null;
     }
+    return otherMounted;
+  };
+  mountedLeftTermKind = claimTermKind(rightTerminalKind, mountedLeftTermKind, leftTerminalKind);
+  mountedLeftTermKind = claimTermKind(bottomTerminalKind, mountedLeftTermKind, leftTerminalKind);
+  mountedRightTermKind = claimTermKind(leftTerminalKind, mountedRightTermKind, rightTerminalKind);
+  mountedRightTermKind = claimTermKind(bottomTerminalKind, mountedRightTermKind, rightTerminalKind);
+  mountedBottomTermKind = claimTermKind(leftTerminalKind, mountedBottomTermKind, bottomTerminalKind);
+  mountedBottomTermKind = claimTermKind(rightTerminalKind, mountedBottomTermKind, bottomTerminalKind);
+
+  if (mountedLeftTermKind !== null && mountedLeftTermKind === mountedRightTermKind) {
+    mountedRightTermKind = null;
+  }
+  if (
+    mountedBottomTermKind !== null &&
+    (mountedBottomTermKind === mountedLeftTermKind ||
+      mountedBottomTermKind === mountedRightTermKind)
+  ) {
+    mountedBottomTermKind = null;
   }
 
-  // Close More popover on session switch
+  // Close popovers on session switch
   useEffect(() => {
     setMoreMenuOpen(false);
+    setLayoutMenuOpen(false);
     setRunSectionOpen(false);
     setOpenInSectionOpen(false);
   }, [session?.id]);
@@ -303,11 +636,13 @@ export const MainStage: React.FC<MainStageProps> = memo(({
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
+      bottomDragCleanupRef.current?.();
+      bottomDragCleanupRef.current = null;
     };
   }, []);
 
   // Lazily track visited terminal kinds per session while clearing any conflicting
-  // hidden side when the opposite split pane actively takes ownership.
+  // hidden side when another dock actively takes ownership.
   useEffect(() => {
     if (!session) return;
     const sid = session.id;
@@ -316,7 +651,8 @@ export const MainStage: React.FC<MainStageProps> = memo(({
       const nextKind =
         leftTerminalKind !== null
           ? leftTerminalKind
-          : rightTerminalKind !== null && base === rightTerminalKind
+          : (rightTerminalKind !== null && base === rightTerminalKind) ||
+              (bottomTerminalKind !== null && base === bottomTerminalKind)
             ? null
             : base;
       if (nextKind === null) return prev === null ? prev : null;
@@ -328,27 +664,49 @@ export const MainStage: React.FC<MainStageProps> = memo(({
       const nextKind =
         rightTerminalKind !== null
           ? rightTerminalKind
-          : leftTerminalKind !== null && base === leftTerminalKind
+          : (leftTerminalKind !== null && base === leftTerminalKind) ||
+              (bottomTerminalKind !== null && base === bottomTerminalKind)
             ? null
             : base;
       if (nextKind === null) return prev === null ? prev : null;
       if (prev && prev.sessionId === sid && prev.kind === nextKind) return prev;
       return { sessionId: sid, kind: nextKind };
     });
-  }, [session?.id, leftTerminalKind, rightTerminalKind]);
+    setVisitedBottomTerm((prev) => {
+      const base = prev?.sessionId === sid ? prev.kind : null;
+      const nextKind =
+        bottomTerminalKind !== null
+          ? bottomTerminalKind
+          : (leftTerminalKind !== null && base === leftTerminalKind) ||
+              (rightTerminalKind !== null && base === rightTerminalKind)
+            ? null
+            : base;
+      if (nextKind === null) return prev === null ? prev : null;
+      if (prev && prev.sessionId === sid && prev.kind === nextKind) return prev;
+      return { sessionId: sid, kind: nextKind };
+    });
+  }, [session?.id, leftTerminalKind, rightTerminalKind, bottomTerminalKind]);
 
-  // Outside click & Escape closes More popover
+  // Outside click & Escape closes More & Layout popovers
   useEffect(() => {
-    if (!moreMenuOpen) return;
+    if (!moreMenuOpen && !layoutMenuOpen) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (moreMenuRef.current && !moreMenuRef.current.contains(target)) {
+      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
         setMoreMenuOpen(false);
+      }
+      if (
+        layoutMenuOpen &&
+        layoutMenuRef.current &&
+        !layoutMenuRef.current.contains(target)
+      ) {
+        setLayoutMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setMoreMenuOpen(false);
+        setLayoutMenuOpen(false);
       }
     };
     document.addEventListener("mousedown", onMouseDown);
@@ -357,7 +715,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
       document.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [moreMenuOpen]);
+  }, [moreMenuOpen, layoutMenuOpen]);
 
   // Smooth rAF-throttled draggable split handle with pointercancel & unmount cleanup
   const handleStartDragSplit = useCallback(
@@ -448,6 +806,283 @@ export const MainStage: React.FC<MainStageProps> = memo(({
       }
     }
   }, [onChangeSplitRatio]);
+
+  // Smooth rAF-throttled horizontal splitter for Bottom Dock resize
+  const handleStartDragBottom = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const container = verticalContainerRef.current;
+      if (!container) return;
+
+      bottomDragCleanupRef.current?.();
+      setIsDraggingBottom(true);
+
+      let rafId: number | null = null;
+      let latestClientY = e.clientY;
+      let lastRatio = bottomRatio;
+
+      const computeRatio = (clientY: number): number | null => {
+        const rect = container.getBoundingClientRect();
+        if (rect.height <= 0) return null;
+        const raw = (clientY - rect.top) / rect.height;
+        return Math.max(MIN_BOTTOM_RATIO, Math.min(MAX_BOTTOM_RATIO, raw));
+      };
+
+      const flushFrame = () => {
+        rafId = null;
+        const next = computeRatio(latestClientY);
+        if (next !== null) {
+          lastRatio = next;
+          setBottomRatio(next);
+        }
+      };
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        latestClientY = moveEvent.clientY;
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(flushFrame);
+        }
+      };
+
+      const cleanup = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerEnd);
+        window.removeEventListener("pointercancel", onPointerCancel);
+        bottomDragCleanupRef.current = null;
+      };
+
+      const onPointerEnd = (upEvent: PointerEvent) => {
+        const finalRatio = computeRatio(upEvent.clientY) ?? lastRatio;
+        cleanup();
+        setBottomRatio(finalRatio);
+        setIsDraggingBottom(false);
+        if (onChangeBottomRatio) {
+          onChangeBottomRatio(finalRatio);
+        } else if (session) {
+          patchSessionViewState(session.id, { bottomRatio: finalRatio });
+        }
+      };
+
+      const onPointerCancel = () => {
+        cleanup();
+        setIsDraggingBottom(false);
+      };
+
+      bottomDragCleanupRef.current = cleanup;
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerEnd);
+      window.addEventListener("pointercancel", onPointerCancel);
+    },
+    [bottomRatio, onChangeBottomRatio, session]
+  );
+
+  const handleResetBottomRatio = useCallback(() => {
+    setBottomRatio(DEFAULT_BOTTOM_RATIO);
+    if (onChangeBottomRatio) {
+      onChangeBottomRatio(DEFAULT_BOTTOM_RATIO);
+    } else if (session) {
+      patchSessionViewState(session.id, { bottomRatio: DEFAULT_BOTTOM_RATIO });
+    }
+  }, [onChangeBottomRatio, session]);
+
+  const handleToggleBottomDock = useCallback(() => {
+    if (onToggleBottom) {
+      onToggleBottom();
+      return;
+    }
+    setLocalBottomOpen((prev) => {
+      const next = !prev;
+      if (session) {
+        patchSessionViewState(session.id, { bottomOpen: next });
+      }
+      return next;
+    });
+  }, [onToggleBottom, session]);
+
+  const handleSelectBottomTab = useCallback(
+    (tab: SplitRightTab) => {
+      if (onChangeBottomTab) {
+        onChangeBottomTab(tab);
+        return;
+      }
+      setLocalBottomTab(tab);
+      if (session) {
+        patchSessionViewState(session.id, { bottomTab: tab });
+      }
+    },
+    [onChangeBottomTab, session]
+  );
+
+  const handleApplyPreset = useCallback(
+    (preset: StageLayoutPreset) => {
+      setLayoutMenuOpen(false);
+      if (onApplyLayoutPreset) {
+        onApplyLayoutPreset(preset);
+        return;
+      }
+      onChangeTab(preset.primaryTab);
+      if (preset.splitOpen !== splitOpen) {
+        onToggleSplit();
+      }
+      if (preset.rightTab) {
+        onChangeRightTab(preset.rightTab);
+      }
+      setLocalBottomOpen(preset.bottomOpen);
+      if (preset.bottomTab) {
+        setLocalBottomTab(preset.bottomTab);
+      }
+      if (session) {
+        patchSessionViewState(session.id, {
+          primaryTab: preset.primaryTab,
+          splitOpen: preset.splitOpen,
+          ...(preset.rightTab ? { secondaryTab: preset.rightTab } : {}),
+          bottomOpen: preset.bottomOpen,
+          ...(preset.bottomTab ? { bottomTab: preset.bottomTab } : {}),
+        });
+      }
+    },
+    [
+      onApplyLayoutPreset,
+      onChangeTab,
+      onToggleSplit,
+      onChangeRightTab,
+      splitOpen,
+      session,
+    ]
+  );
+
+  const handleSwapDockPanes = useCallback(
+    (kind: "primary-right" | "right-bottom") => {
+      setLayoutMenuOpen(false);
+      if (onSwapPanes) {
+        onSwapPanes(kind);
+        return;
+      }
+      if (kind === "right-bottom" && splitOpen && bottomOpen) {
+        const prevRight = effectiveRightTab;
+        const prevBottom = effectiveBottomTab;
+        onChangeRightTab(prevBottom);
+        handleSelectBottomTab(prevRight);
+        return;
+      }
+      if (kind === "primary-right" && splitOpen) {
+        if (effectiveRightTab === "chat" || effectiveRightTab === "agent") {
+          const prevLeft = leftPaneTab;
+          onChangeTab(effectiveRightTab);
+          onChangeRightTab(prevLeft);
+        } else if (bottomOpen) {
+          const prevRight = effectiveRightTab;
+          const prevBottom = effectiveBottomTab;
+          onChangeRightTab(prevBottom);
+          handleSelectBottomTab(prevRight);
+        }
+      }
+    },
+    [
+      onSwapPanes,
+      splitOpen,
+      bottomOpen,
+      effectiveRightTab,
+      effectiveBottomTab,
+      leftPaneTab,
+      onChangeRightTab,
+      onChangeTab,
+      handleSelectBottomTab,
+    ]
+  );
+
+  const commitTerminalTabs = useCallback(
+    (nextTabs: number[], nextActive: number) => {
+      if (onChangeTerminalTabs) {
+        onChangeTerminalTabs(nextTabs, nextActive);
+      } else {
+        setLocalTerminalTabs(nextTabs);
+        setLocalActiveTerminalIndex(nextActive);
+        if (session) {
+          patchSessionViewState(session.id, {
+            terminalTabs: nextTabs,
+            activeTerminalIndex: nextActive,
+          });
+        }
+      }
+    },
+    [onChangeTerminalTabs, session]
+  );
+
+  const handleAddTerminalTab = useCallback(() => {
+    if (!session || terminalTabs.length >= MAX_TERMINAL_TABS) return;
+    const nextIdx =
+      terminalTabs.length === 0 ? 0 : Math.max(...terminalTabs) + 1;
+    const nextTabs = [...terminalTabs, nextIdx];
+    commitTerminalTabs(nextTabs, nextIdx);
+    void gatoIpc.openTerminal(session.id, nextIdx).catch(() => {});
+  }, [commitTerminalTabs, session, terminalTabs]);
+
+  const handleSelectTerminalTab = useCallback(
+    (idx: number) => {
+      if (!session) return;
+      commitTerminalTabs(terminalTabs, idx);
+      void gatoIpc.openTerminal(session.id, idx).catch(() => {});
+    },
+    [commitTerminalTabs, session, terminalTabs]
+  );
+
+  const handleCloseTerminalTab = useCallback(
+    (idx: number) => {
+      if (terminalTabs.length <= 1) return;
+      const pos = terminalTabs.indexOf(idx);
+      const nextTabs = terminalTabs.filter((t) => t !== idx);
+      const nextActive =
+        activeTerminalIndex === idx
+          ? (nextTabs[Math.max(0, pos - 1)] ?? nextTabs[0] ?? 0)
+          : activeTerminalIndex;
+      commitTerminalTabs(nextTabs, nextActive);
+    },
+    [activeTerminalIndex, commitTerminalTabs, terminalTabs]
+  );
+
+  const handleTriggerResetTerminal = useCallback(() => {
+    if (!session) return;
+    if (onResetTerminal) {
+      onResetTerminal();
+    } else {
+      dispatchResetTerminal(session.id);
+      onNotify("Reset terminal modes", "info", session.tool);
+    }
+  }, [onNotify, onResetTerminal, session]);
+
+  const handleBottomPendingConsumed = useCallback(
+    (id: number) => {
+      if (mountedBottomTermKind === "agent") {
+        setPendingAgentCmd((prev) => (prev?.id === id ? null : prev));
+      } else {
+        setPendingShellCmd((prev) => (prev?.id === id ? null : prev));
+      }
+    },
+    [mountedBottomTermKind]
+  );
+
+  const handleEmptyStageDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setEmptyStageDragOver(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    const paths = files
+      .map((f) => {
+        const withPath = f as File & { path?: string };
+        return typeof withPath.path === "string" && withPath.path.trim()
+          ? withPath.path.trim()
+          : f.name;
+      })
+      .filter(Boolean);
+    if (paths.length > 0) {
+      dispatchNewSessionWithFiles(paths);
+    }
+  }, []);
 
   // Load `▶ Run` project actions lazily with 30s TTL client cache
   const loadProjectActionsIfNeeded = useCallback(async () => {
@@ -820,23 +1455,109 @@ export const MainStage: React.FC<MainStageProps> = memo(({
     </button>
   ) : null;
 
+  const caffeinatePillBtn = onToggleCaffeinate ? (
+    <button
+      type="button"
+      data-no-drag
+      data-testid="caffeinate-toggle"
+      disabled={caffeinateBusy}
+      onClick={onToggleCaffeinate}
+      aria-pressed={Boolean(caffeinateStatus?.enabled)}
+      aria-label="Toggle keep awake (Caffeinate)"
+      title={
+        caffeinateStatus?.enabled
+          ? caffeinateStatus.active
+            ? "Keep-awake active (preventing sleep while agents work)"
+            : "Keep-awake armed (prevents sleep when agents run)"
+          : "Enable keep-awake (Caffeinate)"
+      }
+      className="liquid-glass-pill inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium cursor-pointer transition-colors disabled:opacity-50"
+      style={{
+        backgroundColor: caffeinateStatus?.enabled
+          ? "rgb(var(--gato-running-rgb) / 0.16)"
+          : undefined,
+        borderColor: caffeinateStatus?.enabled
+          ? "rgb(var(--gato-running-rgb) / 0.42)"
+          : undefined,
+        color: caffeinateStatus?.enabled
+          ? "var(--gato-running)"
+          : "var(--gato-dimmed)",
+      }}
+    >
+      <Coffee className="h-3.5 w-3.5 shrink-0" />
+      {caffeinateStatus?.enabled && (
+        <span
+          aria-hidden
+          className="h-1.5 w-1.5 rounded-full"
+          style={{
+            backgroundColor: caffeinateStatus.active
+              ? "var(--gato-running)"
+              : "var(--gato-waiting)",
+          }}
+        />
+      )}
+    </button>
+  ) : null;
+
+  const controlCenterBtn = onOpenControlCenter ? (
+    <button
+      type="button"
+      data-no-drag
+      data-testid="control-center-btn"
+      onClick={() => onOpenControlCenter("settings")}
+      aria-label="Open Control Center"
+      title={`Control Center — Settings, MCP, Skills, Plugins, Fleet (${mod},)`}
+      className="liquid-glass-pill flex h-7 w-7 items-center justify-center rounded-lg text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer transition-colors"
+    >
+      <Settings className="h-3.5 w-3.5" />
+    </button>
+  ) : null;
+
   // ============================================================================
   // Editorial Rico Empty State (no session selected)
   // ============================================================================
   if (!session) {
     return (
       <div
-        className="w-full h-full flex-1 min-w-0 min-h-0 flex flex-col relative overflow-hidden"
+        data-drop-target="empty-stage"
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!emptyStageDragOver) setEmptyStageDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) setEmptyStageDragOver(false);
+        }}
+        onDrop={handleEmptyStageDrop}
+        className={`w-full h-full flex-1 min-w-0 min-h-0 flex flex-col relative overflow-hidden ${
+          emptyStageDragOver
+            ? "ring-2 ring-inset ring-[var(--gato-accent)]"
+            : ""
+        }`}
         style={{ backgroundColor: "var(--gato-bg)" }}
       >
         {/* Unified 40px top drag strip dead-centering macOS traffic lights */}
         <div
-          className={`flex h-10 shrink-0 items-center gap-2 pr-3 ${
+          className={`flex h-10 shrink-0 items-center justify-between gap-2 pr-3 ${
             sidebarCollapsed ? (isMac ? "pl-[78px]" : "pl-2.5") : "pl-3"
           }`}
           data-tauri-drag-region
         >
-          {sidebarToggleBtn}
+          <div className="flex items-center gap-2">{sidebarToggleBtn}</div>
+          <div className="flex items-center gap-1.5" data-no-drag>
+            {caffeinatePillBtn}
+            {onOpenShortcuts && (
+              <button
+                type="button"
+                onClick={onOpenShortcuts}
+                aria-label="Keyboard shortcuts"
+                title="Keyboard shortcuts (?)"
+                className="liquid-glass-pill flex h-7 w-7 items-center justify-center rounded-lg text-[var(--gato-dimmed)] hover:text-[var(--gato-text)] cursor-pointer"
+              >
+                <HelpCircle className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {controlCenterBtn}
+          </div>
         </div>
 
         <div className="flex-1 flex flex-col items-center justify-center px-6 pb-14 text-center">
@@ -928,7 +1649,19 @@ export const MainStage: React.FC<MainStageProps> = memo(({
             </button>
           </div>
 
-          <div className="mt-8 flex flex-wrap items-center justify-center gap-2 text-[11px]">
+          <div
+            data-testid="empty-stage-drop-hint"
+            className={`mt-6 inline-flex items-center gap-2 rounded-xl border border-dashed px-4 py-2 text-[11.5px] transition-colors ${
+              emptyStageDragOver
+                ? "border-[var(--gato-accent)] bg-[var(--gato-elevated)] text-[var(--gato-accent)]"
+                : "border-[var(--glass-edge)] bg-[var(--gato-surface)] text-[var(--gato-dimmed)]"
+            }`}
+          >
+            <Upload className="h-3.5 w-3.5 shrink-0 opacity-80" />
+            <span>Drop files anywhere to start a new session with them</span>
+          </div>
+
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-2 text-[11px]">
             <button
               type="button"
               onClick={onOpenQuickFile}
@@ -967,8 +1700,18 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                 onClick={onOpenFontSettings}
                 className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--gato-hint)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
               >
-                <kbd className="gato-kbd">{mod},</kbd>
+                <kbd className="gato-kbd">{mod}⇧,</kbd>
                 <span>Fonts</span>
+              </button>
+            )}
+            {onOpenShortcuts && (
+              <button
+                type="button"
+                onClick={onOpenShortcuts}
+                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--gato-hint)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--gato-text)] cursor-pointer"
+              >
+                <kbd className="gato-kbd">?</kbd>
+                <span>Shortcuts</span>
               </button>
             )}
           </div>
@@ -987,6 +1730,12 @@ export const MainStage: React.FC<MainStageProps> = memo(({
   const canUseLazygit = !session.ssh_host || Boolean(session.remote_machine_host);
   const visibleRightTabs = RIGHT_TABS.filter(
     (t) => t.id !== leftPaneTab && (t.id !== "lazygit" || canUseLazygit)
+  );
+  const visibleBottomTabs = RIGHT_TABS.filter(
+    (t) =>
+      t.id !== leftPaneTab &&
+      (!splitOpen || t.id !== effectiveRightTab) &&
+      (t.id !== "lazygit" || canUseLazygit)
   );
 
   const pr = gitStatus?.pr ?? null;
@@ -1015,7 +1764,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
           sidebarCollapsed ? (isMac ? "pl-[78px]" : "pl-2.5") : "pl-3"
         }`}
         style={{
-          backgroundColor: "rgb(var(--gato-surface-rgb) / 0.5)",
+          backgroundColor: "var(--gato-surface)",
           borderColor: "var(--glass-edge)",
         }}
         data-tauri-drag-region
@@ -1184,7 +1933,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
             aria-label="Stage pane modes"
             className="flex h-7 items-center rounded-lg border p-0.5"
             style={{
-              backgroundColor: "rgb(var(--gato-bg-rgb) / 0.55)",
+              backgroundColor: "var(--gato-bg)",
               borderColor: "var(--glass-edge)",
             }}
           >
@@ -1234,7 +1983,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
           <button
             type="button"
             onClick={onToggleSplit}
-            title={`Toggle Split View (${mod}\\)`}
+            title={`Toggle Right Split (${mod}\\)`}
             aria-label="Toggle Split View"
             className="liquid-glass-pill flex h-7 w-7 items-center justify-center rounded-lg cursor-pointer transition-colors"
             style={{
@@ -1249,6 +1998,117 @@ export const MainStage: React.FC<MainStageProps> = memo(({
           >
             <Columns2 className="w-3.5 h-3.5" />
           </button>
+
+          {/* Bottom Dock Toggle (`Cmd/Ctrl+Shift+\`) */}
+          <button
+            type="button"
+            onClick={handleToggleBottomDock}
+            data-testid="toggle-bottom-dock"
+            title={`Toggle Bottom Dock (${mod}⇧\\)`}
+            aria-label="Toggle Bottom Dock"
+            aria-pressed={bottomOpen}
+            className="liquid-glass-pill flex h-7 w-7 items-center justify-center rounded-lg cursor-pointer transition-colors"
+            style={{
+              backgroundColor: bottomOpen
+                ? "rgb(var(--gato-accent-rgb) / 0.22)"
+                : undefined,
+              borderColor: bottomOpen
+                ? "rgb(var(--gato-accent-rgb) / 0.5)"
+                : undefined,
+              color: bottomOpen ? "var(--gato-accent)" : "var(--gato-dimmed)",
+            }}
+          >
+            <PanelBottom className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Quick Layout Presets & Pane Swap Popover */}
+          <div className="relative" ref={layoutMenuRef}>
+            <button
+              type="button"
+              data-testid="layout-presets-btn"
+              onClick={() => {
+                setLayoutMenuOpen((v) => !v);
+                setMoreMenuOpen(false);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={layoutMenuOpen}
+              aria-label="Workspace layouts"
+              title="Layout presets & pane swap"
+              className="liquid-glass-pill flex h-7 w-7 items-center justify-center rounded-lg cursor-pointer transition-colors"
+              style={{
+                backgroundColor: layoutMenuOpen
+                  ? "rgb(var(--gato-accent-rgb) / 0.2)"
+                  : undefined,
+                borderColor: layoutMenuOpen
+                  ? "rgb(var(--gato-accent-rgb) / 0.45)"
+                  : undefined,
+                color: layoutMenuOpen ? "var(--gato-accent)" : "var(--gato-dimmed)",
+              }}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+            </button>
+
+            {layoutMenuOpen && (
+              <div
+                role="menu"
+                data-testid="layout-presets-menu"
+                className="liquid-glass-menu absolute right-0 mt-1.5 w-60 rounded-2xl p-1.5 z-50 text-xs"
+              >
+                <div className="px-2.5 pt-1 pb-1 font-mono text-[10px] uppercase tracking-wider text-[var(--gato-hint)]">
+                  Layout Presets
+                </div>
+                {STAGE_LAYOUT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="menuitem"
+                    data-testid={`layout-preset-${preset.id}`}
+                    onClick={() => handleApplyPreset(preset)}
+                    className="w-full flex flex-col gap-0.5 rounded-xl px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--gato-hover)] cursor-pointer"
+                  >
+                    <span className="font-medium text-[var(--gato-text)]">
+                      {preset.label}
+                    </span>
+                    <span className="text-[10.5px] text-[var(--gato-dimmed)]">
+                      {preset.description}
+                    </span>
+                  </button>
+                ))}
+                {(splitOpen || bottomOpen) && (
+                  <>
+                    <div className="my-1.5 border-t border-[var(--glass-edge)]" />
+                    {splitOpen && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="swap-primary-right-btn"
+                        onClick={() => handleSwapDockPanes("primary-right")}
+                        className="w-full flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors hover:bg-[var(--gato-hover)] cursor-pointer"
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--gato-accent)]" />
+                        <span>Swap Primary &amp; Right Pane</span>
+                      </button>
+                    )}
+                    {splitOpen && bottomOpen && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="swap-right-bottom-btn"
+                        onClick={() => handleSwapDockPanes("right-bottom")}
+                        className="w-full flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors hover:bg-[var(--gato-hover)] cursor-pointer"
+                      >
+                        <ArrowUpDown className="w-3.5 h-3.5 text-[var(--gato-accent)]" />
+                        <span>Swap Right &amp; Bottom Dock</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {caffeinatePillBtn}
+          {controlCenterBtn}
 
           {/* Auto-Detected Localhost Port Pill (only when a dev server is running) */}
           {detectedPorts.length > 0 && (
@@ -1571,6 +2431,60 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                   </>
                 )}
 
+                <div className="my-1.5 border-t border-[var(--glass-edge)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-reset-terminal"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    handleTriggerResetTerminal();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <RotateCcw className="w-3.5 h-3.5 text-[var(--gato-dimmed)]" />
+                    <span>Reset Terminal</span>
+                  </span>
+                  <kbd className="gato-kbd">{isMac ? "⌘⌥R" : "Ctrl+Alt+R"}</kbd>
+                </button>
+
+                {onOpenControlCenter && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onOpenControlCenter("settings");
+                    }}
+                    className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Settings className="w-3.5 h-3.5 text-[var(--gato-accent)]" />
+                      <span>Control Center…</span>
+                    </span>
+                    <kbd className="gato-kbd">{mod},</kbd>
+                  </button>
+                )}
+
+                {onOpenShortcuts && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onOpenShortcuts();
+                    }}
+                    className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[var(--gato-text)] transition-colors hover:bg-[var(--glass-hover)] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <HelpCircle className="w-3.5 h-3.5 text-[var(--gato-dimmed)]" />
+                      <span>Keyboard Shortcuts…</span>
+                    </span>
+                    <kbd className="gato-kbd">?</kbd>
+                  </button>
+                )}
+
                 {(onOpenRemoteMachines || onOpenFontSettings) && (
                   <>
                     <div className="my-1.5 border-t border-[var(--glass-edge)]" />
@@ -1604,7 +2518,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                           <Type className="w-3.5 h-3.5 text-[var(--gato-accent)]" />
                           <span>Fonts &amp; Typography…</span>
                         </span>
-                        <kbd className="gato-kbd">{mod},</kbd>
+                        <kbd className="gato-kbd">{mod}⇧,</kbd>
                       </button>
                     )}
                   </>
@@ -1616,18 +2530,27 @@ export const MainStage: React.FC<MainStageProps> = memo(({
       </header>
 
       {/* ==================================================================== */}
-      {/* Main Stage Body (Single View or Draggable Split View)                */}
+      {/* Main Stage Body (Flexible Primary + Right Dock + Bottom Dock)        */}
       {/* ==================================================================== */}
       <div
+        ref={verticalContainerRef}
+        className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
+      >
+      <div
         ref={splitContainerRef}
-        className="relative flex-1 min-w-0 min-h-0 flex overflow-hidden"
+        className="relative min-w-0 min-h-0 flex overflow-hidden"
+        style={
+          bottomOpen
+            ? { height: `${bottomRatio * 100}%`, flexShrink: 0 }
+            : { flex: 1 }
+        }
       >
         {/* Left / Primary Pane */}
         <div
           data-gato-pane="primary"
           tabIndex={-1}
           className={`relative min-w-0 min-h-0 flex flex-col overflow-hidden outline-none ${
-            splitOpen
+            splitOpen || bottomOpen
               ? "focus-within:ring-1 focus-within:ring-inset focus-within:ring-[rgb(var(--gato-accent-rgb)/0.32)]"
               : ""
           }`}
@@ -1641,7 +2564,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
               without ever double-mounting the same `(session.id, paneKind)` in split view. */}
           {mountedLeftTermKind !== null && (
             <div
-              className="flex-1 min-w-0 min-h-0 flex"
+              className="flex-1 min-w-0 min-h-0 flex flex-col"
               style={
                 showLeftTerminal
                   ? {
@@ -1659,24 +2582,37 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                     }
               }
             >
-              <TerminalPane
-                session={session}
-                paneKind={mountedLeftTermKind}
-                theme={theme}
-                isMac={isMac}
-                isActive={showLeftTerminal}
-                onPortDetected={onPortDetected}
-                onNotify={onNotify}
-                onRefreshSessions={onRefreshSessions}
-                pendingCommand={
-                  mountedLeftTermKind === "agent"
-                    ? pendingAgentCmd
-                    : mountedLeftTermKind === "terminal"
-                      ? pendingShellCmd
-                      : null
-                }
-                onPendingCommandConsumed={handlePrimaryPendingConsumed}
-              />
+              {showLeftTerminal && mountedLeftTermKind === "terminal" && (
+                <MultiTerminalTabBar
+                  sessionId={session.id}
+                  tabs={terminalTabs}
+                  activeIndex={activeTerminalIndex}
+                  onSelectTab={handleSelectTerminalTab}
+                  onAddTab={handleAddTerminalTab}
+                  onCloseTab={handleCloseTerminalTab}
+                  onResetTerminal={handleTriggerResetTerminal}
+                />
+              )}
+              <div className="relative flex-1 min-w-0 min-h-0 flex">
+                <TerminalPane
+                  session={session}
+                  paneKind={mountedLeftTermKind}
+                  theme={theme}
+                  isMac={isMac}
+                  isActive={showLeftTerminal}
+                  onPortDetected={onPortDetected}
+                  onNotify={onNotify}
+                  onRefreshSessions={onRefreshSessions}
+                  pendingCommand={
+                    mountedLeftTermKind === "agent"
+                      ? pendingAgentCmd
+                      : mountedLeftTermKind === "terminal"
+                        ? pendingShellCmd
+                        : null
+                  }
+                  onPendingCommandConsumed={handlePrimaryPendingConsumed}
+                />
+              </div>
             </div>
           )}
 
@@ -1796,7 +2732,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
               <div
                 className="shrink-0 h-8 px-2 flex items-center justify-between gap-2 border-b text-[11px] select-none"
                 style={{
-                  backgroundColor: "rgb(var(--gato-surface-rgb) / 0.4)",
+                  backgroundColor: "var(--gato-surface)",
                   borderColor: "var(--glass-edge)",
                 }}
               >
@@ -1830,6 +2766,24 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
+                    onClick={() =>
+                      handleSwapDockPanes(
+                        bottomOpen ? "right-bottom" : "primary-right"
+                      )
+                    }
+                    className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                    title={
+                      bottomOpen
+                        ? "Swap right and bottom docks"
+                        : "Swap split panes"
+                    }
+                    aria-label="Swap split panes"
+                    style={{ color: "var(--gato-dimmed)" }}
+                  >
+                    <ArrowLeftRight className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={onOpenQuickFile}
                     className="gato-kbd cursor-pointer transition-colors hover:text-[var(--gato-text)]"
                     title={`Quick Open File (${mod}P)`}
@@ -1853,7 +2807,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
               <div className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
                 {mountedRightTermKind !== null && (
                   <div
-                    className="flex-1 min-w-0 min-h-0 flex"
+                    className="flex-1 min-w-0 min-h-0 flex flex-col"
                     style={
                       showRightTerminal
                         ? {
@@ -1871,24 +2825,37 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                           }
                     }
                   >
-                    <TerminalPane
-                      session={session}
-                      paneKind={mountedRightTermKind}
-                      theme={theme}
-                      isMac={isMac}
-                      isActive={showRightTerminal}
-                      onPortDetected={onPortDetected}
-                      onNotify={onNotify}
-                      onRefreshSessions={onRefreshSessions}
-                      pendingCommand={
-                        mountedRightTermKind === "agent"
-                          ? pendingAgentCmd
-                          : mountedRightTermKind === "terminal"
-                            ? pendingShellCmd
-                            : null
-                      }
-                      onPendingCommandConsumed={handleRightPendingConsumed}
-                    />
+                    {showRightTerminal && mountedRightTermKind === "terminal" && (
+                      <MultiTerminalTabBar
+                        sessionId={session.id}
+                        tabs={terminalTabs}
+                        activeIndex={activeTerminalIndex}
+                        onSelectTab={handleSelectTerminalTab}
+                        onAddTab={handleAddTerminalTab}
+                        onCloseTab={handleCloseTerminalTab}
+                        onResetTerminal={handleTriggerResetTerminal}
+                      />
+                    )}
+                    <div className="relative flex-1 min-w-0 min-h-0 flex">
+                      <TerminalPane
+                        session={session}
+                        paneKind={mountedRightTermKind}
+                        theme={theme}
+                        isMac={isMac}
+                        isActive={showRightTerminal}
+                        onPortDetected={onPortDetected}
+                        onNotify={onNotify}
+                        onRefreshSessions={onRefreshSessions}
+                        pendingCommand={
+                          mountedRightTermKind === "agent"
+                            ? pendingAgentCmd
+                            : mountedRightTermKind === "terminal"
+                              ? pendingShellCmd
+                              : null
+                        }
+                        onPendingCommandConsumed={handleRightPendingConsumed}
+                      />
+                    </div>
                   </div>
                 )}
 
@@ -1945,7 +2912,7 @@ export const MainStage: React.FC<MainStageProps> = memo(({
                       detectedPorts={detectedPorts}
                       savedUrl={localhostUrl}
                       onUrlChange={onChangeLocalhostUrl}
-                      isDraggingSplit={isDraggingSplit}
+                      isDraggingSplit={isDraggingSplit || isDraggingBottom}
                       onNotify={onNotify}
                     />
                   </Suspense>
@@ -1954,6 +2921,220 @@ export const MainStage: React.FC<MainStageProps> = memo(({
             </div>
           </>
         )}
+      </div>
+
+      {/* Optional Resizable Bottom Dock (3-Pane / Vertical Split Layout) */}
+      {bottomOpen && (
+        <>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize bottom dock"
+            onPointerDown={handleStartDragBottom}
+            onDoubleClick={handleResetBottomRatio}
+            title="Drag to resize bottom dock · Double-click to reset"
+            className="group relative h-[5px] shrink-0 cursor-row-resize flex items-center justify-center z-20"
+            style={{
+              backgroundColor: "rgb(var(--gato-border-rgb) / 0.14)",
+            }}
+          >
+            <div
+              className="h-[2px] w-full transition-colors"
+              style={{
+                backgroundColor: isDraggingBottom
+                  ? "var(--gato-accent)"
+                  : "rgb(var(--gato-border-rgb) / 0.35)",
+              }}
+            />
+          </div>
+
+          <div
+            data-gato-pane="bottom"
+            data-testid="bottom-dock-pane"
+            tabIndex={-1}
+            className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden outline-none focus-within:ring-1 focus-within:ring-inset focus-within:ring-[rgb(var(--gato-accent-rgb)/0.32)]"
+            style={{ backgroundColor: "var(--gato-bg)" }}
+          >
+            {/* Bottom Dock Switcher Header */}
+            <div
+              className="shrink-0 h-8 px-2 flex items-center justify-between gap-2 border-b text-[11px] select-none"
+              style={{
+                backgroundColor: "var(--gato-surface)",
+                borderColor: "var(--glass-edge)",
+              }}
+            >
+              <div className="flex items-center gap-1 min-w-0 overflow-x-auto">
+                {visibleBottomTabs.map((t) => {
+                  const active = effectiveBottomTab === t.id;
+                  return (
+                    <button
+                      key={`bottom-${t.id}`}
+                      type="button"
+                      onClick={() => handleSelectBottomTab(t.id)}
+                      className="px-2 py-0.5 rounded-md font-medium cursor-pointer transition-colors inline-flex items-center gap-1 shrink-0 hover:bg-[var(--glass-hover)]"
+                      style={{
+                        backgroundColor: active
+                          ? "rgb(var(--gato-accent-rgb) / 0.2)"
+                          : undefined,
+                        color: active ? "var(--gato-text)" : "var(--gato-dimmed)",
+                      }}
+                    >
+                      {t.id === "terminal" && <TerminalIcon className="w-3 h-3" />}
+                      {t.id === "agent" && <TerminalIcon className="w-3 h-3" />}
+                      {t.id === "chat" && <MessageSquare className="w-3 h-3" />}
+                      {t.id === "diff" && <GitCompare className="w-3 h-3" />}
+                      {t.id === "files" && <FileCode2 className="w-3 h-3" />}
+                      {t.id === "preview" && <Globe className="w-3 h-3" />}
+                      <span>{t.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0">
+                {splitOpen && (
+                  <button
+                    type="button"
+                    onClick={() => handleSwapDockPanes("right-bottom")}
+                    className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                    title="Swap bottom dock with right dock"
+                    aria-label="Swap bottom dock with right dock"
+                    style={{ color: "var(--gato-dimmed)" }}
+                  >
+                    <ArrowUpDown className="w-3 h-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleToggleBottomDock}
+                  className="p-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--glass-hover)]"
+                  title={`Close bottom dock (${mod}⇧\\)`}
+                  aria-label="Close bottom dock"
+                  style={{ color: "var(--gato-dimmed)" }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Bottom Dock Body */}
+            <div className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+              {mountedBottomTermKind !== null && (
+                <div
+                  className="flex-1 min-w-0 min-h-0 flex flex-col"
+                  style={
+                    showBottomTerminal
+                      ? {
+                          position: "absolute",
+                          inset: 0,
+                          visibility: "visible",
+                          zIndex: 1,
+                        }
+                      : {
+                          position: "absolute",
+                          inset: 0,
+                          visibility: "hidden",
+                          pointerEvents: "none",
+                          zIndex: -1,
+                        }
+                  }
+                >
+                  {showBottomTerminal && mountedBottomTermKind === "terminal" && (
+                    <MultiTerminalTabBar
+                      sessionId={session.id}
+                      tabs={terminalTabs}
+                      activeIndex={activeTerminalIndex}
+                      onSelectTab={handleSelectTerminalTab}
+                      onAddTab={handleAddTerminalTab}
+                      onCloseTab={handleCloseTerminalTab}
+                      onResetTerminal={handleTriggerResetTerminal}
+                    />
+                  )}
+                  <div className="relative flex-1 min-w-0 min-h-0 flex">
+                    <TerminalPane
+                      session={session}
+                      paneKind={mountedBottomTermKind}
+                      theme={theme}
+                      isMac={isMac}
+                      isActive={showBottomTerminal}
+                      onPortDetected={onPortDetected}
+                      onNotify={onNotify}
+                      onRefreshSessions={onRefreshSessions}
+                      pendingCommand={
+                        mountedBottomTermKind === "agent"
+                          ? pendingAgentCmd
+                          : mountedBottomTermKind === "terminal"
+                            ? pendingShellCmd
+                            : null
+                      }
+                      onPendingCommandConsumed={handleBottomPendingConsumed}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {effectiveBottomTab === "chat" && (
+                <Suspense fallback={null}>
+                  <SessionChatPane
+                    session={session}
+                    theme={theme}
+                    isActive={true}
+                    compact={true}
+                    onSwitchToTerminal={handleToggleBottomDock}
+                    onOpenTerminalForSlash={handleOpenTerminalForSlash}
+                    onForkSession={
+                      onForkSession && canForkSession(session) ? onForkSession : undefined
+                    }
+                    onOpenFile={handleOpenFileFromChat}
+                    onRefreshSessions={onRefreshSessions}
+                    onRicoForever={onRicoForever}
+                    onRicoHome={onRicoHome}
+                    onNotify={onNotify}
+                  />
+                </Suspense>
+              )}
+
+              {effectiveBottomTab === "diff" && (
+                <Suspense fallback={null}>
+                  <DiffReviewPane
+                    session={session}
+                    theme={theme}
+                    compact={true}
+                    onNotify={onNotify}
+                  />
+                </Suspense>
+              )}
+
+              {effectiveBottomTab === "files" && (
+                <Suspense fallback={null}>
+                  <FilePreviewPane
+                    session={session}
+                    theme={theme}
+                    selectedFilePath={selectedFilePath}
+                    compact={true}
+                    onSelectFile={onSelectFile}
+                    onInsertPathToAgent={handleInsertPathToAgent}
+                    onNotify={onNotify}
+                  />
+                </Suspense>
+              )}
+
+              {effectiveBottomTab === "preview" && (
+                <Suspense fallback={null}>
+                  <LocalhostPreviewPane
+                    session={session}
+                    detectedPorts={detectedPorts}
+                    savedUrl={localhostUrl}
+                    onUrlChange={onChangeLocalhostUrl}
+                    isDraggingSplit={isDraggingSplit || isDraggingBottom}
+                    onNotify={onNotify}
+                  />
+                </Suspense>
+              )}
+            </div>
+          </div>
+        </>
+      )}
       </div>
     </div>
   );

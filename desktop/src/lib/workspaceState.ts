@@ -70,6 +70,12 @@ export const MIN_SPLIT_RATIO = 0.28;
 export const MAX_SPLIT_RATIO = 0.76;
 export const DEFAULT_SPLIT_RATIO = 0.56;
 
+export const MIN_BOTTOM_RATIO = 0.3;
+export const MAX_BOTTOM_RATIO = 0.8;
+export const DEFAULT_BOTTOM_RATIO = 0.66;
+
+export const MAX_TERMINAL_TABS = 8;
+
 const MAX_STRING_FIELD_LEN = 2048;
 
 const STAGE_TAB_SET: ReadonlySet<StageTab> = new Set([
@@ -178,6 +184,15 @@ export interface SessionViewState {
   secondaryTab: SplitRightTab;
   splitOpen: boolean;
   splitRatio: number;
+  /** Optional bottom dock (3-pane / vertical split layout). */
+  bottomOpen: boolean;
+  bottomTab: SplitRightTab;
+  /** Fraction of vertical height allocated to the top stage above the bottom dock. */
+  bottomRatio: number;
+  /** Open auxiliary shell terminal indices (`terminal:0`, `terminal:1`, ...). */
+  terminalTabs: number[];
+  /** Currently focused auxiliary shell terminal index. */
+  activeTerminalIndex: number;
   previewFilePath: string | null;
   localhostUrl: string | null;
   updatedAt: number;
@@ -235,6 +250,8 @@ export interface GlobalLayoutState {
   sidebarSessionOrder?: string[];
   /** User-defined drag order of workspace group headers keyed by SidebarGroupMode. */
   sidebarGroupOrder?: Record<string, string[]>;
+  /** Session IDs muted from AoE completion/waiting notification sounds. */
+  mutedSessions?: string[];
 }
 
 export interface SidebarOrderSnapshot {
@@ -289,6 +306,11 @@ export const DEFAULT_SESSION_VIEW_STATE: SessionViewState = {
   secondaryTab: "terminal",
   splitOpen: false,
   splitRatio: DEFAULT_SPLIT_RATIO,
+  bottomOpen: false,
+  bottomTab: "terminal",
+  bottomRatio: DEFAULT_BOTTOM_RATIO,
+  terminalTabs: [0],
+  activeTerminalIndex: 0,
   previewFilePath: null,
   localhostUrl: null,
   updatedAt: 0,
@@ -326,12 +348,18 @@ export function createDefaultSessionViewState(
 ): SessionViewState {
   const base: SessionViewState = {
     ...DEFAULT_SESSION_VIEW_STATE,
+    terminalTabs: [0],
     diffComments: [],
     chatScroll: { ...DEFAULT_SCROLL_BOOKMARK },
     terminalScrollByKind: {},
     peerChatScroll: { ...DEFAULT_SCROLL_BOOKMARK },
     ...overrides,
   };
+  base.terminalTabs = normalizeTerminalTabs(base.terminalTabs);
+  base.activeTerminalIndex = normalizeActiveTerminalIndex(
+    base.activeTerminalIndex,
+    base.terminalTabs
+  );
   const derived = deriveSessionResumeSummary(base);
   base.lastSummary = derived.summary;
   base.summaryKind = derived.kind;
@@ -386,6 +414,40 @@ export function clampSplitRatio(raw: unknown): number {
   }
   const clamped = Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, num));
   return Math.round(clamped * 10000) / 10000;
+}
+
+export function clampBottomRatio(raw: unknown): number {
+  const num = typeof raw === "number" ? raw : Number.parseFloat(String(raw ?? ""));
+  if (!Number.isFinite(num)) {
+    return DEFAULT_BOTTOM_RATIO;
+  }
+  const clamped = Math.max(MIN_BOTTOM_RATIO, Math.min(MAX_BOTTOM_RATIO, num));
+  return Math.round(clamped * 10000) / 10000;
+}
+
+export function normalizeTerminalTabs(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [0];
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    const n = typeof item === "number" ? item : Number(item);
+    if (!Number.isInteger(n) || n < 0 || n > 99 || seen.has(n)) continue;
+    seen.add(n);
+    out.push(n);
+    if (out.length >= MAX_TERMINAL_TABS) break;
+  }
+  return out.length > 0 ? out : [0];
+}
+
+export function normalizeActiveTerminalIndex(
+  raw: unknown,
+  tabs: readonly number[]
+): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (Number.isInteger(n) && tabs.includes(n)) {
+    return n;
+  }
+  return tabs[0] ?? 0;
 }
 
 export function normalizeStageTab(raw: unknown, fallback: StageTab = "chat"): StageTab {
@@ -756,6 +818,14 @@ export function normalizeSessionViewState(
   const splitOpen = typeof obj.splitOpen === "boolean" ? obj.splitOpen : false;
   const primaryTab = normalizeStageTab(obj.primaryTab, "chat");
   const secondaryTab = normalizeSplitRightTab(obj.secondaryTab, "terminal");
+  const bottomOpen = typeof obj.bottomOpen === "boolean" ? obj.bottomOpen : false;
+  const bottomTab = normalizeSplitRightTab(obj.bottomTab, "terminal");
+  const bottomRatio = clampBottomRatio(obj.bottomRatio);
+  const terminalTabs = normalizeTerminalTabs(obj.terminalTabs);
+  const activeTerminalIndex = normalizeActiveTerminalIndex(
+    obj.activeTerminalIndex,
+    terminalTabs
+  );
   const previewFilePath = sanitizePreviewFilePath(obj.previewFilePath);
   const localhostUrl = sanitizeLocalhostUrl(obj.localhostUrl);
   const diffFilePath = sanitizePreviewFilePath(obj.diffFilePath);
@@ -784,6 +854,11 @@ export function normalizeSessionViewState(
       obj.splitRatio !== undefined
         ? clampSplitRatio(obj.splitRatio)
         : clampSplitRatio(fallbackSplitRatio),
+    bottomOpen,
+    bottomTab,
+    bottomRatio,
+    terminalTabs,
+    activeTerminalIndex,
     previewFilePath,
     localhostUrl,
     updatedAt: normalizeTimestamp(obj.updatedAt),
@@ -920,6 +995,10 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
     MAX_SIDEBAR_SESSION_ORDER
   );
   const cleanGroupOrder = sanitizeSidebarGroupOrderMap(rawLayout.sidebarGroupOrder);
+  const cleanMutedSessions = sanitizeOrderList(
+    rawLayout.mutedSessions,
+    MAX_SIDEBAR_SESSION_ORDER
+  );
 
   const layout: GlobalLayoutState = {
     sidebarWidth: clampSidebarWidth(rawLayout.sidebarWidth),
@@ -935,6 +1014,7 @@ export function normalizeWorkspaceState(raw: unknown): WorkspaceState {
     ...(Object.keys(cleanGroupOrder).length > 0
       ? { sidebarGroupOrder: cleanGroupOrder }
       : {}),
+    ...(cleanMutedSessions.length > 0 ? { mutedSessions: cleanMutedSessions } : {}),
   };
 
   const sessions: Record<string, SessionViewState> = {};
@@ -1010,6 +1090,29 @@ const EMPTY_SIDEBAR_ORDER: SidebarOrderSnapshot = {
 };
 let sidebarOrderSnapshotCache: SidebarOrderSnapshot = EMPTY_SIDEBAR_ORDER;
 const sidebarOrderListeners = new Set<() => void>();
+
+const EMPTY_MUTED_SESSIONS: ReadonlySet<string> = new Set();
+let mutedSessionsSnapshotCache: ReadonlySet<string> = EMPTY_MUTED_SESSIONS;
+const mutedSessionsListeners = new Set<() => void>();
+
+function syncMutedSessionsCache(state: WorkspaceState): void {
+  const list = state.layout.mutedSessions ?? [];
+  if (
+    list.length === mutedSessionsSnapshotCache.size &&
+    list.every((id) => mutedSessionsSnapshotCache.has(id))
+  ) {
+    return;
+  }
+  mutedSessionsSnapshotCache =
+    list.length > 0 ? new Set(list) : EMPTY_MUTED_SESSIONS;
+  for (const cb of mutedSessionsListeners) {
+    try {
+      cb();
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
 
 function sidebarOrderSnapshotsEqual(
   a: SidebarOrderSnapshot,
@@ -1147,6 +1250,7 @@ function syncAllBookmarkCaches(state: WorkspaceState): void {
     }
   }
   syncSidebarOrderCache(state);
+  syncMutedSessionsCache(state);
 }
 
 function resetCacheIfStorageSwapped(store: Storage | null): void {
@@ -1168,6 +1272,7 @@ function resetCacheIfStorageSwapped(store: Storage | null): void {
     lastMirroredDiskJson = null;
     bookmarkSnapshotCache.clear();
     sidebarOrderSnapshotCache = EMPTY_SIDEBAR_ORDER;
+    mutedSessionsSnapshotCache = EMPTY_MUTED_SESSIONS;
   }
 }
 
@@ -1197,6 +1302,8 @@ export function resetWorkspaceStateCacheForTests(): void {
   bookmarkListeners.clear();
   sidebarOrderSnapshotCache = EMPTY_SIDEBAR_ORDER;
   sidebarOrderListeners.clear();
+  mutedSessionsSnapshotCache = EMPTY_MUTED_SESSIONS;
+  mutedSessionsListeners.clear();
 }
 
 function serializeCappedForDisk(state: WorkspaceState): string {
@@ -2043,6 +2150,12 @@ export function reconcileWorkspaceStateWithDisk(
     (local.layout.sidebarSessionOrder?.length ?? 0) > 0
       ? local.layout.sidebarSessionOrder
       : (disk.layout.sidebarSessionOrder ?? []);
+  const mergedMutedSessions = Array.from(
+    new Set([
+      ...(disk.layout.mutedSessions ?? []),
+      ...(local.layout.mutedSessions ?? []),
+    ])
+  );
   const layout: GlobalLayoutState = localIsFreshEmpty
     ? { ...disk.layout }
     : {
@@ -2050,6 +2163,9 @@ export function reconcileWorkspaceStateWithDisk(
         chatDrawerWide: local.layout.chatDrawerWide ?? disk.layout.chatDrawerWide ?? false,
         sidebarSessionOrder: mergedSessionOrder,
         sidebarGroupOrder: mergedGroupOrder,
+        ...(mergedMutedSessions.length > 0
+          ? { mutedSessions: mergedMutedSessions }
+          : {}),
       };
 
   const merged = normalizeWorkspaceState({
@@ -2134,15 +2250,32 @@ export function pruneStaleSessionViews(
   );
   const prunedOrder = nextOrder.length !== prevOrder.length;
 
-  if (!removedAny && !prunedOrder) {
+  const prevMuted = current.layout.mutedSessions ?? [];
+  const nextMuted = prevMuted.filter(
+    (id) =>
+      liveSessionIds.has(id) ||
+      id === protectedActive ||
+      id === current.selectedSessionId
+  );
+  const prunedMuted = nextMuted.length !== prevMuted.length;
+
+  if (!removedAny && !prunedOrder && !prunedMuted) {
     return current;
+  }
+
+  const nextLayout: GlobalLayoutState = { ...current.layout };
+  if (prunedOrder) {
+    if (nextOrder.length > 0) nextLayout.sidebarSessionOrder = nextOrder;
+    else delete nextLayout.sidebarSessionOrder;
+  }
+  if (prunedMuted) {
+    if (nextMuted.length > 0) nextLayout.mutedSessions = nextMuted;
+    else delete nextLayout.mutedSessions;
   }
 
   const next: WorkspaceState = {
     ...current,
-    layout: prunedOrder
-      ? { ...current.layout, sidebarSessionOrder: nextOrder }
-      : current.layout,
+    layout: prunedOrder || prunedMuted ? nextLayout : current.layout,
     sessions: nextSessions,
   };
 
@@ -2226,6 +2359,53 @@ export function subscribeSidebarOrder(listener: () => void): () => void {
   return () => {
     sidebarOrderListeners.delete(listener);
   };
+}
+
+/** Read current set of muted session IDs for `useSyncExternalStore`. */
+export function getMutedSessionsSnapshot(): ReadonlySet<string> {
+  ensureCachedState();
+  return mutedSessionsSnapshotCache;
+}
+
+/** Subscribe to per-session notification mute changes. */
+export function subscribeMutedSessions(listener: () => void): () => void {
+  mutedSessionsListeners.add(listener);
+  return () => {
+    mutedSessionsListeners.delete(listener);
+  };
+}
+
+/** Check whether a session is muted from notification sounds. */
+export function isSessionMuted(sessionId: string | null | undefined): boolean {
+  const id = sanitizeSessionId(sessionId);
+  if (!id) return false;
+  return getMutedSessionsSnapshot().has(id);
+}
+
+/** Set mute status for a single session and persist immediately. */
+export function setSessionMuted(
+  sessionId: string,
+  muted: boolean,
+  storage?: Storage | null
+): WorkspaceState {
+  const id = sanitizeSessionId(sessionId);
+  if (!id) return ensureCachedState();
+  const current = ensureCachedState();
+  const prev = current.layout.mutedSessions ?? [];
+  const has = prev.includes(id);
+  if (muted === has) return current;
+  const nextMuted = muted ? [...prev, id] : prev.filter((sid) => sid !== id);
+  return patchGlobalLayout({ mutedSessions: nextMuted }, storage);
+}
+
+/** Toggle mute status for a single session, returning the new muted boolean. */
+export function toggleSessionMuted(
+  sessionId: string,
+  storage?: Storage | null
+): boolean {
+  const next = !isSessionMuted(sessionId);
+  setSessionMuted(sessionId, next, storage);
+  return next;
 }
 
 /**
@@ -2333,6 +2513,10 @@ export function updateGlobalLayout(
     patch.sidebarGroupOrder !== undefined
       ? sanitizeSidebarGroupOrderMap(patch.sidebarGroupOrder)
       : (state.layout.sidebarGroupOrder ?? {});
+  const nextMutedSessions =
+    patch.mutedSessions !== undefined
+      ? sanitizeOrderList(patch.mutedSessions, MAX_SIDEBAR_SESSION_ORDER)
+      : (state.layout.mutedSessions ?? []);
 
   return {
     ...state,
@@ -2357,6 +2541,7 @@ export function updateGlobalLayout(
       ...(Object.keys(nextGroupOrder).length > 0
         ? { sidebarGroupOrder: nextGroupOrder }
         : {}),
+      ...(nextMutedSessions.length > 0 ? { mutedSessions: nextMutedSessions } : {}),
     },
   };
 }
@@ -2444,23 +2629,32 @@ export function removeSessionViewState(
   const wasSelected = current.selectedSessionId === id;
   const prevOrder = current.layout.sidebarSessionOrder ?? [];
   const inOrder = prevOrder.includes(id);
-  if (!hadEntry && !wasSelected && !inOrder) {
+  const prevMuted = current.layout.mutedSessions ?? [];
+  const inMuted = prevMuted.includes(id);
+  if (!hadEntry && !wasSelected && !inOrder && !inMuted) {
     return current;
   }
 
   const nextSessions = { ...current.sessions };
   delete nextSessions[id];
 
+  const nextLayout: GlobalLayoutState = { ...current.layout };
+  if (inOrder) {
+    const nextOrder = prevOrder.filter((sid) => sid !== id);
+    if (nextOrder.length > 0) nextLayout.sidebarSessionOrder = nextOrder;
+    else delete nextLayout.sidebarSessionOrder;
+  }
+  if (inMuted) {
+    const nextMuted = prevMuted.filter((sid) => sid !== id);
+    if (nextMuted.length > 0) nextLayout.mutedSessions = nextMuted;
+    else delete nextLayout.mutedSessions;
+  }
+
   return saveWorkspaceState(
     {
       ...current,
       selectedSessionId: wasSelected ? null : current.selectedSessionId,
-      layout: inOrder
-        ? {
-            ...current.layout,
-            sidebarSessionOrder: prevOrder.filter((sid) => sid !== id),
-          }
-        : current.layout,
+      layout: inOrder || inMuted ? nextLayout : current.layout,
       sessions: nextSessions,
     },
     storage
